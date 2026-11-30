@@ -1,9 +1,9 @@
 # =============================================================================
 # FreeCAD Woodpecker CI — ThreadSanitizer (TSan) & Concurrency Race Gate
 # =============================================================================
-# Separate workflow so Woodpecker schedules it concurrently on an additional
-# worker alongside ci.yml, ci-asan.yml, ci-ubsan.yml, and ci-lsan.yml, reporting its own required
-# commit status check (`ci/woodpecker/pull_request/ci-tsan`).
+# The filename sorts after ci-ubsan.yml. This host runs three workflows at a
+# time and Woodpecker queues the files in lexical order, so ASan, LSan, and
+# UBSan occupy those three slots before TSan starts.
 #
 # Separate TSan build (build/tsan), not the ASan or debug trees.
 # Non-GUI native binaries run once. App concurrency suites repeat and shuffle.

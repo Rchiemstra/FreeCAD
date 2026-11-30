@@ -116,7 +116,13 @@ build_or_reuse() {
   # only, so the other workflow can run tests against the finished binaries.
   exec 9>>"$lock"
   flock 9
-  signature="$(git -C "$repo_root" rev-parse HEAD) $stamp_family $san_cmake_args"
+  # CI_COMMIT_SHA avoids git rev-parse. The Woodpecker checkout is owned by
+  # another user, and rev-parse exits 128 on "dubious ownership".
+  commit_sha="${CI_COMMIT_SHA:-}"
+  if [ -z "$commit_sha" ]; then
+    commit_sha=$(git -c safe.directory="$repo_root" -c safe.directory='*' -C "$repo_root" rev-parse HEAD)
+  fi
+  signature="$commit_sha $stamp_family $san_cmake_args"
   stamp="$build_dir/.freecad-sanitizer-stamp"
   if [ "$reuse" = 1 ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$signature" ] && instrumented_tree_ready; then
     echo "== Reusing $stamp_family build at $build_dir for $mode =="

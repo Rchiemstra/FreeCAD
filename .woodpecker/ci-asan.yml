@@ -50,6 +50,7 @@ steps:
       SANITIZER_MODE: asan
       FREECAD_SANITIZER_BUILD_DIR: /woodpecker-cache/asan-build
       FREECAD_SANITIZER_REUSE: "1"
+      FREECAD_BUILD_JOBS: "4"
     volumes: *freecad_asan_volumes
     commands:
       - sh ci/woodpecker/freecad-sanitizer-build-test.sh

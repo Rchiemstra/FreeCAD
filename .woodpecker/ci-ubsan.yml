@@ -48,6 +48,7 @@ steps:
       <<: *freecad_ccache_env
       SANITIZER_MODE: ubsan
       FREECAD_SANITIZER_BUILD_DIR: build/ubsan
+      FREECAD_BUILD_JOBS: "4"
     volumes: *freecad_ccache_volume
     commands:
       - sh ci/woodpecker/freecad-sanitizer-build-test.sh
