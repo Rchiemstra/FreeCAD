@@ -90,7 +90,6 @@ run_control clean clean
 echo "== [$tool] negative control =="
 run_control defect defect
 
-sh "$script_dir/apply-coin-path-patch.sh"
 echo "== [$tool] configuring $build_dir =="
 # shellcheck disable=SC2086
 cmake -S "$repo_root" -B "$build_dir" -G Ninja \

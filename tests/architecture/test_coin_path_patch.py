@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 COIN = ROOT / "src/3rdParty/coin"
-PATCH = ROOT / "ci/woodpecker/patches/coin-so-compact-path-list.patch"
+PATCH = ROOT / "cMake/patches/coin-so-compact-path-list.patch"
 
 
 class CoinPathPatchTests(unittest.TestCase):
@@ -40,7 +40,16 @@ class CoinPathPatchTests(unittest.TestCase):
         self.assertIn("getFullLength()", patched)
         self.assertIn("PATH_AT(list, i)", patched)
 
-    def test_build_scripts_apply_the_patch_before_compiling(self):
+    def test_configure_applies_the_patch_for_every_bundled_build(self):
+        cmake = (ROOT / "cMake/FreeCAD_Helpers/SetupCoin3D.cmake").read_text(encoding="utf-8")
+        self.assertIn("cMake/patches/coin-so-compact-path-list.patch", cmake)
+        self.assertIn("add_subdirectory", cmake)
+        patch_at = cmake.index("coin-so-compact-path-list.patch")
+        subdir_at = cmake.index(
+            'add_subdirectory("${CMAKE_SOURCE_DIR}/src/3rdParty/coin"',
+            patch_at,
+        )
+        self.assertLess(patch_at, subdir_at)
         for name in (
             "freecad-configure-debug.sh",
             "freecad-sanitizer-build-test.sh",
@@ -48,7 +57,7 @@ class CoinPathPatchTests(unittest.TestCase):
             "freecad-release-linux.sh",
         ):
             text = (ROOT / "ci/woodpecker" / name).read_text(encoding="utf-8")
-            self.assertIn("apply-coin-path-patch.sh", text, name)
+            self.assertNotIn("apply-coin-path-patch.sh", text, name)
 
 
 if __name__ == "__main__":

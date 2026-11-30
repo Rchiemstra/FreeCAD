@@ -12,7 +12,6 @@ set -eu
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 cd "$repo_root"
-sh "$script_dir/apply-coin-path-patch.sh"
 
 mode="${SANITIZER_MODE:-asan-ubsan}"
 jobs="${FREECAD_BUILD_JOBS:-$(nproc)}"

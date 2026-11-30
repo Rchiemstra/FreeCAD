@@ -1,7 +1,6 @@
 #!/bin/sh
 set -e
 
-sh ci/woodpecker/apply-coin-path-patch.sh
 mkdir -p "$CCACHE_DIR"
 export CCACHE_BASEDIR="$CI_WORKSPACE"
 ccache -M "$CCACHE_MAXSIZE" || true
