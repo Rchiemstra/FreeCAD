@@ -101,8 +101,10 @@ cmake -S "$repo_root" -B "$build_dir" -G Ninja \
   -DENABLE_DEVELOPER_TESTS=ON
 targets=$(awk '!/^#/ && NF {printf "%s ", $0}' "$script_dir/debug-test-binaries.txt")
 echo "== [$tool] building inventory =="
+# FreeCAD and FreeCADCmd are the installed binary names. The Ninja targets
+# are FreeCADMain and FreeCADMainCmd.
 # shellcheck disable=SC2086
-cmake --build "$build_dir" --target $targets FreeCADCmd FreeCAD -j "$jobs"
+cmake --build "$build_dir" --target $targets FreeCADMain FreeCADMainCmd -j "$jobs"
 python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 
 cat > "$reports/run-one" << EOF
