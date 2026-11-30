@@ -117,6 +117,31 @@ class ValgrindReportTests(unittest.TestCase):
         for token in self.mod.REQUIRED_HELGRIND_TOKENS:
             self.assertIn(token, text)
 
+    def test_summarize_prints_the_first_frames_of_a_finished_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xml = (
+                "<?xml version='1.0'?>"
+                "<valgrindoutput><tool>memcheck</tool>"
+                "<status><state>FINISHED</state></status>"
+                "<error><kind>InvalidRead</kind><what>Invalid read of size 4</what>"
+                "<stack><frame><fn>Document::recompute</fn><file>Document.cpp</file><line>42</line></frame>"
+                "<frame><fn>malloc</fn><obj>/usr/lib/libc.so.6</obj></frame></stack></error>"
+                "</valgrindoutput>"
+            )
+            (root / "App_tests_run.9.xml").write_text(xml, encoding="utf-8")
+            from io import StringIO
+            import contextlib
+            stderr = StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(self.mod.main([
+                    "summarize", "--reports", str(root), "--name", "App_tests_run", "--limit", "4",
+                ]), 0)
+            text = stderr.getvalue()
+            self.assertIn("InvalidRead", text)
+            self.assertIn("Document::recompute Document.cpp:42", text)
+            self.assertIn("malloc", text)
+
 
 if __name__ == "__main__":
     unittest.main()

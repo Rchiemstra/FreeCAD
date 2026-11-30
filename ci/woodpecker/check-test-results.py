@@ -52,6 +52,29 @@ def _unexplained_skip(message):
     return message is not None and message in ("", "Skipped")
 
 
+def gtest_failure_snippets(path, limit=4, chars=700):
+    """Keep the assertion text when the invocation log has already rolled past it."""
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return ""
+    lines = []
+    for case in root.iter("testcase"):
+        nodes = list(case.findall("failure")) + list(case.findall("error"))
+        if not nodes:
+            continue
+        name = f"{case.get('classname', '')}.{case.get('name', '')}".strip(".")
+        for node in nodes:
+            message = (node.get("message") or node.text or "").strip()
+            message = " ".join(message.split())
+            if len(message) > chars:
+                message = message[:chars] + "..."
+            lines.append(f"{name or 'unnamed test'}: {message or '(no message)'}")
+            if len(lines) >= limit:
+                return "\n".join(lines)
+    return "\n".join(lines)
+
+
 def xml_count(path):
     try:
         root = ET.parse(path).getroot()
@@ -115,8 +138,10 @@ def gtest_result(args):
         # A crash before gtest's final report must retain its signal and the
         # last test, rather than replacing both with a missing-XML message.
         tail = "\n".join(args.log.read_text(errors="replace").splitlines()[-40:])
+        snippets = gtest_failure_snippets(args.path)
+        detail = f"\n-- gtest failure --\n{snippets}" if snippets else ""
         raise ValueError(
-            f"{args.binary}: process exit {args.exit_code}; {error}\n"
+            f"{args.binary}: process exit {args.exit_code}; {error}{detail}\n"
             f"-- invocation log tail --\n{tail}"
         ) from error
     if args.exit_code == 0:

@@ -20,7 +20,9 @@ if ! command -v clang++ >/dev/null 2>&1 && ! command -v clang++-18 >/dev/null 2>
   need_packages=1
 fi
 if [ "$need_packages" -eq 1 ]; then
-  apt-get update -qq
+  # shellcheck disable=SC1091
+  . "$script_dir/apt-update.sh"
+  apt_update
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
     python3-coverage python3-pytest llvm-18 clang libclang-rt-18-dev >/dev/null
 fi

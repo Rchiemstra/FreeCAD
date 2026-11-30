@@ -21,8 +21,10 @@ repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 cd "$repo_root"
 
 if ! command -v valgrind >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
-  apt-get update -qq
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq valgrind g++ >/dev/null
+  # shellcheck disable=SC1091
+  . "$script_dir/apt-update.sh"
+  apt_update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends valgrind g++ >/dev/null
 fi
 
 reports=$(mktemp -d "/tmp/fc-valgrind-$tool.XXXXXX")
@@ -88,6 +90,7 @@ run_control clean clean
 echo "== [$tool] negative control =="
 run_control defect defect
 
+sh "$script_dir/apply-coin-path-patch.sh"
 echo "== [$tool] configuring $build_dir =="
 # shellcheck disable=SC2086
 cmake -S "$repo_root" -B "$build_dir" -G Ninja \
@@ -140,7 +143,9 @@ fi
 rc=\$?
 set -e
 if [ "\$rc" -ne 0 ]; then
-  tail -n 80 "\$log" >&2 || true
+  tail -n 40 "\$log" >&2 || true
+  python3 "$script_dir/check-valgrind-results.py" summarize \\
+    --reports "$reports" --name "\$name" --limit 6 || true
 fi
 python3 "$script_dir/check-test-results.py" gtest \\
   --binary "\$name" --filter="\$filter" --exit-code "\$rc" --log "\$log" "\$gtest"
@@ -171,6 +176,8 @@ reap() {
   pids=""
   if [ "$pool_rc" -ne 0 ]; then
     echo "FATAL: a Valgrind test process failed" >&2
+    python3 "$script_dir/check-valgrind-results.py" summarize \
+      --reports "$reports" --limit 12 || true
     exit 1
   fi
 }

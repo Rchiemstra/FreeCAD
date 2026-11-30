@@ -225,6 +225,49 @@ def check_inventory(tool: str, reports: Path, expected: list[str]) -> int:
     return 0
 
 
+def _frame_line(frame: ET.Element) -> str:
+    function = _text(frame, "fn") or "??"
+    filename = _text(frame, "file")
+    line = _text(frame, "line")
+    if filename and line:
+        return f"{function} {filename}:{line}"
+    obj = _text(frame, "obj")
+    return f"{function} {obj}".strip()
+
+
+def summarize_reports(reports: Path, name: str | None, limit: int) -> int:
+    """Print a short stack for each Valgrind error so a failed step keeps evidence.
+
+    The worker log is redirected, and --xml=yes omits the text report. The
+    process then exits before the inventory checker runs, and the report
+    directory is removed. This summary is what remains in the CI log.
+    """
+    if name:
+        paths = _report_paths(reports, name)
+    else:
+        paths = sorted(path for path in reports.glob("*.xml") if path.is_file())
+    printed = 0
+    for path in paths:
+        try:
+            root = parse_report(path)
+        except ReportError as exc:
+            print(f"VALGRIND-FRAME {path.name}: {exc}", file=sys.stderr)
+            continue
+        for error in root.findall("error"):
+            if printed >= limit:
+                print(f"VALGRIND-FRAME truncated after {limit}", file=sys.stderr)
+                return 0
+            kind = _text(error, "kind") or "?"
+            what = _text(error, "what") or _text(error, "xwhat/text")
+            print(f"VALGRIND-FRAME {path.name} {kind} {what}", file=sys.stderr)
+            for frame in error.findall("./stack/frame")[:12]:
+                print(f"  {_frame_line(frame)}", file=sys.stderr)
+            printed += 1
+    if printed == 0:
+        print("VALGRIND-FRAME no errors in finished reports", file=sys.stderr)
+    return 0
+
+
 def check_control(path: Path, expect_kind: str | None, expect_clean: bool) -> int:
     root = parse_report(path)
     tool = _text(root, "tool") or "memcheck"
@@ -264,11 +307,18 @@ def main(argv: list[str] | None = None) -> int:
     targets = sub.add_parser("helgrind-targets")
     targets.add_argument("--manifest", type=Path, required=True)
 
+    summary = sub.add_parser("summarize")
+    summary.add_argument("--reports", type=Path, required=True)
+    summary.add_argument("--name")
+    summary.add_argument("--limit", type=int, default=8)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "inventory":
             expected = load_expected(args.expect)
             return check_inventory(args.tool, args.reports, expected)
+        if args.command == "summarize":
+            return summarize_reports(args.reports, args.name, args.limit)
         if args.command == "helgrind-targets":
             rows = load_helgrind_targets(args.manifest)
             for binary, filt, reason in rows:

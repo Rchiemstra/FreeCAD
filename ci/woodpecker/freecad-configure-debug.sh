@@ -1,6 +1,7 @@
 #!/bin/sh
 set -e
 
+sh ci/woodpecker/apply-coin-path-patch.sh
 python3 tests/cmake/test_compiler_launchers.py -v
 python3 tests/cmake/test_e57_compiler_launchers.py -v
 

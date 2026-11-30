@@ -225,6 +225,20 @@ class ResultCheckerTests(unittest.TestCase):
             with self.subTest(log=log):
                 self.process(entries=[self.quarantine_entry()], log=log)
 
+    def test_failure_xml_keeps_the_assertion_text(self):
+        result = self.process(
+            rc=1,
+            content=(
+                '<testsuite tests="1" failures="1"><testcase classname="AssemblyObjectTest" '
+                'name="unsolvedStatusRefreshIsObservational">'
+                '<failure message="Unknown C++ exception thrown in the test body."/>'
+                '</testcase></testsuite>'
+            ),
+            log="[  FAILED  ] AssemblyObjectTest.unsolvedStatusRefreshIsObservational\n",
+            message="Unknown C++ exception",
+        )
+        self.assertIn("unsolvedStatusRefreshIsObservational", result.stderr)
+
     def test_successful_process_still_requires_results(self):
         self.process(rc=0, success=True)
         self.process(rc=0, content='<testsuite tests="0"/>')
