@@ -132,13 +132,20 @@ class DiffCoverageBranchTests(unittest.TestCase):
             (package / "widget.py").write_text("x = 1\n", encoding="utf-8")
             (root / "other").mkdir()
             (root / "other" / "solo.py").write_text("x = 1\n", encoding="utf-8")
+            nested = root / "src" / "Mod" / "Part" / "Gui"
+            nested.mkdir(parents=True)
+            (nested / "test_gui.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            (root / "src" / "Mod" / "Part" / "App").mkdir()
+            (root / "src" / "Mod" / "Part" / "App" / "Foo.py").write_text("x = 1\n", encoding="utf-8")
             found = gate._python_test_files(root, {
                 "pkg/test_self.py",
                 "pkg/widget.py",
                 "other/solo.py",
                 "missing/dir/file.py",
+                "src/Mod/Part/App/Foo.py",
             })
             self.assertIn("pkg/test_self.py", found)
+            self.assertIn("src/Mod/Part/Gui/test_gui.py", found)
             self.assertEqual(gate.run_python_coverage(root, {"missing/dir/file.py"}, root / "out.json"), {})
         edges = {
             "empty": gate.NinjaEdge("empty", "CXX", [], {}),
@@ -167,6 +174,24 @@ class DiffCoverageBranchTests(unittest.TestCase):
                 "bin/tool",
             ])
             self.assertEqual(len(names), 2)
+            (build / "tests" / "Gui_tests_run").write_text("x", encoding="utf-8")
+            edges = {
+                "app": gate.NinjaEdge("tests/App_tests_run", "LINK", ["src/App/Widget.cpp.o"], {}),
+                "gui": gate.NinjaEdge(
+                    "tests/Gui_tests_run", "LINK", ["src/Gui/Main.cpp.o", "lib/libFreeCADApp.so"], {},
+                ),
+                "other": gate.NinjaEdge("tests/Other_tests_run", "LINK", ["src/Other/Main.cpp.o"], {}),
+            }
+            relevant = gate.relevant_test_binaries(
+                build,
+                edges,
+                ["lib/libFreeCADApp.so"],
+                {"src/App/Widget.cpp.o"},
+            )
+            self.assertEqual(
+                {path.name for path in relevant},
+                {"App_tests_run", "Gui_tests_run"},
+            )
         with self.assertRaises(RuntimeError):
             gate.require_cpp_execution([], 0)
         with self.assertRaises(RuntimeError):
@@ -184,9 +209,11 @@ class DiffCoverageBranchTests(unittest.TestCase):
                 "    return 1;\n"
                 "  return 0;\n"
                 "}\n"
+                "extern \"C\" int printf(const char*, ...);\n"
                 "int main() {\n"
                 "  int left = branch(1);\n"
                 "  int right = branch(-1);\n"
+                "  printf(\"[==========] 2 tests from 1 test suite ran.\\n\");\n"
                 "  return left + right - 1;\n"
                 "}\n",
                 encoding="utf-8",
@@ -234,9 +261,11 @@ class DiffCoverageBranchTests(unittest.TestCase):
                 "    return 1;\n"
                 "  return 0;\n"
                 "}\n"
+                "extern \"C\" int printf(const char*, ...);\n"
                 "int main() {\n"
                 "  int left = branch(1);\n"
                 "  int right = branch(-1);\n"
+                "  printf(\"[==========] 2 tests from 1 test suite ran.\\n\");\n"
                 "  return left + right - 1;\n"
                 "}\n",
                 encoding="utf-8",

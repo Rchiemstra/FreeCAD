@@ -45,6 +45,7 @@ class Report:
     branch_total: int
     missing: tuple[str, ...]
     ok: bool
+    unmeasured: int = 0
 
 
 def meets(covered: int, total: int, percent: int = THRESHOLD_PERCENT) -> bool:
@@ -246,12 +247,32 @@ def merge_coverage(*maps: dict[str, dict[int, LineCov]]) -> dict[str, dict[int, 
 
 
 def _looks_like_code(text: str) -> bool:
+    """True when a source line can produce executable code.
+
+    Blank lines, comments, preprocessor lines, and structural punctuation are
+    not executable. A changed line the coverage tool did not report is missing
+    instrumentation only when this returns true. A tool that did report the
+    line is authoritative: that line is executable even if this heuristic
+    would have skipped it.
+    """
     stripped = text.strip()
-    if not stripped or stripped.startswith(("//", "#", "/*", "*", "*/")):
+    if not stripped or stripped.startswith(("//", "#", "/*", "*", "*/", '"""', "'''")):
         return False
     if stripped in {"{", "}", "};", "public:", "private:", "protected:"}:
         return False
+    # A prototype or extern declaration has no body for gcov to count.
+    if stripped.startswith("extern ") and stripped.endswith(";"):
+        return False
+    if re.fullmatch(r"[{}();,\s]+", stripped):
+        return False
     return True
+
+
+def _source_line(sources: dict[str, list[str]], name: str, number: int) -> str | None:
+    text = sources.get(name)
+    if text is None or not (0 < number <= len(text)):
+        return None
+    return text[number - 1]
 
 
 def evaluate(
@@ -264,22 +285,22 @@ def evaluate(
     line_total = 0
     branch_covered = 0
     branch_total = 0
+    unmeasured = 0
     missing: list[str] = []
     for name in sorted(changed):
-        file_lines = coverage.get(name)
+        file_lines = coverage.get(name) or {}
         numbers = changed[name]
-        text = sources.get(name, [])
-        if file_lines is None:
-            for number in sorted(numbers):
-                content = text[number - 1] if 0 < number <= len(text) else ""
-                if not _looks_like_code(content):
-                    continue
-                line_total += 1
-                missing.append(f"{name}:{number} unmeasured line")
-            continue
         for number in sorted(numbers):
             line = file_lines.get(number)
             if line is None:
+                content = _source_line(sources, name, number)
+                # No source text, or source that can execute: the report is
+                # incomplete. Do not treat that as a non-executable line.
+                if content is not None and not _looks_like_code(content):
+                    continue
+                unmeasured += 1
+                line_total += 1
+                missing.append(f"{name}:{number} unmeasured line")
                 continue
             line_total += 1
             if line.count > 0:
@@ -295,8 +316,16 @@ def evaluate(
                 missing.append(
                     f"{name}:{number} branch covered {taken}/{len(line.branches)}"
                 )
-    ok = meets(line_covered, line_total, percent) and meets(branch_covered, branch_total, percent)
-    return Report(line_covered, line_total, branch_covered, branch_total, tuple(missing), ok)
+    # An unmeasured executable line fails even when the measured subset is
+    # above the threshold. Otherwise a partial report can pass.
+    ok = (
+        unmeasured == 0
+        and meets(line_covered, line_total, percent)
+        and meets(branch_covered, branch_total, percent)
+    )
+    return Report(
+        line_covered, line_total, branch_covered, branch_total, tuple(missing), ok, unmeasured,
+    )
 
 
 def format_report(report: Report, percent: int = THRESHOLD_PERCENT) -> str:
@@ -308,6 +337,7 @@ def format_report(report: Report, percent: int = THRESHOLD_PERCENT) -> str:
     lines = [
         f"diff-line coverage: lines {ratio(report.line_covered, report.line_total)} "
         f"branches {ratio(report.branch_covered, report.branch_total)} "
+        f"unmeasured {report.unmeasured} "
         f"threshold {percent}%",
     ]
     shown = report.missing[:40]
@@ -682,23 +712,60 @@ def smoke_tools() -> None:
     print("coverage tools: gcov, llvm-cov, coverage.py OK")
 
 
+def _python_package_root(name: str) -> Path:
+    path = Path(name)
+    parts = path.parts
+    if len(parts) >= 3 and parts[0] == "src" and parts[1] == "Mod":
+        return Path(*parts[:3])
+    return path.parent
+
+
 def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
     tests: set[str] = set()
+    roots: set[Path] = set()
     for name in changed:
         if Path(name).suffix.lower() not in _PY_SUFFIXES:
             continue
         path = Path(name)
         if path.name.startswith("test_"):
             tests.add(name)
-            continue
         sibling = path.with_name("test_" + path.name)
         if (repo_root / sibling).is_file():
             tests.add(sibling.as_posix())
-        directory = repo_root / path.parent
-        if directory.is_dir():
-            for candidate in directory.glob("test_*.py"):
-                tests.add(candidate.relative_to(repo_root).as_posix())
+        roots.add(_python_package_root(name))
+        roots.add(path.parent)
+    for root in roots:
+        directory = repo_root / root
+        if not directory.is_dir():
+            continue
+        for candidate in directory.rglob("test_*.py"):
+            if any(part in {".git", "__pycache__", "3rdParty"} for part in candidate.parts):
+                continue
+            tests.add(candidate.relative_to(repo_root).as_posix())
     return sorted(tests)
+
+
+def gtest_cases_ran(output: str) -> int:
+    """Return how many tests gtest says ran, or zero when the summary is absent."""
+    found = [int(count) for count in re.findall(r"\[==========\]\s+(\d+)\s+tests?\s+from\b", output)]
+    if not found:
+        return 0
+    return found[-1]
+
+
+def pytest_cases_ran(output: str) -> int:
+    """Return pytest's passed+failed+error count, or zero when no summary exists."""
+    match = re.search(
+        r"(?:(\d+)\s+failed,\s+)?(\d+)\s+passed",
+        output,
+    )
+    if match:
+        failed = int(match.group(1) or 0)
+        return failed + int(match.group(2))
+    collected = re.findall(r"collected\s+(\d+)\s+items?", output)
+    if collected:
+        return int(collected[-1])
+    return 0
 
 
 def coverage_startup_script() -> str:
@@ -737,10 +804,13 @@ def run_python_coverage(repo_root: Path, changed: set[str], output: Path) -> dic
     env = dict(os.environ)
     env["COVERAGE_PROCESS_START"] = str(rc_path)
     env["PYTHONPATH"] = str(output.parent) + os.pathsep + env.get("PYTHONPATH", "")
-    _run([
+    proc = _run([
         sys.executable, "-m", "coverage", "run", f"--rcfile={rc_path}",
         "-m", "pytest", "-q", *tests,
     ], cwd=repo_root, env=env)
+    executed = pytest_cases_ran(proc.stdout + proc.stderr)
+    if executed <= 0:
+        raise RuntimeError("python coverage tests executed zero cases")
     _run([sys.executable, "-m", "coverage", "combine", f"--rcfile={rc_path}"], cwd=repo_root, env=env)
     _run([
         sys.executable, "-m", "coverage", "json", f"--rcfile={rc_path}", "-o", str(output),
@@ -813,6 +883,38 @@ def binaries_to_run(build_dir: Path, lib_dir: Path, linked_outputs: list[str]) -
     ]
 
 
+def relevant_test_binaries(
+    build_dir: Path,
+    edges: dict[str, NinjaEdge],
+    linked_outputs: list[str],
+    objects: set[str],
+) -> list[Path]:
+    """Every application test binary that links an instrumented object or library.
+
+    The module-name mapping (``libFreeCADApp.so`` → ``App_tests_run``) is the
+    minimum. A second test executable that links the same object is also run,
+    so coverage is not taken from a single path.
+    """
+    chosen = _test_binaries(build_dir, linked_outputs)
+    seen = {path.resolve() for path in chosen}
+    linked_names = {Path(item).name for item in linked_outputs}
+    for edge in edges.values():
+        if not Path(edge.output).name.endswith("_tests_run"):
+            continue
+        inputs = edge.explicit
+        if not (set(inputs) & objects or any(Path(item).name in linked_names for item in inputs)):
+            continue
+        path = build_dir / edge.output
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        chosen.append(path)
+        seen.add(resolved)
+    return chosen
+
+
 def require_cpp_execution(gcda_files, executed_tests):
     """Fail closed when an instrumented binary did not actually run."""
     if executed_tests <= 0:
@@ -880,11 +982,24 @@ def run_cpp_coverage(
         linked_outputs.append(edge.output)
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = str(lib_dir) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
-    for binary in binaries_to_run(build_dir, lib_dir, linked_outputs):
+    binaries = relevant_test_binaries(build_dir, edges, linked_outputs, set(object_map))
+    if not binaries:
+        binaries = binaries_to_run(build_dir, lib_dir, linked_outputs)
+    executed_tests = 0
+    for binary in binaries:
         print(f"== coverage run {binary.name} ==", flush=True)
-        _run([str(binary), "--gtest_brief=1"], cwd=Path("/tmp") if binary.name == "App_tests_run" else build_dir, env=env)
+        proc = _run(
+            [str(binary), "--gtest_brief=1"],
+            cwd=Path("/tmp") if binary.name == "App_tests_run" else build_dir,
+            env=env,
+        )
+        ran = gtest_cases_ran(proc.stdout + proc.stderr)
+        if ran <= 0:
+            raise RuntimeError(f"{binary.name} executed zero tests")
+        executed_tests += ran
     gcda_files = list((private / "obj").rglob("*.gcda"))
-    require_cpp_execution(gcda_files, 1 if gcda_files else 0)
+    require_cpp_execution(gcda_files, executed_tests)
+    print(f"diff-line coverage: executed {executed_tests} c++ test cases", flush=True)
     coverage: dict[str, dict[int, LineCov]] = {}
     for gcda in gcda_files:
         _run([_which(("gcov",)) or "gcov", "--json-format", "-b", "-p", gcda.name], cwd=gcda.parent)

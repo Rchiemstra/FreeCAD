@@ -196,17 +196,38 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(report.line_total, 1)
         self.assertIn("src/App/Widget.cpp:3 unmeasured line", report.missing)
 
-    def test_measured_file_ignores_lines_the_compiler_did_not_emit(self):
+    def test_non_executable_lines_are_not_missing_instrumentation(self):
         changed = {"src/App/Widget.cpp": {11, 12}}
         coverage = {
             "src/App/Widget.cpp": {
                 12: gate.LineCov(count=1, branches=[1, 1]),
             }
         }
-        report = gate.evaluate(changed, coverage, {}, 85)
+        sources = {"src/App/Widget.cpp": [""] * 10 + ["// not executable", "return value;"]}
+        report = gate.evaluate(changed, coverage, sources, 85)
         self.assertTrue(report.ok)
+        self.assertEqual(report.unmeasured, 0)
         self.assertEqual((report.line_covered, report.line_total), (1, 1))
         self.assertEqual((report.branch_covered, report.branch_total), (2, 2))
+
+    def test_incomplete_report_cannot_pass_on_a_covered_subset(self):
+        changed = {"src/App/Widget.cpp": {11, 12}}
+        coverage = {
+            "src/App/Widget.cpp": {
+                12: gate.LineCov(count=1, branches=[1, 1]),
+            }
+        }
+        sources = {"src/App/Widget.cpp": [""] * 10 + ["return other();", "return value;"]}
+        report = gate.evaluate(changed, coverage, sources, 85)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.unmeasured, 1)
+        self.assertIn("src/App/Widget.cpp:11 unmeasured line", report.missing)
+        # No source text at all is also incomplete, not a non-executable line.
+        blind = gate.evaluate(changed, coverage, {}, 85)
+        self.assertFalse(blind.ok)
+        self.assertGreaterEqual(blind.unmeasured, 1)
+        with self.assertRaises(RuntimeError):
+            gate.require_cpp_execution(["widget.gcda"], 0)
 
     def test_partial_branch_coverage_fails_and_truncates_the_report(self):
         changed = {"src/App/Widget.cpp": set(range(1, 50))}
@@ -335,6 +356,7 @@ class CliTests(unittest.TestCase):
                         {"line_number": 11, "count": 1, "branches": []},
                         {"line_number": 12, "count": 1, "branches": [{"count": 1}, {"count": 1}]},
                         {"line_number": 13, "count": 1, "branches": []},
+                        {"line_number": 14, "count": 1, "branches": []},
                     ],
                 }]
             }), encoding="utf-8")
@@ -347,6 +369,7 @@ class CliTests(unittest.TestCase):
                         [11, 1, 1, True],
                         [12, 1, 1, True],
                         [13, 1, 1, True],
+                        [14, 1, 1, True],
                     ],
                     "branches": [[12, 1, 12, 8, 1, 1]],
                 }]
@@ -402,7 +425,9 @@ class ToolSmokeTests(unittest.TestCase):
                 "    return 1;\n"
                 "  return 0;\n"
                 "}\n"
+                "extern \"C\" int printf(const char*, ...);\n"
                 "int main(int, char**) {\n"
+                "  printf(\"[==========] 1 test from 1 test suite ran.\\n\");\n"
                 "  return branch(1) == 1 && branch(-1) == 0 ? 0 : 1;\n"
                 "}\n",
                 encoding="utf-8",
