@@ -232,6 +232,7 @@ DocumentRecomputeCoordinator::DocumentRecomputeCoordinator(
 
 DocumentRecomputeCoordinator::~DocumentRecomputeCoordinator()
 {
+    const auto commitLock = _service.lockCommitMutex();
     std::lock_guard operationLock(_operationMutex);
     std::vector<PreparedEditExecutionId> executions;
     std::vector<std::string> sessions;
@@ -284,12 +285,44 @@ DocumentRecomputeId DocumentRecomputeCoordinator::submit(
     DocumentRecomputeRequest request,
     const DocumentRecomputeId admissionId)
 {
+    // Validate and open the advisory edit session before locking
+    // _operationMutex: commit paths hold Document::collaborationCommitMutex()
+    // when calling Document::recompute() -> submit(), whereas beginEditSession()
+    // acquires collaborationCommitMutex(). Keeping beginEditSession() outside
+    // _operationMutex preserves a single global lock order.
+    const std::string signature = canonicalizeAndSign(request);
+    std::string sessionId;
+    if (!request.features.empty()) {
+        sessionId = _service.beginEditSession("document-recompute").sessionId();
+    }
+    // A coalesced or rejected submission must not leak the session opened
+    // above. Cancel only after _operationMutex is released: cancelEdit() takes
+    // collaborationCommitMutex(), and commit paths already hold that mutex
+    // when they call submit().
+    bool sessionAdopted = false;
+    struct AbandonUnadoptedSession {
+        DocumentCollaborationService& service;
+        const std::string& sessionId;
+        const bool& adopted;
+        ~AbandonUnadoptedSession()
+        {
+            if (adopted || sessionId.empty()) {
+                return;
+            }
+            try {
+                static_cast<void>(service.cancelEdit(
+                    sessionId, "recompute submission did not adopt the edit session"));
+            }
+            catch (...) {
+            }
+        }
+    } abandonSession {_service, sessionId, sessionAdopted};
+
     DocumentRecomputeId admittedId {0};
     bool scheduleAfterRelease = false;
     {
         std::lock_guard operationLock(_operationMutex);
         OperationAdmission operationAdmission(_operationActive);
-        const std::string signature = canonicalizeAndSign(request);
 
         {
             std::lock_guard stateLock(_stateMutex);
@@ -334,16 +367,11 @@ DocumentRecomputeId DocumentRecomputeCoordinator::submit(
             admittedId = _nextId++;
         }
 
-        std::string sessionId;
-        if (!request.features.empty()) {
-            sessionId = _service.beginEditSession("document-recompute").sessionId();
-        }
-
         auto job = std::make_unique<Job>();
         job->id = admittedId;
         job->coalescingKey = std::move(request.coalescingKey);
         job->signature = signature;
-        job->sessionId = std::move(sessionId);
+        job->sessionId = sessionId;
         job->refreshRevisionFenceAfterEachCommit =
             request.refreshRevisionFenceAfterEachCommit;
         for (auto& feature : request.features) {
@@ -364,6 +392,7 @@ DocumentRecomputeId DocumentRecomputeCoordinator::submit(
             std::lock_guard stateLock(_stateMutex);
             _jobs.emplace(admittedId, std::move(job));
         }
+        sessionAdopted = true;
     }
 
     if (scheduleAfterRelease) {
@@ -457,20 +486,35 @@ void DocumentRecomputeCoordinator::scheduleReady(const DocumentRecomputeId id)
                                                                request->operationId,
                                                                request->intent,
                                                                request->provenance);
-            std::lock_guard stateLock(_stateMutex);
-            const auto foundJob = _jobs.find(id);
-            if (foundJob == _jobs.end()) {
+            // cancelPreparedEdit() drops a document lifecycle pin, and that
+            // notifies the execution lane under its mutex. trySubmit() holds
+            // the lane mutex while reserving an id under _stateMutex, so
+            // cancelling here must happen after _stateMutex is released.
+            bool jobMissing = false;
+            bool cancelPreparation = false;
+            {
+                std::lock_guard stateLock(_stateMutex);
+                const auto foundJob = _jobs.find(id);
+                if (foundJob == _jobs.end()) {
+                    jobMissing = true;
+                }
+                else {
+                    auto& node = foundJob->second->nodes.at(selectedFeature);
+                    if (foundJob->second->cancelRequested) {
+                        node.state = DocumentRecomputeFeatureState::Cancelling;
+                        node.executionId = executionId;
+                        cancelPreparation = true;
+                    }
+                    else {
+                        node.executionId = executionId;
+                    }
+                }
+            }
+            if (jobMissing || cancelPreparation) {
                 static_cast<void>(_service.cancelPreparedEdit(executionId));
+            }
+            if (jobMissing) {
                 return;
-            }
-            auto& node = foundJob->second->nodes.at(selectedFeature);
-            if (foundJob->second->cancelRequested) {
-                node.state = DocumentRecomputeFeatureState::Cancelling;
-                node.executionId = executionId;
-                static_cast<void>(_service.cancelPreparedEdit(executionId));
-            }
-            else {
-                node.executionId = executionId;
             }
         }
         catch (const GeometryJobQueueFull&) {
@@ -538,7 +582,13 @@ bool DocumentRecomputeCoordinator::poll(const DocumentRecomputeId id)
     // Owner-thread hop goes through DocumentCollaborationService so this
     // translation unit never includes Document.h / DocumentExecutionLane.h.
     return _service.runOnOwnerThread([this, id] {
-    std::lock_guard operationLock(_operationMutex);
+    const auto commitLock = _service.lockCommitMutex();
+    // commitRecomputeEdit() locks the document graph mutex for the commit
+    // notification barrier. An eager commit then calls Document::recompute(),
+    // which re-enters submit() and locks _operationMutex. Holding this mutex
+    // across the commit inverts that order. OperationAdmission stays active
+    // so a commit observer still fails fast.
+    std::unique_lock operationLock(_operationMutex);
     OperationAdmission operationAdmission(_operationActive);
     std::vector<std::pair<std::string, std::optional<PreparedEditExecutionId>>> active;
     std::vector<PreparedEditExecutionId> forwardedCancels;
@@ -746,20 +796,30 @@ bool DocumentRecomputeCoordinator::poll(const DocumentRecomputeId id)
             sessionId = job.sessionId;
         }
         DocumentCommitResult commit;
-        try {
-            commit = _service.commitRecomputeEdit(sessionId, *terminal->preparedEdit);
-        }
-        catch (const Base::Exception& error) {
-            commit.status = DocumentCommitStatus::ApplyFailed;
-            commit.message = std::string("recompute commit failed: ") + error.what();
-        }
-        catch (const std::exception& error) {
-            commit.status = DocumentCommitStatus::ApplyFailed;
-            commit.message = std::string("recompute commit failed: ") + error.what();
-        }
-        catch (...) {
-            commit.status = DocumentCommitStatus::ApplyFailed;
-            commit.message = "recompute commit failed with unknown exception";
+        {
+            operationLock.unlock();
+            struct RelockOperation {
+                std::unique_lock<std::recursive_mutex>& lock;
+                ~RelockOperation()
+                {
+                    lock.lock();
+                }
+            } relock {operationLock};
+            try {
+                commit = _service.commitRecomputeEdit(sessionId, *terminal->preparedEdit);
+            }
+            catch (const Base::Exception& error) {
+                commit.status = DocumentCommitStatus::ApplyFailed;
+                commit.message = std::string("recompute commit failed: ") + error.what();
+            }
+            catch (const std::exception& error) {
+                commit.status = DocumentCommitStatus::ApplyFailed;
+                commit.message = std::string("recompute commit failed: ") + error.what();
+            }
+            catch (...) {
+                commit.status = DocumentCommitStatus::ApplyFailed;
+                commit.message = "recompute commit failed with unknown exception";
+            }
         }
         if (commit.status == DocumentCommitStatus::Busy
             && commit.presentationAdmissionDeferred) {
@@ -881,6 +941,7 @@ bool DocumentRecomputeCoordinator::cancel(const DocumentRecomputeId id, std::str
     if (!onOwner) {
         return true;
     }
+    const auto commitLock = _service.lockCommitMutex();
     std::lock_guard operationLock(_operationMutex);
     OperationAdmission operationAdmission(_operationActive);
     for (const auto executionId : executions) {

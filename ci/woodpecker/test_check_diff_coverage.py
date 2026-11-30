@@ -1,0 +1,596 @@
+#!/usr/bin/env python3
+"""Black-box tests for the diff-line coverage gate."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+_SCRIPT = Path(__file__).with_name("check-diff-coverage.py")
+_spec = importlib.util.spec_from_file_location("check_diff_coverage", _SCRIPT)
+assert _spec is not None and _spec.loader is not None
+gate = importlib.util.module_from_spec(_spec)
+sys.modules["check_diff_coverage"] = gate
+_spec.loader.exec_module(gate)
+
+
+DIFF = """diff --git a/src/App/Widget.cpp b/src/App/Widget.cpp
+index 111..222 100644
+--- a/src/App/Widget.cpp
++++ b/src/App/Widget.cpp
+@@ -10,0 +11,3 @@
++int branch(int value) {
++  if (value > 0)
++    return value;
++}
+diff --git a/notes.md b/notes.md
+index 111..222 100644
+--- a/notes.md
++++ b/notes.md
+@@ -1,0 +2 @@
++ignore me
+diff --git a/src/3rdParty/vendor.cpp b/src/3rdParty/vendor.cpp
+index 111..222 100644
+--- a/src/3rdParty/vendor.cpp
++++ b/src/3rdParty/vendor.cpp
+@@ -1,0 +1 @@
++int vendor() { return 1; }
+"""
+
+
+class DiffAndThresholdTests(unittest.TestCase):
+    def test_parse_keeps_added_code_lines_only(self):
+        changed = gate.parse_added_lines(DIFF)
+        self.assertEqual(changed["src/App/Widget.cpp"], {11, 12, 13, 14})
+        self.assertIn("notes.md", changed)
+        self.assertNotIn("deleted.cpp", changed)
+
+    def test_binary_and_devnull_diffs_are_ignored(self):
+        text = (
+            "diff --git a/blob.bin b/blob.bin\n"
+            "Binary files a/blob.bin and b/blob.bin differ\n"
+            "diff --git a/old.cpp b/old.cpp\n"
+            "--- a/old.cpp\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-int gone() { return 0; }\n"
+        )
+        self.assertEqual(gate.parse_added_lines(text), {})
+
+    def test_measured_sources_skip_docs_and_third_party(self):
+        selected = gate.measured_sources(gate.parse_added_lines(DIFF))
+        self.assertEqual(set(selected), {"src/App/Widget.cpp"})
+
+    def test_threshold_accepts_exact_85_percent(self):
+        self.assertTrue(gate.meets(17, 20, 85))
+        self.assertFalse(gate.meets(16, 20, 85))
+        self.assertTrue(gate.meets(0, 0, 85))
+        with self.assertRaises(ValueError):
+            gate.meets(-1, 1, 85)
+
+    def test_removed_lines_do_not_advance_the_new_cursor(self):
+        text = (
+            "diff --git a/src/App/Widget.cpp b/src/App/Widget.cpp\n"
+            "--- a/src/App/Widget.cpp\n"
+            "+++ b/src/App/Widget.cpp\n"
+            "@@ -4,2 +4,2 @@\n"
+            " context\n"
+            "-old\n"
+            "+new\n"
+        )
+        self.assertEqual(gate.parse_added_lines(text)["src/App/Widget.cpp"], {5})
+
+
+class LoaderTests(unittest.TestCase):
+    def test_gcov_merges_duplicate_lines_and_branch_counts(self):
+        payload = {
+            "files": [{
+                "file": "/repo/src/App/Widget.cpp",
+                "lines": [
+                    {"line_number": 0, "count": 4, "branches": []},
+                    {"line_number": 12, "count": 1, "branches": [{"count": 1}, {"count": 0}]},
+                    {"line_number": 12, "count": 3, "branches": [{"count": 0}, {"count": 2}]},
+                ],
+            }]
+        }
+        loaded = gate.load_gcov_json(payload, known={"src/App/Widget.cpp"})
+        line = loaded["src/App/Widget.cpp"][12]
+        self.assertEqual(line.count, 3)
+        self.assertEqual(line.branches, [1, 2])
+
+    def test_gcov_appends_mismatched_branch_vectors(self):
+        payload = {
+            "files": [{
+                "file": "src/App/Widget.cpp",
+                "lines": [
+                    {"line_number": 12, "count": 1, "branches": [{"count": 1}]},
+                    {"line_number": 12, "count": 1, "branches": [{"count": 1}, {"count": 0}]},
+                ],
+            }]
+        }
+        line = gate.load_gcov_json(payload)["src/App/Widget.cpp"][12]
+        self.assertEqual(line.branches, [1, 1, 0])
+
+    def test_llvm_segments_and_branch_pairs(self):
+        payload = {
+            "data": [{
+                "files": [{
+                    "filename": "src/App/Widget.cpp",
+                    "segments": [
+                        [12, 1, 2, True, True, False],
+                        [12, 8, 0, True, True, False],
+                        [13, 1, 0, False, True, False],
+                    ],
+                    "branches": [
+                        [12, 4, 12, 8, 2, 0],
+                        {"line": 13, "count": 1},
+                        ["bad"],
+                    ],
+                }]
+            }]
+        }
+        loaded = gate.load_llvm_cov_json(payload, known={"src/App/Widget.cpp"})
+        self.assertEqual(loaded["src/App/Widget.cpp"][12].count, 2)
+        self.assertEqual(loaded["src/App/Widget.cpp"][12].branches, [2, 0])
+        self.assertEqual(loaded["src/App/Widget.cpp"][13].branches, [1])
+
+    def test_llvm_accepts_a_flat_file_list(self):
+        payload = {"files": [{"filename": "src/App/Widget.cpp", "segments": [[11, 1, 1, True]]}]}
+        loaded = gate.load_llvm_cov_json(payload)
+        self.assertEqual(loaded["src/App/Widget.cpp"][11].count, 1)
+
+    def test_coverage_py_records_taken_and_missing_branches(self):
+        payload = {
+            "files": {
+                "src/pkg/widget.py": {
+                    "executed_lines": [2],
+                    "missing_lines": [4],
+                    "executed_branches": [[2, 3]],
+                    "missing_branches": [[2, 4]],
+                }
+            }
+        }
+        loaded = gate.load_coverage_py_json(payload)
+        line = loaded["src/pkg/widget.py"][2]
+        self.assertEqual(line.count, 1)
+        self.assertEqual(line.branches, [1, 0])
+        self.assertEqual(loaded["src/pkg/widget.py"][4].count, 0)
+
+
+class EvaluateTests(unittest.TestCase):
+    def test_fail_closed_on_unmeasured_code_and_ignore_comments(self):
+        changed = {"src/App/Widget.cpp": {1, 2, 3}}
+        sources = {"src/App/Widget.cpp": ["// comment", "", "int live() { return 1; }"]}
+        report = gate.evaluate(changed, {}, sources, 85)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.line_total, 1)
+        self.assertIn("src/App/Widget.cpp:3 unmeasured line", report.missing)
+
+    def test_measured_file_ignores_lines_the_compiler_did_not_emit(self):
+        changed = {"src/App/Widget.cpp": {11, 12}}
+        coverage = {
+            "src/App/Widget.cpp": {
+                12: gate.LineCov(count=1, branches=[1, 1]),
+            }
+        }
+        report = gate.evaluate(changed, coverage, {}, 85)
+        self.assertTrue(report.ok)
+        self.assertEqual((report.line_covered, report.line_total), (1, 1))
+        self.assertEqual((report.branch_covered, report.branch_total), (2, 2))
+
+    def test_partial_branch_coverage_fails_and_truncates_the_report(self):
+        changed = {"src/App/Widget.cpp": set(range(1, 50))}
+        coverage = {
+            "src/App/Widget.cpp": {
+                number: gate.LineCov(count=0, branches=[1, 0]) for number in range(1, 50)
+            }
+        }
+        report = gate.evaluate(changed, coverage, {}, 85)
+        self.assertFalse(report.ok)
+        text = gate.format_report(report, 85)
+        self.assertIn("FAIL", text)
+        self.assertIn("more", text)
+
+    def test_empty_change_passes(self):
+        report = gate.evaluate({}, {}, {}, 85)
+        self.assertTrue(report.ok)
+        self.assertIn("n/a", gate.format_report(report))
+
+
+class NinjaAndCompileTests(unittest.TestCase):
+    def test_ninja_expansion_rewrites_objects_and_output(self):
+        text = """
+rule CXX
+  command = ccache /usr/bin/g++ $DEFINES $FLAGS -MF $DEP_FILE -o $out -c $in
+rule LINK
+  command = /usr/bin/g++ -shared -o $TARGET_FILE $in $LINK_LIBRARIES && $POST_BUILD
+build src/App/Widget.cpp.o: CXX src/App/Widget.cpp
+  DEFINES = -DNAME=\\"widget\\"
+  FLAGS = -std=c++23
+  DEP_FILE = src/App/Widget.cpp.o.d
+build lib/libwidget.so: LINK src/App/Widget.cpp.o
+  TARGET_FILE = lib/libwidget.so
+  LINK_LIBRARIES = -lm
+  POST_BUILD = :
+"""
+        rules, edges = gate.parse_ninja(text)
+        compile = edges["src/App/Widget.cpp.o"]
+        command = gate.coverage_link_command(compile, rules, {}, compile.output)
+        argv = gate.compile_with_coverage(command, Path("/tmp/cov/Widget.cpp.o"))
+        self.assertIn("--coverage", argv)
+        self.assertEqual(argv[argv.index("-o") + 1], "/tmp/cov/Widget.cpp.o")
+        self.assertEqual(argv[argv.index("-MF") + 1], "/tmp/cov/Widget.cpp.o.d")
+        linked = gate.coverage_link_command(
+            edges["lib/libwidget.so"],
+            rules,
+            {"src/App/Widget.cpp.o": "/tmp/cov/Widget.cpp.o"},
+            "/tmp/cov/libwidget.so",
+        )
+        self.assertIn("/tmp/cov/libwidget.so", linked)
+        self.assertIn("/tmp/cov/Widget.cpp.o", linked)
+        self.assertNotIn("src/App/Widget.cpp.o", linked)
+        spaced = (
+            "rule CXX\n"
+            "  command = ${LAUNCHER}/usr/bin/g++ -c -o $out $in\n"
+            "build src/App/Widget.cpp.o: CXX src/App/Widget.cpp\n"
+            "  LAUNCHER = ccache \n"
+        )
+        rules, edges = gate.parse_ninja(spaced)
+        command = gate.coverage_link_command(edges["src/App/Widget.cpp.o"], rules, {}, "src/App/Widget.cpp.o")
+        self.assertTrue(command.startswith("ccache /usr/bin/g++"), command)
+        linked = gate.with_coverage_link(": && /usr/bin/g++ -shared -o liba.so a.o && :")
+        self.assertIn("/usr/bin/g++ --coverage -shared -o liba.so a.o && :", linked)
+
+    def test_unclosed_ninja_variable_is_rejected(self):
+        with self.assertRaises(ValueError):
+            gate._expand_ninja("${UNCLOSED", {})
+
+    def test_compile_command_rejects_an_unknown_compiler_and_a_missing_output(self):
+        with self.assertRaises(ValueError):
+            gate.compile_with_coverage("/usr/bin/python3 -c pass", Path("out.o"))
+        with self.assertRaises(ValueError):
+            gate.compile_with_coverage("", Path("out.o"))
+        with self.assertRaises(ValueError):
+            gate.compile_with_coverage("g++ -c file.cpp", Path("out.o"))
+        argv = gate.compile_with_coverage("clang++ -c file.cpp -o out.o", Path("/tmp/out.o"))
+        self.assertIn("--coverage", argv)
+        self.assertNotIn("-fprofile-update=atomic", argv)
+        with self.assertRaises(ValueError):
+            gate.coverage_link_command(gate.NinjaEdge("a.o", "MISSING", [], {}), {}, {}, "out")
+
+    def test_instrumentation_targets_include_the_matching_test_tu(self):
+        wanted = gate.instrumentation_targets({
+            "src/App/Widget.cpp",
+            "src/Base/Writer.h",
+        })
+        self.assertIn("src/App/Widget.cpp", wanted)
+        self.assertIn("src/Base/Writer.cpp", wanted)
+        self.assertNotIn("tests/src/Base/Writer.cpp", wanted)
+
+    def test_link_filter_keeps_real_linker_rules_only(self):
+        edges = {
+            "lib/libwidget.so": gate.NinjaEdge("lib/libwidget.so", "LINK", ["src/App/Widget.cpp.o"], {}),
+            "src/App/Widget.cpp.o": gate.NinjaEdge("src/App/Widget.cpp.o", "CXX", ["src/App/Widget.cpp"], {}),
+            "phony": gate.NinjaEdge("phony", "PHONY", ["src/App/Widget.cpp.o"], {}),
+        }
+        rules = {"LINK": "g++ -shared -o $TARGET_FILE $in", "CXX": "g++ -c -o $out $in", "PHONY": ":"}
+        found = gate._link_edges_for_objects(edges, rules, {"src/App/Widget.cpp.o"})
+        self.assertEqual([edge.output for edge in found], ["lib/libwidget.so"])
+
+
+class CliTests(unittest.TestCase):
+    def test_diff_file_cli_fails_below_threshold(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            diff = tmp / "change.diff"
+            diff.write_text(DIFF, encoding="utf-8")
+            gcov = tmp / "gcov.json"
+            gcov.write_text(json.dumps({
+                "files": [{
+                    "file": "src/App/Widget.cpp",
+                    "lines": [
+                        {"line_number": 11, "count": 1, "branches": []},
+                        {"line_number": 12, "count": 1, "branches": [{"count": 1}, {"count": 0}]},
+                        {"line_number": 13, "count": 0, "branches": []},
+                    ],
+                }]
+            }), encoding="utf-8")
+            status = gate.main(["--diff-file", str(diff), "--gcov-json", str(gcov), "--threshold", "85"])
+            self.assertEqual(status, 1)
+            passing = tmp / "pass.json"
+            passing.write_text(json.dumps({
+                "files": [{
+                    "file": "src/App/Widget.cpp",
+                    "lines": [
+                        {"line_number": 11, "count": 1, "branches": []},
+                        {"line_number": 12, "count": 1, "branches": [{"count": 1}, {"count": 1}]},
+                        {"line_number": 13, "count": 1, "branches": []},
+                    ],
+                }]
+            }), encoding="utf-8")
+            self.assertEqual(gate.main(["--diff-file", str(diff), "--gcov-json", str(passing)]), 0)
+            llvm = tmp / "llvm.json"
+            llvm.write_text(json.dumps({
+                "files": [{
+                    "filename": "src/App/Widget.cpp",
+                    "segments": [
+                        [11, 1, 1, True],
+                        [12, 1, 1, True],
+                        [13, 1, 1, True],
+                    ],
+                    "branches": [[12, 1, 12, 8, 1, 1]],
+                }]
+            }), encoding="utf-8")
+            self.assertEqual(gate.main(["--diff-file", str(diff), "--llvm-json", str(llvm)]), 0)
+
+    def test_diff_file_requires_a_coverage_input(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            diff = Path(tmp_name) / "change.diff"
+            diff.write_text(DIFF, encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                gate.main(["--diff-file", str(diff)])
+
+    def test_cli_requires_a_mode(self):
+        with self.assertRaises(SystemExit):
+            gate.main([])
+
+    def test_gzip_loader_reads_gcov_payloads(self):
+        import gzip
+        with tempfile.TemporaryDirectory() as tmp_name:
+            path = Path(tmp_name) / "data.gcov.json.gz"
+            path.write_bytes(gzip.compress(b'{"files":[{"file":"src/App/Widget.cpp","lines":[{"line_number":11,"count":1,"branches":[]}]}]}'))
+            loaded = gate.load_gcov_json(gate.load_json_path(path), known={"src/App/Widget.cpp"})
+            self.assertEqual(loaded["src/App/Widget.cpp"][11].count, 1)
+            with self.assertRaises(ValueError):
+                raw = Path(tmp_name) / "bad.json"
+                raw.write_text("[1]", encoding="utf-8")
+                gate.load_json_path(raw)
+
+
+class ToolSmokeTests(unittest.TestCase):
+    def test_smoke_tools_when_the_compilers_are_installed(self):
+        needed = ("g++", "gcov", "clang++", "llvm-cov")
+        if any(shutil.which(name) is None for name in needed):
+            self.skipTest("gcov/llvm-cov toolchain is not installed")
+        try:
+            import coverage  # noqa: F401
+        except ImportError:
+            self.skipTest("coverage.py is not installed")
+        gate.smoke_tools()
+        self.assertEqual(gate.main(["--smoke-tools"]), 0)
+
+    def test_cpp_coverage_on_a_tiny_ninja_build(self):
+        if shutil.which("g++") is None or shutil.which("gcov") is None:
+            self.skipTest("g++/gcov are not installed")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            source = root / "src" / "App" / "Widget.cpp"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "int branch(int value) {\n"
+                "  if (value > 0)\n"
+                "    return 1;\n"
+                "  return 0;\n"
+                "}\n"
+                "int main(int, char**) {\n"
+                "  return branch(1) == 1 && branch(-1) == 0 ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            build = root / "build"
+            build.mkdir()
+            (build / "build.ninja").write_text(
+                "rule CXX\n"
+                "  command = g++ $FLAGS -o $out -c $in\n"
+                "rule LINKSO\n"
+                "  command = g++ -shared -o $TARGET_FILE $in\n"
+                "rule LINKEXE\n"
+                "  command = g++ -o $TARGET_FILE $in\n"
+                f"build src/App/Widget.cpp.o: CXX {source}\n"
+                "  FLAGS = -std=c++17 -fPIC\n"
+                "build lib/libFreeCADApp.so: LINKSO src/App/Widget.cpp.o\n"
+                "build tests/App_tests_run: LINKEXE src/App/Widget.cpp.o\n",
+                encoding="utf-8",
+            )
+            rules, edges = gate.load_ninja_build(build)
+            self.assertIn("CXX", rules)
+            self.assertIn("src/App/Widget.cpp.o", edges)
+            covered = gate.run_cpp_coverage(root, build, {"src/App/Widget.cpp"}, jobs=0)
+            line = covered["src/App/Widget.cpp"][2]
+            self.assertGreater(line.count, 0)
+            self.assertGreaterEqual(len(line.branches), 2)
+            self.assertTrue(all(count > 0 for count in line.branches))
+            with self.assertRaises(RuntimeError):
+                gate.run_cpp_coverage(root, build, {"src/App/Missing.cpp"}, jobs=1)
+            included = build / "CMakeFiles"
+            included.mkdir()
+            (included / "rules.ninja").write_text("rule EXTRA\n  command = echo extra\n", encoding="utf-8")
+            (build / "build.ninja").write_text(
+                (build / "build.ninja").read_text(encoding="utf-8") + "include CMakeFiles/rules.ninja\n",
+                encoding="utf-8",
+            )
+            rules, _edges = gate.load_ninja_build(build)
+        self.assertEqual(rules["EXTRA"], "echo extra")
+
+    def test_binaries_to_run_prefers_the_original_test_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            build = root / "build"
+            lib = root / "lib"
+            (build / "tests").mkdir(parents=True)
+            lib.mkdir()
+            original = build / "tests" / "App_tests_run"
+            original.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            original.chmod(0o755)
+            private = lib / "App_tests_run"
+            private.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            private.chmod(0o755)
+            (lib / "libFreeCADApp.so").write_text("so", encoding="utf-8")
+            self.assertEqual(
+                gate.binaries_to_run(build, lib, ["lib/libFreeCADApp.so"]),
+                [original],
+            )
+            original.unlink()
+            self.assertEqual(gate.binaries_to_run(build, lib, ["lib/libFreeCADApp.so"]), [private])
+
+    def test_python_coverage_runs_the_sibling_test(self):
+        try:
+            import coverage  # noqa: F401
+            import pytest  # noqa: F401
+        except ImportError:
+            self.skipTest("coverage.py or pytest is not installed")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            package = root / "pkg"
+            package.mkdir()
+            (package / "widget.py").write_text(
+                "def branch(value):\n"
+                "    if value:\n"
+                "        return 1\n"
+                "    return 0\n",
+                encoding="utf-8",
+            )
+            (package / "test_widget.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).parent))\n"
+                "import widget\n"
+                "def test_both():\n"
+                "    assert widget.branch(True) == 1\n"
+                "    assert widget.branch(False) == 0\n",
+                encoding="utf-8",
+            )
+            covered = gate.run_python_coverage(root, {"pkg/widget.py"}, root / "out" / "coverage.json")
+            self.assertGreater(covered["pkg/widget.py"][2].count, 0)
+            self.assertGreaterEqual(len(covered["pkg/widget.py"][2].branches), 2)
+            self.assertTrue(all(count > 0 for count in covered["pkg/widget.py"][2].branches))
+
+    def test_enforce_python_only_change_and_non_code_change(self):
+        try:
+            import coverage  # noqa: F401
+            import pytest  # noqa: F401
+        except ImportError:
+            self.skipTest("coverage.py or pytest is not installed")
+        old = os.environ.pop("CI_COMMIT_TARGET_BRANCH", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp_name:
+                root = Path(tmp_name)
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+                subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+                (root / "README.md").write_text("base\n", encoding="utf-8")
+                subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+                (root / "README.md").write_text("base\nmore\n", encoding="utf-8")
+                subprocess.run(["git", "add", "README.md"], cwd=root, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "docs"], cwd=root, check=True)
+                self.assertEqual(gate.enforce(root, root / "build" / "debug", 85, 1), 0)
+
+            with tempfile.TemporaryDirectory() as tmp_name:
+                root = Path(tmp_name)
+                subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+                subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+                subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+                package = root / "pkg"
+                package.mkdir()
+                (package / "widget.py").write_text("def branch(value):\n    return 1\n", encoding="utf-8")
+                subprocess.run(["git", "add", "pkg/widget.py"], cwd=root, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+                (package / "widget.py").write_text(
+                    "def branch(value):\n"
+                    "    if value:\n"
+                    "        return 1\n"
+                    "    return 0\n",
+                    encoding="utf-8",
+                )
+                (package / "test_widget.py").write_text(
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, str(Path(__file__).parent))\n"
+                    "import widget\n"
+                    "def test_one():\n"
+                    "    assert widget.branch(True) == 1\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "pkg"], cwd=root, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "partial"], cwd=root, check=True)
+                self.assertEqual(gate.enforce(root, root / "build" / "debug", 85, 1), 1)
+                (package / "test_widget.py").write_text(
+                    "import sys\n"
+                    "from pathlib import Path\n"
+                    "sys.path.insert(0, str(Path(__file__).parent))\n"
+                    "import widget\n"
+                    "def test_both():\n"
+                    "    assert widget.branch(True) == 1\n"
+                    "    assert widget.branch(False) == 0\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "pkg/test_widget.py"], cwd=root, check=True)
+                subprocess.run(["git", "commit", "-q", "--amend", "-m", "full"], cwd=root, check=True)
+                self.assertEqual(gate.enforce(root, root / "build" / "debug", 85, 1), 0)
+        finally:
+            if old is not None:
+                os.environ["CI_COMMIT_TARGET_BRANCH"] = old
+
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            (root / "src").mkdir()
+            (root / "src" / "widget.py").write_text("def branch(value):\n    return 1 if value else 0\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/widget.py"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+            (root / "src" / "widget.py").write_text(
+                "def branch(value):\n    if value:\n        return 1\n    return 0\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "add", "src/widget.py"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "change"], cwd=root, check=True)
+            env = dict(os.environ)
+            env.pop("CI_COMMIT_TARGET_BRANCH", None)
+            old = os.environ.get("CI_COMMIT_TARGET_BRANCH")
+            os.environ.pop("CI_COMMIT_TARGET_BRANCH", None)
+            try:
+                base = gate.detect_git_base(root)
+                self.assertEqual(base, "HEAD~1")
+                changed = gate.measured_sources(gate.parse_added_lines(gate.git_diff(root, base)))
+            finally:
+                if old is not None:
+                    os.environ["CI_COMMIT_TARGET_BRANCH"] = old
+            self.assertIn("src/widget.py", changed)
+            with self.assertRaises(RuntimeError):
+                gate.git_diff(root, "does-not-exist")
+            self.assertEqual(gate._logical_lines("cmd $\nrest"), ["cmd rest"])
+            self.assertEqual(gate._logical_lines("tail $"), ["tail "])
+            self.assertEqual(gate._expand_ninja("$$HOME", {}), "$HOME")
+            self.assertEqual(
+                gate.parse_added_lines(
+                    "diff --git a/src/App/Widget.cpp b/src/App/Widget.cpp\n"
+                    "--- a/src/App/Widget.cpp\n"
+                    "+++ src/App/Widget.cpp\n"
+                    "@@ -1,0 +1,1 @@\n"
+                    "+int added() { return 1; }\n"
+                    "\\ No newline at end of file\n"
+                ),
+                {"src/App/Widget.cpp": {1}},
+            )
+            self.assertEqual(gate._read_sources(root, {"missing.cpp": {1}}), {})
+            os.environ["CI_COMMIT_TARGET_BRANCH"] = "missing-base"
+            try:
+                self.assertEqual(gate.detect_git_base(root), "HEAD~1")
+            finally:
+                os.environ.pop("CI_COMMIT_TARGET_BRANCH", None)
+                if old is not None:
+                    os.environ["CI_COMMIT_TARGET_BRANCH"] = old
+
+
+if __name__ == "__main__":
+    unittest.main()

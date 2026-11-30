@@ -1,4 +1,1 @@
-# Pre-existing Boost.Iostreams destruction-order vptr check in Base::StringWriter
-# (Writer::~Writer flushes filtering_stream backed by StringWriter::ss after ~StringWriter).
-# Keep narrow so all new UB in FreeCAD code fails immediately with halt_on_error=1.
-vptr:boost/iostreams/flush.hpp
+# UBSan suppressions (empty: all FreeCAD core tests pass UBSan with zero suppressions).

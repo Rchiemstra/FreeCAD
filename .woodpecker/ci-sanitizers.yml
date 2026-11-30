@@ -2,8 +2,8 @@
 # FreeCAD Woodpecker CI — ASan + UBSan + LSan Quality Gate
 # =============================================================================
 # Separate workflow so Woodpecker schedules it concurrently on a second worker
-# (e.g. Dell B5YWJN3 / B6G9WM3) alongside ci.yml, and reports its own required
-# commit status check (`ci/woodpecker/pull_request/ci-sanitizers`).
+# alongside ci.yml, and reports its own required commit status check
+# (`ci/woodpecker/pull_request/ci-sanitizers`).
 #
 # Uses build/asan-ubsan (separate from build/debug) and cleans it on exit while
 # keeping compiled objects in the shared freecad-ci-ccache volume.

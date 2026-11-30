@@ -151,6 +151,7 @@ public:
     // Document lifetime guarantee and must not retain the reference across
     // closeDocument(); operational facade methods below are internally pinned.
     [[nodiscard]] Document& document() const noexcept;
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> lockCommitMutex() const;
 
     /**
      * Run \p fn on the document execution-lane owner thread when a lane exists.

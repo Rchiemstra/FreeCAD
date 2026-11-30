@@ -66,6 +66,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "freecad-perf-responsiveness",
             "freecad-resource-leaks",
             "freecad-backward-compat",
+            "freecad-diff-coverage",
         )
         for name in required_steps:
             self.assertIn(name, all_steps, f"missing quality gate step {name}")
@@ -95,6 +96,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "freecad-perf-responsiveness",
             "freecad-resource-leaks",
             "freecad-backward-compat",
+            "freecad-diff-coverage",
         ):
             self.assertEqual(steps[gate]["depends_on"], ["freecad-debug-build"], gate)
         # Live GUI shards must run side-by-side at the same level.
