@@ -29,6 +29,7 @@ if [ -d /usr/lib/llvm-18/bin ]; then
   PATH="/usr/lib/llvm-18/bin:$PATH"
   export PATH
 fi
+target="${CI_COMMIT_TARGET_BRANCH:-}"
 if [ -n "$target" ]; then
   git fetch origin "$target" --depth=200 >/dev/null 2>&1 || true
 fi
