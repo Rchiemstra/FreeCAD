@@ -7,7 +7,8 @@ set -e
 # cleanly in that case (exit 0). Do not skip when the binary exists -- real
 # test failures must still go red. freecad-mcp-load-preflight and live-gui have
 # no such skip, so a green build without the binary still fails the pipeline.
-FC="$CI_WORKSPACE/build/debug/bin/FreeCADCmd"
+build_dir="${FREECAD_BUILD_DIR:-build/debug}"
+FC="${FREECAD_CMD:-$CI_WORKSPACE/$build_dir/bin/FreeCADCmd}"
 if [ ! -x "$FC" ]; then
 	echo "[freecad-mcp-freecad-tests] MARKER=$MARKER CORE_SHARD=${CORE_SHARD:-}: FreeCADCmd not found at $FC" >&2
 	echo "[freecad-mcp-freecad-tests] images-ready/debug-build did not run; skipping this step (not a test failure)" >&2
@@ -63,7 +64,7 @@ if [ -n "${CORE_SHARD:-}" ]; then
 	echo "[freecad-mcp-freecad-tests] CORE_SHARD=$CORE_SHARD PYTEST_ADDOPTS has $(echo "$paths" | wc -w) path(s)"
 fi
 
-export LD_LIBRARY_PATH="$CI_WORKSPACE/build/debug/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$CI_WORKSPACE/$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 set +e
 "$FC" ci/run_freecad_tests.py < /dev/null

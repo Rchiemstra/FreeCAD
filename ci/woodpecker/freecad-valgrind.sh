@@ -26,7 +26,9 @@ if ! command -v valgrind >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; th
 fi
 
 reports=$(mktemp -d "/tmp/fc-valgrind-$tool.XXXXXX")
-build_dir="${FREECAD_VALGRIND_BUILD_DIR:-build/debug}"
+# Not build/debug. This pipeline shares one workspace with the debug, ASan,
+# and TSan builds, and Memcheck and Helgrind run at the same time.
+build_dir="${FREECAD_VALGRIND_BUILD_DIR:-build/valgrind-$tool}"
 jobs="${FREECAD_BUILD_JOBS:-$(nproc)}"
 cleanup() {
   rc=$?
@@ -230,7 +232,10 @@ echo "== [memcheck] Python integration, GUI, and MCP tests that launch FreeCAD =
 wrap_binary FreeCADCmd
 wrap_binary FreeCAD
 export CI_WORKSPACE="$repo_root"
+export FREECAD_BUILD_DIR="$build_dir"
 export FREECAD_CMD="$repo_root/$build_dir/bin/FreeCADCmd"
+export FREECAD_MCP_ISOLATED_FREECAD="$repo_root/$build_dir/bin/FreeCAD"
+export LD_LIBRARY_PATH="$repo_root/$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export FREECAD_INTEGRATION_JOBS="${FREECAD_INTEGRATION_JOBS:-2}"
 sh "$script_dir/freecad-integration-tests.sh"
 export FREECAD_GUI_TEST_JOBS="${FREECAD_GUI_TEST_JOBS:-2}"

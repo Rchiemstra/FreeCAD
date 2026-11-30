@@ -29,7 +29,7 @@ echo "== e2e log: $log =="
   set +e
   env QT_QPA_PLATFORM="$QT_QPA_PLATFORM" \
     xvfb-run -a -s "-screen 0 1024x768x24" \
-    python3 .github/scripts/run_gui_tests.py build/debug 2>&1
+    python3 .github/scripts/run_gui_tests.py "${FREECAD_BUILD_DIR:-build/debug}" 2>&1
   printf '%s\n' "$?" >"$rc_file"
 ) | tee "$log"
 

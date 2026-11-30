@@ -11,7 +11,8 @@ set -e
 # subset in an isolated temporary copy so multiple Woodpecker steps can execute
 # concurrently without colliding on results_live_gui.xml or editable-install
 # metadata.
-export FREECAD_MCP_ISOLATED_FREECAD="$CI_WORKSPACE/build/debug/bin/FreeCAD"
+build_dir="${FREECAD_BUILD_DIR:-build/debug}"
+export FREECAD_MCP_ISOLATED_FREECAD="${FREECAD_MCP_ISOLATED_FREECAD:-$CI_WORKSPACE/$build_dir/bin/FreeCAD}"
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 
 # The live-GUI harness attaches gdb to a FreeCAD that stops answering (the
