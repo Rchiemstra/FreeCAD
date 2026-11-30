@@ -281,24 +281,55 @@ DocumentRecomputeId DocumentRecomputeCoordinator::reserveAdmissionId()
     return _nextId++;
 }
 
+std::optional<DocumentRecomputeId> DocumentRecomputeCoordinator::matchingActivePlan(
+    const DocumentRecomputeRequest& request,
+    const std::string& signature) const
+{
+    if (request.coalescingKey.empty()) {
+        return std::nullopt;
+    }
+    for (const auto& [id, job] : _jobs) {
+        if (job->coalescingKey != request.coalescingKey || jobTerminal(job->state)) {
+            continue;
+        }
+        if (job->signature != signature) {
+            throw std::invalid_argument(
+                "active recompute coalescing key names a different plan");
+        }
+        return id;
+    }
+    return std::nullopt;
+}
+
 DocumentRecomputeId DocumentRecomputeCoordinator::submit(
     DocumentRecomputeRequest request,
     const DocumentRecomputeId admissionId)
 {
-    // Validate and open the advisory edit session before locking
-    // _operationMutex: commit paths hold Document::collaborationCommitMutex()
-    // when calling Document::recompute() -> submit(), whereas beginEditSession()
-    // acquires collaborationCommitMutex(). Keeping beginEditSession() outside
-    // _operationMutex preserves a single global lock order.
+    // Validate before any session. Malformed plans throw from here and never
+    // touch the session map.
     const std::string signature = canonicalizeAndSign(request);
+    // Identical and conflicting active plans are decided before a session is
+    // opened. beginEditSession() takes collaborationCommitMutex(); commit
+    // paths already hold that mutex when they call submit() and then take
+    // _operationMutex. Opening the session inside _operationMutex would
+    // invert that order. The check is repeated after the session exists
+    // because another submission can win the key in between.
+    {
+        std::lock_guard operationLock(_operationMutex);
+        OperationAdmission operationAdmission(_operationActive);
+        std::lock_guard stateLock(_stateMutex);
+        if (const auto existing = matchingActivePlan(request, signature)) {
+            return *existing;
+        }
+    }
+
     std::string sessionId;
     if (!request.features.empty()) {
         sessionId = _service.beginEditSession("document-recompute").sessionId();
     }
-    // A coalesced or rejected submission must not leak the session opened
-    // above. Cancel only after _operationMutex is released: cancelEdit() takes
-    // collaborationCommitMutex(), and commit paths already hold that mutex
-    // when they call submit().
+    // A session opened above and then not adopted must leave the map, not
+    // remain as a cancelled record. Discard only after _operationMutex is
+    // released so this cannot run under the operation lock.
     bool sessionAdopted = false;
     struct AbandonUnadoptedSession {
         DocumentCollaborationService& service;
@@ -310,8 +341,7 @@ DocumentRecomputeId DocumentRecomputeCoordinator::submit(
                 return;
             }
             try {
-                static_cast<void>(service.cancelEdit(
-                    sessionId, "recompute submission did not adopt the edit session"));
+                static_cast<void>(service.discardUnadoptedEditSession(sessionId));
             }
             catch (...) {
             }
@@ -326,17 +356,8 @@ DocumentRecomputeId DocumentRecomputeCoordinator::submit(
 
         {
             std::lock_guard stateLock(_stateMutex);
-            if (!request.coalescingKey.empty()) {
-                for (const auto& [id, job] : _jobs) {
-                    if (job->coalescingKey != request.coalescingKey || jobTerminal(job->state)) {
-                        continue;
-                    }
-                    if (job->signature != signature) {
-                        throw std::invalid_argument(
-                            "active recompute coalescing key names a different plan");
-                    }
-                    return id;
-                }
+            if (const auto existing = matchingActivePlan(request, signature)) {
+                return *existing;
             }
 
             while (_jobs.size() >= MaxRetainedJobs) {

@@ -557,6 +557,39 @@ std::size_t DocumentCollaborationService::activeEditSessionCount() const
         }));
 }
 
+std::size_t DocumentCollaborationService::retainedEditSessionCount() const
+{
+    std::lock_guard lock(_sessionMutex);
+    return _sessions.size();
+}
+
+bool DocumentCollaborationService::discardUnadoptedEditSession(const std::string& sessionId)
+{
+    if (sessionId.empty()) {
+        return false;
+    }
+    // Pin the document for the erase. The session was never published, so
+    // this does not take collaborationCommitMutex and cannot invert the
+    // commit-mutex -> operation-mutex order used by submit().
+    auto lifecyclePin = pinDocumentAccess();
+    if (!lifecyclePin) {
+        return false;
+    }
+    {
+        // Same order as cancelAllForLifecycle: preparations, then sessions.
+        // The locks are not held together.
+        std::lock_guard preparations(_preparationMutex);
+        for (const auto& [executionId, pending] : _pendingDetachedPreparations) {
+            static_cast<void>(executionId);
+            if (pending.sessionId == sessionId) {
+                return false;
+            }
+        }
+    }
+    std::lock_guard sessions(_sessionMutex);
+    return _sessions.erase(sessionId) != 0;
+}
+
 bool DocumentCollaborationService::cancelEdit(const std::string& sessionId, std::string reason)
 {
     auto lifecyclePin = pinDocumentAccess();

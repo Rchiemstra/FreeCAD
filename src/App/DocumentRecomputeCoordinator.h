@@ -151,6 +151,10 @@ private:
 
     struct Job;
 
+    // Caller holds _stateMutex. Throws when the key names a different active plan.
+    [[nodiscard]] std::optional<DocumentRecomputeId> matchingActivePlan(
+        const DocumentRecomputeRequest& request,
+        const std::string& signature) const;
     void scheduleReady(DocumentRecomputeId id);
     void finalizeIfTerminal(DocumentRecomputeId id);
     [[nodiscard]] std::optional<DocumentRecomputeSnapshot> statusLocked(

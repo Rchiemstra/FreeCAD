@@ -165,9 +165,14 @@ public:
         const std::string& sessionId) const;
     [[nodiscard]] bool cancelEdit(const std::string& sessionId,
                                   std::string reason = "cancelled by caller");
-    // Sessions opened for a submission that is coalesced or rejected are cancelled.
-    // Active count must not grow across those outcomes.
+    // A submission that is coalesced or rejected must not leave a session behind.
+    // Active count ignores cancelled records; retained count is every session
+    // still stored, including cancelled ones.
     [[nodiscard]] std::size_t activeEditSessionCount() const;
+    [[nodiscard]] std::size_t retainedEditSessionCount() const;
+    // Erase a session that was opened for a submission and then not adopted.
+    // Returns false when the session is unknown or already has a preparation.
+    [[nodiscard]] bool discardUnadoptedEditSession(const std::string& sessionId);
 
     [[nodiscard]] CollaborationEditSnapshot captureSemanticRevisions(
         std::vector<DocumentRevisionKey> keys) const;
