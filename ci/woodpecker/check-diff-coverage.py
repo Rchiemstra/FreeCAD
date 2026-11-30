@@ -707,15 +707,28 @@ def run_python_coverage(repo_root: Path, changed: set[str], output: Path) -> dic
         return {}
     sources = sorted({str(Path(name).parent) for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES})
     output.parent.mkdir(parents=True, exist_ok=True)
+    data_file = output.with_suffix(".coverage")
+    rc_path = output.with_suffix(".coveragerc")
+    rc_path.write_text(
+        "[run]\n"
+        "branch = True\n"
+        "parallel = True\n"
+        f"data_file = {data_file}\n"
+        "source =\n" + "".join(f"    {source}\n" for source in sources),
+        encoding="utf-8",
+    )
+    startup = output.parent / "sitecustomize.py"
+    startup.write_text("import coverage\ncoverage.process_startup()\n", encoding="utf-8")
     env = dict(os.environ)
-    env["COVERAGE_FILE"] = str(output.with_suffix(".coverage"))
+    env["COVERAGE_PROCESS_START"] = str(rc_path)
+    env["PYTHONPATH"] = str(output.parent) + os.pathsep + env.get("PYTHONPATH", "")
     _run([
-        sys.executable, "-m", "coverage", "run", "--branch",
-        "--source", ",".join(sources),
+        sys.executable, "-m", "coverage", "run", f"--rcfile={rc_path}",
         "-m", "pytest", "-q", *tests,
     ], cwd=repo_root, env=env)
+    _run([sys.executable, "-m", "coverage", "combine", f"--rcfile={rc_path}"], cwd=repo_root, env=env)
     _run([
-        sys.executable, "-m", "coverage", "json", "-o", str(output),
+        sys.executable, "-m", "coverage", "json", f"--rcfile={rc_path}", "-o", str(output),
     ], cwd=repo_root, env=env)
     return load_coverage_py_json(load_json_path(output), repo_root, changed)
 
