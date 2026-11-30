@@ -2,8 +2,8 @@
 # FreeCAD Woodpecker CI — ThreadSanitizer (TSan) & Concurrency Race Gate
 # =============================================================================
 # Separate workflow so Woodpecker schedules it concurrently on an additional
-# worker (e.g. Dell B6G9WM3 / B5YWJN3) alongside ci.yml and ci-sanitizers.yml,
-# reporting its own required commit status check (`ci/woodpecker/pull_request/ci-tsan`).
+# worker alongside ci.yml and ci-sanitizers.yml, reporting its own required
+# commit status check (`ci/woodpecker/pull_request/ci-tsan`).
 #
 # Builds core Base/App/Spreadsheet test targets under -fsanitize=thread and runs
 # repeated, shuffled concurrency/lane/snapshot/recompute suites.
