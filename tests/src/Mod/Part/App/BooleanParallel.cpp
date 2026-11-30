@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include <BOPAlgo_Options.hxx>
+#include <Standard_Version.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
@@ -18,8 +19,12 @@
 #include "Mod/Part/App/FCBRepAlgoAPI_Section.h"
 #include "Mod/Part/App/TopoShape.h"
 
-// Serial on every current OCCT. See BooleanParallel.h.
+// Same bound as Part::booleanRunParallel(). See BooleanParallel.h.
+#if OCC_VERSION_HEX >= 0x070900
 static constexpr bool ExpectBooleanParallel = false;
+#else
+static constexpr bool ExpectBooleanParallel = true;
+#endif
 
 namespace
 {
