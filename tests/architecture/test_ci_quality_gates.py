@@ -38,10 +38,14 @@ class WorkflowQualityGateTests(unittest.TestCase):
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
         base_when = self.load_workflow("ci.yml")["when"]
         for wf_name in (
+            "ci-build-address.yml",
+            "ci-build-ubsan.yml",
+            "ci-build-tsan.yml",
+            "ci-build-debug.yml",
             "ci-asan.yml",
             "ci-ubsan.yml",
             "ci-lsan.yml",
-            "ci-z-tsan.yml",
+            "ci-tsan.yml",
             "ci-valgrind-memcheck.yml",
             "ci-valgrind-helgrind.yml",
         ):
@@ -56,7 +60,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
         asan_steps = {s["name"]: s for s in self.load_workflow("ci-asan.yml")["steps"]}
         ubsan_steps = {s["name"]: s for s in self.load_workflow("ci-ubsan.yml")["steps"]}
         lsan_steps = {s["name"]: s for s in self.load_workflow("ci-lsan.yml")["steps"]}
-        tsan_steps = {s["name"]: s for s in self.load_workflow("ci-z-tsan.yml")["steps"]}
+        tsan_steps = {s["name"]: s for s in self.load_workflow("ci-tsan.yml")["steps"]}
         memcheck_steps = {s["name"]: s for s in self.load_workflow("ci-valgrind-memcheck.yml")["steps"]}
         helgrind_steps = {s["name"]: s for s in self.load_workflow("ci-valgrind-helgrind.yml")["steps"]}
         all_steps = {
@@ -128,61 +132,38 @@ class WorkflowQualityGateTests(unittest.TestCase):
             steps["freecad-mcp-live-gui-2"]["depends_on"],
         )
 
-    def test_asan_ubsan_and_lsan_are_independent_workflows(self):
+    def test_tests_depend_on_one_build_and_do_not_share_a_docker_volume(self):
         self.assertFalse((WOODPECKER / "ci-sanitizers.yml").exists())
-        script = (CI_SCRIPTS / "freecad-sanitizer-build-test.sh").read_text(encoding="utf-8")
-        self.assertNotIn("asan-ubsan", script)
-        self.assertIn('mode" = "asan"', script)
-        asan = self.load_workflow("ci-asan.yml")["steps"][0]
-        ubsan = self.load_workflow("ci-ubsan.yml")["steps"][0]
-        lsan = self.load_workflow("ci-lsan.yml")["steps"][0]
-        self.assertEqual(asan["depends_on"], [])
-        self.assertEqual(ubsan["depends_on"], [])
-        self.assertEqual(lsan["depends_on"], [])
-        self.assertEqual(asan["environment"]["SANITIZER_MODE"], "asan")
-        self.assertEqual(ubsan["environment"]["SANITIZER_MODE"], "ubsan")
-        self.assertEqual(lsan["environment"]["SANITIZER_MODE"], "lsan")
-        shared = "/woodpecker-cache/asan-build"
-        self.assertEqual(asan["environment"]["FREECAD_SANITIZER_BUILD_DIR"], shared)
-        self.assertEqual(lsan["environment"]["FREECAD_SANITIZER_BUILD_DIR"], shared)
-        self.assertEqual(asan["environment"]["FREECAD_SANITIZER_REUSE"], "1")
-        self.assertEqual(lsan["environment"]["FREECAD_SANITIZER_REUSE"], "1")
-        self.assertEqual(asan["environment"]["FREECAD_BUILD_JOBS"], "4")
-        self.assertEqual(ubsan["environment"]["FREECAD_BUILD_JOBS"], "4")
-        self.assertEqual(lsan["environment"]["FREECAD_BUILD_JOBS"], "4")
-        ordered = sorted(p.name for p in WOODPECKER.glob("ci*.yml"))
-        self.assertEqual(ordered[:3], ["ci-asan.yml", "ci-lsan.yml", "ci-ubsan.yml"])
-        self.assertNotEqual(ubsan["environment"]["FREECAD_SANITIZER_BUILD_DIR"], shared)
-        self.assertNotIn("FREECAD_SANITIZER_CLEAN_BUILD", asan["environment"])
-        self.assertNotIn("FREECAD_SANITIZER_CLEAN_BUILD", ubsan["environment"])
-        self.assertNotIn("FREECAD_SANITIZER_CLEAN_BUILD", lsan["environment"])
-        self.assertIn("freecad-ci-asan-build:/woodpecker-cache/asan-build", asan["volumes"])
-        self.assertIn("freecad-ci-asan-build:/woodpecker-cache/asan-build", lsan["volumes"])
-        self.assertNotIn("freecad-ci-asan-build:/woodpecker-cache/asan-build", ubsan["volumes"])
+        self.assertFalse((WOODPECKER / "ci-z-tsan.yml").exists())
+        pairs = {
+            "ci-asan.yml": "ci-build-address",
+            "ci-lsan.yml": "ci-build-address",
+            "ci-ubsan.yml": "ci-build-ubsan",
+            "ci-tsan.yml": "ci-build-tsan",
+            "ci-valgrind-memcheck.yml": "ci-build-debug",
+            "ci-valgrind-helgrind.yml": "ci-build-debug",
+        }
+        for name, producer in pairs.items():
+            workflow = self.load_workflow(name)
+            self.assertEqual(workflow["depends_on"], [producer], name)
+            step = workflow["steps"][0]
+            self.assertEqual(step["depends_on"], [])
+            self.assertNotIn("freecad-ci-asan-build", json.dumps(step.get("volumes", [])))
+            self.assertEqual(
+                step["environment"]["FREECAD_ARTIFACT_ROOT"],
+                "/woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts",
+            )
+            self.assertEqual(step["environment"]["FREECAD_ARTIFACT_URL"], "http://192.168.2.20:8765")
+        self.assertEqual(self.load_workflow("ci-asan.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "test")
+        self.assertEqual(self.load_workflow("ci-lsan.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "test")
+        self.assertEqual(self.load_workflow("ci-build-address.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "build")
+        self.assertEqual(self.load_workflow("ci-build-address.yml")["steps"][0]["environment"]["SANITIZER_MODE"], "asan")
+        self.assertNotIn("depends_on", self.load_workflow("ci-build-address.yml"))
+        self.assertNotIn("cmake", (CI_SCRIPTS / "freecad-valgrind.sh").read_text(encoding="utf-8"))
 
-    def test_lsan_reuses_a_matching_asan_tree_and_ubsan_uses_its_own_flags(self):
-        names = [
-            line.strip()
-            for line in (CI_SCRIPTS / "debug-test-binaries.txt").read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.startswith("#")
-        ]
+    def test_test_phase_does_not_compile_and_ubsan_build_uses_its_own_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bindir = root / "bin"
-            tests = root / "tests"
-            bindir.mkdir()
-            tests.mkdir()
-            for name in names:
-                binary = tests / name
-                binary.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-                binary.chmod(0o755)
-            cmd = bindir / "FreeCADCmd"
-            cmd.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-            cmd.chmod(0o755)
-            (root / ".freecad-sanitizer-stamp").write_text(
-                "abc123-not-a-git-call address -DFREECAD_USE_SANITIZER_ASAN=ON\n",
-                encoding="utf-8",
-            )
             stubs = root / "stubs"
             stubs.mkdir()
             cmake_log = root / "cmake.log"
@@ -190,21 +171,19 @@ class WorkflowQualityGateTests(unittest.TestCase):
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CMAKE_LOG\"\nexit 99\n",
                 encoding="utf-8",
             )
-            (stubs / "ldd").write_text(
-                "#!/bin/sh\necho 'libasan.so => /usr/lib/libasan.so'\n",
-                encoding="utf-8",
-            )
-            for stub in stubs.iterdir():
-                stub.chmod(0o755)
+            (stubs / "cmake").chmod(0o755)
             env = os.environ.copy()
             env["PATH"] = f"{stubs}{os.pathsep}{env['PATH']}"
             env["CMAKE_LOG"] = str(cmake_log)
-            env["CI_COMMIT_SHA"] = "abc123-not-a-git-call"
+            env["CI_COMMIT_SHA"] = "abc123"
+            env["FREECAD_CI_IMAGE"] = "example/image:1"
+            env["FREECAD_ARTIFACT_COMPILER"] = "g++ 13.2.0"
+            env["FREECAD_ARTIFACT_ROOT"] = str(root / "empty-store")
+            env["SANITIZER_PHASE"] = "test"
             env["SANITIZER_MODE"] = "lsan"
-            env["FREECAD_SANITIZER_REUSE"] = "1"
-            env["FREECAD_SANITIZER_BUILD_DIR"] = str(root)
+            env.pop("FREECAD_ARTIFACT_URL", None)
             env.pop("CCACHE_DIR", None)
-            reused = subprocess.run(
+            tested = subprocess.run(
                 ["sh", str(CI_SCRIPTS / "freecad-sanitizer-build-test.sh")],
                 cwd=ROOT,
                 env=env,
@@ -212,14 +191,13 @@ class WorkflowQualityGateTests(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            combined = reused.stdout + reused.stderr
-            self.assertIn("Reusing address build", combined, combined)
+            combined = tested.stdout + tested.stderr
+            self.assertNotEqual(tested.returncode, 0)
+            self.assertIn("FATAL", combined)
             self.assertFalse(cmake_log.exists(), combined)
-            self.assertNotEqual(reused.returncode, 0)
 
+            env["SANITIZER_PHASE"] = "build"
             env["SANITIZER_MODE"] = "ubsan"
-            env["FREECAD_SANITIZER_REUSE"] = "0"
-            env["FREECAD_SANITIZER_BUILD_DIR"] = str(root / "ubsan")
             built = subprocess.run(
                 ["sh", str(CI_SCRIPTS / "freecad-sanitizer-build-test.sh")],
                 cwd=ROOT,
@@ -232,7 +210,6 @@ class WorkflowQualityGateTests(unittest.TestCase):
             self.assertIn("-DFREECAD_USE_SANITIZER_UBSAN=ON", cmake_text)
             self.assertNotIn("FREECAD_USE_SANITIZER_ASAN", cmake_text)
             self.assertNotEqual(built.returncode, 0)
-            self.assertIn("Configuring ubsan", built.stdout + built.stderr)
 
     def test_image_keys_check_covers_all_workflows(self):
         result = subprocess.run(

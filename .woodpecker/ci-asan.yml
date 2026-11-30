@@ -1,13 +1,6 @@
-# =============================================================================
-# FreeCAD Woodpecker CI — AddressSanitizer
-# =============================================================================
-# Own workflow so Woodpecker can place it on any free docker worker beside
-# UBSan, LSan, TSan, and ci.yml. Status check:
-# `ci/woodpecker/pull_request/ci-asan`.
-#
-# Compiles with -fsanitize=address and runs detect_leaks=0. The build directory
-# is a shared volume. LSan reuses it when the stamp matches this commit.
-# =============================================================================
+# AddressSanitizer tests. detect_leaks=0 on the shared address artifact.
+depends_on:
+  - ci-build-address
 
 when:
   - event: [manual, tag]
@@ -23,14 +16,10 @@ labels:
 
 variables:
   - &freecad_ci_deps_image 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
-  - &freecad_ccache_env
-    CCACHE_DIR: /woodpecker-cache/ccache
-    CCACHE_COMPILERCHECK: content
-    CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,pch_defines,time_macros
-    CCACHE_MAXSIZE: 8G
-  - &freecad_asan_volumes
-    - freecad-ci-ccache:/woodpecker-cache/ccache
-    - freecad-ci-asan-build:/woodpecker-cache/asan-build
+  - &freecad_artifact_env
+    FREECAD_CI_IMAGE: 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
+    FREECAD_ARTIFACT_ROOT: /woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts
+    FREECAD_ARTIFACT_URL: http://192.168.2.20:8765
 
 clone:
   - name: clone-all-submodules
@@ -46,11 +35,8 @@ steps:
     pull: true
     depends_on: []
     environment:
-      <<: *freecad_ccache_env
+      <<: *freecad_artifact_env
+      SANITIZER_PHASE: test
       SANITIZER_MODE: asan
-      FREECAD_SANITIZER_BUILD_DIR: /woodpecker-cache/asan-build
-      FREECAD_SANITIZER_REUSE: "1"
-      FREECAD_BUILD_JOBS: "4"
-    volumes: *freecad_asan_volumes
     commands:
       - sh ci/woodpecker/freecad-sanitizer-build-test.sh

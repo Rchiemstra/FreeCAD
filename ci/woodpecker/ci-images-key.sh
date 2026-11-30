@@ -32,7 +32,9 @@ case "${1:-check}" in
     done
     # Keep auxiliary deps-only workflows (sanitizers / TSan) synced to the same deps key.
     for workflow in .woodpecker/ci-asan.yml .woodpecker/ci-ubsan.yml .woodpecker/ci-lsan.yml \
-        .woodpecker/ci-z-tsan.yml \
+        .woodpecker/ci-tsan.yml \
+        .woodpecker/ci-build-address.yml .woodpecker/ci-build-ubsan.yml \
+        .woodpecker/ci-build-tsan.yml .woodpecker/ci-build-debug.yml \
         .woodpecker/ci-valgrind-memcheck.yml .woodpecker/ci-valgrind-helgrind.yml; do
       [ -f "$workflow" ] || continue
       if [ "${1:-check}" = update ]; then

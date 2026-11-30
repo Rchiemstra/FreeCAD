@@ -1,12 +1,6 @@
-# =============================================================================
-# FreeCAD Woodpecker CI — Valgrind Helgrind
-# =============================================================================
-# Independent of Memcheck and of the sanitizer workflows. Own non-sanitized
-# Debug build. Helgrind runs the native concurrency and shutdown tests named
-# in ci/woodpecker/valgrind/helgrind-targets.txt: document ownership,
-# asynchronous recompute, cross-document operations, Python callbacks,
-# cancellation, and shutdown. Qt-wide suppressions are not used.
-# =============================================================================
+# Valgrind Helgrind against the same Debug artifact as Memcheck. It does not wait for Memcheck.
+depends_on:
+  - ci-build-debug
 
 when:
   - event: [manual, tag]
@@ -22,13 +16,10 @@ labels:
 
 variables:
   - &freecad_ci_deps_image 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
-  - &freecad_ccache_env
-    CCACHE_DIR: /woodpecker-cache/ccache
-    CCACHE_COMPILERCHECK: content
-    CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,pch_defines,time_macros
-    CCACHE_MAXSIZE: 8G
-  - &freecad_ccache_volume
-    - freecad-ci-ccache:/woodpecker-cache/ccache
+  - &freecad_artifact_env
+    FREECAD_CI_IMAGE: 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
+    FREECAD_ARTIFACT_ROOT: /woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts
+    FREECAD_ARTIFACT_URL: http://192.168.2.20:8765
 
 clone:
   - name: clone-all-submodules
@@ -44,8 +35,7 @@ steps:
     pull: true
     depends_on: []
     environment:
-      <<: *freecad_ccache_env
+      <<: *freecad_artifact_env
       VALGRIND_TOOL: helgrind
-    volumes: *freecad_ccache_volume
     commands:
       - sh ci/woodpecker/freecad-valgrind.sh

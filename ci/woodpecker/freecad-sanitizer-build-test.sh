@@ -1,17 +1,15 @@
 #!/bin/sh
-# Build and run core FreeCAD native tests under one GCC sanitizer.
+# Build or test one FreeCAD sanitizer variant.
 #
-# Usage:
-#   SANITIZER_MODE=asan  sh ci/woodpecker/freecad-sanitizer-build-test.sh
-#   SANITIZER_MODE=ubsan sh ci/woodpecker/freecad-sanitizer-build-test.sh
-#   SANITIZER_MODE=lsan  sh ci/woodpecker/freecad-sanitizer-build-test.sh
-#   SANITIZER_MODE=tsan  sh ci/woodpecker/freecad-sanitizer-build-test.sh
+#   SANITIZER_PHASE=build SANITIZER_MODE=asan   publish the address artifact
+#   SANITIZER_PHASE=test  SANITIZER_MODE=asan   detect_leaks=0 against that artifact
+#   SANITIZER_PHASE=test  SANITIZER_MODE=lsan   detect_leaks=1 against that artifact
+#   SANITIZER_PHASE=build SANITIZER_MODE=ubsan  publish the UBSan artifact
+#   SANITIZER_PHASE=test  SANITIZER_MODE=ubsan
+#   SANITIZER_PHASE=build SANITIZER_MODE=tsan
+#   SANITIZER_PHASE=test  SANITIZER_MODE=tsan
 #
-# ASan and LSan compile the same AddressSanitizer binary. LSan is the
-# detect_leaks=1 run of that binary, so those two workflows share one build
-# directory and skip configure when the stamp matches this commit. UBSan and
-# TSan each have their own build directory. ccache is shared across all of them.
-# None of these directories is build/debug.
+# Test jobs fetch the published artifact. They do not configure or compile.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -19,23 +17,25 @@ repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd)
 cd "$repo_root"
 
 mode="${SANITIZER_MODE:-}"
+phase="${SANITIZER_PHASE:-}"
 jobs="${FREECAD_BUILD_JOBS:-$(nproc)}"
-reuse="${FREECAD_SANITIZER_REUSE:-0}"
 results=""
 build_dir=""
-stamp_family=""
-san_cmake_args=""
+variant=""
 instrumented_lib=""
+case "$phase" in
+  build|test) ;;
+  *) echo "FATAL: SANITIZER_PHASE must be build or test" >&2; exit 2 ;;
+esac
 cleanup() {
   rc=$?
   trap - EXIT
+  if [ "$phase" = test ] && [ -n "$results" ] && [ -d "$results" ]; then
+    python3 "$script_dir/build_artifact.py" save-reports \
+      --repo "$repo_root" --job "sanitizer-$mode" --source "$results" || true
+  fi
   if [ -n "$results" ]; then
     rm -rf "$results"
-  fi
-  # A reused address-sanitizer tree is the LSan workflow's input. Deleting it
-  # at the end of ASan would force LSan to compile the same objects again.
-  if [ "$reuse" != 1 ] && [ "${FREECAD_SANITIZER_CLEAN_BUILD:-0}" = "1" ] && [ -n "$build_dir" ] && [ -d "$build_dir" ]; then
-    rm -rf "$build_dir"
   fi
   exit "$rc"
 }
@@ -43,28 +43,23 @@ trap cleanup EXIT
 
 case "$mode" in
   asan|lsan)
-    build_dir="${FREECAD_SANITIZER_BUILD_DIR:-build/asan}"
-    san_cmake_args="-DFREECAD_USE_SANITIZER_ASAN=ON"
+    variant=address
     instrumented_lib="libasan.so"
-    stamp_family="address"
     ;;
   ubsan)
-    build_dir="${FREECAD_SANITIZER_BUILD_DIR:-build/ubsan}"
-    san_cmake_args="-DFREECAD_USE_SANITIZER_UBSAN=ON"
+    variant=ubsan
     instrumented_lib="libubsan.so"
-    stamp_family="undefined"
     ;;
   tsan)
-    build_dir="${FREECAD_SANITIZER_BUILD_DIR:-build/tsan}"
-    san_cmake_args="-DFREECAD_USE_SANITIZER_TSAN=ON"
+    variant=tsan
     instrumented_lib="libtsan.so"
-    stamp_family="thread"
     ;;
   *)
     echo "FATAL: unsupported SANITIZER_MODE='$mode' (expected asan, ubsan, lsan, or tsan)" >&2
     exit 2
     ;;
 esac
+build_dir="${FREECAD_SANITIZER_BUILD_DIR:-$repo_root/build/$variant}"
 results=$(mktemp -d "/tmp/fc-${mode}.XXXXXX")
 
 if [ -n "${CCACHE_DIR:-}" ]; then
@@ -79,68 +74,56 @@ configure_and_build() {
   # dependency checks (CheckInterModuleDependencies.cmake) always pass, while
   # Ninja builds only the targeted core/spreadsheet test binaries below.
   # shellcheck disable=SC2086
+  # shellcheck disable=SC2046
   cmake -S "$repo_root" -B "$build_dir" -G Ninja \
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-    -DCMAKE_C_COMPILER=/usr/bin/gcc \
-    -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
-    -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-    -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-    -DFREECAD_USE_PCH=OFF \
-    -DFREECAD_VERSION_INCLUDE_GIT=OFF \
-    -DENABLE_DEVELOPER_TESTS=ON \
-    $san_cmake_args
+    $(python3 "$script_dir/build_artifact.py" options --variant "$variant")
 
-  echo "== Building $mode inventory with -j $jobs =="
+  available_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  compile_cap=$((available_kb / 2500000))
+  if [ "$compile_cap" -lt 1 ]; then
+    compile_cap=1
+  fi
+  if [ "$jobs" -gt "$compile_cap" ]; then
+    jobs=$compile_cap
+  fi
+  echo "== Building $variant inventory with -j $jobs =="
   # shellcheck disable=SC2086
   cmake --build "$build_dir" --target $targets -j "$jobs"
   python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 }
 
-instrumented_tree_ready() {
-  [ -x "$build_dir/bin/FreeCADCmd" ] || return 1
-  ldd "$build_dir/bin/FreeCADCmd" | grep -q "$instrumented_lib" || return 1
-  for bin_name in $targets; do
-    [ -x "$build_dir/tests/$bin_name" ] || return 1
-  done
-  ldd "$build_dir/tests/App_tests_run" | grep -q "$instrumented_lib"
-}
-
-build_or_reuse() {
-  if ! command -v flock >/dev/null 2>&1; then
-    echo "FATAL: flock is required so ASan and LSan do not configure one build together" >&2
-    exit 1
-  fi
-  mkdir -p "$build_dir"
-  lock="$build_dir/.build.lock"
-  # ASan and LSan share this directory. The lock covers configure and compile
-  # only, so the other workflow can run tests against the finished binaries.
-  exec 9>>"$lock"
-  flock 9
-  # CI_COMMIT_SHA avoids git rev-parse. The Woodpecker checkout is owned by
-  # another user, and rev-parse exits 128 on "dubious ownership".
-  commit_sha="${CI_COMMIT_SHA:-}"
-  if [ -z "$commit_sha" ]; then
-    commit_sha=$(git -c safe.directory="$repo_root" -c safe.directory='*' -C "$repo_root" rev-parse HEAD)
-  fi
-  signature="$commit_sha $stamp_family $san_cmake_args"
-  stamp="$build_dir/.freecad-sanitizer-stamp"
-  if [ "$reuse" = 1 ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$signature" ] && instrumented_tree_ready; then
-    echo "== Reusing $stamp_family build at $build_dir for $mode =="
-  else
-    configure_and_build
-    if [ "$reuse" = 1 ]; then
-      printf '%s\n' "$signature" >"$stamp"
-    fi
-  fi
-  flock -u 9
-}
-
 targets=$(awk '!/^#/ && NF {printf "%s ", $0}' "$script_dir/debug-test-binaries.txt")
-build_or_reuse
-
-if [ -n "${CCACHE_DIR:-}" ]; then
-  ccache -s || true
+if [ "$phase" = build ]; then
+  if [ "$mode" = lsan ]; then
+    echo "FATAL: LSan tests the address artifact and does not compile a second one" >&2
+    exit 2
+  fi
+  build_started=$(date +%s)
+  configure_and_build
+  python3 "$script_dir/build_artifact.py" publish \
+    --repo "$repo_root" \
+    --variant "$variant" \
+    --build-dir "$build_dir" \
+    --required-list "$script_dir/debug-test-binaries.txt"
+  echo "ARTIFACT build_seconds=$(( $(date +%s) - build_started ))"
+  if [ -n "${CCACHE_DIR:-}" ]; then
+    ccache -s || true
+  fi
+  echo "freecad-sanitizer-build ($variant): PASS"
+  exit 0
 fi
+
+# shellcheck disable=SC1091
+. "$script_dir/job-isolation.sh"
+isolate_ci_job "$mode"
+fetch_dir="$repo_root/build/fetched-${variant}-${mode}"
+python3 "$script_dir/build_artifact.py" fetch \
+  --repo "$repo_root" \
+  --variant "$variant" \
+  --dest "$fetch_dir" \
+  --required-list "$script_dir/debug-test-binaries.txt"
+build_dir=$fetch_dir
+test_started=$(date +%s)
 
 run_checked_gtest() {
   bin_name=$1
@@ -187,13 +170,13 @@ run_checked_gtest() {
     # Same display contract as run-gtest.sh. Leaving QT_QPA_PLATFORM empty makes
     # BodyMaterialTest switch to offscreen, and those color assertions failed
     # under ASan on pipeline 1288 while the xcb debug run passed.
-    (cd /tmp && env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24" "$@") >"$log" 2>&1
+    (cd "${TMPDIR:-/tmp}" && env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24" "$@") >"$log" 2>&1
     rc=$?
   elif [ "$mode" = "tsan" ] && setarch "$(uname -m)" -R true 2>/dev/null; then
-    (cd /tmp && setarch "$(uname -m)" -R "$@") >"$log" 2>&1
+    (cd "${TMPDIR:-/tmp}" && setarch "$(uname -m)" -R "$@") >"$log" 2>&1
     rc=$?
   else
-    (cd /tmp && "$@") >"$log" 2>&1
+    (cd "${TMPDIR:-/tmp}" && "$@") >"$log" 2>&1
     rc=$?
   fi
   set -e
@@ -275,6 +258,7 @@ if [ "$mode" = "asan" ] || [ "$mode" = "ubsan" ] || [ "$mode" = "lsan" ]; then
     run_checked_gtest "$bin_name" "$(native_filter "$bin_name")"
   done
   require_instrumented_integration
+  echo "ARTIFACT test_seconds=$(( $(date +%s) - test_started ))"
   echo "freecad-sanitizer-build-test ($mode): PASS"
 else
   export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:history_size=7:suppressions=$script_dir/sanitizers/tsan.supp"
@@ -294,5 +278,6 @@ else
         ;;
     esac
   done
+  echo "ARTIFACT test_seconds=$(( $(date +%s) - test_started ))"
   echo "freecad-sanitizer-build-test (tsan): PASS"
 fi

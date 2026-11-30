@@ -1202,7 +1202,9 @@ namespace Clipper2Lib
 
   TriangulateResult Triangulate(const PathsD& pp, int decPlaces, PathsD& solution, bool useDelaunay)
   {
-    int ec;
+    // ScalePaths ORs into this code. An uninitialized value is undefined, and
+    // UBSan builds reject it with -Werror=maybe-uninitialized.
+    int ec = 0;
     double scale;
     TriangulateResult result;
     if (decPlaces <= 0) scale = 1;

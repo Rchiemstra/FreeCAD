@@ -28,13 +28,15 @@ if ! command -v valgrind >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; th
 fi
 
 reports=$(mktemp -d "/tmp/fc-valgrind-$tool.XXXXXX")
-# Not build/debug. This pipeline shares one workspace with the debug, ASan,
-# and TSan builds, and Memcheck and Helgrind run at the same time.
-build_dir="${FREECAD_VALGRIND_BUILD_DIR:-build/valgrind-$tool}"
-jobs="${FREECAD_BUILD_JOBS:-$(nproc)}"
+build_dir=""
+test_started=$(date +%s)
 cleanup() {
   rc=$?
   trap - EXIT
+  if [ -n "$reports" ] && [ -d "$reports" ]; then
+    python3 "$script_dir/build_artifact.py" save-reports \
+      --repo "$repo_root" --job "valgrind-$tool" --source "$reports" || true
+  fi
   if [ "${FREECAD_VALGRIND_KEEP_REPORTS:-0}" != 1 ]; then
     rm -rf "$reports"
   else
@@ -44,6 +46,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+jobs=$(nproc)
 available_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
 slots=$((available_kb / 3000000))
 if [ "$slots" -lt 1 ]; then
@@ -55,7 +58,7 @@ fi
 if [ -n "${VALGRIND_JOBS:-}" ]; then
   slots=$VALGRIND_JOBS
 fi
-echo "== [$tool] workers=$slots build=$build_dir =="
+echo "== [$tool] workers=$slots =="
 
 supp="$script_dir/valgrind/$tool.supp"
 common_flags="--tool=$tool --error-exitcode=99 --xml=yes --num-callers=40 --suppressions=$supp"
@@ -90,23 +93,22 @@ run_control clean clean
 echo "== [$tool] negative control =="
 run_control defect defect
 
-echo "== [$tool] configuring $build_dir =="
-# shellcheck disable=SC2086
-cmake -S "$repo_root" -B "$build_dir" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DCMAKE_C_COMPILER=/usr/bin/gcc \
-  -DCMAKE_CXX_COMPILER=/usr/bin/g++ \
-  -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-  -DFREECAD_USE_PCH=OFF \
-  -DFREECAD_VERSION_INCLUDE_GIT=OFF \
-  -DENABLE_DEVELOPER_TESTS=ON
+# shellcheck disable=SC1091
+. "$script_dir/job-isolation.sh"
+isolate_ci_job "valgrind-$tool"
+build_dir="$repo_root/build/fetched-debug-$tool"
+python3 "$script_dir/build_artifact.py" fetch \
+  --repo "$repo_root" \
+  --variant debug \
+  --dest "$build_dir" \
+  --required-list "$script_dir/debug-test-binaries.txt"
+case "$build_dir" in
+  "${FREECAD_ARTIFACT_ROOT:-/nonexistent}"|"${FREECAD_ARTIFACT_ROOT:-/nonexistent}"/*)
+    echo "FATAL: refusing to test inside the shared artifact store" >&2
+    exit 1
+    ;;
+esac
 targets=$(awk '!/^#/ && NF {printf "%s ", $0}' "$script_dir/debug-test-binaries.txt")
-echo "== [$tool] building inventory =="
-# FreeCAD and FreeCADCmd are the installed binary names. The Ninja targets
-# are FreeCADMain and FreeCADMainCmd.
-# shellcheck disable=SC2086
-cmake --build "$build_dir" --target $targets FreeCADMain FreeCADMainCmd -j "$jobs"
 python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 
 cat > "$reports/run-one" << EOF
@@ -114,7 +116,7 @@ cat > "$reports/run-one" << EOF
 set -eu
 name=\$1
 filter=\$2
-exe="$repo_root/$build_dir/tests/\$name"
+exe="$build_dir/tests/\$name"
 log="$reports/\$name.log"
 gtest="$reports/\$name.gtest.xml"
 if [ ! -x "\$exe" ]; then
@@ -132,11 +134,11 @@ esac
 rm -f "\$log" "\$gtest"
 set +e
 if [ "\$gui" -eq 1 ]; then
-  (cd /tmp && env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24" \\
+  (cd "\${TMPDIR:-/tmp}" && env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24" \\
     valgrind $common_flags --trace-children=yes "--xml-file=$reports/\$name.%p.xml" \\
     "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 else
-  (cd /tmp && valgrind $common_flags --trace-children=yes "--xml-file=$reports/\$name.%p.xml" \\
+  (cd "\${TMPDIR:-/tmp}" && valgrind $common_flags --trace-children=yes "--xml-file=$reports/\$name.%p.xml" \\
     "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 fi
 rc=\$?
@@ -218,16 +220,24 @@ python3 "$script_dir/check-valgrind-results.py" inventory \
   --tool "$tool" --reports "$reports" --expect "$expect"
 
 if [ "$tool" != "memcheck" ]; then
+  echo "ARTIFACT test_seconds=$(( $(date +%s) - test_started ))"
   echo "freecad-valgrind ($tool): PASS"
   exit 0
 fi
 
 wrap_binary() {
-  path="$repo_root/$build_dir/bin/$1"
+  case "$build_dir" in
+    "${FREECAD_ARTIFACT_ROOT:-/nonexistent}"|"${FREECAD_ARTIFACT_ROOT:-/nonexistent}"/*)
+      echo "FATAL: refusing to wrap a binary in the shared artifact" >&2
+      exit 1
+      ;;
+  esac
+  path="$build_dir/bin/$1"
   if [ ! -x "$path" ] || [ -f "$path.unwrapped" ]; then
     echo "FATAL: cannot wrap $path" >&2
     exit 1
   fi
+  # The wrapper replaces the private extract only. The published artifact stays intact.
   mv "$path" "$path.unwrapped"
   cat > "$path" << EOF
 #!/bin/sh
@@ -241,9 +251,9 @@ wrap_binary FreeCADCmd
 wrap_binary FreeCAD
 export CI_WORKSPACE="$repo_root"
 export FREECAD_BUILD_DIR="$build_dir"
-export FREECAD_CMD="$repo_root/$build_dir/bin/FreeCADCmd"
-export FREECAD_MCP_ISOLATED_FREECAD="$repo_root/$build_dir/bin/FreeCAD"
-export LD_LIBRARY_PATH="$repo_root/$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export FREECAD_CMD="$build_dir/bin/FreeCADCmd"
+export FREECAD_MCP_ISOLATED_FREECAD="$build_dir/bin/FreeCAD"
+export LD_LIBRARY_PATH="$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export FREECAD_INTEGRATION_JOBS="${FREECAD_INTEGRATION_JOBS:-2}"
 sh "$script_dir/freecad-integration-tests.sh"
 export FREECAD_GUI_TEST_JOBS="${FREECAD_GUI_TEST_JOBS:-2}"
@@ -266,4 +276,5 @@ expect.write_text("\\n".join(names) + "\\n", encoding="utf-8")
 PY
 python3 "$script_dir/check-valgrind-results.py" inventory \
   --tool memcheck --reports "$reports" --expect "$reports/wrapped.txt"
+echo "ARTIFACT test_seconds=$(( $(date +%s) - test_started ))"
 echo "freecad-valgrind (memcheck): PASS"
