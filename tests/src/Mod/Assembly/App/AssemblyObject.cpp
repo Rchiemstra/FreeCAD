@@ -18,6 +18,128 @@
 #include <OndselSolver/ASMTAssembly.h>
 #include <src/App/InitApplication.h>
 
+namespace
+{
+std::string describeException(const Base::Exception& exception)
+{
+    std::string text = exception.what() ? exception.what() : "";
+    if (const auto* py = dynamic_cast<const Base::PyException*>(&exception)) {
+        if (!py->getErrorType().empty()) {
+            text = py->getErrorType() + ": " + text;
+        }
+        if (!py->getStackTrace().empty()) {
+            text += "\n";
+            text += py->getStackTrace();
+        }
+    }
+    if (text.empty()) {
+        text = "FreeCAD exception with an empty message";
+    }
+    return text;
+}
+
+[[noreturn]] void throwPyAsRuntimeError()
+{
+    try {
+        const Base::PyException py;
+        throw std::runtime_error(describeException(py));
+    }
+    catch (const std::runtime_error&) {
+        throw;
+    }
+    catch (const Base::Exception& exception) {
+        throw std::runtime_error(describeException(exception));
+    }
+    catch (...) {
+        throw std::runtime_error("Python exception with no FreeCAD message");
+    }
+}
+
+void runChecked(const char* code)
+{
+    try {
+        Base::Interpreter().runString(code);
+    }
+    catch (const Base::Exception& exception) {
+        throw std::runtime_error(describeException(exception));
+    }
+    catch (const Py::Exception&) {
+        throwPyAsRuntimeError();
+    }
+}
+
+void runChecked(const std::string& code)
+{
+    runChecked(code.c_str());
+}
+
+Py::Object evalChecked(const char* code)
+{
+    try {
+        return Base::Interpreter().runStringObject(code);
+    }
+    catch (const Base::Exception& exception) {
+        throw std::runtime_error(describeException(exception));
+    }
+    catch (const Py::Exception&) {
+        throwPyAsRuntimeError();
+    }
+}
+
+int evalLong(const char* code)
+{
+    try {
+        return static_cast<int>(Py::Long(evalChecked(code)));
+    }
+    catch (const std::runtime_error&) {
+        throw;
+    }
+    catch (const Base::Exception& exception) {
+        throw std::runtime_error(describeException(exception));
+    }
+    catch (const Py::Exception&) {
+        throwPyAsRuntimeError();
+    }
+}
+
+bool evalTrue(const char* code)
+{
+    try {
+        return evalChecked(code).isTrue();
+    }
+    catch (const std::runtime_error&) {
+        throw;
+    }
+    catch (const Base::Exception& exception) {
+        throw std::runtime_error(describeException(exception));
+    }
+    catch (const Py::Exception&) {
+        throwPyAsRuntimeError();
+    }
+}
+
+// start() registers the patch. A C++ exception crossing PyRun_String never runs
+// a Python with/finally, so stop from a C++ destructor. Otherwise one failed
+// solve leaves UtilsAssembly patched and every later test dies the same way.
+void stopStartedPatches() noexcept
+{
+    try {
+        Base::PyGILStateLocker lock;
+        runChecked(
+            "import unittest.mock as _um\n"
+            "_ps = list(getattr(getattr(_um, '_patch', None), '_active_patches', []) or [])\n"
+            "for _p in reversed(_ps):\n"
+            "    try:\n"
+            "        _p.stop()\n"
+            "    except Exception:\n"
+            "        pass\n"
+        );
+    }
+    catch (...) {
+    }
+}
+}  // namespace
+
 namespace Assembly
 {
 class AssemblyObjectTest: public ::testing::Test
@@ -26,10 +148,10 @@ protected:
     static void SetUpTestSuite()
     {
         tests::initApplication();
-        Base::Interpreter().runString("import Part");
-        Base::Interpreter().runString("import Material");
-        Base::Interpreter().runString("import Spreadsheet");
-        Base::Interpreter().runString("import AssemblyApp");
+        runChecked("import Part");
+        runChecked("import Material");
+        runChecked("import Spreadsheet");
+        runChecked("import AssemblyApp");
     }
 
     void SetUp() override
@@ -51,7 +173,21 @@ protected:
 
     void TearDown() override
     {
-        App::GetApplication().closeDocument(_docName.c_str());
+        // Body exceptions skip Python mock __exit__. Drop started patches before
+        // the next case creates another document.
+        stopStartedPatches();
+        try {
+            App::GetApplication().closeDocument(_docName.c_str());
+        }
+        catch (const Base::Exception& exception) {
+            ADD_FAILURE() << describeException(exception);
+        }
+        catch (const std::exception& exception) {
+            ADD_FAILURE() << exception.what();
+        }
+        catch (...) {
+            ADD_FAILURE() << "unknown exception while closing the test document";
+        }
     }
 
     Assembly::AssemblyObject* getObject()
@@ -76,22 +212,30 @@ protected:
 
     void makeSolveFixture(bool conflicting = false)
     {
-        Base::Interpreter().runStringArg(
-            "import FreeCAD as App, Assembly\n"
-            "from unittest.mock import patch\n"
-            "_c1_a = App.getDocument('%s').getObject('%s')\n"
-            "_c1_base = _c1_a.newObject('Part::Box', 'Base')\n"
-            "_c1_lid = _c1_a.newObject('Part::Box', 'Lid')\n"
-            "_c1_a.Document.recompute()\n"
-            "Assembly.createGroundedJoint(_c1_a, _c1_base, recompute=False)\n"
-            "_c1_refs = (Assembly.makeJointReference(_c1_base, 'Face1'), "
-            "Assembly.makeJointReference(_c1_lid, 'Face1'))\n"
-            "_c1_joint = Assembly.createJoint(_c1_a, 'Fixed', *_c1_refs, solve=False, recompute=False)\n",
-            getDocument()->getName(),
-            getObject()->getNameInDocument()
-        );
+        try {
+            Base::Interpreter().runStringArg(
+                "import FreeCAD as App, Assembly\n"
+                "from unittest.mock import patch\n"
+                "_c1_a = App.getDocument('%s').getObject('%s')\n"
+                "_c1_base = _c1_a.newObject('Part::Box', 'Base')\n"
+                "_c1_lid = _c1_a.newObject('Part::Box', 'Lid')\n"
+                "_c1_a.Document.recompute()\n"
+                "Assembly.createGroundedJoint(_c1_a, _c1_base, recompute=False)\n"
+                "_c1_refs = (Assembly.makeJointReference(_c1_base, 'Face1'), "
+                "Assembly.makeJointReference(_c1_lid, 'Face1'))\n"
+                "_c1_joint = Assembly.createJoint(_c1_a, 'Fixed', *_c1_refs, solve=False, recompute=False)\n",
+                getDocument()->getName(),
+                getObject()->getNameInDocument()
+            );
+        }
+        catch (const Base::Exception& exception) {
+            throw std::runtime_error(describeException(exception));
+        }
+        catch (const Py::Exception&) {
+            throwPyAsRuntimeError();
+        }
         if (conflicting) {
-            Base::Interpreter().runString(
+            runChecked(
                 "Assembly.createJoint(_c1_a, 'Distance', *_c1_refs, Distance=100, "
                 "solve=False, presolve=False, recompute=False)\n"
             );
@@ -101,11 +245,17 @@ protected:
     void makeDragFixture()
     {
         makeSolveFixture();
-        Base::Interpreter().runString(
-            "with patch('JointObject.solveIfAllowed'):\n"
+        // The patch only covers the joint edit. start/stop keeps it on
+        // unittest.mock's active list so TearDown can drop it if this throws.
+        runChecked(
+            "_c1_edit_patch = patch('JointObject.solveIfAllowed')\n"
+            "_c1_edit_patch.start()\n"
+            "try:\n"
             "    _c1_joint.JointType = 'Slider'\n"
             "    _c1_joint.Detach1 = _c1_joint.Detach2 = True\n"
             "    _c1_joint.Placement1 = _c1_joint.Placement2 = App.Placement()\n"
+            "finally:\n"
+            "    _c1_edit_patch.stop()\n"
             "_c2_follower = _c1_a.newObject('Part::Box', 'Follower')\n"
             "_c2_follower.recompute()\n"
             "Assembly.createJoint(_c1_a, 'Fixed', "
@@ -117,16 +267,34 @@ protected:
 
     int pythonSolve(const char* patchExpression = nullptr)
     {
-        Base::PyGILStateLocker lock;
-        if (patchExpression) {
-            Base::Interpreter().runStringArg(
-                "with %s:\n    _c1_status = _c1_a.solve(False)\n", patchExpression
-            );
+        try {
+            Base::PyGILStateLocker lock;
+            if (patchExpression) {
+                runChecked(std::string("_c1_patch = ") + patchExpression + "\n_c1_patch.start()\n");
+                struct StopPatch
+                {
+                    ~StopPatch()
+                    {
+                        stopStartedPatches();
+                    }
+                } stopPatch;
+                runChecked("_c1_status = _c1_a.solve(False)\n");
+                (void)stopPatch;
+            }
+            else {
+                runChecked("_c1_status = _c1_a.solve(False)");
+            }
+            return evalLong("_c1_status");
         }
-        else {
-            Base::Interpreter().runString("_c1_status = _c1_a.solve(False)");
+        catch (const std::runtime_error&) {
+            throw;
         }
-        return static_cast<int>(Py::Long(Base::Interpreter().runStringObject("_c1_status")));
+        catch (const Base::Exception& exception) {
+            throw std::runtime_error(describeException(exception));
+        }
+        catch (const Py::Exception&) {
+            throwPyAsRuntimeError();
+        }
     }
 
     void expectValidationFailure(const char* patchExpression)
@@ -137,6 +305,47 @@ protected:
         getObject()->updateSolveStatus();
         EXPECT_EQ(getObject()->getLastSolverStatus(), -7);
         // A subsequent successful validation must clear the failure.
+        EXPECT_EQ(pythonSolve(), 0);
+        EXPECT_EQ(getObject()->getLastSolverStatus(), 0);
+    }
+
+    // patch.dict(sys.modules) restores by clearing the entire module table.
+    // A C++ exception during that clear leaves every later import of
+    // UtilsAssembly pointing at the replacement. Swap only that one key, and
+    // put the original module back from a C++ destructor.
+    void expectUtilsAssemblyReplacement(const char* replacement)
+    {
+        makeSolveFixture();
+        runChecked("import sys\n_c1_saved_utils = sys.modules.get('UtilsAssembly', None)\n");
+        {
+            struct RestoreUtilsModule
+            {
+                ~RestoreUtilsModule()
+                {
+                    try {
+                        Base::PyGILStateLocker lock;
+                        runChecked(
+                            "import sys\n"
+                            "if _c1_saved_utils is None:\n"
+                            "    sys.modules.pop('UtilsAssembly', None)\n"
+                            "else:\n"
+                            "    sys.modules['UtilsAssembly'] = _c1_saved_utils\n"
+                        );
+                    }
+                    catch (...) {
+                    }
+                }
+            } restoreUtilsModule;
+            runChecked(
+                std::string("import sys\nsys.modules['UtilsAssembly'] = ") + replacement
+                + "\n_c1_status = _c1_a.solve(False)\n"
+            );
+            EXPECT_EQ(evalLong("_c1_status"), -7);
+            (void)restoreUtilsModule;
+        }
+        EXPECT_EQ(getObject()->getLastSolverStatus(), -7);
+        getObject()->updateSolveStatus();
+        EXPECT_EQ(getObject()->getLastSolverStatus(), -7);
         EXPECT_EQ(pythonSolve(), 0);
         EXPECT_EQ(getObject()->getLastSolverStatus(), 0);
     }
@@ -173,7 +382,7 @@ TEST_F(AssemblyObjectTest, unsolvedStatusRefreshIsObservational)  // NOLINT
     // Group changes used to solve implicitly during fixture creation. Start the
     // refresh with no system even on that implementation.
     discardSolverSystem();
-    Base::Interpreter().runString(
+    runChecked(
         "import os, tempfile\n"
         "_c1_lid.Placement.Base = App.Vector(30, 0, 0)\n"
         "for _c3_obj in _c1_a.Document.Objects:\n"
@@ -207,11 +416,11 @@ TEST_F(AssemblyObjectTest, unsolvedStatusRefreshIsObservational)  // NOLINT
                 propertyStatuses.emplace_back(property, property->getStatus());
             }
         }
-        Base::Interpreter().runString("_c3_before = _c3_snapshot()");
+        runChecked("_c3_before = _c3_snapshot()");
         // Exercise the public Python refresh entry point as well as its C++ signal.
-        Base::Interpreter().runString("_c1_a.updateSolveStatus()");
+        runChecked("_c1_a.updateSolveStatus()");
         Base::PyGILStateLocker lock;
-        EXPECT_TRUE(Base::Interpreter().runStringObject("_c3_snapshot() == _c3_before").isTrue());
+        EXPECT_TRUE(evalTrue("_c3_snapshot() == _c3_before"));
         EXPECT_EQ(getDocument()->getFileChangeState(), fileState);
         EXPECT_EQ(getDocument()->getPendingFileChanges().getFlags(), fileChanges.getFlags());
         EXPECT_EQ(getDocument()->isTouched(), documentTouched);
@@ -223,7 +432,7 @@ TEST_F(AssemblyObjectTest, unsolvedStatusRefreshIsObservational)  // NOLINT
     }
     EXPECT_EQ(updates, 2);
     connection.disconnect();
-    Base::Interpreter().runString("os.remove(_c3_path)\nos.rmdir(os.path.dirname(_c3_path))");
+    runChecked("os.remove(_c3_path)\nos.rmdir(os.path.dirname(_c3_path))");
 }
 
 TEST_F(AssemblyObjectTest, statusRefreshPreservesLastExplicitSolve)  // NOLINT
@@ -234,7 +443,7 @@ TEST_F(AssemblyObjectTest, statusRefreshPreservesLastExplicitSolve)  // NOLINT
     EXPECT_FALSE(getObject()->getLastHasConflicts());
     const auto redundant = getObject()->getLastRedundant();
     // Changing membership must not reinterpret the old solve using the new model.
-    Base::Interpreter().runString("_c1_a.newObject('Part::Box', 'UnsolvedPart')");
+    runChecked("_c1_a.newObject('Part::Box', 'UnsolvedPart')");
     getObject()->updateSolveStatus();
     EXPECT_EQ(getObject()->getLastDoF(), 0);
     EXPECT_EQ(getObject()->getLastSolverStatus(), 0);
@@ -251,7 +460,7 @@ TEST_F(AssemblyObjectTest, conflictingSolveAgreesWithStoredStatus)  // NOLINT
     EXPECT_EQ(getObject()->getLastSolverStatus(), -3);
     const int dof = getObject()->getLastDoF();
     const auto redundant = getObject()->getLastRedundant();
-    Base::Interpreter().runString("_c1_a.newObject('Part::Box', 'UnsolvedPart')");
+    runChecked("_c1_a.newObject('Part::Box', 'UnsolvedPart')");
     getObject()->updateSolveStatus();
     EXPECT_EQ(getObject()->getLastSolverStatus(), -3);
     EXPECT_TRUE(getObject()->getLastHasConflicts());
@@ -264,7 +473,7 @@ TEST_F(AssemblyObjectTest, rejectedSolveCachesFailureAfterRestoringPlacements)  
     makeSolveFixture();
     ASSERT_EQ(pythonSolve(), 0);
     ASSERT_EQ(getObject()->getLastDoF(), 0);
-    Base::Interpreter().runString("_c1_lid.Placement.Base = App.Vector(30, 0, 0)");
+    runChecked("_c1_lid.Placement.Base = App.Vector(30, 0, 0)");
     auto* lid = getDocument()->getObject("Lid");
     const auto original = lid->getPlacementProperty()->getValue();
     int updates = 0;
@@ -308,7 +517,7 @@ TEST_F(AssemblyObjectTest, conflictingExecuteReportsFailure)  // NOLINT
 
 TEST_F(AssemblyObjectTest, validatorImportFailureIsFailure)  // NOLINT
 {
-    expectValidationFailure("patch.dict('sys.modules', {'UtilsAssembly': None})");
+    expectUtilsAssemblyReplacement("None");
 }
 
 TEST_F(AssemblyObjectTest, validatorCallFailureIsFailure)  // NOLINT
@@ -321,10 +530,7 @@ TEST_F(AssemblyObjectTest, validatorCallFailureIsFailure)  // NOLINT
 
 TEST_F(AssemblyObjectTest, validatorMissingFunctionIsFailure)  // NOLINT
 {
-    expectValidationFailure(
-        "patch.dict('sys.modules', "
-        "{'UtilsAssembly': __import__('types').ModuleType('UtilsAssembly')})"
-    );
+    expectUtilsAssemblyReplacement("__import__('types').ModuleType('UtilsAssembly')");
 }
 
 TEST_F(AssemblyObjectTest, validatorNonCallableIsFailure)  // NOLINT
@@ -362,7 +568,7 @@ TEST_F(AssemblyObjectTest, rejectedDragPreservesPlacementsAndTouchedState)  // N
             propertyStatuses.emplace_back(property, property->getStatus());
         }
     }
-    Base::Interpreter().runString(
+    runChecked(
         "def _c2_snapshot():\n"
         "    return [(o.Name, list(o.State), "
         "{p: tuple(getattr(o, p).toMatrix().A) for p in o.PropertiesList "
@@ -375,7 +581,7 @@ TEST_F(AssemblyObjectTest, rejectedDragPreservesPlacementsAndTouchedState)  // N
         EXPECT_EQ(property->getStatus(), status) << property->getName();
     }
     Base::PyGILStateLocker lock;
-    EXPECT_TRUE(Base::Interpreter().runStringObject("_c2_snapshot() == _c2_before").isTrue());
+    EXPECT_TRUE(evalTrue("_c2_snapshot() == _c2_before"));
 }
 
 TEST_F(AssemblyObjectTest, recomputeAppliesSolverWritesToMemberPlacements)  // NOLINT
@@ -447,26 +653,24 @@ TEST_F(AssemblyObjectTest, failedDragPreparationDoesNotRunStep)  // NOLINT
     makeDragFixture();
     auto* lid = getDocument()->getObject("Lid");
     const auto original = lid->getPlacementProperty()->getValue();
-    Base::Interpreter().runString(
+    runChecked(
         "_c2_bad = patch('UtilsAssembly.violatedJointLabels', return_value=None)\n"
         "_c2_bad.start()\n"
     );
     getObject()->preDrag({lid});
-    Base::Interpreter().runString("_c2_bad.stop()");
+    runChecked("_c2_bad.stop()");
     ASSERT_EQ(getObject()->getLastSolverStatus(), -7);
     lid->getPlacementProperty()->setValue(
         Base::Placement(Base::Vector3d(0, 0, 12), Base::Rotation())
     );
-    Base::Interpreter().runString(
+    runChecked(
         "_c2_redraw_patch = patch('JointObject.Joint.redrawJointPlacements')\n"
         "_c2_redraw = _c2_redraw_patch.start()\n"
     );
     getObject()->doDragStep();
-    Base::Interpreter().runString("_c2_redraw_patch.stop()");
+    runChecked("_c2_redraw_patch.stop()");
     Base::PyGILStateLocker lock;
-    EXPECT_EQ(static_cast<int>(Py::Long(
-        Base::Interpreter().runStringObject("_c2_redraw.call_count")
-    )), 0);
+    EXPECT_EQ(evalLong("_c2_redraw.call_count"), 0);
     getObject()->postDrag();
     EXPECT_TRUE(lid->getPlacementProperty()->getValue().isSame(original));
 }
@@ -483,12 +687,12 @@ TEST_F(AssemblyObjectTest, dragCompletionRejectsViolatedRelations)  // NOLINT
     );
     getObject()->doDragStep();
     ASSERT_FALSE(lid->getPlacementProperty()->getValue().isSame(original));
-    Base::Interpreter().runString(
+    runChecked(
         "_c2_bad = patch('UtilsAssembly.violatedJointLabels', return_value=['joint'])\n"
         "_c2_validator = _c2_bad.start()\n"
     );
     getObject()->postDrag();
-    Base::Interpreter().runString("_c2_bad.stop()");
+    runChecked("_c2_bad.stop()");
     EXPECT_EQ(getObject()->getLastSolverStatus(), -3);
     EXPECT_TRUE(getObject()->hasSolveResult());
     EXPECT_TRUE(getObject()->getLastHasConflicts());
@@ -501,9 +705,7 @@ TEST_F(AssemblyObjectTest, dragCompletionRejectsViolatedRelations)  // NOLINT
         << "; rotation restored: "
         << lid->getPlacementProperty()->getValue().getRotation().isSame(original.getRotation());
     Base::PyGILStateLocker lock;
-    EXPECT_EQ(static_cast<int>(Py::Long(
-        Base::Interpreter().runStringObject("_c2_validator.call_count")
-    )), 1);
+    EXPECT_EQ(evalLong("_c2_validator.call_count"), 1);
 }
 
 TEST_F(AssemblyObjectTest, dragStepsOnlyGuardSolverObjects)  // NOLINT
@@ -579,13 +781,13 @@ TEST_F(AssemblyObjectTest, dragCompletionRejectsValidatorFailure)  // NOLINT
         Base::Placement(Base::Vector3d(0, 0, 12), Base::Rotation())
     );
     getObject()->doDragStep();
-    Base::Interpreter().runString(
+    runChecked(
         "_c2_bad = patch('UtilsAssembly.violatedJointLabels', "
         "side_effect=RuntimeError('drag validation'))\n"
         "_c2_bad.start()\n"
     );
     getObject()->postDrag();
-    Base::Interpreter().runString("_c2_bad.stop()");
+    runChecked("_c2_bad.stop()");
     EXPECT_EQ(getObject()->getLastSolverStatus(), -7);
     EXPECT_TRUE(lid->getPlacementProperty()->getValue().isSame(original))
         << "position delta: "
@@ -599,7 +801,7 @@ TEST_F(AssemblyObjectTest, dragCompletionValidatesOnce)  // NOLINT
     makeDragFixture();
     auto* lid = getDocument()->getObject("Lid");
     getObject()->preDrag({lid});
-    Base::Interpreter().runString(
+    runChecked(
         "_c2_check_patch = patch('UtilsAssembly.violatedJointLabels', return_value=[])\n"
         "_c2_check = _c2_check_patch.start()\n"
     );
@@ -611,16 +813,12 @@ TEST_F(AssemblyObjectTest, dragCompletionValidatesOnce)  // NOLINT
     }
     {
         Base::PyGILStateLocker lock;
-        EXPECT_EQ(static_cast<int>(Py::Long(
-            Base::Interpreter().runStringObject("_c2_check.call_count")
-        )), 0);
+        EXPECT_EQ(evalLong("_c2_check.call_count"), 0);
     }
     getObject()->postDrag();
-    Base::Interpreter().runString("_c2_check_patch.stop()");
+    runChecked("_c2_check_patch.stop()");
     Base::PyGILStateLocker lock;
-    EXPECT_EQ(static_cast<int>(Py::Long(
-        Base::Interpreter().runStringObject("_c2_check.call_count")
-    )), 1);
+    EXPECT_EQ(evalLong("_c2_check.call_count"), 1);
     EXPECT_EQ(getObject()->getLastSolverStatus(), 0);
     EXPECT_NEAR(lid->getPlacementProperty()->getValue().getPosition().z, 2, 1e-6);
 }
@@ -628,7 +826,7 @@ TEST_F(AssemblyObjectTest, dragCompletionValidatesOnce)  // NOLINT
 TEST_F(AssemblyObjectTest, geometryExceptionRejectsSolvePreparation)  // NOLINT
 {
     makeSolveFixture();
-    Base::Interpreter().runString(
+    runChecked(
         "import Part\n"
         "with patch('JointObject.solveIfAllowed'):\n"
         "    _c1_joint.JointType = 'Distance'\n"
@@ -643,7 +841,7 @@ TEST_F(AssemblyObjectTest, geometryExceptionRejectsSolvePreparation)  // NOLINT
 TEST_F(AssemblyObjectTest, geometryExceptionRejectsIslandDragPreparation)  // NOLINT
 {
     makeSolveFixture();
-    Base::Interpreter().runString(
+    runChecked(
         "import Part\n"
         "with patch('JointObject.solveIfAllowed'):\n"
         "    _c1_base.setEditorMode('Placement', 0)\n"
@@ -662,7 +860,7 @@ TEST_F(AssemblyObjectTest, geometryExceptionRejectsIslandDragPreparation)  // NO
 TEST_F(AssemblyObjectTest, rejectedDragRestoresPreparationReferencesAndFlags)  // NOLINT
 {
     makeSolveFixture();
-    Base::Interpreter().runString(
+    runChecked(
         "import JointObject\n"
         "with patch('JointObject.solveIfAllowed'):\n"
         "    _c1_joint.JointType = 'Slider'\n"
@@ -690,42 +888,42 @@ TEST_F(AssemblyObjectTest, rejectedDragRestoresPreparationReferencesAndFlags)  /
     auto* lid = getDocument()->getObject("Lid");
     const auto original = lid->getPlacementProperty()->getValue();
     getDocument()->openTransaction("Move part");
-    Base::Interpreter().runString(
+    runChecked(
         "_j117_validator = patch('UtilsAssembly.violatedJointLabels', return_value=[])\n"
         "_j117_validator.start()\n"
     );
     EXPECT_EQ(getObject()->preDrag({lid}), Assembly::SolveResult::Success);
     EXPECT_TRUE(getDocument()->hasPendingTransaction());
-    Base::Interpreter().runString("_j117_validator.stop()");
+    runChecked("_j117_validator.stop()");
     {
         Base::PyGILStateLocker lock;
-        EXPECT_TRUE(Base::Interpreter().runStringObject(
+        EXPECT_TRUE(evalTrue(
             "(_j117_screw.Reference1, _j117_screw.Reference2) == _j117_refs[::-1]"
-        ).isTrue()) << "preparation must actually swap the references";
+        )) << "preparation must actually swap the references";
     }
     lid->getPlacementProperty()->setValue(
         Base::Placement(Base::Vector3d(0, 0, 12), Base::Rotation())
     );
-    Base::Interpreter().runString(
+    runChecked(
         "_j117_validator = patch('UtilsAssembly.violatedJointLabels', return_value=None)\n"
         "_j117_validator.start()\n"
     );
     EXPECT_EQ(getObject()->postDrag(), Assembly::SolveResult::ValidationFailed);
-    Base::Interpreter().runString("_j117_validator.stop()");
+    runChecked("_j117_validator.stop()");
     {
         Base::PyGILStateLocker lock;
-        EXPECT_TRUE(Base::Interpreter().runStringObject(
+        EXPECT_TRUE(evalTrue(
             "(_j117_screw.Reference1, _j117_screw.Reference2) == _j117_refs"
-        ).isTrue()) << "native rejection must restore references before transaction abort";
+        )) << "native rejection must restore references before transaction abort";
     }
     EXPECT_TRUE(lid->getPlacementProperty()->getValue().isSame(original));
     getDocument()->abortTransaction();
     EXPECT_FALSE(getDocument()->hasPendingTransaction());
     getObject()->finishDrag();
     Base::PyGILStateLocker lock;
-    EXPECT_TRUE(Base::Interpreter().runStringObject(
+    EXPECT_TRUE(evalTrue(
         "(_j117_screw.Reference1, _j117_screw.Reference2) == _j117_refs"
-    ).isTrue());
+    ));
     EXPECT_TRUE(lid->getPlacementProperty()->getValue().isSame(original));
     for (const auto& [property, status] : flags) {
         EXPECT_EQ(property->getStatus(), status) << property->getFullName();
@@ -738,7 +936,7 @@ TEST_F(AssemblyObjectTest, rejectedDragRestoresPreparationReferencesAndFlags)  /
 TEST_F(AssemblyObjectTest, contradictoryUngroundedDragIslandIsRejected)  // NOLINT
 {
     makeSolveFixture(true);
-    Base::Interpreter().runString("_c1_base.setEditorMode('Placement', 0)");
+    runChecked("_c1_base.setEditorMode('Placement', 0)");
     auto* lid = getDocument()->getObject("Lid");
     const auto original = lid->getPlacementProperty()->getValue();
     EXPECT_EQ(getObject()->preDrag({lid}), Assembly::SolveResult::RelationsViolated);
@@ -750,7 +948,7 @@ TEST_F(AssemblyObjectTest, contradictoryUngroundedDragIslandIsRejected)  // NOLI
 TEST_F(AssemblyObjectTest, ungroundedDragCompletionValidatesSeededIsland)  // NOLINT
 {
     makeSolveFixture();
-    Base::Interpreter().runString("_c1_base.setEditorMode('Placement', 0)");
+    runChecked("_c1_base.setEditorMode('Placement', 0)");
     auto* lid = getDocument()->getObject("Lid");
     const auto original = lid->getPlacementProperty()->getValue();
     ASSERT_EQ(getObject()->preDrag({lid}), Assembly::SolveResult::Success);
@@ -766,7 +964,7 @@ TEST_F(AssemblyObjectTest, rejectedSolveRestoresHiddenDependentFlags)  // NOLINT
 {
     makeSolveFixture();
     ASSERT_EQ(pythonSolve(), 0);
-    Base::Interpreter().runString(
+    runChecked(
         "_c1_lid.Placement.Base = App.Vector(30, 0, 0)\n"
         "_j117_dependent = _c1_a.Document.addObject('App::FeaturePython', 'Dependent')\n"
         "_j117_dependent.addProperty('App::PropertyFloat', 'X')\n"
@@ -865,7 +1063,7 @@ TEST_F(AssemblyObjectTest, rejectedSolveContainsDestructorRollbackExceptions)  /
 TEST_F(AssemblyObjectTest, rejectedDragSkipsDeletedJournalObject)  // NOLINT
 {
     makeSolveFixture();
-    Base::Interpreter().runString(
+    runChecked(
         "_j119_dependent = _c1_a.Document.addObject('App::FeaturePython', 'DeletedDependent')\n"
         "_j119_dependent.addProperty('App::PropertyFloat', 'X')\n"
         "_j119_dependent.setExpression('X', 'hiddenref(Lid.Placement.Base.x)')\n"
@@ -886,7 +1084,7 @@ TEST_F(AssemblyObjectTest, rejectedDragSkipsDeletedJournalObject)  // NOLINT
 TEST_F(AssemblyObjectTest, rejectedDragDoesNotRestoreDeletedReferenceTarget)  // NOLINT
 {
     makeSolveFixture();
-    Base::Interpreter().runString(
+    runChecked(
         "_j119_target = _c1_a.Document.addObject('App::FeaturePython', 'DeletedTarget')\n"
         "_c1_a.addProperty('App::PropertyXLinkSub', 'RollbackTarget')\n"
         "_c1_a.RollbackTarget = (_j119_target, ['Face1'])\n"
@@ -908,7 +1106,7 @@ TEST_F(AssemblyObjectTest, rejectedSolveRestoresHiddenDependentPropertyFilter)  
     makeSolveFixture();
     ASSERT_EQ(pythonSolve(), 0);
     ASSERT_TRUE(App::GetApplication().isFineGrainedRecomputeEnabled());
-    Base::Interpreter().runString(
+    runChecked(
         "_c1_lid.Placement.Base = App.Vector(30, 0, 0)\n"
         "_j119_binding = _c1_a.Document.addObject('App::FeaturePython', 'Binding')\n"
         "_j119_binding.addProperty('App::PropertyFloat', 'X')\n"

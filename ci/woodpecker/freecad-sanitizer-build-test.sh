@@ -178,7 +178,7 @@ if [ "$mode" = "asan-ubsan" ]; then
       exit 1
     fi
     echo "== [$mode] Python integration via instrumented FreeCADCmd =="
-    FREECAD_CMD="$build_dir/bin/FreeCADCmd" FREECAD_INTEGRATION_JOBS="${FREECAD_INTEGRATION_JOBS:-2}" \
+    FREECAD_CMD="$build_dir/bin/FreeCADCmd" FREECAD_INTEGRATION_JOBS=1 \
       sh "$script_dir/freecad-integration-tests.sh"
   fi
   echo "freecad-sanitizer-build-test (asan-ubsan+lsan): PASS"

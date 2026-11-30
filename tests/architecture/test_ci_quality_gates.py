@@ -37,7 +37,12 @@ class WorkflowQualityGateTests(unittest.TestCase):
 
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
         base_when = self.load_workflow("ci.yml")["when"]
-        for wf_name in ("ci-sanitizers.yml", "ci-tsan.yml"):
+        for wf_name in (
+            "ci-sanitizers.yml",
+            "ci-tsan.yml",
+            "ci-valgrind-memcheck.yml",
+            "ci-valgrind-helgrind.yml",
+        ):
             with self.subTest(workflow=wf_name):
                 wf = self.load_workflow(wf_name)
                 self.assertEqual(wf["when"], base_when)
@@ -48,7 +53,9 @@ class WorkflowQualityGateTests(unittest.TestCase):
         ci_steps = {s["name"]: s for s in self.load_workflow("ci.yml")["steps"]}
         san_steps = {s["name"]: s for s in self.load_workflow("ci-sanitizers.yml")["steps"]}
         tsan_steps = {s["name"]: s for s in self.load_workflow("ci-tsan.yml")["steps"]}
-        all_steps = {**ci_steps, **san_steps, **tsan_steps}
+        memcheck_steps = {s["name"]: s for s in self.load_workflow("ci-valgrind-memcheck.yml")["steps"]}
+        helgrind_steps = {s["name"]: s for s in self.load_workflow("ci-valgrind-helgrind.yml")["steps"]}
+        all_steps = {**ci_steps, **san_steps, **tsan_steps, **memcheck_steps, **helgrind_steps}
 
         required_steps = (
             "freecad-arch-tests",
@@ -67,6 +74,8 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "freecad-resource-leaks",
             "freecad-backward-compat",
             "freecad-diff-coverage",
+            "freecad-valgrind-memcheck",
+            "freecad-valgrind-helgrind",
         )
         for name in required_steps:
             self.assertIn(name, all_steps, f"missing quality gate step {name}")

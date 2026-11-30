@@ -1,0 +1,7 @@
+# Valgrind Memcheck suppressions for the FreeCAD merge gate.
+#
+# This file intentionally contains no suppression blocks. Memcheck already
+# applies its own libc suppressions. A block may be added here only when a
+# retained XML report shows every frame outside src/ and libFreeCAD*, the
+# kind is named, and the pipeline that produced the report is recorded above
+# the block. Do not suppress a FreeCAD frame.

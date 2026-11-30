@@ -1,0 +1,8 @@
+# Valgrind Helgrind suppressions for the FreeCAD merge gate.
+#
+# This file intentionally contains no suppression blocks. A block may be added
+# only when a retained XML report shows every frame outside src/ and
+# libFreeCAD*, the race or lock-order kind is named, and the pipeline that
+# produced the report is recorded above the block. Do not suppress a FreeCAD
+# frame. A Qt or Coin stack is not a reason for a library-wide suppression:
+# that pattern also hides FreeCAD frames reached through those libraries.

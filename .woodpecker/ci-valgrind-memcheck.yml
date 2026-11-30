@@ -1,0 +1,50 @@
+# =============================================================================
+# FreeCAD Woodpecker CI — Valgrind Memcheck
+# =============================================================================
+# Independent of the ASan and TSan workflows. Own non-sanitized Debug build.
+# Memcheck runs every native test binary, Python integration, the GUI suite,
+# and the MCP tests that launch FreeCAD. Reachable leaks are reported and do
+# not fail the gate. Definite, indirect, and possible leaks do.
+# =============================================================================
+
+when:
+  - event: [manual, tag]
+  - event: pull_request
+    branch: &ci_pr_targets [FreeCAD-start, "fix/*", "chore/*", "integrate/*"]
+    evaluate: 'CI_COMMIT_PULL_REQUEST_DRAFT != "true"'
+  - event: pull_request_metadata
+    branch: *ci_pr_targets
+    evaluate: 'CI_PIPELINE_EVENT_REASON == "ready_for_review"'
+
+labels:
+  backend: docker
+
+variables:
+  - &freecad_ci_deps_image 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
+  - &freecad_ccache_env
+    CCACHE_DIR: /woodpecker-cache/ccache
+    CCACHE_COMPILERCHECK: content
+    CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,pch_defines,time_macros
+    CCACHE_MAXSIZE: 8G
+  - &freecad_ccache_volume
+    - freecad-ci-ccache:/woodpecker-cache/ccache
+
+clone:
+  - name: clone-all-submodules
+    image: woodpeckerci/plugin-git
+    settings:
+      recursive: true
+      tags: true
+      depth: 50
+
+steps:
+  - name: freecad-valgrind-memcheck
+    image: *freecad_ci_deps_image
+    pull: true
+    depends_on: []
+    environment:
+      <<: *freecad_ccache_env
+      VALGRIND_TOOL: memcheck
+    volumes: *freecad_ccache_volume
+    commands:
+      - sh ci/woodpecker/freecad-valgrind.sh
