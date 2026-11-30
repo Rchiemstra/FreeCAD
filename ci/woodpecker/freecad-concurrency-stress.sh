@@ -46,7 +46,7 @@ run_stress_gtest() {
   fi
   python3 "$script_dir/check-test-results.py" gtest \
     --binary "$bin_name" \
-    --filter "$filter" \
+    "--filter=$filter" \
     --exit-code "$rc" \
     --log "$log" \
     "$xml"

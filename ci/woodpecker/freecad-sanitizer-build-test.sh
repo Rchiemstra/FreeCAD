@@ -52,8 +52,9 @@ if [ -n "${CCACHE_DIR:-}" ]; then
 fi
 
 echo "== Configuring $mode in $build_dir =="
-# BUILD_GUI=ON is required by SetupQt.cmake's qt_add_translation macro, while
-# Ninja only builds the explicitly requested Base/App/Spreadsheet test targets.
+# Use FreeCAD's standard module set at configure time so inter-module CMake
+# dependency checks (CheckInterModuleDependencies.cmake) always pass, while
+# Ninja builds only the targeted core/spreadsheet test binaries below.
 # shellcheck disable=SC2086
 cmake -S "$repo_root" -B "$build_dir" -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -64,17 +65,7 @@ cmake -S "$repo_root" -B "$build_dir" -G Ninja \
   -DFREECAD_USE_PCH=OFF \
   -DFREECAD_VERSION_INCLUDE_GIT=OFF \
   -DENABLE_DEVELOPER_TESTS=ON \
-  $san_cmake_args \
-  -DBUILD_GUI=ON \
-  -DBUILD_SPREADSHEET=ON \
-  -DBUILD_ADDONMGR=OFF -DBUILD_ASSEMBLY=OFF -DBUILD_BIM=OFF -DBUILD_CAM=OFF \
-  -DBUILD_DRAFT=OFF -DBUILD_FEM=OFF -DBUILD_FLAT_MESH=OFF -DBUILD_HELP=OFF \
-  -DBUILD_IMPORT=OFF -DBUILD_INSPECTION=OFF -DBUILD_MATERIAL=OFF -DBUILD_MEASURE=OFF \
-  -DBUILD_MESH=OFF -DBUILD_MESH_PART=OFF -DBUILD_OPENSCAD=OFF -DBUILD_PART=OFF \
-  -DBUILD_PART_DESIGN=OFF -DBUILD_PLOT=OFF -DBUILD_POINTS=OFF -DBUILD_REVERSEENGINEERING=OFF \
-  -DBUILD_ROBOT=OFF -DBUILD_SHOW=OFF -DBUILD_SKETCHER=OFF \
-  -DBUILD_START=OFF -DBUILD_SURFACE=OFF -DBUILD_TECHDRAW=OFF -DBUILD_TEST=OFF \
-  -DBUILD_TUX=OFF -DBUILD_WEB=OFF
+  $san_cmake_args
 
 echo "== Building $mode targets ($targets) with -j $jobs =="
 # shellcheck disable=SC2086
@@ -92,7 +83,10 @@ run_checked_gtest() {
   stem="$results/${bin_name}-${repeat}"
   xml="${stem}.xml"
   log="${stem}.log"
-  exe="$repo_root/$build_dir/tests/$bin_name"
+  case "$build_dir" in
+    /*) exe="$build_dir/tests/$bin_name" ;;
+    *) exe="$repo_root/$build_dir/tests/$bin_name" ;;
+  esac
   rm -f "$xml" "$log"
   set -- "$exe" "--gtest_filter=$filter" "--gtest_output=xml:$xml"
   if [ "$repeat" -gt 1 ]; then
@@ -103,15 +97,20 @@ run_checked_gtest() {
   fi
   echo "== [$mode] running $bin_name (filter=$filter repeat=$repeat) =="
   set +e
-  (cd /tmp && "$@") >"$log" 2>&1
-  rc=$?
+  if [ "$mode" = "tsan" ] && setarch "$(uname -m)" -R true 2>/dev/null; then
+    (cd /tmp && setarch "$(uname -m)" -R "$@") >"$log" 2>&1
+    rc=$?
+  else
+    (cd /tmp && "$@") >"$log" 2>&1
+    rc=$?
+  fi
   set -e
   if [ "$rc" -ne 0 ]; then
     tail -n 120 "$log" >&2
   fi
   python3 "$script_dir/check-test-results.py" gtest \
     --binary "$bin_name" \
-    --filter "$filter" \
+    "--filter=$filter" \
     --exit-code "$rc" \
     --log "$log" \
     "$xml"
@@ -126,10 +125,13 @@ if [ "$mode" = "asan-ubsan" ]; then
   # allow_user_segv_handler=1:handle_segv=0 lets CrashReporterTests verify its signal handler.
   export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=0:allocator_may_return_null=1:allow_user_segv_handler=1:handle_segv=0"
 
-  run_checked_gtest Base_tests_run "*"
-  # Exclude only the 2 Part::Box tests (BUILD_PART=OFF) and the RLIMIT_AS OOM
-  # worker test whose virtual-address cap conflicts with ASan shadow memory.
-  app_filter="-DocumentObjectTest.getSubObjectList:MoveProperty.staticProperty:GeometryProcessBackendTest.classifiesCrashOomTimeoutAndLostHeartbeat"
+  # CrashReporterTests.realCrashCapturesUsableFrames spawns a death-test child
+  # whose SIGSEGV is intercepted by ASan before FreeCAD's .fcrash handler runs.
+  run_checked_gtest Base_tests_run "-CrashReporterTests.realCrashCapturesUsableFrames"
+  # Exclude only the 3 Part::Box tests (Part is not built in this core target
+  # slice) and the RLIMIT_AS OOM worker test whose virtual-address cap
+  # conflicts with ASan shadow memory.
+  app_filter="-DocumentObjectTest.getSubObjectList:MoveProperty.staticProperty:PropertyExpressionEngineTest.executeCrossPropertyReference:GeometryProcessBackendTest.classifiesCrashOomTimeoutAndLostHeartbeat"
   run_checked_gtest App_tests_run "$app_filter"
   run_checked_gtest Spreadsheet_tests_run "*"
 
@@ -143,7 +145,8 @@ else
   export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:history_size=7:suppressions=$script_dir/sanitizers/tsan.supp"
   repeat="${FREECAD_TSAN_REPEAT:-3}"
   tsan_app_filter="DocumentExecutionLane*:DocumentCollaborationConcurrency*:DocumentCrossDocumentSnapshot*:DocumentCommitCoordinator*:DocumentRecomputeCoordinator*:RecomputeHandle*:DocumentExecutionStall*:DocumentExecutionTelemetry*:DocumentMutationAuthority*:LaneTerminalFinalize*:PreparedEdit*:CollaborationRegistry*:CollaborativeSetProperty*"
-  run_checked_gtest App_tests_run "$tsan_app_filter" "$repeat" 1
   run_checked_gtest Base_tests_run "-CrashReporterTests.*" 1 0
+  run_checked_gtest Spreadsheet_tests_run "*" 1 0
+  run_checked_gtest App_tests_run "$tsan_app_filter" "$repeat" 1
   echo "freecad-sanitizer-build-test (tsan): PASS"
 fi

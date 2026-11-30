@@ -43,6 +43,9 @@ steps:
   - name: freecad-tsan-concurrency
     image: *freecad_ci_deps_image
     pull: true
+    # Linux 6.6+/7.0 high-entropy ASLR (vm.mmap_rnd_bits=32) requires
+    # personality(ADDR_NO_RANDOMIZE) via `setarch -R` for libtsan.
+    privileged: true
     depends_on: []
     environment:
       <<: *freecad_ccache_env

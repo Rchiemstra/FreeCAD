@@ -74,16 +74,17 @@ def run_task(task: tuple[int, str, int, str]) -> tuple[str, int, int, str, float
     binary = Path("build/debug/tests") / name
     stem = results / f"{name}-{part_idx}"
     sandbox = Path(tempfile.mkdtemp(prefix=f"gtest-{name}-{part_idx}-", dir=str(results)))
+    sandbox.chmod(0o755)
     home = sandbox / "home"
     tmp = sandbox / "tmp"
     xdg_cfg = sandbox / "xdg-config"
     xdg_data = sandbox / "xdg-data"
-    xdg_run = sandbox / "xdg-runtime"
-    for d in (home, tmp, xdg_cfg, xdg_data, xdg_run):
+    for d in (home, tmp, xdg_cfg, xdg_data):
         d.mkdir(parents=True, exist_ok=True)
-    xdg_run.chmod(0o700)
+    tmp.chmod(0o1777)
 
     env = os.environ.copy()
+    env.pop("XDG_RUNTIME_DIR", None)
     env.update(
         HOME=str(home),
         TMPDIR=str(tmp),
@@ -91,7 +92,6 @@ def run_task(task: tuple[int, str, int, str]) -> tuple[str, int, int, str, float
         TMP=str(tmp),
         XDG_CONFIG_HOME=str(xdg_cfg),
         XDG_DATA_HOME=str(xdg_data),
-        XDG_RUNTIME_DIR=str(xdg_run),
         FREECAD_USER_HOME=str(home),
         FREECAD_USER_DATA=str(xdg_data),
     )

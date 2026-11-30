@@ -99,12 +99,20 @@ def parse_module_summary(output: str) -> tuple[int, int, int]:
 
 
 def _isolated_env(sandbox: Path) -> dict[str, str]:
+    # Woodpecker runs as root and tests like TestModelDiff drop privileges to
+    # nobody (uid 65534) inside $TMPDIR; keep the sandbox traversable and tmp
+    # world-writable (sticky) just like /tmp.
+    sandbox.chmod(0o755)
     home = sandbox / "home"
     tmp = sandbox / "tmp"
     xdg_cfg = sandbox / "xdg-config"
     xdg_data = sandbox / "xdg-data"
     for d in (home, tmp, xdg_cfg, xdg_data):
         d.mkdir(parents=True, exist_ok=True)
+    tmp.chmod(0o1777)
+    home.chmod(0o755)
+    xdg_cfg.chmod(0o755)
+    xdg_data.chmod(0o755)
     env = os.environ.copy()
     env.update(
         HOME=str(home),

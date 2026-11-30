@@ -1016,15 +1016,23 @@ def _gui_jobs_default() -> int:
 
 
 def _worker_env(sandbox: Path) -> tuple[dict[str, str], Path]:
+    # Woodpecker runs as root and tests like TestModelDiffGui drop privileges
+    # to nobody (uid 65534) inside $TMPDIR; keep the sandbox traversable and
+    # tmp sticky world-writable like /tmp, and avoid forcing an unprivileged
+    # child onto a root-only XDG_RUNTIME_DIR.
+    sandbox.chmod(0o755)
     home = sandbox / "home"
     data = sandbox / "data"
     cfg = sandbox / "config"
-    runtime = sandbox / "runtime"
     tmp = sandbox / "tmp"
-    for d in (home, data, cfg, runtime, tmp):
+    for d in (home, data, cfg, tmp):
         d.mkdir(parents=True, exist_ok=True)
-    runtime.chmod(0o700)
+    tmp.chmod(0o1777)
+    home.chmod(0o755)
+    data.chmod(0o755)
+    cfg.chmod(0o755)
     env = os.environ.copy()
+    env.pop("XDG_RUNTIME_DIR", None)
     env.update(
         HOME=str(home),
         TMPDIR=str(tmp),
@@ -1032,7 +1040,6 @@ def _worker_env(sandbox: Path) -> tuple[dict[str, str], Path]:
         TMP=str(tmp),
         XDG_CONFIG_HOME=str(cfg),
         XDG_DATA_HOME=str(data),
-        XDG_RUNTIME_DIR=str(runtime),
         FREECAD_USER_HOME=str(home),
         FREECAD_USER_DATA=str(data),
     )
@@ -1151,10 +1158,13 @@ def run_gui_modules(
                         return 1
         return last_rc
 
-    # Parallel execution: each module group runs in an isolated sandbox and, when
-    # using the real subprocess runner on Linux with xvfb-run installed, on its
-    # own dedicated Xvfb display. Captured output is flushed atomically per unit
+    # Parallel execution: each unit runs in an isolated sandbox and, when using
+    # the real subprocess runner on Linux with xvfb-run installed, on its own
+    # dedicated Xvfb display. Captured output is flushed atomically per unit
     # under log_lock so check-log-errors.py preserves exact module attribution.
+    # For modules split into aggregate + class units (TestSketcherGui), run the
+    # aggregate unit first and then fan out its class units across the pool so
+    # TestSketcherOffsetGui does not serialize behind the other 6 class units.
     log_lock = threading.Lock()
     xvfb = shutil.which("xvfb-run") if run is run_and_capture else None
     scheduled_mods = sorted(
@@ -1163,74 +1173,90 @@ def run_gui_modules(
     )
     _log(f"Running {len(scheduled_mods)} GUI module groups in parallel (jobs={jobs}).")
 
-    def execute_module_group(mod: str) -> int:
-        units = units_for_module(mod)
-        group_rc = 0
-        sandbox = Path(tempfile.mkdtemp(prefix=f"fc-gui-{mod}-"))
+    def execute_unit(unit: str) -> int:
+        sandbox = Path(tempfile.mkdtemp(prefix=f"fc-gui-{unit}-"))
         try:
             env, data_dir = _worker_env(sandbox)
             worker_report_roots = (
                 [crash_reports_dir] if crash_reports_dir is not None else [data_dir]
             )
-            if len(units) > 1:
-                with log_lock:
-                    _log(
-                        f"\nRunning registered suite {mod}, then {len(units) - 1} class units"
-                    )
-            for unit in units:
-                before_reports = _fcrash_files_under(worker_report_roots)
-                cmd = _line_buffered([freecad_exec, "-t", unit])
-                if crash_helper:
-                    cmd = _with_crash_helper(cmd)
-                if run is run_and_capture:
-                    if xvfb:
-                        worker_env = dict(env)
-                        worker_env.pop("DISPLAY", None)
-                        exec_cmd = [xvfb, "-a", "-s", "-screen 0 1024x768x24", *cmd]
-                        rc, out = run_and_capture(exec_cmd, stream=False, env=worker_env)
-                    else:
-                        rc, out = run_and_capture(cmd, stream=False, env=env)
+            with log_lock:
+                _log(f"[parallel] starting {unit}")
+            before_reports = _fcrash_files_under(worker_report_roots)
+            cmd = _line_buffered([freecad_exec, "-t", unit])
+            if crash_helper:
+                cmd = _with_crash_helper(cmd)
+            if run is run_and_capture:
+                if xvfb:
+                    worker_env = dict(env)
+                    worker_env.pop("DISPLAY", None)
+                    exec_cmd = [xvfb, "-a", "-s", "-screen 0 1024x768x24", *cmd]
+                    rc, out = run_and_capture(exec_cmd, stream=False, env=worker_env)
                 else:
-                    rc, out = run(cmd)
-                eval_rc, eval_err = evaluate_unit_result(
-                    rc, out, mandatory=unit in required_suites
-                )
-                with log_lock:
-                    _log(f"\nRunning GUI tests for module: {unit}")
-                    if out:
-                        sys.stdout.write(out)
-                        if not out.endswith("\n"):
-                            sys.stdout.write("\n")
-                        sys.stdout.flush()
-                    if eval_rc != 0:
-                        _log(f"Module {unit}: {eval_err}", error=True)
-                        group_rc = eval_rc
-                        if _died_from_signal(rc):
-                            _log(
-                                f"Stopping {mod} after {unit}: FreeCAD GUI child segfaulted.",
-                                error=True,
-                            )
-                            _emit_crash_reports(
-                                worker_report_roots,
-                                before_reports,
-                                freecad_exec=freecad_exec,
-                                symbolize=symbolize,
-                            )
-                            gdb_out = _rerun_under_gdb(freecad_exec, unit, run)
-                            if gdb_out:
-                                _log(gdb_out, error=True)
-                            return 1
-            return group_rc
+                    rc, out = run_and_capture(cmd, stream=False, env=env)
+            else:
+                rc, out = run(cmd)
+            eval_rc, eval_err = evaluate_unit_result(
+                rc, out, mandatory=unit in required_suites
+            )
+            with log_lock:
+                _log(f"\nRunning GUI tests for module: {unit}")
+                if out:
+                    sys.stdout.write(out)
+                    if not out.endswith("\n"):
+                        sys.stdout.write("\n")
+                    sys.stdout.flush()
+                if eval_rc != 0:
+                    _log(f"Module {unit}: {eval_err}", error=True)
+                    if _died_from_signal(rc):
+                        _log(
+                            f"Stopping {unit}: FreeCAD GUI child segfaulted.",
+                            error=True,
+                        )
+                        _emit_crash_reports(
+                            worker_report_roots,
+                            before_reports,
+                            freecad_exec=freecad_exec,
+                            symbolize=symbolize,
+                        )
+                        gdb_out = _rerun_under_gdb(freecad_exec, unit, run)
+                        if gdb_out:
+                            _log(gdb_out, error=True)
+                        return 1
+            return eval_rc
         finally:
             shutil.rmtree(sandbox, ignore_errors=True)
 
     last_rc = 0
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        future_map = {pool.submit(execute_module_group, mod): mod for mod in scheduled_mods}
-        for future in as_completed(future_map):
-            rc = future.result()
-            if rc != 0:
-                last_rc = rc
+        pending = {}
+        followups: dict[str, list[str]] = {}
+        for mod in scheduled_mods:
+            units = units_for_module(mod)
+            if len(units) > 1:
+                with log_lock:
+                    _log(
+                        f"\nRunning registered suite {mod}, then {len(units) - 1} class units"
+                    )
+                followups[units[0]] = list(units[1:])
+            pending[pool.submit(execute_unit, units[0])] = units[0]
+
+        while pending:
+            done_iter = as_completed(list(pending))
+            for future in done_iter:
+                unit = pending.pop(future)
+                rc = future.result()
+                if rc != 0:
+                    last_rc = rc
+                if unit in followups:
+                    # Schedule heaviest class unit (TestSketcherOffsetGui) first.
+                    extras = sorted(
+                        followups.pop(unit),
+                        key=lambda name: (0 if "OffsetGui" in name else 1, name),
+                    )
+                    for extra in extras:
+                        pending[pool.submit(execute_unit, extra)] = extra
+                    break
     return last_rc
 
 
