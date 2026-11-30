@@ -407,6 +407,11 @@ Document& DocumentCollaborationService::document() const noexcept
     return _document;
 }
 
+std::unique_lock<std::recursive_mutex> DocumentCollaborationService::lockCommitMutex() const
+{
+    return std::unique_lock<std::recursive_mutex>(_document.collaborationCommitMutex());
+}
+
 bool DocumentCollaborationService::runOnOwnerThread(const std::function<bool()>& fn)
 {
     if (!fn) {

@@ -197,6 +197,9 @@ protected:
     int fileVersion {1};
     // NOLINTEND
 
+    /// Tear down CharStream before derived stream members are destroyed.
+    void closeCharStream() noexcept;
+
 public:
     Writer(const Writer&) = delete;
     Writer(Writer&&) = delete;
@@ -267,6 +270,10 @@ class BaseExport StringWriter: public Writer
 {
 
 public:
+    ~StringWriter() override
+    {
+        closeCharStream();
+    }
     std::ostream& Stream() override
     {
         return StrStream;

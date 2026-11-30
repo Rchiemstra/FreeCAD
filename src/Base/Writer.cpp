@@ -92,6 +92,11 @@ Writer::Writer()
 
 Writer::~Writer() = default;
 
+void Writer::closeCharStream() noexcept
+{
+    CharStream.reset();
+}
+
 void Writer::clear()
 {
     Stream().clear();
@@ -383,6 +388,7 @@ void ZipWriter::writeFiles()
 
 ZipWriter::~ZipWriter()
 {
+    closeCharStream();
     ZipStream.close();
 }
 
@@ -392,7 +398,10 @@ FileWriter::FileWriter(const char* DirName)
     : DirName(DirName)
 {}
 
-FileWriter::~FileWriter() = default;
+FileWriter::~FileWriter()
+{
+    closeCharStream();
+}
 
 void FileWriter::putNextEntry(const char* file, const char* obj)
 {
