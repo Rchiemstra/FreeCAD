@@ -399,6 +399,16 @@ steps:
       - cat .ci-images/identity.txt
       - sh ci/woodpecker/freecad-backward-compat.sh
 
+  # Diff-line coverage: gcov/llvm-cov and coverage.py on PR-modified lines.
+  # Changed executable lines and the branches on those lines must each be >= 85%.
+  - name: freecad-diff-coverage
+    image: *freecad_ci_deps_image
+    pull: true
+    depends_on: [freecad-debug-build]
+    commands:
+      - cat .ci-images/identity.txt
+      - sh ci/woodpecker/freecad-diff-coverage.sh
+
   - name: freecad-release-linux
     image: *freecad_ci_deps_image
     pull: true

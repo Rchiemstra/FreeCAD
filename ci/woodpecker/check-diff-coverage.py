@@ -1,0 +1,930 @@
+#!/usr/bin/env python3
+"""Diff-line coverage gate.
+
+Measures PR-modified C/C++ and Python lines only. C/C++ coverage comes from
+gcov JSON (GCC) or llvm-cov export JSON (Clang). Python coverage comes from
+coverage.py JSON. New or changed executable lines, and the branches on those
+lines, must each be at least 85 percent covered.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+THRESHOLD_PERCENT = 85
+_CPP_SUFFIXES = (".c", ".cc", ".cpp", ".cxx")
+_HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx")
+_PY_SUFFIXES = (".py", ".pyi")
+_SOURCE_SUFFIXES = _CPP_SUFFIXES + _HEADER_SUFFIXES + _PY_SUFFIXES
+_SKIP_PREFIXES = ("src/3rdParty/", "src/3rdparty/")
+
+
+@dataclass
+class LineCov:
+    count: int = 0
+    branches: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Report:
+    line_covered: int
+    line_total: int
+    branch_covered: int
+    branch_total: int
+    missing: tuple[str, ...]
+    ok: bool
+
+
+def meets(covered: int, total: int, percent: int = THRESHOLD_PERCENT) -> bool:
+    if total < 0 or covered < 0:
+        raise ValueError("coverage counts must be non-negative")
+    if total == 0:
+        return True
+    return covered * 100 >= percent * total
+
+
+def parse_added_lines(diff_text: str) -> dict[str, set[int]]:
+    """Return new-file line numbers added or modified by a unified diff."""
+    changed: dict[str, set[int]] = {}
+    path: str | None = None
+    new_line = 0
+    skipping_binary = False
+    for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            path = None
+            skipping_binary = False
+            continue
+        if raw.startswith("Binary files "):
+            skipping_binary = True
+            path = None
+            continue
+        if raw.startswith("+++ "):
+            name = raw[4:].strip()
+            if name == "/dev/null" or skipping_binary:
+                path = None
+            else:
+                if name.startswith("b/"):
+                    name = name[2:]
+                path = name
+                changed.setdefault(path, set())
+            continue
+        if path is None or raw.startswith("--- "):
+            continue
+        match = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
+        if match:
+            new_line = int(match.group(1))
+            continue
+        if raw.startswith("+"):
+            changed[path].add(new_line)
+            new_line += 1
+            continue
+        if raw.startswith("-"):
+            continue
+        if raw.startswith("\\"):
+            continue
+        new_line += 1
+    return {name: lines for name, lines in changed.items() if lines}
+
+
+def measured_sources(changed: dict[str, set[int]]) -> dict[str, set[int]]:
+    selected: dict[str, set[int]] = {}
+    for name, lines in changed.items():
+        suffix = Path(name).suffix.lower()
+        if suffix not in _SOURCE_SUFFIXES:
+            continue
+        posix = name.replace("\\", "/")
+        if posix.startswith(_SKIP_PREFIXES):
+            continue
+        selected[posix] = set(lines)
+    return selected
+
+
+def _merge_line(existing: LineCov, count: int, branches: list[int]) -> None:
+    existing.count = max(existing.count, count)
+    if not existing.branches:
+        existing.branches = list(branches)
+        return
+    if branches and len(existing.branches) == len(branches):
+        existing.branches = [max(left, right) for left, right in zip(existing.branches, branches)]
+    elif branches:
+        existing.branches.extend(branches)
+
+
+def _repo_key(candidate: str, repo_root: Path | None, known: set[str]) -> str:
+    text = candidate.replace("\\", "/")
+    if repo_root is not None:
+        root = repo_root.resolve().as_posix().rstrip("/")
+        try:
+            resolved = Path(text).resolve().as_posix()
+        except OSError:
+            resolved = text
+        if resolved == root or resolved.startswith(root + "/"):
+            text = resolved[len(root) + 1 :]
+    if text in known:
+        return text
+    matches = [name for name in known if text.endswith("/" + name)]
+    if len(matches) == 1:
+        return matches[0]
+    return text
+
+
+def load_gcov_json(payload: dict, repo_root: Path | None = None, known: set[str] | None = None) -> dict[str, dict[int, LineCov]]:
+    known = known or set()
+    files: dict[str, dict[int, LineCov]] = {}
+    for entry in payload.get("files", []):
+        name = _repo_key(str(entry.get("file", "")), repo_root, known)
+        lines = files.setdefault(name, {})
+        for line in entry.get("lines", []):
+            number = int(line.get("line_number", 0))
+            if number <= 0:
+                continue
+            branches = [int(branch.get("count", 0)) for branch in line.get("branches", [])]
+            slot = lines.setdefault(number, LineCov())
+            _merge_line(slot, int(line.get("count", 0)), branches)
+    return files
+
+
+def _segment_lines(segments: list) -> dict[int, int]:
+    """Map a source line to the highest counted llvm-cov segment on it."""
+    counts: dict[int, int] = {}
+    seen: set[int] = set()
+    for segment in segments:
+        if not isinstance(segment, list) or len(segment) < 4:
+            continue
+        line = int(segment[0])
+        count = int(segment[2])
+        has_count = bool(segment[3])
+        if line <= 0 or not has_count:
+            continue
+        seen.add(line)
+        counts[line] = max(counts.get(line, 0), count)
+    return {line: counts.get(line, 0) for line in seen}
+
+
+def _llvm_branches(raw_branches: list) -> dict[int, list[int]]:
+    grouped: dict[int, list[int]] = {}
+    for branch in raw_branches:
+        if isinstance(branch, dict):
+            line = int(branch.get("line", branch.get("line_start", 0)))
+            count = int(branch.get("count", branch.get("execution_count", 0)))
+            if line > 0:
+                grouped.setdefault(line, []).append(count)
+            continue
+        if not isinstance(branch, list) or len(branch) < 5:
+            continue
+        line = int(branch[0])
+        if line <= 0:
+            continue
+        taken = int(branch[4])
+        grouped.setdefault(line, []).append(taken)
+        if len(branch) >= 6:
+            grouped[line].append(int(branch[5]))
+    return grouped
+
+
+def load_llvm_cov_json(payload: dict, repo_root: Path | None = None, known: set[str] | None = None) -> dict[str, dict[int, LineCov]]:
+    known = known or set()
+    files: dict[str, dict[int, LineCov]] = {}
+    data = payload.get("data", [])
+    if not data and "files" in payload:
+        data = [{"files": payload.get("files", [])}]
+    for chunk in data:
+        for entry in chunk.get("files", []):
+            name = _repo_key(str(entry.get("filename", entry.get("file", ""))), repo_root, known)
+            lines = files.setdefault(name, {})
+            counts = _segment_lines(entry.get("segments", []))
+            branches = _llvm_branches(entry.get("branches", []))
+            for number, count in counts.items():
+                slot = lines.setdefault(number, LineCov())
+                _merge_line(slot, count, branches.get(number, []))
+            for number, branch_counts in branches.items():
+                slot = lines.setdefault(number, LineCov())
+                _merge_line(slot, slot.count, branch_counts)
+    return files
+
+
+def load_coverage_py_json(payload: dict, repo_root: Path | None = None, known: set[str] | None = None) -> dict[str, dict[int, LineCov]]:
+    known = known or set()
+    files: dict[str, dict[int, LineCov]] = {}
+    for name, entry in payload.get("files", {}).items():
+        key = _repo_key(str(name), repo_root, known)
+        lines = files.setdefault(key, {})
+        executed = {int(number) for number in entry.get("executed_lines", [])}
+        missing = {int(number) for number in entry.get("missing_lines", [])}
+        branch_hits: dict[int, list[int]] = {}
+        for source, _dest in entry.get("executed_branches", []):
+            branch_hits.setdefault(int(source), []).append(1)
+        for source, _dest in entry.get("missing_branches", []):
+            branch_hits.setdefault(int(source), []).append(0)
+        for number in executed | missing | set(branch_hits):
+            slot = lines.setdefault(number, LineCov())
+            _merge_line(slot, 1 if number in executed else 0, branch_hits.get(number, []))
+    return files
+
+
+def merge_coverage(*maps: dict[str, dict[int, LineCov]]) -> dict[str, dict[int, LineCov]]:
+    merged: dict[str, dict[int, LineCov]] = {}
+    for one in maps:
+        for name, lines in one.items():
+            dest = merged.setdefault(name, {})
+            for number, line in lines.items():
+                slot = dest.setdefault(number, LineCov())
+                _merge_line(slot, line.count, line.branches)
+    return merged
+
+
+def _looks_like_code(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped or stripped.startswith(("//", "#", "/*", "*", "*/")):
+        return False
+    if stripped in {"{", "}", "};", "public:", "private:", "protected:"}:
+        return False
+    return True
+
+
+def evaluate(
+    changed: dict[str, set[int]],
+    coverage: dict[str, dict[int, LineCov]],
+    sources: dict[str, list[str]],
+    percent: int = THRESHOLD_PERCENT,
+) -> Report:
+    line_covered = 0
+    line_total = 0
+    branch_covered = 0
+    branch_total = 0
+    missing: list[str] = []
+    for name in sorted(changed):
+        file_lines = coverage.get(name)
+        numbers = changed[name]
+        text = sources.get(name, [])
+        if file_lines is None:
+            for number in sorted(numbers):
+                content = text[number - 1] if 0 < number <= len(text) else ""
+                if not _looks_like_code(content):
+                    continue
+                line_total += 1
+                missing.append(f"{name}:{number} unmeasured line")
+            continue
+        for number in sorted(numbers):
+            line = file_lines.get(number)
+            if line is None:
+                continue
+            line_total += 1
+            if line.count > 0:
+                line_covered += 1
+            else:
+                missing.append(f"{name}:{number} line uncovered")
+            if not line.branches:
+                continue
+            taken = sum(1 for count in line.branches if count > 0)
+            branch_total += len(line.branches)
+            branch_covered += taken
+            if taken != len(line.branches):
+                missing.append(
+                    f"{name}:{number} branch covered {taken}/{len(line.branches)}"
+                )
+    ok = meets(line_covered, line_total, percent) and meets(branch_covered, branch_total, percent)
+    return Report(line_covered, line_total, branch_covered, branch_total, tuple(missing), ok)
+
+
+def format_report(report: Report, percent: int = THRESHOLD_PERCENT) -> str:
+    def ratio(covered: int, total: int) -> str:
+        if total == 0:
+            return f"{covered}/{total} (n/a)"
+        return f"{covered}/{total} ({covered * 100 / total:.1f}%)"
+
+    lines = [
+        f"diff-line coverage: lines {ratio(report.line_covered, report.line_total)} "
+        f"branches {ratio(report.branch_covered, report.branch_total)} "
+        f"threshold {percent}%",
+    ]
+    shown = report.missing[:40]
+    lines.extend(shown)
+    if len(report.missing) > len(shown):
+        lines.append(f"... {len(report.missing) - len(shown)} more")
+    lines.append("PASS" if report.ok else "FAIL")
+    return "\n".join(lines)
+
+
+def load_json_path(path: Path) -> dict:
+    raw = path.read_bytes()
+    if path.suffix == ".gz" or raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} is not a JSON object")
+    return payload
+
+
+def detect_git_base(repo_root: Path) -> str:
+    target = os.environ.get("CI_COMMIT_TARGET_BRANCH", "").strip()
+    for ref in ((f"origin/{target}", target) if target else ()):
+        if subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", ref],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode == 0:
+            return ref
+    if subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", "HEAD~1"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    ).returncode == 0:
+        return "HEAD~1"
+    raise RuntimeError("no diff base: set CI_COMMIT_TARGET_BRANCH or fetch the PR base")
+
+
+def git_diff(repo_root: Path, base: str) -> str:
+    attempts = (["diff", "-U0", "--diff-filter=ACMR", f"{base}...HEAD"],
+                ["diff", "-U0", "--diff-filter=ACMR", base, "HEAD"])
+    error = ""
+    for args in attempts:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+        error = proc.stderr.strip()
+    raise RuntimeError(error or f"git diff against {base} failed")
+
+
+def _read_sources(repo_root: Path, names: dict[str, set[int]]) -> dict[str, list[str]]:
+    sources: dict[str, list[str]] = {}
+    for name in names:
+        path = repo_root / name
+        if path.is_file():
+            sources[name] = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return sources
+
+
+@dataclass
+class NinjaEdge:
+    output: str
+    rule: str
+    explicit: list[str]
+    variables: dict[str, str]
+
+
+def _logical_lines(text: str) -> list[str]:
+    logical: list[str] = []
+    buffer = ""
+    for line in text.splitlines():
+        if line.endswith("$") and not line.endswith("$$"):
+            buffer += line[:-1]
+            continue
+        logical.append(buffer + line)
+        buffer = ""
+    if buffer:
+        logical.append(buffer)
+    return logical
+
+
+def _expand_ninja(text: str, variables: dict[str, str]) -> str:
+    pieces: list[str] = []
+    index = 0
+    while index < len(text):
+        if text[index] != "$":
+            pieces.append(text[index])
+            index += 1
+            continue
+        if index + 1 < len(text) and text[index + 1] == "$":
+            pieces.append("$")
+            index += 2
+            continue
+        if index + 1 < len(text) and text[index + 1] == "{":
+            end = text.find("}", index + 2)
+            if end < 0:
+                raise ValueError(f"unclosed ninja variable in: {text}")
+            key = text[index + 2 : end]
+            pieces.append(variables.get(key, ""))
+            index = end + 1
+            continue
+        end = index + 1
+        while end < len(text) and (text[end].isalnum() or text[end] == "_"):
+            end += 1
+        key = text[index + 1 : end]
+        pieces.append(variables.get(key, ""))
+        index = end
+    return "".join(pieces)
+
+
+def _split_ninja_assignment(line: str) -> tuple[str, str]:
+    """Split a ninja ``KEY = value`` line without dropping a meaningful trailing space."""
+    body = line.lstrip()
+    key, _, value = body.partition("=")
+    if value.startswith(" "):
+        value = value[1:]
+    return key.rstrip(), value
+
+
+def parse_ninja(text: str) -> tuple[dict[str, str], dict[str, NinjaEdge]]:
+    rules: dict[str, str] = {}
+    edges: dict[str, NinjaEdge] = {}
+    current_rule: str | None = None
+    current_edge: NinjaEdge | None = None
+    for line in _logical_lines(text):
+        if not line.strip() or line.lstrip().startswith("#"):
+            current_rule = None
+            current_edge = None
+            continue
+        if line.startswith("rule "):
+            current_rule = line.split(None, 1)[1].strip()
+            current_edge = None
+            rules.setdefault(current_rule, "")
+            continue
+        if line.startswith("build "):
+            current_rule = None
+            header = line[len("build ") :]
+            outputs, _, rest = header.partition(":")
+            rest = rest.strip()
+            rule, _, inputs = rest.partition(" ")
+            explicit = inputs
+            if "||" in explicit:
+                explicit = explicit.split("||", 1)[0]
+            if "|" in explicit:
+                explicit = explicit.split("|", 1)[0]
+            output = outputs.split()[0]
+            current_edge = NinjaEdge(output, rule, explicit.split(), {})
+            edges[output] = current_edge
+            continue
+        if line.startswith(" ") and current_rule and "=" in line:
+            key, value = _split_ninja_assignment(line)
+            if key == "command":
+                rules[current_rule] = value
+            continue
+        if line.startswith(" ") and current_edge is not None and "=" in line:
+            key, value = _split_ninja_assignment(line)
+            current_edge.variables[key] = value
+    return rules, edges
+
+
+def load_ninja_build(build_dir: Path) -> tuple[dict[str, str], dict[str, NinjaEdge]]:
+    root = build_dir / "build.ninja"
+    text = root.read_text(encoding="utf-8", errors="replace")
+    rules, edges = parse_ninja(text)
+    for line in text.splitlines():
+        if line.startswith("include "):
+            included = build_dir / line.split(None, 1)[1].strip()
+            if included.is_file():
+                more_rules, more_edges = parse_ninja(
+                    included.read_text(encoding="utf-8", errors="replace")
+                )
+                rules.update(more_rules)
+                edges.update(more_edges)
+    return rules, edges
+
+
+def _match_source(source: str, repo_root: Path, wanted: set[str]) -> str | None:
+    return _repo_key(source, repo_root, wanted) if _repo_key(source, repo_root, wanted) in wanted else None
+
+
+def instrumentation_targets(changed: set[str]) -> set[str]:
+    """Production translation units whose objects must be rebuilt with coverage."""
+    wanted: set[str] = set()
+    for name in changed:
+        suffix = Path(name).suffix.lower()
+        if suffix in _CPP_SUFFIXES:
+            wanted.add(name)
+        elif suffix in _HEADER_SUFFIXES:
+            wanted.add(str(Path(name).with_suffix(".cpp")).replace("\\", "/"))
+    return wanted
+
+
+def compile_with_coverage(command: str, output: Path) -> list[str]:
+    args = shlex.split(command)
+    if not args:
+        raise ValueError("empty compile command")
+    compiler_at = 0
+    if Path(args[0]).name == "ccache" and len(args) > 1:
+        compiler_at = 1
+    compiler = Path(args[compiler_at]).name
+    if compiler not in {"g++", "gcc", "c++", "clang++", "clang"}:
+        raise ValueError(f"unsupported compiler in coverage compile: {compiler}")
+    extra = ["--coverage", "-fprofile-update=atomic"]
+    if compiler.startswith("clang"):
+        extra = ["--coverage"]
+    insert_at = compiler_at + 1
+    if args[insert_at : insert_at + len(extra)] != extra:
+        args[insert_at:insert_at] = extra
+    rewritten: list[str] = []
+    pending: str | None = None
+    replaced_output = False
+    for arg in args:
+        if pending == "-o":
+            rewritten.append(str(output))
+            pending = None
+            replaced_output = True
+            continue
+        if pending == "-MF":
+            rewritten.append(str(output.with_suffix(".o.d")))
+            pending = None
+            continue
+        if arg in {"-o", "-MF"}:
+            rewritten.append(arg)
+            pending = arg
+            continue
+        rewritten.append(arg)
+    if not replaced_output:
+        raise ValueError("compile command has no -o output")
+    return rewritten
+
+
+def with_coverage_link(command: str) -> str:
+    """Put --coverage on the g++/clang++ invocation, including after a PRE_LINK shell prefix."""
+    for compiler in ("/usr/bin/g++", "/usr/bin/clang++", "clang++", "g++"):
+        token = compiler + " "
+        if token in command:
+            return command.replace(token, token + "--coverage ", 1)
+    return command + " --coverage"
+
+
+def coverage_link_command(
+    edge: NinjaEdge,
+    rules: dict[str, str],
+    object_map: dict[str, str],
+    output: str,
+) -> str:
+    if edge.rule not in rules or not rules[edge.rule]:
+        raise ValueError(f"ninja rule {edge.rule} has no command")
+    inputs = [object_map.get(item, item) for item in edge.explicit]
+    variables = dict(edge.variables)
+    variables["in"] = " ".join(shlex.quote(item) for item in inputs)
+    variables["out"] = shlex.quote(output)
+    variables["TARGET_FILE"] = shlex.quote(output)
+    return _expand_ninja(rules[edge.rule], variables)
+
+
+def _run(command: list[str] | str, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    if isinstance(command, str):
+        proc = subprocess.run(
+            ["sh", "-c", command],
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    else:
+        proc = subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    if proc.returncode != 0:
+        tail = (proc.stdout + proc.stderr)[-4000:]
+        shown = command if isinstance(command, str) else shlex.join(command)
+        raise RuntimeError(f"command failed ({proc.returncode}): {shown}\n{tail}")
+    return proc
+
+
+def _which(names: tuple[str, ...]) -> str | None:
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def smoke_tools() -> None:
+    """Compile and execute a tiny program under gcov, llvm-cov, and coverage.py."""
+    gxx = _which(("g++",))
+    gcov = _which(("gcov",))
+    clang = _which(("clang++", "clang++-18"))
+    llvm_cov = _which(("llvm-cov", "llvm-cov-18"))
+    missing = [name for name, found in (
+        ("g++", gxx), ("gcov", gcov), ("clang++", clang), ("llvm-cov", llvm_cov),
+    ) if not found]
+    try:
+        import coverage  # noqa: F401
+    except ImportError:
+        missing.append("coverage.py")
+    if missing:
+        raise RuntimeError("coverage tools missing: " + ", ".join(missing))
+    assert gxx and gcov and clang and llvm_cov
+    with tempfile.TemporaryDirectory(prefix="fc-cov-smoke-") as tmp_name:
+        tmp = Path(tmp_name)
+        source = tmp / "tiny.cpp"
+        source.write_text(
+            "int branch(int value) {\n"
+            "  if (value > 0)\n"
+            "    return 1;\n"
+            "  return 0;\n"
+            "}\n"
+            "int main() {\n"
+            "  return branch(1) == 1 && branch(-1) == 0 ? 0 : 1;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        _run([gxx, "--coverage", "-fprofile-update=atomic", "-c", "tiny.cpp", "-o", "tiny.o"], cwd=tmp)
+        _run([gxx, "--coverage", "tiny.o", "-o", "tiny-gcc"], cwd=tmp)
+        _run(["./tiny-gcc"], cwd=tmp)
+        _run([gcov, "--json-format", "-b", "-p", "tiny.gcda"], cwd=tmp)
+        gcov_files = list(tmp.glob("*.gcov.json*"))
+        if not gcov_files:
+            raise RuntimeError("gcov did not write JSON")
+        gcov_map = load_gcov_json(load_json_path(gcov_files[0]))
+        if not any(line.branches and all(count > 0 for count in line.branches) for lines in gcov_map.values() for line in lines.values()):
+            raise RuntimeError("gcov smoke program did not record both branches")
+
+        llvm_bin = tmp / "tiny-llvm"
+        profile = tmp / "tiny.profraw"
+        _run([clang, "-fprofile-instr-generate", "-fcoverage-mapping", "tiny.cpp", "-o", "tiny-llvm"], cwd=tmp)
+        _run(["./tiny-llvm"], cwd=tmp, env={**os.environ, "LLVM_PROFILE_FILE": str(profile)})
+        profdata = tmp / "tiny.profdata"
+        profdata_tool = _which(("llvm-profdata", "llvm-profdata-18"))
+        if profdata_tool:
+            _run([profdata_tool, "merge", "--sparse", str(profile), "-o", str(profdata)])
+        else:
+            _run([llvm_cov, "profdata", "merge", "--sparse", str(profile), "-o", str(profdata)])
+        export = _run([llvm_cov, "export", "-instr-profile", str(profdata), str(llvm_bin)])
+        llvm_map = load_llvm_cov_json(json.loads(export.stdout))
+        if not llvm_map:
+            raise RuntimeError("llvm-cov export produced no files")
+
+        python_source = tmp / "tiny.py"
+        python_source.write_text(
+            "def branch(value):\n"
+            "    if value:\n"
+            "        return 1\n"
+            "    return 0\n"
+            "branch(True)\n"
+            "branch(False)\n",
+            encoding="utf-8",
+        )
+        _run([sys.executable, "-m", "coverage", "run", "--branch", str(python_source)], cwd=tmp)
+        _run([sys.executable, "-m", "coverage", "json", "-o", str(tmp / "coverage.json")], cwd=tmp)
+        py_map = load_coverage_py_json(load_json_path(tmp / "coverage.json"))
+        if not any(line.count > 0 and line.branches for lines in py_map.values() for line in lines.values()):
+            raise RuntimeError("coverage.py smoke program did not record branches")
+    print("coverage tools: gcov, llvm-cov, coverage.py OK")
+
+
+def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
+    tests: set[str] = set()
+    for name in changed:
+        if Path(name).suffix.lower() not in _PY_SUFFIXES:
+            continue
+        path = Path(name)
+        if path.name.startswith("test_"):
+            tests.add(name)
+            continue
+        sibling = path.with_name("test_" + path.name)
+        if (repo_root / sibling).is_file():
+            tests.add(sibling.as_posix())
+        directory = repo_root / path.parent
+        if directory.is_dir():
+            for candidate in directory.glob("test_*.py"):
+                tests.add(candidate.relative_to(repo_root).as_posix())
+    return sorted(tests)
+
+
+def run_python_coverage(repo_root: Path, changed: set[str], output: Path) -> dict[str, dict[int, LineCov]]:
+    tests = _python_test_files(repo_root, changed)
+    if not tests:
+        return {}
+    sources = sorted({str(Path(name).parent) for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES})
+    output.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["COVERAGE_FILE"] = str(output.with_suffix(".coverage"))
+    _run([
+        sys.executable, "-m", "coverage", "run", "--branch",
+        "--source", ",".join(sources),
+        "-m", "pytest", "-q", *tests,
+    ], cwd=repo_root, env=env)
+    _run([
+        sys.executable, "-m", "coverage", "json", "-o", str(output),
+    ], cwd=repo_root, env=env)
+    return load_coverage_py_json(load_json_path(output), repo_root, changed)
+
+
+def _edges_for_sources(
+    edges: dict[str, NinjaEdge],
+    repo_root: Path,
+    wanted: set[str],
+) -> dict[str, NinjaEdge]:
+    selected: dict[str, NinjaEdge] = {}
+    for edge in edges.values():
+        if not edge.explicit:
+            continue
+        source = edge.explicit[0]
+        if not source.endswith(_CPP_SUFFIXES):
+            continue
+        matched = _match_source(source, repo_root, wanted)
+        if matched is not None:
+            selected[edge.output] = edge
+    return selected
+
+
+def _link_edges_for_objects(
+    edges: dict[str, NinjaEdge],
+    rules: dict[str, str],
+    objects: set[str],
+) -> list[NinjaEdge]:
+    found: list[NinjaEdge] = []
+    for edge in edges.values():
+        if edge.output.endswith(".o"):
+            continue
+        if not any(item in objects for item in edge.explicit):
+            continue
+        command = rules.get(edge.rule, "")
+        if "-shared" not in command and "-o $TARGET_FILE" not in command:
+            continue
+        found.append(edge)
+    return found
+
+
+def _test_binaries(build_dir: Path, linked_outputs: list[str]) -> list[Path]:
+    names: set[str] = set()
+    for output in linked_outputs:
+        base = Path(output).name
+        if base.startswith("libFreeCAD") and base.endswith(".so"):
+            module = base[len("libFreeCAD") : -len(".so")]
+            names.add(f"tests/{module}_tests_run")
+        elif base.endswith(".so"):
+            names.add(f"tests/{Path(base).stem}_tests_run")
+        elif "tests/" in output or output.startswith("tests/"):
+            names.add(output)
+    binaries = []
+    for name in sorted(names):
+        path = build_dir / name
+        if path.is_file():
+            binaries.append(path)
+    return binaries
+
+
+def binaries_to_run(build_dir: Path, lib_dir: Path, linked_outputs: list[str]) -> list[Path]:
+    originals = _test_binaries(build_dir, linked_outputs)
+    if originals:
+        return originals
+    return [
+        binary for binary in sorted(lib_dir.iterdir())
+        if binary.is_file() and binary.suffix != ".so" and os.access(binary, os.X_OK)
+    ]
+
+
+def run_cpp_coverage(
+    repo_root: Path,
+    build_dir: Path,
+    changed: set[str],
+    jobs: int,
+) -> dict[str, dict[int, LineCov]]:
+    rules, edges = load_ninja_build(build_dir)
+    wanted = instrumentation_targets(changed)
+    compile_edges = _edges_for_sources(edges, repo_root, wanted)
+    direct = {name for name in changed if Path(name).suffix.lower() in _CPP_SUFFIXES}
+    compiled_names = set()
+    for edge in compile_edges.values():
+        matched = _match_source(edge.explicit[0], repo_root, direct | wanted)
+        if matched:
+            compiled_names.add(matched)
+    missing = sorted(direct - compiled_names)
+    if missing:
+        raise RuntimeError("changed C/C++ sources are not in the build: " + ", ".join(missing))
+    if not compile_edges:
+        return {}
+    private = Path(tempfile.mkdtemp(prefix="fc-diffcov-"))
+
+    def compile_one(edge: NinjaEdge) -> tuple[str, str]:
+        command = coverage_link_command(edge, rules, {}, edge.output)
+        output = private / "obj" / edge.output
+        output.parent.mkdir(parents=True, exist_ok=True)
+        argv = compile_with_coverage(command, output)
+        try:
+            _run(argv, cwd=build_dir)
+        except RuntimeError:
+            if "-fprofile-update=atomic" not in argv:
+                raise
+            argv = [arg for arg in argv if arg != "-fprofile-update=atomic"]
+            _run(argv, cwd=build_dir)
+        return edge.output, str(output)
+
+    workers = max(1, jobs)
+    object_map: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(compile_one, edge) for edge in compile_edges.values()]
+        for future in as_completed(futures):
+            key, value = future.result()
+            object_map[key] = value
+
+    link_edges = _link_edges_for_objects(edges, rules, set(object_map))
+    lib_dir = private / "lib"
+    lib_dir.mkdir()
+    linked_outputs: list[str] = []
+    for edge in link_edges:
+        destination = lib_dir / Path(edge.output).name
+        command = with_coverage_link(coverage_link_command(edge, rules, object_map, str(destination)))
+        script = private / f"link-{len(linked_outputs)}.sh"
+        script.write_text(command, encoding="utf-8")
+        _run(["sh", str(script)], cwd=build_dir)
+        linked_outputs.append(edge.output)
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = str(lib_dir) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    for binary in binaries_to_run(build_dir, lib_dir, linked_outputs):
+        print(f"== coverage run {binary.name} ==", flush=True)
+        _run([str(binary), "--gtest_brief=1"], cwd=Path("/tmp") if binary.name == "App_tests_run" else build_dir, env=env)
+    coverage: dict[str, dict[int, LineCov]] = {}
+    for gcda in (private / "obj").rglob("*.gcda"):
+        _run([_which(("gcov",)) or "gcov", "--json-format", "-b", "-p", gcda.name], cwd=gcda.parent)
+        for produced in gcda.parent.glob("*.gcov.json*"):
+            coverage = merge_coverage(
+                coverage,
+                load_gcov_json(load_json_path(produced), repo_root, changed),
+            )
+            produced.unlink(missing_ok=True)
+    return coverage
+
+
+def enforce(repo_root: Path, build_dir: Path, percent: int, jobs: int) -> int:
+    base = detect_git_base(repo_root)
+    print(f"== diff-line coverage against {base} ==")
+    changed = measured_sources(parse_added_lines(git_diff(repo_root, base)))
+    if not changed:
+        print("diff-line coverage: no changed C/C++ or Python lines")
+        print("PASS")
+        return 0
+    py_names = {name for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES}
+    cpp_names = {name for name in changed if Path(name).suffix.lower() in _CPP_SUFFIXES + _HEADER_SUFFIXES}
+    maps = []
+    if py_names:
+        maps.append(run_python_coverage(repo_root, py_names, build_dir.parent / "diff-coverage.json"))
+    if cpp_names:
+        maps.append(run_cpp_coverage(repo_root, build_dir, cpp_names, jobs))
+    report = evaluate(changed, merge_coverage(*maps), _read_sources(repo_root, changed), percent)
+    print(format_report(report, percent))
+    return 0 if report.ok else 1
+
+
+def evaluate_files(diff_file: Path, coverage_files: list[Path], kind: str, percent: int) -> int:
+    changed = measured_sources(parse_added_lines(diff_file.read_text(encoding="utf-8")))
+    loader = {"gcov": load_gcov_json, "llvm": load_llvm_cov_json, "py": load_coverage_py_json}[kind]
+    coverage: dict[str, dict[int, LineCov]] = {}
+    known = set(changed)
+    for path in coverage_files:
+        coverage = merge_coverage(coverage, loader(load_json_path(path), None, known))
+    report = evaluate(changed, coverage, {}, percent)
+    print(format_report(report, percent))
+    return 0 if report.ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Require 85% coverage on PR-modified lines and branches.")
+    parser.add_argument("--smoke-tools", action="store_true")
+    parser.add_argument("--enforce", action="store_true")
+    parser.add_argument("--build-dir", default="build/debug")
+    parser.add_argument("--threshold", type=int, default=THRESHOLD_PERCENT)
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--diff-file")
+    parser.add_argument("--gcov-json", action="append", default=[])
+    parser.add_argument("--llvm-json", action="append", default=[])
+    parser.add_argument("--coverage-json", action="append", default=[])
+    args = parser.parse_args(argv)
+    if args.smoke_tools:
+        smoke_tools()
+        return 0
+    if args.diff_file:
+        status = 0
+        if args.gcov_json:
+            status = max(status, evaluate_files(Path(args.diff_file), [Path(p) for p in args.gcov_json], "gcov", args.threshold))
+        if args.llvm_json:
+            status = max(status, evaluate_files(Path(args.diff_file), [Path(p) for p in args.llvm_json], "llvm", args.threshold))
+        if args.coverage_json:
+            status = max(status, evaluate_files(Path(args.diff_file), [Path(p) for p in args.coverage_json], "py", args.threshold))
+        if not args.gcov_json and not args.llvm_json and not args.coverage_json:
+            raise SystemExit("--diff-file requires gcov, llvm, or coverage JSON")
+        return status
+    if args.enforce:
+        repo_root = Path(__file__).resolve().parents[2]
+        return enforce(repo_root, repo_root / args.build_dir, args.threshold, args.jobs)
+    parser.error("choose --smoke-tools, --enforce, or --diff-file")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError, OSError, json.JSONDecodeError, subprocess.SubprocessError) as error:
+        print(f"diff-line coverage: {error}", file=sys.stderr)
+        sys.exit(1)
