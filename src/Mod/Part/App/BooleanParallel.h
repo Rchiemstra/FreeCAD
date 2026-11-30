@@ -41,14 +41,14 @@ namespace Part
  * under ThreadSanitizer for parallel cut, fuse and common, and does not report
  * it when the same operations run serially.
  *
- * OCCT >= 8.0.0 (OCC_VERSION_HEX >= 0x080000) always returns false. There is
- * no upper bound: the check stays in force until a release that contains a fix
- * has been verified. OCCT < 8.0.0 returns @p requested, which is today's
- * behaviour (parallel where the caller asks for it). OCCT 7.x keeps the same
- * flags in Standard_Integer myFlags and updates them with a non-atomic
- * setFlag; ShapeType() is virtual there. That is the same read-modify-write
- * pattern by inspection. OCCT 7.x is outside this mitigation and has not been
- * verified safe.
+ * Every current OCCT version returns false. There is no upper bound: the
+ * check stays in force until a release that contains a fix has been verified.
+ * OCCT >= 8 races TopoDS_TShape::myState, described above. OCCT 7.9.2 was
+ * verified separately: parallel Common races Standard_Mutex construction
+ * (pthread_mutex_init on the calling thread, pthread_mutex_lock in libTKBO
+ * on a worker) from Part::classifyCommon. OCCT 7.x also keeps the shape flags
+ * in a non-atomic Standard_Integer myFlags. False stays serial. True is not
+ * enabled.
  *
  * OCCT issue: TBD
  *
@@ -61,8 +61,8 @@ namespace Part
  * bound the version check to versions below that fixed release.
  *
  * @param requested The flag the caller would have passed before this
- *        mitigation. False stays serial on every OCCT version. On OCCT >= 8
- *        the result is false for every value of @p requested.
+ *        mitigation. False stays serial. On every current OCCT version the
+ *        result is false for every value of @p requested.
  */
 PartExport bool booleanRunParallel(bool requested = true);
 
@@ -72,7 +72,7 @@ PartExport bool booleanRunParallel(bool requested = true);
  * Every later-constructed BOP algorithm, including algorithms OCCT builds
  * internally (offset, fillet, feature), copies this default into its own
  * RunParallel flag. This is the only FreeCAD call site of
- * BOPAlgo_Options::SetParallelMode. On OCCT >= 8 the default is set from
+ * BOPAlgo_Options::SetParallelMode. The default is set from
  * booleanRunParallel(), so it is never turned on. See the comment on
  * booleanRunParallel() for the race, the version range, OCCT issue: TBD,
  * and the retirement rule.

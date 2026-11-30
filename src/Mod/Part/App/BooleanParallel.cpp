@@ -24,21 +24,18 @@
 #include "BooleanParallel.h"
 
 #include <BOPAlgo_Options.hxx>
-#include <Standard_Version.hxx>
 
 // Policy, race and retirement rule: BooleanParallel.h. OCCT issue: TBD.
 
-#if OCC_VERSION_HEX >= 0x080000
 bool Part::booleanRunParallel(bool)
 {
+    // OCCT 7.9.2 parallel Common races Standard_Mutex construction: the caller
+    // runs pthread_mutex_init while a libTKBO worker runs pthread_mutex_lock.
+    // ThreadSanitizer reported that from classifyCommon on pipeline 1288.
+    // OCCT 8 has a separate non-atomic TopoDS_TShape::myState race. Stay serial
+    // on every current version until a fixed release is verified.
     return false;
 }
-#else
-bool Part::booleanRunParallel(bool requested)
-{
-    return requested;
-}
-#endif
 
 void Part::setBooleanParallelMode(bool requested)
 {
