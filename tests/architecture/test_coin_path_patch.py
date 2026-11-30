@@ -14,18 +14,28 @@ PATCH = ROOT / "ci/woodpecker/patches/coin-so-compact-path-list.patch"
 
 class CoinPathPatchTests(unittest.TestCase):
     def test_patch_matches_a_downcast_free_path_list(self):
-        clean = subprocess.check_output(
-            ["git", "-C", str(COIN), "show", "HEAD:src/misc/SoCompactPathList.cpp"]
+        files = (
+            "include/Inventor/SoPath.h",
+            "src/misc/SoCompactPathList.cpp",
         )
-        self.assertIn(b"((SoFullPath *) list[i])", clean)
         with tempfile.TemporaryDirectory() as tmp:
-            dest = Path(tmp) / "src/misc"
-            dest.mkdir(parents=True)
-            (dest / "SoCompactPathList.cpp").write_bytes(clean)
+            for rel in files:
+                clean = subprocess.check_output(
+                    ["git", "-C", str(COIN), "show", f"HEAD:{rel}"]
+                )
+                dest = Path(tmp) / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(clean)
+            self.assertIn(
+                b"((SoFullPath *) list[i])",
+                (Path(tmp) / "src/misc/SoCompactPathList.cpp").read_bytes(),
+            )
             subprocess.check_call(
                 ["patch", "-d", tmp, "-p1", "--forward", "--input", str(PATCH)]
             )
-            patched = (dest / "SoCompactPathList.cpp").read_text(encoding="utf-8")
+            header = (Path(tmp) / "include/Inventor/SoPath.h").read_text(encoding="utf-8")
+            patched = (Path(tmp) / "src/misc/SoCompactPathList.cpp").read_text(encoding="utf-8")
+        self.assertIn("friend class SoCompactPathList;", header)
         self.assertNotIn("((SoFullPath *) list[i])", patched)
         self.assertIn("getFullLength()", patched)
         self.assertIn("PATH_AT(list, i)", patched)
