@@ -165,7 +165,30 @@ class LoaderTests(unittest.TestCase):
 
 
 class EvaluateTests(unittest.TestCase):
-    def test_fail_closed_on_unmeasured_code_and_ignore_comments(self):
+    def test_negative_control_missing_or_insufficient_coverage_fails(self):
+        missing = gate.evaluate(
+            {"src/App/New.cpp": {1}},
+            {},
+            {"src/App/New.cpp": ["int live() { return 1; }"]},
+            85,
+        )
+        self.assertFalse(missing.ok)
+        self.assertTrue(any("unmeasured" in item for item in missing.missing))
+        short = gate.evaluate(
+            {"src/App/New.cpp": {1, 2}},
+            {"src/App/New.cpp": {
+                1: gate.LineCov(1, [1, 0]),
+                2: gate.LineCov(0, []),
+            }},
+            {},
+            85,
+        )
+        self.assertFalse(short.ok)
+        with self.assertRaises(RuntimeError):
+            gate.require_cpp_execution([], 0)
+        with self.assertRaises(RuntimeError):
+            gate.require_cpp_execution([], 4)
+        gate.require_cpp_execution(["widget.gcda"], 4)
         changed = {"src/App/Widget.cpp": {1, 2, 3}}
         sources = {"src/App/Widget.cpp": ["// comment", "", "int live() { return 1; }"]}
         report = gate.evaluate(changed, {}, sources, 85)

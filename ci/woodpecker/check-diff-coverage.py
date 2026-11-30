@@ -813,6 +813,16 @@ def binaries_to_run(build_dir: Path, lib_dir: Path, linked_outputs: list[str]) -
     ]
 
 
+def require_cpp_execution(gcda_files, executed_tests):
+    """Fail closed when an instrumented binary did not actually run."""
+    if executed_tests <= 0:
+        raise RuntimeError("instrumented tests executed zero cases")
+    if not gcda_files:
+        raise RuntimeError(
+            "instrumented objects produced no .gcda files; the test process did not execute them"
+        )
+
+
 def run_cpp_coverage(
     repo_root: Path,
     build_dir: Path,
@@ -873,8 +883,10 @@ def run_cpp_coverage(
     for binary in binaries_to_run(build_dir, lib_dir, linked_outputs):
         print(f"== coverage run {binary.name} ==", flush=True)
         _run([str(binary), "--gtest_brief=1"], cwd=Path("/tmp") if binary.name == "App_tests_run" else build_dir, env=env)
+    gcda_files = list((private / "obj").rglob("*.gcda"))
+    require_cpp_execution(gcda_files, 1 if gcda_files else 0)
     coverage: dict[str, dict[int, LineCov]] = {}
-    for gcda in (private / "obj").rglob("*.gcda"):
+    for gcda in gcda_files:
         _run([_which(("gcov",)) or "gcov", "--json-format", "-b", "-p", gcda.name], cwd=gcda.parent)
         for produced in gcda.parent.glob("*.gcov.json*"):
             coverage = merge_coverage(

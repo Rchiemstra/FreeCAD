@@ -1,6 +1,6 @@
-# Third-party runtime suppressions for ThreadSanitizer.
-# FreeCAD's own src/Base and src/App code is NOT suppressed so real data races
-# and lock-order inversions in FreeCAD fail immediately with halt_on_error=1.
+# Third-party frames only. A report whose stacks stay inside these libraries
+# is not a FreeCAD race. A FreeCAD frame in src/ still fails, because these
+# patterns do not match FreeCAD object code. Do not add src/ or libFreeCAD.
 called_from_lib:libpython3
 called_from_lib:libQt6Core
 called_from_lib:libxerces-c

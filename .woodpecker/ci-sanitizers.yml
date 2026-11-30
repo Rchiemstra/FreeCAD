@@ -5,8 +5,13 @@
 # alongside ci.yml, and reports its own required commit status check
 # (`ci/woodpecker/pull_request/ci-sanitizers`).
 #
-# Uses build/asan-ubsan (separate from build/debug) and cleans it on exit while
-# keeping compiled objects in the shared freecad-ci-ccache volume.
+# ASan+UBSan+LSan on every native test binary in debug-test-binaries.txt,
+# plus Python integration through the instrumented FreeCADCmd.
+# Pure-Python MCP unit tests do not link FreeCAD, so ASan cannot observe them.
+# MCP live tests in ci.yml drive the debug build; they are not a second
+# sanitizer signal. GUI binaries run under Xvfb. TSan excludes those GUI
+# binaries because Qt/Coin reports are not attributable without a suppression
+# wide enough to hide FreeCAD frames reached through Qt.
 # =============================================================================
 
 when:

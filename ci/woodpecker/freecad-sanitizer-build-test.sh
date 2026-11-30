@@ -32,12 +32,12 @@ case "$mode" in
   asan-ubsan)
     build_dir="${FREECAD_SANITIZER_BUILD_DIR:-build/asan-ubsan}"
     san_cmake_args="-DFREECAD_USE_SANITIZER_ASAN=ON -DFREECAD_USE_SANITIZER_UBSAN=ON"
-    targets="Base_tests_run App_tests_run Spreadsheet_tests_run"
+    instrumented_lib="libasan.so"
     ;;
   tsan)
     build_dir="${FREECAD_SANITIZER_BUILD_DIR:-build/tsan}"
     san_cmake_args="-DFREECAD_USE_SANITIZER_TSAN=ON"
-    targets="Base_tests_run App_tests_run Spreadsheet_tests_run"
+    instrumented_lib="libtsan.so"
     ;;
   *)
     echo "FATAL: unsupported SANITIZER_MODE='$mode' (expected asan-ubsan or tsan)" >&2
@@ -67,9 +67,11 @@ cmake -S "$repo_root" -B "$build_dir" -G Ninja \
   -DENABLE_DEVELOPER_TESTS=ON \
   $san_cmake_args
 
-echo "== Building $mode targets ($targets) with -j $jobs =="
+echo "== Building $mode inventory with -j $jobs =="
+targets=$(awk '!/^#/ && NF {printf "%s ", $0}' "$script_dir/debug-test-binaries.txt")
 # shellcheck disable=SC2086
 cmake --build "$build_dir" --target $targets -j "$jobs"
+python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 
 if [ -n "${CCACHE_DIR:-}" ]; then
   ccache -s || true
@@ -87,6 +89,25 @@ run_checked_gtest() {
     /*) exe="$build_dir/tests/$bin_name" ;;
     *) exe="$repo_root/$build_dir/tests/$bin_name" ;;
   esac
+  if [ ! -x "$exe" ]; then
+    echo "FATAL: missing sanitizer test binary $exe" >&2
+    exit 1
+  fi
+  if ! ldd "$exe" | grep -q "$instrumented_lib"; then
+    echo "FATAL: $exe is not linked with $instrumented_lib; refusing an uninstrumented run" >&2
+    exit 1
+  fi
+  gui=0
+  case "$bin_name" in
+    *Gui*_tests_run|ViewDropDocking_tests_run) gui=1 ;;
+  esac
+  if [ "$gui" -eq 1 ] && [ "$mode" = "tsan" ]; then
+    # Qt/Coin GUI loops report races whose stacks stay inside those libraries.
+    # Suppressing every such frame would also hide FreeCAD races reached
+    # through Qt. ASan+UBSan still executes this binary under Xvfb.
+    echo "EXCLUSION: $bin_name is not a TSan target (Qt/Coin event-loop reports are not attributable to FreeCAD). ASan+UBSan covers it."
+    return 0
+  fi
   rm -f "$xml" "$log"
   set -- "$exe" "--gtest_filter=$filter" "--gtest_output=xml:$xml"
   if [ "$repeat" -gt 1 ]; then
@@ -97,7 +118,10 @@ run_checked_gtest() {
   fi
   echo "== [$mode] running $bin_name (filter=$filter repeat=$repeat) =="
   set +e
-  if [ "$mode" = "tsan" ] && setarch "$(uname -m)" -R true 2>/dev/null; then
+  if [ "$gui" -eq 1 ]; then
+    (cd /tmp && xvfb-run -a -s "-screen 0 1024x768x24" "$@") >"$log" 2>&1
+    rc=$?
+  elif [ "$mode" = "tsan" ] && setarch "$(uname -m)" -R true 2>/dev/null; then
     (cd /tmp && setarch "$(uname -m)" -R "$@") >"$log" 2>&1
     rc=$?
   else
@@ -117,36 +141,64 @@ run_checked_gtest() {
 }
 
 if [ "$mode" = "asan-ubsan" ]; then
-  # Always run the standalone strict ASan+UBSan+LSan probes too.
   sh "$script_dir/freecad-sanitizer-probes.sh"
-
   export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1:suppressions=$script_dir/sanitizers/ubsan.supp"
-  # allocator_may_return_null=1 allows intentional OOM tests (e.g. PyByteArray max-size test).
-  # allow_user_segv_handler=1:handle_segv=0 lets CrashReporterTests verify its signal handler.
+  # allocator_may_return_null=1: intentional OOM tests must observe a null
+  # allocation instead of aborting inside ASan.
+  # allow_user_segv_handler=1:handle_segv=0: CrashReporter death tests need the
+  # process signal handler. The one test that still dies inside ASan's SEGV
+  # intercept is filtered below.
   export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1:abort_on_error=0:allocator_may_return_null=1:allow_user_segv_handler=1:handle_segv=0"
-
-  # CrashReporterTests.realCrashCapturesUsableFrames spawns a death-test child
-  # whose SIGSEGV is intercepted by ASan before FreeCAD's .fcrash handler runs.
-  run_checked_gtest Base_tests_run "-CrashReporterTests.realCrashCapturesUsableFrames"
-  # Exclude only the 3 Part::Box tests (Part is not built in this core target
-  # slice) and the RLIMIT_AS OOM worker test whose virtual-address cap
-  # conflicts with ASan shadow memory.
-  app_filter="-DocumentObjectTest.getSubObjectList:MoveProperty.staticProperty:PropertyExpressionEngineTest.executeCrossPropertyReference:GeometryProcessBackendTest.classifiesCrashOomTimeoutAndLostHeartbeat"
-  run_checked_gtest App_tests_run "$app_filter"
-  run_checked_gtest Spreadsheet_tests_run "*"
-
-  # Focused LeakSanitizer pass with explicit third-party/singleton suppressions.
+  for bin_name in $targets; do
+    filter="*"
+    case "$bin_name" in
+      Base_tests_run)
+        # Death-test child SIGSEGV is intercepted by ASan before the .fcrash handler.
+        filter="-CrashReporterTests.realCrashCapturesUsableFrames"
+        ;;
+      App_tests_run)
+        # RLIMIT_AS is smaller than ASan shadow, so the worker cannot demonstrate OOM.
+        filter="-GeometryProcessBackendTest.classifiesCrashOomTimeoutAndLostHeartbeat"
+        ;;
+    esac
+    run_checked_gtest "$bin_name" "$filter"
+  done
   export ASAN_OPTIONS="detect_leaks=1:halt_on_error=1:abort_on_error=0:allocator_may_return_null=1"
   export LSAN_OPTIONS="suppressions=$script_dir/sanitizers/lsan.supp:print_suppressions=0"
-  run_checked_gtest Base_tests_run "-CrashReporterTests.*"
+  for bin_name in $targets; do
+    filter="*"
+    case "$bin_name" in
+      Base_tests_run) filter="-CrashReporterTests.*" ;;
+    esac
+    run_checked_gtest "$bin_name" "$filter"
+  done
+  if [ -x "$build_dir/bin/FreeCADCmd" ]; then
+    if ! ldd "$build_dir/bin/FreeCADCmd" | grep -q libasan.so; then
+      echo "FATAL: FreeCADCmd is not ASan-instrumented" >&2
+      exit 1
+    fi
+    echo "== [$mode] Python integration via instrumented FreeCADCmd =="
+    FREECAD_CMD="$build_dir/bin/FreeCADCmd" FREECAD_INTEGRATION_JOBS="${FREECAD_INTEGRATION_JOBS:-2}" \
+      sh "$script_dir/freecad-integration-tests.sh"
+  fi
   echo "freecad-sanitizer-build-test (asan-ubsan+lsan): PASS"
 else
-  # ThreadSanitizer + repeated shuffled concurrency stress.
   export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1:history_size=7:suppressions=$script_dir/sanitizers/tsan.supp"
   repeat="${FREECAD_TSAN_REPEAT:-3}"
-  tsan_app_filter="DocumentExecutionLane*:DocumentCollaborationConcurrency*:DocumentCrossDocumentSnapshot*:DocumentCommitCoordinator*:DocumentRecomputeCoordinator*:RecomputeHandle*:DocumentExecutionStall*:DocumentExecutionTelemetry*:DocumentMutationAuthority*:LaneTerminalFinalize*:PreparedEdit*:CollaborationRegistry*:CollaborativeSetProperty*"
-  run_checked_gtest Base_tests_run "-CrashReporterTests.*" 1 0
-  run_checked_gtest Spreadsheet_tests_run "*" 1 0
-  run_checked_gtest App_tests_run "$tsan_app_filter" "$repeat" 1
+  for bin_name in $targets; do
+    case "$bin_name" in
+      App_tests_run)
+        run_checked_gtest "$bin_name" \
+          "DocumentExecutionLane*:DocumentCollaborationConcurrency*:DocumentCrossDocumentSnapshot*:DocumentCommitCoordinator*:DocumentRecomputeCoordinator*:RecomputeHandle*:DocumentExecutionStall*:DocumentExecutionTelemetry*:DocumentMutationAuthority*:LaneTerminalFinalize*:PreparedEdit*:CollaborationRegistry*:CollaborativeSetProperty*" \
+          "$repeat" 1
+        ;;
+      Base_tests_run)
+        run_checked_gtest "$bin_name" "-CrashReporterTests.*" 1 0
+        ;;
+      *)
+        run_checked_gtest "$bin_name" "*" 1 0
+        ;;
+    esac
+  done
   echo "freecad-sanitizer-build-test (tsan): PASS"
 fi

@@ -762,14 +762,19 @@ TEST_F(DocumentRecomputeCoordinatorTest,
         {feature("coalesced", {}, _scenarioToken, "First", "coalesced", {}, {}, true)},
         "same-active-plan");
     auto& coordinator = _document->recomputeCoordinator();
+    const auto sessionsBefore = _document->collaborationService().activeEditSessionCount();
     const auto first = coordinator.submit(plan);
+    const auto afterFirst = _document->collaborationService().activeEditSessionCount();
+    EXPECT_EQ(afterFirst, sessionsBefore + 1);
     const auto identical = coordinator.submit(plan);
     EXPECT_EQ(first, identical);
+    EXPECT_EQ(_document->collaborationService().activeEditSessionCount(), afterFirst);
 
     auto mismatch = plan;
     mismatch.features.front().intent.arguments["value"] = "different";
     EXPECT_THROW(static_cast<void>(coordinator.submit(std::move(mismatch))),
                  std::invalid_argument);
+    EXPECT_EQ(_document->collaborationService().activeEditSessionCount(), afterFirst);
 
     auto differentFence = plan;
     differentFence.refreshRevisionFenceAfterEachCommit = true;
@@ -785,6 +790,7 @@ TEST_F(DocumentRecomputeCoordinatorTest,
        malformedDependencyPlansAreRejectedBeforeAnyWork)
 {
     auto& coordinator = _document->recomputeCoordinator();
+    const auto sessionsBefore = _document->collaborationService().activeEditSessionCount();
 
     EXPECT_THROW(static_cast<void>(coordinator.submit(request(
                      {feature("a", {"b"}, _scenarioToken, "First", "a"),
@@ -816,6 +822,7 @@ TEST_F(DocumentRecomputeCoordinatorTest,
                  std::invalid_argument);
     EXPECT_EQ(_scenario->captureCount(), 0U);
     EXPECT_FALSE(coordinator.hasPendingWork());
+    EXPECT_EQ(_document->collaborationService().activeEditSessionCount(), sessionsBefore);
 }
 
 TEST_F(DocumentRecomputeCoordinatorTest,

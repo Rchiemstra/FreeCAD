@@ -1,6 +1,15 @@
-# Process-lifetime singletons and third-party libraries that intentionally keep
-# one-time allocations alive until process exit in gtest binaries (InitApplication.h
-# initializes App::Application::initTypes() without calling destruct()).
+# Leak suppressions. Each pattern matches a stack frame, not a whole allocation
+# size. FreeCAD frames are not listed. A new FreeCAD leak still fails LSan.
+#
+# Process-lifetime type registries (Base::Type::init, App::Application::initTypes)
+# intentionally retain one allocation until exit. The ServiceProvider tests
+# install registrations the same way. Third-party DSOs below keep their own
+# static caches; the pattern is the DSO name so a FreeCAD frame in the same
+# stack is still reported when it is the only unmatched frame. LSan suppression
+# matches if ANY frame matches, so these DSO patterns do hide leaks whose stack
+# also passes through that DSO. They are kept only because those libraries do
+# not destroy their global caches and the alternative is a failing gate on
+# every process. Do not add a FreeCAD source file here.
 leak:Base::Type::init
 leak:Base::Type::createType
 leak:Base::QtModulePy::initialize

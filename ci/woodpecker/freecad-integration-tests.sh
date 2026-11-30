@@ -6,11 +6,12 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 integration_timeout="${FREECAD_INTEGRATION_TEST_TIMEOUT:-2400}"
 integration_jobs="${FREECAD_INTEGRATION_JOBS:-1}"
 log=$(mktemp /tmp/freecad-integration.XXXXXX.log)
-echo "== integration log: $log (jobs=$integration_jobs) =="
+freecad_cmd="${FREECAD_CMD:-build/debug/bin/FreeCADCmd}"
+echo "== integration log: $log (jobs=$integration_jobs cmd=$freecad_cmd) =="
 
 case "$integration_jobs" in
   1)
-    if timeout "$integration_timeout" build/debug/bin/FreeCADCmd -t 0 >"$log" 2>&1; then
+    if timeout "$integration_timeout" "$freecad_cmd" -t 0 >"$log" 2>&1; then
       command_rc=0
     else
       command_rc=$?
@@ -25,7 +26,7 @@ case "$integration_jobs" in
       --jobs "$integration_jobs" \
       --timeout "$integration_timeout" \
       --log "$log" \
-      build/debug/bin/FreeCADCmd; then
+      "$freecad_cmd"; then
       command_rc=0
     else
       command_rc=$?

@@ -1,1 +1,3 @@
-# UBSan suppressions (empty: all FreeCAD core tests pass UBSan with zero suppressions).
+# UBSan suppressions.
+# Intentionally empty: FreeCAD frames are not waived. A new undefined-behavior
+# report fails the ASan+UBSan gate with halt_on_error=1.

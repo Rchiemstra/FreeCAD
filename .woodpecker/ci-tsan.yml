@@ -5,8 +5,9 @@
 # worker alongside ci.yml and ci-sanitizers.yml, reporting its own required
 # commit status check (`ci/woodpecker/pull_request/ci-tsan`).
 #
-# Builds core Base/App/Spreadsheet test targets under -fsanitize=thread and runs
-# repeated, shuffled concurrency/lane/snapshot/recompute suites.
+# Separate TSan build (build/tsan), not the ASan or debug trees.
+# Non-GUI native binaries run once. App concurrency suites repeat and shuffle.
+# GUI binaries are excluded: see freecad-sanitizer-build-test.sh.
 # =============================================================================
 
 when:

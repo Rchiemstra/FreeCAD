@@ -546,6 +546,17 @@ std::optional<EditSession> DocumentCollaborationService::findSession(const std::
     return found->second;
 }
 
+std::size_t DocumentCollaborationService::activeEditSessionCount() const
+{
+    std::lock_guard lock(_sessionMutex);
+    return static_cast<std::size_t>(std::count_if(
+        _sessions.begin(),
+        _sessions.end(),
+        [](const auto& entry) {
+            return entry.second.status() == EditSessionStatus::Active;
+        }));
+}
+
 bool DocumentCollaborationService::cancelEdit(const std::string& sessionId, std::string reason)
 {
     auto lifecyclePin = pinDocumentAccess();
