@@ -701,6 +701,21 @@ def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
     return sorted(tests)
 
 
+def coverage_startup_script() -> str:
+    """Start coverage in spawned Python scripts, but not in ``python -c`` fixtures.
+
+    The GUI watchdog test uses a 0.2s module timeout. Importing coverage from
+    sitecustomize before that inline script runs gets the process killed before
+    it can record the child pid.
+    """
+    return (
+        "import sys\n"
+        "if sys.argv[:1] != ['-c']:\n"
+        "    import coverage\n"
+        "    coverage.process_startup()\n"
+    )
+
+
 def run_python_coverage(repo_root: Path, changed: set[str], output: Path) -> dict[str, dict[int, LineCov]]:
     tests = _python_test_files(repo_root, changed)
     if not tests:
@@ -718,7 +733,7 @@ def run_python_coverage(repo_root: Path, changed: set[str], output: Path) -> dic
         encoding="utf-8",
     )
     startup = output.parent / "sitecustomize.py"
-    startup.write_text("import coverage\ncoverage.process_startup()\n", encoding="utf-8")
+    startup.write_text(coverage_startup_script(), encoding="utf-8")
     env = dict(os.environ)
     env["COVERAGE_PROCESS_START"] = str(rc_path)
     env["PYTHONPATH"] = str(output.parent) + os.pathsep + env.get("PYTHONPATH", "")

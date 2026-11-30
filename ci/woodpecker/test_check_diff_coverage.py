@@ -419,7 +419,13 @@ class ToolSmokeTests(unittest.TestCase):
             rules, _edges = gate.load_ninja_build(build)
         self.assertEqual(rules["EXTRA"], "echo extra")
 
-    def test_binaries_to_run_prefers_the_original_test_and_falls_back(self):
+    def test_inline_python_does_not_start_coverage(self):
+        old = sys.argv
+        sys.argv = ["-c"]
+        try:
+            exec(gate.coverage_startup_script(), {"__name__": "sitecustomize"})
+        finally:
+            sys.argv = old
         with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)
             build = root / "build"
