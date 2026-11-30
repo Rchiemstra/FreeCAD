@@ -1,17 +1,12 @@
 # =============================================================================
-# FreeCAD Woodpecker CI — ASan + UBSan + LSan Quality Gate
+# FreeCAD Woodpecker CI — AddressSanitizer
 # =============================================================================
-# Separate workflow so Woodpecker schedules it concurrently on a second worker
-# alongside ci.yml, and reports its own required commit status check
-# (`ci/woodpecker/pull_request/ci-sanitizers`).
+# Own workflow so Woodpecker can place it on any free docker worker beside
+# UBSan, LSan, TSan, and ci.yml. Status check:
+# `ci/woodpecker/pull_request/ci-asan`.
 #
-# ASan+UBSan+LSan on every native test binary in debug-test-binaries.txt,
-# plus Python integration through the instrumented FreeCADCmd.
-# Pure-Python MCP unit tests do not link FreeCAD, so ASan cannot observe them.
-# MCP live tests in ci.yml drive the debug build; they are not a second
-# sanitizer signal. GUI binaries run under Xvfb. TSan excludes those GUI
-# binaries because Qt/Coin reports are not attributable without a suppression
-# wide enough to hide FreeCAD frames reached through Qt.
+# Compiles with -fsanitize=address and runs detect_leaks=0. The build directory
+# is a shared volume. LSan reuses it when the stamp matches this commit.
 # =============================================================================
 
 when:
@@ -33,8 +28,9 @@ variables:
     CCACHE_COMPILERCHECK: content
     CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,pch_defines,time_macros
     CCACHE_MAXSIZE: 8G
-  - &freecad_ccache_volume
+  - &freecad_asan_volumes
     - freecad-ci-ccache:/woodpecker-cache/ccache
+    - freecad-ci-asan-build:/woodpecker-cache/asan-build
 
 clone:
   - name: clone-all-submodules
@@ -45,14 +41,15 @@ clone:
       depth: 50
 
 steps:
-  - name: freecad-asan-ubsan-lsan
+  - name: freecad-asan
     image: *freecad_ci_deps_image
     pull: true
     depends_on: []
     environment:
       <<: *freecad_ccache_env
-      SANITIZER_MODE: asan-ubsan
-      FREECAD_SANITIZER_CLEAN_BUILD: "1"
-    volumes: *freecad_ccache_volume
+      SANITIZER_MODE: asan
+      FREECAD_SANITIZER_BUILD_DIR: /woodpecker-cache/asan-build
+      FREECAD_SANITIZER_REUSE: "1"
+    volumes: *freecad_asan_volumes
     commands:
       - sh ci/woodpecker/freecad-sanitizer-build-test.sh
