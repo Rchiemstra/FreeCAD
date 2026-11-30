@@ -119,7 +119,10 @@ run_checked_gtest() {
   echo "== [$mode] running $bin_name (filter=$filter repeat=$repeat) =="
   set +e
   if [ "$gui" -eq 1 ]; then
-    (cd /tmp && xvfb-run -a -s "-screen 0 1024x768x24" "$@") >"$log" 2>&1
+    # Same display contract as run-gtest.sh. Leaving QT_QPA_PLATFORM empty makes
+    # BodyMaterialTest switch to offscreen, and those color assertions failed
+    # under ASan on pipeline 1288 while the xcb debug run passed.
+    (cd /tmp && env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24" "$@") >"$log" 2>&1
     rc=$?
   elif [ "$mode" = "tsan" ] && setarch "$(uname -m)" -R true 2>/dev/null; then
     (cd /tmp && setarch "$(uname -m)" -R "$@") >"$log" 2>&1

@@ -130,7 +130,7 @@ esac
 rm -f "\$log" "\$gtest"
 set +e
 if [ "\$gui" -eq 1 ]; then
-  (cd /tmp && xvfb-run -a -s "-screen 0 1024x768x24" \\
+  (cd /tmp && env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24" \\
     valgrind $common_flags --trace-children=yes "--xml-file=$reports/\$name.%p.xml" \\
     "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 else
