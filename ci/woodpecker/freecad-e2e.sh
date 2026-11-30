@@ -8,6 +8,10 @@ export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 export PYTHONUNBUFFERED=1
 # Per-module wall-clock budget; timeouts fail the gate after gdb diagnostics.
 export FREECAD_GUI_TEST_MODULE_TIMEOUT="${FREECAD_GUI_TEST_MODULE_TIMEOUT:-900}"
+# Run independent GUI modules concurrently (each worker gets its own Xvfb
+# display and isolated user home; module log blocks flush atomically so the
+# log-error gate preserves exact per-module attribution).
+export FREECAD_GUI_TEST_JOBS="${FREECAD_GUI_TEST_JOBS:-3}"
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 

@@ -4,13 +4,35 @@ set -e
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # Hang guard with headroom for pipelines sharing the CI agent.
 integration_timeout="${FREECAD_INTEGRATION_TEST_TIMEOUT:-2400}"
+integration_jobs="${FREECAD_INTEGRATION_JOBS:-1}"
 log=$(mktemp /tmp/freecad-integration.XXXXXX.log)
-echo "== integration log: $log =="
-if timeout "$integration_timeout" build/debug/bin/FreeCADCmd -t 0 >"$log" 2>&1; then
-  command_rc=0
-else
-  command_rc=$?
-fi
+echo "== integration log: $log (jobs=$integration_jobs) =="
+
+case "$integration_jobs" in
+  1)
+    if timeout "$integration_timeout" build/debug/bin/FreeCADCmd -t 0 >"$log" 2>&1; then
+      command_rc=0
+    else
+      command_rc=$?
+    fi
+    ;;
+  ''|*[!0-9]*|0)
+    echo "FATAL: FREECAD_INTEGRATION_JOBS must be a positive integer (got '$integration_jobs')" >&2
+    exit 2
+    ;;
+  *)
+    if python3 "$script_dir/run-integration-parallel.py" \
+      --jobs "$integration_jobs" \
+      --timeout "$integration_timeout" \
+      --log "$log" \
+      build/debug/bin/FreeCADCmd; then
+      command_rc=0
+    else
+      command_rc=$?
+    fi
+    ;;
+esac
+
 cat "$log"
 if [ "$command_rc" -eq 124 ]; then
   echo "FATAL: integration process exit 124: hang guard reached ${integration_timeout}s" >&2

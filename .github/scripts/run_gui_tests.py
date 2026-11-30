@@ -37,7 +37,9 @@ import time
 import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import threading
 
 # Required GUI suites. Extra registered GUI suites are allowed; a missing
 # required suite is a discovery failure, not a skip.
@@ -359,8 +361,13 @@ def _timeout_backtrace(proc: subprocess.Popen, cmd: list[str], timeout: float) -
     return output
 
 
-def run_and_capture(cmd: list[str]) -> tuple[int, str]:
-    """Stream combined output live, retain it, and bound the entire process group.
+def run_and_capture(
+    cmd: list[str],
+    *,
+    stream: bool = True,
+    env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    """Stream combined output live (unless ``stream=False``), retain it, and bound the entire process group.
 
     A silent child, a partial line, and a pipe held open by an orphan are all
     covered by the same wall-clock deadline. Timeout is always exit code 124.
@@ -369,7 +376,8 @@ def run_and_capture(cmd: list[str]) -> tuple[int, str]:
         timeout = _module_timeout()
     except ValueError as exc:
         output = f"Invalid FREECAD_GUI_TEST_MODULE_TIMEOUT: {exc}\n"
-        _log(output.rstrip())
+        if stream:
+            _log(output.rstrip())
         return 2, output
     started = time.monotonic()
     try:
@@ -378,10 +386,12 @@ def run_and_capture(cmd: list[str]) -> tuple[int, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            env=env,
         )
     except OSError as exc:
         output = f"Could not launch {cmd[0]}: {exc}\n"
-        _log(output.rstrip())
+        if stream:
+            _log(output.rstrip())
         return 127, output
     chunks: list[str] = []
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -392,10 +402,12 @@ def run_and_capture(cmd: list[str]) -> tuple[int, str]:
                 remaining = timeout - (time.monotonic() - started)
                 if remaining <= 0:
                     message = f"TIMEOUT: {cmd[-1]} after {timeout:g} s\n"
-                    _log(message.rstrip())
+                    if stream:
+                        _log(message.rstrip())
                     chunks.append(message)
                     trace = _timeout_backtrace(proc, cmd, timeout)
-                    _log(trace.rstrip())
+                    if stream:
+                        _log(trace.rstrip())
                     chunks.append(trace)
                     return 124, "".join(chunks)
                 for key, _ in selector.select(min(remaining, 0.1)):
@@ -404,8 +416,9 @@ def run_and_capture(cmd: list[str]) -> tuple[int, str]:
                     chunks.append(text)
                     # Flush every read, including partial lines; readline()
                     # would block the watchdog on a child without a newline.
-                    sys.stdout.write(text)
-                    sys.stdout.flush()
+                    if stream:
+                        sys.stdout.write(text)
+                        sys.stdout.flush()
                     if not data:
                         selector.unregister(key.fileobj)
             return proc.wait(), "".join(chunks)
@@ -975,6 +988,57 @@ def _rerun_under_gdb(freecad_exec: str, unit: str, run: RunCommand) -> str:
     return gdb_out
 
 
+_GUI_MODULE_PRIORITY: dict[str, int] = {
+    "TestSketcherGui": 0,
+    "TestAssemblyGui": 1,
+    "TestDraftGui": 2,
+    "TestArchGui": 3,
+    "TestPartDesignGui": 4,
+    "TestStepViewsGui": 5,
+    "TestModelDiffGui": 6,
+    "AssemblyTests.TestIsolateSelectionGui": 7,
+    "TestCoinNodeSnapshots": 8,
+    "TestImportGui": 9,
+}
+
+
+def _gui_jobs_default() -> int:
+    raw = os.environ.get("FREECAD_GUI_TEST_JOBS", "1").strip()
+    if not raw:
+        return 1
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"FREECAD_GUI_TEST_JOBS must be a positive integer, got {raw!r}") from exc
+    if value < 1:
+        raise ValueError(f"FREECAD_GUI_TEST_JOBS must be >= 1, got {value}")
+    return value
+
+
+def _worker_env(sandbox: Path) -> tuple[dict[str, str], Path]:
+    home = sandbox / "home"
+    data = sandbox / "data"
+    cfg = sandbox / "config"
+    runtime = sandbox / "runtime"
+    tmp = sandbox / "tmp"
+    for d in (home, data, cfg, runtime, tmp):
+        d.mkdir(parents=True, exist_ok=True)
+    runtime.chmod(0o700)
+    env = os.environ.copy()
+    env.update(
+        HOME=str(home),
+        TMPDIR=str(tmp),
+        TEMP=str(tmp),
+        TMP=str(tmp),
+        XDG_CONFIG_HOME=str(cfg),
+        XDG_DATA_HOME=str(data),
+        XDG_RUNTIME_DIR=str(runtime),
+        FREECAD_USER_HOME=str(home),
+        FREECAD_USER_DATA=str(data),
+    )
+    return env, data
+
+
 def run_gui_modules(
     freecad_exec: str,
     *,
@@ -984,8 +1048,12 @@ def run_gui_modules(
     crash_helper: bool = True,
     crash_reports_dir: Path | None = None,
     symbolize: Symbolize | None = None,
+    jobs: int = 1,
 ) -> int:
     """Discover GUI suites and run them. Non-zero means the e2e gate failed."""
+    if jobs < 1:
+        _log(f"Invalid jobs count {jobs}; must be >= 1.", error=True)
+        return 2
     resolved_gui = resolve_gui_executable(freecad_exec)
     if not resolved_gui:
         _log(f"Could not locate GUI executable {freecad_exec}.", error=True)
@@ -1047,56 +1115,182 @@ def run_gui_modules(
     report_roots = (
         [crash_reports_dir] if crash_reports_dir is not None else crash_report_search_roots()
     )
-    last_rc = 0
-    for mod in gui_tests:
+    if jobs == 1:
+        last_rc = 0
+        for mod in gui_tests:
+            units = units_for_module(mod)
+            if len(units) > 1:
+                _log(
+                    f"\nRunning registered suite {mod}, then {len(units) - 1} class units"
+                )
+            for unit in units:
+                _log(f"\nRunning GUI tests for module: {unit}")
+                before_reports = _fcrash_files_under(report_roots)
+                cmd = _line_buffered([freecad_exec, "-t", unit])
+                rc, out = run(_with_crash_helper(cmd) if crash_helper else cmd)
+                if run is not run_and_capture:
+                    _log(out)
+                eval_rc, eval_err = evaluate_unit_result(rc, out, mandatory=unit in required_suites)
+                if eval_rc != 0:
+                    _log(f"Module {unit}: {eval_err}", error=True)
+                    last_rc = eval_rc
+                    if _died_from_signal(rc):
+                        _log(
+                            f"Stopping after {unit}: FreeCAD GUI child segfaulted.",
+                            error=True,
+                        )
+                        _emit_crash_reports(
+                            report_roots,
+                            before_reports,
+                            freecad_exec=freecad_exec,
+                            symbolize=symbolize,
+                        )
+                        gdb_out = _rerun_under_gdb(freecad_exec, unit, run)
+                        if gdb_out:
+                            _log(gdb_out, error=True)
+                        return 1
+        return last_rc
+
+    # Parallel execution: each module group runs in an isolated sandbox and, when
+    # using the real subprocess runner on Linux with xvfb-run installed, on its
+    # own dedicated Xvfb display. Captured output is flushed atomically per unit
+    # under log_lock so check-log-errors.py preserves exact module attribution.
+    log_lock = threading.Lock()
+    xvfb = shutil.which("xvfb-run") if run is run_and_capture else None
+    scheduled_mods = sorted(
+        gui_tests,
+        key=lambda mod: (_GUI_MODULE_PRIORITY.get(mod, 100), gui_tests.index(mod)),
+    )
+    _log(f"Running {len(scheduled_mods)} GUI module groups in parallel (jobs={jobs}).")
+
+    def execute_module_group(mod: str) -> int:
         units = units_for_module(mod)
-        if len(units) > 1:
-            _log(
-                f"\nRunning registered suite {mod}, then {len(units) - 1} class units"
+        group_rc = 0
+        sandbox = Path(tempfile.mkdtemp(prefix=f"fc-gui-{mod}-"))
+        try:
+            env, data_dir = _worker_env(sandbox)
+            worker_report_roots = (
+                [crash_reports_dir] if crash_reports_dir is not None else [data_dir]
             )
-        for unit in units:
-            _log(f"\nRunning GUI tests for module: {unit}")
-            before_reports = _fcrash_files_under(report_roots)
-            cmd = _line_buffered([freecad_exec, "-t", unit])
-            rc, out = run(_with_crash_helper(cmd) if crash_helper else cmd)
-            if run is not run_and_capture:
-                _log(out)
-            eval_rc, eval_err = evaluate_unit_result(rc, out, mandatory=unit in required_suites)
-            if eval_rc != 0:
-                _log(f"Module {unit}: {eval_err}", error=True)
-                last_rc = eval_rc
-                if _died_from_signal(rc):
+            if len(units) > 1:
+                with log_lock:
                     _log(
-                        f"Stopping after {unit}: FreeCAD GUI child segfaulted.",
-                        error=True,
+                        f"\nRunning registered suite {mod}, then {len(units) - 1} class units"
                     )
-                    _emit_crash_reports(
-                        report_roots,
-                        before_reports,
-                        freecad_exec=freecad_exec,
-                        symbolize=symbolize,
-                    )
-                    gdb_out = _rerun_under_gdb(freecad_exec, unit, run)
-                    if gdb_out:
-                        _log(gdb_out, error=True)
-                    return 1
+            for unit in units:
+                before_reports = _fcrash_files_under(worker_report_roots)
+                cmd = _line_buffered([freecad_exec, "-t", unit])
+                if crash_helper:
+                    cmd = _with_crash_helper(cmd)
+                if run is run_and_capture:
+                    if xvfb:
+                        worker_env = dict(env)
+                        worker_env.pop("DISPLAY", None)
+                        exec_cmd = [xvfb, "-a", "-s", "-screen 0 1024x768x24", *cmd]
+                        rc, out = run_and_capture(exec_cmd, stream=False, env=worker_env)
+                    else:
+                        rc, out = run_and_capture(cmd, stream=False, env=env)
+                else:
+                    rc, out = run(cmd)
+                eval_rc, eval_err = evaluate_unit_result(
+                    rc, out, mandatory=unit in required_suites
+                )
+                with log_lock:
+                    _log(f"\nRunning GUI tests for module: {unit}")
+                    if out:
+                        sys.stdout.write(out)
+                        if not out.endswith("\n"):
+                            sys.stdout.write("\n")
+                        sys.stdout.flush()
+                    if eval_rc != 0:
+                        _log(f"Module {unit}: {eval_err}", error=True)
+                        group_rc = eval_rc
+                        if _died_from_signal(rc):
+                            _log(
+                                f"Stopping {mod} after {unit}: FreeCAD GUI child segfaulted.",
+                                error=True,
+                            )
+                            _emit_crash_reports(
+                                worker_report_roots,
+                                before_reports,
+                                freecad_exec=freecad_exec,
+                                symbolize=symbolize,
+                            )
+                            gdb_out = _rerun_under_gdb(freecad_exec, unit, run)
+                            if gdb_out:
+                                _log(gdb_out, error=True)
+                            return 1
+            return group_rc
+        finally:
+            shutil.rmtree(sandbox, ignore_errors=True)
+
+    last_rc = 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        future_map = {pool.submit(execute_module_group, mod): mod for mod in scheduled_mods}
+        for future in as_completed(future_map):
+            rc = future.result()
+            if rc != 0:
+                last_rc = rc
     return last_rc
 
 
 def main(argv: list[str]) -> int:
     """Entry point: run GUI test modules registered in the FreeCAD executable.
 
+    Usage: run_gui_tests.py [--jobs N] [FREECAD_EXEC]
+
     Returns the last non-zero exit code from any GUI test module, or 0 on success.
     """
     _ensure_headless_gl()
-    exec_arg = argv[1] if len(argv) > 1 else None
+    try:
+        jobs = _gui_jobs_default()
+    except ValueError as exc:
+        _log(f"Aborting: {exc}", error=True)
+        return 2
+
+    args = list(argv[1:])
+    exec_arg: str | None = None
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in ("-j", "--jobs"):
+            if i + 1 >= len(args):
+                _log("Aborting: --jobs requires a positive integer", error=True)
+                return 2
+            try:
+                jobs = int(args[i + 1])
+            except ValueError:
+                _log(f"Aborting: invalid --jobs value {args[i + 1]!r}", error=True)
+                return 2
+            if jobs < 1:
+                _log(f"Aborting: --jobs must be >= 1 (got {jobs})", error=True)
+                return 2
+            i += 2
+            continue
+        if tok.startswith("--jobs="):
+            raw = tok.split("=", 1)[1]
+            try:
+                jobs = int(raw)
+            except ValueError:
+                _log(f"Aborting: invalid --jobs value {raw!r}", error=True)
+                return 2
+            if jobs < 1:
+                _log(f"Aborting: --jobs must be >= 1 (got {jobs})", error=True)
+                return 2
+            i += 1
+            continue
+        if exec_arg is None:
+            exec_arg = tok
+        i += 1
+
     freecad_exec = find_executable(exec_arg)
 
     _log(f"Using FreeCAD executable: {freecad_exec}")
     _log(
         "headless env "
         f"QT_QPA_PLATFORM={os.environ.get('QT_QPA_PLATFORM')} "
-        f"LIBGL_ALWAYS_SOFTWARE={os.environ.get('LIBGL_ALWAYS_SOFTWARE')}"
+        f"LIBGL_ALWAYS_SOFTWARE={os.environ.get('LIBGL_ALWAYS_SOFTWARE')} "
+        f"FREECAD_GUI_TEST_JOBS={jobs}"
     )
 
     ok, msg = validate_executable(freecad_exec)
@@ -1106,7 +1300,7 @@ def main(argv: list[str]) -> int:
         _log(f"Aborting: invalid FreeCAD executable: {freecad_exec}", error=True)
         return 3
 
-    return run_gui_modules(freecad_exec)
+    return run_gui_modules(freecad_exec, jobs=jobs)
 
 
 if __name__ == "__main__":

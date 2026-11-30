@@ -1,0 +1,6 @@
+# Third-party runtime suppressions for ThreadSanitizer.
+# FreeCAD's own src/Base and src/App code is NOT suppressed so real data races
+# and lock-order inversions in FreeCAD fail immediately with halt_on_error=1.
+called_from_lib:libpython3
+called_from_lib:libQt6Core
+called_from_lib:libxerces-c

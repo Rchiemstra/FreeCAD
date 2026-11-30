@@ -6,103 +6,196 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 # Preflight the whole inventory before running anything. Never infer coverage
 # from whichever executables happen to exist in an incomplete build.
 expected=$(python3 "$script_dir/check-test-results.py" inventory build/debug/tests)
-results=$(mktemp -d /tmp/gtest/run.XXXXXX)
-echo "== C++ test results: $results =="
+results=$(mktemp -d /tmp/gtest/run_XXXXXX)
+jobs="${FREECAD_UNIT_TEST_JOBS:-4}"
+case "$jobs" in
+  ''|*[!0-9]*|0)
+    echo "FATAL: FREECAD_UNIT_TEST_JOBS must be a positive integer (got '$jobs')" >&2
+    exit 2
+    ;;
+esac
+echo "== C++ test results: $results (jobs=$jobs) =="
 started=$(date +%s)
-rc=0
-failed=""
-all_reports=""
 
-# Keep the GUI families isolated; validate each process and report separately.
-run_gtest() {
-  t="$1"
-  name=$(basename "$t")
-  reports=""
-  main_log="$results/$name.log"
-  : >"$main_log"
-  binary_status=0
-  if [ "$name" = "Gui_tests_run" ]; then
-    filters='-CollaborationDomainIntegration*:CollaborationDomainIntegrationStandalone*:CollaborationViewIsolation*:CollaborationResponsiveness*
-CollaborationDomainIntegration*:CollaborationDomainIntegrationStandalone*
-CollaborationViewIsolation*
-CollaborationResponsiveness*'
-  else
-    filters='*'
-  fi
-  index=0
-  # Each filter is a line without whitespace; suppress pathname expansion.
-  set -f
-  for part in $filters; do
-    index=$((index + 1))
-    stem="$results/$name-$index"
-    reports="$reports $stem.xml"
-    if ! sh "$script_dir/run-gtest.sh" "$t" "$part" "$stem"; then
-      binary_status=1
-    fi
-    cat "$stem.log" >>"$main_log"
-  done
-  set +f
-  return "$binary_status"
+# Run the inventory with bounded concurrency in a helper so each gtest task
+# gets isolated TMPDIR/HOME/XDG directories, longest binaries launch first,
+# every XML report is validated strictly, and logs never interleave.
+python3 - "$script_dir" "$results" "$jobs" $expected <<'EOF'
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+script_dir = Path(sys.argv[1])
+results = Path(sys.argv[2])
+jobs = int(sys.argv[3])
+expected = sys.argv[4:]
+
+GUI_FILTERS = (
+    "-CollaborationDomainIntegration*:CollaborationDomainIntegrationStandalone*:CollaborationViewIsolation*:CollaborationResponsiveness*",
+    "CollaborationDomainIntegration*:CollaborationDomainIntegrationStandalone*",
+    "CollaborationViewIsolation*",
+    "CollaborationResponsiveness*",
+)
+
+# Schedule the heaviest binaries first to minimize parallel tail latency.
+PRIORITY = {
+    "App_tests_run": 0,
+    "Gui_tests_run": 1,
+    "Part_tests_run": 2,
+    "Sketcher_tests_run": 3,
+    "Assembly_tests_run": 4,
+    "Base_tests_run": 5,
+    "PartDesign_tests_run": 6,
+    "AssemblyGui_tests_run": 7,
 }
 
-dump_gtest_failure() {
-  name="$1"
-  log="$results/$name.log"
-  echo "== $name =="
-  if [ ! -f "$log" ]; then
-    echo "(no log file)"
-    return
-  fi
-  echo "-- failure context (filtered) --"
-  # gtest writes each failure as a "<file>:<line>: Failure" header followed by the
-  # message body, terminated by a blank line. Match on that structure rather than on
-  # keywords: an EXPECT_NEAR body ("The difference between ... exceeds ...") contains
-  # none of FAILED/Expected/FAIL/Assertion/Error, so a keyword grep drops it entirely
-  # and leaves only the "[  FAILED  ]" summary with no reason attached.
-  awk '
-    /^\[  FAILED  \]/ { print; next }
-    /: Failure$/ || /: Skipped$/ { hold = 20; print; next }
-    hold > 0 {
-      if ($0 ~ /^[[:space:]]*$/) { hold = 0 } else { print; hold-- }
-      next
-    }
-    /native personal|empty image|renderToImage/ { print }
-  ' "$log" 2>/dev/null | tail -n 200 || true
-  lines=$(wc -l <"$log" 2>/dev/null || echo 0)
-  if [ "$lines" -le 200 ]; then
-    echo "-- full log ($lines lines) --"
-    cat "$log"
-  else
-    echo "-- log tail (last 120 of $lines lines) --"
-    tail -n 120 "$log"
-  fi
-}
+tasks: list[tuple[int, str, int, str]] = []
+reports_by_binary: dict[str, list[Path]] = {name: [] for name in expected}
+for order_idx, name in enumerate(expected):
+    filters = GUI_FILTERS if name == "Gui_tests_run" else ("*",)
+    prio = PRIORITY.get(name, 100 + order_idx)
+    for part_idx, flt in enumerate(filters, start=1):
+        stem = results / f"{name}-{part_idx}"
+        reports_by_binary[name].append(Path(f"{stem}.xml"))
+        tasks.append((prio * 10 + part_idx, name, part_idx, flt))
 
-for name in $expected; do
-  t="build/debug/tests/$name"
-  binary_rc=0
-  if ! run_gtest "$t"; then
-    binary_rc=1
-  fi
-  # Paths are generated under mktemp's /tmp/gtest/run.* and contain no spaces.
-  # Check every invocation, including each Gui filter, even after a process fails.
-  if ! python3 "$script_dir/check-test-results.py" xml $reports; then
-    binary_rc=1
-  fi
-  all_reports="$all_reports $reports"
-  if [ "$binary_rc" -ne 0 ]; then
-    rc=1
-    failed="$failed $name"
-  fi
-done
+tasks.sort(key=lambda item: item[0])
 
-if [ "$rc" -ne 0 ]; then
-  echo "one or more C++ gtest binaries failed:"
-  for name in $failed; do
-    dump_gtest_failure "$name"
-  done
-  exit 1
-fi
 
-python3 "$script_dir/check-test-results.py" xml $all_reports
+def run_task(task: tuple[int, str, int, str]) -> tuple[str, int, int, str, float]:
+    _, name, part_idx, flt = task
+    binary = Path("build/debug/tests") / name
+    stem = results / f"{name}-{part_idx}"
+    sandbox = Path(tempfile.mkdtemp(prefix=f"gtest-{name}-{part_idx}-", dir=str(results)))
+    home = sandbox / "home"
+    tmp = sandbox / "tmp"
+    xdg_cfg = sandbox / "xdg-config"
+    xdg_data = sandbox / "xdg-data"
+    xdg_run = sandbox / "xdg-runtime"
+    for d in (home, tmp, xdg_cfg, xdg_data, xdg_run):
+        d.mkdir(parents=True, exist_ok=True)
+    xdg_run.chmod(0o700)
+
+    env = os.environ.copy()
+    env.update(
+        HOME=str(home),
+        TMPDIR=str(tmp),
+        TEMP=str(tmp),
+        TMP=str(tmp),
+        XDG_CONFIG_HOME=str(xdg_cfg),
+        XDG_DATA_HOME=str(xdg_data),
+        XDG_RUNTIME_DIR=str(xdg_run),
+        FREECAD_USER_HOME=str(home),
+        FREECAD_USER_DATA=str(xdg_data),
+    )
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            ["sh", str(script_dir / "run-gtest.sh"), str(binary), flt, str(stem)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        return name, part_idx, proc.returncode, proc.stdout, time.monotonic() - t0
+    finally:
+        shutil.rmtree(sandbox, ignore_errors=True)
+
+
+task_status: dict[str, list[int]] = {name: [] for name in expected}
+if jobs == 1:
+    outcomes = [run_task(task) for task in tasks]
+else:
+    outcomes = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        future_map = {pool.submit(run_task, task): task for task in tasks}
+        for future in as_completed(future_map):
+            outcomes.append(future.result())
+
+# Print per-task output in deterministic inventory order.
+order_map = {name: idx for idx, name in enumerate(expected)}
+outcomes.sort(key=lambda item: (order_map[item[0]], item[1]))
+for name, part_idx, rc, out, elapsed in outcomes:
+    task_status[name].append(rc)
+    if out:
+        sys.stdout.write(out)
+        if not out.endswith("\n"):
+            sys.stdout.write("\n")
+    sys.stdout.flush()
+
+# Assemble per-binary combined logs in part order and validate every report.
+all_reports: list[str] = []
+failed: list[str] = []
+for name in expected:
+    main_log = results / f"{name}.log"
+    with main_log.open("w", encoding="utf-8") as combined:
+        for part_idx in range(1, len(reports_by_binary[name]) + 1):
+            part_log = results / f"{name}-{part_idx}.log"
+            if part_log.is_file():
+                combined.write(part_log.read_text(encoding="utf-8", errors="replace"))
+    reports = [str(p) for p in reports_by_binary[name]]
+    all_reports.extend(reports)
+    binary_rc = 0 if all(code == 0 for code in task_status[name]) else 1
+    xml_check = subprocess.run(
+        [sys.executable, str(script_dir / "check-test-results.py"), "xml", *reports],
+        check=False,
+    )
+    if xml_check.returncode != 0:
+        binary_rc = 1
+    if binary_rc != 0:
+        failed.append(name)
+
+if failed:
+    print("one or more C++ gtest binaries failed:", flush=True)
+    for name in failed:
+        log = results / f"{name}.log"
+        print(f"== {name} ==", flush=True)
+        if not log.is_file():
+            print("(no log file)", flush=True)
+            continue
+        text = log.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        print("-- failure context (filtered) --", flush=True)
+        filtered = []
+        hold = 0
+        for line in lines:
+            if line.startswith("[  FAILED  ]"):
+                filtered.append(line)
+            elif line.endswith(": Failure") or line.endswith(": Skipped"):
+                hold = 20
+                filtered.append(line)
+            elif hold > 0:
+                if not line.strip():
+                    hold = 0
+                else:
+                    filtered.append(line)
+                    hold -= 1
+            elif any(tok in line for tok in ("native personal", "empty image", "renderToImage")):
+                filtered.append(line)
+        for line in filtered[-200:]:
+            print(line)
+        if len(lines) <= 200:
+            print(f"-- full log ({len(lines)} lines) --")
+            print(text)
+        else:
+            print(f"-- log tail (last 120 of {len(lines)} lines) --")
+            print("\n".join(lines[-120:]))
+    sys.exit(1)
+
+final_check = subprocess.run(
+    [sys.executable, str(script_dir / "check-test-results.py"), "xml", *all_reports],
+    check=False,
+)
+sys.exit(final_check.returncode)
+EOF
+
 echo "== C++ inventory complete: $(echo "$expected" | wc -w) binaries; duration=$(($(date +%s) - started))s =="

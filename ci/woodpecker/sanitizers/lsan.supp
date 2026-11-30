@@ -1,0 +1,11 @@
+# Process-lifetime singletons and third-party libraries that intentionally keep
+# one-time allocations alive until process exit in gtest binaries (InitApplication.h
+# initializes App::Application::initTypes() without calling destruct()).
+leak:Base::Type::createType
+leak:libpython3
+leak:libQt6
+leak:libxerces-c
+leak:libfontconfig
+leak:libGL
+leak:libEGL
+leak:libX11

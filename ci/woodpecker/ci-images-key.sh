@@ -30,6 +30,19 @@ case "${1:-check}" in
         fi
       done
     done
+    # Keep auxiliary deps-only workflows (sanitizers / TSan) synced to the same deps key.
+    for workflow in .woodpecker/ci-sanitizers.yml .woodpecker/ci-tsan.yml; do
+      [ -f "$workflow" ] || continue
+      if [ "${1:-check}" = update ]; then
+        sed -i -E "s#(freecad-ci-deps:)24\.04(-[a-f0-9]+)?#\124.04-$deps_key#g" "$workflow"
+      fi
+      refs=$(sed '/^[[:space:]]*#/d' "$workflow" | grep -oE "freecad-ci-deps:[a-zA-Z0-9.-]+" || true)
+      if [ -z "$refs" ] || [ "$(printf '%s\n' "$refs" | sort -u)" != "freecad-ci-deps:24.04-$deps_key" ]; then
+        echo "ERROR: $workflow has a stale deps image key (expected 24.04-$deps_key)." >&2
+        echo 'Run: sh ci/woodpecker/ci-images-key.sh update; commit workflow files with the input changes.' >&2
+        exit 1
+      fi
+    done
     echo "CI image keys OK: deps=24.04-$deps_key mcp=24.04-$mcp_key"
     ;;
   *) echo 'usage: ci-images-key.sh [check|update|tags]' >&2; exit 2 ;;

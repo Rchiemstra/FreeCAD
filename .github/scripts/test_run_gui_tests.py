@@ -1073,5 +1073,30 @@ class CrashReportDiagnostics(unittest.TestCase):
         self.assertNotIn("libStale.so", stderr)
 
 
+class ParallelGuiExecutionTests(unittest.TestCase):
+    def test_parallel_jobs_run_all_suites_and_emit_non_interleaved_blocks(self):
+        run, seen = _fake_freecad({})
+        rc, stdout, stderr = _capture_modules(run, jobs=3)
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("in parallel (jobs=3)", stdout)
+        for suite in (*FULL_SUITES, *NEWLY_REQUIRED_GUI_SUITES):
+            self.assertIn(suite, seen)
+            self.assertIn(f"Running GUI tests for module: {suite}", stdout)
+
+    def test_parallel_jobs_propagate_failure(self):
+        run, _ = _fake_freecad(
+            {"TestPartGui": (0, _unittest_output(5, "FAILED (failures=1)"))}
+        )
+        rc, _stdout, stderr = _capture_modules(run, jobs=3)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Module TestPartGui:", stderr)
+
+    def test_invalid_jobs_is_rejected(self):
+        run, _ = _fake_freecad({})
+        rc, _stdout, stderr = _capture_modules(run, jobs=0)
+        self.assertEqual(rc, 2)
+        self.assertIn("Invalid jobs count", stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
