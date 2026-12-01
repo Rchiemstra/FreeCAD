@@ -10,6 +10,7 @@ lines, must each be at least 85 percent covered.
 from __future__ import annotations
 
 import argparse
+import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 import gzip
@@ -262,7 +263,10 @@ def _looks_like_code(text: str) -> bool:
     would have skipped it.
     """
     stripped = text.strip()
-    if not stripped or stripped.startswith(("//", "#", "/*", "*", "*/", '"""', "'''")):
+    if not stripped or stripped.startswith(("//", "#", "/*", "*/", '"""', "'''")):
+        return False
+    # A comment block continues with "*" and a space. "*out = value;" is code.
+    if stripped == "*" or (stripped.startswith("*") and stripped[1] in " \t*/"):
         return False
     if stripped in {"{", "}", "};", "public:", "private:", "protected:"}:
         return False
@@ -272,6 +276,61 @@ def _looks_like_code(text: str) -> bool:
     if re.fullmatch(r"[{}();,\s]+", stripped):
         return False
     return True
+
+
+def _first_line(node: ast.AST) -> int:
+    if isinstance(node, ast.match_case):
+        return node.pattern.lineno
+    decorators = getattr(node, "decorator_list", ())
+    return min([node.lineno, *(decorator.lineno for decorator in decorators)])
+
+
+def _python_statement_lines(text: list[str]) -> dict[int, int] | None:
+    """Map each line of a Python file to the first line of its statement.
+
+    coverage.py reports a statement on its first line only. The other lines
+    of a multi-line statement inherit that line's result. Lines missing from
+    the map cannot execute: docstrings, "else:", "finally:". A compound
+    statement owns only its header; its body lines are statements of their
+    own. None when the file does not parse here, so the caller falls back to
+    _looks_like_code.
+    """
+    try:
+        tree = ast.parse("\n".join(text))
+    except (SyntaxError, ValueError):
+        return None
+    docstrings: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                docstrings.add(id(body[0]))
+    starts: dict[int, int] = {}
+
+    def claim(first: int, last: int) -> None:
+        for number in range(first, last + 1):
+            starts.setdefault(number, first)
+
+    for node in ast.walk(tree):
+        if id(node) in docstrings:
+            continue
+        if not isinstance(node, (ast.stmt, ast.ExceptHandler, ast.match_case)):
+            continue
+        first = node.pattern.lineno if isinstance(node, ast.match_case) else node.lineno
+        children = node.cases if isinstance(node, ast.Match) else getattr(node, "body", None)
+        if children:
+            last = max(first, _first_line(children[0]) - 1)
+        else:
+            last = getattr(node, "end_lineno", None) or first
+        claim(first, last)
+        for decorator in getattr(node, "decorator_list", ()):
+            claim(decorator.lineno, decorator.end_lineno or decorator.lineno)
+    return starts
 
 
 def _source_line(sources: dict[str, list[str]], name: str, number: int) -> str | None:
@@ -296,6 +355,9 @@ def evaluate(
     for name in sorted(changed):
         file_lines = coverage.get(name) or {}
         numbers = changed[name]
+        statements = None
+        if name.endswith(_PY_SUFFIXES) and name in sources:
+            statements = _python_statement_lines(sources[name])
         for number in sorted(numbers):
             line = file_lines.get(number)
             if line is None:
@@ -304,6 +366,20 @@ def evaluate(
                 # incomplete. Do not treat that as a non-executable line.
                 if content is not None and not _looks_like_code(content):
                     continue
+                if statements is not None:
+                    first = statements.get(number)
+                    if first is None:
+                        continue
+                    head = file_lines.get(first)
+                    if first != number and head is not None:
+                        # A later line of a reported statement. Its branches
+                        # are already counted on the first line.
+                        line_total += 1
+                        if head.count > 0:
+                            line_covered += 1
+                        else:
+                            missing.append(f"{name}:{number} line uncovered")
+                        continue
                 unmeasured += 1
                 line_total += 1
                 missing.append(f"{name}:{number} unmeasured line")

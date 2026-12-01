@@ -241,6 +241,75 @@ class EvaluateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             gate.require_cpp_execution(["widget.gcda"], 0)
 
+    def test_python_statement_lines_follow_coverage_py(self):
+        source = [
+            '"""Module docstring."""',          # 1 not executable
+            "def call(",                        # 2
+            "    value,",                       # 3 -> 2
+            ") -> int:",                        # 4 -> 2
+            '    """Doc',                       # 5 not executable
+            '    string."""',                   # 6 not executable
+            "    try:",                         # 7
+            "        table = {",                # 8
+            '            "k": value,',          # 9 -> 8
+            "        }",                        # 10 -> 8
+            "    finally:",                     # 11 not executable
+            "        pass",                     # 12
+            "    if value:",                    # 13
+            "        return table[",            # 14
+            '            "k"',                  # 15 -> 14
+            "        ]",                        # 16 -> 14
+            "    else:",                        # 17 not executable
+            "        return 0",                 # 18
+        ]
+        lines = gate._python_statement_lines(source)
+        for number in (1, 5, 6, 11, 17):
+            self.assertNotIn(number, lines)
+        for number, first in ((3, 2), (4, 2), (9, 8), (10, 8), (15, 14), (16, 14), (18, 18)):
+            self.assertEqual(lines[number], first)
+        self.assertIsNone(gate._python_statement_lines(["def broken(:"]))
+
+    def test_python_continuation_lines_inherit_their_statement(self):
+        source = [
+            "def call(",          # 1
+            "    value,",         # 2
+            "):",                 # 3
+            "    run(",           # 4
+            "        value,",     # 5
+            "    )",              # 6
+            "    else_branch(",   # 7
+            "        value,",     # 8
+            "    )",              # 9
+        ]
+        changed = {"ci/tool.py": set(range(1, 10))}
+        coverage = {
+            "ci/tool.py": {
+                1: gate.LineCov(count=1),
+                4: gate.LineCov(count=1),
+                7: gate.LineCov(count=0),
+            }
+        }
+        report = gate.evaluate(changed, coverage, {"ci/tool.py": source}, 85)
+        self.assertEqual(report.unmeasured, 0)
+        # Lines 6 and 9 hold only ")", which never counts as code.
+        self.assertEqual((report.line_covered, report.line_total), (5, 7))
+        self.assertIn("ci/tool.py:8 line uncovered", report.missing)
+        self.assertFalse(report.ok)
+        # A statement whose first line is unreported stays unmeasured, so a
+        # Python file the tests never loaded still fails.
+        blind = gate.evaluate(changed, {}, {"ci/tool.py": source}, 85)
+        self.assertEqual(blind.unmeasured, 7)
+        # A file that does not parse falls back to the text heuristic.
+        broken = gate.evaluate({"ci/bad.py": {1}}, {}, {"ci/bad.py": ["def broken(:"]}, 85)
+        self.assertEqual(broken.unmeasured, 1)
+
+    def test_cpp_dereference_is_code_but_a_comment_block_is_not(self):
+        self.assertTrue(gate._looks_like_code("    *out = value;"))
+        self.assertFalse(gate._looks_like_code("     * continues a comment"))
+        self.assertFalse(gate._looks_like_code("     *"))
+        self.assertFalse(gate._looks_like_code("     */"))
+        self.assertFalse(gate._looks_like_code("    ****************"))
+
     def test_partial_branch_coverage_fails_and_truncates_the_report(self):
         changed = {"src/App/Widget.cpp": set(range(1, 50))}
         coverage = {
@@ -537,6 +606,77 @@ class ToolSmokeTests(unittest.TestCase):
             self.assertGreater(covered["pkg/widget.py"][2].count, 0)
             self.assertGreaterEqual(len(covered["pkg/widget.py"][2].branches), 2)
             self.assertTrue(all(count > 0 for count in covered["pkg/widget.py"][2].branches))
+
+    def test_python_coverage_reports_no_unmeasured_continuation_lines(self):
+        try:
+            import coverage  # noqa: F401
+            import pytest  # noqa: F401
+        except ImportError:
+            self.skipTest("coverage.py or pytest is not installed")
+        source = (
+            '"""Multi-line statements, as coverage.py reports them."""\n'
+            "def tag(\n"
+            "    **labels,\n"
+            "):\n"
+            "    def wrap(function):\n"
+            "        return function\n"
+            "    return wrap\n"
+            "\n"
+            "\n"
+            "@tag(\n"
+            '    kind="pick",\n'
+            ")\n"
+            "def pick(\n"
+            "    value,\n"
+            "    *,\n"
+            "    fallback=0,\n"
+            ") -> int:\n"
+            '    """Doc\n'
+            '    string."""\n'
+            "    table = {\n"
+            '        "one": 1,\n'
+            "    }\n"
+            "    try:\n"
+            "        found = table.get(\n"
+            "            value,\n"
+            "            fallback,\n"
+            "        )\n"
+            "    except (\n"
+            "        TypeError,\n"
+            "    ):\n"
+            "        found = fallback\n"
+            "    finally:\n"
+            "        pass\n"
+            "    if (\n"
+            "        found\n"
+            "        and value\n"
+            "    ):\n"
+            "        return found\n"
+            "    else:\n"
+            "        return fallback\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            package = root / "pkg"
+            package.mkdir()
+            (package / "multi.py").write_text(source, encoding="utf-8")
+            (package / "test_multi.py").write_text(
+                "import sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, str(Path(__file__).parent))\n"
+                "import multi\n"
+                "def test_all_paths():\n"
+                '    assert multi.pick("one") == 1\n'
+                "    assert multi.pick([]) == 0\n",
+                encoding="utf-8",
+            )
+            covered = gate.run_python_coverage(root, {"pkg/multi.py"}, root / "out" / "coverage.json")
+            lines = source.splitlines()
+            changed = {"pkg/multi.py": set(range(1, len(lines) + 1))}
+            report = gate.evaluate(changed, covered, {"pkg/multi.py": lines}, 85)
+            self.assertEqual(report.unmeasured, 0, report.missing)
+            self.assertEqual(report.line_covered, report.line_total, report.missing)
+            self.assertTrue(report.ok, report.missing)
 
     def test_enforce_python_only_change_and_non_code_change(self):
         try:
