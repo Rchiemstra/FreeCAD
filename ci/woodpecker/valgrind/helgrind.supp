@@ -1,8 +1,52 @@
 # Valgrind Helgrind suppressions for the FreeCAD merge gate.
 #
-# This file intentionally contains no suppression blocks. A block may be added
-# only when a retained XML report shows every frame outside src/ and
-# libFreeCAD*, the race or lock-order kind is named, and the pipeline that
-# produced the report is recorded above the block. Do not suppress a FreeCAD
-# frame. A Qt or Coin stack is not a reason for a library-wide suppression:
-# that pattern also hides FreeCAD frames reached through those libraries.
+# A block may be added only when a retained XML report shows the reported
+# access or call is made outside src/ and libFreeCAD*, every frame the block
+# names is outside them, the kind is named, and the run that produced the
+# report is recorded above the block. Do not suppress a FreeCAD frame. A Qt or Coin stack is not a reason for a
+# library-wide suppression: that pattern also hides FreeCAD frames reached
+# through those libraries.
+#
+# The one exception is a whole kind, Dubious, below.
+
+# Pipeline 1328, App_tests_run: "Dubious: associated lock is not held by any
+# thread" at DocumentExecutionLane.cpp:744, :761 and :863. Each site updates
+# its predicate under _mutex, unlocks, then calls notify_all. That is correct
+# C++ (std::condition_variable does not require the lock for notify), and
+# Helgrind reports it every time; no option turns the check off. The block
+# matches the kind, not FreeCAD code, because every notify-after-unlock site
+# would otherwise need its own entry. It hides no race: a predicate written
+# outside the mutex is still reported as a Race on the predicate itself.
+# controls/helgrind_control.cpp (conditionHandoff) keeps that pattern in the
+# positive control, so a change here that stops matching fails the control.
+{
+   cond-notify-after-unlock
+   Helgrind:Dubious
+   obj:*/vgpreload_helgrind-*.so
+   ...
+}
+
+# Local run of the pipeline 1328 App_tests_run filter with hgatomic.so
+# preloaded, 2026-12-01: "pthread_cond_{signal,broadcast}: associated lock is
+# not held by calling thread", raised inside glibc's own
+# __pthread_cond_wait_common while a thread waits for the Python GIL
+# (PyGILState_Ensure). Python holds the GIL mutex when it calls
+# pthread_cond_timedwait; glibc releases it for the wait and then wakes
+# another waiter itself. The call Helgrind checks is glibc's, not FreeCAD's.
+{
+   glibc-cond-wait-internal-wake
+   Helgrind:Misc
+   obj:*/vgpreload_helgrind-*.so
+   fun:__pthread_cond_wait_common
+}
+
+# Same run: "pthread_mutex_destroy with invalid argument" from p11-kit's
+# library destructor at exit, for a mutex Helgrind never saw initialized.
+# Every frame is p11-kit, ld.so or libc.
+{
+   p11-kit-fini-mutex-destroy
+   Helgrind:Misc
+   obj:*/vgpreload_helgrind-*.so
+   obj:*/libp11-kit.so*
+   fun:_dl_call_fini
+}

@@ -1664,7 +1664,9 @@ TEST_F(DocumentCollaborationBoundaryTest, pythonRecomputeStatusIngressPublishesE
     auto* object = document()->addObject("App::FeatureTest", "PythonStatusIngress");
     ASSERT_NE(object, nullptr);
     Base::PyGILStateLocker gil;
-    auto* pythonObject = static_cast<App::DocumentObjectPy*>(object->getPyObject());
+    // getPyObject() returns a new reference; the handle releases it.
+    Py::Object pythonHandle(object->getPyObject(), true);
+    auto* pythonObject = static_cast<App::DocumentObjectPy*>(pythonHandle.ptr());
     ASSERT_NE(pythonObject, nullptr);
 
     auto before = captureFor(object->getNameInDocument());

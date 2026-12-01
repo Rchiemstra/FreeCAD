@@ -145,6 +145,7 @@ python3 "$script_dir/build_artifact.py" fetch \
   --dest "$fetch_dir" \
   --required-list "$script_dir/debug-test-binaries.txt"
 build_dir=$fetch_dir
+use_fetched_libraries "$build_dir"
 test_started=$(date +%s)
 
 run_checked_gtest() {

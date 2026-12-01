@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <App/Application.h>
 #include <App/GeometryArchive.h>
 #include <App/GeometryJobManager.h>
 #include <App/GeometryProcessBackend.h>
@@ -59,9 +60,40 @@ public:
         options.completedArtifactRetention = 1h;
         manager.startProcessBackend(std::move(options));
     }
+
+    static void stop(GeometryJobManager& manager)
+    {
+        manager._processBackend.reset();
+    }
 };
 
 }  // namespace App::Internal
+
+namespace
+{
+
+// gtest never calls Application::destruct(), so the backend that the
+// Application constructor starts would still be dispatching while exit() runs
+// the static destructors of Qt and FreeCAD. Stop it after the last test: its
+// dispatcher joins every job thread, and this thread joins the dispatcher.
+// Helgrind's App target relies on that ordering (see helgrind-targets.txt).
+class ApplicationGeometryBackendEnvironment: public ::testing::Environment
+{
+public:
+    void TearDown() override
+    {
+        if (App::Application::GetARGC() != 0) {
+            App::Internal::GeometryProcessBackendTestAccess::stop(
+                App::GetApplication().geometryJobManager()
+            );
+        }
+    }
+};
+
+[[maybe_unused]] ::testing::Environment* const applicationGeometryBackendEnvironment
+    = ::testing::AddGlobalTestEnvironment(new ApplicationGeometryBackendEnvironment);
+
+}  // namespace
 
 namespace
 {

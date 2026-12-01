@@ -36,7 +36,17 @@ VARIANT_OPTIONS = {
     "address": ("-DCMAKE_BUILD_TYPE=RelWithDebInfo", *COMMON_OPTIONS, "-DFREECAD_USE_SANITIZER_ASAN=ON"),
     "ubsan": ("-DCMAKE_BUILD_TYPE=RelWithDebInfo", *COMMON_OPTIONS, "-DFREECAD_USE_SANITIZER_UBSAN=ON"),
     "tsan": ("-DCMAKE_BUILD_TYPE=RelWithDebInfo", *COMMON_OPTIONS, "-DFREECAD_USE_SANITIZER_TSAN=ON"),
-    "debug": ("-DCMAKE_BUILD_TYPE=Debug", *COMMON_OPTIONS),
+    # Every atomic operation in FreeCAD code calls libatomic, so Helgrind's
+    # preloaded valgrind/hgatomic.c can see acquire and release. Memcheck
+    # uses the same artifact and does not care.
+    "debug": (
+        "-DCMAKE_BUILD_TYPE=Debug",
+        *COMMON_OPTIONS,
+        "-DCMAKE_C_FLAGS=-fno-inline-atomics",
+        "-DCMAKE_CXX_FLAGS=-fno-inline-atomics",
+        "-DCMAKE_C_STANDARD_LIBRARIES=-latomic",
+        "-DCMAKE_CXX_STANDARD_LIBRARIES=-latomic",
+    ),
 }
 SKIP_DIR_NAMES = {"CMakeFiles", "Testing"}
 SKIP_SUFFIXES = (".o", ".obj", ".a", ".d", ".gcda", ".gcno")

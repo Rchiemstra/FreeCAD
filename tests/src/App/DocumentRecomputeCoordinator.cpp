@@ -1112,8 +1112,14 @@ TEST_F(
             }
         };
 
+        // The poll counts prove overlap; the deadline only bounds a failure. The
+        // feature stays Preparing until release("root") and Committing while the
+        // refresh scope is open, so a slow run (Helgrind serializes threads: about
+        // 56 committing polls in 10 s in CI, the whole test 134 s on a quiet host)
+        // only takes longer to reach the counts.
+        constexpr auto pollDeadline = 300s;
         int blockedPreparing = 0;
-        const auto preparingDeadline = std::chrono::steady_clock::now() + 10s;
+        const auto preparingDeadline = std::chrono::steady_clock::now() + pollDeadline;
         while (preparingPolls.load(std::memory_order_acquire) < 50
                && std::chrono::steady_clock::now() < preparingDeadline) {
             probeDynamicProperty(blockedPreparing);
@@ -1128,7 +1134,7 @@ TEST_F(
         int blockedCommitting = 0;
         int attemptedProperties = 0;
         int failedDynamicProperties = 0;
-        const auto committingDeadline = std::chrono::steady_clock::now() + 10s;
+        const auto committingDeadline = std::chrono::steady_clock::now() + pollDeadline;
         while (committingPolls.load(std::memory_order_acquire) < 1
                && std::chrono::steady_clock::now() < committingDeadline) {
             std::this_thread::yield();

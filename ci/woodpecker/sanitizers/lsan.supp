@@ -27,3 +27,8 @@ leak:libfontconfig
 leak:libGL
 leak:libEGL
 leak:libX11
+# The default ConsoleSequencer is a process-lifetime singleton. Instance()
+# creates it with new and keeps the only pointer in a static vector. Static
+# destruction frees the vector, not the sequencer, before LSan's exit check
+# runs, so the sequencer is reported as lost.
+leak:Base::SequencerBase::Instance

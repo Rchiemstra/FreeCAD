@@ -4,3 +4,9 @@
 called_from_lib:libpython3
 called_from_lib:libQt6Core
 called_from_lib:libxerces-c
+# OCCT RTTI: Standard_Type::Register builds the descriptor under its mutex and
+# publishes it through a function-local static. A second OCCT worker reads the
+# name through that static's inline guard check, which ThreadSanitizer cannot
+# see in the uninstrumented libTKernel. Both access stacks are libTKernel only
+# (OCCT 7.6.3, OCCT threads, Part BooleanParallelTest.constructorsReportPolicy).
+race:Standard_Type::Standard_Type

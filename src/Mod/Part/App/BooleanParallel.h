@@ -41,13 +41,20 @@ namespace Part
  * Standard_Mutex in the 7.9 header and a std::mutex on current OCCT 8
  * master, so the 7.9 finding is not by itself a reason to turn 7.8 off.
  *
+ * Pipeline 1328 showed the same init/lock pair, plus calloc/free pairs, on
+ * OCCT 7.6.3 from the same caller. All of them went away once OCCT used its
+ * own thread pool instead of TBB. ThreadSanitizer cannot see TBB's task
+ * handoff, so the 7.9 report may be the same false positive. The 7.9 rule
+ * stays until a ThreadSanitizer run on OCCT threads shows otherwise. A
+ * ThreadSanitizer build now runs on OCCT threads; see BooleanParallel.cpp.
+ *
  * OCCT 8 keeps TopoDS_TShape::myState as a non-atomic uint16_t. setBit is a
  * read-modify-write. Parallel cut, fuse and common race it. Master still
  * has that setBit as of 2026-11 (OCCT 8.0.0-rc5's thread-safety work did
  * not make it atomic). 7.0 through 7.8 store the same flags in a non-atomic
  * Standard_Integer myFlags. Those older versions keep the caller's request:
- * they were the production parallel default, and this tree has no
- * ThreadSanitizer run that failed on them.
+ * they were the production parallel default, and their only failing
+ * ThreadSanitizer run (1328) was the TBB false positive above.
  *
  * On OCCT 7.9.2, 80 overlapping box fuse/common/cut runs were slightly
  * faster serial than parallel (about 595-601 ms serial, 609-660 ms

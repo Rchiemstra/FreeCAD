@@ -66,23 +66,63 @@ echo "== [$tool] workers=$slots =="
 
 supp="$script_dir/valgrind/$tool.supp"
 common_flags="--tool=$tool --error-exitcode=99 --xml=yes --num-callers=40 --suppressions=$supp"
+child_flags="--trace-children=yes"
+# Environment for the Valgrind process; `env` with nothing set is a no-op.
+preload=""
+# How a GUI target starts. The test binaries choose offscreen themselves when
+# QT_QPA_PLATFORM is unset.
+gui_launch='env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24"'
 if [ "$tool" = "memcheck" ]; then
   common_flags="$common_flags --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect,possible --track-origins=yes"
+else
+  # Valgrind runs one thread at a time. Without fair scheduling a thread that
+  # polls in a loop kept the CPU, and its peer never ran (0 of 50 polls).
+  common_flags="$common_flags --fair-sched=yes"
+  # The isolated recompute venue starts tests/FreeCADCmd and waits 30 s for
+  # its heartbeat, which never arrives under Helgrind. The child runs
+  # natively here; memcheck still traces it.
+  child_flags="$child_flags '--trace-children-skip=*/FreeCADCmd'"
+  # Between fork and that skipped exec the child is still under Helgrind. It
+  # opened its own XML and the exec cut it off unfinished, which the checker
+  # reports as FATAL. A silent child writes nothing until it execs a traced
+  # program. Cost: code a child runs after fork without exec is not checked.
+  child_flags="$child_flags --child-silent-after-fork=yes"
+  # Acquire/release annotations for libatomic calls; see the file header.
+  gcc -O2 -fPIC -shared -Wall -Wextra -Werror -o "$reports/hgatomic.so" \
+    "$script_dir/valgrind/hgatomic.c"
+  preload="LD_PRELOAD=$reports/hgatomic.so"
+  # Qt's own locks are futexes that Helgrind cannot see, so every thread Qt
+  # starts for itself produced Qt-internal races: the xcb event reader and the
+  # AT-SPI D-Bus thread under Xvfb, and the image thread pool that SVG icon
+  # rendering uses (319 races in GuiShutdown_tests_run, no FreeCAD thread in
+  # any of them). GUI targets therefore run offscreen without the GUI thread
+  # pool, and Qt starts no thread of its own. That removes those threads
+  # instead of suppressing their reports: any thread FreeCAD starts is still
+  # checked.
+  gui_launch="env QT_QPA_PLATFORM=offscreen QT_NO_GUI_THREADPOOL=1"
 fi
 
+# run_control NAME DEFECT: DEFECT "clean" must report nothing; any other value
+# is passed to the control as DEFECT and must report the tool's defect kind.
 run_control() {
   name=$1
-  expect=$2
+  defect=$2
   src="$script_dir/valgrind/controls/${tool}_control.cpp"
   bin="$reports/$name"
-  g++ -g -O0 -pthread -o "$bin" "$src"
+  if [ "$tool" = "helgrind" ]; then
+    # Built like the debug artifact, so the atomic cases go through the shim.
+    g++ -std=c++20 -g -O0 -pthread -fno-inline-atomics -o "$bin" "$src" -latomic
+  else
+    g++ -g -O0 -pthread -o "$bin" "$src"
+  fi
   # shellcheck disable=SC2086
-  if [ "$expect" = clean ]; then
-    valgrind $common_flags "--xml-file=$reports/control-$name.%p.xml" "$bin"
+  if [ "$defect" = clean ]; then
+    env $preload valgrind $common_flags "--xml-file=$reports/control-$name.%p.xml" "$bin"
     python3 "$script_dir/check-valgrind-results.py" control \
       --xml "$reports/control-$name."*.xml --expect-clean
   else
-    DEFECT=1 valgrind $common_flags "--xml-file=$reports/control-$name.%p.xml" "$bin" || true
+    env $preload DEFECT="$defect" valgrind $common_flags \
+      "--xml-file=$reports/control-$name.%p.xml" "$bin" || true
     kind=Leak_DefinitelyLost
     if [ "$tool" = "helgrind" ]; then
       kind=Race
@@ -95,7 +135,14 @@ run_control() {
 echo "== [$tool] positive control =="
 run_control clean clean
 echo "== [$tool] negative control =="
-run_control defect defect
+if [ "$tool" = "helgrind" ]; then
+  # An unlocked write, and a payload published with relaxed atomics: the
+  # second proves the shim adds no edge that relaxed order does not give.
+  run_control defect-lock lock
+  run_control defect-relaxed relaxed
+else
+  run_control defect 1
+fi
 
 # shellcheck disable=SC1091
 . "$script_dir/job-isolation.sh"
@@ -106,6 +153,7 @@ python3 "$script_dir/build_artifact.py" fetch \
   --variant debug \
   --dest "$build_dir" \
   --required-list "$script_dir/debug-test-binaries.txt"
+use_fetched_libraries "$build_dir"
 case "$build_dir" in
   "${FREECAD_ARTIFACT_ROOT:-/nonexistent}"|"${FREECAD_ARTIFACT_ROOT:-/nonexistent}"/*)
     echo "FATAL: refusing to test inside the shared artifact store" >&2
@@ -138,11 +186,11 @@ esac
 rm -f "\$log" "\$gtest"
 set +e
 if [ "\$gui" -eq 1 ]; then
-  (cd "\${TMPDIR:-/tmp}" && env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24" \\
-    valgrind $common_flags --trace-children=yes "--xml-file=$reports/\$name.%p.xml" \\
+  (cd "\${TMPDIR:-/tmp}" && $gui_launch \\
+    env $preload valgrind $common_flags $child_flags "--xml-file=$reports/\$name.%p.xml" \\
     "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 else
-  (cd "\${TMPDIR:-/tmp}" && valgrind $common_flags --trace-children=yes "--xml-file=$reports/\$name.%p.xml" \\
+  (cd "\${TMPDIR:-/tmp}" && env $preload valgrind $common_flags $child_flags "--xml-file=$reports/\$name.%p.xml" \\
     "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 fi
 rc=\$?
@@ -257,7 +305,6 @@ export CI_WORKSPACE="$repo_root"
 export FREECAD_BUILD_DIR="$build_dir"
 export FREECAD_CMD="$build_dir/bin/FreeCADCmd"
 export FREECAD_MCP_ISOLATED_FREECAD="$build_dir/bin/FreeCAD"
-export LD_LIBRARY_PATH="$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export FREECAD_INTEGRATION_JOBS="${FREECAD_INTEGRATION_JOBS:-2}"
 sh "$script_dir/freecad-integration-tests.sh"
 export FREECAD_GUI_TEST_JOBS="${FREECAD_GUI_TEST_JOBS:-2}"
