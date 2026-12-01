@@ -65,11 +65,14 @@ class BuildArtifactTests(unittest.TestCase):
                 "FREECAD_ARTIFACT_COMPILER",
                 "CI_COMMIT_SHA",
                 "FREECAD_ARTIFACT_KEEP",
+                "FREECAD_ARTIFACT_ARCHIVE",
             )
         }
         os.environ["FREECAD_CI_IMAGE"] = "127.0.0.1:5001/freecad-ci-deps:test"
         os.environ["FREECAD_ARTIFACT_COMPILER"] = "g++ 13.2.0"
         os.environ.pop("FREECAD_ARTIFACT_URL", None)
+        os.environ.pop("FREECAD_ARTIFACT_KEEP", None)
+        os.environ.pop("FREECAD_ARTIFACT_ARCHIVE", None)
 
     def tearDown(self) -> None:
         for key, value in self._old.items():
@@ -171,6 +174,70 @@ class BuildArtifactTests(unittest.TestCase):
             self.assertEqual(
                 remaining,
                 {ids[("ubsan", "1")], ids[("address", "2")], ids[("address", "3")]},
+            )
+
+    def _publish_series(self, root: Path, count: int) -> tuple[Path, dict[str, str], dict, list[str]]:
+        """Publish address for ``count`` commits and ubsan for the first one."""
+        repo = root / "repo"
+        build = root / "build"
+        repo.mkdir()
+        commits = [_init_repo(repo)]
+        for number in range(1, count):
+            _git(repo, "commit", "-q", "--allow-empty", "-m", str(number))
+            commits.append(_git(repo, "rev-parse", "HEAD"))
+        self._tree(build)
+        listing = root / "bins.txt"
+        listing.write_text("App_tests_run\n", encoding="utf-8")
+        required = ["bin/FreeCAD", "bin/FreeCADCmd", *self.mod.required_test_binaries(listing)]
+        store = Path(os.environ["FREECAD_ARTIFACT_ROOT"])
+        order = [("ubsan", 0)] + [("address", number) for number in range(count)]
+        ids = {}
+        for published_at, (variant, number) in enumerate(order):
+            os.environ["CI_COMMIT_SHA"] = commits[number]
+            info = self.mod.publish(repo, build, variant, required)
+            os.utime(store / "builds" / info["id"] / "READY", (1000 + published_at, 1000 + published_at))
+            ids[f"{variant}{number}"] = info["id"]
+        return repo, ids, commits, required
+
+    def test_with_an_archive_only_the_newest_artifact_stays_in_the_store(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "nvme-store"
+            archive = root / "hdd-archive"
+            archive.mkdir()
+            os.environ["FREECAD_ARTIFACT_ROOT"] = str(store)
+            os.environ["FREECAD_ARTIFACT_ARCHIVE"] = str(archive)
+            repo, ids, commits, required = self._publish_series(root, 5)
+            self.assertEqual({p.name for p in (store / "builds").iterdir()}, {ids["ubsan0"], ids["address4"]})
+            # The archive holds the rest of the four kept per variant; the oldest is gone.
+            self.assertEqual(
+                {p.name for p in (archive / "builds").iterdir()},
+                {ids["address1"], ids["address2"], ids["address3"]},
+            )
+            self.assertEqual(list((archive / "staging").iterdir()), [])
+
+            os.environ["CI_COMMIT_SHA"] = commits[2]
+            dest = root / "use-archived"
+            self.mod.fetch(repo, "address", dest, required)
+            self.assertTrue((dest / "tests/App_tests_run").is_file())
+            with self.assertRaises(self.mod.ArtifactError):
+                self.mod.fetch(repo, "address", archive / "builds" / "nested", required)
+            os.environ["CI_COMMIT_SHA"] = commits[0]
+            with self.assertRaises(self.mod.ArtifactError):
+                self.mod.fetch(repo, "address", root / "dropped", required)
+
+    def test_an_unmounted_archive_is_not_created_and_the_store_keeps_four(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "store"
+            missing = root / "not-mounted"
+            os.environ["FREECAD_ARTIFACT_ROOT"] = str(store)
+            os.environ["FREECAD_ARTIFACT_ARCHIVE"] = str(missing)
+            _repo, ids, _commits, _required = self._publish_series(root, 5)
+            self.assertFalse(missing.exists())
+            self.assertEqual(
+                {p.name for p in (store / "builds").iterdir()},
+                {ids["ubsan0"], ids["address1"], ids["address2"], ids["address3"], ids["address4"]},
             )
 
     def test_stripped_binary_and_http_fetch_from_another_root(self) -> None:

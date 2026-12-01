@@ -44,6 +44,11 @@ DEBUG_MARKER = b".debug_info"
 # Per variant. Pull requests build at the same time, and each one's test
 # workflows fetch its artifacts after the build, so the store keeps several.
 ARTIFACTS_KEPT_PER_VARIANT = 4
+# FREECAD_ARTIFACT_ARCHIVE names a directory on slower, larger storage that the
+# runner mounts. When it exists, only the newest artifact per variant stays in
+# the store. The older ones move to the archive, which keeps the rest of
+# ARTIFACTS_KEPT_PER_VARIANT, and fetch looks there before FREECAD_ARTIFACT_URL.
+ARTIFACTS_KEPT_WITH_ARCHIVE = 1
 
 
 class ArtifactError(RuntimeError):
@@ -249,20 +254,13 @@ def publish(repo: Path, build_dir: Path, variant: str, required: list[str], *, n
     return info
 
 
-def _prune_old_artifacts(root: Path, keep_id: str, variant: str) -> list[str]:
-    """Delete the oldest artifacts of ``variant``, keeping the newest few.
-
-    Publishing used to delete every artifact from another commit, across all
-    variants. With two pull requests in flight, one PR's publish then removed
-    the other's artifacts before that PR's test workflows had fetched them.
-    """
-    keep = max(1, int(os.environ.get("FREECAD_ARTIFACT_KEEP", ARTIFACTS_KEPT_PER_VARIANT)))
-    builds = root / "builds"
+def _artifacts_of(builds: Path, variant: str, skip: str = "") -> list[Path]:
+    """The complete artifacts of ``variant`` under ``builds``, newest first."""
     if not builds.is_dir():
         return []
-    older: list[tuple[float, Path]] = []
+    found: list[tuple[float, Path]] = []
     for child in builds.iterdir():
-        if child.name == keep_id:
+        if child.name == skip:
             continue
         try:
             manifest = json.loads((child / "manifest.json").read_text(encoding="utf-8"))
@@ -270,12 +268,82 @@ def _prune_old_artifacts(root: Path, keep_id: str, variant: str) -> list[str]:
         except (OSError, json.JSONDecodeError):
             continue
         if (manifest.get("identity") or {}).get("variant") == variant:
-            older.append((published, child))
-    older.sort(reverse=True)
+            found.append((published, child))
+    found.sort(reverse=True)
+    return [child for _, child in found]
+
+
+def _archive_root(root: Path) -> Path | None:
+    """The archive directory, or None when it is unset or not mounted.
+
+    The archive is never created here. On a runner without the mount the path
+    does not exist, and the store keeps ARTIFACTS_KEPT_PER_VARIANT itself.
+    """
+    raw = os.environ.get("FREECAD_ARTIFACT_ARCHIVE", "").strip()
+    if not raw:
+        return None
+    archive = Path(raw)
+    if not archive.is_dir():
+        return None
+    resolved, resolved_root = archive.resolve(), root.resolve()
+    if resolved == resolved_root or resolved_root in resolved.parents or resolved in resolved_root.parents:
+        raise ArtifactError("FREECAD_ARTIFACT_ARCHIVE must not overlap FREECAD_ARTIFACT_ROOT")
+    return archive
+
+
+def _move_to_archive(source: Path, archive: Path) -> None:
+    """Copy one artifact into the archive, then remove it from the store.
+
+    The copy is renamed into place only when complete, so a fetch running at
+    the same time finds the artifact in at least one of the two places.
+    """
+    final = artifact_dir(archive, source.name)
+    if not (final / "READY").is_file():
+        staging = archive / "staging" / f"{source.name}.{os.getpid()}"
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            staging.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(source, staging)
+            final.parent.mkdir(parents=True, exist_ok=True)
+            os.rename(staging, final)
+        except OSError as exc:
+            # A full archive must not keep the store full: the artifact is
+            # dropped, as it was before the archive existed.
+            print(f"WARNING: could not archive artifact {source.name}: {exc}", file=sys.stderr)
+            shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(source, ignore_errors=True)
+
+
+def _prune_old_artifacts(root: Path, keep_id: str, variant: str) -> list[str]:
+    """Keep the newest few artifacts of ``variant``; move or delete the rest.
+
+    Publishing used to delete every artifact from another commit, across all
+    variants. With two pull requests in flight, one PR's publish then removed
+    the other's artifacts before that PR's test workflows had fetched them.
+    With an archive, those older artifacts are fetched from the archive.
+    """
+    keep = max(1, int(os.environ.get("FREECAD_ARTIFACT_KEEP", ARTIFACTS_KEPT_PER_VARIANT)))
+    archive = _archive_root(root)
+    kept_here = min(keep, ARTIFACTS_KEPT_WITH_ARCHIVE) if archive is not None else keep
     removed = []
-    for _, child in older[keep - 1 :]:
-        shutil.rmtree(child, ignore_errors=True)
+    for child in _artifacts_of(root / "builds", variant, skip=keep_id)[kept_here - 1 :]:
+        if archive is not None:
+            _move_to_archive(child, archive)
+        else:
+            shutil.rmtree(child, ignore_errors=True)
         removed.append(child.name)
+    if archive is not None:
+        for child in _artifacts_of(archive / "builds", variant)[keep - kept_here :]:
+            shutil.rmtree(child, ignore_errors=True)
+        # Copies left behind by a job that was killed while archiving.
+        staging = archive / "staging"
+        for child in staging.iterdir() if staging.is_dir() else ():
+            try:
+                stale = time.time() - child.stat().st_mtime > 12 * 3600
+            except OSError:
+                continue
+            if stale:
+                shutil.rmtree(child, ignore_errors=True)
     return removed
 
 
@@ -314,6 +382,17 @@ def _materialize_from_url(url_root: str, artifact_id: str, staging: Path) -> Non
         _download(f"{base}/{name}", staging / name)
 
 
+def _extract(source: Path, info: dict, dest: Path, required: list[str]) -> dict:
+    manifest = verify_store(source, info)
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    with tarfile.open(source / "payload.tar.gz", "r:gz") as archive:
+        archive.extractall(dest, members=_safe_members(archive))
+    _check_required(dest, required, need_debug=True)
+    return manifest
+
+
 def fetch(repo: Path, variant: str, dest: Path, required: list[str]) -> dict:
     info = identity(repo, variant)
     root = _root()
@@ -321,11 +400,29 @@ def fetch(repo: Path, variant: str, dest: Path, required: list[str]) -> dict:
     resolved_root = root.resolve()
     if resolved_dest == resolved_root or resolved_root in resolved_dest.parents:
         raise ArtifactError("refusing to extract an artifact into the shared store")
+    archive = _archive_root(root)
+    if archive is not None:
+        resolved_archive = archive.resolve()
+        if resolved_dest == resolved_archive or resolved_archive in resolved_dest.parents:
+            raise ArtifactError("refusing to extract an artifact into the archive")
     local = artifact_dir(root, info["id"])
     started = time.monotonic()
-    source = local
-    downloaded = None
-    if not (local / "READY").is_file():
+    places = [("store", local)]
+    if archive is not None:
+        places.append(("archive", artifact_dir(archive, info["id"])))
+    manifest = None
+    origin = ""
+    for origin, source in places:
+        if not (source / "READY").is_file():
+            continue
+        try:
+            manifest = _extract(source, info, dest, required)
+            break
+        except (ArtifactError, OSError, tarfile.TarError):
+            # Another publish moved it to the archive while this one read it.
+            if (source / "READY").is_file():
+                raise
+    if manifest is None:
         url_root = os.environ.get("FREECAD_ARTIFACT_URL", "").strip()
         if not url_root:
             raise ArtifactError(
@@ -334,22 +431,13 @@ def fetch(repo: Path, variant: str, dest: Path, required: list[str]) -> dict:
         downloaded = Path(tempfile.mkdtemp(prefix="fc-artifact-"))
         try:
             _materialize_from_url(url_root, info["id"], downloaded)
-        except Exception:
+            manifest = _extract(downloaded, info, dest, required)
+        finally:
             shutil.rmtree(downloaded, ignore_errors=True)
-            raise
-        source = downloaded
-    manifest = verify_store(source, info)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    with tarfile.open(source / "payload.tar.gz", "r:gz") as archive:
-        archive.extractall(dest, members=_safe_members(archive))
-    _check_required(dest, required, need_debug=True)
-    if downloaded is not None:
-        shutil.rmtree(downloaded)
+        origin = "url"
     elapsed = time.monotonic() - started
     print(
-        f"ARTIFACT transfer id={info['id']} variant={variant} "
+        f"ARTIFACT transfer id={info['id']} variant={variant} from={origin} "
         f"bytes={manifest.get('payload_bytes', 0)} seconds={elapsed:.1f}"
     )
     return info

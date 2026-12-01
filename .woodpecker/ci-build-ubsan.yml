@@ -16,6 +16,7 @@ variables:
   - &freecad_artifact_env
     FREECAD_CI_IMAGE: 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
     FREECAD_ARTIFACT_ROOT: /woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts
+    FREECAD_ARTIFACT_ARCHIVE: /woodpecker/artifact-archive
     FREECAD_ARTIFACT_URL: http://192.168.2.20:8765
   - &freecad_ccache_env
     CCACHE_DIR: /woodpecker-cache/ccache

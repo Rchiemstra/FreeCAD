@@ -154,6 +154,14 @@ class WorkflowQualityGateTests(unittest.TestCase):
                 "/woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts",
             )
             self.assertEqual(step["environment"]["FREECAD_ARTIFACT_URL"], "http://192.168.2.20:8765")
+        # Producers move older artifacts to the HDD archive and consumers fetch
+        # from it, so both sides need the same path (agent.env mounts it).
+        for name in {*pairs, *pairs.values()}:
+            name = name if name.endswith(".yml") else name + ".yml"
+            step = self.load_workflow(name)["steps"][0]
+            self.assertEqual(
+                step["environment"]["FREECAD_ARTIFACT_ARCHIVE"], "/woodpecker/artifact-archive", name
+            )
         self.assertEqual(self.load_workflow("ci-asan.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "test")
         self.assertEqual(self.load_workflow("ci-lsan.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "test")
         self.assertEqual(self.load_workflow("ci-build-address.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "build")
