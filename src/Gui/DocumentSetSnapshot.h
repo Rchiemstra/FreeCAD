@@ -2,7 +2,13 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <App/Application.h>
@@ -27,13 +33,23 @@ public:
                 complete = false;
                 continue;
             }
-            auto changed = std::make_shared<bool>(false);
+            auto changed = std::make_shared<std::atomic<bool>>(false);
+            auto observed = std::make_shared<ObservedContent>();
             entries.push_back(
                 {document,
                  identity->instanceId,
                  changed,
-                 document->signalFileChangeStateChanged().connect([changed](const App::Document&) {
-                     *changed = true;
+                 observed,
+                 document->signalFileChangeStateChanged().connect([changed,
+                                                                   observed](const App::Document& doc) {
+                     std::lock_guard lock(observed->mutex);
+                     // During our own legacy save, distinguish a failure-only
+                     // notification from a persistent edit. Otherwise every
+                     // state change conservatively invalidates authorization.
+                     if (!observed->tokens || doc.getPersistentFileChangeTokens() != *observed->tokens
+                         || doc.FileName.getStrValue() != observed->fileName) {
+                         changed->store(true);
+                     }
                  })}
             );
         }
@@ -65,11 +81,37 @@ public:
         return true;
     }
 
+    void beginSynchronousSave(const App::Document* document)
+    {
+        for (const auto& entry : entries) {
+            if (entry.document == document) {
+                std::lock_guard lock(entry.observed->mutex);
+                // Called only for a quiescent document without an execution lane.
+                // Snapshot construction never reads a busy lane's model state.
+                entry.observed->tokens = document->getPersistentFileChangeTokens();
+                entry.observed->fileName = document->FileName.getStrValue();
+                return;
+            }
+        }
+    }
+
+    void endSynchronousSave(const App::Document* document)
+    {
+        for (const auto& entry : entries) {
+            if (entry.document == document) {
+                std::lock_guard lock(entry.observed->mutex);
+                entry.observed->tokens.reset();
+                return;
+            }
+        }
+    }
+
+    /// Only our own successful, clean synchronous save can accept a new state.
     void acceptChanges(const App::Document* document)
     {
         for (const auto& entry : entries) {
             if (entry.document == document) {
-                *entry.changed = false;
+                entry.changed->store(false);
                 return;
             }
         }
@@ -78,17 +120,25 @@ public:
     bool hasUnapprovedChanges() const
     {
         return std::any_of(entries.begin(), entries.end(), [](const auto& entry) {
-            return *entry.changed;
+            return entry.changed->load();
         });
     }
 
 private:
+    struct ObservedContent
+    {
+        std::mutex mutex;
+        std::optional<std::array<std::uint64_t, 6>> tokens;
+        std::string fileName;
+    };
+
     struct Entry
     {
         App::Document* document;
         App::DocumentInstanceId instanceId;
-        // Main-thread signals may retain their callback across a nested event loop.
-        std::shared_ptr<bool> changed;
+        // Signals may retain their callback, including while GUI hooks are absent.
+        std::shared_ptr<std::atomic<bool>> changed;
+        std::shared_ptr<ObservedContent> observed;
         fastsignals::scoped_connection connection;
     };
 

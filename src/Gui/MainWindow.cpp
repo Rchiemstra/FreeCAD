@@ -47,7 +47,6 @@
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
 #include <QScreen>
-#include <QScopeGuard>
 #include <QSettings>
 #include <QSignalMapper>
 #include <QStatusBar>
@@ -1172,11 +1171,6 @@ bool MainWindow::closeAllDocuments(bool close)
         if (!authorizedDocuments.matches()) {
             return false;
         }
-        // This document's own preflight covers its current changes. A later
-        // prompt can invalidate an earlier document's decision by editing it.
-        const auto acceptChanges = qScopeGuard([&authorizedDocuments, doc] {
-            authorizedDocuments.acceptChanges(doc);
-        });
         auto gdoc = Application::Instance->getDocument(doc);
         if (!gdoc) {
             continue;
@@ -1221,7 +1215,11 @@ bool MainWindow::closeAllDocuments(bool close)
                 // saveAs() shows a dialog. An admitted lane Save As sets the
                 // application-close pending flag and must not be judged by
                 // FileName, which the lane has not written yet (N9 / B3).
-                gdoc->saveAs(Document::PendingLaneCloseKind::Application);
+                if (!doc->executionLane()) {
+                    authorizedDocuments.beginSynchronousSave(doc);
+                }
+                const bool saved = gdoc->saveAs(Document::PendingLaneCloseKind::Application);
+                authorizedDocuments.endSynchronousSave(doc);
                 if (!authorizedDocuments.matches()) {
                     return false;
                 }
@@ -1229,10 +1227,14 @@ bool MainWindow::closeAllDocuments(bool close)
                     anyNewPendingSave = true;
                     continue;
                 }
-                if (!doc->isSaved()) {
+                if (!saved || !doc->isSaved()) {
                     failedSaves++;
                     continue;
                 }
+                if (gdoc->isModified()) {
+                    return false;
+                }
+                authorizedDocuments.acceptChanges(doc);
                 continue;
             }
             if (doc->executionLane()) {
@@ -1254,8 +1256,20 @@ bool MainWindow::closeAllDocuments(bool close)
                 }
             }
             else {
-                if (!gdoc->save()) {
+                authorizedDocuments.beginSynchronousSave(doc);
+                const bool saved = gdoc->save();
+                authorizedDocuments.endSynchronousSave(doc);
+                if (!authorizedDocuments.matches()) {
+                    return false;
+                }
+                if (!saved) {
                     failedSaves++;
+                }
+                else {
+                    if (gdoc->isModified()) {
+                        return false;
+                    }
+                    authorizedDocuments.acceptChanges(doc);
                 }
             }
         }

@@ -15,10 +15,13 @@
 #include <QEvent>
 #include <QFileDialog>
 #include <QMessageBox>
+#include <QTemporaryDir>
 #include <QTimer>
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentObject.h>
+#include <Base/Exception.h>
 #include <Gui/Application.h>
 #include <Gui/Command.h>
 #include <Gui/Document.h>
@@ -113,6 +116,12 @@ protected:
         );
         confirmAll = preferences->GetBool("ConfirmAll", false);
         preferences->SetBool("ConfirmAll", false);
+        documentPreferences = App::GetApplication().GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Document"
+        );
+        disableVersionCheck = documentPreferences->GetBool("DisableVersionCheckOnSave", false);
+        documentPreferences->SetBool("DisableVersionCheckOnSave", true);
+        ASSERT_TRUE(directory.isValid());
         ASSERT_TRUE(App::GetApplication().getDocuments().empty());
     }
 
@@ -123,6 +132,7 @@ protected:
         }
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         preferences->SetBool("ConfirmAll", confirmAll);
+        documentPreferences->SetBool("DisableVersionCheckOnSave", disableVersionCheck);
         if (!wasVisible) {
             window->hide();
         }
@@ -178,11 +188,96 @@ protected:
         EXPECT_NE(doc->getObject("UnsavedFeature"), nullptr);
     }
 
+    App::Document* createSynchronousDocument(const char* prefix)
+    {
+        auto* doc = createDocument(prefix);
+        if (doc) {
+            // Exercise the supported legacy synchronous save branch, rather than
+            // asynchronous save admission and its separate close continuation.
+            doc->shutdownExecutionLane();
+            EXPECT_EQ(doc->executionLane(), nullptr);
+            modifyDocument(doc);
+            // These witnesses serialize property content, without executable geometry.
+            doc->purgeTouched();
+            EXPECT_FALSE(doc->mustExecute());
+        }
+        return doc;
+    }
+
+    void saveBaseline(App::Document* doc)
+    {
+        ASSERT_NE(doc, nullptr);
+        const auto path = directory.filePath(QString::fromUtf8(doc->getName()) + ".FCStd");
+        ASSERT_TRUE(doc->saveAsWithOutcome(path.toUtf8().constData(), false).succeeded());
+        ASSERT_FALSE(Gui::Application::Instance->getDocument(doc)->isModified());
+    }
+
+    void failedSynchronousSave(bool editDuringSave, bool editDuringDecision)
+    {
+        auto* doc = createSynchronousDocument("CloseAllFailedSave");
+        ASSERT_NE(doc, nullptr);
+        const std::string name = doc->getName();
+        saveBaseline(doc);
+        doc->getObject("UnsavedFeature")->Label.setValue("edit before failed save");
+        ASSERT_TRUE(doc->hasPendingFileChanges());
+        ASSERT_FALSE(doc->lastCanonicalSaveFailed());
+        fastsignals::scoped_connection failSerialization = doc->signalSaveDocument.connect(
+            [](Base::Writer&) { throw Base::FileException("injected synchronous save failure"); }
+        );
+
+        int saveErrors = 0;
+        int failedSaveDecisions = 0;
+        SavePromptHandler prompt(
+            [](QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+            [&](QDialog* dialog) {
+                auto* box = qobject_cast<QMessageBox*>(dialog);
+                if (!box) {
+                    ADD_FAILURE() << "Expected a synchronous save error";
+                    dialog->reject();
+                    return;
+                }
+                EXPECT_TRUE(doc->lastCanonicalSaveFailed());
+                if (auto* no = box->button(QMessageBox::No)) {
+                    ++saveErrors;
+                    if (editDuringSave) {
+                        doc->getObject("UnsavedFeature")->Label.setValue("edit during save error");
+                    }
+                    no->click();
+                }
+                else if (auto* discard = box->button(QMessageBox::Discard)) {
+                    ++failedSaveDecisions;
+                    if (editDuringDecision) {
+                        doc->getObject("UnsavedFeature")
+                            ->Label.setValue("edit during failed-save decision");
+                    }
+                    discard->click();
+                }
+                else {
+                    ADD_FAILURE() << "Unexpected save error dialog";
+                    dialog->reject();
+                }
+            }
+        );
+        runCloseAll();
+        EXPECT_EQ(prompt.prompts, 1);
+        EXPECT_EQ(saveErrors, 1);
+        EXPECT_EQ(failedSaveDecisions, 1);
+        if (editDuringSave || editDuringDecision) {
+            expectModified(name);
+        }
+        else {
+            EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+        }
+    }
+
     Gui::MainWindow* window {nullptr};
     std::vector<std::string> names;
     ParameterGrp::handle preferences;
+    ParameterGrp::handle documentPreferences;
+    QTemporaryDir directory;
     bool wasVisible {false};
     bool confirmAll {false};
+    bool disableVersionCheck {false};
 };
 
 TEST_F(CloseAllDocumentsTest, abortsForModifiedDocumentCreatedDuringSavePrompt)
@@ -427,6 +522,195 @@ TEST_F(CloseAllDocumentsTest, closesStableDocumentSetAfterDiscard)
 
     EXPECT_EQ(prompt.prompts, 1);
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, discardAllRejectsLaterCleanDocumentEditedDuringPrompt)
+{
+    auto* first = createDocument("CloseAllPrompted");
+    ASSERT_NE(first, nullptr);
+    modifyDocument(first);
+    auto* later = createDocument("CloseAllLaterClean");
+    ASSERT_NE(later, nullptr);
+    auto* laterGui = Gui::Application::Instance->getDocument(later);
+    laterGui->setModified(false);
+    ASSERT_FALSE(laterGui->isModified());
+    window->setActiveWindow(Gui::Application::Instance->getDocument(first)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), first);
+    SavePromptHandler prompt([&](QMessageBox* box) {
+        auto* applyToAll = box->findChild<QCheckBox*>();
+        ASSERT_NE(applyToAll, nullptr);
+        applyToAll->setChecked(true);
+        modifyDocument(later);
+        box->button(QMessageBox::Discard)->click();
+    });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    for (const auto& name : names) {
+        expectModified(name);
+    }
+}
+
+TEST_F(CloseAllDocumentsTest, discardRejectsDocumentEditedDuringItsOwnPrompt)
+{
+    auto* doc = createDocument("CloseAllOwnPrompt");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    modifyDocument(doc);
+    SavePromptHandler prompt([&](QMessageBox* box) {
+        doc->getObject("UnsavedFeature")->Label.setValue("edit during own prompt");
+        box->button(QMessageBox::Discard)->click();
+    });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    expectModified(name);
+}
+
+TEST_F(CloseAllDocumentsTest, rejectsEditToDocumentSkippedAfterEarlierPrompt)
+{
+    auto* first = createDocument("CloseAllPrompted");
+    ASSERT_NE(first, nullptr);
+    modifyDocument(first);
+    auto* skipped = createDocument("CloseAllSkipped");
+    ASSERT_NE(skipped, nullptr);
+    modifyDocument(skipped);
+    Gui::Application::Instance->getDocument(skipped)->markSkipSaveOnClose();
+    window->setActiveWindow(Gui::Application::Instance->getDocument(first)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), first);
+    SavePromptHandler prompt([&](QMessageBox* box) {
+        skipped->getObject("UnsavedFeature")->Label.setValue("edit after earlier skip decision");
+        box->button(QMessageBox::Discard)->click();
+    });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    for (const auto& name : names) {
+        expectModified(name);
+    }
+}
+
+TEST_F(CloseAllDocumentsTest, rejectsEditAfterSynchronousSaveWrites)
+{
+    auto* doc = createSynchronousDocument("CloseAllSyncSave");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    saveBaseline(doc);
+    doc->getObject("UnsavedFeature")->Label.setValue("edit before close");
+    int saved = 0;
+    fastsignals::scoped_connection observer = doc->signalFinishSave.connect([&](const App::Document&,
+                                                                                const std::string&) {
+        ++saved;
+        doc->getObject("UnsavedFeature")->Label.setValue("edit after canonical write");
+    });
+    SavePromptHandler prompt([](QMessageBox* box) { box->button(QMessageBox::Save)->click(); });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(saved, 1);
+    expectModified(name);
+}
+
+TEST_F(CloseAllDocumentsTest, rejectsEditAfterSynchronousSaveAsWrites)
+{
+    auto* doc = createSynchronousDocument("CloseAllSyncSaveAs");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    const auto path = directory.filePath("save-as.FCStd");
+    int saved = 0;
+    int saveAsDecisions = 0;
+    fastsignals::scoped_connection observer = doc->signalFinishSave.connect([&](const App::Document&,
+                                                                                const std::string&) {
+        ++saved;
+        doc->getObject("UnsavedFeature")->Label.setValue("edit after Save As write");
+    });
+    SavePromptHandler prompt(
+        [](QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            ++saveAsDecisions;
+            file->selectFile(path);
+            dialog->accept();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(saveAsDecisions, 1);
+    EXPECT_EQ(saved, 1);
+    expectModified(name);
+}
+
+TEST_F(CloseAllDocumentsTest, closesAfterCleanSynchronousSave)
+{
+    auto* doc = createSynchronousDocument("CloseAllCleanSave");
+    ASSERT_NE(doc, nullptr);
+    saveBaseline(doc);
+    doc->getObject("UnsavedFeature")->Label.setValue("edit saved by close");
+    SavePromptHandler prompt([&](QMessageBox* box) {
+        doc->getObject("UnsavedFeature")->Label.setValue("latest edit covered by Save");
+        box->button(QMessageBox::Save)->click();
+    });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, closesAfterCleanSynchronousSaveAs)
+{
+    auto* doc = createSynchronousDocument("CloseAllCleanSaveAs");
+    ASSERT_NE(doc, nullptr);
+    const auto path = directory.filePath("clean-save-as.FCStd");
+    int saveAsDecisions = 0;
+    SavePromptHandler prompt(
+        [](QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            ++saveAsDecisions;
+            file->selectFile(path);
+            dialog->accept();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(saveAsDecisions, 1);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, permitsDiscardAfterFailureOverlayWithoutContentEdit)
+{
+    failedSynchronousSave(false, false);
+}
+
+TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringSynchronousSaveFailure)
+{
+    failedSynchronousSave(true, false);
+}
+
+TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringFailedSaveDecision)
+{
+    failedSynchronousSave(false, true);
 }
 
 }  // namespace
