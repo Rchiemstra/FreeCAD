@@ -72,12 +72,14 @@ preload=""
 # How a GUI target starts. The test binaries choose offscreen themselves when
 # QT_QPA_PLATFORM is unset.
 gui_launch='env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24"'
+# Valgrind runs one thread at a time. Without fair scheduling a thread that
+# polls in a loop keeps the CPU, and its peer never runs: 0 of 50 polls under
+# Helgrind, and App_tests_run hung 3 h 20 min under memcheck in pipeline 1328
+# (DocumentTest.concurrentTransactionHistoryReadsDuringUndoRedo).
+common_flags="$common_flags --fair-sched=yes"
 if [ "$tool" = "memcheck" ]; then
   common_flags="$common_flags --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect,possible --track-origins=yes"
 else
-  # Valgrind runs one thread at a time. Without fair scheduling a thread that
-  # polls in a loop kept the CPU, and its peer never ran (0 of 50 polls).
-  common_flags="$common_flags --fair-sched=yes"
   # The isolated recompute venue starts tests/FreeCADCmd and waits 30 s for
   # its heartbeat, which never arrives under Helgrind. The child runs
   # natively here; memcheck still traces it.

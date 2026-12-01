@@ -497,6 +497,10 @@ TEST_F(DocumentTest, concurrentTransactionHistoryReadsDuringUndoRedo)
                 static_cast<void>(state->document->getTransactionID(true, 0));
                 static_cast<void>(state->document->getTransactionID(false, 0));
                 state->reads.fetch_add(1, std::memory_order_relaxed);
+                // Let the undo/redo thread take the history lock. Valgrind
+                // runs one thread at a time, and a reader that never yields
+                // kept the lock: 663 s under memcheck, 27 s with the yield.
+                std::this_thread::yield();
             }
         }
         catch (...) {
