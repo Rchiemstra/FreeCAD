@@ -94,8 +94,7 @@ configure_and_build() {
   fi
   echo "== Configuring $mode in $build_dir =="
   # Use FreeCAD's standard module set at configure time so inter-module CMake
-  # dependency checks (CheckInterModuleDependencies.cmake) always pass, while
-  # Ninja builds only the targeted core/spreadsheet test binaries below.
+  # dependency checks (CheckInterModuleDependencies.cmake) always pass.
   # shellcheck disable=SC2086
   # shellcheck disable=SC2046
   cmake -S "$repo_root" -B "$build_dir" -G Ninja \
@@ -103,11 +102,15 @@ configure_and_build() {
 
   jobs=$(cap_build_jobs "$jobs")
   echo "== Building $variant inventory with -j $jobs =="
-  # The published artifact must contain bin/FreeCAD and bin/FreeCADCmd, so
-  # build their targets with the tests. Pipeline 1308 compiled for two hours
-  # and then failed the publish because they were missing.
+  # Build the default target, not only the test binaries. The instrumented
+  # integration run (FreeCADCmd -t 0) imports every module's Python package,
+  # and those are copied by custom targets such as AssemblyScripts. Pipeline
+  # 1327 built only the test binaries and tsan failed with "module 'Assembly'
+  # has no attribute 'createGroundedJoint'". The test binaries and
+  # FreeCAD/FreeCADCmd are named as well so a missing one fails here, not at
+  # publish (pipeline 1308).
   # shellcheck disable=SC2086
-  cmake --build "$build_dir" --target $targets FreeCADMain FreeCADMainCmd -j "$jobs"
+  cmake --build "$build_dir" --target all $targets FreeCADMain FreeCADMainCmd -j "$jobs"
   python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 }
 

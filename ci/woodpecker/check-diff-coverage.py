@@ -29,6 +29,10 @@ _HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx")
 _PY_SUFFIXES = (".py", ".pyi")
 _SOURCE_SUFFIXES = _CPP_SUFFIXES + _HEADER_SUFFIXES + _PY_SUFFIXES
 _SKIP_PREFIXES = ("src/3rdParty/", "src/3rdparty/")
+# C/C++ under ci/ are gate fixtures such as the Valgrind controls. The gate
+# scripts compile them with g++ outside CMake, so this tool cannot
+# instrument them; their own positive and negative controls exercise them.
+_NATIVE_SKIP_PREFIXES = ("ci/",)
 
 
 @dataclass
@@ -107,6 +111,8 @@ def measured_sources(changed: dict[str, set[int]]) -> dict[str, set[int]]:
             continue
         posix = name.replace("\\", "/")
         if posix.startswith(_SKIP_PREFIXES):
+            continue
+        if suffix not in _PY_SUFFIXES and posix.startswith(_NATIVE_SKIP_PREFIXES):
             continue
         selected[posix] = set(lines)
     return selected

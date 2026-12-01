@@ -48,8 +48,10 @@ echo "== Configuring debug in $build_dir with -j $jobs =="
 cmake -S "$repo_root" -B "$build_dir" -G Ninja \
   $(python3 "$script_dir/build_artifact.py" options --variant debug)
 targets=$(awk '!/^#/ && NF {printf "%s ", $0}' "$script_dir/debug-test-binaries.txt")
+# Memcheck runs the Python integration, GUI and MCP tests from this artifact,
+# so build the default target: it copies every module's Python package.
 # shellcheck disable=SC2086
-cmake --build "$build_dir" --target $targets FreeCADMain FreeCADMainCmd -j "$jobs"
+cmake --build "$build_dir" --target all $targets FreeCADMain FreeCADMainCmd -j "$jobs"
 python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 python3 "$script_dir/build_artifact.py" publish \
   --repo "$repo_root" \

@@ -68,6 +68,18 @@ class DiffAndThresholdTests(unittest.TestCase):
         selected = gate.measured_sources(gate.parse_added_lines(DIFF))
         self.assertEqual(set(selected), {"src/App/Widget.cpp"})
 
+    def test_native_gate_fixtures_under_ci_are_skipped_but_ci_python_is_not(self):
+        changed = {
+            "ci/woodpecker/valgrind/controls/memcheck_control.cpp": {1},
+            "ci/woodpecker/valgrind/controls/fixture.h": {1},
+            "ci/woodpecker/build_cache.py": {1},
+            "src/App/Widget.cpp": {1},
+        }
+        self.assertEqual(
+            set(gate.measured_sources(changed)),
+            {"ci/woodpecker/build_cache.py", "src/App/Widget.cpp"},
+        )
+
     def test_threshold_accepts_exact_85_percent(self):
         self.assertTrue(gate.meets(17, 20, 85))
         self.assertFalse(gate.meets(16, 20, 85))
