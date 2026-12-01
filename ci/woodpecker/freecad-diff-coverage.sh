@@ -2,7 +2,8 @@
 # Diff-line coverage gate.
 # Instrument PR-modified C/C++ with gcov (GCC) or prove llvm-cov on a Clang
 # fixture, measure changed Python with coverage.py, and require at least 85%
-# line and branch coverage on those lines.
+# line and branch coverage on those lines, separately for FreeCAD code (src/)
+# and CI tooling. Changed test files run but are not scored.
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

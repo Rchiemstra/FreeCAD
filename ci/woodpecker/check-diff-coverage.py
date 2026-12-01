@@ -4,7 +4,11 @@
 Measures PR-modified C/C++ and Python lines only. C/C++ coverage comes from
 gcov JSON (GCC) or llvm-cov export JSON (Clang). Python coverage comes from
 coverage.py JSON. New or changed executable lines, and the branches on those
-lines, must each be at least 85 percent covered.
+lines, must each be at least 85 percent covered, separately for FreeCAD code
+(src/) and for CI tooling (everything else). Changed test files run but are
+not scored. GCC's exception-edge branches are not counted; explicit
+exception-handling code is. A changed executable line without coverage data
+counts as unmeasured and fails the gate.
 """
 
 from __future__ import annotations
@@ -34,6 +38,16 @@ _SKIP_PREFIXES = ("src/3rdParty/", "src/3rdparty/")
 # scripts compile them with g++ outside CMake, so this tool cannot
 # instrument them; their own positive and negative controls exercise them.
 _NATIVE_SKIP_PREFIXES = ("ci/",)
+# Scored groups. Each must reach the threshold on its own, so well-tested CI
+# tooling cannot carry untested FreeCAD code over the line, or the reverse.
+GROUPS = ("freecad", "tooling")
+_FREECAD_PREFIXES = ("src/",)
+# Test code. The runners still receive and execute it; its own lines are not
+# scored, because they would raise the result without testing product code.
+# Directory names: test, tests, and FreeCAD's module suites such as parttests,
+# SketcherTests, OpenSCADTest, femtest. Not words like "latest" or "fastest".
+_TEST_DIR = re.compile(r"(?i:tests?|.*tests)|.*[A-Za-z0-9]Test|femtest")
+_TEST_FILE = re.compile(r"^(test_.*\.py|Test[A-Z].*\.py|conftest\.py|.*_test\.[^.]+)$")
 
 
 @dataclass
@@ -148,6 +162,17 @@ def _repo_key(candidate: str, repo_root: Path | None, known: set[str]) -> str:
     return text
 
 
+def is_test_file(name: str) -> bool:
+    parts = name.replace("\\", "/").split("/")
+    if any(_TEST_DIR.fullmatch(part) for part in parts[:-1]):
+        return True
+    return bool(_TEST_FILE.match(parts[-1]))
+
+
+def group_of(name: str) -> str:
+    return "freecad" if name.replace("\\", "/").startswith(_FREECAD_PREFIXES) else "tooling"
+
+
 def load_gcov_json(payload: dict, repo_root: Path | None = None, known: set[str] | None = None) -> dict[str, dict[int, LineCov]]:
     known = known or set()
     files: dict[str, dict[int, LineCov]] = {}
@@ -158,7 +183,16 @@ def load_gcov_json(payload: dict, repo_root: Path | None = None, known: set[str]
             number = int(line.get("line_number", 0))
             if number <= 0:
                 continue
-            branches = [int(branch.get("count", 0)) for branch in line.get("branches", [])]
+            # GCC flags the edge from a call to its exception landing pad as
+            # "throw". Every call that may throw gets one, so it measures the
+            # compiler, not the change. Explicit if/throw/catch logic keeps
+            # its branches (they carry no flag) and its lines stay scored.
+            # Without the flag (older gcov) every branch is kept.
+            branches = [
+                int(branch.get("count", 0))
+                for branch in line.get("branches", [])
+                if branch.get("throw") is not True
+            ]
             slot = lines.setdefault(number, LineCov())
             _merge_line(slot, int(line.get("count", 0)), branches)
     return files
@@ -410,23 +444,79 @@ def evaluate(
     )
 
 
-def format_report(report: Report, percent: int = THRESHOLD_PERCENT) -> str:
-    def ratio(covered: int, total: int) -> str:
-        if total == 0:
-            return f"{covered}/{total} (n/a)"
-        return f"{covered}/{total} ({covered * 100 / total:.1f}%)"
+@dataclass(frozen=True)
+class GateResult:
+    groups: tuple[tuple[str, Report], ...]
+    tests: tuple[tuple[str, int], ...]
+    ok: bool
 
-    lines = [
-        f"diff-line coverage: lines {ratio(report.line_covered, report.line_total)} "
-        f"branches {ratio(report.branch_covered, report.branch_total)} "
+
+def evaluate_gate(
+    changed: dict[str, set[int]],
+    coverage: dict[str, dict[int, LineCov]],
+    sources: dict[str, list[str]],
+    percent: int = THRESHOLD_PERCENT,
+) -> GateResult:
+    """Score FreeCAD code and CI tooling apart; report test files unscored."""
+    tests = {name: lines for name, lines in changed.items() if is_test_file(name)}
+    groups = []
+    for group in GROUPS:
+        part = {
+            name: lines for name, lines in changed.items()
+            if name not in tests and group_of(name) == group
+        }
+        groups.append((group, evaluate(part, coverage, sources, percent)))
+    return GateResult(
+        tuple(groups),
+        tuple((name, len(tests[name])) for name in sorted(tests)),
+        all(report.ok for _, report in groups),
+    )
+
+
+def _ratio(covered: int, total: int) -> str:
+    if total == 0:
+        return f"{covered}/{total} (n/a)"
+    return f"{covered}/{total} ({covered * 100 / total:.1f}%)"
+
+
+def _summary(report: Report, percent: int) -> str:
+    return (
+        f"lines {_ratio(report.line_covered, report.line_total)} "
+        f"branches {_ratio(report.branch_covered, report.branch_total)} "
         f"unmeasured {report.unmeasured} "
-        f"threshold {percent}%",
-    ]
-    shown = report.missing[:40]
-    lines.extend(shown)
-    if len(report.missing) > len(shown):
-        lines.append(f"... {len(report.missing) - len(shown)} more")
+        f"threshold {percent}%"
+    )
+
+
+def _limited(entries: list[str] | tuple[str, ...], limit: int = 40) -> list[str]:
+    shown = list(entries[:limit])
+    if len(entries) > len(shown):
+        shown.append(f"... {len(entries) - len(shown)} more")
+    return shown
+
+
+def format_report(report: Report, percent: int = THRESHOLD_PERCENT) -> str:
+    lines = [f"diff-line coverage: {_summary(report, percent)}"]
+    lines.extend(_limited(report.missing))
     lines.append("PASS" if report.ok else "FAIL")
+    return "\n".join(lines)
+
+
+def format_gate(result: GateResult, percent: int = THRESHOLD_PERCENT) -> str:
+    lines = []
+    if result.tests:
+        total = sum(count for _, count in result.tests)
+        lines.append(
+            f"diff-line coverage: {len(result.tests)} test files ({total} changed lines) "
+            "were run, not scored"
+        )
+        lines.extend(_limited([f"  {name}: {count} lines" for name, count in result.tests]))
+    for group, report in result.groups:
+        status = "PASS" if report.ok else "FAIL"
+        lines.append(f"diff-line coverage [{group}]: {_summary(report, percent)} {status}")
+        lines.extend(_limited(report.missing))
+    failed = [group for group, report in result.groups if not report.ok]
+    lines.append("PASS" if result.ok else f"FAIL ({', '.join(failed)})")
     return "\n".join(lines)
 
 
@@ -1109,9 +1199,9 @@ def enforce(repo_root: Path, build_dir: Path, percent: int, jobs: int) -> int:
         maps.append(run_python_coverage(repo_root, py_names, build_dir.parent / "diff-coverage.json"))
     if cpp_names:
         maps.append(run_cpp_coverage(repo_root, build_dir, cpp_names, jobs))
-    report = evaluate(changed, merge_coverage(*maps), _read_sources(repo_root, changed), percent)
-    print(format_report(report, percent))
-    return 0 if report.ok else 1
+    result = evaluate_gate(changed, merge_coverage(*maps), _read_sources(repo_root, changed), percent)
+    print(format_gate(result, percent))
+    return 0 if result.ok else 1
 
 
 def evaluate_files(diff_file: Path, coverage_files: list[Path], kind: str, percent: int) -> int:
@@ -1121,9 +1211,9 @@ def evaluate_files(diff_file: Path, coverage_files: list[Path], kind: str, perce
     known = set(changed)
     for path in coverage_files:
         coverage = merge_coverage(coverage, loader(load_json_path(path), None, known))
-    report = evaluate(changed, coverage, {}, percent)
-    print(format_report(report, percent))
-    return 0 if report.ok else 1
+    result = evaluate_gate(changed, coverage, {}, percent)
+    print(format_gate(result, percent))
+    return 0 if result.ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:

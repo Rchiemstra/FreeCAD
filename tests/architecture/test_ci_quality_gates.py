@@ -98,6 +98,19 @@ class WorkflowQualityGateTests(unittest.TestCase):
         for name in required_steps:
             self.assertIn(name, all_steps, f"missing quality gate step {name}")
 
+    def test_only_the_diff_coverage_validation_run_is_report_only(self):
+        # A step with `failure: ignore` lets the pipeline pass when it fails.
+        # freecad-diff-coverage has it for one validation run of the
+        # per-group scoring. Empty this set before merging.
+        allowed = {"freecad-diff-coverage"}
+        ignored = {
+            step["name"]
+            for path in sorted(WOODPECKER.glob("*.yml"))
+            for step in (self.load_workflow(path.name) or {}).get("steps", [])
+            if step.get("failure") == "ignore"
+        }
+        self.assertLessEqual(ignored, allowed, "quality gates must fail the pipeline")
+
     def test_ci_dag_has_no_cycles_and_arch_does_not_stall_image_build(self):
         steps = {s["name"]: s for s in self.load_workflow("ci.yml")["steps"]}
         for step in steps.values():

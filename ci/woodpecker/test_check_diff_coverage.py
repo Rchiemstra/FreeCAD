@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -327,6 +329,124 @@ class EvaluateTests(unittest.TestCase):
         report = gate.evaluate({}, {}, {}, 85)
         self.assertTrue(report.ok)
         self.assertIn("n/a", gate.format_report(report))
+
+
+class ScoringScopeTests(unittest.TestCase):
+    def test_test_files_are_known_by_name_and_directory(self):
+        for name in (
+            "ci/woodpecker/test_check_diff_coverage.py",
+            ".github/scripts/test_run_gui_tests.py",
+            "src/Mod/Part/TestPartApp.py",
+            "src/Mod/Part/parttests/regression.py",
+            "src/Mod/Fem/femtest/app/support.py",
+            "src/Mod/OpenSCAD/OpenSCADTest/app/check.py",
+            "src/Mod/Sketcher/SketcherTests/helper.py",
+            "tests/src/App/Document.cpp",
+            "src/App/widget_test.cpp",
+            "src/conftest.py",
+        ):
+            self.assertTrue(gate.is_test_file(name), name)
+        for name in (
+            ".github/scripts/run_gui_tests.py",
+            "ci/woodpecker/check-diff-coverage.py",
+            "src/App/Document.cpp",
+            "src/Base/Tester.py",
+            "src/Tools/testing.py",
+            "tools/latest/build.py",
+            "src/fastest/path.cpp",
+        ):
+            self.assertFalse(gate.is_test_file(name), name)
+        self.assertEqual(gate.group_of("src/App/Document.cpp"), "freecad")
+        self.assertEqual(gate.group_of("ci/woodpecker/build_cache.py"), "tooling")
+        self.assertEqual(gate.group_of(".github/scripts/run_gui_tests.py"), "tooling")
+
+    def test_each_group_must_reach_the_threshold_on_its_own(self):
+        # 20 covered tooling lines would lift 1 uncovered FreeCAD line to 95%
+        # in one pool. Scored apart, FreeCAD fails.
+        changed = {"src/App/New.cpp": {1}, "ci/tool.py": set(range(1, 21))}
+        coverage = {
+            "src/App/New.cpp": {1: gate.LineCov(0, [])},
+            "ci/tool.py": {n: gate.LineCov(1, []) for n in range(1, 21)},
+        }
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        reports = dict(result.groups)
+        self.assertFalse(result.ok)
+        self.assertFalse(reports["freecad"].ok)
+        self.assertTrue(reports["tooling"].ok)
+        self.assertTrue(gate.format_gate(result, 85).endswith("FAIL (freecad)"))
+        # Lines at 100% do not excuse branches below the threshold.
+        coverage["src/App/New.cpp"] = {1: gate.LineCov(1, [1, 0])}
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        self.assertFalse(result.ok)
+        self.assertEqual(dict(result.groups)["freecad"].branch_total, 2)
+        # And the reverse: covered FreeCAD code does not lift weak tooling.
+        coverage["src/App/New.cpp"] = {1: gate.LineCov(1, [1, 1])}
+        coverage["ci/tool.py"][20] = gate.LineCov(1, [1, 0, 0, 0])
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        self.assertEqual([g for g, r in result.groups if not r.ok], ["tooling"])
+        coverage["ci/tool.py"][20] = gate.LineCov(1, [1, 1, 1, 1])
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        self.assertTrue(result.ok)
+        self.assertTrue(gate.format_gate(result, 85).endswith("PASS"))
+
+    def test_test_files_are_listed_but_not_scored(self):
+        changed = {"ci/tool.py": {1}, "ci/test_tool.py": {1, 2, 3}}
+        coverage = {"ci/tool.py": {1: gate.LineCov(1, [])}}
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.tests, (("ci/test_tool.py", 3),))
+        self.assertEqual(dict(result.groups)["tooling"].line_total, 1)
+        text = gate.format_gate(result, 85)
+        self.assertIn("1 test files (3 changed lines) were run, not scored", text)
+        self.assertIn("ci/test_tool.py: 3 lines", text)
+
+    def test_missing_data_is_unmeasured_in_every_group(self):
+        changed = {"src/App/New.cpp": {1, 2}, "ci/tool.py": {1}}
+        sources = {
+            "src/App/New.cpp": ["// comment", "int live() { return 1; }"],
+            "ci/tool.py": ["value = 1"],
+        }
+        result = gate.evaluate_gate(changed, {}, sources, 85)
+        reports = dict(result.groups)
+        self.assertFalse(result.ok)
+        self.assertEqual(reports["freecad"].unmeasured, 1)
+        self.assertEqual(reports["tooling"].unmeasured, 1)
+        # Without the source text, no line can be shown to be non-code.
+        blind = dict(gate.evaluate_gate(changed, {}, {}, 85).groups)
+        self.assertEqual(blind["freecad"].unmeasured, 2)
+
+    def test_gcov_drops_only_exception_edges(self):
+        # Output of gcc 13.3 (the CI image) for: a call that may throw (12),
+        # an explicit `if (...) throw` (13), and a catch clause (14).
+        payload = {
+            "files": [{
+                "file": "src/App/Widget.cpp",
+                "lines": [
+                    {"line_number": 12, "count": 1, "branches": [
+                        {"count": 1, "throw": False, "fallthrough": True},
+                        {"count": 0, "throw": True, "fallthrough": False},
+                    ]},
+                    {"line_number": 13, "count": 1, "branches": [
+                        {"count": 0, "throw": False, "fallthrough": True},
+                        {"count": 1, "throw": False, "fallthrough": False},
+                    ]},
+                    {"line_number": 14, "count": 0, "branches": [
+                        {"count": 0, "throw": False, "fallthrough": True},
+                        {"count": 0, "throw": False, "fallthrough": False},
+                    ]},
+                    # No flag (older gcov): keep the branch.
+                    {"line_number": 15, "count": 1, "branches": [{"count": 0}]},
+                ],
+            }]
+        }
+        lines = gate.load_gcov_json(payload)["src/App/Widget.cpp"]
+        self.assertEqual(lines[12].branches, [1])
+        self.assertEqual(lines[13].branches, [0, 1])
+        self.assertEqual(lines[14].branches, [0, 0])
+        self.assertEqual(lines[15].branches, [0])
+        report = gate.evaluate({"src/App/Widget.cpp": {12, 13, 14, 15}}, {"src/App/Widget.cpp": lines}, {}, 85)
+        self.assertIn("src/App/Widget.cpp:14 line uncovered", report.missing)
+        self.assertEqual((report.branch_covered, report.branch_total), (2, 6))
 
 
 class NinjaAndCompileTests(unittest.TestCase):
@@ -740,7 +860,14 @@ class ToolSmokeTests(unittest.TestCase):
                 )
                 subprocess.run(["git", "add", "pkg/test_widget.py"], cwd=root, check=True)
                 subprocess.run(["git", "commit", "-q", "--amend", "-m", "full"], cwd=root, check=True)
-                self.assertEqual(gate.enforce(root, root / "build" / "debug", 85, 1), 0)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    status = gate.enforce(root, root / "build" / "debug", 85, 1)
+                self.assertEqual(status, 0, out.getvalue())
+                # The changed test still ran (it covers both branches of
+                # widget.py), and is listed instead of scored.
+                self.assertIn("  pkg/test_widget.py: 7 lines", out.getvalue())
+                self.assertIn("diff-line coverage [tooling]: lines 3/3 (100.0%) branches 2/2", out.getvalue())
         finally:
             if old is not None:
                 os.environ["CI_COMMIT_TARGET_BRANCH"] = old
