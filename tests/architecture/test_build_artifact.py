@@ -64,6 +64,7 @@ class BuildArtifactTests(unittest.TestCase):
                 "FREECAD_CI_IMAGE",
                 "FREECAD_ARTIFACT_COMPILER",
                 "CI_COMMIT_SHA",
+                "FREECAD_ARTIFACT_KEEP",
             )
         }
         os.environ["FREECAD_CI_IMAGE"] = "127.0.0.1:5001/freecad-ci-deps:test"
@@ -139,6 +140,38 @@ class BuildArtifactTests(unittest.TestCase):
             os.environ["CI_COMMIT_SHA"] = commit
             with self.assertRaises(self.mod.ArtifactError):
                 self.mod.fetch(repo, "address", store / "builds" / "nested", ["bin/FreeCAD", "bin/FreeCADCmd", *required])
+
+    def test_publish_prunes_only_the_oldest_artifacts_of_its_own_variant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            store = root / "store"
+            build = root / "build"
+            repo.mkdir()
+            commits = {"1": _init_repo(repo)}
+            for name in ("2", "3"):
+                _git(repo, "commit", "-q", "--allow-empty", "-m", name)
+                commits[name] = _git(repo, "rev-parse", "HEAD")
+            os.environ["FREECAD_ARTIFACT_ROOT"] = str(store)
+            os.environ["FREECAD_ARTIFACT_KEEP"] = "2"
+            self._tree(build)
+            listing = root / "bins.txt"
+            listing.write_text("App_tests_run\n", encoding="utf-8")
+            required = ["bin/FreeCAD", "bin/FreeCADCmd", *self.mod.required_test_binaries(listing)]
+            ids = {}
+            order = [("address", "1"), ("ubsan", "1"), ("address", "2"), ("address", "3")]
+            for published_at, (variant, commit) in enumerate(order):
+                os.environ["CI_COMMIT_SHA"] = commits[commit]
+                info = self.mod.publish(repo, build, variant, required)
+                ready = store / "builds" / info["id"] / "READY"
+                os.utime(ready, (1000 + published_at, 1000 + published_at))
+                ids[(variant, commit)] = info["id"]
+            remaining = {path.name for path in (store / "builds").iterdir()}
+            # The other commit's ubsan artifact survives; only the oldest address one goes.
+            self.assertEqual(
+                remaining,
+                {ids[("ubsan", "1")], ids[("address", "2")], ids[("address", "3")]},
+            )
 
     def test_stripped_binary_and_http_fetch_from_another_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

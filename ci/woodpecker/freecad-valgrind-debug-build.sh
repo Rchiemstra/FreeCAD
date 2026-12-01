@@ -13,19 +13,37 @@ if [ -n "${CCACHE_DIR:-}" ]; then
   ccache -M "${CCACHE_MAXSIZE:-8G}" || true
 fi
 
+# shellcheck disable=SC1091
+. "$script_dir/build-cache.sh"
+# shellcheck disable=SC1091
+. "$script_dir/build-jobs.sh"
+
 build_dir="${FREECAD_DEBUG_BUILD_DIR:-$repo_root/build/variant-debug}"
-jobs="${FREECAD_BUILD_JOBS:-$(nproc)}"
-available_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
-compile_cap=$((available_kb / 2500000))
-if [ "$compile_cap" -lt 1 ]; then
-  compile_cap=1
-fi
-if [ "$jobs" -gt "$compile_cap" ]; then
-  jobs=$compile_cap
+jobs=$(cap_build_jobs "${FREECAD_BUILD_JOBS:-$(nproc)}")
+
+cache_restored=0
+save_cache() {
+  rc=$?
+  trap - EXIT
+  if [ "$cache_restored" = 1 ]; then
+    python3 "$script_dir/build_cache.py" save --repo "$repo_root" --build-dir "$build_dir" || true
+  fi
+  exit "$rc"
+}
+trap save_cache EXIT
+
+build_started=$(date +%s)
+if build_cache_enabled; then
+  build_cache_lock "$build_dir"
+  python3 "$script_dir/build_cache.py" restore \
+    --repo "$repo_root" \
+    --variant debug \
+    --build-dir "$build_dir" \
+    --key-part "$(python3 "$script_dir/build_artifact.py" options --variant debug)"
+  cache_restored=1
 fi
 
 echo "== Configuring debug in $build_dir with -j $jobs =="
-build_started=$(date +%s)
 # shellcheck disable=SC2046
 cmake -S "$repo_root" -B "$build_dir" -G Ninja \
   $(python3 "$script_dir/build_artifact.py" options --variant debug)

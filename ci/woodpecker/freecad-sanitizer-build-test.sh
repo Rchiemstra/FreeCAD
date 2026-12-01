@@ -21,8 +21,14 @@ phase="${SANITIZER_PHASE:-}"
 jobs="${FREECAD_BUILD_JOBS:-$(nproc)}"
 results=""
 build_dir=""
+fetch_dir=""
 variant=""
 instrumented_lib=""
+cache_restored=0
+# shellcheck disable=SC1091
+. "$script_dir/build-cache.sh"
+# shellcheck disable=SC1091
+. "$script_dir/build-jobs.sh"
 case "$phase" in
   build|test) ;;
   *) echo "FATAL: SANITIZER_PHASE must be build or test" >&2; exit 2 ;;
@@ -36,6 +42,14 @@ cleanup() {
   fi
   if [ -n "$results" ]; then
     rm -rf "$results"
+  fi
+  if [ -n "$fetch_dir" ]; then
+    rm -rf "$fetch_dir"
+  fi
+  if [ "$cache_restored" = 1 ]; then
+    # Also after a failed build: Ninja's log only lists finished outputs, so
+    # the next pipeline still rebuilds whatever this one did not complete.
+    python3 "$script_dir/build_cache.py" save --repo "$repo_root" --build-dir "$build_dir" || true
   fi
   exit "$rc"
 }
@@ -69,6 +83,15 @@ if [ -n "${CCACHE_DIR:-}" ]; then
 fi
 
 configure_and_build() {
+  if build_cache_enabled; then
+    build_cache_lock "$build_dir"
+    python3 "$script_dir/build_cache.py" restore \
+      --repo "$repo_root" \
+      --variant "$variant" \
+      --build-dir "$build_dir" \
+      --key-part "$(python3 "$script_dir/build_artifact.py" options --variant "$variant")"
+    cache_restored=1
+  fi
   echo "== Configuring $mode in $build_dir =="
   # Use FreeCAD's standard module set at configure time so inter-module CMake
   # dependency checks (CheckInterModuleDependencies.cmake) always pass, while
@@ -78,17 +101,13 @@ configure_and_build() {
   cmake -S "$repo_root" -B "$build_dir" -G Ninja \
     $(python3 "$script_dir/build_artifact.py" options --variant "$variant")
 
-  available_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
-  compile_cap=$((available_kb / 2500000))
-  if [ "$compile_cap" -lt 1 ]; then
-    compile_cap=1
-  fi
-  if [ "$jobs" -gt "$compile_cap" ]; then
-    jobs=$compile_cap
-  fi
+  jobs=$(cap_build_jobs "$jobs")
   echo "== Building $variant inventory with -j $jobs =="
+  # The published artifact must contain bin/FreeCAD and bin/FreeCADCmd, so
+  # build their targets with the tests. Pipeline 1308 compiled for two hours
+  # and then failed the publish because they were missing.
   # shellcheck disable=SC2086
-  cmake --build "$build_dir" --target $targets -j "$jobs"
+  cmake --build "$build_dir" --target $targets FreeCADMain FreeCADMainCmd -j "$jobs"
   python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 }
 

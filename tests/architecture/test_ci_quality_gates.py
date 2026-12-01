@@ -183,6 +183,8 @@ class WorkflowQualityGateTests(unittest.TestCase):
             env["SANITIZER_MODE"] = "lsan"
             env.pop("FREECAD_ARTIFACT_URL", None)
             env.pop("CCACHE_DIR", None)
+            # The script runs in this checkout; never restore or wipe its build tree.
+            env.pop("FREECAD_CI_BUILD_CACHE", None)
             tested = subprocess.run(
                 ["sh", str(CI_SCRIPTS / "freecad-sanitizer-build-test.sh")],
                 cwd=ROOT,
@@ -210,6 +212,17 @@ class WorkflowQualityGateTests(unittest.TestCase):
             self.assertIn("-DFREECAD_USE_SANITIZER_UBSAN=ON", cmake_text)
             self.assertNotIn("FREECAD_USE_SANITIZER_ASAN", cmake_text)
             self.assertNotEqual(built.returncode, 0)
+
+    def test_artifact_builds_include_the_freecad_executables(self):
+        # build_artifact.py publish requires bin/FreeCAD and bin/FreeCADCmd.
+        # Pipeline 1308 built only the test targets and failed after two hours.
+        for name in ("freecad-sanitizer-build-test.sh", "freecad-valgrind-debug-build.sh"):
+            text = (CI_SCRIPTS / name).read_text(encoding="utf-8")
+            builds = [line for line in text.splitlines() if "cmake --build" in line and "--target" in line]
+            self.assertTrue(builds, name)
+            for line in builds:
+                self.assertIn("FreeCADMain ", line + " ", name)
+                self.assertIn("FreeCADMainCmd", line, name)
 
     def test_image_keys_check_covers_all_workflows(self):
         result = subprocess.run(

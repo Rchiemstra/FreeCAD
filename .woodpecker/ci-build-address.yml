@@ -40,6 +40,7 @@ steps:
     depends_on: []
     environment:
       <<: [*freecad_ccache_env, *freecad_artifact_env]
+      FREECAD_CI_BUILD_CACHE: "1"
       SANITIZER_PHASE: build
       SANITIZER_MODE: asan
       FREECAD_BUILD_JOBS: "4"

@@ -293,11 +293,16 @@ steps:
       - cat .ci-images/identity.txt
       - sh ci/woodpecker/freecad-sanitizer-probes.sh
 
+  # build/debug persists on the build slot. build_cache.py keeps it when the
+  # image and configure inputs match, so Ninja recompiles only changed files.
   - name: freecad-configure-debug
     image: *freecad_ci_deps_image
     pull: true
     depends_on: [freecad-lint, pixi-lock-check, ci-images-ready]
-    environment: *freecad_ccache_env
+    environment:
+      <<: *freecad_ccache_env
+      FREECAD_CI_BUILD_CACHE: "1"
+      FREECAD_CI_IMAGE: *freecad_ci_deps_image
     volumes: *freecad_ccache_volume
     commands:
       - sh ci/woodpecker/freecad-configure-debug.sh
@@ -306,7 +311,9 @@ steps:
     image: *freecad_ci_deps_image
     pull: true
     depends_on: [freecad-configure-debug]
-    environment: *freecad_ccache_env
+    environment:
+      <<: *freecad_ccache_env
+      FREECAD_CI_BUILD_CACHE: "1"
     volumes: *freecad_ccache_volume
     commands:
       - sh ci/woodpecker/freecad-debug-build.sh

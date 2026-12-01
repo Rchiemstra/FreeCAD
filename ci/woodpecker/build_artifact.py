@@ -41,6 +41,9 @@ VARIANT_OPTIONS = {
 SKIP_DIR_NAMES = {"CMakeFiles", "Testing"}
 SKIP_SUFFIXES = (".o", ".obj", ".a", ".d", ".gcda", ".gcno")
 DEBUG_MARKER = b".debug_info"
+# Per variant. Pull requests build at the same time, and each one's test
+# workflows fetch its artifacts after the build, so the store keeps several.
+ARTIFACTS_KEPT_PER_VARIANT = 4
 
 
 class ArtifactError(RuntimeError):
@@ -238,7 +241,7 @@ def publish(repo: Path, build_dir: Path, variant: str, required: list[str], *, n
     else:
         os.rename(staging, final)
     elapsed = time.monotonic() - started
-    _prune_other_commits(root, info["commit"])
+    _prune_old_artifacts(root, info["id"], variant)
     print(
         f"ARTIFACT publish id={info['id']} variant={variant} "
         f"bytes={payload_bytes} files={len(files)} seconds={elapsed:.1f}"
@@ -246,20 +249,34 @@ def publish(repo: Path, build_dir: Path, variant: str, required: list[str], *, n
     return info
 
 
-def _prune_other_commits(root: Path, commit: str) -> None:
+def _prune_old_artifacts(root: Path, keep_id: str, variant: str) -> list[str]:
+    """Delete the oldest artifacts of ``variant``, keeping the newest few.
+
+    Publishing used to delete every artifact from another commit, across all
+    variants. With two pull requests in flight, one PR's publish then removed
+    the other's artifacts before that PR's test workflows had fetched them.
+    """
+    keep = max(1, int(os.environ.get("FREECAD_ARTIFACT_KEEP", ARTIFACTS_KEPT_PER_VARIANT)))
     builds = root / "builds"
     if not builds.is_dir():
-        return
+        return []
+    older: list[tuple[float, Path]] = []
     for child in builds.iterdir():
-        manifest_path = child / "manifest.json"
-        if not manifest_path.is_file():
+        if child.name == keep_id:
             continue
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+            manifest = json.loads((child / "manifest.json").read_text(encoding="utf-8"))
+            published = (child / "READY").stat().st_mtime
+        except (OSError, json.JSONDecodeError):
             continue
-        if (manifest.get("identity") or {}).get("commit") != commit:
-            shutil.rmtree(child)
+        if (manifest.get("identity") or {}).get("variant") == variant:
+            older.append((published, child))
+    older.sort(reverse=True)
+    removed = []
+    for _, child in older[keep - 1 :]:
+        shutil.rmtree(child, ignore_errors=True)
+        removed.append(child.name)
+    return removed
 
 
 def verify_store(directory: Path, expected: dict) -> dict:

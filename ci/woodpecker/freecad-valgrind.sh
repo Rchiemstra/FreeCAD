@@ -39,6 +39,10 @@ cleanup() {
   fi
   if [ "${FREECAD_VALGRIND_KEEP_REPORTS:-0}" != 1 ]; then
     rm -rf "$reports"
+    # The fetched copy of the debug artifact; the store keeps the original.
+    if [ -n "$build_dir" ]; then
+      rm -rf "$build_dir"
+    fi
   else
     echo "valgrind reports kept at $reports"
   fi
