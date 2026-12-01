@@ -60,6 +60,7 @@
 #include <memory>
 #include <ranges>
 #include <utility>
+#include <vector>
 
 #include <App/Document.h>
 #include <App/DocumentWouldBlock.h>
@@ -99,6 +100,7 @@
 #include "PreferencePages/DlgSettingsCacheDirectory.h"
 #include "DocumentPy.h"
 #include "DocumentRecovery.h"
+#include "DocumentSetSnapshot.h"
 #include "EditableDatumLabelPy.h"
 #include "EditorView.h"
 #include "ExpressionBindingPy.h"
@@ -2439,10 +2441,18 @@ void Application::tryClose(QCloseEvent* e)
         return;
     }
 
-    // ask all passive views if closable
-    for (std::list<Gui::BaseView*>::iterator It = d->passive.begin(); It != d->passive.end(); ++It) {
-        e->setAccepted((*It)->canClose());
-        if (!e->isAccepted()) {
+    // Passive-view callbacks run after save preflight and can change its documents.
+    const DocumentSetSnapshot authorizedDocuments;
+    const std::vector<Gui::BaseView*> passiveViews(d->passive.begin(), d->passive.end());
+    for (auto* view : passiveViews) {
+        if (std::find(d->passive.begin(), d->passive.end(), view) == d->passive.end()) {
+            e->ignore();
+            return;
+        }
+        e->setAccepted(view->canClose());
+        if (!e->isAccepted() || !authorizedDocuments.matches()
+            || authorizedDocuments.hasUnapprovedChanges()) {
+            e->ignore();
             return;
         }
     }
@@ -2457,9 +2467,19 @@ void Application::tryClose(QCloseEvent* e)
         std::list<Gui::BaseView*>::iterator itp = d->passive.begin();
         while (itp != d->passive.end()) {
             (*itp)->onClose();
+            if (!authorizedDocuments.matches() || authorizedDocuments.hasUnapprovedChanges()) {
+                d->isClosing = false;
+                e->ignore();
+                return;
+            }
             itp = d->passive.begin();
         }
 
+        if (!authorizedDocuments.matches() || authorizedDocuments.hasUnapprovedChanges()) {
+            d->isClosing = false;
+            e->ignore();
+            return;
+        }
         App::GetApplication().closeAllDocuments();
     }
 }
