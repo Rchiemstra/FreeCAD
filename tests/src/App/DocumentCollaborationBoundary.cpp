@@ -43,6 +43,7 @@
 #include <Base/Parameter.h>
 #include <Base/Reader.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 namespace App::Internal
@@ -1556,7 +1557,7 @@ TEST_F(DocumentCollaborationBoundaryTest,
 
     auto handle = document()->recomputeAsync({feature});
     ASSERT_NE(handle, nullptr);
-    const auto snapshot = handle->wait(std::chrono::seconds(30));
+    const auto snapshot = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
     EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::PartialFailure)
         << snapshot.diagnostic;

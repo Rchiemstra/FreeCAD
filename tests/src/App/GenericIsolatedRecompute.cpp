@@ -20,6 +20,7 @@
 #include <App/RecomputeHandle.h>
 #include <Base/Exception.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <algorithm>
 #include <chrono>
@@ -647,7 +648,7 @@ TEST_F(GenericIsolatedRecomputeTest,
         object->touch();
     }
     auto handle = _document->recomputeAsync({group, source, first, middle, result});
-    const auto snapshot = handle->wait(120s);
+    const auto snapshot = handle->wait(tests::scaledTimeout(120s));
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
 
     const auto state = [&snapshot](const std::string& name) {
