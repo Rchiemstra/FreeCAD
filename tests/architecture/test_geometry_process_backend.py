@@ -902,7 +902,7 @@ def test_application_owns_and_starts_process_backend_only_outside_worker() -> No
     route = (
         "if(!Internal::geometryWorkerRequested()){"
         "_geometryJobManager->startProcessBackend("
-        "Internal::GeometryProcessBackendOptions{});"
+        "Internal::applicationGeometryProcessBackendOptions());"
         "}"
     )
     assert route in constructor, "Application must not recursively start a backend inside a worker"
@@ -1062,6 +1062,16 @@ def test_heartbeat_is_50ms_and_startup_and_gap_detection_are_bounded() -> None:
     worker = _compact(_suppress_cpp_non_code(_read_source(REPO_ROOT / WORKER_SOURCE)))
     assert "std::this_thread::sleep_for(50ms)" in worker
     backend = _read_source(REPO_ROOT / BACKEND_SOURCE)
+    # The application may stretch the two heartbeat limits by a bounded factor,
+    # and change nothing else.
+    scaled = _compact(_body_for(backend, "App::Internal::applicationGeometryProcessBackendOptions"))
+    assert scaled.strip("{}") == (
+        "GeometryProcessBackendOptionsoptions;"
+        "constintscale=std::clamp(qEnvironmentVariableIntValue(),1,100);"
+        "options.startupHeartbeatTimeout*=scale;"
+        "options.heartbeatTimeout*=scale;"
+        "returnoptions;"
+    )
     run = _compact(_body_for(backend, "runChecked"))
     for fragment in (
         "lastHeartbeatSeen=processStarted",
@@ -1076,7 +1086,10 @@ def test_heartbeat_is_50ms_and_startup_and_gap_detection_are_bounded() -> None:
     assert "waitForProgress(manager,id,250ms)" in test_source
     assert "Test.NoHeartbeat" not in test_source  # literal is suppressed; structure cannot be spoofed
     test_literals = _compact(_suppress_cpp_comments(_read_source(REPO_ROOT / BACKEND_TEST)))
-    assert 'request("Test.NoHeartbeat",5s)' in test_literals
+    # The job keeps its default deadline, which is far beyond the heartbeat limits,
+    # so the missing heartbeat and not the deadline ends it.
+    assert 'request("Test.NoHeartbeat")' in test_literals
+    assert 'EXPECT_NE(state->diagnostic.find("heartbeat"),std::string::npos);' in test_literals
 
 
 def test_platform_process_containment_terminates_complete_worker_tree() -> None:
