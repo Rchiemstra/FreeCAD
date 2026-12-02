@@ -36,7 +36,9 @@
 #include <Base/Writer.h>
 
 #include "PropertyPythonObject.h"
+#include "Document.h"
 #include "DocumentObject.h"
+#include "MutationClassification.h"
 
 
 using namespace App;
@@ -212,6 +214,7 @@ PropertyPythonObject::~PropertyPythonObject()
 void PropertyPythonObject::setValue(const Py::Object& py)
 {
     Base::PyGILStateLocker lock;
+    Document::PropertyMutationFrameGuard frameGuard(documentFromPropertyContainer(getContainer()));
     aboutToSetValue();
     this->object = py;
     hasSetValue();
@@ -230,6 +233,7 @@ PyObject* PropertyPythonObject::getPyObject()
 void PropertyPythonObject::setPyObject(PyObject* obj)
 {
     Base::PyGILStateLocker lock;
+    Document::PropertyMutationFrameGuard frameGuard(documentFromPropertyContainer(getContainer()));
     aboutToSetValue();
     this->object = obj;
     hasSetValue();
@@ -293,6 +297,7 @@ void PropertyPythonObject::fromString(const std::string& repr)
         return;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(documentFromPropertyContainer(getContainer()));
     aboutToSetValue();
     applyParsedString(parsed);
     hasSetValue();
@@ -595,6 +600,7 @@ void PropertyPythonObject::RestoreDocFile(Base::Reader& reader)
     if (!parseString(buffer, parsed)) {
         return;
     }
+    Document::PropertyMutationFrameGuard frameGuard(documentFromPropertyContainer(getContainer()));
     aboutToSetValue();
     applyParsedString(parsed);
     hasSetValue();
@@ -617,6 +623,8 @@ void PropertyPythonObject::Paste(const Property& from)
 {
     if (from.is<PropertyPythonObject>()) {
         Base::PyGILStateLocker lock;
+        Document::PropertyMutationFrameGuard frameGuard(
+            documentFromPropertyContainer(getContainer()));
         aboutToSetValue();
         this->object = static_cast<const PropertyPythonObject&>(from).object;
         hasSetValue();

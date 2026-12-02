@@ -29,7 +29,9 @@
 
 #include "PropertyContainer.h"
 #include "Property.h"
+#include "Document.h"
 #include "DocumentObject.h"
+#include "MutationClassification.h"
 #include <Base/PyWrapParseTupleAndKeywords.h>
 
 #include <boost/iostreams/device/array.hpp>
@@ -713,6 +715,8 @@ PyObject* PropertyContainerPy::restorePropertyContent(PyObject* args)
     try {
         using Device = boost::iostreams::basic_array_source<char>;
         boost::iostreams::stream<Device> stream(static_cast<char*>(buf.view.buf), buf.view.len);
+        Document::PropertyMutationFrameGuard frameGuard(
+            documentFromPropertyContainer(getPropertyContainerPtr()));
         prop->restoreFromStream(stream);
     }
     catch (...) {
@@ -768,6 +772,8 @@ int PropertyContainerPy::setCustomAttributes(const char* attr, PyObject* obj)
         }
 
         FC_TRACE("Set property " << prop->getFullName());
+        Document::PropertyMutationFrameGuard frameGuard(
+            documentFromPropertyContainer(getPropertyContainerPtr()));
         prop->setPyObject(obj);
         return 1;
     }

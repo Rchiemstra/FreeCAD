@@ -2422,7 +2422,8 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
         if (!getDocumentPtr()->executionLane()) {
             DocumentWouldBlock::throwIfGuiThread("FreeCAD.closeDocument()", "Document.closeAsync()");
         }
-        if (DocumentWouldBlock::isGuiThread()) {
+        if (DocumentWouldBlock::isGuiThread()
+            && !getDocumentPtr()->propertyMutationFrameActive()) {
             // Completed recovery IO can still retain its GUI lifecycle pin
             // until the executor polls completion. Cancel before Close is
             // admitted, just as synchronous Python close does. Running IO

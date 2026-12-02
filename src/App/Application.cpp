@@ -656,6 +656,7 @@ bool Application::closeDocument(const char* name)
     }
     if (pos->second->collaborationStableNotificationActive()
         || pos->second->collaborationPendingRemovalProcessing()
+        || pos->second->propertyMutationFrameActive()
         || pos->second->isTransactionLocked()) {
         return false;
     }
@@ -722,6 +723,7 @@ bool Application::closeDocument(const char* name)
     }
     if (pos->second->collaborationStableNotificationActive()
         || pos->second->collaborationPendingRemovalProcessing()
+        || pos->second->propertyMutationFrameActive()
         || pos->second->isTransactionLocked()) {
         return false;
     }
@@ -744,7 +746,8 @@ bool Application::closeDocument(const char* name)
         }
     };
 
-    if (atomicPresentationMutationAdmissionHeldFor(*pos->second)) {
+    if (pos->second->propertyMutationFrameActive()
+        || atomicPresentationMutationAdmissionHeldFor(*pos->second)) {
         return false;
     }
 
@@ -965,6 +968,11 @@ DocumentIdentity Application::advanceDocumentCollaborationEpoch(
 void Application::closeAllDocuments()
 {
     Base::FlagToggler<bool> flag(_isClosingAll);
+    for (const auto& entry : DocMap) {
+        if (entry.second && entry.second->propertyMutationFrameActive()) {
+            return;
+        }
+    }
     for (const auto& entry : DocMap) {
         if (entry.second && entry.second->executionLane()) {
             entry.second->executionLane()->requestShutdown(

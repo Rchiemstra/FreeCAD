@@ -448,6 +448,8 @@ void publishSaveBookkeepingPropertySignalSafely(Property& property,
                                                 const char* name) noexcept
 {
     try {
+        Document::PropertyMutationFrameGuard frameGuard(
+            documentFromPropertyContainer(property.getContainer()));
         property.signalChanged(property);
     }
     catch (const Base::Exception& exception) {
@@ -463,6 +465,7 @@ void publishSaveBookkeepingPropertySignalSafely(Property& property,
 
 void publishDocumentRelabel(Document& document)
 {
+    Document::PropertyMutationFrameGuard frameGuard(document);
     // SaveAs adopts its identity on the owner lane. Application's relabel
     // signal is a plain signal, whose GUI observers must run on the main
     // thread just like Document::signalChanged observers do. Blocking delivery
@@ -482,6 +485,7 @@ void publishSaveBookkeepingPropertySafely(Document& document,
                                           const bool publishPropertySignal = true) noexcept
 {
     try {
+        Document::PropertyMutationFrameGuard frameGuard(document);
         document.signalChanged(document, property);
     }
     catch (const Base::Exception& exception) {
@@ -1383,6 +1387,65 @@ Document::CollaborationStructuralMutationGrant::~CollaborationStructuralMutation
 {
     _document.d->collaborationImportNewObjects.clear();
     _document.d->collaborationCompatibilityStructuralMutationGranted = false;
+}
+
+namespace
+{
+thread_local Document::PropertyMutationFrameGuard* activePropertyMutationFrameHead = nullptr;
+}  // namespace
+
+Document::PropertyMutationFrameGuard::PropertyMutationFrameGuard(Document* document) noexcept
+    : _document(document && document->d ? document : nullptr)
+{
+    if (!_document) {
+        return;
+    }
+    _document->d->propertyMutationFrameDepth.fetch_add(1, std::memory_order_acq_rel);
+    _previous = activePropertyMutationFrameHead;
+    activePropertyMutationFrameHead = this;
+}
+
+Document::PropertyMutationFrameGuard::PropertyMutationFrameGuard(Document& document) noexcept
+    : PropertyMutationFrameGuard(&document)
+{}
+
+Document::PropertyMutationFrameGuard::~PropertyMutationFrameGuard() noexcept
+{
+    if (!_document) {
+        return;
+    }
+    if (activePropertyMutationFrameHead == this) {
+        activePropertyMutationFrameHead = _previous;
+    }
+    else {
+        for (auto** link = &activePropertyMutationFrameHead; *link != nullptr;
+             link = &(*link)->_previous) {
+            if (*link == this) {
+                *link = _previous;
+                break;
+            }
+        }
+    }
+    _previous = nullptr;
+    if (_document->d) {
+        _document->d->propertyMutationFrameDepth.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+bool Document::propertyMutationFrameActive() const noexcept
+{
+    return d != nullptr && d->propertyMutationFrameDepth.load(std::memory_order_acquire) != 0;
+}
+
+bool Document::propertyMutationFrameActiveOnCurrentThread() const noexcept
+{
+    for (const auto* node = activePropertyMutationFrameHead; node != nullptr;
+         node = node->_previous) {
+        if (node->_document == this) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Document::collaborationStableNotificationActive() const noexcept
@@ -2314,6 +2377,7 @@ void Document::emitCollaborationObjectBeforeChange(DocumentObject& object,
     if (d->collaborationCommitNotificationBarrier) {
         return;  // onBeforeChangeProperty queued the combined document/object boundary.
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     object.signalBeforeChange(object, property);
 }
 
@@ -2327,6 +2391,7 @@ void Document::emitCollaborationObjectEarlyChanged(DocumentObject& object,
              const_cast<Property*>(&property)});
         return;
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     object.signalEarlyChanged(object, property);
 }
 
@@ -2335,6 +2400,7 @@ void Document::emitCollaborationObjectChanged(DocumentObject& object, const Prop
     if (d->collaborationCommitNotificationBarrier) {
         return;  // onChangedProperty queued the combined document/object boundary.
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     object.signalChanged(object, property);
 }
 
@@ -2352,6 +2418,7 @@ void Document::emitCollaborationPropertyChanged(Property& property)
         d->collaborationDeferredNotifications.push_back(std::move(notification));
         return;
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     property.signalChanged(property);
 }
 
@@ -2362,6 +2429,7 @@ void Document::emitCollaborationTouchedObject(DocumentObject& object)
             {CollaborationDeferredNotificationKind::TouchedObject, &object});
         return;
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     signalTouchedObject(object);
 }
 
@@ -2372,6 +2440,7 @@ void Document::emitCollaborationRelabelObject(DocumentObject& object)
             {CollaborationDeferredNotificationKind::RelabelObject, &object});
         return;
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     signalRelabelObject(object);
 }
 
@@ -2461,6 +2530,7 @@ void Document::emitCollaborationAppendDynamicProperty(Property& property)
         d->collaborationDeferredNotifications.push_back(std::move(notification));
         return;
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     GetApplication().signalAppendDynamicProperty(property);
 }
 
@@ -2475,6 +2545,7 @@ void Document::emitCollaborationChangePropertyEditor(const Property& property)
         d->collaborationDeferredNotifications.push_back(std::move(notification));
         return;
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     signalChangePropertyEditor(*this, property);
 }
 
@@ -3983,6 +4054,7 @@ void Document::onBeforeChange(const Property* prop)
         && !saveBookkeepingPropertySuppressed(*d, prop)) {
         Internal::PreparedLabelReferenceUpdates::noteMutation(*this);
     }
+    PropertyMutationFrameGuard frameGuard(*this);
     if (prop == &Label) {
         oldLabel = Label.getValue();
     }
@@ -4036,6 +4108,7 @@ ConstructionDirectory::~ConstructionDirectory() { constructingDirectory = previo
 
 void Document::onChanged(const Property* prop)
 {
+    PropertyMutationFrameGuard frameGuard(*this);
     const bool suppressBookkeepingProperty =
         saveBookkeepingPropertySuppressed(*d, prop);
     if (!suppressBookkeepingProperty) {
@@ -4219,6 +4292,7 @@ void Document::captureInverseTransactionProperty(const TransactionalObject* who,
 void Document::onBeforeChangeProperty(const TransactionalObject* Who, const Property* What)
 {
     ScopedDocumentMutation::check(*this);
+    PropertyMutationFrameGuard frameGuard(*this);
     // ViewProvider properties reach the owning App document here even though
     // their PropertyContainer is a GUI type.  Enforce before transaction
     // capture or the property's value change so a foreign document cannot
@@ -4248,6 +4322,7 @@ void Document::onBeforeChangeProperty(const TransactionalObject* Who, const Prop
 
 void Document::onChangedProperty(const DocumentObject* Who, const Property* What)
 {
+    PropertyMutationFrameGuard frameGuard(*this);
     if (shouldTrackFileChange(What)) {
         markFileChange(What == &Who->Visibility ? DocumentFileChange::Appearance
                                                : DocumentFileChange::Model);
