@@ -20,6 +20,7 @@
 #include "App/PropertyLinks.h"
 #include "App/PropertyUnits.h"
 #include "App/RecomputeHandle.h"
+#include "App/RecoverySnapshot.h"
 #include "App/private/CollaborativeOperationRegistryInternal.h"
 #include "App/private/PreparedLabelReferenceUpdates.h"
 #include <src/App/InitApplication.h>
@@ -219,6 +220,22 @@ public:
     static bool commitCoordinatorTransaction(Document& document)
     {
         return document.commitCollaborationCommitTransaction(true);
+    }
+
+    static void runDeferredExternalRecomputeBarrier(
+        Document& document,
+        DocumentObject& settledObject,
+        const std::function<void()>& beforeFinish)
+    {
+        onOwner(document, [&] {
+            document.beginCollaborationCommitNotificationBarrier();
+            document.settleRecomputedFeature(settledObject);
+            if (beforeFinish) {
+                beforeFinish();
+            }
+            document.finishCollaborationCommitNotificationBarrier(true);
+            return true;
+        });
     }
 
     static CollaborationRollbackResult failedStabilization(
@@ -5629,4 +5646,550 @@ TEST_F(LabelGroupRegressionTest, nativeErrorSnapshotsSurviveGroupedRollbackAndRe
     EXPECT_FALSE(failed.committed());
     expectModel("After");
     expectErrors();
+}
+
+namespace
+{
+
+class DeferredExternalRecomputeTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+
+    void SetUp() override
+    {
+        _directory = std::filesystem::temp_directory_path()
+            / ("fc-deferred-ext-recompute-"
+               + std::to_string(
+                   std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(_directory);
+
+        _sourceName = GetApplication().getUniqueDocumentName("ExtRecomputeSource");
+        _drivenName = GetApplication().getUniqueDocumentName("ExtRecomputeDriven");
+        _source = GetApplication().newDocument(_sourceName.c_str(), "Source");
+        _driven = GetApplication().newDocument(_drivenName.c_str(), "Driven");
+        ASSERT_NE(_source, nullptr);
+        ASSERT_NE(_driven, nullptr);
+        ASSERT_NE(_source->executionLane(), nullptr);
+        ASSERT_NE(_driven->executionLane(), nullptr);
+        ASSERT_NE(_source->executionLane()->ownerThreadId(),
+                  _driven->executionLane()->ownerThreadId());
+
+        _sourceObject = _source->addObject<FeatureTest>("SourceObj");
+        _drivenObject = _driven->addObject<FeatureTest>("DrivenObj");
+        ASSERT_NE(_sourceObject, nullptr);
+        ASSERT_NE(_drivenObject, nullptr);
+
+        _sourceObject->Float.setValue(6.0);
+        _drivenObject->Float.setValue(10.0);
+        ASSERT_TRUE(_source->saveAs((_directory / "source.FCStd").string().c_str()));
+        ASSERT_TRUE(_driven->saveAs((_directory / "driven.FCStd").string().c_str()));
+
+        const std::string expression =
+            _sourceName + "#" + _sourceObject->getNameInDocument() + ".Float";
+        _drivenObject->setExpression(
+            ObjectIdentifier(_drivenObject->Float),
+            std::shared_ptr<Expression>(Expression::parse(_drivenObject, expression)));
+        static_cast<void>(_source->recompute());
+        static_cast<void>(_driven->recompute());
+        ASSERT_FALSE(_sourceObject->isTouched());
+        ASSERT_FALSE(_drivenObject->isTouched());
+        ASSERT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+    }
+
+    void TearDown() override
+    {
+        App::Internal::LabelReferenceUpdatesTestAccess::finalization(nullptr);
+        App::Internal::DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(nullptr);
+        App::Internal::DocumentCollaborationServiceTestAccess::setPostAccessDrainHook(nullptr);
+        if (GetApplication().getDocument(_drivenName.c_str())) {
+            GetApplication().closeDocument(_drivenName.c_str());
+        }
+        if (GetApplication().getDocument(_sourceName.c_str())) {
+            GetApplication().closeDocument(_sourceName.c_str());
+        }
+        std::error_code error;
+        std::filesystem::remove_all(_directory, error);
+    }
+
+    std::filesystem::path _directory;
+    std::string _sourceName;
+    std::string _drivenName;
+    Document* _source {nullptr};
+    Document* _driven {nullptr};
+    FeatureTest* _sourceObject {nullptr};
+    FeatureTest* _drivenObject {nullptr};
+};
+
+}  // namespace
+
+TEST_F(DeferredExternalRecomputeTest, propagatesOnForeignOwnerThreadUnderLifecyclePin)
+{
+    std::atomic<int> touchCount {0};
+    std::thread::id touchedThreadId {};
+    bool closeAdmissionWasActive = false;
+    bool recursiveCloseSucceeded = true;
+
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object != _drivenObject) {
+            return;
+        }
+        ++touchCount;
+        touchedThreadId = std::this_thread::get_id();
+        closeAdmissionWasActive = _driven->collaborationService().closeAdmissionActive();
+        recursiveCloseSucceeded = GetApplication().closeDocument(_drivenName.c_str());
+    });
+
+    _sourceObject->Float.setValue(42.0);
+    static_cast<void>(_source->recompute());
+    connection.disconnect();
+
+    EXPECT_EQ(touchCount.load(), 1);
+    EXPECT_EQ(touchedThreadId, _driven->executionLane()->ownerThreadId());
+    EXPECT_NE(touchedThreadId, _source->executionLane()->ownerThreadId());
+    EXPECT_TRUE(closeAdmissionWasActive);
+    EXPECT_FALSE(recursiveCloseSucceeded);
+    ASSERT_NE(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, staleForeignEpochSkipsExternalRecompute)
+{
+    static Document* targetSource = nullptr;
+    static Document* targetDriven = nullptr;
+    static std::atomic<bool> epochAdvanced {false};
+    targetSource = _source;
+    targetDriven = _driven;
+    epochAdvanced.store(false);
+
+    std::atomic<int> touchCount {0};
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object == _drivenObject) {
+            ++touchCount;
+        }
+    });
+
+    App::Internal::LabelReferenceUpdatesTestAccess::finalization([](Document& doc) {
+        if (&doc == targetSource && !epochAdvanced.exchange(true)) {
+            RecoverySnapshotSaveOptions options;
+            static_cast<void>(GetApplication().advanceDocumentCollaborationEpoch(
+                *targetDriven, options, "stale epoch external recompute test"));
+        }
+    });
+
+    _sourceObject->Float.setValue(77.0);
+    static_cast<void>(_source->recompute());
+    App::Internal::LabelReferenceUpdatesTestAccess::finalization(nullptr);
+    connection.disconnect();
+
+    EXPECT_TRUE(epochAdvanced.load());
+    EXPECT_EQ(touchCount.load(), 0);
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, concurrentForeignCloseBeforeBarrierSkipsCleanly)
+{
+    std::atomic<bool> closedDriven {false};
+    App::Internal::DocumentStructuralCompatibilityTestAccess::runDeferredExternalRecomputeBarrier(
+        *_source,
+        *_sourceObject,
+        [&] {
+            std::thread closer([&] {
+                closedDriven.store(GetApplication().closeDocument(_drivenName.c_str()));
+            });
+            closer.join();
+        });
+
+    EXPECT_TRUE(closedDriven.load());
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_sourceObject->isTouched());
+}
+
+TEST_F(DeferredExternalRecomputeTest, concurrentForeignCloseMidBarrierSkipsClosedSiblingCleanly)
+{
+    const std::string secondName = GetApplication().getUniqueDocumentName("ExtRecomputeDriven2");
+    auto* secondDoc = GetApplication().newDocument(secondName.c_str(), "Driven2");
+    ASSERT_NE(secondDoc, nullptr);
+    auto* secondObj = secondDoc->addObject<FeatureTest>("DrivenObj2");
+    ASSERT_NE(secondObj, nullptr);
+    secondObj->Float.setValue(12.0);
+    ASSERT_TRUE(secondDoc->saveAs((_directory / "driven2.FCStd").string().c_str()));
+    const std::string expression =
+        _sourceName + "#" + _sourceObject->getNameInDocument() + ".Float";
+    secondObj->setExpression(
+        ObjectIdentifier(secondObj->Float),
+        std::shared_ptr<Expression>(Expression::parse(secondObj, expression)));
+    static_cast<void>(_source->recompute());
+    static_cast<void>(secondDoc->recompute());
+    ASSERT_FALSE(_drivenObject->isTouched());
+    ASSERT_FALSE(secondObj->isTouched());
+
+    std::atomic<bool> closedSibling {false};
+    std::atomic<int> firstTouches {0};
+    std::atomic<int> secondTouches {0};
+    auto conn1 = _driven->signalTouchedObject.connect([&](const DocumentObject& obj) {
+        if (&obj != _drivenObject) {
+            return;
+        }
+        ++firstTouches;
+        if (!closedSibling.exchange(true)) {
+            std::thread closer([&] {
+                EXPECT_TRUE(GetApplication().closeDocument(secondName.c_str()));
+            });
+            closer.join();
+        }
+    });
+    auto conn2 = secondDoc->signalTouchedObject.connect([&](const DocumentObject& obj) {
+        if (&obj != secondObj) {
+            return;
+        }
+        ++secondTouches;
+        if (!closedSibling.exchange(true)) {
+            std::thread closer([&] {
+                EXPECT_TRUE(GetApplication().closeDocument(_drivenName.c_str()));
+            });
+            closer.join();
+        }
+    });
+
+    _sourceObject->Float.setValue(93.0);
+    static_cast<void>(_source->recompute());
+    conn1.disconnect();
+    conn2.disconnect();
+
+    EXPECT_TRUE(closedSibling.load());
+    EXPECT_EQ(firstTouches.load() + secondTouches.load(), 1);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_sourceObject->isTouched());
+    if (GetApplication().getDocument(secondName.c_str())) {
+        GetApplication().closeDocument(secondName.c_str());
+    }
+}
+
+TEST_F(DeferredExternalRecomputeTest, concurrentForeignCloseWaitsForPinnedExternalRecompute)
+{
+    static std::mutex hookMutex;
+    static std::condition_variable hookCv;
+    static bool markedClosing = false;
+    static std::atomic<bool> observerActive {false};
+    static std::atomic<bool> drainedWhileObserverActive {false};
+    {
+        std::lock_guard lock(hookMutex);
+        markedClosing = false;
+    }
+    observerActive.store(false);
+    drainedWhileObserverActive.store(false);
+
+    std::mutex startMutex;
+    std::condition_variable startCv;
+    bool startClose = false;
+    std::atomic<bool> closerResult {false};
+    std::atomic<bool> closeAdmissionSeen {false};
+
+    App::Internal::DocumentCollaborationServiceTestAccess::setPostMarkClosingHook([]() {
+        {
+            std::lock_guard lock(hookMutex);
+            markedClosing = true;
+        }
+        hookCv.notify_all();
+    });
+    App::Internal::DocumentCollaborationServiceTestAccess::setPostAccessDrainHook([]() {
+        if (observerActive.load(std::memory_order_acquire)) {
+            drainedWhileObserverActive.store(true, std::memory_order_release);
+            // Wait for the observer to finish before delDoc.reset() so an unfixed
+            // build fails the assertion cleanly instead of crashing mid-stack.
+            std::unique_lock lock(hookMutex);
+            hookCv.wait_for(lock, std::chrono::seconds(5), [] {
+                return !observerActive.load(std::memory_order_acquire);
+            });
+        }
+    });
+
+    std::thread closer([&] {
+        {
+            std::unique_lock lock(startMutex);
+            startCv.wait(lock, [&] { return startClose; });
+        }
+        closerResult.store(GetApplication().closeDocument(_drivenName.c_str()));
+    });
+
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object != _drivenObject) {
+            return;
+        }
+        closeAdmissionSeen.store(_driven->collaborationService().closeAdmissionActive());
+        observerActive.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(startMutex);
+            startClose = true;
+        }
+        startCv.notify_one();
+        {
+            std::unique_lock lock(hookMutex);
+            hookCv.wait_for(lock, std::chrono::seconds(5), [] { return markedClosing; });
+        }
+        observerActive.store(false, std::memory_order_release);
+        hookCv.notify_all();
+    });
+
+    _sourceObject->Float.setValue(55.0);
+    static_cast<void>(_source->recompute());
+    {
+        std::lock_guard lock(startMutex);
+        startClose = true;
+    }
+    startCv.notify_one();
+    closer.join();
+    connection.disconnect();
+
+    EXPECT_TRUE(closeAdmissionSeen.load());
+    EXPECT_FALSE(drainedWhileObserverActive.load());
+    EXPECT_TRUE(closerResult.load());
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, crossLinkedLanesCommitConcurrentlyWithoutDeadlock)
+{
+    auto* sourceInDriven = _driven->addObject<FeatureTest>("SourceInDriven");
+    auto* drivenInSource = _source->addObject<FeatureTest>("DrivenInSource");
+    ASSERT_NE(sourceInDriven, nullptr);
+    ASSERT_NE(drivenInSource, nullptr);
+    sourceInDriven->Float.setValue(11.0);
+    drivenInSource->Float.setValue(20.0);
+
+    const std::string reverseExpr =
+        _drivenName + "#" + sourceInDriven->getNameInDocument() + ".Float";
+    drivenInSource->setExpression(
+        ObjectIdentifier(drivenInSource->Float),
+        std::shared_ptr<Expression>(Expression::parse(drivenInSource, reverseExpr)));
+    static_cast<void>(_driven->recompute());
+    static_cast<void>(_source->recompute());
+    ASSERT_FALSE(_drivenObject->isTouched());
+    ASSERT_FALSE(drivenInSource->isTouched());
+
+    std::mutex rendezvousMutex;
+    std::condition_variable rendezvousCv;
+    int arrived = 0;
+    bool bothArrived = false;
+    const auto rendezvous = [&]() {
+        std::unique_lock lock(rendezvousMutex);
+        ++arrived;
+        if (arrived >= 2) {
+            bothArrived = true;
+            rendezvousCv.notify_all();
+        }
+        else {
+            rendezvousCv.wait_for(lock, std::chrono::seconds(5), [&] { return arrived >= 2; });
+        }
+    };
+
+    std::atomic<std::thread::id> touchedThreadInDriven {};
+    std::atomic<std::thread::id> touchedThreadInSource {};
+    auto connDriven = _driven->signalTouchedObject.connect([&](const DocumentObject& obj) {
+        if (&obj == _drivenObject) {
+            touchedThreadInDriven.store(std::this_thread::get_id());
+        }
+    });
+    auto connSource = _source->signalTouchedObject.connect([&](const DocumentObject& obj) {
+        if (&obj == drivenInSource) {
+            touchedThreadInSource.store(std::this_thread::get_id());
+        }
+    });
+
+    _sourceObject->Float.setValue(101.0);
+    sourceInDriven->Float.setValue(202.0);
+
+    std::thread threadA([&] {
+        App::Internal::DocumentStructuralCompatibilityTestAccess::
+            runDeferredExternalRecomputeBarrier(*_source, *_sourceObject, rendezvous);
+    });
+    std::thread threadB([&] {
+        App::Internal::DocumentStructuralCompatibilityTestAccess::
+            runDeferredExternalRecomputeBarrier(*_driven, *sourceInDriven, rendezvous);
+    });
+    threadA.join();
+    threadB.join();
+
+    // Drain both owner lanes so asynchronously posted external recomputes complete.
+    ASSERT_TRUE(_source->collaborationService().runOnOwnerThread([] { return true; }));
+    ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([] { return true; }));
+
+    connDriven.disconnect();
+    connSource.disconnect();
+
+    EXPECT_TRUE(bothArrived);
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_TRUE(drivenInSource->isTouched());
+    EXPECT_EQ(touchedThreadInDriven.load(), _driven->executionLane()->ownerThreadId());
+    EXPECT_EQ(touchedThreadInSource.load(), _source->executionLane()->ownerThreadId());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest,
+       busyForeignLaneDefersWithoutBlockingSourceAndDrainsOnOwnerThread)
+{
+    std::mutex busyMutex;
+    std::condition_variable busyCv;
+    bool busyEntered = false;
+    bool releaseBusy = false;
+
+    auto busyFuture = _driven->executionLane()->postToOwner([&]() {
+        std::unique_lock lock(busyMutex);
+        busyEntered = true;
+        busyCv.notify_all();
+        busyCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseBusy; });
+    });
+
+    {
+        std::unique_lock lock(busyMutex);
+        ASSERT_TRUE(busyCv.wait_for(lock, std::chrono::seconds(5), [&] { return busyEntered; }));
+    }
+
+    std::mutex touchMutex;
+    std::condition_variable touchCv;
+    bool touched = false;
+    std::thread::id touchedThreadId {};
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& obj) {
+        if (&obj == _drivenObject) {
+            {
+                std::lock_guard lock(touchMutex);
+                touched = true;
+                touchedThreadId = std::this_thread::get_id();
+            }
+            touchCv.notify_all();
+        }
+    });
+
+    _sourceObject->Float.setValue(88.0);
+    // Source recompute must return without waiting for the busy foreign lane.
+    static_cast<void>(_source->recompute());
+
+    {
+        std::lock_guard lock(busyMutex);
+        EXPECT_FALSE(releaseBusy);
+        releaseBusy = true;
+    }
+    busyCv.notify_all();
+    busyFuture.get();
+
+    {
+        std::unique_lock lock(touchMutex);
+        ASSERT_TRUE(touchCv.wait_for(lock, std::chrono::seconds(5), [&] { return touched; }));
+    }
+    connection.disconnect();
+
+    EXPECT_EQ(touchedThreadId, _driven->executionLane()->ownerThreadId());
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, throwingForeignTouchObserverPoisonsBothDocumentsSafely)
+{
+    std::atomic<std::thread::id> observerThreadId {};
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& obj) {
+        if (&obj == _drivenObject) {
+            observerThreadId.store(std::this_thread::get_id());
+            throw std::runtime_error("injected foreign touch failure");
+        }
+    });
+
+    _sourceObject->Float.setValue(64.0);
+    EXPECT_NO_THROW(static_cast<void>(_source->recompute()));
+    connection.disconnect();
+
+    EXPECT_EQ(observerThreadId.load(), _driven->executionLane()->ownerThreadId());
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest,
+       throwingForeignTouchObserverOnBusyLanePoisonsBothDocumentsAsynchronously)
+{
+    std::mutex busyMutex;
+    std::condition_variable busyCv;
+    bool busyEntered = false;
+    bool releaseBusy = false;
+
+    auto busyFuture = _driven->executionLane()->postToOwner([&]() {
+        std::unique_lock lock(busyMutex);
+        busyEntered = true;
+        busyCv.notify_all();
+        busyCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseBusy; });
+    });
+    {
+        std::unique_lock lock(busyMutex);
+        ASSERT_TRUE(busyCv.wait_for(lock, std::chrono::seconds(5), [&] { return busyEntered; }));
+    }
+
+    std::atomic<bool> observerRan {false};
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& obj) {
+        if (&obj == _drivenObject) {
+            observerRan.store(true);
+            throw std::runtime_error("injected async foreign touch failure");
+        }
+    });
+
+    _sourceObject->Float.setValue(65.0);
+    EXPECT_NO_THROW(static_cast<void>(_source->recompute()));
+
+    {
+        std::lock_guard lock(busyMutex);
+        releaseBusy = true;
+    }
+    busyCv.notify_all();
+    busyFuture.get();
+
+    // Drain foreign lane (executes deferred touch + posts source poison), then drain source lane.
+    ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([] { return true; }));
+    ASSERT_TRUE(_source->collaborationService().runOnOwnerThread([] { return true; }));
+    connection.disconnect();
+
+    EXPECT_TRUE(observerRan.load());
+    EXPECT_TRUE(_driven->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, removedForeignObjectBeforeBarrierSkipsCleanly)
+{
+    std::atomic<int> touchCount {0};
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject&) {
+        ++touchCount;
+    });
+
+    App::Internal::DocumentStructuralCompatibilityTestAccess::runDeferredExternalRecomputeBarrier(
+        *_source,
+        *_sourceObject,
+        [&] {
+            ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([&] {
+                _driven->removeObject("DrivenObj");
+                _driven->clearUndos();
+                // Allocate a replacement object to ensure object-ID validation guards against ABA.
+                auto* replacement = _driven->addObject<FeatureTest>("ReplacementObj");
+                if (replacement) {
+                    replacement->purgeTouched();
+                }
+                return true;
+            }));
+        });
+
+    ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([] { return true; }));
+    connection.disconnect();
+
+    EXPECT_EQ(touchCount.load(), 0);
+    EXPECT_EQ(_driven->getObject("DrivenObj"), nullptr);
+    ASSERT_NE(_driven->getObject("ReplacementObj"), nullptr);
+    EXPECT_FALSE(_driven->getObject("ReplacementObj")->isTouched());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
 }

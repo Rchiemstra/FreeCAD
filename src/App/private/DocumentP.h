@@ -78,6 +78,7 @@ namespace App
 namespace Internal
 {
 class SpreadsheetDerivedCacheOperation;
+struct CollaborationServiceLifetimeGate;
 }
 using HasherMap = boost::bimap<StringHasherRef, int>;
 class Document;
@@ -154,8 +155,10 @@ struct CollaborationDeferredNotification
 
 struct CollaborationDeferredExternalRecompute
 {
-    Document* document {nullptr};
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> lifetimeGate;
+    DocumentIdentity documentIdentity;
     DocumentObject* object {nullptr};
+    long objectId {0};
     std::vector<std::string> propertyNames;
 };
 

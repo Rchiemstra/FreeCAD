@@ -181,7 +181,9 @@ public:
      * with the original argument's const/volatile and lvalue/rvalue qualifiers.
      */
     template<typename Fn>
-    [[nodiscard]] auto postToOwner(Fn&& fn, const bool allowWhileCommandActive = true)
+    [[nodiscard]] auto postToOwner(Fn&& fn,
+                                   const bool allowWhileCommandActive = true,
+                                   bool* wasIdle = nullptr)
         -> std::future<std::invoke_result_t<Fn>>
     {
         auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
@@ -193,6 +195,10 @@ public:
             }
             if (commandBlocksDispatchLocked(allowWhileCommandActive)) {
                 throw DocumentWouldBlock("document execution lane is busy executing model work");
+            }
+            if (wasIdle) {
+                *wasIdle = !_active && _activeDispatchCount == 0 && _dispatchQueue.empty()
+                    && !_recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire);
             }
             _dispatchQueue.push_back(std::move(task));
             _workAvailable.notify_one();
