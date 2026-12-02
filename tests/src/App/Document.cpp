@@ -23,6 +23,7 @@
 #include "App/Transactions.h"
 #include "Base/Writer.h"
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 using ::testing::Eq;
 using ::testing::Ne;
@@ -252,7 +253,7 @@ TEST_F(DocumentTest, importObjectsRestoresSourceStringHasher)
 
 TEST_F(DocumentTest, getMutationReadinessSkipsGraphWalkWhileCommitMutexHeld)
 {
-    constexpr auto waitTimeout = std::chrono::seconds(30);
+    const auto waitTimeout = tests::scaledTimeout(std::chrono::seconds(30));
     auto* object = doc()->addObject<App::FeatureTest>("TouchedFeature");
     ASSERT_NE(object, nullptr);
     doc()->recompute();
@@ -398,7 +399,7 @@ TEST_F(DocumentTest, getMutationReadinessSkipsGraphWalkWhileCommitMutexHeld)
 
 TEST_F(DocumentTest, concurrentTransactionHistoryReadsDuringUndoRedo)
 {
-    constexpr auto waitTimeout = std::chrono::seconds(30);
+    const auto waitTimeout = tests::scaledTimeout(std::chrono::seconds(30));
     auto* object = doc()->addObject<App::FeatureTest>("HistoryFeature");
     ASSERT_NE(object, nullptr);
     const std::string expectedName = "Update object label references";
@@ -524,7 +525,7 @@ TEST_F(DocumentTest, concurrentTransactionHistoryReadsDuringUndoRedo)
 
 TEST_F(DocumentTest, concurrentGetMutationReadinessReadersNeverReportCommitBarrier)
 {
-    constexpr auto waitTimeout = std::chrono::seconds(30);
+    const auto waitTimeout = tests::scaledTimeout(std::chrono::seconds(30));
     constexpr int objectCount = 500;
     for (int i = 0; i < objectCount; ++i) {
         auto* object = doc()->addObject<App::FeatureTest>("ReadinessObj");
