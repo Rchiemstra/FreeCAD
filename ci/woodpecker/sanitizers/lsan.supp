@@ -27,8 +27,25 @@ leak:libfontconfig
 leak:libGL
 leak:libEGL
 leak:libX11
+# Shiboken and PySide keep their type converters, signal tables and QtCore
+# wrapper registrations for the life of the process and never free them;
+# the Gui tests load them through FreeCAD's PySide bridge.
+leak:libshiboken6
+leak:libpyside6
+leak:PySide6/
+# Coin's SoDB::init() creates the global "realTime" field, which only
+# SoDB::finish() deletes. FreeCAD never calls createGlobalField itself, and the
+# Gui test processes exit without SoDB::finish().
+leak:SoDB::createGlobalField
 # The default ConsoleSequencer is a process-lifetime singleton. Instance()
 # creates it with new and keeps the only pointer in a static vector. Static
 # destruction frees the vector, not the sequencer, before LSan's exit check
 # runs, so the sequencer is reported as lost.
 leak:Base::SequencerBase::Instance
+# Prebuilt PyPI wheels that the Python integration run imports. Nothing in them
+# is built here. shapely leaks while it registers its ufuncs (init_ufuncs), so
+# a bare "import shapely.lib" already reports it; its pattern names that module,
+# not NumPy. The IfcOpenShell allocations are made inside its SWIG wrapper.
+# FreeCAD's C++ code only reads ifcopenshell's version and never calls shapely.
+leak:_ifcopenshell_wrapper
+leak:shapely/lib.cpython
