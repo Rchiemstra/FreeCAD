@@ -1045,7 +1045,7 @@ def test_recompute_capture_allows_only_touched_state_beyond_normal_capture() -> 
         "isTransactionLocked()",
         "collaborationRecomputeTeardownDepth",
         "pendingRemovalProcessing",
-        "!d->pendingRemove.empty()",
+        "d->pendingRemoveQueued.load(std::memory_order_acquire)",
     ):
         assert boundary in document
 
@@ -1066,7 +1066,7 @@ def test_recompute_capture_allows_only_touched_state_beyond_normal_capture() -> 
         "isTransactionLocked()",
         "collaborationRecomputeTeardownDepth",
         "pendingRemovalProcessing",
-        "!d->pendingRemove.empty()",
+        "d->pendingRemoveQueued.load(std::memory_order_acquire)",
     ):
         assert boundary in nested, boundary
 

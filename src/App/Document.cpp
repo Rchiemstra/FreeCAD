@@ -1058,7 +1058,7 @@ bool Document::collaborationStableReadBlocked() const noexcept
         || mustExecute()
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        || !d->pendingRemove.empty();
+        || d->pendingRemoveQueued.load(std::memory_order_acquire);
 }
 
 bool Document::collaborationRecomputeCaptureBlocked() const noexcept
@@ -1070,7 +1070,7 @@ bool Document::collaborationRecomputeCaptureBlocked() const noexcept
         || d->collaborationReplayingNotifications
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        || !d->pendingRemove.empty();
+        || d->pendingRemoveQueued.load(std::memory_order_acquire);
 }
 
 bool Document::collaborationNestedRecomputeCaptureBlocked() const noexcept
@@ -1089,7 +1089,7 @@ bool Document::collaborationNestedRecomputeCaptureBlocked() const noexcept
         || d->collaborationReplayingNotifications
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        || !d->pendingRemove.empty();
+        || d->pendingRemoveQueued.load(std::memory_order_acquire);
 }
 
 bool Document::collaborationLifecycleMutationBlocked() const noexcept
@@ -1900,7 +1900,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
             return;
         }
         if (d->pendingRemovalProcessing.load(std::memory_order_acquire)
-            || !d->pendingRemove.empty()) {
+            || d->pendingRemoveQueued.load(std::memory_order_acquire)) {
             return;
         }
         try {
@@ -8076,6 +8076,8 @@ void Document::finalizeCollaborationRecomputeTeardown()
         if (foreign->testStatus(Document::Recomputing)
             || foreign->testStatus(Document::Restoring)
             || foreign->recomputeCoordinator().hasPendingWork()
+            || foreign->collaborationNotificationsReplaying()
+            || foreign->collaborationLifecycleMutationBlocked()
             || foreign->d->collaborationRecomputeTeardownDepth.load(
                    std::memory_order_acquire)
                 != 0) {

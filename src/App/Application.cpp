@@ -1595,8 +1595,12 @@ Document* Application::openDocumentPrivate(const char * FileName,
     try {
         // read the document
         newDoc->restore(File.filePath().c_str(),true,objNames);
-        if(!DocFileMap.empty())
-            DocFileMap[Base::FileInfo(newDoc->FileName.getValue()).filePath()] = newDoc;
+        {
+            std::lock_guard lock(_docMapMutex);
+            if (!DocFileMap.empty()) {
+                DocFileMap[Base::FileInfo(newDoc->FileName.getValue()).filePath()] = newDoc;
+            }
+        }
         return newDoc;
     }
     // if the project file itself is corrupt then
@@ -2379,7 +2383,10 @@ void Application::slotStartSaveDocument(const Document& doc, const std::string& 
 
 void Application::slotFinishSaveDocument(const Document& doc, const std::string& filename)
 {
-    DocFileMap.clear();
+    {
+        std::lock_guard lock(_docMapMutex);
+        DocFileMap.clear();
+    }
     try {
         this->signalFinishSaveDocument(doc, filename);
     }

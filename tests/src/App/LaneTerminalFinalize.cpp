@@ -32,10 +32,14 @@
 #include <App/DocumentObject.h>
 #include <App/DocumentPresentationBoundary.h>
 #include <App/DocumentRecomputeCoordinator.h>
+#include <App/Expression.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
+#include <App/ObjectIdentifier.h>
 #include <App/RecomputeHandle.h>
+#include <Base/Exception.h>
 #include <Base/Parameter.h>
+#include <QTemporaryDir>
 #include <fastsignals/connection.h>
 
 #include <src/App/InitApplication.h>
@@ -1776,4 +1780,226 @@ TEST_F(RecomputeTeardownLifetimeTest, busyForeignDocumentDoesNotStallRecomputeTe
     EXPECT_TRUE(docA->getMutationReadiness().ready);
     static_cast<void>(aStableConn);
     static_cast<void>(releaseGuard);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       recomputingDocumentTeardownSkipsGroupedParticipantDuringNotificationReplay)
+{
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+
+    auto* docA = createDocument("TeardownReplaySkipA");
+    auto* docObserver = createDocument("TeardownReplayObserver");
+    auto* docSource = createDocument("TeardownReplaySource");
+    auto* docForeign = createDocument("TeardownReplayForeign");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docObserver, nullptr);
+    ASSERT_NE(docSource, nullptr);
+    ASSERT_NE(docForeign, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docObserver->executionLane(), nullptr);
+    ASSERT_NE(docSource->executionLane(), nullptr);
+    ASSERT_NE(docForeign->executionLane(), nullptr);
+
+    const std::string sourceName = docSource->getName();
+    const std::string foreignName = docForeign->getName();
+    struct CloseSavedDocs
+    {
+        std::string foreign;
+        std::string source;
+        ~CloseSavedDocs()
+        {
+            if (!foreign.empty() && GetApplication().getDocument(foreign.c_str())) {
+                GetApplication().closeDocument(foreign.c_str());
+            }
+            if (!source.empty() && GetApplication().getDocument(source.c_str())) {
+                GetApplication().closeDocument(source.c_str());
+            }
+        }
+    } closeSavedDocs {foreignName, sourceName};
+
+    auto* target = docSource->addObject<FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("Before");
+    ASSERT_EQ(docSource->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+
+    const std::string sourcePath = tempDir.filePath(QStringLiteral("source.FCStd")).toStdString();
+    const std::string foreignPath = tempDir.filePath(QStringLiteral("foreign.FCStd")).toStdString();
+    ASSERT_TRUE(docSource->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(docForeign->saveAs(foreignPath.c_str()));
+
+    auto* dependent = docForeign->addObject<FeatureTest>("Dependent");
+    ASSERT_NE(dependent, nullptr);
+    dependent->setExpression(
+        ObjectIdentifier::parse(dependent, "Float"),
+        Expression::parse(dependent, sourceName + "#<<Before>>.Float + 1"));
+    ASSERT_EQ(docForeign->recomputeAsync()->wait(kTimeout).state,
+              DocumentRecomputeState::Completed);
+
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    ASSERT_NE(featureA, nullptr);
+    ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+
+    // Queue a pending removal on an idle peer so its signalDeletedObject runs
+    // inside docA's finalizeCollaborationRecomputeTeardown() while admitted
+    // foreign documents still hold elevated collaborationRecomputeTeardownDepth.
+    auto* pendingObs = docObserver->addObject<FeatureTest>("PendingObserver");
+    ASSERT_NE(pendingObs, nullptr);
+    pendingObs->setStatus(ObjectStatus::PendingRecompute, true);
+    docObserver->removeObject(pendingObs);
+    pendingObs->setStatus(ObjectStatus::PendingRecompute, false);
+
+    // Public stable-read boundary must observe pending removals via atomic pendingRemoveQueued.
+    EXPECT_THROW(
+        static_cast<void>(docObserver->collaborationService().captureSemanticRevisions({})),
+        Base::RuntimeError);
+
+    std::atomic<bool> triggeredDuringReplay {false};
+    std::atomic<bool> foreignLaneIdleDuringReplay {false};
+    std::atomic<bool> recomputeCompletedDuringReplay {false};
+    std::atomic<int> observerDeletedCalls {0};
+    std::atomic<bool> foreignReplayDuringTeardown {false};
+    std::atomic<bool> foreignRecomputingDuringTeardown {false};
+
+    ::fastsignals::scoped_connection obsDelConn = docObserver->signalDeletedObject.connect(
+        [&](const DocumentObject&) {
+            const auto readiness = docForeign->getMutationReadiness();
+            foreignReplayDuringTeardown.store(readiness.notificationReplay,
+                                              std::memory_order_release);
+            foreignRecomputingDuringTeardown.store(readiness.recomputing,
+                                                   std::memory_order_release);
+            observerDeletedCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection foreignChangedConn = docForeign->signalChangedObject.connect(
+        [&](const DocumentObject&, const Property&) {
+            if (!docForeign->getMutationReadiness().notificationReplay) {
+                return;
+            }
+            if (triggeredDuringReplay.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            foreignLaneIdleDuringReplay.store(docForeign->executionLane()->isIdle(),
+                                              std::memory_order_release);
+            docA->executionLane()->dispatchToOwner([featureA] { featureA->touch(); });
+            auto command = submitLaneRecompute(*docA, "teardown-during-foreign-replay");
+            CommandDrain drain {command};
+            const auto snapshot = waitForLaneCommand(command);
+            static_cast<void>(drain);
+            recomputeCompletedDuringReplay.store(snapshot.state == DocumentCommandState::Completed,
+                                                 std::memory_order_release);
+        });
+
+    const auto commitResult = docSource->collaborationService().commitCompatibilityMutation(
+        {}, [target] { target->Label.setValue("After"); });
+    ASSERT_TRUE(commitResult.committed()) << commitResult.message;
+
+    EXPECT_TRUE(triggeredDuringReplay.load(std::memory_order_acquire));
+    EXPECT_TRUE(foreignLaneIdleDuringReplay.load(std::memory_order_acquire));
+    EXPECT_TRUE(recomputeCompletedDuringReplay.load(std::memory_order_acquire));
+    EXPECT_EQ(observerDeletedCalls.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(foreignReplayDuringTeardown.load(std::memory_order_acquire));
+    EXPECT_FALSE(foreignRecomputingDuringTeardown.load(std::memory_order_acquire));
+    EXPECT_EQ(docObserver->getObject("PendingObserver"), nullptr);
+    EXPECT_TRUE(docA->getMutationReadiness().ready);
+    EXPECT_TRUE(docObserver->getMutationReadiness().ready);
+    EXPECT_NO_THROW(
+        static_cast<void>(docObserver->collaborationService().captureSemanticRevisions({})));
+
+    static_cast<void>(obsDelConn);
+    static_cast<void>(foreignChangedConn);
+    static_cast<void>(closeSavedDocs);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       concurrentSaveAndGetDocumentByPathSynchronizesDocFileMap)
+{
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+
+    auto* docSave = createDocument("DocFileMapSave");
+    auto* docOther = createDocument("DocFileMapOther");
+    ASSERT_NE(docSave, nullptr);
+    ASSERT_NE(docOther, nullptr);
+
+    const std::string savedPath = tempDir.filePath(QStringLiteral("saved.FCStd")).toStdString();
+    const std::string otherPath = tempDir.filePath(QStringLiteral("other.FCStd")).toStdString();
+    ASSERT_TRUE(docSave->saveAs(savedPath.c_str()));
+    ASSERT_TRUE(docOther->saveAs(otherPath.c_str()));
+    const std::string otherName = docOther->getName();
+    ASSERT_TRUE(GetApplication().closeDocument(otherName.c_str()));
+
+    ASSERT_EQ(GetApplication().getDocumentByPath(savedPath.c_str(),
+                                                 Application::PathMatchMode::MatchAbsolute),
+              docSave);
+
+    std::atomic<bool> stopReader {false};
+    std::atomic<int> lookupCount {0};
+    std::string readerError;
+    std::thread reader([&] {
+        try {
+            while (!stopReader.load(std::memory_order_acquire)) {
+                auto* found = GetApplication().getDocumentByPath(
+                    savedPath.c_str(), Application::PathMatchMode::MatchAbsolute);
+                if (found != docSave) {
+                    readerError = "unexpected getDocumentByPath lookup result";
+                    break;
+                }
+                lookupCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        catch (const std::exception& error) {
+            readerError = error.what();
+        }
+        catch (...) {
+            readerError = "unknown exception";
+        }
+    });
+    struct JoinReader
+    {
+        std::atomic<bool>& stop;
+        std::thread& worker;
+        ~JoinReader()
+        {
+            stop.store(true, std::memory_order_release);
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } joinReader {stopReader, reader};
+
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(docSave->save());
+    }
+
+    stopReader.store(true, std::memory_order_release);
+    reader.join();
+    static_cast<void>(joinReader);
+
+    EXPECT_TRUE(readerError.empty()) << readerError;
+    EXPECT_GT(lookupCount.load(std::memory_order_relaxed), 0);
+
+    // Populate DocFileMap and verify openDocumentPrivate updates it under _docMapMutex.
+    ASSERT_EQ(GetApplication().getDocumentByPath(savedPath.c_str(),
+                                                 Application::PathMatchMode::MatchAbsolute),
+              docSave);
+    auto* reopened = GetApplication().openDocument(otherPath.c_str());
+    ASSERT_NE(reopened, nullptr);
+    const std::string reopenedName = reopened->getName();
+    struct CloseReopened
+    {
+        std::string name;
+        ~CloseReopened()
+        {
+            if (!name.empty() && GetApplication().getDocument(name.c_str())) {
+                GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } closeReopened {reopenedName};
+
+    EXPECT_EQ(GetApplication().getDocumentByPath(otherPath.c_str(),
+                                                 Application::PathMatchMode::MatchAbsolute),
+              reopened);
+    const std::string savedName = docSave->getName();
+    EXPECT_TRUE(GetApplication().closeDocument(savedName.c_str()));
+    static_cast<void>(closeReopened);
 }
