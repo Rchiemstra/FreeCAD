@@ -61,8 +61,9 @@ TEST(ServiceProvider, provideImplementation)
 {
     // Arrange
     Base::ServiceProvider serviceProvider;
+    FirstServiceImplementation first;
 
-    serviceProvider.registerImplementation<SimpleService>(new FirstServiceImplementation);
+    serviceProvider.registerImplementation<SimpleService>(&first);
 
     // Act
     auto implementation = serviceProvider.provide<SimpleService>();
@@ -76,9 +77,11 @@ TEST(ServiceProvider, provideLatestImplementation)
 {
     // Arrange
     Base::ServiceProvider serviceProvider;
+    FirstServiceImplementation first;
+    SecondServiceImplementation second;
 
-    serviceProvider.registerImplementation<SimpleService>(new FirstServiceImplementation);
-    serviceProvider.registerImplementation<SimpleService>(new SecondServiceImplementation);
+    serviceProvider.registerImplementation<SimpleService>(&first);
+    serviceProvider.registerImplementation<SimpleService>(&second);
 
     // Act
     auto implementation = serviceProvider.provide<SimpleService>();
@@ -92,9 +95,11 @@ TEST(ServiceProvider, provideAllImplementations)
 {
     // Arrange
     Base::ServiceProvider serviceProvider;
+    FirstServiceImplementation first;
+    SecondServiceImplementation second;
 
-    serviceProvider.registerImplementation<SimpleService>(new FirstServiceImplementation);
-    serviceProvider.registerImplementation<SimpleService>(new SecondServiceImplementation);
+    serviceProvider.registerImplementation<SimpleService>(&first);
+    serviceProvider.registerImplementation<SimpleService>(&second);
 
     // Act
     auto implementations = serviceProvider.all<SimpleService>();

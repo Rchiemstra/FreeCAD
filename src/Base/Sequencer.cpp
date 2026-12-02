@@ -71,7 +71,8 @@ SequencerBase& SequencerBase::Instance()
 {
     // not initialized?
     if (SequencerP::_instances.empty()) {
-        new ConsoleSequencer();
+        // Registers itself, and is freed before the list of instances
+        static ConsoleSequencer consoleSequencer;
     }
 
     return SequencerP::getInstance();
