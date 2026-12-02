@@ -16,7 +16,16 @@
 # allocates or reads the memory, so nothing that FreeCAD allocates can match.
 
 # OCCT 7.6 allocates the enum tables and editors of its STEP and IGES translators
-# once, in the constructors of the two controllers, and never frees them.
+# once, in XSAlgo::Init() and the constructors of the two controllers, and never
+# frees them.
+{
+   occt-translator-parameters
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:_ZN16Interface_Static4InitE*
+   fun:_ZN6XSAlgo4InitEv
+}
 {
    occt-step-controller
    Memcheck:Leak
