@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <memory>
+#include <zipios++/ziphead.h>
 #include <zipios++/zipfile.h>
 
 // NOLINTBEGIN(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
@@ -84,5 +85,16 @@ TEST_F(ZipFileTest, TestValid)
     EXPECT_EQ(zf.size(), 0);
     zf.close();
     EXPECT_EQ(zf.isValid(), false);
+}
+
+TEST(ZipCDirEntry, newEntryHasNoUninitializedHeaderFields)
+{
+    // The local header is written from these values when an entry is opened.
+    const zipios::ZipCDirEntry entry("name");
+    EXPECT_EQ(entry.getTime(), 0);
+    EXPECT_EQ(entry.getCrc(), 0U);
+    EXPECT_EQ(entry.getSize(), 0U);
+    EXPECT_EQ(entry.getCompressedSize(), 0U);
+    EXPECT_EQ(entry.getLocalHeaderOffset(), 0U);
 }
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers,readability-magic-numbers)
