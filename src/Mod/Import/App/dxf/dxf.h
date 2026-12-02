@@ -199,7 +199,9 @@ struct DxfImportStats
 
 // "using" for enums is not supported by all platforms
 // https://stackoverflow.com/questions/41167119/how-to-fix-a-wsubobject-linkage-warning
-enum eDXFGroupCode_t
+// The fixed underlying type makes every group code that a file may contain a valid value, also the
+// codes without an enumerator.
+enum eDXFGroupCode_t : int
 {
     eObjectType = 0,
     ePrimaryText = 1,
