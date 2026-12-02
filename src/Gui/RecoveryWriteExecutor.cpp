@@ -17,6 +17,7 @@
 #include <atomic>
 #include <future>
 #include <list>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -236,20 +237,36 @@ bool RecoveryWriteExecutor::cancelDocument(App::Document& document, bool complet
 {
     Q_ASSERT(QThread::currentThread() == thread());
     const auto gate = document.collaborationService().lifetimeGate();
+    // Release user-owned completions only after detaching lifetime state and
+    // finishing list traversal; their destructors may reenter this executor.
+    std::vector<Completion> droppedCompletions;
     bool cancelled = false;
     for (auto it = d->jobs.begin(); it != d->jobs.end();) {
-        if (it->work->gate != gate) { ++it; continue; }
+        if (it->work->gate != gate) {
+            ++it;
+            continue;
+        }
         if (completedOnly
             && (!it->future.valid() || it->future.wait_for(0ms) != std::future_status::ready)) {
             ++it;
             continue;
         }
+        if (it->completion) {
+            droppedCompletions.emplace_back();
+            it->completion.swap(droppedCompletions.back());
+        }
         cancelled = true;
         it->work->cancel();
-        it->completion = {};
         it->pin.reset();
-        if (!it->future.valid()) it = d->jobs.erase(it);
-        else ++it; // Any running task holds its own pin.
+        if (!it->future.valid()) {
+            it = d->jobs.erase(it);
+        }
+        else {
+            ++it;  // Any running task holds its own pin and keeps its reservation.
+        }
+    }
+    if (cancelled && d->jobs.empty()) {
+        d->timer.stop();
     }
     return cancelled;
 }
@@ -265,16 +282,17 @@ bool RecoveryWriteExecutor::shutdown(std::chrono::milliseconds budget)
     d->accepting = false;
     *d->callbacksEnabled = false;
     d->timer.stop();
-    for (auto& job : d->jobs) {
+    std::list<Private::Job> pendingJobs;
+    pendingJobs.swap(d->jobs);
+    for (auto& job : pendingJobs) {
         job.work->cancel();
-        job.completion = {};
     }
     const auto deadline = std::chrono::steady_clock::now() + std::max(budget, 0ms);
     bool drained = true;
     // No event pumping or GIL handoff: neither GUI re-entry nor reacquiring a
     // GIL held by a stuck writer may extend this deadline. Tasks needing the
     // GUI or GIL can retire after this call returns. All waits share one budget.
-    for (auto& job : d->jobs) {
+    for (auto& job : pendingJobs) {
         if (job.future.valid()
             && job.future.wait_until(deadline) != std::future_status::ready) {
             drained = false;
@@ -283,7 +301,14 @@ bool RecoveryWriteExecutor::shutdown(std::chrono::milliseconds budget)
     // postToOwner futures never join a thread. Cancelled tasks keep only Work
     // (gate, lane, options), with no owner/callback pointers. Running IO holds
     // its own thread-local lifecycle pin even after these GUI pins go away.
-    d->jobs.clear();
+    // Release futures, GUI pins, and work handles before destroying user-owned
+    // completions, whose destructors may reenter or destroy this executor.
+    for (auto& job : pendingJobs) {
+        job.future = {};
+        job.pin.reset();
+        job.work.reset();
+    }
+    pendingJobs.clear();
     return drained;
 }
 }
