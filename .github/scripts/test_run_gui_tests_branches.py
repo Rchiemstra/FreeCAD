@@ -59,6 +59,15 @@ class RunnerBranchTests(unittest.TestCase):
                         runner._module_timeout()
                 else:
                     self.assertEqual(runner._module_timeout(), 1.5)
+        with mock.patch.dict(os.environ, {"FREECAD_GUI_TEST_MODULE_TIMEOUT": "40"}):
+            os.environ.pop("FREECAD_GUI_TEST_STALL_TIMEOUT", None)
+            self.assertEqual(runner._stall_timeout(), 40)
+            os.environ["FREECAD_GUI_TEST_STALL_TIMEOUT"] = "7"
+            self.assertEqual(runner._stall_timeout(), 7)
+            for raw in ("", "nan", "-1"):
+                os.environ["FREECAD_GUI_TEST_STALL_TIMEOUT"] = raw
+                with self.subTest(stall=raw), self.assertRaisesRegex(ValueError, "STALL_TIMEOUT"):
+                    runner._stall_timeout()
         jobs = (("", 1), ("nope", None), ("0", None), ("3", 3))
         for raw, expected in jobs:
             with self.subTest(raw=raw), mock.patch.dict(os.environ, {"FREECAD_GUI_TEST_JOBS": raw}):
@@ -78,6 +87,10 @@ class RunnerBranchTests(unittest.TestCase):
         self.assertEqual(streamed[0], 2)
         self.assertEqual(quiet[0], 2)
         self.assertIn("Invalid FREECAD_GUI_TEST_MODULE_TIMEOUT", streamed[1])
+        with mock.patch.dict(os.environ, {"FREECAD_GUI_TEST_STALL_TIMEOUT": "nope"}):
+            stalled = run_and_capture([sys.executable, "-c", "print('nope')"], stream=False)
+        self.assertEqual(stalled[0], 2)
+        self.assertIn("Invalid FREECAD_GUI_TEST_STALL_TIMEOUT", stalled[1])
         with mock.patch("run_gui_tests.subprocess.Popen", side_effect=OSError("boom")):
             launched = run_and_capture(["/bin/missing-freecad"], stream=True)
             silent = run_and_capture(["/bin/missing-freecad"], stream=False)
@@ -106,13 +119,22 @@ class RunnerBranchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             xvfb = root / "xvfb-run"
-            xvfb.write_text("#!/bin/sh\nshift 3\nexec \"$@\"\n", encoding="utf-8")
+            xvfb.write_text(
+                "#!/bin/sh\nshift 3\n"
+                f"printf '%s\\n' \"$1 $2 $3\" >>{root}/commands\n"
+                "exec \"$@\"\n",
+                encoding="utf-8",
+            )
             xvfb.chmod(xvfb.stat().st_mode | stat.S_IEXEC)
             gui = _pair(root, {})
             which = {"xvfb-run": str(xvfb)}
             with mock.patch("run_gui_tests.shutil.which", side_effect=which.get):
                 rc = run_gui_modules(gui, expected_suites=("GuiDocument",), jobs=2, crash_helper=False)
             self.assertEqual(rc, 0)
+            # The real xvfb-run forks, so the launcher that lets gdb attach has
+            # to run below it.
+            commands = (root / "commands").read_text(encoding="utf-8")
+            self.assertIn(f"{sys.executable} -c {runner._PTRACE_LAUNCHER}", commands)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gui = _pair(root, {"GuiDocument": "crash", "Workbench": "nonewline", "Menu": "empty"})

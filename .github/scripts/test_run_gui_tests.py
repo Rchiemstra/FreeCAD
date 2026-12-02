@@ -173,6 +173,55 @@ class ModuleWatchdogTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertIn("TIMEOUT: FakeGui after 0.2 s", stdout.getvalue())
 
+    def test_silent_child_is_stopped_long_before_the_module_budget(self):
+        script = "import time; print('test_a ... ', end='', flush=True); time.sleep(30)"
+        started = time.monotonic()
+        with mock.patch(
+            "run_gui_tests._timeout_backtrace", return_value="#0 native_hang\n"
+        ) as backtrace, mock.patch.dict(
+            os.environ, FREECAD_GUI_TEST_MODULE_TIMEOUT="25", FREECAD_GUI_TEST_STALL_TIMEOUT="1"
+        ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            rc, output = run_and_capture([sys.executable, "-c", script, "FakeGui"])
+        elapsed = time.monotonic() - started
+        self.assertEqual(rc, 124)
+        self.assertLess(elapsed, 20)
+        self.assertIn("TIMEOUT: FakeGui printed nothing for 1 s", stdout.getvalue())
+        self.assertIn("#0 native_hang", output)
+        # The gdb rerun is bounded by the time this run took, not by the budget.
+        rerun_limit = backtrace.call_args.args[2]
+        self.assertGreaterEqual(rerun_limit, 1)
+        self.assertLessEqual(rerun_limit, elapsed)
+
+    def test_slow_child_that_keeps_printing_may_run_longer_than_the_stall_limit(self):
+        script = (
+            "import time\n"
+            "for i in range(12):\n"
+            "    print('test', i, '... ok', flush=True)\n"
+            "    time.sleep(.25)\n"
+        )
+        started = time.monotonic()
+        with mock.patch.dict(
+            os.environ, FREECAD_GUI_TEST_MODULE_TIMEOUT="60", FREECAD_GUI_TEST_STALL_TIMEOUT="2.5"
+        ), contextlib.redirect_stdout(io.StringIO()):
+            rc, output = run_and_capture([sys.executable, "-c", script, "FakeGui"])
+        self.assertGreater(time.monotonic() - started, 2.5)
+        self.assertEqual(rc, 0, output)
+        self.assertNotIn("TIMEOUT", output)
+
+    def test_printing_child_is_still_bounded_by_the_module_budget(self):
+        script = (
+            "import time\n"
+            "while True:\n"
+            "    print('again', flush=True)\n"
+            "    time.sleep(.05)\n"
+        )
+        with mock.patch("run_gui_tests.shutil.which", return_value=None), mock.patch.dict(
+            os.environ, FREECAD_GUI_TEST_MODULE_TIMEOUT="1", FREECAD_GUI_TEST_STALL_TIMEOUT="30"
+        ), contextlib.redirect_stdout(io.StringIO()):
+            rc, output = run_and_capture([sys.executable, "-c", script, "FakeGui"])
+        self.assertEqual(rc, 124)
+        self.assertIn("TIMEOUT: FakeGui after 1 s (last output 0 s ago)", output)
+
     def test_timeout_without_summary_keeps_timeout_diagnosis(self):
         rc, error = evaluate_unit_result(124, "TIMEOUT: FakeGui after 900 s\n")
         self.assertEqual(rc, 124)

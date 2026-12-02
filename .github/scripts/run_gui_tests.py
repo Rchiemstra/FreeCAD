@@ -16,9 +16,16 @@ If FREECAD_EXEC is an executable path, it is used directly.
 This script returns 0 if all GUI modules run successfully. Otherwise it returns the last non-zero
 exit code.
 
-Output is streamed live. FREECAD_GUI_TEST_MODULE_TIMEOUT sets the per-module wall-clock budget
-(default 900 seconds). A timeout collects bounded gdb diagnostics, kills the process group, and
-fails the module with exit code 124.
+Output is streamed live. Two limits bound each module:
+
+* FREECAD_GUI_TEST_MODULE_TIMEOUT is the wall-clock budget for the whole module (default 900
+  seconds). It has to cover the slowest run on a loaded machine.
+* FREECAD_GUI_TEST_STALL_TIMEOUT is the longest time without any output (default: the module
+  budget). unittest prints a line per test, so this finds a hung test long before a budget that is
+  wide enough for a slow module would.
+
+Reaching either limit collects bounded gdb diagnostics, kills the process group, and fails the
+module with exit code 124.
 """
 
 from __future__ import annotations
@@ -245,11 +252,28 @@ except OSError as exc:
 """
 
 
-def _module_timeout() -> float:
-    value = float(os.environ.get("FREECAD_GUI_TEST_MODULE_TIMEOUT", "900"))
+def _allow_ptrace(cmd: list[str]) -> list[str]:
+    """Let a sibling gdb attach to ``cmd``. The permission is lost when a process forks."""
+    return [sys.executable, "-c", _PTRACE_LAUNCHER, *cmd]
+
+
+def _seconds_setting(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    try:
+        value = default if raw is None else float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {name}: {exc}") from exc
     if not math.isfinite(value) or value <= 0:
-        raise ValueError("FREECAD_GUI_TEST_MODULE_TIMEOUT must be finite and positive")
+        raise ValueError(f"Invalid {name}: must be finite and positive, got {raw!r}")
     return value
+
+
+def _module_timeout() -> float:
+    return _seconds_setting("FREECAD_GUI_TEST_MODULE_TIMEOUT", 900)
+
+
+def _stall_timeout() -> float:
+    return _seconds_setting("FREECAD_GUI_TEST_STALL_TIMEOUT", _module_timeout())
 
 
 def _kill_process_group(proc: subprocess.Popen) -> None:
@@ -370,19 +394,21 @@ def run_and_capture(
     """Stream combined output live (unless ``stream=False``), retain it, and bound the entire process group.
 
     A silent child, a partial line, and a pipe held open by an orphan are all
-    covered by the same wall-clock deadline. Timeout is always exit code 124.
+    covered by the same two deadlines: one for the whole run and one for the
+    time since the last output. Timeout is always exit code 124.
     """
     try:
         timeout = _module_timeout()
+        stall_timeout = _stall_timeout()
     except ValueError as exc:
-        output = f"Invalid FREECAD_GUI_TEST_MODULE_TIMEOUT: {exc}\n"
+        output = f"{exc}\n"
         if stream:
             _log(output.rstrip())
         return 2, output
-    started = time.monotonic()
+    started = last_output = time.monotonic()
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-c", _PTRACE_LAUNCHER, *cmd],
+            _allow_ptrace(cmd),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -399,19 +425,33 @@ def run_and_capture(
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
             while selector.get_map() or proc.poll() is None:
-                remaining = timeout - (time.monotonic() - started)
+                now = time.monotonic()
+                elapsed = now - started
+                silent = now - last_output
+                remaining = min(timeout - elapsed, stall_timeout - silent)
                 if remaining <= 0:
-                    message = f"TIMEOUT: {cmd[-1]} after {timeout:g} s\n"
+                    if elapsed >= timeout:
+                        message = (
+                            f"TIMEOUT: {cmd[-1]} after {timeout:g} s "
+                            f"(last output {silent:.0f} s ago)\n"
+                        )
+                    else:
+                        message = (
+                            f"TIMEOUT: {cmd[-1]} printed nothing for {stall_timeout:g} s "
+                            f"(running for {elapsed:.0f} s)\n"
+                        )
                     if stream:
                         _log(message.rstrip())
                     chunks.append(message)
-                    trace = _timeout_backtrace(proc, cmd, timeout)
+                    # A rerun needs no longer than this run took to get here.
+                    trace = _timeout_backtrace(proc, cmd, elapsed)
                     if stream:
                         _log(trace.rstrip())
                     chunks.append(trace)
                     return 124, "".join(chunks)
                 for key, _ in selector.select(min(remaining, 0.1)):
                     data = os.read(key.fd, 65536)
+                    last_output = time.monotonic()
                     text = decoder.decode(data, final=not data)
                     chunks.append(text)
                     # Flush every read, including partial lines; readline()
@@ -1190,7 +1230,9 @@ def run_gui_modules(
                 if xvfb:
                     worker_env = dict(env)
                     worker_env.pop("DISPLAY", None)
-                    exec_cmd = [xvfb, "-a", "-s", "-screen 0 1024x768x24", *cmd]
+                    # xvfb-run forks, so the permission for gdb to attach must be
+                    # given again to the command that it starts.
+                    exec_cmd = [xvfb, "-a", "-s", "-screen 0 1024x768x24", *_allow_ptrace(cmd)]
                     rc, out = run_and_capture(exec_cmd, stream=False, env=worker_env)
                 else:
                     rc, out = run_and_capture(cmd, stream=False, env=env)
