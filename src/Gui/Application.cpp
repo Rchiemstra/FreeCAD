@@ -2037,7 +2037,8 @@ void Application::onLastWindowClosed(Gui::Document* pcDoc)
 /// send Messages to the active view
 bool Application::sendMsgToActiveView(const char* pMsg)
 {
-    MDIView* pView = getMainWindow()->activeWindow();
+    MainWindow* mainWindow = getMainWindow();
+    MDIView* pView = mainWindow ? mainWindow->activeWindow() : nullptr;
     bool res = pView ? pView->onMsg(pMsg) : false;
     updateActions(true);
     return res;
@@ -2045,14 +2046,16 @@ bool Application::sendMsgToActiveView(const char* pMsg)
 
 bool Application::sendHasMsgToActiveView(const char* pMsg)
 {
-    MDIView* pView = getMainWindow()->activeWindow();
+    MainWindow* mainWindow = getMainWindow();
+    MDIView* pView = mainWindow ? mainWindow->activeWindow() : nullptr;
     return pView ? pView->onHasMsg(pMsg) : false;
 }
 
 /// send Messages to the active view
 bool Application::sendMsgToFocusView(const char* pMsg)
 {
-    MDIView* pView = getMainWindow()->activeWindow();
+    MainWindow* mainWindow = getMainWindow();
+    MDIView* pView = mainWindow ? mainWindow->activeWindow() : nullptr;
     if (!pView) {
         return false;
     }
@@ -2068,7 +2071,8 @@ bool Application::sendMsgToFocusView(const char* pMsg)
 
 bool Application::sendHasMsgToFocusView(const char* pMsg)
 {
-    MDIView* pView = getMainWindow()->activeWindow();
+    MainWindow* mainWindow = getMainWindow();
+    MDIView* pView = mainWindow ? mainWindow->activeWindow() : nullptr;
     if (!pView) {
         return false;
     }
