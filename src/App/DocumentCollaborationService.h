@@ -55,6 +55,7 @@ struct CollaborationServiceLifetimeGate
     bool sealed {false};
     // Only dereference after acquiring an unsealed lifecycle admission.
     Document* document {nullptr};
+    DocumentInstanceId instanceId {0};
 };
 }  // namespace Internal
 

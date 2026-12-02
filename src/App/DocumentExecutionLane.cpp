@@ -370,6 +370,44 @@ void DocumentExecutionLane::notifyCloseAdmissionReleased() const noexcept
     _workAvailable.notify_all();
 }
 
+void DocumentExecutionLane::notifyWorkAvailable() const noexcept
+{
+    {
+        std::lock_guard lock(_mutex);
+    }
+    _workAvailable.notify_all();
+}
+
+void DocumentExecutionLane::waitForExternalWork(
+    const std::function<bool()>& isReady,
+    const std::shared_ptr<std::atomic<bool>>& wakeupFlag)
+{
+    if (!isOwnerThread()) {
+        throw Base::RuntimeError(
+            "waitForExternalWork may only be called on the document lane owner thread");
+    }
+    while (!isReady()) {
+        drainDispatchQueue();
+        if (isReady()) {
+            break;
+        }
+        bool signaled = false;
+        {
+            std::unique_lock lock(_mutex);
+            _workAvailable.wait(lock, [&] {
+                signaled = wakeupFlag && wakeupFlag->load(std::memory_order_acquire);
+                return signaled || isReady()
+                    || (!_dispatchQueue.empty()
+                        && (!_applicationClosing || !_ownerDocumentAlive));
+            });
+        }
+        if (signaled && !isReady()) {
+            // The foreign callable has finished; its promise settles immediately after.
+            std::this_thread::yield();
+        }
+    }
+}
+
 bool DocumentExecutionLane::isIdle() const noexcept
 {
     if (_recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)) {

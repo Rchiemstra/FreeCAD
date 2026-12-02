@@ -143,8 +143,8 @@ void Application::setTransactionDescription(int tid, const TransactionDescriptio
     bool wasPresent = (found != _activeTransactionDescriptions.end());
 
     if (wasPresent && found->second.name.temporary) {
-        for (auto& v : DocMap) {
-            v.second->renameTransaction(desc.name.name, tid);
+        for (auto* doc : getDocuments()) {
+            doc->renameTransaction(desc.name.name, tid);
         }
     }
 
@@ -162,8 +162,8 @@ void Application::setTransactionName(int tid, const TransactionName& name)
     if (found == _activeTransactionDescriptions.end() || found->second.name.temporary) {
         _activeTransactionDescriptions[tid].name = name;
         FC_LOG("transaction rename to '" << name.name << "'");
-        for (auto& v : DocMap) {
-            v.second->renameTransaction(name.name, tid);
+        for (auto* doc : getDocuments()) {
+            doc->renameTransaction(name.name, tid);
         }
     } 
 }
@@ -185,21 +185,21 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     currentlyClosingID = id;
 
     std::vector<Document*> docsToPoke;
-    for (auto& docNameAndDoc : DocMap) {
-        if (docNameAndDoc.second->getBookedTransactionID() != id) {
+    for (auto* doc : getDocuments()) {
+        if (doc->getBookedTransactionID() != id) {
             continue;
         }
-        if(docNameAndDoc.second->isTransactionLocked() || docNameAndDoc.second->transacting()) {
+        if (doc->isTransactionLocked() || doc->transacting()) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
             currentlyClosingID = 0;
             return false;
         }
-        if(docNameAndDoc.second->transacting()) {
+        if (doc->transacting()) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
             currentlyClosingID = 0;
             return false;
         }
-        docsToPoke.push_back(docNameAndDoc.second);
+        docsToPoke.push_back(doc);
     }
 
     // A shared transaction ID does not provide atomic rollback or publication
