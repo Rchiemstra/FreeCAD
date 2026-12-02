@@ -17,7 +17,8 @@ class MainThreadSignalHookIsolation: public testing::EmptyTestEventListener
         checking = suite == "GuiPythonGateTest" || suite == "SelectionPythonThreadTest"
             || suite == "PythonSelection/RemainingSelectionMutatorTest"
             || suite == "GuiDocumentObserverPythonTest" || suite == "UpdateGuiThreadTest"
-            || suite == "SelectionRecomputeDeletionTest";
+            || suite == "SelectionRecomputeDeletionTest"
+            || suite == "DeferredDocumentObserverDeliveryTest";
         if (checking) {
             previous = App::Test::currentMainThreadSignalHooks();
         }

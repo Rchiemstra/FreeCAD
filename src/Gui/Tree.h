@@ -458,6 +458,9 @@ protected:
 private:
     const char* treeName;  // for debugging purpose
     Gui::Document* pDocument;
+    // Set for the whole destructor, including child-item teardown. Child
+    // destructors must not touch _ParentMap once member destruction has begun.
+    bool destroying {false};
     std::unordered_map<App::DocumentObject*, DocumentObjectDataPtr> ObjectMap;
     std::unordered_map<App::DocumentObject*, std::set<App::DocumentObject*>> _ParentMap;
     std::vector<App::DocumentObject*> PopulateObjects;

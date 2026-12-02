@@ -4556,6 +4556,9 @@ DocumentItem::DocumentItem(const Gui::Document* doc, QTreeWidgetItem* parent)
 
 DocumentItem::~DocumentItem()
 {
+    // QTreeWidgetItem deletes children only after this object's members,
+    // including _ParentMap, have already been destroyed.
+    destroying = true;
     connectNewObject.disconnect();
     connectDelObject.disconnect();
     connectChgObject.disconnect();
@@ -4567,6 +4570,7 @@ DocumentItem::~DocumentItem()
     connectScrObject.disconnect();
     connectRecomputed.disconnect();
     connectRecomputedObj.disconnect();
+    qDeleteAll(takeChildren());
 }
 
 TreeWidget* DocumentItem::getTree() const
@@ -6345,7 +6349,7 @@ DocumentObjectItem::~DocumentObjectItem()
         myData->rootItem = nullptr;
     }
 
-    if (myOwner && myData->items.empty()) {
+    if (myOwner && !myOwner->destroying && myData->items.empty()) {
         auto it = myOwner->_ParentMap.find(object()->getObject());
         if (it != myOwner->_ParentMap.end() && !it->second.empty()) {
             myOwner->PopulateObjects.push_back(*it->second.begin());
