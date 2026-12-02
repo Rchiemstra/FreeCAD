@@ -12,6 +12,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
@@ -51,24 +52,16 @@ public:
 namespace
 {
 
-// GuiPythonGateTest clears the invocation hooks even when Gui::Application
-// still exists. Own a fallback only in that case; never replace existing hooks
-// or the application-owned service hook. This fixture pumps Qt for worker work.
+// Own a fallback only when invocation hooks are absent. Preserve partial
+// configurations too, including the application-owned service hook.
 class ScopedObserverTestHooks
 {
 public:
     ScopedObserverTestHooks()
     {
         if (!App::MainThreadSignalConfig::hasHooks()) {
+            _previous.emplace();
             App::MainThreadSignalConfig::setHooks(&isMainThread, &invoke);
-            _installed = true;
-        }
-    }
-
-    ~ScopedObserverTestHooks()
-    {
-        if (_installed) {
-            App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
         }
     }
 
@@ -134,12 +127,11 @@ private:
         }
     }
 
-    bool _installed {false};
+    std::optional<App::Test::ScopedMainThreadSignalHooks> _previous;
 };
 
 // Run for every fixture setup, before any document or Python observers exist.
-// This covers both first initialization (production hooks) and repeated runs
-// after GuiPythonGateTest (fallback hooks with Gui::Application already alive).
+// This covers both production hooks and a fallback configuration.
 ::testing::AssertionResult verifyObserverTestDispatch()
 {
     if (QThread::currentThread() != qApp->thread()) {
@@ -506,6 +498,26 @@ protected:
 };
 
 }  // namespace
+
+TEST(MainThreadSignalHookIsolationTest, ObserverFallbackRestoresPartialHooks)
+{
+    App::Test::ScopedMainThreadSignalHooks restore;
+    const App::Test::MainThreadSignalHooks partial {
+        +[] { return false; },
+        nullptr,
+        +[](std::chrono::milliseconds) {}
+    };
+    (void)App::Test::exchangeMainThreadSignalHooks(partial);
+    {
+        ScopedObserverTestHooks fallback;
+        EXPECT_TRUE(App::MainThreadSignalConfig::hasHooks());
+        EXPECT_EQ(App::Test::currentMainThreadSignalHooks().service, partial.service);
+    }
+    const auto restored = App::Test::currentMainThreadSignalHooks();
+    EXPECT_EQ(restored.isMainThread, partial.isMainThread);
+    EXPECT_EQ(restored.invoke, partial.invoke);
+    EXPECT_EQ(restored.service, partial.service);
+}
 
 TEST_F(GuiDocumentObserverPythonTest, DeferredDeliveryHandlesRemoveOtherSelfRemoveAndAdd)
 {

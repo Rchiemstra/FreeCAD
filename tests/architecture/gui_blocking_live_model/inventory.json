@@ -2011,6 +2011,22 @@
       "evidence": "App::GetApplication().closeDocument(docs[i]->getName());"
     },
     {
+      "path": "src/Gui/DocumentSetSnapshot.h",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "const auto current = App::GetApplication().getDocuments();"
+    },
+    {
+      "path": "src/Gui/DocumentSetSnapshot.h",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "const auto documents = App::GetApplication().getDocuments();"
+    },
+    {
       "path": "src/Gui/ExpressionBinding.cpp",
       "occurrence": 1,
       "category": "live-app-dereference",
