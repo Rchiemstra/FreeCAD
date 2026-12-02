@@ -34,7 +34,7 @@ namespace App
 {
 
 std::vector<MeasureHandler> MeasureManager::_mMeasureHandlers;
-std::vector<MeasureType*> MeasureManager::_mMeasureTypes;
+std::vector<std::unique_ptr<MeasureType>> MeasureManager::_mMeasureTypes;
 
 MeasureManager::MeasureManager()
 {
@@ -100,7 +100,7 @@ MeasureManager::getMeasureElementType(const App::MeasureSelectionItem& selection
 
 void MeasureManager::addMeasureType(MeasureType* measureType)
 {
-    _mMeasureTypes.push_back(measureType);
+    _mMeasureTypes.emplace_back(measureType);
 }
 
 void MeasureManager::addMeasureType(std::string id,
@@ -109,9 +109,8 @@ void MeasureManager::addMeasureType(std::string id,
                                     MeasureValidateMethod validatorCb,
                                     MeasurePrioritizeMethod prioritizeCb)
 {
-    MeasureType* mType =
-        new MeasureType {id, label, measureObj, validatorCb, prioritizeCb, false, nullptr};
-    _mMeasureTypes.push_back(mType);
+    addMeasureType(
+        new MeasureType {id, label, measureObj, validatorCb, prioritizeCb, false, nullptr});
 }
 
 void MeasureManager::addMeasureType(const char* id,
@@ -129,7 +128,12 @@ void MeasureManager::addMeasureType(const char* id,
 
 const std::vector<MeasureType*> MeasureManager::getMeasureTypes()
 {
-    return _mMeasureTypes;
+    std::vector<MeasureType*> types;
+    types.reserve(_mMeasureTypes.size());
+    for (const auto& type : _mMeasureTypes) {
+        types.push_back(type.get());
+    }
+    return types;
 }
 
 
