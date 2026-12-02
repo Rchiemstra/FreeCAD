@@ -452,7 +452,12 @@ private:
                             promise->set_value(std::move(*result));
                         }
                         catch (...) {
-                            promise->set_exception(std::current_exception());
+                            // Destroy the unmoved result on this owner thread before
+                            // set_exception wakes a waiter. The transfer threw, so
+                            // *result is still alive inside the optional.
+                            auto transferFailure = std::current_exception();
+                            result.reset();
+                            promise->set_exception(std::move(transferFailure));
                         }
                     }
                 }
