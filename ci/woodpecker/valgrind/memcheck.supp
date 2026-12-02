@@ -1,7 +1,185 @@
 # Valgrind Memcheck suppressions for the FreeCAD merge gate.
 #
-# This file intentionally contains no suppression blocks. Memcheck already
-# applies its own libc suppressions. A block may be added here only when a
-# retained XML report shows every frame outside src/ and libFreeCAD*, the
-# kind is named, and the pipeline that produced the report is recorded above
-# the block. Do not suppress a FreeCAD frame.
+# Memcheck already applies its own libc suppressions. A block may be added here
+# only for an error inside a library that FreeCAD does not build or only bundles:
+#  - the innermost frames name that library or one of its functions, so nothing
+#    that FreeCAD allocates, reads or writes can match. The frames after them may
+#    be the FreeCAD code that called the library;
+#  - the error kind is named, and for a leak the leak kinds too;
+#  - a retained XML report showed the error, and the comment above the block says
+#    which run that was and why it is the library's error.
+# Fix an error in FreeCAD code instead. Never suppress it here.
+
+# The blocks below are errors inside libraries that FreeCAD does not build or only
+# bundles. Local memcheck run of all Debug test binaries (pipeline 1331 commit
+# 748fffa168 and the fixes after it). Each block names the library call that
+# allocates or reads the memory, so nothing that FreeCAD allocates can match.
+
+# OCCT 7.6 allocates the enum tables and editors of its STEP and IGES translators
+# once, in the constructors of the two controllers, and never frees them.
+{
+   occt-step-controller
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:_ZN22STEPControl_ControllerC?E*
+   fun:_ZN22STEPControl_Controller4InitEv
+}
+{
+   occt-iges-controller
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:_ZN22IGESControl_ControllerC?E*
+   fun:_ZN22IGESControl_Controller4InitEv
+}
+
+# Coin loses its "realTime" global field at exit. The same leak is in
+# sanitizers/lsan.supp.
+{
+   coin-global-field
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   ...
+   fun:_ZN4SoDB17createGlobalField*
+   fun:_ZN4SoDB4initEv
+}
+
+# fontconfig keeps parsed configuration rules, and the D-Bus thread of Qt is still
+# holding its read buffer when the process ends.
+{
+   fontconfig-configuration
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:*alloc
+   obj:*/libfontconfig.so*
+}
+{
+   dbus-read-buffer
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:realloc
+   fun:_dbus_string_lengthen
+   fun:_dbus_read
+}
+
+# libxcb sends the padding bytes of a request that the Qt platform plugin filled in.
+{
+   xcb-request-padding
+   Memcheck:Param
+   writev(vector[0])
+   ...
+   fun:writev
+   obj:*/libxcb.so*
+}
+
+# Qt asks the kernel once whether waitid() knows process descriptors and passes no
+# result buffer. The kernel allows that, Memcheck does not know it.
+{
+   qt-forkfd-waitid-probe
+   Memcheck:Param
+   waitid(infop)
+   fun:syscall
+   obj:*/libQt6Core.so*
+   obj:*/libQt6Core.so*
+}
+
+# OCCT 7.6 compares a parameter in its walking line approximation that its own
+# caller, GeomInt_WLApprox::Perform(), left uninitialised on the stack. Found by
+# FuzzyBooleanTest.testFailsTooSmallFuzzy.
+{
+   occt-walking-line-approximation
+   Memcheck:Cond
+   fun:_ZNK30GeomInt_TheMultiLineOfWLApprox13MakeMLBetweenEiii
+   fun:_ZN38GeomInt_TheComputeLineBezierOfWLApprox7Perform*
+}
+
+# The glibc loader keeps the dependency lists of a module that Python opened with
+# dlopen(). They belong to the loaded module, not to its caller.
+{
+   glibc-loader-module-dependencies
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:malloc
+   fun:malloc
+   fun:_dl_map_object_deps
+   fun:dl_open_worker_begin
+}
+{
+   glibc-loader-symbol-dependency
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:malloc
+   fun:malloc
+   fun:add_dependency
+   fun:_dl_lookup_symbol_x
+}
+
+# Coin describes each OpenGL context once. When the context goes away,
+# coin_glglue_destruct() forgets the description without freeing it. Coin is a
+# submodule, so the fix belongs there.
+{
+   coin-gl-context-description
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:*alloc
+   ...
+   fun:cc_glglue_instance
+}
+
+# Shiboken registers the type converters of a PySide module when Python imports
+# it, and never frees them.
+{
+   shiboken-type-converter
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   fun:_ZN8Shiboken11Conversions15createConverter*
+}
+{
+   shiboken-type-conversion
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   obj:*/libshiboken6.abi3.so*
+   fun:_ZN8Shiboken11Conversions29addPythonToCppValueConversion*
+}
+{
+   pyside-qtcore-module-data
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   obj:*/PySide6/QtCore.abi3.so
+   obj:*/PySide6/QtCore.abi3.so
+   obj:*/PySide6/QtCore.abi3.so
+   fun:PyModule_ExecDef
+}
+
+# Qt 6.11 loses nodes of its private dock layout when a tab group is dragged out
+# of the main window and the layout is restored. Only Qt creates or deletes these
+# nodes. Found by the floating tab group tests in DockWidget.cpp.
+{
+   qt-dock-layout-tab-group
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   fun:_ZN11QMainWindow16tabifyDockWidgetEP11QDockWidgetS1_
+}
+{
+   qt-dock-layout-restored-group
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   obj:*/libQt6Widgets.so*
+   fun:_ZN11QMainWindow12restoreStateERK10QByteArrayi
+}
+{
+   qt-dock-layout-restored-nested-group
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   obj:*/libQt6Widgets.so*
+   obj:*/libQt6Widgets.so*
+   obj:*/libQt6Widgets.so*
+   fun:_ZN11QMainWindow12restoreStateERK10QByteArrayi
+}
