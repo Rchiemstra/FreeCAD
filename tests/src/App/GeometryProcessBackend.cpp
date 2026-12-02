@@ -48,7 +48,8 @@ public:
     static void start(GeometryJobManager& manager,
                       const std::filesystem::path& executable,
                       const std::filesystem::path& root,
-                      const std::chrono::milliseconds startupHeartbeat = 5s,
+                      const std::chrono::milliseconds startupHeartbeat
+                      = GeometryProcessBackendOptions {}.startupHeartbeatTimeout,
                       const std::chrono::milliseconds heartbeat = 2s)
     {
         GeometryProcessBackendOptions options;
