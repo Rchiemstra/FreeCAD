@@ -117,6 +117,34 @@ class ValgrindReportTests(unittest.TestCase):
         for token in self.mod.REQUIRED_HELGRIND_TOKENS:
             self.assertIn(token, text)
 
+    def test_gtest_results_beside_the_reports_are_not_valgrind_reports(self):
+        # Pipeline 1331: run-one writes <name>.gtest.xml next to <name>.<pid>.xml,
+        # and a clean Helgrind run failed as "not a Valgrind XML report".
+        gtest = "<?xml version='1.0'?><testsuites tests='1' failures='0'/>"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "App_tests_run.328.xml").write_text(report("", tool="helgrind"), encoding="utf-8")
+            (root / "App_tests_run.gtest.xml").write_text(gtest, encoding="utf-8")
+            (root / "App_tests_run_extra.7.xml").write_text(report("Race", tool="helgrind"), encoding="utf-8")
+            expect = root / "expect.txt"
+            expect.write_text("App_tests_run\n", encoding="utf-8")
+            self.assertEqual(self.mod.main([
+                "inventory", "--tool", "helgrind", "--reports", str(root), "--expect", str(expect),
+            ]), 0)
+            # The gtest file must not hide a defect in a numbered report either.
+            (root / "App_tests_run.329.xml").write_text(report("Race", tool="helgrind"), encoding="utf-8")
+            self.assertEqual(self.mod.main([
+                "inventory", "--tool", "helgrind", "--reports", str(root), "--expect", str(expect),
+            ]), 1)
+            names = [path.name for path in self.mod._valgrind_reports(root)]
+            self.assertEqual(names, ["App_tests_run.328.xml", "App_tests_run.329.xml", "App_tests_run_extra.7.xml"])
+            (root / "App_tests_run.gtest.xml").unlink()
+            (root / "App_tests_run.329.xml").unlink()
+            (root / "App_tests_run.xml").write_text(report("LockOrder", tool="helgrind"), encoding="utf-8")
+            self.assertEqual(self.mod.main([
+                "inventory", "--tool", "helgrind", "--reports", str(root), "--expect", str(expect),
+            ]), 1)
+
     def test_summarize_prints_the_first_frames_of_a_finished_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import re
 import sys
 import xml.etree.ElementTree as ET
 
@@ -161,21 +162,26 @@ def load_helgrind_targets(path: Path) -> list[tuple[str, str, str]]:
     return rows
 
 
-def _report_paths(reports: Path, name: str) -> list[Path]:
-    direct = reports / f"{name}.xml"
-    numbered = sorted(reports.glob(f"{name}.*.xml"))
-    paths = []
-    if direct.is_file():
-        paths.append(direct)
-    paths.extend(path for path in numbered if path not in paths)
-    return paths
+# Valgrind writes <name>.xml, or <name>.<pid>.xml through --xml-file=...%p.
+# Other XML shares the directory: run-one keeps each binary's gtest results in
+# <name>.gtest.xml, which pipeline 1331 read as a broken Valgrind report.
+_REPORT_NAME = re.compile(r"(?P<name>[^.]+)(?P<pid>\.[0-9]+)?\.xml")
+
+
+def _valgrind_reports(reports: Path, name: str | None = None) -> list[Path]:
+    found = []
+    for path in reports.glob("*.xml"):
+        match = _REPORT_NAME.fullmatch(path.name)
+        if match and path.is_file() and name in (None, match["name"]):
+            found.append((match["name"], match["pid"] is not None, path.name, path))
+    return [path for *_, path in sorted(found)]
 
 
 def check_inventory(tool: str, reports: Path, expected: list[str]) -> int:
     failures = 0
     reachable_lines = []
     for name in expected:
-        paths = _report_paths(reports, name)
+        paths = _valgrind_reports(reports, name)
         if not paths:
             print(f"FATAL: missing report {reports / (name + '.xml')}", file=sys.stderr)
             failures += 1
@@ -243,9 +249,9 @@ def summarize_reports(reports: Path, name: str | None, limit: int) -> int:
     directory is removed. This summary is what remains in the CI log.
     """
     if name:
-        paths = _report_paths(reports, name)
+        paths = _valgrind_reports(reports, name)
     else:
-        paths = sorted(path for path in reports.glob("*.xml") if path.is_file())
+        paths = _valgrind_reports(reports)
     printed = 0
     for path in paths:
         try:
