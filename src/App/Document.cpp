@@ -8112,49 +8112,52 @@ void Document::finalizeCollaborationRecomputeTeardown()
 
     std::vector<AdmittedForeignDocument> admittedForeign;
     admittedForeign.reserve(candidateIds.size());
-    for (const DocumentInstanceId candidateId : candidateIds) {
+    const auto tryAdmitForeign = [&](const DocumentInstanceId candidateId,
+                                     const bool requirePendingRemoval) -> bool {
         if (candidateId == 0 || candidateId == selfInstanceId) {
-            continue;
+            return false;
         }
         auto gate = application.collaborationLifetimeGate(candidateId);
         if (!gate) {
-            continue;
+            return false;
         }
         auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
         if (!*pin) {
-            continue;
+            return false;
         }
         Document* const foreign = pin->document();
         if (!foreign || foreign == this) {
-            continue;
+            return false;
+        }
+        if (requirePendingRemoval
+            && !foreign->d->pendingRemoveQueued.load(std::memory_order_acquire)) {
+            return false;
         }
 
         // Synchronize with Application::closeDocument() and active commits
         // without blocking so overlapping commits cannot AB-BA deadlock.
         std::unique_lock commitLock(foreign->collaborationCommitMutex(), std::try_to_lock);
         if (!commitLock.owns_lock()) {
-            continue;
+            return false;
         }
         const auto foreignIdentity = application.collaborationRegistry().identity(*foreign);
         if (!foreignIdentity || foreignIdentity->instanceId != candidateId
             || foreignIdentity->state != DocumentLifecycleState::Live) {
-            continue;
+            return false;
         }
         if (const auto* foreignLane = foreign->executionLane()) {
             if (foreignLane->isClosingOrShuttingDown() || foreignLane->hasActiveOwnerWork()) {
-                continue;
+                return false;
             }
         }
-        if (foreign->testStatus(Document::Recomputing)
-            || foreign->testStatus(Document::Restoring)
+        if (foreign->testStatus(Document::Recomputing) || foreign->testStatus(Document::Restoring)
             || foreign->recomputeCoordinator().hasPendingWork()
             || foreign->collaborationNotificationsReplaying()
             || foreign->collaborationLifecycleMutationBlocked()
-            || !foreign->d->pendingRemoveQueued.load(std::memory_order_acquire)
-            || foreign->d->collaborationRecomputeTeardownDepth.load(
-                   std::memory_order_acquire)
-                != 0) {
-            continue;
+            || (requirePendingRemoval
+                && !foreign->d->pendingRemoveQueued.load(std::memory_order_acquire))
+            || foreign->d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0) {
+            return false;
         }
 
         AdmittedForeignDocument entry;
@@ -8168,6 +8171,32 @@ void Document::finalizeCollaborationRecomputeTeardown()
                   "recompute teardown readiness depth overflow");
         entry.teardownDepthActive = true;
         admittedForeign.push_back(std::move(entry));
+        return true;
+    };
+
+    // Pass 1: admit idle foreign documents that actually have queued pending
+    // removals.  Ordinary recomputes (where no foreign document has pending
+    // removals) short-circuit here without elevating teardown or notification
+    // depths on unrelated idle documents.
+    std::vector<DocumentInstanceId> remainingCandidateIds;
+    remainingCandidateIds.reserve(candidateIds.size());
+    for (const DocumentInstanceId candidateId : candidateIds) {
+        if (candidateId == 0 || candidateId == selfInstanceId) {
+            continue;
+        }
+        if (!tryAdmitForeign(candidateId, /*requirePendingRemoval=*/true)) {
+            remainingCandidateIds.push_back(candidateId);
+        }
+    }
+
+    // Pass 2: when this teardown is actively draining foreign pending removals,
+    // also pin and protect remaining idle live peer documents across the
+    // cross-document deletion and BecameStable notification pass so foreign
+    // deletion/stable observers cannot mutate, commit, or close them mid-pass.
+    if (!admittedForeign.empty()) {
+        for (const DocumentInstanceId candidateId : remainingCandidateIds) {
+            static_cast<void>(tryAdmitForeign(candidateId, /*requirePendingRemoval=*/false));
+        }
     }
 
     const auto runOnForeignOwner =
