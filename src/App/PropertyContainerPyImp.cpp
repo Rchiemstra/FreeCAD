@@ -240,11 +240,37 @@ PyObject* PropertyContainerPy::getTypeIdOfProperty(PyObject* args)
 PyObject* PropertyContainerPy::setEditorMode(PyObject* args)
 {
     char* name {};
-    short type {};
-    if (PyArg_ParseTuple(args, "sh", &name, &type)) {
-        Document::PropertyMutationFrameGuard frameGuard(
-            getPropertyContainerPtr()->propertyMutationGuardDocument()
-        );
+    PyObject* value {};
+    if (!PyArg_ParseTuple(args, "sO", &name, &value)) {
+        PyErr_Clear();
+        PyErr_SetString(PyExc_TypeError,
+                        "First argument must be str, second can be int, list or tuple");
+        return nullptr;
+    }
+
+    // "sh" used to convert the mode inside PyArg_ParseTuple, so __index__ ran
+    // before any close guard and could destroy this container. Parse the value
+    // only after the owning document is pinned. List elements are real strings:
+    // Py::String does not call __str__.
+    Document::PropertyMutationFrameGuard frameGuard(
+        getPropertyContainerPtr()->propertyMutationGuardDocument()
+    );
+
+    short type = 0;
+    PyObject* packed = PyTuple_Pack(1, value);
+    if (!packed) {
+        return nullptr;
+    }
+    std::unique_ptr<PyObject, decltype(&Py_DecRef)> packedOwner(packed, &Py_DecRef);
+    const bool applyShort = PyArg_ParseTuple(packedOwner.get(), "h", &type) != 0;
+    if (!applyShort) {
+        // Overflow and type mismatches used to be cleared and retried as a
+        // sequence. Keep that, including a conversion hook that raises.
+        PyErr_Clear();
+    }
+    packedOwner.reset();
+
+    if (applyShort) {
         App::Property* prop = getPropertyContainerPtr()->getPropertyByName(name);
         if (!prop) {
             PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", name);
@@ -259,37 +285,30 @@ PyObject* PropertyContainerPy::setEditorMode(PyObject* args)
         Py_Return;
     }
 
-    PyErr_Clear();
-    PyObject* iter {};
-    if (PyArg_ParseTuple(args, "sO", &name, &iter)) {
-        if (PyTuple_Check(iter) || PyList_Check(iter)) {
-            Py::Sequence seq(iter);
-            Document::PropertyMutationFrameGuard frameGuard(
-                getPropertyContainerPtr()->propertyMutationGuardDocument()
-            );
-            App::Property* prop = getPropertyContainerPtr()->getPropertyByName(name);
-            if (!prop) {
-                PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", name);
-                return nullptr;
-            }
-
-            // reset all bits first
-            std::bitset<32> status(prop->getStatus());
-            status.reset(Property::ReadOnly);
-            status.reset(Property::Hidden);
-            for (Py::Sequence::iterator it = seq.begin(); it != seq.end(); ++it) {
-                std::string str = static_cast<std::string>(Py::String(*it));
-                if (str == "ReadOnly") {
-                    status.set(Property::ReadOnly);
-                }
-                else if (str == "Hidden") {
-                    status.set(Property::Hidden);
-                }
-            }
-            prop->setStatusValue(status.to_ulong());
-
-            Py_Return;
+    if (PyTuple_Check(value) || PyList_Check(value)) {
+        Py::Sequence seq(value);
+        App::Property* prop = getPropertyContainerPtr()->getPropertyByName(name);
+        if (!prop) {
+            PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", name);
+            return nullptr;
         }
+
+        // reset all bits first
+        std::bitset<32> status(prop->getStatus());
+        status.reset(Property::ReadOnly);
+        status.reset(Property::Hidden);
+        for (Py::Sequence::iterator it = seq.begin(); it != seq.end(); ++it) {
+            std::string str = static_cast<std::string>(Py::String(*it));
+            if (str == "ReadOnly") {
+                status.set(Property::ReadOnly);
+            }
+            else if (str == "Hidden") {
+                status.set(Property::Hidden);
+            }
+        }
+        prop->setStatusValue(status.to_ulong());
+
+        Py_Return;
     }
 
     PyErr_SetString(PyExc_TypeError,

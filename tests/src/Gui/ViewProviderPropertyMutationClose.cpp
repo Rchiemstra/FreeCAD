@@ -271,6 +271,38 @@ TEST_F(ViewProviderPropertyMutationCloseGuard, EditorModeAndStatusConversionCann
     expectDocumentSurvivedThenClose();
 }
 
+// setEditorMode(name, int) parses the mode with the "h" converter before any
+// PropertyMutationFrameGuard. __index__/__int__ therefore used to run while
+// closeDocument could still destroy the view provider under the setter.
+// The list form only accepts real strings (Py::String does not call __str__).
+TEST_F(ViewProviderPropertyMutationCloseGuard, EditorModeIntegerConversionCannotCloseDocument)
+{
+    const std::string script = preamble()
+        + "vp.addProperty('App::PropertyString', 'Note')\n"
+          "class ClosingMode:\n"
+          "    def __index__(self):\n"
+          "        attempt_close('editor-index')\n"
+          "        return 2\n"
+          "    def __int__(self):\n"
+          "        attempt_close('editor-int')\n"
+          "        return 2\n"
+          "vp.setEditorMode('Note', ClosingMode())\n"
+          "assert not events['succeeded'], f'reentrant close during setEditorMode int conversion "
+          "succeeded: {events}'\n"
+          "tags = [tag for tag, _ in events['errors']]\n"
+          "assert 'editor-index' in tags or 'editor-int' in tags, f'missing setEditorMode int "
+          "refusal: {events}'\n"
+          "assert 'Hidden' in vp.getEditorMode('Note')\n"
+          "assert 'ReadOnly' not in vp.getEditorMode('Note')\n"
+          "vp.setEditorMode('Note', 1)\n"
+          "assert 'ReadOnly' in vp.getEditorMode('Note')\n"
+          "assert 'Hidden' not in vp.getEditorMode('Note')\n"
+          "vp.setEditorMode('Note', 0)\n"
+          "assert vp.getEditorMode('Note') == []\n";
+    runPython(script);
+    expectDocumentSurvivedThenClose();
+}
+
 TEST_F(ViewProviderPropertyMutationCloseGuard, PythonObjectRestoreHookCannotCloseDocument)
 {
     const std::string setup = preamble()
