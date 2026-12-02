@@ -36,6 +36,7 @@
 
 #include <list>
 #include <climits>
+#include <type_traits>
 
 using namespace std;
 
@@ -1064,15 +1065,23 @@ int SMDS_UnstructuredGrid::getOrderedNodesOfFace(int vtkVolId, int& dim, std::ve
 
 void SMDS_UnstructuredGrid::BuildLinks()
 {
+  // VTK 9 keeps Links in a vtkSmartPointer, which takes and drops its own reference.
+  // In older versions it is a raw pointer that owns the reference returned by New().
+  constexpr bool linksIsRawPointer = std::is_pointer<decltype(this->Links)>::value;
+
   // Remove the old links if they are already built
-  if (this->Links)
+  if (linksIsRawPointer && this->Links)
     {
     this->Links->UnRegister(this);
     }
 
-  this->Links = SMDS_CellLinks::New();
+  SMDS_CellLinks* newLinks = SMDS_CellLinks::New();
+  this->Links = newLinks;
+  if (!linksIsRawPointer)
+    {
+    newLinks->Delete();
+    }
   GetLinks()->Allocate(this->GetNumberOfPoints());
-  GetLinks()->Register(this);
 #if VTK_VERSION_NUMBER < VTK_VERSION_CHECK(9, 2, 20221112)
   GetLinks()->BuildLinks(this);
 #else
@@ -1080,7 +1089,6 @@ void SMDS_UnstructuredGrid::BuildLinks()
   std::cout << this->GetNumberOfPoints() << std::endl;
   GetLinks()->BuildLinks();
 #endif
-  GetLinks()->Delete();
 }
 
 /*! Create a volume (prism or hexahedron) by duplication of a face.
