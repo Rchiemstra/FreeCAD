@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Which pull request events start the Linux Woodpecker pipeline.
+"""Which pull request events start the Linux Woodpecker pipeline, and where.
 
 python3 -m pytest -q tests/architecture/test_ci_pr_triggers.py
 
 Draft pull requests start no pipeline. Marking a pull request "Ready for
 review" arrives as a pull_request_metadata event and runs the full pipeline on
 the same head, so every step that runs for pull_request must run for it too.
+
+Pull requests from cez/* branches (the Cezar workflow) skip ci.yml and run
+ci-dell.yml, a generated copy that only the Dell B6G9WM3 agent takes.
 """
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 import yaml
@@ -16,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PR_TARGETS = ["FreeCAD-start", "fix/*", "chore/*", "integrate/*"]
 NOT_DRAFT = 'CI_COMMIT_PULL_REQUEST_DRAFT != "true"'
 READY_FOR_REVIEW = 'CI_PIPELINE_EVENT_REASON == "ready_for_review"'
+CEZ = 'CI_COMMIT_SOURCE_BRANCH startsWith "cez/"'
+NOT_CEZ = f"!({CEZ})"
 
 
 def events(entry):
@@ -23,27 +30,55 @@ def events(entry):
     return [event] if isinstance(event, str) else list(event)
 
 
+def load(name):
+    return yaml.safe_load((ROOT / ".woodpecker" / name).read_text())
+
+
 class LinuxPipelineTriggers(unittest.TestCase):
     def setUp(self):
-        self.workflow = yaml.safe_load((ROOT / ".woodpecker/ci.yml").read_text())
+        self.workflows = {name: load(name) for name in ("ci.yml", "ci-dell.yml")}
 
     def test_drafts_are_skipped_and_ready_for_review_runs(self):
-        self.assertEqual(self.workflow["when"], [
+        self.assertEqual(self.workflows["ci.yml"]["when"], [
             {"event": ["manual", "tag"]},
-            {"event": "pull_request", "branch": PR_TARGETS, "evaluate": NOT_DRAFT},
+            {"event": "pull_request", "branch": PR_TARGETS,
+             "evaluate": f"{NOT_DRAFT} && {NOT_CEZ}"},
             {"event": "pull_request_metadata", "branch": PR_TARGETS,
-             "evaluate": READY_FOR_REVIEW},
+             "evaluate": f"{READY_FOR_REVIEW} && {NOT_CEZ}"},
         ])
 
+    def test_cez_pull_requests_run_only_on_the_dell(self):
+        dell = self.workflows["ci-dell.yml"]
+        self.assertEqual(dell["when"], [
+            {"event": "pull_request", "branch": PR_TARGETS,
+             "evaluate": f"{NOT_DRAFT} && {CEZ}"},
+            {"event": "pull_request_metadata", "branch": PR_TARGETS,
+             "evaluate": f"{READY_FOR_REVIEW} && {CEZ}"},
+        ])
+        self.assertEqual(dell["labels"], {"backend": "docker", "host": "b6g9wm3"})
+        self.assertEqual(self.workflows["ci.yml"]["labels"], {"backend": "docker"})
+
+    def test_dell_workflow_is_generated_from_ci(self):
+        result = subprocess.run([sys.executable, "ci/woodpecker/gen-ci-dell.py", "--check"],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ci, dell = self.workflows["ci.yml"], self.workflows["ci-dell.yml"]
+        for key in set(ci) | set(dell):
+            if key not in ("when", "labels"):
+                self.assertEqual(ci.get(key), dell.get(key), key)
+
     def test_main_is_not_a_pull_request_target(self):
-        for entry in self.workflow["when"]:
-            self.assertNotIn("main", entry.get("branch", []))
+        for name, workflow in self.workflows.items():
+            for entry in workflow["when"]:
+                self.assertNotIn("main", entry.get("branch", []), name)
 
     def test_ready_for_review_runs_every_pull_request_step(self):
-        for step in self.workflow["steps"]:
-            for entry in step.get("when", []):
-                if "pull_request" in events(entry):
-                    self.assertIn("pull_request_metadata", events(entry), step["name"])
+        for name, workflow in self.workflows.items():
+            for step in workflow["steps"]:
+                for entry in step.get("when", []):
+                    if "pull_request" in events(entry):
+                        self.assertIn("pull_request_metadata", events(entry),
+                                      f"{name}: {step['name']}")
 
 
 if __name__ == "__main__":
