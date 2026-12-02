@@ -1,3 +1,23 @@
 # UBSan suppressions.
-# Intentionally empty: FreeCAD frames are not waived. A new undefined-behavior
-# report fails the ASan+UBSan gate with halt_on_error=1.
+# FreeCAD frames are not waived. A new undefined-behavior report fails the UBSan
+# gate with halt_on_error=1. Each entry below names one check in third-party code.
+
+# Coin documents that any SoPath may be cast to SoFullPath, which adds functions
+# but no data (see src/Gui/SoFullPathHelper.h). The entry matches only objects
+# whose real class is SoPath itself.
+vptr_check:^6SoPath$
+
+# OndselSolver is a submodule. ASMTMarker::rpmp() and aApm() cast the owner to
+# ASMTPart although it can be an ASMTAssembly. They only read principalMassMarker,
+# which the common base ASMTSpatialContainer declares. Remove this entry when the
+# submodule casts to ASMTSpatialContainer.
+vptr:OndselSolver/ASMTMarker.cpp
+
+# OndselSolver again: two std::static_pointer_cast calls name the wrong class.
+# DispCompIeqctJeqcO::initializeGlobally() casts a plain EndFrameqc to EndFrameqct
+# and then calls only ppriOeOpEpE() of the base class EndFrameqc.
+# Product::expandUntil() keeps the Product that Symbolic::times() returns in a Sum
+# pointer and only uses it as a Symbolic. The entries match the cast itself. Using a
+# member of the wrong class after the cast is still reported.
+vptr:static_pointer_cast<MbD::EndFrameqct
+vptr:static_pointer_cast<MbD::Sum
