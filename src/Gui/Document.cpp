@@ -1385,7 +1385,9 @@ void Document::slotUndoDocument(const App::Document& doc)
     }
 
     signalUndoDocument(*this);
-    getMainWindow()->updateActions();
+    if (auto* window = getMainWindow()) {
+        window->updateActions();
+    }
 }
 
 void Document::slotRedoDocument(const App::Document& doc)
@@ -1395,7 +1397,9 @@ void Document::slotRedoDocument(const App::Document& doc)
     }
 
     signalRedoDocument(*this);
-    getMainWindow()->updateActions();
+    if (auto* window = getMainWindow()) {
+        window->updateActions();
+    }
 }
 
 void Document::slotRecomputed(const App::Document& doc)
