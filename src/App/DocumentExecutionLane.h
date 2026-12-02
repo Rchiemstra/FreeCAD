@@ -145,6 +145,11 @@ public:
     [[nodiscard]] bool isOwnerThread() const noexcept;
     [[nodiscard]] bool isIdle() const noexcept;
     /**
+     * True when the lane has any active or queued owner-thread work (an active
+     * command, an in-flight or queued owner dispatch, or recovery snapshot IO).
+     */
+    [[nodiscard]] bool hasActiveOwnerWork() const noexcept;
+    /**
      * Marks non-command owner-thread work (recovery snapshot IO) that must
      * reject conflicting trySubmit admissions while in flight.
      */

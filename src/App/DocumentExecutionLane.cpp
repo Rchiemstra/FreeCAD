@@ -417,6 +417,15 @@ bool DocumentExecutionLane::isIdle() const noexcept
     return !_active;
 }
 
+bool DocumentExecutionLane::hasActiveOwnerWork() const noexcept
+{
+    if (_recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)) {
+        return true;
+    }
+    std::lock_guard lock(_mutex);
+    return _active.has_value() || _activeDispatchCount > 0 || !_dispatchQueue.empty();
+}
+
 void DocumentExecutionLane::beginRecoverySnapshotOwnerWork() noexcept
 {
     _recoverySnapshotOwnerWorkInFlight.store(true, std::memory_order_release);

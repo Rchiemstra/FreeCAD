@@ -2053,8 +2053,8 @@ TEST_F(RecomputeTeardownLifetimeTest,
             docA->removeObject(pendingA);
             pendingA->setStatus(ObjectStatus::PendingRecompute, false);
         });
-    ::fastsignals::scoped_connection aRecomputedConn =
-        docA->signalRecomputed.connect([pauseGate](const Document&, const std::vector<DocumentObject*>&) {
+    ::fastsignals::scoped_connection aRecomputedConn = docA->signalRecomputed.connect(
+        [pauseGate](const Document&, const std::vector<DocumentObject*>&) {
             std::unique_lock<std::mutex> lock(pauseGate->mutex);
             pauseGate->entered = true;
             pauseGate->changed.notify_all();
@@ -2115,13 +2115,15 @@ TEST_F(RecomputeTeardownLifetimeTest,
 
     {
         std::unique_lock<std::mutex> lock(pauseGate->mutex);
-        ASSERT_TRUE(pauseGate->changed.wait_for(lock, kTimeout, [&] { return pauseGate->entered; }));
+        ASSERT_TRUE(
+            pauseGate->changed.wait_for(lock, kTimeout, [&] { return pauseGate->entered; }));
     }
 
     ASSERT_TRUE(queuedPendingOnRecomputedObject.load(std::memory_order_acquire));
     ASSERT_FALSE(docA->recomputeCoordinator().hasPendingWork());
     ASSERT_TRUE(docA->getMutationReadiness().pendingRemoval);
     ASSERT_TRUE(docA->executionLane()->isIdle());
+    ASSERT_TRUE(docA->executionLane()->hasActiveOwnerWork());
 
     // Run docB's recompute teardown completely while docA is paused inside
     // signalRecomputed (with dispatchToOwner active and pending removals queued).
@@ -2199,6 +2201,8 @@ TEST_F(RecomputeTeardownLifetimeTest,
     EXPECT_EQ(bStableThread, docB->executionLane()->ownerThreadId());
     EXPECT_TRUE(docA->getMutationReadiness().ready);
     EXPECT_TRUE(docB->getMutationReadiness().ready);
+    EXPECT_FALSE(docA->executionLane()->hasActiveOwnerWork());
+    EXPECT_FALSE(docB->executionLane()->hasActiveOwnerWork());
 
     static_cast<void>(aRecomputedObjectConn);
     static_cast<void>(aRecomputedConn);
@@ -2212,21 +2216,30 @@ TEST_F(RecomputeTeardownLifetimeTest,
 {
     auto* docA = createDocument("TeardownStableDropA");
     auto* docB = createDocument("TeardownStableDropB");
+    auto* docC = createDocument("TeardownStableDropC");
     ASSERT_NE(docA, nullptr);
     ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docC, nullptr);
     ASSERT_NE(docA->executionLane(), nullptr);
     ASSERT_NE(docB->executionLane(), nullptr);
+    ASSERT_NE(docC->executionLane(), nullptr);
 
     auto* featureA = docA->addObject<FeatureTest>("FeatureA");
     auto* pendingB = docB->addObject<FeatureTest>("PendingB");
+    auto* pendingC = docC->addObject<FeatureTest>("PendingC");
     ASSERT_NE(featureA, nullptr);
     ASSERT_NE(pendingB, nullptr);
+    ASSERT_NE(pendingC, nullptr);
     ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
     ASSERT_EQ(docB->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    ASSERT_EQ(docC->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
     featureA->touch();
     pendingB->setStatus(ObjectStatus::PendingRecompute, true);
     docB->removeObject(pendingB);
     pendingB->setStatus(ObjectStatus::PendingRecompute, false);
+    pendingC->setStatus(ObjectStatus::PendingRecompute, true);
+    docC->removeObject(pendingC);
+    pendingC->setStatus(ObjectStatus::PendingRecompute, false);
 
     struct PauseGate
     {
@@ -2237,13 +2250,14 @@ TEST_F(RecomputeTeardownLifetimeTest,
         bool timedOut {false};
     };
     auto pauseA = std::make_shared<PauseGate>();
-    auto pauseB = std::make_shared<PauseGate>();
+    auto pauseC = std::make_shared<PauseGate>();
 
     std::atomic<int> aStableCalls {0};
     std::atomic<int> bStableCalls {0};
+    std::atomic<int> cStableCalls {0};
 
-    ::fastsignals::scoped_connection aRecomputedConn =
-        docA->signalRecomputed.connect([pauseA](const Document&, const std::vector<DocumentObject*>&) {
+    ::fastsignals::scoped_connection aRecomputedConn = docA->signalRecomputed.connect(
+        [pauseA](const Document&, const std::vector<DocumentObject*>&) {
             std::unique_lock<std::mutex> lock(pauseA->mutex);
             pauseA->entered = true;
             pauseA->changed.notify_all();
@@ -2251,19 +2265,21 @@ TEST_F(RecomputeTeardownLifetimeTest,
                 pauseA->timedOut = true;
             }
         });
-    ::fastsignals::scoped_connection bDeletedConn =
-        docB->signalDeletedObject.connect([pauseB](const DocumentObject&) {
-            std::unique_lock<std::mutex> lock(pauseB->mutex);
-            pauseB->entered = true;
-            pauseB->changed.notify_all();
-            if (!pauseB->changed.wait_for(lock, kTimeout, [&] { return pauseB->release; })) {
-                pauseB->timedOut = true;
+    ::fastsignals::scoped_connection cDeletedConn =
+        docC->signalDeletedObject.connect([pauseC](const DocumentObject&) {
+            std::unique_lock<std::mutex> lock(pauseC->mutex);
+            pauseC->entered = true;
+            pauseC->changed.notify_all();
+            if (!pauseC->changed.wait_for(lock, kTimeout, [&] { return pauseC->release; })) {
+                pauseC->timedOut = true;
             }
         });
     ::fastsignals::scoped_connection aStableConn = docA->signalBecameStable.connect(
         [&](const Document&) { aStableCalls.fetch_add(1, std::memory_order_release); });
     ::fastsignals::scoped_connection bStableConn = docB->signalBecameStable.connect(
         [&](const Document&) { bStableCalls.fetch_add(1, std::memory_order_release); });
+    ::fastsignals::scoped_connection cStableConn = docC->signalBecameStable.connect(
+        [&](const Document&) { cStableCalls.fetch_add(1, std::memory_order_release); });
 
     std::string errorA;
     std::thread threadA([&] {
@@ -2277,7 +2293,7 @@ TEST_F(RecomputeTeardownLifetimeTest,
     struct ReleaseGuard
     {
         std::shared_ptr<PauseGate> gateA;
-        std::shared_ptr<PauseGate> gateB;
+        std::shared_ptr<PauseGate> gateC;
         std::thread& workerA;
         ~ReleaseGuard()
         {
@@ -2287,30 +2303,34 @@ TEST_F(RecomputeTeardownLifetimeTest,
             }
             gateA->changed.notify_all();
             {
-                std::lock_guard<std::mutex> lock(gateB->mutex);
-                gateB->release = true;
+                std::lock_guard<std::mutex> lock(gateC->mutex);
+                gateC->release = true;
             }
-            gateB->changed.notify_all();
+            gateC->changed.notify_all();
             if (workerA.joinable()) {
                 workerA.join();
             }
         }
-    } guard {pauseA, pauseB, threadA};
+    } guard {pauseA, pauseC, threadA};
 
     {
         std::unique_lock<std::mutex> lock(pauseA->mutex);
         ASSERT_TRUE(pauseA->changed.wait_for(lock, kTimeout, [&] { return pauseA->entered; }));
     }
     ASSERT_FALSE(docA->recomputeCoordinator().hasPendingWork());
+    ASSERT_TRUE(docA->executionLane()->isIdle());
+    ASSERT_TRUE(docA->executionLane()->hasActiveOwnerWork());
 
     // Start docB's recompute teardown while docA is paused in signalRecomputed,
-    // and hold docB inside its teardown while docA resumes and finishes.
+    // and hold docB inside its foreign-drain phase (after docB's foreign
+    // admission loop has inspected docA and admitted docC) while docA resumes.
     auto commandB = submitLaneRecompute(*docB, "peer-teardown-holds-depth");
     CommandDrain drainB {commandB};
     {
-        std::unique_lock<std::mutex> lock(pauseB->mutex);
-        ASSERT_TRUE(pauseB->changed.wait_for(lock, kTimeout, [&] { return pauseB->entered; }));
+        std::unique_lock<std::mutex> lock(pauseC->mutex);
+        ASSERT_TRUE(pauseC->changed.wait_for(lock, kTimeout, [&] { return pauseC->entered; }));
     }
+    EXPECT_FALSE(docA->getMutationReadiness().recomputing);
 
     {
         std::lock_guard<std::mutex> lock(pauseA->mutex);
@@ -2323,29 +2343,33 @@ TEST_F(RecomputeTeardownLifetimeTest,
     const bool docAReadyAfterReturn = docA->getMutationReadiness().ready;
 
     {
-        std::lock_guard<std::mutex> lock(pauseB->mutex);
-        pauseB->release = true;
+        std::lock_guard<std::mutex> lock(pauseC->mutex);
+        pauseC->release = true;
     }
-    pauseB->changed.notify_all();
+    pauseC->changed.notify_all();
     const auto snapshotB = waitForLaneCommand(commandB);
     static_cast<void>(drainB);
     static_cast<void>(guard);
 
     EXPECT_TRUE(errorA.empty()) << errorA;
     EXPECT_FALSE(pauseA->timedOut);
-    EXPECT_FALSE(pauseB->timedOut);
+    EXPECT_FALSE(pauseC->timedOut);
     EXPECT_EQ(snapshotB.state, DocumentCommandState::Completed) << snapshotB.diagnostic;
     EXPECT_EQ(stableCallsAfterAReturned, 1);
     EXPECT_TRUE(docAReadyAfterReturn);
     EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
     EXPECT_EQ(bStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(cStableCalls.load(std::memory_order_acquire), 1);
     EXPECT_EQ(docB->getObject("PendingB"), nullptr);
+    EXPECT_EQ(docC->getObject("PendingC"), nullptr);
     EXPECT_TRUE(docB->getMutationReadiness().ready);
+    EXPECT_TRUE(docC->getMutationReadiness().ready);
 
     static_cast<void>(aRecomputedConn);
-    static_cast<void>(bDeletedConn);
+    static_cast<void>(cDeletedConn);
     static_cast<void>(aStableConn);
     static_cast<void>(bStableConn);
+    static_cast<void>(cStableConn);
 }
 
 TEST_F(RecomputeTeardownLifetimeTest,
@@ -2378,9 +2402,6 @@ TEST_F(RecomputeTeardownLifetimeTest,
     pendingA->setStatus(ObjectStatus::PendingRecompute, true);
     docA->removeObject(pendingA);
     pendingA->setStatus(ObjectStatus::PendingRecompute, false);
-    pendingForeign->setStatus(ObjectStatus::PendingRecompute, true);
-    docForeignPending->removeObject(pendingForeign);
-    pendingForeign->setStatus(ObjectStatus::PendingRecompute, false);
 
     struct PauseGate
     {
@@ -2402,7 +2423,8 @@ TEST_F(RecomputeTeardownLifetimeTest,
             std::unique_lock<std::mutex> lock(ownDrainGate->mutex);
             ownDrainGate->entered = true;
             ownDrainGate->changed.notify_all();
-            if (!ownDrainGate->changed.wait_for(lock, kTimeout, [&] { return ownDrainGate->release; })) {
+            if (!ownDrainGate->changed.wait_for(
+                    lock, kTimeout, [&] { return ownDrainGate->release; })) {
                 ownDrainGate->timedOut = true;
             }
         });
@@ -2449,7 +2471,8 @@ TEST_F(RecomputeTeardownLifetimeTest,
     // Phase 1: docA is draining its own pending removal.
     {
         std::unique_lock<std::mutex> lock(ownDrainGate->mutex);
-        ASSERT_TRUE(ownDrainGate->changed.wait_for(lock, kTimeout, [&] { return ownDrainGate->entered; }));
+        ASSERT_TRUE(
+            ownDrainGate->changed.wait_for(lock, kTimeout, [&] { return ownDrainGate->entered; }));
     }
     EXPECT_FALSE(docIdle->getMutationReadiness().recomputing);
     EXPECT_EQ(docIdle->recompute(), 1);
@@ -2457,11 +2480,17 @@ TEST_F(RecomputeTeardownLifetimeTest,
     EXPECT_FALSE(featureIdle->isTouched());
     EXPECT_EQ(idleStableCalls.load(std::memory_order_acquire), 1);
     EXPECT_TRUE(docIdle->getMutationReadiness().ready);
-    EXPECT_NO_THROW(static_cast<void>(docIdle->collaborationService().captureSemanticRevisions({})));
+    EXPECT_NO_THROW(
+        static_cast<void>(docIdle->collaborationService().captureSemanticRevisions({})));
     EXPECT_TRUE(GetApplication().closeDocument(closableOwnName.c_str()));
 
-    // Re-dirty docIdle before docA proceeds to foreign pending-removal admission/drain.
+    // Re-dirty docIdle and queue docForeignPending's pending removal before docA
+    // proceeds to foreign pending-removal admission/drain (keeping Phase 1's
+    // docIdle->recompute() from draining docForeignPending prematurely).
     docIdle->executionLane()->dispatchToOwner([featureIdle] { featureIdle->touch(); });
+    pendingForeign->setStatus(ObjectStatus::PendingRecompute, true);
+    docForeignPending->removeObject(pendingForeign);
+    pendingForeign->setStatus(ObjectStatus::PendingRecompute, false);
     {
         std::lock_guard<std::mutex> lock(ownDrainGate->mutex);
         ownDrainGate->release = true;
@@ -2480,7 +2509,8 @@ TEST_F(RecomputeTeardownLifetimeTest,
     EXPECT_FALSE(featureIdle->isTouched());
     EXPECT_EQ(idleStableCalls.load(std::memory_order_acquire), 2);
     EXPECT_TRUE(docIdle->getMutationReadiness().ready);
-    EXPECT_NO_THROW(static_cast<void>(docIdle->collaborationService().captureSemanticRevisions({})));
+    EXPECT_NO_THROW(
+        static_cast<void>(docIdle->collaborationService().captureSemanticRevisions({})));
     EXPECT_TRUE(GetApplication().closeDocument(closableForeignName.c_str()));
 
     {

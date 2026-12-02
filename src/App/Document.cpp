@@ -7985,6 +7985,78 @@ void Document::finalizeCollaborationRecomputeTeardown()
         selfTeardownReadinessActive = true;
     }
 
+    const auto drainPendingRemovalsOnOwner = [](Document& target) -> bool {
+        if (target.d->pendingRemove.empty()) {
+            target.d->pendingRemoveQueued.store(false, std::memory_order_release);
+            return false;
+        }
+        const bool previousProcessing =
+            target.d->pendingRemovalProcessing.exchange(true, std::memory_order_acq_rel);
+        decltype(target.d->pendingRemove) objects;
+        objects.swap(target.d->pendingRemove);
+        target.d->pendingRemoveQueued.store(false, std::memory_order_release);
+        BOOST_SCOPE_EXIT_ALL(&) {
+            target.d->pendingRemoveQueued.store(
+                !target.d->pendingRemove.empty(), std::memory_order_release);
+            target.d->pendingRemovalProcessing.store(
+                previousProcessing, std::memory_order_release);
+        };
+        for (auto& object : objects) {
+            auto* const pendingObject =
+                object.getDocumentName() == target.getName()
+                    ? target.getObject(object.getObjectName().c_str())
+                    : nullptr;
+            const auto retainIfStillPending = [&] {
+                if (pendingObject
+                    && target.getObject(object.getObjectName().c_str()) == pendingObject
+                    && std::ranges::find(target.d->pendingRemove, object)
+                        == target.d->pendingRemove.end()) {
+                    target.d->pendingRemove.push_back(object);
+                    target.d->pendingRemoveQueued.store(true, std::memory_order_release);
+                }
+            };
+            try {
+                if (pendingObject) {
+                    target.removeObject(pendingObject->getNameInDocument());
+                }
+                retainIfStillPending();
+            }
+            catch (Base::Exception& error) {
+                error.reportException();
+                FC_ERR("error when removing object "
+                       << object.getDocumentName() << '#' << object.getObjectName());
+                retainIfStillPending();
+            }
+            catch (const std::exception& error) {
+                FC_ERR("error when removing object "
+                       << object.getDocumentName() << '#' << object.getObjectName()
+                       << ": " << error.what());
+                retainIfStillPending();
+            }
+            catch (...) {
+                FC_ERR("unknown error when removing object "
+                       << object.getDocumentName() << '#' << object.getObjectName());
+                retainIfStillPending();
+            }
+        }
+        return target.d->pendingRemove.empty();
+    };
+
+    const auto publishBecameStableOnOwner = [](Document& target) {
+        if (target.d->collaborationCommitNotificationBarrier) {
+            target.d->collaborationDeferredNotifications.push_back(
+                {CollaborationDeferredNotificationKind::BecameStable});
+        }
+        else if (target.getMutationReadiness().ready) {
+            target.emitCollaborationBecameStable();
+        }
+    };
+
+    // Drain this document's own pending removals first while holding only its
+    // own teardown/notification depths so observers on `*this` never hold
+    // elevated teardown depths on foreign documents.
+    static_cast<void>(drainPendingRemovalsOnOwner(*this));
+
     // Capture live document identities through the synchronized lifetime
     // registry instead of traversing Application::DocMap directly.
     auto& application = GetApplication();
@@ -8069,7 +8141,7 @@ void Document::finalizeCollaborationRecomputeTeardown()
             continue;
         }
         if (const auto* foreignLane = foreign->executionLane()) {
-            if (foreignLane->isClosingOrShuttingDown() || !foreignLane->isIdle()) {
+            if (foreignLane->isClosingOrShuttingDown() || foreignLane->hasActiveOwnerWork()) {
                 continue;
             }
         }
@@ -8078,6 +8150,7 @@ void Document::finalizeCollaborationRecomputeTeardown()
             || foreign->recomputeCoordinator().hasPendingWork()
             || foreign->collaborationNotificationsReplaying()
             || foreign->collaborationLifecycleMutationBlocked()
+            || !foreign->d->pendingRemoveQueued.load(std::memory_order_acquire)
             || foreign->d->collaborationRecomputeTeardownDepth.load(
                    std::memory_order_acquire)
                 != 0) {
@@ -8096,73 +8169,6 @@ void Document::finalizeCollaborationRecomputeTeardown()
         entry.teardownDepthActive = true;
         admittedForeign.push_back(std::move(entry));
     }
-
-    const auto drainPendingRemovalsOnOwner = [](Document& target) -> bool {
-        if (target.d->pendingRemove.empty()) {
-            target.d->pendingRemoveQueued.store(false, std::memory_order_release);
-            return false;
-        }
-        const bool previousProcessing =
-            target.d->pendingRemovalProcessing.exchange(true, std::memory_order_acq_rel);
-        decltype(target.d->pendingRemove) objects;
-        objects.swap(target.d->pendingRemove);
-        target.d->pendingRemoveQueued.store(false, std::memory_order_release);
-        BOOST_SCOPE_EXIT_ALL(&) {
-            target.d->pendingRemoveQueued.store(
-                !target.d->pendingRemove.empty(), std::memory_order_release);
-            target.d->pendingRemovalProcessing.store(
-                previousProcessing, std::memory_order_release);
-        };
-        for (auto& object : objects) {
-            auto* const pendingObject =
-                object.getDocumentName() == target.getName()
-                    ? target.getObject(object.getObjectName().c_str())
-                    : nullptr;
-            const auto retainIfStillPending = [&] {
-                if (pendingObject
-                    && target.getObject(object.getObjectName().c_str()) == pendingObject
-                    && std::ranges::find(target.d->pendingRemove, object)
-                        == target.d->pendingRemove.end()) {
-                    target.d->pendingRemove.push_back(object);
-                    target.d->pendingRemoveQueued.store(true, std::memory_order_release);
-                }
-            };
-            try {
-                if (pendingObject) {
-                    target.removeObject(pendingObject->getNameInDocument());
-                }
-                retainIfStillPending();
-            }
-            catch (Base::Exception& error) {
-                error.reportException();
-                FC_ERR("error when removing object "
-                       << object.getDocumentName() << '#' << object.getObjectName());
-                retainIfStillPending();
-            }
-            catch (const std::exception& error) {
-                FC_ERR("error when removing object "
-                       << object.getDocumentName() << '#' << object.getObjectName()
-                       << ": " << error.what());
-                retainIfStillPending();
-            }
-            catch (...) {
-                FC_ERR("unknown error when removing object "
-                       << object.getDocumentName() << '#' << object.getObjectName());
-                retainIfStillPending();
-            }
-        }
-        return target.d->pendingRemove.empty();
-    };
-
-    const auto publishBecameStableOnOwner = [](Document& target) {
-        if (target.d->collaborationCommitNotificationBarrier) {
-            target.d->collaborationDeferredNotifications.push_back(
-                {CollaborationDeferredNotificationKind::BecameStable});
-        }
-        else if (target.getMutationReadiness().ready) {
-            target.emitCollaborationBecameStable();
-        }
-    };
 
     const auto runOnForeignOwner =
         [this]<typename Fn>(AdmittedForeignDocument& entry, Fn&& fn)
@@ -8285,7 +8291,6 @@ void Document::finalizeCollaborationRecomputeTeardown()
         }
     };
 
-    static_cast<void>(drainPendingRemovalsOnOwner(*this));
     for (auto& entry : admittedForeign) {
         if (!entry.document->d->pendingRemoveQueued.load(std::memory_order_acquire)) {
             continue;
