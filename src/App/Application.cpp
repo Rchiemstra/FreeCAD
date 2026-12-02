@@ -2716,7 +2716,9 @@ void Application::initTypes()
     new Base::ExceptionProducer<Base::PropertyError>;
     // NOLINTEND
 
-    Base::registerServiceImplementation<CenterOfMassProvider>(new NullCenterOfMass);
+    // The service provider does not own its implementations.
+    static NullCenterOfMass nullCenterOfMass;
+    Base::registerServiceImplementation<CenterOfMassProvider>(&nullCenterOfMass);
 }
 
 namespace {
