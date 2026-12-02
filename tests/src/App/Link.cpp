@@ -394,6 +394,9 @@ TEST_F(LinkTest, xlinkRegistryReaderDuringDocumentClose)
         while (!stop.load(std::memory_order_acquire)) {
             PropertyXLink::hasXLink(_doc);
             reads.fetch_add(1, std::memory_order_relaxed);
+            // Let the closing thread take the registry lock. Valgrind runs one
+            // thread at a time, and a reader that never yields kept 85% of it.
+            std::this_thread::yield();
         }
     });
     // Join even if document creation/linking throws.
