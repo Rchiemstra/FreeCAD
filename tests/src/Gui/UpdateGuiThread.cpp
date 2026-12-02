@@ -5,6 +5,7 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Sequencer.h>
@@ -87,6 +88,7 @@ protected:
     void SetUp() override
     {
         guiTestMainThread = std::this_thread::get_id();
+        hooks.emplace();
         App::MainThreadSignalConfig::setHooks(
             &updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
         Base::Console().attachObserver(&errors);
@@ -95,7 +97,7 @@ protected:
     void TearDown() override
     {
         Base::Console().detachObserver(&errors);
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        hooks.reset();
     }
 
     std::string callUpdateGui()
@@ -128,6 +130,7 @@ protected:
     }
 
     ErrorLogCapture errors;
+    std::optional<App::Test::ScopedMainThreadSignalHooks> hooks;
 };
 
 }  // namespace
@@ -282,6 +285,7 @@ TEST_F(UpdateGuiThreadTest, guiDocumentSaveReleasesGilBeforeBlockingInvoke)
     ASSERT_NE(guiDocument, nullptr);
 
     struct SaveInvokeProbe {};
+    App::Test::ScopedMainThreadSignalHooks saveHooks;
     App::MainThreadSignalConfig::setHooks(
         &updateGuiTestIsMainThread,
         [](std::function<void()>&&, bool blocking) {
@@ -303,7 +307,6 @@ TEST_F(UpdateGuiThreadTest, guiDocumentSaveReleasesGilBeforeBlockingInvoke)
         });
         worker.join();
     }
-    App::MainThreadSignalConfig::setHooks(
-        &updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
+    saveHooks.restore();
     App::GetApplication().closeDocument("GuiSaveGil");
 }

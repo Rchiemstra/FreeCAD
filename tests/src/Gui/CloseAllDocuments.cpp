@@ -15,6 +15,7 @@
 #include <QEvent>
 #include <QFileDialog>
 #include <QMessageBox>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
 
@@ -122,6 +123,15 @@ protected:
         disableVersionCheck = documentPreferences->GetBool("DisableVersionCheckOnSave", false);
         documentPreferences->SetBool("DisableVersionCheckOnSave", true);
         ASSERT_TRUE(directory.isValid());
+        // Establish this fixture's empty starting state even when earlier
+        // suites intentionally retain documents. Keep close failures visible.
+        std::vector<std::string> preexistingDocuments;
+        for (const auto* doc : App::GetApplication().getDocuments()) {
+            preexistingDocuments.emplace_back(doc->getName());
+        }
+        for (const auto& name : preexistingDocuments) {
+            ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str())) << name;
+        }
         ASSERT_TRUE(App::GetApplication().getDocuments().empty());
     }
 
@@ -711,6 +721,39 @@ TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringSynchronousSaveFailure)
 TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringFailedSaveDecision)
 {
     failedSynchronousSave(false, true);
+}
+
+class CloseAllDocumentsFixtureProbe: public CloseAllDocumentsTest
+{
+public:
+    using CloseAllDocumentsTest::SetUp;
+    using CloseAllDocumentsTest::SetUpTestSuite;
+    using CloseAllDocumentsTest::TearDown;
+    void TestBody() override
+    {}
+};
+
+TEST(CloseAllDocumentsIsolationTest, setupClosesPreexistingModifiedDocument)
+{
+    CloseAllDocumentsFixtureProbe::SetUpTestSuite();
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("priorSuiteDocument");
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    auto* document = app.newDocument(name.c_str(), nullptr, flags);
+    ASSERT_NE(document, nullptr);
+    const auto cleanup = qScopeGuard([&] {
+        if (app.getDocument(name.c_str())) {
+            EXPECT_TRUE(app.closeDocument(name.c_str()));
+        }
+    });
+    document->addObject("App::FeatureTest", "UnsavedFeature");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(document)->isModified());
+
+    CloseAllDocumentsFixtureProbe fixture;
+    fixture.SetUp();
+    const auto teardown = qScopeGuard([&] { fixture.TearDown(); });
+    EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
 }
 
 }  // namespace
