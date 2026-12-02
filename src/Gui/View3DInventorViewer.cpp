@@ -1435,6 +1435,8 @@ View3DInventorViewer::~View3DInventorViewer()
     this->backlight = nullptr;
     this->fillLight->unref();
     this->fillLight = nullptr;
+    this->lightRotation->unref();
+    this->lightRotation = nullptr;
     this->environment->unref();
     this->environment = nullptr;
 
