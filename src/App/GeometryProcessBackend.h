@@ -3,14 +3,12 @@
 
 #include <FCGlobal.h>
 
+#include "GeometryJobManager.h"
+
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
-
-namespace App
-{
-class GeometryJobManager;
-}
 
 namespace App::Internal
 {
@@ -24,6 +22,8 @@ struct GeometryProcessBackendOptions
     std::chrono::milliseconds heartbeatTimeout {2'000};
     std::chrono::milliseconds terminationGrace {500};
     std::chrono::hours completedArtifactRetention {24};
+    /** Test seam: called when a job is prepared, right before its worker would start. */
+    std::function<void(GeometryJobId)> workerPrepared;
 };
 
 /** Options of the application's own backend: the defaults, with the two heartbeat limits stretched by

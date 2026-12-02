@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -60,6 +61,19 @@ public:
         options.heartbeatTimeout = tests::scaledTimeout(heartbeat);
         options.terminationGrace = tests::scaledTimeout(250ms);
         options.completedArtifactRetention = 1h;
+        manager.startProcessBackend(std::move(options));
+    }
+
+    static void startWithPreparedHook(GeometryJobManager& manager,
+                                      const std::filesystem::path& executable,
+                                      const std::filesystem::path& root,
+                                      std::function<void(GeometryJobId)> workerPrepared)
+    {
+        GeometryProcessBackendOptions options;
+        options.executable = executable;
+        options.workspaceRoot = root;
+        options.pollInterval = 5ms;
+        options.workerPrepared = std::move(workerPrepared);
         manager.startProcessBackend(std::move(options));
     }
 
@@ -214,12 +228,13 @@ std::optional<GeometryJobStatus> waitForTerminal(GeometryJobManager& manager,
 
 bool waitForProgress(GeometryJobManager& manager,
                      const GeometryJobId id,
-                     const std::chrono::milliseconds timeout)
+                     const std::chrono::milliseconds timeout,
+                     const double above = 0.0)
 {
     const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto status = manager.status(id);
-        if (status && status->progress.fraction > 0.0) {
+        if (status && status->progress.fraction > above) {
             return true;
         }
         std::this_thread::sleep_for(2ms);
@@ -536,12 +551,34 @@ TEST(GeometryProcessBackendTest, cancellationOffersABoundedCooperativeExitFirst)
     Internal::GeometryProcessBackendTestAccess::start(
         manager, GEOMETRY_PROCESS_TEST_WORKER_PATH, directory.path);
     const auto id = manager.submit(request("Test.CooperativeCancel"), archive());
-    ASSERT_TRUE(waitForProgress(manager, id, 1s));
+    // Only a running worker can exit cooperatively; its first heartbeat reports 0.1.
+    ASSERT_TRUE(waitForProgress(manager, id, 5s, 0.05));
     ASSERT_TRUE(manager.cancel(id));
     const auto status = waitForTerminal(manager, id);
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(status->state, GeometryJobState::Cancelled);
     EXPECT_NE(status->diagnostic.find("cooperatively"), std::string::npos);
+    ASSERT_TRUE(manager.takeResult(id).has_value());
+    EXPECT_TRUE(waitForNoJobDirectories(directory.path));
+}
+
+TEST(GeometryProcessBackendTest, cancellationDuringPreparationNeverStartsTheWorker)
+{
+    TemporaryDirectory directory;
+    std::atomic_bool cancelled {false};
+    GeometryJobManager manager(1, 2);
+    Internal::GeometryProcessBackendTestAccess::startWithPreparedHook(
+        manager,
+        GEOMETRY_PROCESS_TEST_WORKER_PATH,
+        directory.path,
+        [&](const GeometryJobId id) { cancelled = manager.cancel(id); });
+    const auto id = manager.submit(request("Test.CooperativeCancel"), archive());
+    const auto status = waitForTerminal(manager, id);
+    ASSERT_TRUE(status.has_value());
+    EXPECT_TRUE(cancelled);
+    EXPECT_EQ(status->state, GeometryJobState::Cancelled);
+    EXPECT_NE(status->diagnostic.find("before its worker started"), std::string::npos)
+        << status->diagnostic;
     ASSERT_TRUE(manager.takeResult(id).has_value());
     EXPECT_TRUE(waitForNoJobDirectories(directory.path));
 }
