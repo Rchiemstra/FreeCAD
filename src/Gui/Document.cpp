@@ -1574,9 +1574,25 @@ void Document::scheduleLivePresentationCatchUp()
         if (!guiDoc || guiDoc->isAboutToClose()) {
             return;
         }
-        guiDoc->d->_livePresentationCatchUpQueued = false;
-        guiDoc->catchUpIdleLivePresentation();
+        // applyQueuedLivePresentation() may have done the work already.
+        if (std::exchange(guiDoc->d->_livePresentationCatchUpQueued, false)) {
+            guiDoc->catchUpIdleLivePresentation();
+        }
     });
+}
+
+bool Document::applyQueuedLivePresentation()
+{
+    if (!d->_livePresentationCatchUpQueued) {
+        return true;
+    }
+    if (deferLivePresentationUpdates()) {
+        return false;
+    }
+    // Queues itself again when the refresh is not admitted.
+    d->_livePresentationCatchUpQueued = false;
+    catchUpIdleLivePresentation();
+    return !d->_livePresentationCatchUpQueued;
 }
 
 void Document::catchUpIdleLivePresentation()

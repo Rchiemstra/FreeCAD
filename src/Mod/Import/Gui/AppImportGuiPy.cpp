@@ -424,6 +424,9 @@ private:
             if (ret) {
                 App::GetApplication().setActiveDocument(pcDoc);
                 if (auto gdoc = Gui::Application::Instance->getDocument(pcDoc)) {
+                    // The new shapes may still be waiting for their queued scene update,
+                    // and fitting an empty scene leaves the camera where it is.
+                    gdoc->applyQueuedLivePresentation();
                     gdoc->setActiveView();
                     Gui::Application::Instance->commandManager().runCommandByName("Std_ViewFitAll");
                 }

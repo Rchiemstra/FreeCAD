@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -703,6 +704,52 @@ TEST_F(CollaborationResponsivenessTest, idleLiveCatchUpDoesNotProbePendingRecomp
     EXPECT_NO_THROW(_guiDocument->catchUpIdleLivePresentation());
     EXPECT_EQ(pending->probes, 0u);
     EXPECT_EQ(refreshCalls, 1);
+}
+
+TEST_F(CollaborationResponsivenessTest, queuedLiveCatchUpRunsOnRequestAndOnlyOnce)
+{
+    auto* provider = addLivePresentationProbe();
+    ASSERT_NE(provider, nullptr);
+    _guiDocument->catchUpIdleLivePresentation();
+    QApplication::processEvents();
+    ASSERT_FALSE(_guiDocument->deferLivePresentationUpdates());
+
+    int refreshCalls = 0;
+    const auto countNextRefresh = [&] {
+        provider->refresh = [&] { ++refreshCalls; };
+    };
+    countNextRefresh();
+    const auto clearProbe = qScopeGuard([&] { provider->refresh = {}; });
+
+    EXPECT_TRUE(_guiDocument->applyQueuedLivePresentation());
+    EXPECT_EQ(refreshCalls, 0) << "nothing was queued";
+
+    _guiDocument->scheduleLivePresentationCatchUp();
+    App::beginAtomicPresentationMutationTarget(*_document);
+    EXPECT_FALSE(_guiDocument->applyQueuedLivePresentation());
+    App::endAtomicPresentationMutationTarget(*_document);
+    {
+        // The same thread may nest refreshes; another thread's refresh refuses ours.
+        std::promise<bool> acquired;
+        std::promise<void> release;
+        std::thread other([&] {
+            App::LivePresentationRefreshScope refresh;
+            acquired.set_value(refresh.acquired());
+            release.get_future().wait();
+        });
+        EXPECT_TRUE(acquired.get_future().get());
+        EXPECT_FALSE(_guiDocument->applyQueuedLivePresentation());
+        release.set_value();
+        other.join();
+    }
+    EXPECT_EQ(refreshCalls, 0) << "a refused catch-up must not touch the live scene";
+
+    EXPECT_TRUE(_guiDocument->applyQueuedLivePresentation());
+    EXPECT_EQ(refreshCalls, 1) << "the refused catch-up must stay queued";
+
+    countNextRefresh();
+    QApplication::processEvents();
+    EXPECT_EQ(refreshCalls, 1) << "the event loop repeated a catch-up that was already applied";
 }
 
 TEST_F(CollaborationResponsivenessTest, unchangedCompatibilityReadDoesNotRefreshAllViewProviders)
