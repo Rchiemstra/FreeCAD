@@ -176,6 +176,19 @@ TEST_F(LinkTest, getArrayIndexLargeNumber)
     EXPECT_EQ(LinkBaseExtension::getArrayIndex("99999"), 99999);
 }
 
+TEST_F(LinkTest, getArrayIndexLargestInt)
+{
+    EXPECT_EQ(LinkBaseExtension::getArrayIndex("2147483647"), 2147483647);
+}
+
+TEST_F(LinkTest, getArrayIndexReturnsMinusOneWhenTooLargeForInt)
+{
+    const char* rest = nullptr;
+    EXPECT_EQ(LinkBaseExtension::getArrayIndex("2147483648"), -1);
+    EXPECT_EQ(LinkBaseExtension::getArrayIndex("9999999999.Face1", &rest), -1);
+    EXPECT_EQ(rest, nullptr);
+}
+
 TEST_F(LinkTest, getArrayIndexReturnsMinusOneForNegative)
 {
     // Negative sign is not a digit
