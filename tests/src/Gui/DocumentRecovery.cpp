@@ -1431,7 +1431,7 @@ void AutoSaverRecoveryTest::verifyCloseBeforeCompletionPoll(ClosePath path)
     else {
         const auto submitClose = [&] {
             Base::PyGILStateLocker gil;
-            Py::Object pythonDocument(document->getPyObject());
+            Py::Object pythonDocument(document->getPyObject(), true);
             Py::Object handle = pythonDocument.callMemberFunction("closeAsync");
             Py::Dict status(handle.callMemberFunction("status"));
             return App::DocumentCommandHandle(

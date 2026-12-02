@@ -196,6 +196,10 @@ void SelectionRecomputeDeletionTest::checkDeletionReplay(
         if (!result) {
             PyErr_Print();
         }
+        // RemoveSelected's methods keep these globals alive in a reference
+        // cycle; execute() gets the feature as obj, so drop the global wrapper
+        // or it outlives the document.
+        PyDict_DelItemString(globals, "remover");
         ASSERT_NE(result, nullptr);
         Py_DECREF(result);
         Py_DECREF(globals);

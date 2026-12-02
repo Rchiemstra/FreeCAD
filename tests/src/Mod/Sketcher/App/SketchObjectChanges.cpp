@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <utility>
+
 #include <FCConfig.h>
 
 #include <App/Application.h>
@@ -976,14 +979,14 @@ TEST_F(SketchObjectTest, testTrimEndEffectOnFullLengthConstraints)
     lineSegCut1.setPoints(p1, p2);
     getObject()->addGeometry(&lineSegCut1);
     int geoId = getObject()->addGeometry(&lineSeg);
-    auto constr = new Sketcher::Constraint();  // Ownership will be transferred to the sketch
+    auto constr = std::make_unique<Sketcher::Constraint>();
     constr->Type = Sketcher::ConstraintType::Distance;
     constr->First = geoId;
     constr->FirstPos = Sketcher::PointPos::none;
     constr->setValue((getObject()->getPoint(geoId, Sketcher::PointPos::end)
                       - getObject()->getPoint(geoId, Sketcher::PointPos::start))
                          .Length());
-    getObject()->addConstraint(constr);
+    getObject()->addConstraint(std::move(constr));
 
     // Force recomputes
     getObject()->noRecomputes = true;
@@ -1020,7 +1023,7 @@ TEST_F(SketchObjectTest, testTrimEndEffectOnSymmetricConstraints)
     lineSegCut1.setPoints(p1, p2);
     int geoIdOfCutting = getObject()->addGeometry(&lineSegCut1);
     int geoId = getObject()->addGeometry(&lineSeg);
-    auto constr = new Sketcher::Constraint();  // Ownership will be transferred to the sketch
+    auto constr = std::make_unique<Sketcher::Constraint>();
     constr->Type = Sketcher::ConstraintType::Symmetric;
     constr->First = geoId;
     constr->FirstPos = Sketcher::PointPos::start;
@@ -1028,7 +1031,7 @@ TEST_F(SketchObjectTest, testTrimEndEffectOnSymmetricConstraints)
     constr->SecondPos = Sketcher::PointPos::end;
     constr->Third = geoIdOfCutting;
     constr->ThirdPos = Sketcher::PointPos::start;
-    getObject()->addConstraint(constr);
+    getObject()->addConstraint(std::move(constr));
 
     // Force recomputes
     getObject()->noRecomputes = true;
@@ -1068,13 +1071,13 @@ TEST_F(SketchObjectTest, testTrimEndEffectOnUnrelatedTangent)
     outerCircle.setRadius(1.5);
     getObject()->addGeometry(&outerCircle);  // no need to save
     // TODO: add tangent and confirm
-    auto constraint = new Sketcher::Constraint();  // Ownership will be transferred to the sketch
+    auto constraint = std::make_unique<Sketcher::Constraint>();
     constraint->Type = Sketcher::ConstraintType::Tangent;
     constraint->First = geoId;
     constraint->FirstPos = Sketcher::PointPos::none;
     constraint->Second = geoIdInnerCircle;
     constraint->SecondPos = Sketcher::PointPos::none;
-    getObject()->addConstraint(constraint);
+    getObject()->addConstraint(std::move(constraint));
     EXPECT_EQ(countConstraintsOfType(getObject(), Sketcher::ConstraintType::Tangent), 1);
 
     // Force recomputes
@@ -1400,13 +1403,13 @@ TEST_F(SketchObjectTest, testJoinCurvesWhenTangent)
     int geoId2 = getObject()->addGeometry(&lineSeg);
 
     // Add end-to-end tangent between these
-    auto constraint = new Sketcher::Constraint();  // Ownership will be transferred to the sketch
+    auto constraint = std::make_unique<Sketcher::Constraint>();
     constraint->Type = Sketcher::ConstraintType::Tangent;
     constraint->First = geoId1;
     constraint->FirstPos = Sketcher::PointPos::start;
     constraint->Second = geoId2;
     constraint->SecondPos = Sketcher::PointPos::start;
-    getObject()->addConstraint(constraint);
+    getObject()->addConstraint(std::move(constraint));
 
     // Act
     // Join these curves
