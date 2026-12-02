@@ -65,7 +65,7 @@ fi
 echo "== [$tool] workers=$slots =="
 
 supp="$script_dir/valgrind/$tool.supp"
-common_flags="--tool=$tool --error-exitcode=99 --xml=yes --num-callers=40 --suppressions=$supp"
+common_flags="--tool=$tool --xml=yes --num-callers=40 --suppressions=$supp"
 child_flags="--trace-children=yes"
 # Environment for the Valgrind process; `env` with nothing set is a no-op.
 preload=""
@@ -81,8 +81,36 @@ dock_launch="env QT_QPA_PLATFORM=offscreen"
 # (DocumentTest.concurrentTransactionHistoryReadsDuringUndoRedo).
 common_flags="$common_flags --fair-sched=yes"
 if [ "$tool" = "memcheck" ]; then
+  # No --error-exitcode: with --trace-children it also replaces the exit code
+  # of every child, and tests that check the code of a process they start then
+  # fail with "99 != 0". The XML reports decide instead. run-one and the
+  # inventories read those of all processes and fail on every counted error.
   common_flags="$common_flags --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect,possible --track-origins=yes"
+  # These two children exist to crash, hang or be killed, so their reports
+  # would always be unfinished. They check the parent, which stays traced, as
+  # does the real FreeCADCmd worker.
+  child_flags="$child_flags '--trace-children-skip=*/GeometryProcessTestWorker*'"
+  child_flags="$child_flags '--trace-children-skip-by-arg=--isolated-mode=harness_timeout_probe'"
+  # A forked child holds a copy of the heap, but not the threads that own parts
+  # of it, so its leak check reports blocks that the parent still uses. A child
+  # that execs a program Valgrind does not trace leaves an unfinished report.
+  # Silent children write nothing until they exec a traced program, which then
+  # writes its own report. Cost: errors in the four writer processes of
+  # DocumentFileWriter.cpp and the one of Parameter.cpp, which fork and never
+  # exec, are not reported.
+  child_flags="$child_flags --child-silent-after-fork=yes"
+  # Deadlines that only a hang should reach. App_tests_run alone takes 14 to
+  # 20 s to run one isolated test here, and over a minute on a busy machine.
+  # A hang is still caught, only later.
+  export FREECAD_TEST_TIME_SCALE=20
+  export FREECAD_GEOMETRY_WORKER_TIME_SCALE=20
+  # Qt compiles regular expressions to machine code that reads its input in
+  # blocks, past both ends. Memcheck reports that as uninitialised values and
+  # invalid reads, with no symbol to name in a suppression. Qt's interpreter
+  # gives the same matches.
+  export QT_ENABLE_REGEXP_JIT=0
 else
+  common_flags="$common_flags --error-exitcode=99"
   # The isolated recompute venue starts tests/FreeCADCmd and waits 30 s for
   # its heartbeat, which never arrives under Helgrind. The child runs
   # natively here; memcheck still traces it.
@@ -197,13 +225,20 @@ set +e
   "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 rc=\$?
 set -e
-if [ "\$rc" -ne 0 ]; then
+report_rc=0
+if [ "$tool" = "memcheck" ]; then
+  printf '%s\n' "\$name" > "$reports/\$name.expect"
+  python3 "$script_dir/check-valgrind-results.py" inventory \\
+    --tool memcheck --reports "$reports" --expect "$reports/\$name.expect" || report_rc=1
+fi
+if [ "\$rc" -ne 0 ] || [ "\$report_rc" -ne 0 ]; then
   tail -n 40 "\$log" >&2 || true
   python3 "$script_dir/check-valgrind-results.py" summarize \\
     --reports "$reports" --name "\$name" --limit 6 || true
 fi
 python3 "$script_dir/check-test-results.py" gtest \\
   --binary "\$name" --filter="\$filter" --exit-code "\$rc" --log "\$log" "\$gtest"
+exit "\$report_rc"
 EOF
 chmod +x "$reports/run-one"
 
