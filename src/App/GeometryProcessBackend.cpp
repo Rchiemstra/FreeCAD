@@ -869,11 +869,15 @@ private:
     std::vector<std::unique_ptr<Task>> tasks;
 };
 
+int App::Internal::geometryWorkerTimeScale()
+{
+    return std::clamp(qEnvironmentVariableIntValue("FREECAD_GEOMETRY_WORKER_TIME_SCALE"), 1, 100);
+}
+
 GeometryProcessBackendOptions App::Internal::applicationGeometryProcessBackendOptions()
 {
     GeometryProcessBackendOptions options;
-    const int scale
-        = std::clamp(qEnvironmentVariableIntValue("FREECAD_GEOMETRY_WORKER_TIME_SCALE"), 1, 100);
+    const int scale = geometryWorkerTimeScale();
     options.startupHeartbeatTimeout *= scale;
     options.heartbeatTimeout *= scale;
     return options;

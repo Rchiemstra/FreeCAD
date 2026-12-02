@@ -48,7 +48,6 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1587,7 +1586,6 @@ App::CollaborativeOperationPreparation prepareBooleanImpl(
         request.coalescingKey = resultReference.identity;
         request.inputDigest = sectionDigest(input.sections);
         request.coalescing = App::GeometryJobCoalescing::LatestWins;
-        request.deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
 
         App::CollaborativeOperationPreparation::IsolatedTask isolated {
             std::move(request),

@@ -407,6 +407,28 @@ TEST(GeometryProcessBackendTest, applicationHeartbeatLimitsFollowTheTimeScale)
     expectScale("1000", 100);
 }
 
+TEST(GeometryProcessBackendTest, defaultJobDeadlineFollowsTheTimeScale)
+{
+    using namespace std::chrono_literals;
+
+    const auto expectDeadline = [](const char* scale, const std::chrono::minutes expected) {
+        const ScopedEnvironment environment("FREECAD_GEOMETRY_WORKER_TIME_SCALE", scale);
+        App::GeometryJobManager manager(1, 1);
+        App::GeometryJobRequest request;
+        request.operationType = "test.geometry";
+        request.coalescingKey = "default-deadline";
+        request.inputDigest = "digest";
+        const auto before = std::chrono::steady_clock::now();
+        const auto status = manager.status(manager.submit(std::move(request)));
+        const auto after = std::chrono::steady_clock::now();
+        ASSERT_TRUE(status.has_value());
+        EXPECT_GE(status->deadline, before + expected) << scale;
+        EXPECT_LE(status->deadline, after + expected) << scale;
+    };
+    expectDeadline("1", 5min);
+    expectDeadline("20", 100min);
+}
+
 TEST(GeometryProcessBackendTest, installedWorkerDoesNotLoadTheLiveGuiUserProfile)
 {
     TemporaryDirectory directory;

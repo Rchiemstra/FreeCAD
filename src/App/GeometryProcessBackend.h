@@ -26,9 +26,13 @@ struct GeometryProcessBackendOptions
     std::function<void(GeometryJobId)> workerPrepared;
 };
 
+/** FREECAD_GEOMETRY_WORKER_TIME_SCALE, from 1 (also when it is not set) to 100. Set it where the
+ *  worker runs many times slower than normal, such as under Valgrind; a worker that stops is still
+ *  noticed, only later. */
+AppExport int geometryWorkerTimeScale();
+
 /** Options of the application's own backend: the defaults, with the two heartbeat limits stretched by
- *  FREECAD_GEOMETRY_WORKER_TIME_SCALE (1 to 100). Set it where the worker runs many times slower
- *  than normal, such as under Valgrind; a worker that stops is still noticed, only later. */
+ *  geometryWorkerTimeScale(). */
 AppExport GeometryProcessBackendOptions applicationGeometryProcessBackendOptions();
 
 /** Private process owner used only by the App-owned GeometryJobManager. */
