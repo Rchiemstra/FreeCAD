@@ -1735,6 +1735,11 @@ public:
 
     PyObject* getPyObject() override;
 
+    Document* propertyMutationGuardDocument() const noexcept override
+    {
+        return const_cast<Document*>(this);
+    }
+
     std::string getFullName() const override;
 
     /// Check if there is any document restoring/importing.

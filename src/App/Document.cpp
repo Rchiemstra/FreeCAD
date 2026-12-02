@@ -448,8 +448,10 @@ void publishSaveBookkeepingPropertySignalSafely(Property& property,
                                                 const char* name) noexcept
 {
     try {
+        auto* container = property.getContainer();
         Document::PropertyMutationFrameGuard frameGuard(
-            documentFromPropertyContainer(property.getContainer()));
+            container ? container->propertyMutationGuardDocument() : nullptr
+        );
         property.signalChanged(property);
     }
     catch (const Base::Exception& exception) {

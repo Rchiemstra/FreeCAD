@@ -1687,7 +1687,9 @@ void PropertyString::setValue(const char* newValue)
         return;
     }
 
-    Document::PropertyMutationFrameGuard frameGuard(documentFromPropertyContainer(getContainer()));
+    Document::PropertyMutationFrameGuard frameGuard(
+        getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
     std::vector<std::pair<Property*, std::unique_ptr<Property>>> propChanges;
     std::string newValueStr = newValue;
     auto obj = freecad_cast<DocumentObject*>(getContainer());

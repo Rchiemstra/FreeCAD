@@ -242,6 +242,9 @@ PyObject* PropertyContainerPy::setEditorMode(PyObject* args)
     char* name {};
     short type {};
     if (PyArg_ParseTuple(args, "sh", &name, &type)) {
+        Document::PropertyMutationFrameGuard frameGuard(
+            getPropertyContainerPtr()->propertyMutationGuardDocument()
+        );
         App::Property* prop = getPropertyContainerPtr()->getPropertyByName(name);
         if (!prop) {
             PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", name);
@@ -261,6 +264,9 @@ PyObject* PropertyContainerPy::setEditorMode(PyObject* args)
     if (PyArg_ParseTuple(args, "sO", &name, &iter)) {
         if (PyTuple_Check(iter) || PyList_Check(iter)) {
             Py::Sequence seq(iter);
+            Document::PropertyMutationFrameGuard frameGuard(
+                getPropertyContainerPtr()->propertyMutationGuardDocument()
+            );
             App::Property* prop = getPropertyContainerPtr()->getPropertyByName(name);
             if (!prop) {
                 PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", name);
@@ -321,6 +327,9 @@ PyObject* PropertyContainerPy::setPropertyStatus(PyObject* args)
         return nullptr;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(
+        getPropertyContainerPtr()->propertyMutationGuardDocument()
+    );
     App::Property* prop = getPropertyContainerPtr()->getPropertyByName(name);
     if (!prop) {
         PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", name);
@@ -690,6 +699,9 @@ PyObject* PropertyContainerPy::restorePropertyContent(PyObject* args)
         return nullptr;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(
+        getPropertyContainerPtr()->propertyMutationGuardDocument()
+    );
     Property* prop = getPropertyContainerPtr()->getPropertyByName(property);
     if (!prop) {
         PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", property);
@@ -715,8 +727,6 @@ PyObject* PropertyContainerPy::restorePropertyContent(PyObject* args)
     try {
         using Device = boost::iostreams::basic_array_source<char>;
         boost::iostreams::stream<Device> stream(static_cast<char*>(buf.view.buf), buf.view.len);
-        Document::PropertyMutationFrameGuard frameGuard(
-            documentFromPropertyContainer(getPropertyContainerPtr()));
         prop->restoreFromStream(stream);
     }
     catch (...) {
@@ -773,7 +783,8 @@ int PropertyContainerPy::setCustomAttributes(const char* attr, PyObject* obj)
 
         FC_TRACE("Set property " << prop->getFullName());
         Document::PropertyMutationFrameGuard frameGuard(
-            documentFromPropertyContainer(getPropertyContainerPtr()));
+            getPropertyContainerPtr()->propertyMutationGuardDocument()
+        );
         prop->setPyObject(obj);
         return 1;
     }

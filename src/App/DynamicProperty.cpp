@@ -393,8 +393,8 @@ Property* DynamicProperty::addDynamicProperty(
     pcProperty->StatusBits.set((size_t)Property::PropDynamic);
 
     publishStructuralPropertyMutation(pc, name.c_str());
+    Document::PropertyMutationFrameGuard frameGuard(pc.propertyMutationGuardDocument());
     if (auto* document = documentFromPropertyContainer(&pc)) {
-        Document::PropertyMutationFrameGuard frameGuard(document);
         document->emitCollaborationAppendDynamicProperty(*pcProperty);
     }
     else {
@@ -490,7 +490,9 @@ bool DynamicProperty::removeDynamicPropertyImpl(
         Property* prop = it->property;
         PropertyContainer* container = prop->getContainer();
         Document* document = documentFromPropertyContainer(container);
-        Document::PropertyMutationFrameGuard frameGuard(document);
+        Document::PropertyMutationFrameGuard frameGuard(
+            container ? container->propertyMutationGuardDocument() : nullptr
+        );
         bool notificationDeferred = document
             && Internal::CollaborationStructuralMutationRecorder::
                 dynamicPropertyNotificationDeferralRequired(*document);
@@ -726,8 +728,8 @@ bool DynamicProperty::renameDynamicProperty(Property* prop,
     });
 
     publishStructuralPropertyMutation(*container);
+    Document::PropertyMutationFrameGuard frameGuard(container->propertyMutationGuardDocument());
     if (Document* document = documentFromPropertyContainer(container)) {
-        Document::PropertyMutationFrameGuard frameGuard(document);
         Internal::CollaborationStructuralMutationRecorder::emitRenameDynamicProperty(
             *document, *container, *prop, std::move(oldName));
     }

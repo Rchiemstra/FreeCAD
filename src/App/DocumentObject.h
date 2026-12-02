@@ -300,6 +300,11 @@ public:
     /// Get the document of which this object is part.
     App::Document* getDocument() const;
 
+    App::Document* propertyMutationGuardDocument() const noexcept override
+    {
+        return getDocument();
+    }
+
     /**
      * @name Status handling
      * @{

@@ -763,6 +763,11 @@ int ViewProviderPy::setCustomAttributes(const char* attr, PyObject* value)
     try {
         App::Property* prop = getViewProviderPtr()->getDynamicPropertyByName(attr);
         if (prop) {
+            // Conversion hooks (__iter__/__int__/__float__) run inside setPyObject
+            // before aboutToSetValue(). Pin the owning document across that call.
+            App::Document::PropertyMutationFrameGuard frameGuard(
+                getViewProviderPtr()->propertyMutationGuardDocument()
+            );
             prop->setPyObject(value);
             return 1;
         }

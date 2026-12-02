@@ -15,7 +15,9 @@
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
 #include <App/Property.h>
+#include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
+#include <Base/Reader.h>
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 
@@ -27,6 +29,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -839,6 +842,83 @@ TEST_F(PropertyMutationCloseGuardTest, NestedPropertyMutationKeepsOuterGuardActi
         "import FreeCAD\n"
         "FreeCAD.closeDocument('" + _docName + "')\n"
         "assert '" + _docName + "' not in FreeCAD.listDocuments()\n";
+    EXPECT_NO_THROW(Base::Interpreter().runString(closeScript.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+}
+
+// Restore() runs loads/__del__ after aboutToSetValue() returns and before
+// hasSetValue(). That window has no frame of its own unless Restore holds one.
+TEST_F(PropertyMutationCloseGuardTest, PropertyPythonObjectRestoreHookCannotCloseDocument)
+{
+    GuiThreadSignalHarness gui;
+    ASSERT_TRUE(App::DocumentWouldBlock::isGuiThread());
+    ASSERT_FALSE(App::MainThreadSignalConfig::insideBlockingInvoke());
+
+    Base::PyGILStateLocker gil;
+    const std::string setup = "import FreeCAD\n"
+                              "doc_name = '"
+        + _docName
+        + "'\n"
+          "doc = FreeCAD.getDocument(doc_name)\n"
+          "obj = doc.addObject('App::FeaturePython', 'RestoreFeat')\n"
+          "obj.addProperty('App::PropertyPythonObject', 'Payload')\n"
+          "events = {'errors': [], 'succeeded': False}\n"
+          "def attempt_close(tag):\n"
+          "    try:\n"
+          "        FreeCAD.closeDocument(doc_name)\n"
+          "        events['succeeded'] = True\n"
+          "    except RuntimeError as exc:\n"
+          "        events['errors'].append((tag, str(exc)))\n"
+          "class Hook:\n"
+          "    def loads(self, state):\n"
+          "        attempt_close('restore-loads')\n"
+          "        self.loaded = True\n"
+          "obj.Payload = Hook()\n";
+    ASSERT_NO_THROW(Base::Interpreter().runString(setup.c_str()));
+
+    auto* object = _doc->getObject("RestoreFeat");
+    ASSERT_NE(object, nullptr);
+    auto* prop = dynamic_cast<App::PropertyPythonObject*>(object->getDynamicPropertyByName("Payload"));
+    ASSERT_NE(prop, nullptr);
+
+    // XMLReader::parseFirst consumes the root start tag, so the Python element
+    // has to be a child or Restore's readElement("Python") sees end-of-document.
+    const std::string xml = "<?xml version='1.0' encoding='utf-8'?>\n"
+                            "<Document>\n"
+                            "<Python value=\"{}\" json=\"yes\"/>\n"
+                            "</Document>\n";
+    std::stringstream data(xml);
+    Base::XMLReader reader("PropertyPythonObject.xml", data);
+    try {
+        prop->Restore(reader);
+    }
+    catch (const Base::Exception& exception) {
+        ADD_FAILURE() << exception.what();
+    }
+    catch (const std::exception& exception) {
+        ADD_FAILURE() << exception.what();
+    }
+
+    const std::string check = "import FreeCAD\n"
+                              "doc_name = '"
+        + _docName
+        + "'\n"
+          "obj = FreeCAD.getDocument(doc_name).getObject('RestoreFeat')\n"
+          "assert not events['succeeded'], f'reentrant close during Restore succeeded: {events}'\n"
+          "tags = [tag for tag, _ in events['errors']]\n"
+          "assert 'restore-loads' in tags, f'missing Restore loads refusal: {events}'\n"
+          "assert obj.Payload.loaded is True\n";
+    EXPECT_NO_THROW(Base::Interpreter().runString(check.c_str()));
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+    EXPECT_FALSE(_doc->propertyMutationFrameActiveOnCurrentThread());
+
+    const std::string closeScript = "import FreeCAD\n"
+                                    "FreeCAD.closeDocument('"
+        + _docName
+        + "')\n"
+          "assert '"
+        + _docName + "' not in FreeCAD.listDocuments()\n";
     EXPECT_NO_THROW(Base::Interpreter().runString(closeScript.c_str()));
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
 }

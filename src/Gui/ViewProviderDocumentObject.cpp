@@ -238,6 +238,7 @@ App::Property* ViewProviderDocumentObject::addDynamicProperty(
     bool hidden
 )
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     auto prop = ViewProvider::addDynamicProperty(type, name, group, doc, attr, ro, hidden);
     if (prop) {
         // transactions of view providers are also managed in App::Document.
@@ -283,6 +284,7 @@ bool ViewProviderDocumentObject::changeDynamicProperty(const App::Property* prop
 
 bool ViewProviderDocumentObject::renameDynamicProperty(App::Property* prop, const char* name)
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     const std::string oldName = prop && prop->getName() ? std::string(prop->getName())
                                                         : std::string {};
     const bool renamed = ViewProvider::renameDynamicProperty(prop, name);
