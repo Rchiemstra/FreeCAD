@@ -9,6 +9,11 @@ isolate_ci_job() {
   export XDG_CACHE_HOME="$root/cache"
   export XDG_RUNTIME_DIR="$root/runtime"
   mkdir -p "$HOME" "$TMPDIR" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+  # mktemp makes the root 0700. Tests that run as root start unprivileged children
+  # to exercise real permission errors, and those need a reachable, writable temp
+  # directory, as /tmp is outside the isolation.
+  chmod 711 "$root"
+  chmod 1777 "$TMPDIR"
   chmod 700 "$XDG_RUNTIME_DIR"
   echo "ARTIFACT isolation=$root"
 }
