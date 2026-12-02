@@ -687,13 +687,18 @@ void Application::initStyleParameterManager()
     Base::registerServiceImplementation(d->styleParameterManager);
 }
 
+void Application::reinstallMainThreadSignalHooks()
+{
+    App::MainThreadSignalConfig::setHooks(&qtIsMainThread, &qtInvokeOnMain);
+    App::MainThreadSignalConfig::setServiceHook(&qtServiceMarshalledTasks);
+}
+
 // clang-format off
 Application::Application(bool GUIenabled)
 {
     // App::GetApplication().Attach(this);
     if (GUIenabled) {
-        App::MainThreadSignalConfig::setHooks(&qtIsMainThread, &qtInvokeOnMain);
-        App::MainThreadSignalConfig::setServiceHook(&qtServiceMarshalledTasks);
+        reinstallMainThreadSignalHooks();
         installDocumentPresentationBoundaryHook();
 
         // NOLINTBEGIN

@@ -14,6 +14,7 @@
 #include <App/MainThreadSignal.h>
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Gui/Application.h>
@@ -23,6 +24,13 @@
 
 namespace
 {
+
+// Earlier Gui suites clear MainThreadSignal hooks in TearDown while
+// Gui::Application::Instance stays alive. This suite then skips construction
+// and isGuiThread() is false for the rest of the process. Put the production
+// hooks back for these tests only, and restore whatever was installed before.
+App::Test::MainThreadSignalHooks previousMainThreadHooks {};
+bool restoredClearedMainThreadHooks = false;
 
 class ViewProviderPropertyMutationCloseGuard: public ::testing::Test
 {
@@ -40,6 +48,19 @@ protected:
             Gui::Application::initApplication();
             Gui::Application::initOpenInventor();
             new Gui::Application(true);
+        }
+        if (!App::MainThreadSignalConfig::hasHooks()) {
+            previousMainThreadHooks = App::Test::exchangeMainThreadSignalHooks({});
+            Gui::Application::reinstallMainThreadSignalHooks();
+            restoredClearedMainThreadHooks = true;
+        }
+    }
+
+    static void TearDownTestSuite()
+    {
+        if (restoredClearedMainThreadHooks) {
+            static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previousMainThreadHooks));
+            restoredClearedMainThreadHooks = false;
         }
     }
 

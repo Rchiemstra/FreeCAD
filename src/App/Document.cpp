@@ -1394,6 +1394,31 @@ Document::CollaborationStructuralMutationGrant::~CollaborationStructuralMutation
 namespace
 {
 thread_local Document::PropertyMutationFrameGuard* activePropertyMutationFrameHead = nullptr;
+
+// The dependent named here is the one deferred external recompute is publishing.
+// Its touch signal is the last use of that document, so an observer may close it.
+thread_local Document* deferredExternalTouchCloseDocument = nullptr;
+
+class DeferredExternalTouchCloseScope
+{
+public:
+    explicit DeferredExternalTouchCloseScope(Document* document) noexcept
+        : _previous(deferredExternalTouchCloseDocument)
+    {
+        deferredExternalTouchCloseDocument = document;
+    }
+
+    ~DeferredExternalTouchCloseScope() noexcept
+    {
+        deferredExternalTouchCloseDocument = _previous;
+    }
+
+    DeferredExternalTouchCloseScope(const DeferredExternalTouchCloseScope&) = delete;
+    DeferredExternalTouchCloseScope& operator=(const DeferredExternalTouchCloseScope&) = delete;
+
+private:
+    Document* _previous;
+};
 }  // namespace
 
 Document::PropertyMutationFrameGuard::PropertyMutationFrameGuard(Document* document) noexcept
@@ -1982,6 +2007,9 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
             continue;
         }
         try {
+            // The touch signal is the last use of the dependent. Do not pin it:
+            // an observer is allowed to close that document from this publication.
+            DeferredExternalTouchCloseScope allowClose(record.document);
             record.object->enforceRecompute(record.propertyNames);
         }
         catch (const std::exception& exception) {
@@ -2429,6 +2457,10 @@ void Document::emitCollaborationTouchedObject(DocumentObject& object)
     if (d->collaborationCommitNotificationBarrier) {
         d->collaborationDeferredNotifications.push_back(
             {CollaborationDeferredNotificationKind::TouchedObject, &object});
+        return;
+    }
+    if (deferredExternalTouchCloseDocument == this) {
+        signalTouchedObject(object);
         return;
     }
     PropertyMutationFrameGuard frameGuard(*this);
