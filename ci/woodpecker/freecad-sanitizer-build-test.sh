@@ -270,7 +270,9 @@ if [ "$mode" = "asan" ] || [ "$mode" = "ubsan" ] || [ "$mode" = "lsan" ]; then
     sh "$script_dir/freecad-sanitizer-probes.sh"
   fi
   if [ "$mode" = "ubsan" ]; then
-    export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1:suppressions=$script_dir/sanitizers/ubsan.supp"
+    # allow_user_segv_handler=1:handle_segv=0: as for ASan below, the CrashReporter
+    # tests need FreeCAD's own SIGSEGV handler to run, not the sanitizer's.
+    export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1:allow_user_segv_handler=1:handle_segv=0:suppressions=$script_dir/sanitizers/ubsan.supp"
   fi
   if [ "$mode" = "asan" ] || [ "$mode" = "lsan" ]; then
     # allocator_may_return_null=1: intentional OOM tests must observe a null
