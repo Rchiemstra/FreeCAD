@@ -29,6 +29,7 @@
 #include <vtkCellArray.h>
 #include <vtkCellData.h>
 #include <vtkCellLinks.h>
+#include <vtkDataArray.h>
 #include <vtkDoubleArray.h>
 #include <vtkIdTypeArray.h>
 #include <vtkUnsignedCharArray.h>
@@ -39,6 +40,16 @@
 #include <type_traits>
 
 using namespace std;
+
+namespace
+{
+  // The arrays inside a vtkCellArray have a 32 or 64 bit integer type that VTK chooses. They are not
+  // of class vtkIdTypeArray, so they must be read through the interface of vtkDataArray.
+  vtkIdType GetIdValue( vtkDataArray* array, vtkIdType index )
+  {
+    return static_cast<vtkIdType>( array->GetComponent( index, 0 ));
+  }
+}
 
 SMDS_CellLinks* SMDS_CellLinks::New()
 {
@@ -254,10 +265,10 @@ void SMDS_UnstructuredGrid::compactGrid(std::vector<int>& idNodesOldToNew, int n
 #if VTK_VERSION_NUMBER >= VTK_VERSION_CHECK(9, 3, 20240112)
   if ( this->FaceLocations )
   {
-    vtkIdTypeArray *iniFaceLocO = (vtkIdTypeArray *)this->FaceLocations->GetOffsetsArray();
-    vtkIdTypeArray *iniFaceLocC = (vtkIdTypeArray *)this->FaceLocations->GetConnectivityArray();
-    vtkIdTypeArray *iniFaceO = (vtkIdTypeArray *)this->Faces->GetOffsetsArray();
-    vtkIdTypeArray *iniFaceC = (vtkIdTypeArray *)this->Faces->GetConnectivityArray();
+    vtkDataArray *iniFaceLocO = this->FaceLocations->GetOffsetsArray();
+    vtkDataArray *iniFaceLocC = this->FaceLocations->GetConnectivityArray();
+    vtkDataArray *iniFaceO = this->Faces->GetOffsetsArray();
+    vtkDataArray *iniFaceC = this->Faces->GetConnectivityArray();
     //
     vtkNew<vtkIdTypeArray> facesLoc_o; facesLoc_o->Initialize(); facesLoc_o->InsertNextValue(0);
     vtkNew<vtkIdTypeArray> facesLoc_c; facesLoc_c->Initialize();
@@ -271,21 +282,21 @@ void SMDS_UnstructuredGrid::compactGrid(std::vector<int>& idNodesOldToNew, int n
       int newCellId = idCellsOldToNew[oldCellId];
       if ( this->GetCellType(newCellId) == VTK_POLYHEDRON )
       {
-        vtkIdType oldStartFaceLocOff = iniFaceLocO->GetValue( oldCellId );
-        vtkIdType nCellFaces = iniFaceLocO->GetValue( oldCellId + 1 ) - oldStartFaceLocOff;
+        vtkIdType oldStartFaceLocOff = GetIdValue( iniFaceLocO, oldCellId );
+        vtkIdType nCellFaces = GetIdValue( iniFaceLocO, oldCellId + 1 ) - oldStartFaceLocOff;
         facesLoc_o_cur += nCellFaces;
         facesLoc_o->InsertNextValue( facesLoc_o_cur );
         for ( int n = 0; n < nCellFaces; n++ )
         {
           facesLoc_c->InsertNextValue( newFaceId++ );
-          int curFaceId = iniFaceLocC->GetValue( oldStartFaceLocOff + n );
-          int oldStartPtOfFaceOff = iniFaceO->GetValue( curFaceId );
-          int nbOfPts = iniFaceO->GetValue( curFaceId + 1 ) - oldStartPtOfFaceOff;
+          int curFaceId = GetIdValue( iniFaceLocC, oldStartFaceLocOff + n );
+          int oldStartPtOfFaceOff = GetIdValue( iniFaceO, curFaceId );
+          int nbOfPts = GetIdValue( iniFaceO, curFaceId + 1 ) - oldStartPtOfFaceOff;
           faces_o_cur += nbOfPts;
           faces_o->InsertNextValue( faces_o_cur );
           for( int m = 0 ; m < nbOfPts ; m++ )
           {
-            vtkIdType oldpt = iniFaceC->GetValue( oldStartPtOfFaceOff + m );
+            vtkIdType oldpt = GetIdValue( iniFaceC, oldStartPtOfFaceOff + m );
             int curPt = idNodesOldToNew[ oldpt ];
             faces_c->InsertNextValue( curPt );
           }
@@ -408,7 +419,7 @@ void SMDS_UnstructuredGrid::copyBloc(vtkUnsignedCharArray *newTypes,
       // (n1,n2,n3) and (id1,id2,...,idn1,id1,id2,...,idn2, ...)
       // The Locations array in vtk 7.x kept the positions of the n's of the above array: (0, idn1 + 1, idn2 + 2).
       // In vtk 9.x this array doesn't exist any more but its values can be determined with idni + i
-      vtkIdType oldLoc = ((vtkIdTypeArray *)(this->Connectivity->GetOffsetsArray()))->GetValue( j ) + j;
+      vtkIdType oldLoc = GetIdValue( this->Connectivity->GetOffsetsArray(), j ) + j;
       vtkIdType nbpts;
       vtkIdTypePtr oldPtsCell = 0;
       this->Connectivity->GetCell(oldLoc, nbpts, oldPtsCell);
