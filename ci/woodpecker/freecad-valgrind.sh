@@ -72,6 +72,9 @@ preload=""
 # How a GUI target starts. The test binaries choose offscreen themselves when
 # QT_QPA_PLATFORM is unset.
 gui_launch='env QT_QPA_PLATFORM=xcb xvfb-run -a -s "-screen 0 1024x768x24"'
+# ViewDropDocking models the offscreen backend's two-pixel window frame, as in
+# run-gtest.sh. Xvfb has no window manager and so no frame.
+dock_launch="env QT_QPA_PLATFORM=offscreen"
 # Valgrind runs one thread at a time. Without fair scheduling a thread that
 # polls in a loop keeps the CPU, and its peer never runs: 0 of 50 polls under
 # Helgrind, and App_tests_run hung 3 h 20 min under memcheck in pipeline 1328
@@ -102,6 +105,7 @@ else
   # instead of suppressing their reports: any thread FreeCAD starts is still
   # checked.
   gui_launch="env QT_QPA_PLATFORM=offscreen QT_NO_GUI_THREADPOOL=1"
+  dock_launch=$gui_launch
 fi
 
 # run_control NAME DEFECT: DEFECT "clean" must report nothing; any other value
@@ -181,20 +185,16 @@ if ldd "\$exe" | grep -E 'libasan|libtsan' >/dev/null; then
   echo "FATAL: \$exe is sanitized; Valgrind requires a normal debug build" >&2
   exit 1
 fi
-gui=0
+# The positional parameters now hold the launcher (none for App targets).
 case "\$name" in
-  *Gui*_tests_run|ViewDropDocking_tests_run) gui=1 ;;
+  ViewDropDocking_tests_run) set -- $dock_launch ;;
+  *Gui*_tests_run) set -- $gui_launch ;;
+  *) set -- ;;
 esac
 rm -f "\$log" "\$gtest"
 set +e
-if [ "\$gui" -eq 1 ]; then
-  (cd "\${TMPDIR:-/tmp}" && $gui_launch \\
-    env $preload valgrind $common_flags $child_flags "--xml-file=$reports/\$name.%p.xml" \\
-    "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
-else
-  (cd "\${TMPDIR:-/tmp}" && env $preload valgrind $common_flags $child_flags "--xml-file=$reports/\$name.%p.xml" \\
-    "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
-fi
+(cd "\${TMPDIR:-/tmp}" && "\$@" env $preload valgrind $common_flags $child_flags "--xml-file=$reports/\$name.%p.xml" \\
+  "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 rc=\$?
 set -e
 if [ "\$rc" -ne 0 ]; then

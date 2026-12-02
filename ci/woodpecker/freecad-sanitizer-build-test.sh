@@ -169,8 +169,13 @@ run_checked_gtest() {
     exit 1
   fi
   gui=0
+  platform=xcb
   case "$bin_name" in
-    *Gui*_tests_run|ViewDropDocking_tests_run) gui=1 ;;
+    # Same platforms as run-gtest.sh: this fixture models the offscreen
+    # backend's two-pixel window frame. Xvfb has no window manager and so no
+    # frame, which failed 6 docking tests under ASan in pipeline 1331.
+    ViewDropDocking_tests_run) gui=1; platform=offscreen ;;
+    *Gui*_tests_run) gui=1 ;;
   esac
   if [ "$gui" -eq 1 ] && [ "$mode" = "tsan" ]; then
     # Qt/Coin GUI loops report races whose stacks stay inside those libraries.
@@ -189,7 +194,10 @@ run_checked_gtest() {
   fi
   echo "== [$mode] running $bin_name (filter=$filter repeat=$repeat) =="
   set +e
-  if [ "$gui" -eq 1 ]; then
+  if [ "$gui" -eq 1 ] && [ "$platform" = offscreen ]; then
+    (cd "${TMPDIR:-/tmp}" && env QT_QPA_PLATFORM=offscreen "$@") >"$log" 2>&1
+    rc=$?
+  elif [ "$gui" -eq 1 ]; then
     # Same display contract as run-gtest.sh. Leaving QT_QPA_PLATFORM empty makes
     # BodyMaterialTest switch to offscreen, and those color assertions failed
     # under ASan on pipeline 1288 while the xcb debug run passed.

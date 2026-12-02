@@ -260,6 +260,43 @@ class WorkflowQualityGateTests(unittest.TestCase):
             path = CI_SCRIPTS / "sanitizers" / fname
             self.assertTrue(path.is_file(), f"missing suppression file: {path}")
 
+    def test_every_runner_starts_view_drop_docking_offscreen(self):
+        # The fixture models the offscreen backend's two-pixel window frame.
+        # Xvfb has no window manager and so no frame: 6 docking tests failed
+        # under ASan in pipeline 1331 when the sanitizer runner used Xvfb.
+        import re
+
+        for fname in (
+            "run-gtest.sh",
+            "freecad-sanitizer-build-test.sh",
+            "freecad-valgrind.sh",
+        ):
+            text = (CI_SCRIPTS / fname).read_text(encoding="utf-8")
+            self.assertNotRegex(
+                text,
+                r"\|\s*ViewDropDocking_tests_run\s*\)|ViewDropDocking_tests_run\s*\|",
+                f"{fname} groups ViewDropDocking with the Xvfb GUI targets",
+            )
+            arm = re.search(r"^\s*ViewDropDocking_tests_run\)(.*?);;", text, re.M | re.S)
+            self.assertIsNotNone(arm, f"{fname} has no ViewDropDocking launch")
+            launches = [arm.group(1)]
+            if "dock_launch" in arm.group(1):
+                # Resolve every assignment against the gui_launch set before it.
+                launches, gui_launch = [], ""
+                for line in text.splitlines():
+                    match = re.match(r"\s*(gui_launch|dock_launch)=(.*)$", line)
+                    if not match:
+                        continue
+                    value = match.group(2).replace("$gui_launch", gui_launch)
+                    if match.group(1) == "gui_launch":
+                        gui_launch = value
+                    else:
+                        launches.append(value)
+                self.assertTrue(launches, f"{fname} never sets dock_launch")
+            for launch in launches:
+                self.assertIn("offscreen", launch, fname)
+                self.assertNotIn("xvfb", launch, fname)
+
 
 class ParallelIntegrationTests(unittest.TestCase):
     def setUp(self):
