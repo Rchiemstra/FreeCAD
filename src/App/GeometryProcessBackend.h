@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 
+#include <FCGlobal.h>
+
 #include <chrono>
 #include <filesystem>
 #include <memory>
@@ -23,6 +25,11 @@ struct GeometryProcessBackendOptions
     std::chrono::milliseconds terminationGrace {500};
     std::chrono::hours completedArtifactRetention {24};
 };
+
+/** Options of the application's own backend: the defaults, with the two heartbeat limits stretched by
+ *  FREECAD_GEOMETRY_WORKER_TIME_SCALE (1 to 100). Set it where the worker runs many times slower
+ *  than normal, such as under Valgrind; a worker that stops is still noticed, only later. */
+AppExport GeometryProcessBackendOptions applicationGeometryProcessBackendOptions();
 
 /** Private process owner used only by the App-owned GeometryJobManager. */
 class GeometryJobProcessBackend

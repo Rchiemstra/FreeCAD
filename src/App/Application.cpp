@@ -332,7 +332,7 @@ Application::Application(std::map<std::string,std::string> &mConfig)
     _geometryJobManager = std::make_unique<GeometryJobManager>();
     if (!Internal::geometryWorkerRequested()) {
         _geometryJobManager->startProcessBackend(
-            Internal::GeometryProcessBackendOptions {});
+            Internal::applicationGeometryProcessBackendOptions());
     }
     setupPythonTypes();
 }

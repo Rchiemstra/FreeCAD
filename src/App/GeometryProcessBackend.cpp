@@ -851,6 +851,16 @@ private:
     std::vector<std::unique_ptr<Task>> tasks;
 };
 
+GeometryProcessBackendOptions App::Internal::applicationGeometryProcessBackendOptions()
+{
+    GeometryProcessBackendOptions options;
+    const int scale
+        = std::clamp(qEnvironmentVariableIntValue("FREECAD_GEOMETRY_WORKER_TIME_SCALE"), 1, 100);
+    options.startupHeartbeatTimeout *= scale;
+    options.heartbeatTimeout *= scale;
+    return options;
+}
+
 GeometryJobProcessBackend::GeometryJobProcessBackend(
     GeometryJobManager& manager,
     GeometryProcessBackendOptions options)

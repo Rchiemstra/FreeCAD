@@ -17,6 +17,7 @@
 #include <App/GeometryJobManager.h>
 #include <App/GeometryProcessBackend.h>
 #include <App/GeometryWorkerMain.h>
+#include <src/TimeScale.h>
 
 #include <atomic>
 #include <chrono>
@@ -54,9 +55,9 @@ public:
         options.executable = executable;
         options.workspaceRoot = root;
         options.pollInterval = 5ms;
-        options.startupHeartbeatTimeout = startupHeartbeat;
-        options.heartbeatTimeout = heartbeat;
-        options.terminationGrace = 250ms;
+        options.startupHeartbeatTimeout = tests::scaledTimeout(startupHeartbeat);
+        options.heartbeatTimeout = tests::scaledTimeout(heartbeat);
+        options.terminationGrace = tests::scaledTimeout(250ms);
         options.completedArtifactRetention = 1h;
         manager.startProcessBackend(std::move(options));
     }
@@ -176,7 +177,7 @@ GeometryJobRequest request(const std::string& operation,
     value.operationType = operation;
     value.coalescing = GeometryJobCoalescing::None;
     value.inputDigest.assign(64, 'a');
-    value.deadline = std::chrono::steady_clock::now() + lifetime;
+    value.deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(lifetime);
     return value;
 }
 
@@ -199,7 +200,7 @@ std::optional<GeometryJobStatus> waitForTerminal(GeometryJobManager& manager,
                                                  const GeometryJobId id,
                                                  const std::chrono::milliseconds timeout = 30s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto status = manager.status(id);
         if (status && terminal(status->state)) {
@@ -214,7 +215,7 @@ bool waitForProgress(GeometryJobManager& manager,
                      const GeometryJobId id,
                      const std::chrono::milliseconds timeout)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto status = manager.status(id);
         if (status && status->progress.fraction > 0.0) {
@@ -228,7 +229,7 @@ bool waitForProgress(GeometryJobManager& manager,
 bool waitForNoJobDirectories(const std::filesystem::path& root,
                              const std::chrono::milliseconds timeout = 5s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         bool found = false;
         std::error_code error;
@@ -252,7 +253,7 @@ bool waitForNoJobDirectories(const std::filesystem::path& root,
 std::optional<unsigned long> findChildPid(const std::filesystem::path& root,
                                           const std::chrono::milliseconds timeout = 5s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         std::error_code error;
         for (std::filesystem::recursive_directory_iterator iterator(root, error), end;
@@ -307,7 +308,7 @@ bool processIsAlive(const unsigned long processId)
 bool waitForDead(const unsigned long processId,
                  const std::chrono::milliseconds timeout = 5s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         if (!processIsAlive(processId)) {
             return true;
@@ -371,6 +372,23 @@ TEST(GeometryProcessBackendTest, installedFreeCADCmdRoundTripsAValidatedProbe)
     EXPECT_EQ(decoded.archive->sections.front().bytes,
               (std::vector<std::uint8_t> {1, 3, 3, 7}));
     EXPECT_TRUE(waitForNoJobDirectories(unicodeRoot));
+}
+
+TEST(GeometryProcessBackendTest, applicationHeartbeatLimitsFollowTheTimeScale)
+{
+    constexpr auto variable = "FREECAD_GEOMETRY_WORKER_TIME_SCALE";
+    const App::Internal::GeometryProcessBackendOptions defaults;
+    const auto expectScale = [&](const char* value, const int scale) {
+        const ScopedEnvironment environment(variable, value);
+        const auto options = App::Internal::applicationGeometryProcessBackendOptions();
+        EXPECT_EQ(options.startupHeartbeatTimeout, defaults.startupHeartbeatTimeout * scale) << value;
+        EXPECT_EQ(options.heartbeatTimeout, defaults.heartbeatTimeout * scale) << value;
+    };
+    expectScale("20", 20);
+    expectScale("0", 1);
+    expectScale("-5", 1);
+    expectScale("fast", 1);
+    expectScale("1000", 100);
 }
 
 TEST(GeometryProcessBackendTest, installedWorkerDoesNotLoadTheLiveGuiUserProfile)
