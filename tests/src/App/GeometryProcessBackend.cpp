@@ -163,11 +163,14 @@ private:
     std::optional<std::string> previous;
 };
 
-// Starting the installed worker executable can take more than 10 s on a loaded test machine.
+// A job's deadline counts from submit, and before each worker starts the backend
+// hashes the worker and libFreeCADApp (over 100 MB in a debug build).  On a loaded
+// test machine that can take more than 10 s.  Only tests about deadlines pass a
+// short lifetime; for every other job the deadline must not be what ends it.
 constexpr std::chrono::milliseconds installedWorkerLifetime = 120s;
 
 GeometryJobRequest request(const std::string& operation,
-                           const std::chrono::milliseconds lifetime = 10s)
+                           const std::chrono::milliseconds lifetime = installedWorkerLifetime)
 {
     GeometryJobRequest value;
     value.operationType = operation;
@@ -479,7 +482,7 @@ TEST(GeometryProcessBackendTest, classifiesCrashOomTimeoutAndLostHeartbeat)
     EXPECT_EQ(state->state, GeometryJobState::DeadlineExceeded);
     ASSERT_TRUE(manager.takeResult(timeout).has_value());
 
-    const auto noHeartbeat = manager.submit(request("Test.NoHeartbeat", 5s), archive());
+    const auto noHeartbeat = manager.submit(request("Test.NoHeartbeat"), archive());
     state = waitForTerminal(manager, noHeartbeat);
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, GeometryJobState::WorkerCrashed);
