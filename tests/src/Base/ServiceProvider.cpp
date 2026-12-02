@@ -108,3 +108,26 @@ TEST(ServiceProvider, provideAllImplementations)
     ++it;
     EXPECT_EQ(it, implementations.end());
 }
+
+TEST(ServiceProvider, unregisterImplementation)
+{
+    // Arrange
+    Base::ServiceProvider serviceProvider;
+    FirstServiceImplementation first;
+    SecondServiceImplementation second;
+    FirstServiceImplementation unknown;
+
+    serviceProvider.registerImplementation<SimpleService>(&first);
+    serviceProvider.registerImplementation<SimpleService>(&second);
+
+    // Act
+    serviceProvider.unregisterImplementation<SimpleService>(&unknown);
+    serviceProvider.unregisterImplementation<SimpleService>(&second);
+
+    // Assert
+    EXPECT_EQ(serviceProvider.all<SimpleService>().size(), 1);
+    EXPECT_EQ(serviceProvider.provide<SimpleService>(), &first);
+
+    serviceProvider.unregisterImplementation<SimpleService>(&first);
+    EXPECT_EQ(serviceProvider.provide<SimpleService>(), nullptr);
+}
