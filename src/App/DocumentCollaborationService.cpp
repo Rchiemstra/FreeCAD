@@ -1665,7 +1665,7 @@ DocumentCollaborationService::commitCompatibilityMutationWithOptionsOnDocumentTh
                                            "compatibility mutation callback is required");
     }
 
-    std::unique_lock lock(_document.collaborationCommitMutex());
+    Document::CollaborationCommitLock lock(_document);
     const auto identity = _document.collaborationIdentity();
     if (identity.state != DocumentLifecycleState::Live) {
         return rejectedCompatibilityCommit(DocumentCommitStatus::StaleDocument,
@@ -2028,7 +2028,7 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
                                            "atomic compatibility callback is required");
     }
 
-    std::unique_lock lock(_document.collaborationCommitMutex());
+    Document::CollaborationCommitLock lock(_document);
     const auto identity = _document.collaborationIdentity();
     if (identity.state != DocumentLifecycleState::Live) {
         return rejectedCompatibilityCommit(DocumentCommitStatus::StaleDocument,

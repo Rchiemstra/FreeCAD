@@ -1390,7 +1390,8 @@ Document::CollaborationStructuralMutationGrant::~CollaborationStructuralMutation
 
 bool Document::collaborationStableNotificationActive() const noexcept
 {
-    return d->collaborationStableNotificationDepth.load(std::memory_order_acquire) != 0;
+    const auto state = d->collaborationStableNotification;
+    return state && state->depth.load(std::memory_order_acquire) != 0;
 }
 
 namespace
@@ -1422,6 +1423,30 @@ std::mutex recomputeTeardownAdmissionHookMutex;
 std::function<void()> recomputeTeardownAdmissionHook;
 std::mutex stableCloseWaitHookMutex;
 std::function<void()> stableCloseWaitHook;
+std::function<void()> stableCloseAfterWaitHook;
+std::function<void()> provisionalCloseSealHook;
+std::mutex deferredExternalPoisonLockHookMutex;
+std::function<void(Document&)> deferredExternalPoisonLockHook;
+std::mutex deferredObserverChainHookMutex;
+std::function<void(std::weak_ptr<void>)> deferredObserverChainHook;
+std::function<void()> deferredObserverEnqueueHook;
+
+void noteDeferredExternalPoisonLock(Document& document) noexcept
+{
+    std::function<void(Document&)> hook;
+    {
+        std::lock_guard lock(deferredExternalPoisonLockHookMutex);
+        hook = deferredExternalPoisonLockHook;
+    }
+    if (!hook) {
+        return;
+    }
+    try {
+        hook(document);
+    }
+    catch (...) {
+    }
+}
 }  // namespace
 
 bool Document::collaborationStableNotificationGuardOwnedByThisThread() noexcept
@@ -1437,21 +1462,39 @@ std::unique_lock<std::mutex> Document::acquireCollaborationTeardownCloseAdmissio
 
 unsigned int Document::raiseCollaborationStableNotification() const
 {
-    std::lock_guard lock(d->collaborationStableNotificationMutex);
-    return d->collaborationStableNotificationDepth.fetch_add(1, std::memory_order_acq_rel);
+    const auto state = d->collaborationStableNotification;
+    if (!state) {
+        return 0;
+    }
+    std::lock_guard lock(state->mutex);
+    return state->depth.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void Document::dropCollaborationStableNotification() const noexcept
 {
-    {
-        std::lock_guard lock(d->collaborationStableNotificationMutex);
-        d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
+    const auto state = d->collaborationStableNotification;
+    if (!state) {
+        return;
     }
-    d->collaborationStableNotificationCv.notify_all();
+    {
+        std::lock_guard lock(state->mutex);
+        state->depth.fetch_sub(1, std::memory_order_release);
+    }
+    state->cv.notify_all();
 }
 
-void Document::waitUntilCollaborationStableNotificationsIdle() const
+std::shared_ptr<CollaborationStableNotificationState>
+Document::collaborationStableNotificationState() const
 {
+    return d->collaborationStableNotification;
+}
+
+void Document::waitOnCollaborationStableNotification(
+    const std::shared_ptr<CollaborationStableNotificationState>& state)
+{
+    if (!state) {
+        return;
+    }
     std::function<void()> hook;
     {
         std::lock_guard lock(stableCloseWaitHookMutex);
@@ -1460,10 +1503,25 @@ void Document::waitUntilCollaborationStableNotificationsIdle() const
     if (hook) {
         hook();
     }
-    std::unique_lock lock(d->collaborationStableNotificationMutex);
-    d->collaborationStableNotificationCv.wait(lock, [this] {
-        return d->collaborationStableNotificationDepth.load(std::memory_order_acquire) == 0;
-    });
+    {
+        std::unique_lock lock(state->mutex);
+        state->cv.wait(lock, [&] {
+            return state->abandoned || state->depth.load(std::memory_order_acquire) == 0;
+        });
+    }
+    std::function<void()> after;
+    {
+        std::lock_guard lock(stableCloseWaitHookMutex);
+        after = stableCloseAfterWaitHook;
+    }
+    if (after) {
+        after();
+    }
+}
+
+void Document::waitUntilCollaborationStableNotificationsIdle() const
+{
+    waitOnCollaborationStableNotification(d->collaborationStableNotification);
 }
 
 void Document::setRecomputeTeardownAdmissionHookForTesting(std::function<void()> hook)
@@ -1476,6 +1534,132 @@ void Document::setStableCloseWaitHookForTesting(std::function<void()> hook)
 {
     std::lock_guard lock(stableCloseWaitHookMutex);
     stableCloseWaitHook = std::move(hook);
+}
+
+void Document::setStableCloseAfterWaitHookForTesting(std::function<void()> hook)
+{
+    std::lock_guard lock(stableCloseWaitHookMutex);
+    stableCloseAfterWaitHook = std::move(hook);
+}
+
+void Document::setProvisionalCloseSealHookForTesting(std::function<void()> hook)
+{
+    std::lock_guard lock(stableCloseWaitHookMutex);
+    provisionalCloseSealHook = std::move(hook);
+}
+
+std::function<void()> Document::provisionalCloseSealHookForTesting()
+{
+    std::lock_guard lock(stableCloseWaitHookMutex);
+    return provisionalCloseSealHook;
+}
+
+void Document::setDeferredExternalPoisonLockHookForTesting(std::function<void(Document&)> hook)
+{
+    std::lock_guard lock(deferredExternalPoisonLockHookMutex);
+    deferredExternalPoisonLockHook = std::move(hook);
+}
+
+void Document::setDeferredObserverChainHookForTesting(
+    std::function<void(std::weak_ptr<void>)> hook)
+{
+    std::lock_guard lock(deferredObserverChainHookMutex);
+    deferredObserverChainHook = std::move(hook);
+}
+
+void Document::setDeferredObserverEnqueueHookForTesting(std::function<void()> hook)
+{
+    std::lock_guard lock(deferredObserverChainHookMutex);
+    deferredObserverEnqueueHook = std::move(hook);
+}
+
+void Document::armProvisionalCloseTouches(
+    const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate) noexcept
+{
+    if (!gate) {
+        return;
+    }
+    std::lock_guard lock(gate->mutex);
+    if (gate->irrevocableCloseTouches) {
+        return;
+    }
+    gate->provisionalCloseTouches = true;
+    if (!gate->touchBucket) {
+        gate->touchBucket = std::make_shared<Internal::ProvisionalCloseTouchBucket>();
+    }
+}
+
+Document::UnresolvedCloseTouchRetention Document::retainUnresolvedCloseTouch(
+    const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate,
+    const bool closeCommandMayFail,
+    std::function<void()> replay)
+{
+    if (!gate || !replay) {
+        return UnresolvedCloseTouchRetention::Drop;
+    }
+    std::shared_ptr<Internal::ProvisionalCloseTouchBucket> bucket;
+    {
+        std::lock_guard lock(gate->mutex);
+        if (gate->irrevocableCloseTouches) {
+            return UnresolvedCloseTouchRetention::Drop;
+        }
+        if (!gate->touchBucket && (gate->provisionalCloseTouches || closeCommandMayFail)) {
+            gate->provisionalCloseTouches = true;
+            gate->touchBucket = std::make_shared<Internal::ProvisionalCloseTouchBucket>();
+        }
+        bucket = gate->touchBucket;
+    }
+    if (!bucket) {
+        return UnresolvedCloseTouchRetention::Drop;
+    }
+    std::lock_guard lock(bucket->mutex);
+    if (!bucket->open) {
+        return UnresolvedCloseTouchRetention::RunNow;
+    }
+    bucket->replays.push_back(std::move(replay));
+    return UnresolvedCloseTouchRetention::Queued;
+}
+
+std::vector<std::function<void()>> Document::takeUnresolvedCloseTouches(
+    const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate,
+    const bool committed) noexcept
+{
+    if (!gate) {
+        return {};
+    }
+    std::shared_ptr<Internal::ProvisionalCloseTouchBucket> bucket;
+    {
+        std::lock_guard lock(gate->mutex);
+        bucket = std::exchange(gate->touchBucket, nullptr);
+        gate->provisionalCloseTouches = false;
+        if (committed) {
+            gate->irrevocableCloseTouches = true;
+        }
+    }
+    if (!bucket) {
+        return {};
+    }
+    std::lock_guard lock(bucket->mutex);
+    bucket->open = false;
+    if (committed) {
+        bucket->replays.clear();
+        return {};
+    }
+    return std::move(bucket->replays);
+}
+
+void Document::dispatchUnresolvedCloseTouches(std::vector<std::function<void()>> replays) noexcept
+{
+    for (auto& replay : replays) {
+        if (!replay) {
+            continue;
+        }
+        try {
+            replay();
+        }
+        catch (...) {
+        }
+    }
 }
 
 bool Document::collaborationPendingRemovalProcessing() const noexcept
@@ -2010,39 +2194,109 @@ std::mutex& externalDependencyEdgeMutex()
 std::mutex externalDependentCaptureHookMutex;
 std::function<void()> externalDependentCaptureHook;
 
+struct DeferredObserverChain
+{
+    std::vector<DeferredExternalObserverStep> steps;
+    std::function<void(std::size_t)> post;
+};
+
+thread_local int collaborationCommitLockDepth = 0;
+thread_local std::vector<std::future<void>> deferredObserverPosts;
+
+void drainDeferredExternalObserverPosts()
+{
+    while (!deferredObserverPosts.empty()) {
+        auto posts = std::move(deferredObserverPosts);
+        deferredObserverPosts.clear();
+        for (auto& post : posts) {
+            if (!post.valid()) {
+                continue;
+            }
+            try {
+                post.wait();
+            }
+            catch (...) {
+            }
+        }
+    }
+}
+
+struct DeferredObserverAdvance
+{
+    std::shared_ptr<DeferredObserverChain> chain;
+    std::size_t next {0};
+    bool armed {true};
+
+    void fire()
+    {
+        if (!armed) {
+            return;
+        }
+        armed = false;
+        // Drop our reference before posting so the chain expires when the last
+        // step returns, without destroying the function that is running.
+        auto held = std::move(chain);
+        if (held && held->post) {
+            held->post(next);
+        }
+    }
+
+    ~DeferredObserverAdvance()
+    {
+        fire();
+    }
+};
+
 void postDeferredExternalObserverChain(
     const std::shared_ptr<std::vector<DeferredExternalObserverStep>>& observers)
 {
     if (!observers || observers->empty()) {
         return;
     }
-    // Each step posts the next one. The source commit does not wait, so a
-    // touch observer can take the source commit mutex without deadlocking.
-    // Order is what lets the first touch close a later sibling before that
-    // sibling signals.
-    auto postFrom = std::make_shared<std::function<void(std::size_t)>>();
-    *postFrom = [observers, postFrom](std::size_t index) {
-        while (index < observers->size()) {
-            const auto lane = (*observers)[index].lane.lock();
+    auto chain = std::make_shared<DeferredObserverChain>();
+    chain->steps = std::move(*observers);
+    observers->clear();
+    {
+        std::function<void(std::weak_ptr<void>)> hook;
+        {
+            std::lock_guard lock(deferredObserverChainHookMutex);
+            hook = deferredObserverChainHook;
+        }
+        if (hook) {
+            std::shared_ptr<void> alias(chain, chain.get());
+            hook(std::weak_ptr<void>(alias));
+        }
+    }
+    // The posted callable is the only owner of the chain. Its destructor
+    // advances exactly once, including when irrevocable close discards it.
+    std::weak_ptr<DeferredObserverChain> weak = chain;
+    chain->post = [weak](std::size_t index) {
+        const auto chain = weak.lock();
+        if (!chain) {
+            return;
+        }
+        while (index < chain->steps.size()) {
+            const auto lane = chain->steps[index].lane.lock();
             if (!lane || lane->isClosingOrShuttingDown()) {
                 ++index;
                 continue;
             }
             try {
                 const auto step = index;
-                const auto next = index + 1;
-                static_cast<void>(lane->postToOwner(
-                    [observers, postFrom, step, next]() noexcept {
+                auto advance = std::make_shared<DeferredObserverAdvance>();
+                advance->chain = chain;
+                advance->next = index + 1;
+                deferredObserverPosts.push_back(lane->postToOwner(
+                    [weak, step, advance]() noexcept {
                         try {
-                            if ((*observers)[step].replay) {
-                                (*observers)[step].replay();
+                            if (const auto chain = weak.lock();
+                                chain && step < chain->steps.size() && chain->steps[step].replay) {
+                                chain->steps[step].replay();
                             }
                         }
                         catch (...) {
                         }
-                        if (auto continuation = *postFrom) {
-                            continuation(next);
-                        }
+                        advance->fire();
                     },
                     true));
                 return;
@@ -2054,12 +2308,74 @@ void postDeferredExternalObserverChain(
                 ++index;
             }
         }
-        *postFrom = nullptr;
     };
-    (*postFrom)(0);
+    std::function<void()> enqueueHook;
+    {
+        std::lock_guard lock(deferredObserverChainHookMutex);
+        enqueueHook = deferredObserverEnqueueHook;
+    }
+    if (enqueueHook) {
+        setOwnerDispatchQueuedHookForTesting(std::move(enqueueHook));
+    }
+    try {
+        chain->post(0);
+    }
+    catch (...) {
+        setOwnerDispatchQueuedHookForTesting(nullptr);
+        throw;
+    }
+    setOwnerDispatchQueuedHookForTesting(nullptr);
+    chain.reset();
+    // The caller still holds the source commit mutex. Leave the posts for that
+    // lock's destructor, which waits only after releasing the mutex.
+    if (collaborationCommitLockDepth == 0) {
+        drainDeferredExternalObserverPosts();
+    }
 }
 
 }  // namespace
+
+Document::CollaborationCommitLock::CollaborationCommitLock(Document& document)
+    : _document(&document)
+    , _lock(document.collaborationCommitMutex())
+    , _counted(true)
+{
+    ++collaborationCommitLockDepth;
+}
+
+Document::CollaborationCommitLock::~CollaborationCommitLock()
+{
+    if (_lock.owns_lock()) {
+        _lock.unlock();
+    }
+    if (_counted) {
+        --collaborationCommitLockDepth;
+        _counted = false;
+    }
+    if (collaborationCommitLockDepth == 0) {
+        drainDeferredExternalObserverPosts();
+    }
+}
+
+void Document::CollaborationCommitLock::lock()
+{
+    _lock.lock();
+    if (!_counted) {
+        ++collaborationCommitLockDepth;
+        _counted = true;
+    }
+}
+
+void Document::CollaborationCommitLock::unlock()
+{
+    if (_lock.owns_lock()) {
+        _lock.unlock();
+    }
+    if (_counted) {
+        --collaborationCommitLockDepth;
+        _counted = false;
+    }
+}
 
 void Document::setExternalDependentCaptureHookForTesting(std::function<void()> hook)
 {
@@ -2116,6 +2432,7 @@ bool Document::executeDeferredExternalRecompute(
                     if (!doc || !deferredExternalIdentityMatches(*doc, identity)) {
                         return;
                     }
+                    noteDeferredExternalPoisonLock(*doc);
                     std::lock_guard<std::recursive_mutex> commitLock(doc->collaborationCommitMutex());
                     DocumentGraphWriteGuard graphLock(*doc->d);
                     doc->poisonCollaborationCommit("deferred external recompute propagation failed");
@@ -2136,6 +2453,7 @@ bool Document::executeDeferredExternalRecompute(
 
     const auto poisonTarget = [](Document& target) noexcept {
         try {
+            noteDeferredExternalPoisonLock(target);
             std::lock_guard<std::recursive_mutex> commitLock(target.collaborationCommitMutex());
             DocumentGraphWriteGuard graphLock(*target.d);
             target.poisonCollaborationCommit("deferred external recompute propagation failed");
@@ -2235,7 +2553,15 @@ bool Document::executeDeferredExternalRecompute(
         if (callerWillPoison && !attempt.runInline) {
             if (const auto lane = attempt.targetLane.lock();
                 lane && !lane->isClosingOrShuttingDown()) {
-                std::function<void()> replay = [attempt, touchedToEmit]() noexcept {
+                // Replay inputs only. Capturing `attempt` would own deferredObservers,
+                // and that vector owns this replay, so the chain would never expire.
+                std::function<void()> replay = [
+                    lifetimeGate = attempt.lifetimeGate,
+                    documentIdentity = attempt.documentIdentity,
+                    sourceLifetimeGate = attempt.sourceLifetimeGate,
+                    sourceIdentity = attempt.sourceIdentity,
+                    touchedToEmit
+                ]() noexcept {
                             const auto poisonParticipant =
                                 [](const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate,
                                    const DocumentIdentity& identity) noexcept {
@@ -2270,6 +2596,7 @@ bool Document::executeDeferredExternalRecompute(
                                                     || !deferredExternalIdentityMatches(*doc, identity)) {
                                                     return;
                                                 }
+                                                noteDeferredExternalPoisonLock(*doc);
                                                 std::lock_guard<std::recursive_mutex> commitLock(
                                                     doc->collaborationCommitMutex()
                                                 );
@@ -2304,19 +2631,17 @@ bool Document::executeDeferredExternalRecompute(
                                     }
                                 };
                             try {
-                                const DocumentCollaborationService::LifecyclePin pin(
-                                    attempt.lifetimeGate
-                                );
+                                const DocumentCollaborationService::LifecyclePin pin(lifetimeGate);
                                 auto* targetDocument = pin.document();
                                 if (!targetDocument
                                     || !deferredExternalIdentityMatches(
                                         *targetDocument,
-                                        attempt.documentIdentity
+                                        documentIdentity
                                     )) {
                                     return;
                                 }
                                 targetDocument->replayDeferredExternalTouchedObjects(
-                                    attempt.documentIdentity,
+                                    documentIdentity,
                                     touchedToEmit
                                 );
                             }
@@ -2325,12 +2650,9 @@ bool Document::executeDeferredExternalRecompute(
                                     "Deferred external recompute propagation failed: "
                                     << exception.what()
                                 );
-                                poisonParticipant(attempt.lifetimeGate, attempt.documentIdentity);
-                                if (attempt.sourceIdentity) {
-                                    poisonParticipant(
-                                        attempt.sourceLifetimeGate,
-                                        *attempt.sourceIdentity
-                                    );
+                                poisonParticipant(lifetimeGate, documentIdentity);
+                                if (sourceIdentity) {
+                                    poisonParticipant(sourceLifetimeGate, *sourceIdentity);
                                 }
                             }
                             catch (...) {
@@ -2338,12 +2660,9 @@ bool Document::executeDeferredExternalRecompute(
                                     "Deferred external recompute propagation failed with "
                                     "unknown exception"
                                 );
-                                poisonParticipant(attempt.lifetimeGate, attempt.documentIdentity);
-                                if (attempt.sourceIdentity) {
-                                    poisonParticipant(
-                                        attempt.sourceLifetimeGate,
-                                        *attempt.sourceIdentity
-                                    );
+                                poisonParticipant(lifetimeGate, documentIdentity);
+                                if (sourceIdentity) {
+                                    poisonParticipant(sourceLifetimeGate, *sourceIdentity);
                                 }
                             }
                         };
@@ -2543,6 +2862,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         const auto sourceIdentity = GetApplication().collaborationRegistry().identity(*this);
         const auto poisonSourceHere = [this]() noexcept {
             try {
+                noteDeferredExternalPoisonLock(*this);
                 std::lock_guard<std::recursive_mutex> commitLock(collaborationCommitMutex());
                 DocumentGraphWriteGuard graphLock(*d);
                 poisonCollaborationCommit("deferred external recompute propagation failed");
@@ -2553,6 +2873,51 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         };
 
         auto deferredObservers = std::make_shared<std::vector<DeferredExternalObserverStep>>();
+
+        const auto replayDeferredTouch = [](DeferredExternalRecomputeAttempt attempt) {
+            try {
+                const auto lane = attempt.targetLane.lock();
+                if (lane && !lane->isOwnerThread() && !lane->isClosingOrShuttingDown()) {
+                    static_cast<void>(lane->postToOwner(
+                        [attempt]() noexcept {
+                            try {
+                                static_cast<void>(
+                                    executeDeferredExternalRecompute(attempt, true));
+                            }
+                            catch (...) {
+                            }
+                        },
+                        true));
+                    return;
+                }
+                static_cast<void>(executeDeferredExternalRecompute(attempt, true));
+            }
+            catch (...) {
+            }
+        };
+        const auto holdUnresolvedTouch =
+            [&](DeferredExternalRecomputeAttempt attempt, const bool closeCommandMayFail) {
+                const auto lane = attempt.targetLane.lock();
+                const bool stillClosing = lane
+                    && (lane->isClosingOrShuttingDown() || closeCommandMayFail);
+                auto replay = [replayDeferredTouch, attempt]() {
+                    replayDeferredTouch(attempt);
+                };
+                const auto decision = retainUnresolvedCloseTouch(
+                    attempt.lifetimeGate,
+                    closeCommandMayFail,
+                    replay);
+                if (decision == UnresolvedCloseTouchRetention::Queued) {
+                    return;
+                }
+                if (decision == UnresolvedCloseTouchRetention::RunNow || !stillClosing) {
+                    const DocumentCollaborationService::LifecyclePin pin(attempt.lifetimeGate);
+                    if (pin.document()
+                        && deferredExternalIdentityMatches(*pin.document(), attempt.documentIdentity)) {
+                        replay();
+                    }
+                }
+            };
 
         for (auto& record : externalRecomputes) {
             if (!record.lifetimeGate || !record.object || record.objectId == 0
@@ -2566,6 +2931,33 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
                     const DocumentCollaborationService::LifecyclePin pin(record.lifetimeGate);
                     auto* targetDocument = pin.document();
                     if (!targetDocument) {
+                        std::shared_ptr<DocumentExecutionLane> recoveredLane;
+                        {
+                            std::lock_guard gateLock(record.lifetimeGate->mutex);
+                            if (auto* sealedDocument = record.lifetimeGate->document) {
+                                if (auto* lane = sealedDocument->executionLane()) {
+                                    recoveredLane = lane->shared_from_this();
+                                }
+                            }
+                        }
+                        const bool commandMayFail = recoveredLane
+                            && recoveredLane->provisionalCloseCommandActive();
+                        holdUnresolvedTouch(
+                            DeferredExternalRecomputeAttempt {
+                                record.lifetimeGate,
+                                record.documentIdentity,
+                                record.object,
+                                record.objectId,
+                                record.propertyNames,
+                                sourceLifetimeGate,
+                                sourceIdentity,
+                                recoveredLane,
+                                false,
+                                nullptr,
+                                false,
+                                deferredObservers,
+                            },
+                            commandMayFail);
                         continue;
                     }
                     if (GetApplication().collaborationRegistry().validate(
@@ -2633,7 +3025,11 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
                         targetLaneWasIdle.get());
                 }
                 catch (const DocumentWouldBlock&) {
-                    // Target lane is closing or shutting down; skip without poisoning.
+                    // An active Close command rejects dispatch before its outcome
+                    // is known. Keep the touch until that close resolves.
+                    const bool commandMayFail = targetLane
+                        && targetLane->provisionalCloseCommandActive();
+                    holdUnresolvedTouch(attempt, commandMayFail);
                     continue;
                 }
 
@@ -5201,6 +5597,14 @@ Document::FileChangeTrackingScope::~FileChangeTrackingScope()
 
 Document::~Document()
 {
+    if (d && d->collaborationStableNotification) {
+        const auto state = d->collaborationStableNotification;
+        {
+            std::lock_guard lock(state->mutex);
+            state->abandoned = true;
+        }
+        state->cv.notify_all();
+    }
 #ifdef FC_LOGUPDATECHAIN
     Console().log("-App::Document: {} {}\n", getName(), this);
 #endif
@@ -8775,7 +9179,20 @@ void Document::finalizeCollaborationRecomputeTeardown()
     std::vector<Document*> teardownDocuments;
     {
         const auto admission = acquireCollaborationTeardownCloseAdmission();
-        teardownDocuments = GetApplication().getDocuments();
+        const auto openDocuments = GetApplication().getDocuments();
+        teardownDocuments.reserve(openDocuments.size());
+        for (auto* candidate : openDocuments) {
+            if (!candidate) {
+                continue;
+            }
+            const auto identity = GetApplication().collaborationRegistry().identity(*candidate);
+            // A document already past Live is being destroyed. Skip it instead of
+            // holding the close-admission lock until that destruction finishes.
+            if (!identity || identity->state != DocumentLifecycleState::Live) {
+                continue;
+            }
+            teardownDocuments.push_back(candidate);
+        }
         std::size_t protectedDocumentCount = 0;
         try {
             for (auto* teardownDocument : teardownDocuments) {

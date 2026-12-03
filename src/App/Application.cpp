@@ -124,6 +124,7 @@
 #include "TranslationQtBridge.h"
 #include "Services.h"
 #include "Document.h"
+#include "private/DocumentP.h"
 #include "DocumentExecutionLane.h"
 #include "DocumentRevisionIndex.h"
 #include "DocumentObjectFileIncluded.h"
@@ -656,23 +657,60 @@ bool Application::closeDocument(const char* name)
     // the close there races the guard: the same close retries cleanly once the
     // owning thread drops it. The owning thread itself must still fail, or it
     // would wait for a guard it is responsible for releasing.
+    // Admission covers only the decision to close. Pin drain and delete
+    // observers run without it, so one document's observer can close a sibling.
     auto teardownAdmission = Document::acquireCollaborationTeardownCloseAdmission();
     for (;;) {
         auto pos = DocMap.find(name);
         if (pos == DocMap.end()) {  // no such document
             return false;
         }
+        DocumentInstanceId waitedInstance = 0;
+        try {
+            const auto identity = pos->second->collaborationIdentity();
+            if (identity.state != DocumentLifecycleState::Live) {
+                return false;
+            }
+            waitedInstance = identity.instanceId;
+        }
+        catch (const Base::RuntimeError&) {
+            return false;
+        }
         if (pos->second->collaborationPendingRemovalProcessing()
             || pos->second->isTransactionLocked()) {
             return false;
         }
-        if (pos->second->collaborationStableNotificationActive()) {
-            if (Document::collaborationStableNotificationGuardOwnedByThisThread()) {
+        const auto waitForStableNotification = [&]() -> bool {
+            // The GUI thread delivering signalBecameStable does not own the
+            // emitter's thread-local guard. Waiting here waits for this callback.
+            if (Document::collaborationStableNotificationGuardOwnedByThisThread()
+                || MainThreadSignalConfig::insideBlockingInvoke()) {
                 return false;
             }
+            auto waitState = pos->second->collaborationStableNotificationState();
+            const auto instanceId = waitedInstance;
             teardownAdmission.unlock();
-            pos->second->waitUntilCollaborationStableNotificationsIdle();
+            Document::waitOnCollaborationStableNotification(waitState);
             teardownAdmission.lock();
+            pos = DocMap.find(name);
+            if (pos == DocMap.end()) {
+                return false;
+            }
+            try {
+                const auto identity = pos->second->collaborationIdentity();
+                if (identity.instanceId != instanceId) {
+                    return false;
+                }
+            }
+            catch (const Base::RuntimeError&) {
+                return false;
+            }
+            return true;
+        };
+        if (pos->second->collaborationStableNotificationActive()) {
+            if (!waitForStableNotification()) {
+                return false;
+            }
             continue;
         }
         if (MainThreadSignalConfig::hasHooks()
@@ -701,11 +739,19 @@ bool Application::closeDocument(const char* name)
         };
         bool collaborationAccessGateSealed = false;
         BOOST_SCOPE_EXIT_ALL(&) {
-            if (collaborationAccessGateSealed) {
+            if (!collaborationAccessGateSealed) {
+                return;
+            }
+            {
                 std::lock_guard lock(collaborationLifetimeGate->mutex);
                 collaborationLifetimeGate->sealed = false;
                 collaborationLifetimeGate->changed.notify_all();
             }
+            collaborationAccessGateSealed = false;
+            // The seal was provisional. Run touches that observed it only after
+            // new pins can succeed again.
+            auto replays = Document::takeUnresolvedCloseTouches(collaborationLifetimeGate, false);
+            Document::dispatchUnresolvedCloseTouches(std::move(replays));
         };
 
         // A close requested recursively from a collaboration service call cannot
@@ -725,7 +771,14 @@ bool Application::closeDocument(const char* name)
                 return false;
             }
             collaborationLifetimeGate->sealed = true;
+            collaborationLifetimeGate->provisionalCloseTouches = true;
             collaborationAccessGateSealed = true;
+        }
+        if (collaborationAccessGateSealed) {
+            Document::armProvisionalCloseTouches(collaborationLifetimeGate);
+            if (const auto sealHook = Document::provisionalCloseSealHookForTesting()) {
+                sealHook();
+            }
         }
 
         // Serialize final lifecycle admission with commit and capture admission.
@@ -741,13 +794,10 @@ bool Application::closeDocument(const char* name)
             return false;
         }
         if (pos->second->collaborationStableNotificationActive()) {
-            if (Document::collaborationStableNotificationGuardOwnedByThisThread()) {
+            serialized.unlock();
+            if (!waitForStableNotification()) {
                 return false;
             }
-            serialized.unlock();
-            teardownAdmission.unlock();
-            pos->second->waitUntilCollaborationStableNotificationsIdle();
-            teardownAdmission.lock();
             continue;
         }
         if (callerOwnsCollaborationAccess()) {
@@ -802,6 +852,11 @@ bool Application::closeDocument(const char* name)
             collaborationAccessGateSealed = true;
         }
         serialized.unlock();
+        // Close can no longer fail. Drop touches retained for a provisional seal
+        // before any observer runs, then release admission so those observers
+        // can close a sibling.
+        Document::takeUnresolvedCloseTouches(collaborationLifetimeGate, true);
+        teardownAdmission.unlock();
 
         // Close is irrevocable; drop any queued lane dispatch tasks outside both
         // collaborationCommitMutex and lane::_mutex so pinned waiters unwind

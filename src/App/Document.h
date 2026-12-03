@@ -211,6 +211,7 @@ class DocumentRevisionIndex;
 struct CollaborationAtomicPresentationWrite;
 struct DocumentRevisionPublicationRequest;
 struct DocumentIdentity;
+struct CollaborationStableNotificationState;
 struct DocumentRevisionIdentityBinding;
 struct DocumentRecomputeSnapshot;
 struct RecoverySnapshotSaveOptions;
@@ -222,6 +223,7 @@ class CollaborationStructuralMutationRecorder;
 class GenericIsolatedRecomputeAccess;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
+struct CollaborationServiceLifetimeGate;
 class DocumentExecutionLaneTestAccess;
 struct DocumentFileReplacementResult;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
@@ -1955,9 +1957,49 @@ private:
     // Close on that thread must fail instead of waiting for a guard it owns.
     [[nodiscard]] static bool collaborationStableNotificationGuardOwnedByThisThread() noexcept;
     void waitUntilCollaborationStableNotificationsIdle() const;
-    // Serializes teardown's document list with close. Held across the guard
-    // bump and, in close, from a clear guard through destruction.
+    [[nodiscard]] std::shared_ptr<CollaborationStableNotificationState>
+    collaborationStableNotificationState() const;
+    static void waitOnCollaborationStableNotification(
+        const std::shared_ptr<CollaborationStableNotificationState>& state);
+    // Holds the commit mutex and, after releasing it, waits for deferred
+    // external touch observers posted while the lock was held. Waiting while
+    // the lock is still held deadlocks an observer that calls back into it.
+    class CollaborationCommitLock
+    {
+    public:
+        explicit CollaborationCommitLock(Document& document);
+        ~CollaborationCommitLock();
+        void lock();
+        void unlock();
+
+        CollaborationCommitLock(const CollaborationCommitLock&) = delete;
+        CollaborationCommitLock& operator=(const CollaborationCommitLock&) = delete;
+
+    private:
+        Document* _document;
+        std::unique_lock<std::recursive_mutex> _lock;
+        bool _counted {false};
+    };
+    // Serializes publishing close admission with teardown's document list.
+    // Not held across pin drain or delete observers.
     [[nodiscard]] static std::unique_lock<std::mutex> acquireCollaborationTeardownCloseAdmission();
+    enum class UnresolvedCloseTouchRetention
+    {
+        Queued,
+        RunNow,
+        Drop
+    };
+    static void armProvisionalCloseTouches(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate) noexcept;
+    [[nodiscard]] static UnresolvedCloseTouchRetention retainUnresolvedCloseTouch(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate,
+        bool closeCommandMayFail,
+        std::function<void()> replay);
+    [[nodiscard]] static std::vector<std::function<void()>> takeUnresolvedCloseTouches(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate,
+        bool committed) noexcept;
+    static void dispatchUnresolvedCloseTouches(std::vector<std::function<void()>> replays) noexcept;
+    [[nodiscard]] static std::function<void()> provisionalCloseSealHookForTesting();
     [[nodiscard]] unsigned int raiseCollaborationStableNotification() const;
     void dropCollaborationStableNotification() const noexcept;
     [[nodiscard]] bool collaborationPendingRemovalProcessing() const noexcept;
@@ -2154,6 +2196,13 @@ private:
     static void setExternalDependentCaptureHookForTesting(std::function<void()> hook);
     static void setRecomputeTeardownAdmissionHookForTesting(std::function<void()> hook);
     static void setStableCloseWaitHookForTesting(std::function<void()> hook);
+    static void setStableCloseAfterWaitHookForTesting(std::function<void()> hook);
+    static void setProvisionalCloseSealHookForTesting(std::function<void()> hook);
+    static void setDeferredExternalPoisonLockHookForTesting(
+        std::function<void(Document&)> hook);
+    static void setDeferredObserverChainHookForTesting(
+        std::function<void(std::weak_ptr<void>)> hook);
+    static void setDeferredObserverEnqueueHookForTesting(std::function<void()> hook);
     void destroyObjectsForTeardown();
     static bool executeDeferredExternalRecompute(
         const DeferredExternalRecomputeAttempt& attempt,

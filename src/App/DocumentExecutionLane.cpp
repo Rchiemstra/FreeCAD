@@ -378,6 +378,34 @@ void setProvisionalCloseDispatchQueuedHookForTesting(ExecutionLaneTestHook hook)
     provisionalCloseDispatchQueuedHook = std::move(hook);
 }
 
+namespace
+{
+thread_local ExecutionLaneTestHook ownerDispatchQueuedHook;
+}
+
+void setOwnerDispatchQueuedHookForTesting(ExecutionLaneTestHook hook)
+{
+    ownerDispatchQueuedHook = std::move(hook);
+}
+
+bool ownerDispatchQueuedHookArmed() noexcept
+{
+    return static_cast<bool>(ownerDispatchQueuedHook);
+}
+
+void runOwnerDispatchQueuedHook() noexcept
+{
+    if (!ownerDispatchQueuedHook) {
+        return;
+    }
+    auto hook = std::move(ownerDispatchQueuedHook);
+    try {
+        hook();
+    }
+    catch (...) {
+    }
+}
+
 void DocumentExecutionLane::notifyProvisionalCloseDispatchQueued() noexcept
 {
     ExecutionLaneTestHook hook;
@@ -538,6 +566,13 @@ bool DocumentExecutionLane::isClosingOrShuttingDown() const noexcept
 {
     std::lock_guard lock(_mutex);
     return ownerDispatchRejectedLocked();
+}
+
+bool DocumentExecutionLane::provisionalCloseCommandActive() const noexcept
+{
+    std::lock_guard lock(_mutex);
+    return _ownerDocumentAlive && !_applicationCloseIrrevocable && _active
+        && _active->command.kind == DocumentCommandKind::Close;
 }
 
 bool DocumentExecutionLane::isWatchdogStalled() const noexcept
@@ -1527,10 +1562,16 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
     DocumentCommandSnapshot completedSnapshot;
     DocumentCommandId completedCommandId = 0;
     DocumentInstanceId instanceId = _identity.documentInstanceId;
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> replayGate;
+    bool replayTouches = false;
     {
         std::lock_guard lock(_mutex);
         if (!_active) {
             return;
+        }
+        if (_active->command.kind == DocumentCommandKind::Close && state != DocumentCommandState::Completed) {
+            replayGate = _lifetimeGate;
+            replayTouches = true;
         }
 
         if (!_active->crossDocumentReservations.empty()) {
@@ -1556,6 +1597,12 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
     // DocumentCommandHandle::status() can report the real outcome even after
     // the lane is torn down (e.g. successful Close stays Completed/Close/"close completed").
     getTerminalArchive().add(instanceId, completedCommandId, completedSnapshot);
+    if (replayTouches && replayGate) {
+        // closeDocument already drained this queue when it refused. A Close
+        // command cancelled before that call still has to release the touches.
+        auto replays = Document::takeUnresolvedCloseTouches(replayGate, false);
+        Document::dispatchUnresolvedCloseTouches(std::move(replays));
+    }
 }
 
 void DocumentExecutionLane::publishActiveSnapshotLocked(

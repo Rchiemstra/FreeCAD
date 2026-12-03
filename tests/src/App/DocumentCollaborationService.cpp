@@ -23,6 +23,7 @@
 #include "App/RecomputeHandle.h"
 #include "App/RecoverySnapshot.h"
 #include "App/private/CollaborativeOperationRegistryInternal.h"
+#include "App/private/DocumentP.h"
 #include "App/private/PreparedLabelReferenceUpdates.h"
 #include <src/App/InitApplication.h>
 
@@ -275,6 +276,51 @@ public:
     static void setStableCloseWaitHook(std::function<void()> hook)
     {
         Document::setStableCloseWaitHookForTesting(std::move(hook));
+    }
+
+    static void setStableCloseAfterWaitHook(std::function<void()> hook)
+    {
+        Document::setStableCloseAfterWaitHookForTesting(std::move(hook));
+    }
+
+    static void setProvisionalCloseSealHook(std::function<void()> hook)
+    {
+        Document::setProvisionalCloseSealHookForTesting(std::move(hook));
+    }
+
+    static void setDeferredExternalPoisonLockHook(std::function<void(Document&)> hook)
+    {
+        Document::setDeferredExternalPoisonLockHookForTesting(std::move(hook));
+    }
+
+    static void setDeferredObserverChainHook(std::function<void(std::weak_ptr<void>)> hook)
+    {
+        Document::setDeferredObserverChainHookForTesting(std::move(hook));
+    }
+
+    static void setDeferredObserverEnqueueHook(std::function<void()> hook)
+    {
+        Document::setDeferredObserverEnqueueHookForTesting(std::move(hook));
+    }
+
+    static void raiseStableNotification(const Document& document)
+    {
+        static_cast<void>(document.raiseCollaborationStableNotification());
+    }
+
+    static void dropStableNotification(const Document& document)
+    {
+        document.dropCollaborationStableNotification();
+    }
+
+    static void emitStable(const Document& document)
+    {
+        document.emitCollaborationBecameStable();
+    }
+
+    static void setStableNotificationDeferred(Document& document, const bool deferred)
+    {
+        document.d->collaborationRecomputeStableNotificationDeferred = deferred;
     }
 
     static void replayDeferredExternalTouchedObjects(
@@ -5763,6 +5809,16 @@ protected:
             nullptr
         );
         App::Internal::DocumentStructuralCompatibilityTestAccess::setStableCloseWaitHook(nullptr);
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setStableCloseAfterWaitHook(
+            nullptr);
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setProvisionalCloseSealHook(
+            nullptr);
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setDeferredExternalPoisonLockHook(
+            nullptr);
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setDeferredObserverChainHook(
+            nullptr);
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setDeferredObserverEnqueueHook(
+            nullptr);
         setProvisionalApplicationCloseClaimHookForTesting(nullptr);
         setProvisionalCloseDispatchQueuedHookForTesting(nullptr);
         if (GetApplication().getDocument(_drivenName.c_str())) {
@@ -6642,43 +6698,25 @@ TEST_F(DeferredExternalRecomputeTest, unlockedBarrierSerializesSourcePoison)
 {
     std::mutex mutex;
     std::condition_variable cv;
-    bool observerEntered = false;
-    bool releaseObserver = false;
-    bool barrierFinished = false;
+    bool poisonLockReached = false;
     std::unique_lock<std::recursive_mutex> sourceLock;
     std::thread barrierThread;
+    // The touch signal is delivered before the barrier returns. Hold the source
+    // commit lock across that delivery so source poison blocks in its lock
+    // instead of landing before the test can observe it.
     auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
         if (&object != _drivenObject) {
             return;
-        }
-        {
-            std::lock_guard lock(mutex);
-            observerEntered = true;
-        }
-        cv.notify_all();
-        std::unique_lock lock(mutex);
-        if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseObserver; })) {
-            throw std::runtime_error("observer latch timed out");
         }
         throw std::runtime_error("latched foreign touch failure");
     });
     struct Cleanup
     {
-        std::mutex* mutex {nullptr};
-        std::condition_variable* cv {nullptr};
-        bool* releaseObserver {nullptr};
         std::unique_lock<std::recursive_mutex>* sourceLock {nullptr};
         std::thread* barrierThread {nullptr};
         std::function<void()> disconnect;
         ~Cleanup()
         {
-            if (releaseObserver && mutex && cv) {
-                {
-                    std::lock_guard lock(*mutex);
-                    *releaseObserver = true;
-                }
-                cv->notify_all();
-            }
             if (sourceLock && sourceLock->owns_lock()) {
                 sourceLock->unlock();
             }
@@ -6689,50 +6727,48 @@ TEST_F(DeferredExternalRecomputeTest, unlockedBarrierSerializesSourcePoison)
                 disconnect();
             }
         }
-    } cleanup {&mutex, &cv, &releaseObserver, &sourceLock, &barrierThread, [&connection] {
+    } cleanup {&sourceLock, &barrierThread, [&connection] {
                    connection.disconnect();
                }};
 
     _sourceObject->Float.setValue(70.0);
+    sourceLock = std::unique_lock<std::recursive_mutex>(
+        App::Internal::DocumentStructuralCompatibilityTestAccess::commitMutex(*_source)
+    );
+    App::Internal::DocumentStructuralCompatibilityTestAccess::setDeferredExternalPoisonLockHook(
+        [&](Document& document) {
+            if (&document != _source) {
+                return;
+            }
+            std::lock_guard lock(mutex);
+            poisonLockReached = true;
+            cv.notify_all();
+        });
     barrierThread = std::thread([&] {
         App::Internal::DocumentStructuralCompatibilityTestAccess::runDeferredExternalRecomputeBarrier(
             *_source,
             *_sourceObject,
             nullptr
         );
-        {
-            std::lock_guard lock(mutex);
-            barrierFinished = true;
-        }
-        cv.notify_all();
     });
-
     {
         std::unique_lock lock(mutex);
         ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] {
-            return observerEntered && barrierFinished;
+            return poisonLockReached;
         }));
     }
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    sourceLock.unlock();
+    App::Internal::DocumentStructuralCompatibilityTestAccess::setDeferredExternalPoisonLockHook(
+        nullptr);
     if (barrierThread.joinable()) {
         barrierThread.join();
     }
     cleanup.barrierThread = nullptr;
-
-    // The barrier has already returned. Source poison runs on the source lane
-    // and must wait for this commit lock instead of landing early.
-    sourceLock = std::unique_lock<std::recursive_mutex>(
-        App::Internal::DocumentStructuralCompatibilityTestAccess::commitMutex(*_source)
-    );
-    {
-        std::lock_guard lock(mutex);
-        releaseObserver = true;
-    }
-    cv.notify_all();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
-    sourceLock.unlock();
-    ASSERT_TRUE(_source->collaborationService().runOnOwnerThread([] { return true; }));
+    // Driven poison is inline on the touch thread. Source poison was blocked
+    // on the commit lock, so drain the driven lane first, then the source.
     ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([] { return true; }));
+    ASSERT_TRUE(_source->collaborationService().runOnOwnerThread([] { return true; }));
 
     EXPECT_TRUE(_source->getMutationReadiness().poisoned);
     EXPECT_TRUE(_driven->getMutationReadiness().poisoned);
@@ -7106,4 +7142,460 @@ TEST_F(DeferredExternalRecomputeTest, closeDuringExternalDependentCaptureSkipsBo
 
     exercise(true);
     exercise(false);
+}
+
+TEST_F(DeferredExternalRecomputeTest, preDeleteObserverClosesSibling)
+{
+    std::atomic<bool> siblingClosed {false};
+    auto connection = GetApplication().signalDeleteDocument.connect([&](const Document& document) {
+        if (std::string(document.getName()) != _sourceName) {
+            return;
+        }
+        siblingClosed = GetApplication().closeDocument(_drivenName.c_str());
+    });
+    std::promise<bool> finished;
+    auto result = finished.get_future();
+    std::thread closer([&] {
+        try {
+            finished.set_value(GetApplication().closeDocument(_sourceName.c_str()));
+        }
+        catch (...) {
+            finished.set_value(false);
+        }
+    });
+    const auto status = result.wait_for(std::chrono::seconds(5));
+    connection.disconnect();
+    if (status != std::future_status::ready) {
+        ADD_FAILURE() << "pre-delete observer close deadlocked on teardown admission";
+        std::_Exit(2);
+    }
+    closer.join();
+    EXPECT_TRUE(result.get());
+    EXPECT_TRUE(siblingClosed.load());
+    EXPECT_EQ(GetApplication().getDocument(_sourceName.c_str()), nullptr);
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+}
+
+TEST_F(DeferredExternalRecomputeTest, guiObserverCloseDuringStableSignalReturns)
+{
+    ScopedGuiTestDispatcher gui;
+    std::atomic<bool> observerRan {false};
+    std::atomic<bool> closeRejected {false};
+    auto connection = _driven->signalBecameStable.connect([&](const Document&) {
+        observerRan = true;
+        closeRejected = !GetApplication().closeDocument(_drivenName.c_str());
+    });
+    std::atomic<bool> workerDone {false};
+    std::thread worker([&] {
+        try {
+            App::Internal::DocumentStructuralCompatibilityTestAccess::emitStable(*_driven);
+        }
+        catch (...) {
+        }
+        workerDone = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!workerDone.load() && std::chrono::steady_clock::now() < deadline) {
+        MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(20));
+    }
+    if (!workerDone.load()) {
+        ADD_FAILURE() << "stable-signal observer close did not return";
+        std::_Exit(2);
+    }
+    worker.join();
+    connection.disconnect();
+    EXPECT_FALSE(gui.invokeTimedOut());
+    EXPECT_TRUE(observerRan.load());
+    EXPECT_TRUE(closeRejected.load());
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), _driven);
+    EXPECT_TRUE(GetApplication().closeDocument(_drivenName.c_str()));
+}
+
+TEST_F(DeferredExternalRecomputeTest, twoClosersWaitingOnGuardIgnoreSameNameReplacement)
+{
+    using Access = App::Internal::DocumentStructuralCompatibilityTestAccess;
+    const auto originalId = _driven->collaborationIdentity().instanceId;
+    std::mutex mutex;
+    std::condition_variable cv;
+    int entered = 0;
+    bool releaseWait = false;
+    int afterWait = 0;
+    bool replacementReady = false;
+    Document* replacement = nullptr;
+
+    auto deleted = GetApplication().signalDeletedDocument.connect([&]() {
+        if (GetApplication().getDocument(_drivenName.c_str())) {
+            return;
+        }
+        replacement = GetApplication().newDocument(_drivenName.c_str(), "Replacement");
+        {
+            std::lock_guard lock(mutex);
+            replacementReady = replacement != nullptr;
+        }
+        cv.notify_all();
+    });
+
+    struct ThreadJoin
+    {
+        std::thread* first {nullptr};
+        std::thread* second {nullptr};
+        ~ThreadJoin()
+        {
+            if (first && first->joinable()) {
+                first->join();
+            }
+            if (second && second->joinable()) {
+                second->join();
+            }
+        }
+    };
+    struct ReleaseWaiters
+    {
+        Document* document {nullptr};
+        std::mutex* mutex {nullptr};
+        std::condition_variable* cv {nullptr};
+        bool* releaseWait {nullptr};
+        bool dropped {false};
+        ~ReleaseWaiters()
+        {
+            if (dropped || !document || !mutex || !cv || !releaseWait) {
+                return;
+            }
+            if (GetApplication().getDocument(document->getName()) == document) {
+                Access::dropStableNotification(*document);
+            }
+            {
+                std::lock_guard lock(*mutex);
+                *releaseWait = true;
+            }
+            cv->notify_all();
+        }
+    };
+    std::thread first;
+    std::thread second;
+    ThreadJoin join {&first, &second};
+    ReleaseWaiters release {_driven, &mutex, &cv, &releaseWait, false};
+
+    Access::setStableCloseWaitHook([&] {
+        std::unique_lock lock(mutex);
+        ++entered;
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseWait; });
+    });
+    Access::setStableCloseAfterWaitHook([&] {
+        int order = 0;
+        {
+            std::lock_guard lock(mutex);
+            order = ++afterWait;
+        }
+        if (order == 1) {
+            return;
+        }
+        std::unique_lock lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return replacementReady; });
+    });
+    Access::raiseStableNotification(*_driven);
+
+    std::atomic<int> successes {0};
+    std::atomic<int> failures {0};
+    auto closeOnce = [&] {
+        if (GetApplication().closeDocument(_drivenName.c_str())) {
+            ++successes;
+        }
+        else {
+            ++failures;
+        }
+    };
+    first = std::thread(closeOnce);
+    second = std::thread(closeOnce);
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered == 2; }));
+        Access::dropStableNotification(*_driven);
+        release.dropped = true;
+        releaseWait = true;
+    }
+    cv.notify_all();
+    first.join();
+    second.join();
+    join.first = nullptr;
+    join.second = nullptr;
+    Access::setStableCloseWaitHook(nullptr);
+    Access::setStableCloseAfterWaitHook(nullptr);
+    deleted.disconnect();
+
+    EXPECT_EQ(successes.load(), 1);
+    EXPECT_EQ(failures.load(), 1);
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), replacement);
+    EXPECT_NE(replacement->collaborationIdentity().instanceId, originalId);
+}
+
+TEST_F(DeferredExternalRecomputeTest, provisionalGuiSealReplaysTouchWhenCloseRefused)
+{
+    using Access = App::Internal::DocumentStructuralCompatibilityTestAccess;
+    ScopedGuiTestDispatcher gui;
+    const auto modelKey = DocumentRevisionKey::objectModel(_drivenObject->getNameInDocument());
+    const auto revisionBefore = _driven->collaborationRevisions().current(modelKey);
+    std::atomic<int> touches {0};
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object == _drivenObject) {
+            ++touches;
+        }
+    });
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool lockHeld = false;
+    bool closeFinished = false;
+    std::thread locker([&] {
+        std::unique_lock commit(Access::commitMutex(*_driven));
+        {
+            std::lock_guard lock(mutex);
+            lockHeld = true;
+        }
+        cv.notify_all();
+        std::unique_lock lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return closeFinished; });
+    });
+    struct JoinLocker
+    {
+        std::thread* thread {nullptr};
+        std::mutex* mutex {nullptr};
+        std::condition_variable* cv {nullptr};
+        bool* closeFinished {nullptr};
+        ~JoinLocker()
+        {
+            if (!thread) {
+                return;
+            }
+            if (mutex && cv && closeFinished) {
+                std::lock_guard lock(*mutex);
+                *closeFinished = true;
+            }
+            if (cv) {
+                cv->notify_all();
+            }
+            if (thread->joinable()) {
+                thread->join();
+            }
+        }
+    } joinLocker {&locker, &mutex, &cv, &closeFinished};
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return lockHeld; }));
+    }
+
+    std::string barrierError;
+    _sourceObject->Float.setValue(42.0);
+    Access::setProvisionalCloseSealHook([&] {
+        try {
+            Access::runDeferredExternalRecomputeBarrier(*_source, *_sourceObject, [&] {
+                Access::setStableNotificationDeferred(*_source, true);
+            });
+        }
+        catch (const std::exception& exception) {
+            barrierError = exception.what();
+        }
+    });
+    const bool closed = GetApplication().closeDocument(_drivenName.c_str());
+    Access::setProvisionalCloseSealHook(nullptr);
+    Access::setStableNotificationDeferred(*_source, false);
+    {
+        std::lock_guard lock(mutex);
+        closeFinished = true;
+    }
+    cv.notify_all();
+    locker.join();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (touches.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+        MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(20));
+    }
+    connection.disconnect();
+    EXPECT_FALSE(gui.invokeTimedOut());
+    EXPECT_FALSE(closed);
+    EXPECT_TRUE(barrierError.empty()) << barrierError;
+    EXPECT_EQ(touches.load(), 1);
+    EXPECT_EQ(_driven->collaborationRevisions().current(modelKey), revisionBefore + 1);
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), _driven);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, activeCloseCommandReplaysTouchWhenDispatchRejected)
+{
+    using Access = App::Internal::DocumentStructuralCompatibilityTestAccess;
+    const auto modelKey = DocumentRevisionKey::objectModel(_drivenObject->getNameInDocument());
+    const auto revisionBefore = _driven->collaborationRevisions().current(modelKey);
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool closeWaiting = false;
+    bool releaseAdmission = false;
+    bool admissionHeld = false;
+    int touches = 0;
+
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object != _drivenObject) {
+            return;
+        }
+        std::lock_guard lock(mutex);
+        ++touches;
+        cv.notify_all();
+    });
+
+    std::thread admissionThread;
+    struct JoinAdmission
+    {
+        std::thread* thread {nullptr};
+        std::mutex* mutex {nullptr};
+        std::condition_variable* cv {nullptr};
+        bool* release {nullptr};
+        ~JoinAdmission()
+        {
+            if (!thread) {
+                return;
+            }
+            if (mutex && cv && release) {
+                std::lock_guard lock(*mutex);
+                *release = true;
+            }
+            if (cv) {
+                cv->notify_all();
+            }
+            if (thread->joinable()) {
+                thread->join();
+            }
+        }
+    } joinAdmission {&admissionThread, &mutex, &cv, &releaseAdmission};
+
+    struct ReleaseDepth
+    {
+        Document* document {nullptr};
+        bool dropped {false};
+        ~ReleaseDepth()
+        {
+            if (dropped || !document) {
+                return;
+            }
+            if (GetApplication().getDocument(document->getName()) == document) {
+                Access::dropStableNotification(*document);
+            }
+        }
+    } depth {_driven, false};
+
+    Access::setStableCloseWaitHook([&] {
+        std::lock_guard lock(mutex);
+        closeWaiting = true;
+        cv.notify_all();
+    });
+    _sourceObject->Float.setValue(42.0);
+    Access::raiseStableNotification(*_driven);
+
+    auto handle = _driven->executionHandle();
+    DocumentCommand command;
+    command.kind = DocumentCommandKind::Close;
+    command.document = handle.identity();
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_EQ(outcome.result, DocumentCommandSubmitResult::Accepted);
+    DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return closeWaiting; }));
+    }
+
+    try {
+        Access::runDeferredExternalRecomputeBarrier(*_source, *_sourceObject, nullptr);
+    }
+    catch (const Base::Exception& exception) {
+        FAIL() << exception.what();
+    }
+    admissionThread = std::thread([&] {
+        auto admission = App::Internal::DocumentCommitCoordinatorTestAccess::holdPreparedMutationTarget(
+            *_driven);
+        {
+            std::lock_guard lock(mutex);
+            admissionHeld = true;
+        }
+        cv.notify_all();
+        std::unique_lock lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseAdmission; });
+        static_cast<void>(admission);
+    });
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return admissionHeld; }));
+    }
+    Access::dropStableNotification(*_driven);
+    depth.dropped = true;
+
+    const auto commandDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!commandHandle.status().terminal()
+           && std::chrono::steady_clock::now() < commandDeadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(commandHandle.status().terminal());
+    EXPECT_EQ(commandHandle.status().state, DocumentCommandState::Failed);
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), _driven);
+
+    {
+        std::lock_guard lock(mutex);
+        releaseAdmission = true;
+    }
+    cv.notify_all();
+    admissionThread.join();
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return touches == 1; }));
+    }
+    connection.disconnect();
+    Access::setStableCloseWaitHook(nullptr);
+    EXPECT_EQ(_driven->collaborationRevisions().current(modelKey), revisionBefore + 1);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, irrevocableCloseAdvancesObserverChainOnce)
+{
+    using Access = App::Internal::DocumentStructuralCompatibilityTestAccess;
+    const std::string siblingName = GetApplication().getUniqueDocumentName("ExtRecomputeSibling");
+    auto* sibling = GetApplication().newDocument(siblingName.c_str(), "Sibling");
+    ASSERT_NE(sibling, nullptr);
+    auto* siblingObject = sibling->addObject<FeatureTest>("SiblingObj");
+    ASSERT_NE(siblingObject, nullptr);
+    siblingObject->Float.setValue(12.0);
+    ASSERT_TRUE(sibling->saveAs((_directory / "sibling.FCStd").string().c_str()));
+    const std::string expression = _sourceName + "#" + _sourceObject->getNameInDocument() + ".Float";
+    siblingObject->setExpression(
+        ObjectIdentifier(siblingObject->Float),
+        std::shared_ptr<Expression>(Expression::parse(siblingObject, expression)));
+    static_cast<void>(_source->recompute());
+    static_cast<void>(sibling->recompute());
+
+    std::atomic<int> siblingTouches {0};
+    auto connection = sibling->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object == siblingObject) {
+            ++siblingTouches;
+        }
+    });
+    std::weak_ptr<void> chain;
+    std::atomic<bool> drivenClosed {false};
+    Access::setDeferredObserverChainHook([&](std::weak_ptr<void> observed) { chain = std::move(observed); });
+    Access::setDeferredObserverEnqueueHook([&] {
+        drivenClosed = GetApplication().closeDocument(_drivenName.c_str());
+    });
+    _sourceObject->Float.setValue(42.0);
+    Access::runDeferredExternalRecomputeBarrier(*_source, *_sourceObject, nullptr);
+    Access::setDeferredObserverEnqueueHook(nullptr);
+    Access::setDeferredObserverChainHook(nullptr);
+    ASSERT_TRUE(sibling->collaborationService().runOnOwnerThread([] { return true; }));
+    connection.disconnect();
+
+    EXPECT_TRUE(drivenClosed.load());
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+    EXPECT_EQ(siblingTouches.load(), 1);
+    EXPECT_TRUE(chain.expired());
+    EXPECT_FALSE(sibling->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    GetApplication().closeDocument(siblingName.c_str());
 }

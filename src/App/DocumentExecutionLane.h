@@ -95,6 +95,10 @@ using ExecutionLaneTestHook = std::function<void()>;
 AppExport void setProvisionalApplicationCloseClaimHookForTesting(ExecutionLaneTestHook hook);
 /** Test hook: runs when owner work is queued while a provisional close claim is held. */
 AppExport void setProvisionalCloseDispatchQueuedHookForTesting(ExecutionLaneTestHook hook);
+/** Test hook: runs after a task is queued and before the owner is woken. Consumed once. */
+AppExport void setOwnerDispatchQueuedHookForTesting(ExecutionLaneTestHook hook);
+[[nodiscard]] AppExport bool ownerDispatchQueuedHookArmed() noexcept;
+AppExport void runOwnerDispatchQueuedHook() noexcept;
 
 /** True while the GUI thread pumps Qt inside dispatchToOwner's wait loop. */
 [[nodiscard]] AppExport bool documentExecutionLaneGuiDispatchPumpActive() noexcept;
@@ -171,6 +175,8 @@ public:
     [[nodiscard]] bool shutdownRequested() const noexcept;
     /** True when the lane is closing, shutting down, or its owner document is gone. */
     [[nodiscard]] bool isClosingOrShuttingDown() const noexcept;
+    /** True while an active Close command can still fail before close is irrevocable. */
+    [[nodiscard]] bool provisionalCloseCommandActive() const noexcept;
     /** Diagnostic-only: true when the watchdog has marked active work Stalled. */
     [[nodiscard]] bool isWatchdogStalled() const noexcept;
 
@@ -194,6 +200,7 @@ public:
     {
         auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
         bool queuedDuringProvisionalClose = false;
+        bool delayOwnerWake = false;
         {
             std::lock_guard lock(_mutex);
             if (ownerDispatchRejectedLocked()) {
@@ -209,10 +216,21 @@ public:
             }
             _dispatchQueue.push_back(std::move(task));
             queuedDuringProvisionalClose = _applicationClosing && !_applicationCloseIrrevocable;
-            _workAvailable.notify_one();
+            if (!ownerDispatchQueuedHookArmed()) {
+                _workAvailable.notify_one();
+            }
+            else {
+                delayOwnerWake = true;
+            }
         }
         if (queuedDuringProvisionalClose) {
             notifyProvisionalCloseDispatchQueued();
+        }
+        if (delayOwnerWake) {
+            // The hook can close this document and drop the queue. Wake only
+            // after that, and only after the hook has cleared itself.
+            runOwnerDispatchQueuedHook();
+            _workAvailable.notify_one();
         }
         return std::move(future);
     }
