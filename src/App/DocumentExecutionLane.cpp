@@ -648,14 +648,26 @@ std::optional<DocumentRecomputeSnapshot> DocumentExecutionLane::recomputeStatus(
     {
         std::lock_guard lock(_mutex);
         // Check by recomputeId (set at trySubmit under mutex, updated after submission).
+        // The coordinator observation can already be terminal while pumpActiveRecompute
+        // still keeps the command Running. status()/done() follow the command:
+        // presentation finalization has not finished, and close must keep waiting.
+        const auto visibleWhileCommandActive =
+            [&](const DocumentCommandSnapshot& commandSnapshot,
+                const DocumentCommandRecomputeObservation& observation) {
+                auto snapshot = recomputeSnapshotFromObservation(observation);
+                if (!commandSnapshot.terminal() && snapshot.terminal()) {
+                    snapshot.state = DocumentRecomputeState::Running;
+                }
+                return snapshot;
+            };
         if (_active && _active->recomputeId == id && _active->snapshot.recompute) {
-            return recomputeSnapshotFromObservation(*_active->snapshot.recompute);
+            return visibleWhileCommandActive(_active->snapshot, *_active->snapshot.recompute);
         }
         // H5: also match by the admission id stored in the snapshot (covers the window
         // between trySubmit and coordinator submission; with M3 they are always equal).
         if (_active && _active->snapshot.recompute
             && static_cast<DocumentRecomputeId>(_active->snapshot.recompute->id) == id) {
-            return recomputeSnapshotFromObservation(*_active->snapshot.recompute);
+            return visibleWhileCommandActive(_active->snapshot, *_active->snapshot.recompute);
         }
         for (const auto& [commandId, snapshot] : _terminalSnapshots) {
             static_cast<void>(commandId);
