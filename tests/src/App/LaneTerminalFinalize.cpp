@@ -386,6 +386,7 @@ struct WitnessState
     std::atomic<int>& presentationCalls {*presentationCallsShared};
     std::atomic<int> recomputedCount {0};
     std::atomic<bool> commandTerminalDuringSignal {false};
+    std::atomic<bool> recomputeTerminalDuringSignal {false};
     bool resubmit {false};
     bool resubmitAttempted {false};
     DocumentCommandSubmitResult resubmitRecompute {DocumentCommandSubmitResult::Closed};
@@ -436,8 +437,17 @@ struct WitnessState
             closeCommand.document = execution.identity();
             resubmitClose = execution.trySubmit(std::move(closeCommand)).result;
         }
-        if (local.valid() && local.status().terminal()) {
-            commandTerminalDuringSignal.store(true, std::memory_order_release);
+        if (local.valid()) {
+            const auto snapshot = local.status();
+            if (snapshot.terminal()) {
+                commandTerminalDuringSignal.store(true, std::memory_order_release);
+            }
+            if (snapshot.recompute) {
+                RecomputeHandle handle(document, snapshot.recompute->id);
+                if (handle.poll()) {
+                    recomputeTerminalDuringSignal.store(true, std::memory_order_release);
+                }
+            }
         }
         recomputedCount.fetch_add(1, std::memory_order_release);
     }
@@ -555,6 +565,8 @@ void expectSynchronizedTerminal(const TerminalWitness& witness)
 {
     EXPECT_FALSE(witness.commandTerminalDuringSignal.load(std::memory_order_acquire))
         << "command status was already terminal inside signalRecomputed";
+    EXPECT_FALSE(witness.state->recomputeTerminalDuringSignal.load(std::memory_order_acquire))
+        << "recompute status was already terminal inside signalRecomputed";
     EXPECT_TRUE(witness.sawTerminal);
     EXPECT_EQ(witness.callsAtTerminal, 1);
     EXPECT_EQ(witness.recomputedAtTerminal, 1);
