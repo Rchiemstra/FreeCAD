@@ -730,7 +730,99 @@ private:
     PyObject* _observer;
 };
 
+std::string pythonGlobalString(PyObject* globals, const char* name)
+{
+    PyObject* recorded = PyDict_GetItemString(globals, name);
+    if (!recorded || recorded == Py_None || !PyUnicode_Check(recorded)) {
+        return {};
+    }
+    const char* utf8 = PyUnicode_AsUTF8(recorded);
+    return utf8 ? std::string(utf8) : std::string();
+}
+
 }  // namespace
+
+TEST_F(DeferredDocumentObserverDeliveryTest, BlockingCreationCloseDiagnostic)
+{
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* name = PyUnicode_FromString(_documentName.c_str());
+        ASSERT_NE(name, nullptr);
+        ASSERT_EQ(PyDict_SetItemString(_globals, "target_document", name), 0);
+        Py_DECREF(name);
+    }
+
+    // The owner thread emits creation. The GUI slot then runs inside the
+    // blocking invoke while close exclusion is still held.
+    App::Document* document = _document;
+    bool slotRan = false;
+    bool sawBlocking = false;
+    bool sawExcluded = false;
+    const fastsignals::scoped_connection created = document->signalNewObject.connect(
+        [&, document](const App::DocumentObject&) {
+            if (slotRan) {
+                return;
+            }
+            slotRan = true;
+            sawBlocking = App::MainThreadSignalConfig::insideBlockingInvoke();
+            sawExcluded = document->isCloseExcluded();
+            ASSERT_TRUE(runPython(
+                _globals,
+                "import FreeCAD\n"
+                "try:\n"
+                "    FreeCAD.closeDocument(target_document)\n"
+                "except RuntimeError as error:\n"
+                "    creation_close_error = str(error)\n"
+                "else:\n"
+                "    creation_close_error = ''\n"
+            ));
+        }
+    );
+
+    auto* createdObject = _ownerLane->dispatchToOwner([document] {
+        return document->addObject("App::FeatureTest", "CreationCloseProbe");
+    });
+
+    ASSERT_TRUE(slotRan);
+    ASSERT_TRUE(sawBlocking);
+    ASSERT_TRUE(sawExcluded);
+    ASSERT_NE(createdObject, nullptr);
+    ASSERT_EQ(App::GetApplication().getDocument(_documentName.c_str()), document);
+    ASSERT_FALSE(document->isCloseExcluded());
+    const std::string creationError = [&] {
+        Base::PyGILStateLocker gil;
+        return pythonGlobalString(_globals, "creation_close_error");
+    }();
+    EXPECT_NE(creationError.find("close after the notification returns"), std::string::npos)
+        << creationError;
+    EXPECT_EQ(creationError.find("Document.closeAsync()"), std::string::npos) << creationError;
+
+    {
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        ASSERT_TRUE(App::MainThreadSignalConfig::insideBlockingInvoke());
+        ASSERT_FALSE(document->isCloseExcluded());
+        ASSERT_TRUE(runPython(
+            _globals,
+            "import FreeCAD\n"
+            "try:\n"
+            "    FreeCAD.closeDocument(target_document)\n"
+            "except RuntimeError as error:\n"
+            "    blocking_close_error = str(error)\n"
+            "else:\n"
+            "    blocking_close_error = ''\n"
+        ));
+    }
+    const std::string blockingError = [&] {
+        Base::PyGILStateLocker gil;
+        return pythonGlobalString(_globals, "blocking_close_error");
+    }();
+    EXPECT_NE(
+        blockingError.find("use Document.closeAsync() or close after the notification returns"),
+        std::string::npos
+    ) << blockingError;
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), document);
+    EXPECT_EQ(document->getActiveObject(), createdObject);
+}
 
 TEST_F(DeferredDocumentObserverDeliveryTest, CreatedObjectObserverCannotCloseDocument)
 {

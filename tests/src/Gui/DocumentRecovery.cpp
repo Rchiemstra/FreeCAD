@@ -1385,6 +1385,11 @@ TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
         }
     };
     const auto cleanup = qScopeGuard([&] {
+        // A failed assertion destroys the fixture completion's captures before
+        // this guard runs. Cancel that write before releasing blockers or pumping.
+        if (auto* target = App::GetApplication().getDocument(documentName.c_str())) {
+            owner.cancelDocument(*target);
+        }
         for (auto* doc : blockers) {
             owner.cancelDocument(*doc);
         }
@@ -1408,10 +1413,12 @@ TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
         Gui::Test::recomputeWithoutBlockingGui(*doc);
     }
     for (auto* doc : blockers) {
-        std::promise<void> entered;
-        auto ready = entered.get_future();
-        tasks.push_back(doc->executionLane()->postToOwner([&entered, released] {
-            entered.set_value();
+        // The task owns the promise. A timed-out readiness check returns before
+        // this guard waits, and a stack promise would already be gone.
+        auto entered = std::make_shared<std::promise<void>>();
+        auto ready = entered->get_future();
+        tasks.push_back(doc->executionLane()->postToOwner([entered, released] {
+            entered->set_value();
             released.wait();
         }));
         ASSERT_EQ(ready.wait_for(5s), std::future_status::ready);
@@ -1570,7 +1577,14 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
     std::promise<void> release;
     auto released = release.get_future().share();
     const auto cleanup = qScopeGuard([&] {
-        for (auto* doc : blockers) owner.cancelDocument(*doc);
+        // A failed assertion destroys the fixture completion's captures before
+        // this guard runs. Cancel that write before releasing blockers or pumping.
+        if (auto* target = App::GetApplication().getDocument(documentName.c_str())) {
+            owner.cancelDocument(*target);
+        }
+        for (auto* doc : blockers) {
+            owner.cancelDocument(*doc);
+        }
         release.set_value();
         for (auto& task : tasks) task.wait();
         for (auto* doc : blockers) {
@@ -1587,10 +1601,12 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
         Gui::Test::recomputeWithoutBlockingGui(*doc);
     }
     for (auto* doc : blockers) {
-        std::promise<void> entered;
-        auto ready = entered.get_future();
-        tasks.push_back(doc->executionLane()->postToOwner([&entered, released] {
-            entered.set_value();
+        // The task owns the promise. A timed-out readiness check returns before
+        // this guard waits, and a stack promise would already be gone.
+        auto entered = std::make_shared<std::promise<void>>();
+        auto ready = entered->get_future();
+        tasks.push_back(doc->executionLane()->postToOwner([entered, released] {
+            entered->set_value();
             released.wait();
         }));
         ASSERT_EQ(ready.wait_for(5s), std::future_status::ready);
