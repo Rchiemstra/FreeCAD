@@ -171,12 +171,15 @@ protected:
     }
 };
 
-bool drainOwnerDispatch(App::Document& document)
+bool drainOwnerDispatch(App::Document& document, const std::function<void()>& afterFenceQueued = {})
 {
     // isIdle() excludes arbitrary dispatches, including a cancelled recovery
     // job still unwinding. A FIFO fence retires those tasks and their captures
     // before close tests application admission. Pump GUI work needed by IO.
     auto barrier = document.executionLane()->postToOwner([] {});
+    if (afterFenceQueued) {
+        afterFenceQueued();
+    }
     if (!processEventsUntil([&] {
             return barrier.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
         })) {
@@ -226,7 +229,7 @@ protected:
         cleanupDocument();
     }
 
-    void cleanupDocument()
+    void cleanupDocument(const std::function<void()>& afterFenceQueued = {})
     {
         if (auto* current = App::GetApplication().getDocument(documentName.c_str())) {
             // A fatal assertion may leave an unpolled completion capturing
@@ -234,7 +237,7 @@ protected:
             // in the next suite, then retire the writer before closing.
             auto lane = current->executionLane()->shared_from_this();
             Gui::AutoSaver::instance()->cancelRecoveryWrite(*current);
-            EXPECT_TRUE(drainOwnerDispatch(*current));
+            EXPECT_TRUE(drainOwnerDispatch(*current, afterFenceQueued));
             EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
         }
         document = App::GetApplication().getDocument(documentName.c_str());
@@ -1508,8 +1511,8 @@ TEST_F(AutoSaverRecoveryTest, CancelledRecoveryRequiresOwnerDispatchDrainBeforeC
         entered.set_value();
         released.wait();
     });
-    // The timer below can outlive this test if teardown pumps events later.
-    // Shared state keeps that callback from touching the fixture.
+    // Shared by the cleanup callback and the scope guard. The second release
+    // must not set the promise again.
     const auto releaseWorker = [didRelease, releasePromise] {
         if (*didRelease) {
             return;
@@ -1541,13 +1544,10 @@ TEST_F(AutoSaverRecoveryTest, CancelledRecoveryRequiresOwnerDispatchDrainBeforeC
     EXPECT_FALSE(App::GetApplication().closeDocument(documentName.c_str()));
     EXPECT_EQ(App::GetApplication().getDocument(documentName.c_str()), document);
 
-    // cleanupDocument() pumps once and returns, because isIdle() is already
-    // true. A zero-delay timer would run on that turn and let close succeed
-    // without the fixture fence. This timer stays pending across that turn.
-    // drainOwnerDispatch keeps pumping until the worker is released and the
-    // cancelled recovery task queued behind it has retired.
-    QTimer::singleShot(50, QCoreApplication::instance(), releaseWorker);
-    cleanupDocument();
+    // isIdle() is already true, so cleanup would otherwise pump once and
+    // return. Release the worker only after the FIFO fence is queued; the
+    // drain then retires the cancelled recovery task queued behind it.
+    cleanupDocument(releaseWorker);
     EXPECT_EQ(App::GetApplication().getDocument(documentName.c_str()), nullptr);
 }
 
@@ -1583,7 +1583,8 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
     for (auto* doc : blockers) {
         std::promise<void> entered;
         auto ready = entered.get_future();
-        tasks.push_back(doc->executionLane()->postToOwner([&entered, released] {
+        tasks.push_back(doc->executionLane()->postToOwner([entered = std::move(entered),
+                                                           released]() mutable {
             entered.set_value();
             released.wait();
         }));
