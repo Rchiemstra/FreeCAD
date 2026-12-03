@@ -8732,6 +8732,11 @@ void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
 
     publishObjectBoundary();
 
+    // Creation notifications run inline on the GUI thread. Hold the transaction
+    // lock until this function returns so a reentrant close cannot free the
+    // document or the new object before activation finishes.
+    InternalTransactionLockScope closeGuard(*this);
+
     emitCollaborationNewObject(*pcObject);
 
     // do no transactions if we do a rollback!

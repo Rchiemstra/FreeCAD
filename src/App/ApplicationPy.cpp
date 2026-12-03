@@ -253,7 +253,10 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
             exception.setPyException();
             return nullptr;
         }
-        if (!doc->isClosable()) {
+        // The transaction lock covers inline creation notifications on this
+        // thread. Refuse before admission or a lane wait: close would destroy
+        // the document before the caller that holds the lock resumes.
+        if (!doc->isClosable() || doc->isTransactionLocked()) {
             PyErr_Format(
                 PyExc_RuntimeError,
                 "The document '%s' is not closable for the moment",
