@@ -257,11 +257,7 @@ public:
         // release the global interpreter lock
         state = PyEval_SaveThread();  // NOLINT
     }
-    ~PyGILStateRelease()
-    {
-        // grab the global interpreter lock again
-        PyEval_RestoreThread(state);
-    }
+    ~PyGILStateRelease();
 
     PyGILStateRelease(const PyGILStateRelease&) = delete;
     PyGILStateRelease(PyGILStateRelease&&) = delete;
@@ -269,6 +265,9 @@ public:
     PyGILStateRelease& operator=(PyGILStateRelease&&) = delete;
 
 private:
+    friend class PyGILStateReleaseTestAccess;
+    static void setYieldWaitHook(void (*hook)());
+
     PyThreadState* state;
 };
 

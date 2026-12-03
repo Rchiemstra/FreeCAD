@@ -45,6 +45,7 @@ namespace
 
 std::atomic<bool> g_gilGuiHandoffReserved {false};
 std::atomic<std::thread::id> g_gilGuiHandoffThread {};
+std::atomic<void (*)()> g_pyGilReleaseYieldHook {nullptr};
 
 }  // namespace
 
@@ -90,6 +91,37 @@ PyGILStateLocker::PyGILStateLocker()
             break;
         }
         PyGILState_Release(gstate);
+    }
+}
+
+void PyGILStateRelease::setYieldWaitHook(void (*hook)())
+{
+    g_pyGilReleaseYieldHook.store(hook, std::memory_order_release);
+}
+
+PyGILStateRelease::~PyGILStateRelease()
+{
+    // Yield while another thread has reserved GilGuiHandoff, then restore.
+    // If that reservation begins during the restore, detach and wait again.
+    using namespace std::chrono_literals;
+    bool announced = false;
+    for (;;) {
+        while (GilGuiHandoff::yieldRequired()) {
+            if (!announced) {
+                announced = true;
+                if (void (*hook)() = g_pyGilReleaseYieldHook.load(std::memory_order_acquire)) {
+                    hook();
+                }
+            }
+            std::this_thread::sleep_for(50us);
+        }
+        PyEval_RestoreThread(state);
+        if (!GilGuiHandoff::yieldRequired()) {
+            return;
+        }
+        // The reservation arrived during this blocking restore. Drop the GIL
+        // again and let the reserving thread take it before caller code runs.
+        state = PyEval_SaveThread();  // NOLINT
     }
 }
 
@@ -801,6 +833,9 @@ int InterpreterSingleton::cleanup(void (*func)())
 void InterpreterSingleton::finalize()
 {
     try {
+        // Teardown restores the saved main thread state directly. Application::destruct
+        // reaches this after the GUI run has returned (MainGui), so a GilGuiHandoff wait
+        // could block with nobody left to release the reservation.
         PyEval_RestoreThread(this->_global);
         cleanupModules();
         Py_Finalize();
