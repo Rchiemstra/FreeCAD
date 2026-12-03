@@ -494,7 +494,6 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         bool load_json = false;
         bool load_failed = false;
         bool replace_object = false;
-        Py::Object restored_object;
         std::string buffer = reader.getAttribute<const char*>("value");
         if (reader.hasAttribute("encoded") && strcmp(reader.getAttribute<const char*>("encoded"), "yes") == 0) {
             buffer = Base::base64_decode(buffer);
@@ -504,6 +503,7 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         }
 
         Base::PyGILStateLocker lock;
+        Py::Object restored_object;
         try {
             if (reader.hasAttribute("module") && reader.hasAttribute("class")) {
                 std::string moduleName = reader.getAttribute<const char*>("module");
@@ -527,7 +527,11 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
                     throw Py::AttributeError(s.str());
                 }
                 if (PyType_Check(cls)) {
-                    restored_object = PyType_GenericAlloc((PyTypeObject*)cls, 0);
+                    auto* instance = PyType_GenericAlloc((PyTypeObject*)cls, 0);
+                    if (!instance) {
+                        throw Py::Exception();
+                    }
+                    restored_object = Py::Object(instance, true);
                     replace_object = true;
                 }
                 else {
