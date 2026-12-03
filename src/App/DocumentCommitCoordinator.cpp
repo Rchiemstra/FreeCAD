@@ -953,7 +953,7 @@ DocumentCommitResult DocumentCommitCoordinator::commitOnDocumentThreadWithOption
             "collaboration commit was not dispatched to the document owner thread"
         );
     }
-    Document::CollaborationCommitLock serialized(_document);
+    std::lock_guard<std::recursive_mutex> serialized(_document.collaborationCommitMutex());
 
     if (auto rejected = rejectCommitPrerequisites(
             edit.documentInstanceId(),

@@ -18,7 +18,6 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
-#include <functional>
 #include <limits>
 #include <mutex>
 #include <thread>
@@ -40,11 +39,6 @@ struct AtomicPresentationMutationAdmission
     std::thread::id refreshOwner;
     unsigned int refreshDepth {0};
     std::deque<App::RecoveryAdmission*> recoveryQueue;
-    // Taken before mutex. External touches hold it across the mutation and
-    // release mutex first, so revision publication can still lock the index
-    // and then this admission mutex.
-    std::mutex touchMutex;
-    std::deque<std::function<void()>> pendingExternalTouchReposts;
 };
 
 thread_local const App::DocumentRevisionIndex* coordinatorRevisionGrantIndex {nullptr};
@@ -93,7 +87,6 @@ bool revisionMutationAllowedLocked(
 void beginMutationTarget(App::Document& document, bool prepared, bool readOnly)
 {
     auto& admission = atomicPresentationMutationAdmission();
-    std::lock_guard touchLock(admission.touchMutex);
     std::lock_guard lock(admission.mutex);
     const auto caller = std::this_thread::get_id();
     // A refresh may call back into admission on its own thread. Refuse that
@@ -142,10 +135,8 @@ void endMutationTarget(const App::Document& document,
 {
     try {
         const App::Document* releasedDocument = nullptr;
-        std::deque<std::function<void()>> reposts;
         {
             auto& admission = atomicPresentationMutationAdmission();
-            std::lock_guard touchLock(admission.touchMutex);
             std::lock_guard lock(admission.mutex);
             auto& depth = prepared ? admission.preparedDepth : admission.legacyDepth;
             auto& readOnlyDepth = prepared ? admission.preparedReadOnlyDepth
@@ -166,18 +157,6 @@ void endMutationTarget(const App::Document& document,
                 admission.owner = std::thread::id {};
                 admission.legacyReadOnlyDepth = 0;
                 admission.preparedReadOnlyDepth = 0;
-                reposts.swap(admission.pendingExternalTouchReposts);
-            }
-        }
-        for (auto& repost : reposts) {
-            try {
-                if (repost) {
-                    repost();
-                }
-            }
-            catch (...) {
-                // A queued owner-lane post must not skip the remaining reposts
-                // or the close notification below.
             }
         }
         if (releasedDocument) {
@@ -249,24 +228,6 @@ DocumentRevisionPublicationRequest objectEffect(const DocumentRevisionKey& key,
 }
 
 }  // namespace
-
-App::CollaborationExternalTouchLease::CollaborationExternalTouchLease(std::function<void()> repost)
-{
-    auto& admission = atomicPresentationMutationAdmission();
-    // Same order as begin/endMutationTarget: touch mutex, then admission mutex.
-    // Publication keeps revision-index then admission and never takes the touch
-    // mutex, so a touch can publish while blocking a new target from starting.
-    _touchLock = std::unique_lock<std::mutex>(admission.touchMutex);
-    std::lock_guard admissionLock(admission.mutex);
-    if (admission.target) {
-        if (repost) {
-            admission.pendingExternalTouchReposts.push_back(std::move(repost));
-        }
-        _touchLock.unlock();
-        return;
-    }
-    _acquired = true;
-}
 
 App::Document* App::documentFromPropertyContainer(const PropertyContainer* container)
 {

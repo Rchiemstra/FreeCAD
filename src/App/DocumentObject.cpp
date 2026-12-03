@@ -42,6 +42,7 @@
 #include "Document.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "DocumentObject.h"
 #include "NativeRecomputeErrors.h"
 #include "DocumentObjectPy.h"
@@ -68,8 +69,15 @@ DocumentObjectExecReturn* DocumentObject::StdReturn = nullptr;
 // DocumentObject
 //===========================================================================
 
+std::mutex& Internal::recomputeBacklinkMutex() noexcept
+{
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+
 DocumentObject::DocumentObject()
     : ExpressionEngine()
+    , _recomputeBacklinkTarget(std::make_shared<Internal::RecomputeBacklinkTarget>())
 {
     // define Label of type 'Output' to avoid being marked as touched after relabeling
     ADD_PROPERTY_TYPE(Label, ("Unnamed"), "Base", Prop_Output, "User name of the object (UTF8)");
@@ -89,6 +97,10 @@ DocumentObject::DocumentObject()
 
 DocumentObject::~DocumentObject()
 {
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        *_recomputeBacklinkTarget = {};
+    }
     // A feature's execute() can destroy objects outright -- App::Link rebuilds
     // its elements that way -- and any deferred notification still naming this
     // one would be replayed against freed memory.
@@ -1352,6 +1364,7 @@ void DocumentObject::onChanged(const Property* prop)
     bool fineGrained = GetApplication().isFineGrainedRecomputeEnabled();
 
     auto outputHasDeps = [this](const Property* prop) {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
         return std::ranges::any_of(getInListProp(), [this, prop](const DepEdge& edge) {
             return edge.toObj == this && edge.toProp == prop->getName();
         });
@@ -1760,8 +1773,10 @@ void App::DocumentObject::_removeBackLink(DocumentObject* rmvObj)
 {
     // do not use erase-remove idom, as this erases ALL entries that match. we only want to remove a
     // single one.
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto it = std::ranges::find(_inList, rmvObj);
     if (it != _inList.end()) {
+        _recomputeBacklinks.erase(_recomputeBacklinks.begin() + (it - _inList.begin()));
         _inList.erase(it);
     }
 }
@@ -1772,15 +1787,27 @@ void App::DocumentObject::_addBackLink(DocumentObject* newObj)
     // the removal: If a link loses this object it removes the backlink. If we would have added it
     // only once this removal would clear the object from the inlist, even though there may be other
     // link properties from this object that link to us.
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
     _inList.push_back(newObj);
+    try {
+        _recomputeBacklinks.emplace_back(newObj ? newObj->_recomputeBacklinkTarget : nullptr);
+    }
+    catch (...) {
+        _inList.pop_back();
+        throw;
+    }
 }
 
 // Fully mimics _removeBackLink()
 void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
 {
     DepEdge key(obj, objProp, this, myProp ? myProp : "");
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto it = std::ranges::find(_inListProp, key);
     if (it != _inListProp.end()) {
+        _recomputePropertyBacklinks.erase(
+            _recomputePropertyBacklinks.begin() + (it - _inListProp.begin())
+        );
         _inListProp.erase(it);
     }
 }
@@ -1788,7 +1815,15 @@ void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObjec
 // Fully mimics _addBackLink()
 void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
 {
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
     _inListProp.emplace_back(obj, objProp, this, myProp ? myProp : "");
+    try {
+        _recomputePropertyBacklinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr);
+    }
+    catch (...) {
+        _inListProp.pop_back();
+        throw;
+    }
 }
 
 int DocumentObject::setElementVisible(const char* element, bool visible)

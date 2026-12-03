@@ -30,7 +30,6 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <list>
@@ -154,21 +153,13 @@ struct CollaborationDeferredNotification
     std::shared_ptr<Property> retainedProperty;
 };
 
-// Shared with close waiters so the condition variable outlives the document.
-struct CollaborationStableNotificationState
-{
-    std::mutex mutex;
-    std::condition_variable cv;
-    std::atomic<unsigned int> depth {0};
-    bool abandoned {false};
-};
-
 struct CollaborationDeferredExternalRecompute
 {
-    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> lifetimeGate;
-    DocumentIdentity documentIdentity;
-    DocumentObject* object {nullptr};
+    DocumentIdentity document;
+    std::weak_ptr<Internal::CollaborationServiceLifetimeGate> lifetimeGate;
+    std::weak_ptr<Internal::RecomputeBacklinkTarget> object;
     long objectId {0};
+    std::uint64_t attachmentId {0};
     std::vector<std::string> propertyNames;
 };
 
@@ -280,10 +271,7 @@ struct DocumentP
     std::vector<CollaborationAtomicPresentationWrite>
         collaborationAtomicPresentationAllowedWrites;
     std::atomic<unsigned int> collaborationLifecycleMutationBlockDepth {0};
-    // Independently owned so a closer can wait after releasing close admission
-    // without using a condition variable that document destruction frees.
-    std::shared_ptr<CollaborationStableNotificationState> collaborationStableNotification {
-        std::make_shared<CollaborationStableNotificationState>()};
+    std::atomic<unsigned int> collaborationStableNotificationDepth {0};
     std::atomic<unsigned int> collaborationRecomputeTeardownDepth {0};
     std::recursive_mutex collaborationCommitMutex;
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)

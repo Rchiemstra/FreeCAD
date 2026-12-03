@@ -59,6 +59,7 @@ namespace Internal
 {
 class SpreadsheetCellClearOperation;
 class SpreadsheetCellRemovalPhysical;
+struct RecomputeBacklinkTarget;
 }
 
 // clang-format off
@@ -1568,6 +1569,9 @@ private:
     // this is used by the document (via friend) to have a effective DAG handling
     std::vector<App::DocumentObject*> _inList;
     std::vector<DepEdge> _inListProp;
+    const std::shared_ptr<Internal::RecomputeBacklinkTarget> _recomputeBacklinkTarget;
+    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputeBacklinks;
+    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputePropertyBacklinks;
     mutable std::vector<App::DocumentObject*> _outList;
     mutable std::vector<DepEdge> _outListProp;
     mutable std::unordered_map<const char*, App::DocumentObject*, CStringHasher, CStringHasher>

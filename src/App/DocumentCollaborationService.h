@@ -46,13 +46,6 @@ class DocumentCollaborationServiceTestAccess;
 class GenericIsolatedRecomputeAccess;
 class PreparedLabelReferenceUpdates;
 
-struct ProvisionalCloseTouchBucket
-{
-    std::mutex mutex;
-    std::vector<std::function<void()>> replays;
-    bool open {true};
-};
-
 struct CollaborationServiceLifetimeGate
 {
     std::mutex mutex;
@@ -60,11 +53,6 @@ struct CollaborationServiceLifetimeGate
     std::size_t activeAccesses {0};
     std::unordered_map<std::thread::id, std::size_t> accessOwners;
     bool sealed {false};
-    // Set while a close can still return false. Touches that observe the
-    // provisional seal or an active Close command stay here until it resolves.
-    bool provisionalCloseTouches {false};
-    bool irrevocableCloseTouches {false};
-    std::shared_ptr<ProvisionalCloseTouchBucket> touchBucket;
     // Only dereference after acquiring an unsealed lifecycle admission.
     Document* document {nullptr};
 };
