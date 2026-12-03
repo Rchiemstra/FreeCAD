@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+from io import StringIO
 from pathlib import Path
 import tempfile
 import unittest
+from xml.sax.saxutils import escape
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +38,25 @@ def report(kind: str, tool: str = "memcheck", finished: bool = True, reachable: 
         f"{errors}"
         "<suppcounts><pair><count>2</count><name>libc.so</name></pair></suppcounts>"
         "</valgrindoutput>"
+    )
+
+
+def possible(blocks: int, *functions: str, library: str = "/lib/libFreeCADApp.so") -> str:
+    frames = "".join(
+        f"<frame><obj>{library}</obj>{f'<fn>{escape(name)}</fn>' if name else ''}</frame>"
+        for name in functions
+    )
+    return (
+        "<error><kind>Leak_PossiblyLost</kind>"
+        f"<xwhat><text>{blocks} blocks</text><leakedblocks>{blocks}</leakedblocks></xwhat>"
+        f"<stack>{frames}</stack></error>"
+    )
+
+
+def memcheck(*errors: str) -> str:
+    return (
+        "<?xml version='1.0'?><valgrindoutput><tool>memcheck</tool>"
+        f"<status><state>FINISHED</state></status>{''.join(errors)}</valgrindoutput>"
     )
 
 
@@ -158,8 +180,6 @@ class ValgrindReportTests(unittest.TestCase):
                 "</valgrindoutput>"
             )
             (root / "App_tests_run.9.xml").write_text(xml, encoding="utf-8")
-            from io import StringIO
-            import contextlib
             stderr = StringIO()
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(self.mod.main([
@@ -169,6 +189,146 @@ class ValgrindReportTests(unittest.TestCase):
             self.assertIn("InvalidRead", text)
             self.assertIn("Document::recompute Document.cpp:42", text)
             self.assertIn("malloc", text)
+
+    def run_main(self, *args: object) -> tuple[int, str, str]:
+        out, err = StringIO(), StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = self.mod.main([str(arg) for arg in args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_possibly_lost_memory_is_compared_with_the_baseline_and_never_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Two processes: the larger count is used, not the sum.
+            (root / "App_tests_run.1.xml").write_text(memcheck(
+                possible(2, "malloc", "known(int)", "main"),
+                possible(3, "malloc", "grown(int)", "main"),
+                possible(1, "malloc", "shared(int)", "main"),
+            ), encoding="utf-8")
+            (root / "App_tests_run.2.xml").write_text(memcheck(
+                possible(2, "malloc", "known(int)", "main"),
+                possible(1, "malloc", "brand_new(int)", "main"),
+            ), encoding="utf-8")
+            (root / "Base_tests_run.xml").write_text(memcheck(), encoding="utf-8")
+            expect = root / "expect.txt"
+            expect.write_text("App_tests_run\nBase_tests_run\n", encoding="utf-8")
+            baseline = root / "baseline.txt"
+            baseline.write_text(
+                "# comment\n\n"
+                "*\t1\tmalloc < shared < main\n"
+                "App_tests_run\t2\tmalloc < known < main\n"
+                "App_tests_run\t2\tmalloc < grown < main\n",
+                encoding="utf-8",
+            )
+            inventory = ("inventory", "--tool", "memcheck", "--reports", root, "--expect", expect)
+            code, out, _ = self.run_main(*inventory, "--possibly-lost-baseline", baseline)
+            self.assertEqual(code, 0)
+            self.assertIn("App_tests_run: entries=4 blocks=7 new=1 increased=1", out)
+            self.assertIn("Base_tests_run: entries=0 blocks=0 new=0 increased=0", out)
+            self.assertIn("NEW App_tests_run blocks=1 baseline=0: malloc < brand_new < main\n    malloc", out)
+            self.assertIn("INCREASED App_tests_run blocks=3 baseline=2: malloc < grown < main", out)
+            self.assertIn("2 new or increased entries need a look", out)
+            self.assertIn("valgrind memcheck: PASS", out)
+
+            # Without a baseline nothing is compared, and it still does not fail.
+            self.assertEqual(self.run_main(*inventory)[0], 0)
+            # A definite leak beside it does.
+            (root / "Base_tests_run.xml").write_text(report("Leak_DefinitelyLost"), encoding="utf-8")
+            self.assertEqual(self.run_main(*inventory, "--possibly-lost-baseline", baseline)[0], 1)
+
+            baseline.write_text("App_tests_run two malloc\n", encoding="utf-8")
+            code, _, err = self.run_main(*inventory, "--possibly-lost-baseline", baseline)
+            self.assertEqual(code, 1)
+            self.assertIn("baseline.txt:1 must be program, blocks, and call chain", err)
+            self.assertEqual(self.run_main(*inventory, "--possibly-lost-baseline", root / "none")[0], 1)
+
+    def test_written_baseline_shares_common_entries_and_matches_its_own_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp, "first"), Path(tmp, "second")
+            first.mkdir()
+            second.mkdir()
+            names = ["App_tests_run", "Base_tests_run", "Gui_tests_run", "Part_tests_run"]
+            for name in names:
+                blocks = 9 if name == "Part_tests_run" else 4
+                (first / f"{name}.1.xml").write_text(
+                    memcheck(possible(blocks, "malloc", "common()", "main")), encoding="utf-8"
+                )
+            (second / "Gui_tests_run.5.xml").write_text(
+                memcheck(possible(6, "malloc", "driver()", "main")), encoding="utf-8"
+            )
+            (second / "App_tests_run.5.xml").write_text(report("", finished=False), encoding="utf-8")
+            (second / "control-defect.xml").write_text(
+                memcheck(possible(1, "malloc", "control()")), encoding="utf-8"
+            )
+            output = Path(tmp, "baseline.txt")
+            code, _, err = self.run_main("possibly-lost", "--reports", first, second, "--output", output)
+            self.assertEqual(code, 0)
+            self.assertIn("skipped:", err)
+            text = output.read_text(encoding="utf-8")
+            self.assertEqual([line for line in text.splitlines() if not line.startswith("#")], [
+                "*\t4\tmalloc < common < main",
+                "Gui_tests_run\t6\tmalloc < driver < main",
+                "Part_tests_run\t9\tmalloc < common < main",
+            ])
+            expect = Path(tmp, "expect.txt")
+            expect.write_text("\n".join(names), encoding="utf-8")
+            _, out, _ = self.run_main(
+                "inventory", "--tool", "memcheck", "--reports", first, "--expect", expect,
+                "--possibly-lost-baseline", output,
+            )
+            self.assertNotIn("POSSIBLY-LOST", out)
+            empty = Path(tmp, "empty")
+            empty.mkdir()
+            self.assertEqual(self.run_main("possibly-lost", "--reports", empty, "--output", output)[0], 1)
+
+    def test_call_chains_name_the_caller_without_templates_and_versions(self):
+        def chain(*functions: str, library: str = "/lib/libFreeCADApp.so") -> str:
+            root = self.mod.ET.fromstring(memcheck(possible(1, *functions, library=library)))
+            return self.mod._signature(root.find("error"))
+
+        self.assertEqual(
+            chain(
+                "std::__new_allocator<char>::allocate(unsigned long, void const*)",
+                "allocate",
+                "App::Metadata::Metadata(std::filesystem::path const&)",
+                "App::Metadata::Metadata(std::filesystem::path const&)",
+                "std::vector<int, std::allocator<int> >::push_back(int&&)",
+                "virtual thunk to Gui::View<App::(anonymous namespace)::Key>::show() const",
+                "main",
+            ),
+            "App::Metadata::Metadata < Gui::View::show < main",
+        )
+        self.assertEqual(chain("a", "b", "c", "d", "e"), "a < b < c < d")
+        self.assertEqual(chain("operator new(unsigned long)", "std::string::assign()"),
+                         "operator new < std::string::assign")
+        self.assertEqual(chain("Base::Less<int>::operator()(int, int) const", "Base::operator<<(int)"),
+                         "Base::Less::operator() < Base::operator<<")
+        self.assertEqual(chain("void std::_Bind<int>::operator()(int)", "Gui::Key::operator int() const"),
+                         "Gui::Key::operator int")
+        self.assertEqual(chain("", "", library="/usr/lib/libgallium-25.2.8-0ubuntu0.so"), "[libgallium.so]")
+        self.assertEqual(chain("", library="/usr/lib/libpython3.12.so.1.0"), "[libpython3.12.so]")
+        self.assertEqual(chain("malloc", library="/usr/libexec/valgrind/vgpreload_memcheck.so"), "(no stack)")
+
+    def test_large_reports_keep_the_count_of_reachable_blocks_but_not_their_stacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "Gui_tests_run.xml")
+            reachable = possible(7, "malloc", "main").replace("Leak_PossiblyLost", "Leak_StillReachable")
+            path.write_text(memcheck(reachable, possible(1, "malloc", "main")), encoding="utf-8")
+            root = self.mod.parse_report(path)
+            self.assertEqual(self.mod.evaluate_memcheck(root), ([], ["Leak_StillReachable"]))
+            self.assertEqual([len(error) for error in root.findall("error")], [1, 3])
+            code, _, err = self.run_main("summarize", "--reports", tmp)
+            self.assertEqual(code, 0)
+            self.assertIn("no errors in finished reports", err)
+            defect = "<error><kind>InvalidRead</kind><what>Invalid read</what></error>"
+            Path(tmp, "control-defect.5.xml").write_text(memcheck(defect), encoding="utf-8")
+            _, _, err = self.run_main("summarize", "--reports", tmp)
+            self.assertNotIn("control-defect", err)
+            _, _, err = self.run_main("summarize", "--reports", tmp, "--name", "control-defect")
+            self.assertIn("control-defect.5.xml InvalidRead", err)
+            path.write_text("<valgrindoutput><tool>memcheck</tool>", encoding="utf-8")
+            with self.assertRaisesRegex(self.mod.ReportError, "unreadable report"):
+                self.mod.parse_report(path)
 
 
 if __name__ == "__main__":
