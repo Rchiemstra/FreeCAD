@@ -1798,40 +1798,243 @@ void Document::prepareCollaborationCommitFinalization()
     }
 }
 
-void Document::enqueueDeferredExternalRecompute(
-    const CollaborationDeferredExternalRecompute& record
-) noexcept
+namespace
+{
+constexpr const char* DeferredExternalRecomputeFailure =
+    "deferred external recompute propagation failed";
+
+bool deferredExternalIdentityMatches(const Document& document, const DocumentIdentity& expected)
+{
+    const auto identity = GetApplication().collaborationRegistry().identity(document);
+    return identity && *identity == expected;
+}
+
+}  // namespace
+
+namespace App
+{
+class DocumentGraphWriteGuard
+{
+public:
+    explicit DocumentGraphWriteGuard(Document& document)
+        : _document(&document)
+    {
+        auto& priv = *_document->d;
+        if (priv.documentGraphWriteOwner.load(std::memory_order_acquire)
+            == std::this_thread::get_id()) {
+            ++priv.documentGraphWriteDepth;
+            return;
+        }
+        priv.documentGraphWritePending.fetch_add(1, std::memory_order_acq_rel);
+        try {
+            priv.documentGraphMutex.lock();
+        }
+        catch (...) {
+            priv.documentGraphWritePending.fetch_sub(1, std::memory_order_release);
+            throw;
+        }
+        priv.documentGraphWriteOwner.store(std::this_thread::get_id(), std::memory_order_release);
+        priv.documentGraphWriteDepth = 1;
+        _outer = true;
+    }
+
+    ~DocumentGraphWriteGuard()
+    {
+        if (!_document) {
+            return;
+        }
+        auto& priv = *_document->d;
+        if (!_outer) {
+            if (priv.documentGraphWriteDepth > 0) {
+                --priv.documentGraphWriteDepth;
+            }
+            return;
+        }
+        priv.documentGraphWriteDepth = 0;
+        priv.documentGraphWriteOwner.store(std::thread::id {}, std::memory_order_release);
+        priv.documentGraphMutex.unlock();
+        priv.documentGraphWritePending.fetch_sub(1, std::memory_order_release);
+    }
+
+    DocumentGraphWriteGuard(const DocumentGraphWriteGuard&) = delete;
+    DocumentGraphWriteGuard& operator=(const DocumentGraphWriteGuard&) = delete;
+
+private:
+    Document* _document {nullptr};
+    bool _outer {false};
+};
+}  // namespace App
+
+void Document::poisonDeferredExternalRecomputeSource(
+    const CollaborationDeferredExternalRecompute& record) noexcept
 {
     try {
-        if (auto lane = DocumentExecutionLane::find(record.document.instanceId)) {
-            static_cast<void>(lane->postToOwner([record] {
-                const DocumentCollaborationService::LifecyclePin pin(record.lifetimeGate.lock());
-                auto* target = pin.document();
-                if (!target) {
-                    return;
-                }
-                std::lock_guard commitLock(target->collaborationCommitMutex());
-                if (GetApplication().collaborationRegistry().identity(*target) != record.document) {
-                    return;
-                }
-                auto* object = target->getObjectByID(record.objectId);
-                if (!object || object->_recomputeBacklinkTarget != record.object.lock()) {
-                    return;
-                }
-                {
-                    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-                    if (object->_recomputeBacklinkTarget->attachmentId != record.attachmentId) {
-                        return;
-                    }
-                }
-                object->enforceRecompute(record.propertyNames);
-            }));
+        if (!record.sourceDocument.instanceId) {
+            return;
         }
+        const auto lane = DocumentExecutionLane::find(record.sourceDocument.instanceId);
+        if (!lane) {
+            return;
+        }
+        lane->postExternalRecompute([record] {
+            const DocumentCollaborationService::LifecyclePin pin(record.sourceLifetimeGate.lock());
+            Document* source = pin.document();
+            if (!source || !source->isCollaborationOwnerThread()) {
+                return;
+            }
+            std::lock_guard commitLock(source->collaborationCommitMutex());
+            DocumentGraphWriteGuard graphGuard(*source);
+            if (!deferredExternalIdentityMatches(*source, record.sourceDocument)) {
+                return;
+            }
+            source->poisonCollaborationCommit(DeferredExternalRecomputeFailure);
+        });
     }
     catch (const DocumentWouldBlock&) {
     }
     catch (...) {
+    }
+}
+
+void Document::executeDeferredExternalRecompute(const CollaborationDeferredExternalRecompute& record)
+{
+    const DocumentCollaborationService::LifecyclePin pin(record.lifetimeGate.lock());
+    Document* target = pin.document();
+    if (!target || !target->isCollaborationOwnerThread()) {
+        return;
+    }
+    bool stable = false;
+    BOOST_SCOPE_EXIT_ALL(&) {
+        if (stable) {
+            target->finishCollaborationStableReadCapture();
+        }
+    };
+    try {
+        {
+            std::lock_guard commitLock(target->collaborationCommitMutex());
+            DocumentGraphWriteGuard graphGuard(*target);
+            if (!deferredExternalIdentityMatches(*target, record.document)) {
+                return;
+            }
+            DocumentObject* object = target->getObjectByID(record.objectId);
+            if (!object) {
+                return;
+            }
+            {
+                std::lock_guard backlinks(Internal::recomputeBacklinkMutex());
+                const auto token = record.object.lock();
+                if (!token || object->_recomputeBacklinkTarget != token
+                    || token->objectId != record.objectId
+                    || token->attachmentId != record.attachmentId
+                    || token->documentInstanceId != record.document.instanceId) {
+                    return;
+                }
+            }
+
+            CollaborationExternalTouchLease lease([record] {
+                try {
+                    const auto lane = DocumentExecutionLane::find(record.document.instanceId);
+                    if (!lane) {
+                        return;
+                    }
+                    lane->postExternalRecompute([record] {
+                        Document::executeDeferredExternalRecompute(record);
+                    });
+                }
+                catch (const DocumentWouldBlock&) {
+                }
+                catch (...) {
+                    Document::poisonDeferredExternalRecomputeSource(record);
+                }
+            });
+            if (!lease.acquired()) {
+                return;
+            }
+
+            try {
+                object->enforceRecomputeWithoutSignal(record.propertyNames);
+                target->beginCollaborationStableReadCapture();
+                stable = true;
+            }
+            catch (...) {
+                target->poisonCollaborationCommit(DeferredExternalRecomputeFailure);
+                Document::poisonDeferredExternalRecomputeSource(record);
+                return;
+            }
+        }
+
+        DocumentObject* live = nullptr;
+        {
+            std::lock_guard commitLock(target->collaborationCommitMutex());
+            DocumentGraphWriteGuard graphGuard(*target);
+            if (deferredExternalIdentityMatches(*target, record.document)) {
+                live = target->getObjectByID(record.objectId);
+                if (live) {
+                    std::lock_guard backlinks(Internal::recomputeBacklinkMutex());
+                    const auto token = record.object.lock();
+                    if (!token || live->_recomputeBacklinkTarget != token
+                        || token->attachmentId != record.attachmentId) {
+                        live = nullptr;
+                    }
+                }
+            }
+        }
+        if (live) {
+            target->emitCollaborationTouchedObject(*live);
+        }
+    }
+    catch (...) {
+        try {
+            std::lock_guard commitLock(target->collaborationCommitMutex());
+            DocumentGraphWriteGuard graphGuard(*target);
+            if (deferredExternalIdentityMatches(*target, record.document)) {
+                target->poisonCollaborationCommit(DeferredExternalRecomputeFailure);
+            }
+        }
+        catch (...) {
+        }
+        Document::poisonDeferredExternalRecomputeSource(record);
+    }
+}
+
+void Document::enqueueDeferredExternalRecompute(
+    const CollaborationDeferredExternalRecompute& record) noexcept
+{
+    try {
+        const auto live =
+            GetApplication().collaborationRegistry().identity(record.document.instanceId);
+        if (!live || *live != record.document) {
+            return;
+        }
+        const auto lane = DocumentExecutionLane::find(record.document.instanceId);
+        if (!lane) {
+            return;
+        }
+        lane->postExternalRecompute([record] {
+            Document::executeDeferredExternalRecompute(record);
+        });
+    }
+    catch (const DocumentWouldBlock&) {
+    }
+    catch (const std::exception& exception) {
+        FC_ERR("Failed to queue deferred external recompute: " << exception.what());
+        try {
+            if (deferredExternalIdentityMatches(*this, record.sourceDocument)) {
+                std::lock_guard commitLock(collaborationCommitMutex());
+                DocumentGraphWriteGuard graphGuard(*this);
+                if (deferredExternalIdentityMatches(*this, record.sourceDocument)) {
+                    poisonCollaborationCommit(DeferredExternalRecomputeFailure);
+                    return;
+                }
+            }
+        }
+        catch (...) {
+        }
+        poisonDeferredExternalRecomputeSource(record);
+    }
+    catch (...) {
         FC_ERR("Failed to queue deferred external recompute");
+        poisonDeferredExternalRecomputeSource(record);
     }
 }
 
@@ -1942,10 +2145,6 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         d->collaborationLifecycleMutationBlockDepth.fetch_sub(1, std::memory_order_release);
         emitBecameStable();
         return;
-    }
-
-    for (const auto& record : externalRecomputes) {
-        enqueueDeferredExternalRecompute(record);
     }
 
     d->collaborationReplayingNotifications.store(true, std::memory_order_release);
@@ -2316,6 +2515,9 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         delete evictedUndo;
     }
     d->collaborationLifecycleMutationBlockDepth.fetch_sub(1, std::memory_order_release);
+    for (const auto& record : externalRecomputes) {
+        enqueueDeferredExternalRecompute(record);
+    }
     emitBecameStable();
 }
 
@@ -7275,6 +7477,9 @@ void Document::settleRecomputedFeature(DocumentObject& object)
     if (!fineGrained) {
         object.purgeTouched();
     }
+    const auto sourceIdentity = GetApplication().collaborationRegistry().identity(*this);
+    const std::weak_ptr<Internal::CollaborationServiceLifetimeGate> sourceLifetimeGate =
+        collaborationService().lifetimeGate();
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         const auto instanceId = object._recomputeBacklinkTarget->documentInstanceId;
@@ -7285,6 +7490,9 @@ void Document::settleRecomputedFeature(DocumentObject& object)
             }
             if (token->documentInstanceId == instanceId) {
                 local.emplace_back(token->objectId, property);
+                return;
+            }
+            if (!sourceIdentity) {
                 return;
             }
             const auto identity =
@@ -7298,7 +7506,14 @@ void Document::settleRecomputedFeature(DocumentObject& object)
             });
             if (record == external.end()) {
                 record = external.emplace(external.end(), CollaborationDeferredExternalRecompute {
-                    *identity, token->lifetimeGate, weak, token->objectId, token->attachmentId, {}
+                    *identity,
+                    token->lifetimeGate,
+                    weak,
+                    token->objectId,
+                    token->attachmentId,
+                    {},
+                    *sourceIdentity,
+                    sourceLifetimeGate,
                 });
             }
             if (fineGrained && std::ranges::find(record->propertyNames, property)
@@ -7310,6 +7525,9 @@ void Document::settleRecomputedFeature(DocumentObject& object)
         if (fineGrained) {
             // touchedProps must be read before purgeTouched clears it.
             for (std::size_t i = 0; i < object._inListProp.size(); ++i) {
+                if (i >= object._recomputePropertyBacklinks.size()) {
+                    break;
+                }
                 const auto& edge = object._inListProp[i];
                 if (edge.toProp.empty() || object.touchedProps.contains(edge.toProp)) {
                     capture(object._recomputePropertyBacklinks[i], edge.fromProp);

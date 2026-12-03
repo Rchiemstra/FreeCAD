@@ -367,6 +367,26 @@ public:
 private:
     friend struct DocumentHandle::State;
     friend class Internal::DocumentExecutionLaneTestAccess;
+    friend class Document;
+
+    // Queue onto the owner even during a reversible close claim. Reject only
+    // shutdown, a destroyed owner, and irrevocable close. The caller handles
+    // DocumentWouldBlock by skipping the record.
+    template<typename Fn>
+    void postExternalRecompute(Fn&& fn)
+    {
+        auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
+        {
+            std::lock_guard lock(_mutex);
+            if (_shutdownRequested || !_ownerDocumentAlive || _closeIrrevocable) {
+                throw DocumentWouldBlock(
+                    "document execution lane is closing or shutting down");
+            }
+            _dispatchQueue.push_back(std::move(task));
+            _workAvailable.notify_one();
+        }
+        static_cast<void>(future);
+    }
 
     /** True when the active command must finish before a dispatch may run. Holds _mutex. */
     [[nodiscard]] bool commandBlocksDispatchLocked(const bool allowWhileCommandActive) const
@@ -550,6 +570,8 @@ private:
     bool _ownerDocumentAlive {true};
     /** True while Application::closeDocument has claimed close admission. */
     bool _applicationClosing {false};
+    /** Set while commitApplicationClose() drops the queue. Posts after this are refused. */
+    bool _closeIrrevocable {false};
     /** Thread currently inside the Close command's marshalled closeDocument(). */
     std::thread::id _marshalledCloseThread {};
 

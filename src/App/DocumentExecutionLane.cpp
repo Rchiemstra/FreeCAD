@@ -447,6 +447,7 @@ void DocumentExecutionLane::commitApplicationClose() noexcept
     std::deque<std::function<void(const std::function<void()>&)>> dropped;
     {
         std::lock_guard lock(_mutex);
+        _closeIrrevocable = true;
         _applicationClosing = true;
         dropped.swap(_dispatchQueue);
     }

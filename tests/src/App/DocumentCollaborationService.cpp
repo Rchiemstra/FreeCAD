@@ -8,6 +8,7 @@
 #include "App/Application.h"
 #include "App/CollaborativeOperationRegistry.h"
 #include "App/Document.h"
+#include "App/RecoverySnapshot.h"
 #include "App/DocumentCollaborationService.h"
 #include "App/DocumentCommitCoordinator.h"
 #include "App/DocumentExecutionLane.h"
@@ -32,6 +33,7 @@
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -168,6 +170,12 @@ public:
     static void setPostMarkClosingHook(Hook hook)
     {
         Application::_postMarkCollaborationClosingTestHook.store(
+            hook, std::memory_order_release);
+    }
+
+    static void setPreClosingHook(Hook hook)
+    {
+        Application::_preCollaborationClosingTestHook.store(
             hook, std::memory_order_release);
     }
 
@@ -5850,4 +5858,189 @@ TEST_F(DeferredExternalRecomputeTest, foreignRestoreWithSameObjectIdSkipsExterna
         _sourceObject->Float.setValue(6.0);
         ASSERT_NO_FATAL_FAILURE(linkDrivenObject());
     }
+}
+
+namespace
+{
+
+std::function<void()> preClosingAction;
+
+void runPreClosingAction()
+{
+    if (preClosingAction) {
+        preClosingAction();
+    }
+}
+
+DocumentPublicationSequence externalPublicationSequence(Document& document)
+{
+    const auto identity = document.collaborationRevisions().documentIdentity().value();
+    return document.collaborationRevisions()
+        .pollPublications({identity.documentInstanceId, identity.lifecycleEpoch, 0}, 0)
+        .latestSequence;
+}
+
+struct PreClosingHookGuard
+{
+    ~PreClosingHookGuard()
+    {
+        preClosingAction = nullptr;
+        Internal::DocumentCollaborationServiceTestAccess::setPreClosingHook(nullptr);
+    }
+};
+
+}  // namespace
+
+TEST_F(DeferredExternalRecomputeTest, rollbackDoesNotPropagateExternalRecompute)
+{
+    int touches = 0;
+    fastsignals::scoped_connection connection =
+        _driven->signalTouchedObject.connect([&](const DocumentObject&) { ++touches; });
+    _sourceObject->Float.setValue(42.0);
+    settleSource([] {}, false);
+    _driven->executionLane()->dispatchToOwner([] {});
+    EXPECT_EQ(touches, 0);
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, throwingForeignTouchPoisonsTargetAndSource)
+{
+    fastsignals::scoped_connection connection =
+        _driven->signalTouchedObject.connect([&](const DocumentObject&) {
+            throw Base::RuntimeError("foreign touch observer failed");
+        });
+    _sourceObject->Float.setValue(42.0);
+    static_cast<void>(_source->recompute());
+    _driven->executionLane()->dispatchToOwner([] {});
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_TRUE(_driven->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, foreignObserverDispatchesBackToSource)
+{
+    bool ran = false;
+    fastsignals::scoped_connection connection =
+        _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+            if (&object != _drivenObject) {
+                return;
+            }
+            _source->executionLane()->dispatchToOwner([&] { ran = true; }, true, true);
+        });
+    _sourceObject->Float.setValue(11.0);
+    static_cast<void>(_source->recompute());
+    _driven->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(ran);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, foreignAdmissionDefersTouchUntilTargetClears)
+{
+    const auto otherName = GetApplication().getUniqueDocumentName("ExtRecomputeOther");
+    Document* other = GetApplication().newDocument(otherName.c_str(), "Other");
+    ASSERT_NE(other, nullptr);
+    struct CloseOther
+    {
+        std::string name;
+        ~CloseOther()
+        {
+            if (GetApplication().getDocument(name.c_str())) {
+                GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } closeOther {otherName};
+
+    int touches = 0;
+    fastsignals::scoped_connection connection =
+        _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+            if (&object == _drivenObject) {
+                ++touches;
+            }
+        });
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto enteredFuture = entered.get_future();
+    auto releaseFuture = release.get_future();
+    auto blocker = _driven->executionLane()->postToOwner([&] {
+        entered.set_value();
+        releaseFuture.wait();
+    });
+    enteredFuture.wait();
+
+    _sourceObject->Float.setValue(42.0);
+    static_cast<void>(_source->recompute());
+    beginAtomicPresentationMutationTarget(*other);
+    release.set_value();
+    blocker.wait();
+    _driven->executionLane()->dispatchToOwner([] {});
+    EXPECT_EQ(touches, 0);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+
+    endAtomicPresentationMutationTarget(*other);
+    _driven->executionLane()->dispatchToOwner([] {});
+    EXPECT_EQ(touches, 1);
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, closeDuringBarrierSkipsWithoutPoison)
+{
+    _sourceObject->Float.setValue(15.0);
+    settleSource([&] {
+        ASSERT_TRUE(GetApplication().closeDocument(_drivenName.c_str()));
+    });
+    _driven = nullptr;
+    _drivenObject = nullptr;
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, refusedCloseReplaysQueuedExternalRecompute)
+{
+    int touches = 0;
+    fastsignals::scoped_connection connection =
+        _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+            if (&object == _drivenObject) {
+                ++touches;
+            }
+        });
+    const auto before = externalPublicationSequence(*_driven);
+    PreClosingHookGuard guard;
+    preClosingAction = [&] {
+        _sourceObject->Float.setValue(9.0);
+        static_cast<void>(_source->recompute());
+        throw Base::RuntimeError("pre-closing external recompute test");
+    };
+    Internal::DocumentCollaborationServiceTestAccess::setPreClosingHook(&runPreClosingAction);
+    EXPECT_THROW(GetApplication().closeDocument(_drivenName.c_str()), Base::RuntimeError);
+    _driven->executionLane()->dispatchToOwner([] {});
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_EQ(touches, 1);
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_GT(externalPublicationSequence(*_driven), before);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, irrevocableCloseDropsQueuedExternalRecompute)
+{
+    int touches = 0;
+    fastsignals::scoped_connection connection =
+        _driven->signalTouchedObject.connect([&](const DocumentObject&) { ++touches; });
+    PreClosingHookGuard guard;
+    preClosingAction = [&] {
+        _sourceObject->Float.setValue(8.0);
+        static_cast<void>(_source->recompute());
+    };
+    Internal::DocumentCollaborationServiceTestAccess::setPreClosingHook(&runPreClosingAction);
+    ASSERT_TRUE(GetApplication().closeDocument(_drivenName.c_str()));
+    _driven = nullptr;
+    _drivenObject = nullptr;
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_EQ(touches, 0);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }

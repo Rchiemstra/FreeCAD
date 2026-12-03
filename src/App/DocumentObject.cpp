@@ -240,6 +240,11 @@ void DocumentObject::setTouched(const char* name)
 
 void DocumentObject::touch(bool noRecompute)
 {
+    touchImpl(noRecompute, true);
+}
+
+void DocumentObject::touchImpl(bool noRecompute, bool emitSignal)
+{
     enforceAtomicPresentationMutationTarget(_pDoc);
     if (_pDoc) { Internal::PreparedLabelReferenceUpdates::noteMutation(*_pDoc); }
     Internal::NativeRecomputeRequestCapture::record(*this);
@@ -251,9 +256,17 @@ void DocumentObject::touch(bool noRecompute)
     if (publish) {
         _pDoc->publishCollaborationMutation(*this, false);
     }
-    if (_pDoc) {
+    if (emitSignal && _pDoc) {
         _pDoc->emitCollaborationTouchedObject(*this);
     }
+}
+
+void DocumentObject::enforceRecomputeWithoutSignal(const std::vector<std::string>& propNames)
+{
+    if (!propNames.empty()) {
+        touchedProps.insert(propNames.begin(), propNames.end());
+    }
+    touchImpl(false, false);
 }
 
 void DocumentObject::purgeTouched()

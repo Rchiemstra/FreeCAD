@@ -1565,6 +1565,9 @@ private:
     std::unordered_set<std::string> touchedProps;
 
 private:
+    void touchImpl(bool noRecompute, bool emitSignal);
+    void enforceRecomputeWithoutSignal(const std::vector<std::string>& propNames);
+
     // Back pointer to all the fathers in a DAG of the document
     // this is used by the document (via friend) to have a effective DAG handling
     std::vector<App::DocumentObject*> _inList;
