@@ -26,6 +26,7 @@ namespace detail
 enum class GilProbePhase
 {
     Requested,
+    BeforeConsume,
     Released,
     Completed,
     TimedOut,

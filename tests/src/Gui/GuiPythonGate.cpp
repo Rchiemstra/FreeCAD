@@ -545,18 +545,18 @@ namespace
 {
 std::mutex settleMutex;
 std::condition_variable settleCv;
-bool settleHeldAtReleased = false;
+bool settleHeldBeforeConsume = false;
 bool settleReleaseHelper = false;
 bool settleBarrierWaiting = false;
 int settleNextRequested = 0;
 
 void onSettleHold(GilProbePhase phase)
 {
-    if (phase != GilProbePhase::Released) {
+    if (phase != GilProbePhase::BeforeConsume) {
         return;
     }
     std::unique_lock lock(settleMutex);
-    settleHeldAtReleased = true;
+    settleHeldBeforeConsume = true;
     settleCv.notify_all();
     settleCv.wait(lock, [] { return settleReleaseHelper; });
 }
@@ -565,6 +565,7 @@ void onSettleBarrierWait()
 {
     std::lock_guard lock(settleMutex);
     settleBarrierWaiting = true;
+    settleReleaseHelper = true;
     settleCv.notify_all();
 }
 
@@ -577,14 +578,13 @@ void onSettleNext(GilProbePhase phase)
 }
 }  // namespace
 
-// A cancelled probe can still be inside Released after the admitting test has
-// joined its GIL holder. The next scenario must wait for that cancellation and
-// its completion notification, then its first request has to run.
+// The GUI can cancel a published request before the helper consumes it.
+// The barrier must wait for the helper to retire that request before the next admission.
 TEST_F(GuiPythonGateTest, CancelledProbeSettlesBeforeNextRequest)
 {
     {
         std::lock_guard lock(settleMutex);
-        settleHeldAtReleased = false;
+        settleHeldBeforeConsume = false;
         settleReleaseHelper = false;
         settleBarrierWaiting = false;
         settleNextRequested = 0;
@@ -592,15 +592,12 @@ TEST_F(GuiPythonGateTest, CancelledProbeSettlesBeforeNextRequest)
     ASSERT_TRUE(Gui::GuiPythonGateTestAccess::waitForProbeIdle());
 
     Gui::GuiPythonGateTestAccess::setProbeHook(&onSettleHold);
-    GilHolderThread holder;
     const auto releaseProbe = qScopeGuard([&] {
         Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
         std::lock_guard lock(settleMutex);
         settleReleaseHelper = true;
-        settleBarrierWaiting = true;
         settleCv.notify_all();
     });
-    ASSERT_TRUE(holder.holding());
 
     using Result = Gui::GuiPythonGateAdmissionResult;
     const auto cancelled = Gui::GuiPythonGate::tryAdmit(
@@ -608,29 +605,10 @@ TEST_F(GuiPythonGateTest, CancelledProbeSettlesBeforeNextRequest)
         [] {},
         _document);
     EXPECT_EQ(cancelled.result, Result::RejectedGilBusy);
-    holder.release();
     {
         std::unique_lock lock(settleMutex);
-        ASSERT_TRUE(settleCv.wait_for(lock, 5s, [] { return settleHeldAtReleased; }));
+        ASSERT_TRUE(settleCv.wait_for(lock, 5s, [] { return settleHeldBeforeConsume; }));
     }
-
-    std::thread releaser([] {
-        std::unique_lock lock(settleMutex);
-        settleCv.wait(lock, [] { return settleBarrierWaiting || settleReleaseHelper; });
-        settleReleaseHelper = true;
-        settleCv.notify_all();
-    });
-    const auto joinReleaser = qScopeGuard([&] {
-        {
-            std::lock_guard lock(settleMutex);
-            settleBarrierWaiting = true;
-            settleReleaseHelper = true;
-            settleCv.notify_all();
-        }
-        if (releaser.joinable()) {
-            releaser.join();
-        }
-    });
 
     ASSERT_TRUE(Gui::GuiPythonGateTestAccess::waitForProbeIdle(&onSettleBarrierWait));
     EXPECT_TRUE(settleBarrierWaiting);

@@ -190,6 +190,11 @@ private:
                 // hook) has returned. The next test can install its hook then.
                 setProbeIdle(true);
                 _cv.wait(lock, [this] { return _busy || _shutdown; });
+                if (auto hook = g_probeHook.load(); hook && !_shutdown) {
+                    lock.unlock();
+                    hook(GilProbePhase::BeforeConsume);
+                    lock.lock();
+                }
                 setProbeIdle(false);
                 if (_shutdown) {
                     break;
