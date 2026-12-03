@@ -776,6 +776,11 @@ TEST_F(DeferredDocumentObserverDeliveryTest, CreatedObjectObserverCannotCloseDoc
                                                  bool& closeRefused,
                                                  bool& transactionOpen) {
             excluded = excluded && _document->isCloseExcluded();
+            // A missing guard must not close the fixture. The fatal assertions
+            // after addObject returns are what report that regression.
+            if (!_document->isCloseExcluded()) {
+                return;
+            }
             transactionOpen = transactionOpen && !_document->isTransactionLocked();
             const int booked = _document->openTransaction(transactionName);
             transactionOpen = transactionOpen && booked != 0
