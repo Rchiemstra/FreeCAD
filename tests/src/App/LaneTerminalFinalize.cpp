@@ -444,7 +444,8 @@ struct WitnessState
             }
             if (snapshot.recompute) {
                 RecomputeHandle handle(document, snapshot.recompute->id);
-                if (handle.poll()) {
+                const bool polledTerminal = handle.poll();
+                if (handle.wait(kTimeout).terminal() || polledTerminal) {
                     recomputeTerminalDuringSignal.store(true, std::memory_order_release);
                 }
             }

@@ -156,6 +156,11 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
     // without running the Qt event loop (DocumentExecutionLane::dispatchToOwner());
     // without one, waitOnOwner() would pump Qt on the GUI thread.
     auto* lane = owner->executionLane();
+    // The lane pumps and finalizes an admitted command itself. Waiting from a
+    // dispatch on its owner thread would prevent the command from finishing.
+    if (lane && lane->waitForActiveRecompute(_id, deadline)) {
+        return status();
+    }
     if (!lane) {
         DocumentWouldBlock::throwIfGuiThread("RecomputeHandle::wait()", "RecomputeHandle::poll()");
     }
