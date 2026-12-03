@@ -26,6 +26,15 @@
 
 using namespace std::chrono_literals;
 
+namespace
+{
+
+std::mutex provisionalCloseHookMutex;
+App::ExecutionLaneTestHook provisionalCloseClaimHook;
+App::ExecutionLaneTestHook provisionalCloseDispatchQueuedHook;
+
+}  // namespace
+
 namespace App
 {
 
@@ -357,6 +366,35 @@ bool DocumentExecutionLane::isOwnerThread() const noexcept
     return std::this_thread::get_id() == _ownerThreadId;
 }
 
+void setProvisionalApplicationCloseClaimHookForTesting(ExecutionLaneTestHook hook)
+{
+    std::lock_guard lock(provisionalCloseHookMutex);
+    provisionalCloseClaimHook = std::move(hook);
+}
+
+void setProvisionalCloseDispatchQueuedHookForTesting(ExecutionLaneTestHook hook)
+{
+    std::lock_guard lock(provisionalCloseHookMutex);
+    provisionalCloseDispatchQueuedHook = std::move(hook);
+}
+
+void DocumentExecutionLane::notifyProvisionalCloseDispatchQueued() noexcept
+{
+    ExecutionLaneTestHook hook;
+    {
+        std::lock_guard lock(provisionalCloseHookMutex);
+        hook = provisionalCloseDispatchQueuedHook;
+    }
+    if (!hook) {
+        return;
+    }
+    try {
+        hook();
+    }
+    catch (...) {
+    }
+}
+
 void notifyDocumentExecutionLaneCloseAdmissionReleased(const Document& document) noexcept
 {
     if (const auto* lane = document.executionLane()) {
@@ -415,21 +453,40 @@ bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 
 bool DocumentExecutionLane::tryBeginApplicationClose() noexcept
 {
-    std::lock_guard lock(_mutex);
-    if (_active) {
-        if (_active->command.kind == DocumentCommandKind::Close
-            && (isOwnerThread() || std::this_thread::get_id() == _marshalledCloseThread)) {
-            return true;
+    bool claimed = false;
+    {
+        std::lock_guard lock(_mutex);
+        if (_active) {
+            if (_active->command.kind == DocumentCommandKind::Close
+                && (isOwnerThread() || std::this_thread::get_id() == _marshalledCloseThread)) {
+                return true;
+            }
+            return false;
         }
-        return false;
+        if (_activeDispatchCount > 0 && DocumentWouldBlock::isGuiThread() && !isOwnerThread()) {
+            return false;
+        }
+        if (_applicationClosing) {
+            return false;
+        }
+        _applicationClosing = true;
+        _applicationCloseIrrevocable = false;
+        claimed = true;
     }
-    if (_activeDispatchCount > 0 && DocumentWouldBlock::isGuiThread() && !isOwnerThread()) {
-        return false;
+    if (claimed) {
+        ExecutionLaneTestHook hook;
+        {
+            std::lock_guard lock(provisionalCloseHookMutex);
+            hook = provisionalCloseClaimHook;
+        }
+        if (hook) {
+            try {
+                hook();
+            }
+            catch (...) {
+            }
+        }
     }
-    if (_applicationClosing) {
-        return false;
-    }
-    _applicationClosing = true;
     return true;
 }
 
@@ -448,8 +505,10 @@ void DocumentExecutionLane::commitApplicationClose() noexcept
     {
         std::lock_guard lock(_mutex);
         _applicationClosing = true;
+        _applicationCloseIrrevocable = true;
         dropped.swap(_dispatchQueue);
     }
+    _workAvailable.notify_all();
     // Destroy dropped tasks outside _mutex so their promises break and any
     // captured destructors (for example LifecyclePin or PyGILStateLocker) run
     // without holding lane::_mutex.

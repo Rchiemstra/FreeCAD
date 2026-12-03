@@ -4,6 +4,7 @@
 
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
+#include <Base/Parameter.h>
 
 #include "App/Application.h"
 #include "App/CollaborativeOperationRegistry.h"
@@ -259,6 +260,11 @@ public:
     static std::recursive_mutex& commitMutex(Document& document) noexcept
     {
         return document.collaborationCommitMutex();
+    }
+
+    static void setExternalDependentCaptureHook(std::function<void()> hook)
+    {
+        Document::setExternalDependentCaptureHookForTesting(std::move(hook));
     }
 
     static void replayDeferredExternalTouchedObjects(
@@ -5740,6 +5746,11 @@ protected:
         App::Internal::LabelReferenceUpdatesTestAccess::finalization(nullptr);
         App::Internal::DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(nullptr);
         App::Internal::DocumentCollaborationServiceTestAccess::setPostAccessDrainHook(nullptr);
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setExternalDependentCaptureHook(
+            nullptr
+        );
+        setProvisionalApplicationCloseClaimHookForTesting(nullptr);
+        setProvisionalCloseDispatchQueuedHookForTesting(nullptr);
         if (GetApplication().getDocument(_drivenName.c_str())) {
             GetApplication().closeDocument(_drivenName.c_str());
         }
@@ -6141,6 +6152,9 @@ TEST_F(DeferredExternalRecomputeTest, throwingForeignTouchObserverPoisonsBothDoc
 
     _sourceObject->Float.setValue(64.0);
     EXPECT_NO_THROW(static_cast<void>(_source->recompute()));
+    // Observer delivery is queued behind the mutation the commit waited for.
+    ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([] { return true; }));
+    ASSERT_TRUE(_source->collaborationService().runOnOwnerThread([] { return true; }));
     connection.disconnect();
 
     EXPECT_EQ(observerThreadId.load(), _driven->executionLane()->ownerThreadId());
@@ -6259,9 +6273,7 @@ ForeignAdmissionObservation exerciseForeignAdmissionDeferral(
     Document& source,
     Document& driven,
     FeatureTest& sourceObject,
-    FeatureTest& drivenObject,
-    bool extendHoldPastPreviousTimeout,
-    std::chrono::milliseconds quickBound
+    FeatureTest& drivenObject
 )
 {
     ForeignAdmissionObservation observation;
@@ -6404,7 +6416,6 @@ ForeignAdmissionObservation exerciseForeignAdmissionDeferral(
         }
     } cleanup {&hold, &barrierThread, thirdName, [&connection] { connection.disconnect(); }};
 
-    const auto started = std::chrono::steady_clock::now();
     barrierThread = std::thread([&] {
         try {
             App::Internal::DocumentStructuralCompatibilityTestAccess::runDeferredExternalRecomputeBarrier(
@@ -6426,14 +6437,12 @@ ForeignAdmissionObservation exerciseForeignAdmissionDeferral(
         barrierCv.notify_all();
     });
 
+    constexpr auto hangBound = std::chrono::seconds(5);
     {
         std::unique_lock lock(barrierMutex);
-        observation.completedWithinBound = barrierCv.wait_for(lock, quickBound, [&] {
+        observation.completedWithinBound = barrierCv.wait_for(lock, hangBound, [&] {
             return barrierFinished;
         });
-        if (!observation.completedWithinBound) {
-            barrierCv.wait_for(lock, std::chrono::seconds(3), [&] { return barrierFinished; });
-        }
         observation.barrierCompleted = barrierFinished;
         if (observation.barrierCompleted) {
             barrierErrorObserved = barrierError;
@@ -6454,11 +6463,19 @@ ForeignAdmissionObservation exerciseForeignAdmissionDeferral(
         observation.admissionAcquired = true;
     }
 
-    if (observation.barrierCompleted && extendHoldPastPreviousTimeout) {
-        const auto elapsed = std::chrono::steady_clock::now() - started;
-        constexpr auto longHold = std::chrono::milliseconds(650);
-        if (elapsed < longHold) {
-            std::this_thread::sleep_for(longHold - elapsed);
+    // The probe completing means the deferred touch returned and left the
+    // target lane idle. Sample pins and touches only after that, still before
+    // admission is released. hangBound only stops a stuck wait.
+    if (observation.barrierCompleted) {
+        try {
+            auto probe = driven.executionLane()->postToOwner([] { return true; });
+            observation.probeCompleted = probe.wait_for(hangBound) == std::future_status::ready;
+            if (observation.probeCompleted) {
+                static_cast<void>(probe.get());
+            }
+        }
+        catch (const std::exception& exception) {
+            observation.barrierError = exception.what();
         }
     }
 
@@ -6468,20 +6485,6 @@ ForeignAdmissionObservation exerciseForeignAdmissionDeferral(
     );
     observation.sourcePoisonedDuringHold = source.getMutationReadiness().poisoned;
     observation.drivenPoisonedDuringHold = driven.getMutationReadiness().poisoned;
-
-    if (observation.barrierCompleted && observation.completedWithinBound) {
-        try {
-            auto probe = driven.executionLane()->postToOwner([] { return true; });
-            observation.probeCompleted = probe.wait_for(std::chrono::milliseconds(200))
-                == std::future_status::ready;
-            if (observation.probeCompleted) {
-                static_cast<void>(probe.get());
-            }
-        }
-        catch (const std::exception& exception) {
-            observation.barrierError = exception.what();
-        }
-    }
 
     cleanup.hold = nullptr;
     try {
@@ -6518,14 +6521,8 @@ ForeignAdmissionObservation exerciseForeignAdmissionDeferral(
 
 TEST_F(DeferredExternalRecomputeTest, foreignAdmissionDeferralReleasesPin)
 {
-    const auto observation = exerciseForeignAdmissionDeferral(
-        *_source,
-        *_driven,
-        *_sourceObject,
-        *_drivenObject,
-        false,
-        std::chrono::milliseconds(450)
-    );
+    const auto observation
+        = exerciseForeignAdmissionDeferral(*_source, *_driven, *_sourceObject, *_drivenObject);
 
     ASSERT_TRUE(observation.barrierError.empty()) << observation.barrierError;
     ASSERT_TRUE(observation.barrierCompleted);
@@ -6545,18 +6542,13 @@ TEST_F(DeferredExternalRecomputeTest, foreignAdmissionDeferralReleasesPin)
 
 TEST_F(DeferredExternalRecomputeTest, foreignAdmissionDefersWithoutPoisoning)
 {
-    const auto observation = exerciseForeignAdmissionDeferral(
-        *_source,
-        *_driven,
-        *_sourceObject,
-        *_drivenObject,
-        true,
-        std::chrono::milliseconds(2000)
-    );
+    const auto observation
+        = exerciseForeignAdmissionDeferral(*_source, *_driven, *_sourceObject, *_drivenObject);
 
     ASSERT_TRUE(observation.barrierError.empty()) << observation.barrierError;
     ASSERT_TRUE(observation.barrierCompleted);
     ASSERT_TRUE(observation.admissionAcquired);
+    EXPECT_TRUE(observation.probeCompleted);
     EXPECT_EQ(observation.touchesDuringHold, 0);
     EXPECT_EQ(observation.activeAccesses, 0u);
     EXPECT_FALSE(observation.sourcePoisonedDuringHold);
@@ -6640,8 +6632,17 @@ TEST_F(DeferredExternalRecomputeTest, unlockedBarrierSerializesSourcePoison)
 
     {
         std::unique_lock lock(mutex);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return observerEntered; }));
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+            return observerEntered && barrierFinished;
+        }));
     }
+    if (barrierThread.joinable()) {
+        barrierThread.join();
+    }
+    cleanup.barrierThread = nullptr;
+
+    // The barrier has already returned. Source poison runs on the source lane
+    // and must wait for this commit lock instead of landing early.
     sourceLock = std::unique_lock<std::recursive_mutex>(
         App::Internal::DocumentStructuralCompatibilityTestAccess::commitMutex(*_source)
     );
@@ -6650,22 +6651,11 @@ TEST_F(DeferredExternalRecomputeTest, unlockedBarrierSerializesSourcePoison)
         releaseObserver = true;
     }
     cv.notify_all();
-    {
-        std::unique_lock lock(mutex);
-        const bool finishedDuringLock = cv.wait_for(lock, std::chrono::milliseconds(200), [&] {
-            return barrierFinished;
-        });
-        EXPECT_FALSE(finishedDuringLock);
-    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
     sourceLock.unlock();
-    {
-        std::unique_lock lock(mutex);
-        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return barrierFinished; }));
-    }
-    if (barrierThread.joinable()) {
-        barrierThread.join();
-    }
-    cleanup.barrierThread = nullptr;
+    ASSERT_TRUE(_source->collaborationService().runOnOwnerThread([] { return true; }));
+    ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([] { return true; }));
 
     EXPECT_TRUE(_source->getMutationReadiness().poisoned);
     EXPECT_TRUE(_driven->getMutationReadiness().poisoned);
@@ -6678,12 +6668,10 @@ TEST_F(DeferredExternalRecomputeTest, replaySkipsRemovedTouch)
     struct Cleanup
     {
         Document* document {nullptr};
-        std::function<void()> disconnect;
+        fastsignals::scoped_connection connection;
         ~Cleanup()
         {
-            if (disconnect) {
-                disconnect();
-            }
+            connection.disconnect();
             if (!document || !GetApplication().getDocument(document->getName())) {
                 return;
             }
@@ -6699,7 +6687,7 @@ TEST_F(DeferredExternalRecomputeTest, replaySkipsRemovedTouch)
             catch (...) {
             }
         }
-    } cleanup {_driven, {}};
+    } cleanup {_driven};
 
     ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([&] {
         _driven->openTransaction("replay-touch");
@@ -6718,7 +6706,7 @@ TEST_F(DeferredExternalRecomputeTest, replaySkipsRemovedTouch)
 
     int firstDeliveries = 0;
     int secondDeliveries = 0;
-    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+    cleanup.connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
         if (&object == first) {
             ++firstDeliveries;
             _driven->removeObject("ReplaySecond");
@@ -6727,9 +6715,6 @@ TEST_F(DeferredExternalRecomputeTest, replaySkipsRemovedTouch)
             ++secondDeliveries;
         }
     });
-    cleanup.disconnect = [&connection] {
-        connection.disconnect();
-    };
 
     const std::vector<std::pair<long, DocumentObject*>> touches {
         {first->getID(), first},
@@ -6747,4 +6732,301 @@ TEST_F(DeferredExternalRecomputeTest, replaySkipsRemovedTouch)
     EXPECT_EQ(secondDeliveries, 0);
     EXPECT_EQ(_driven->getObject("ReplaySecond"), nullptr);
     EXPECT_NE(_driven->getObject("ReplayFirst"), nullptr);
+}
+
+TEST_F(DeferredExternalRecomputeTest, headlessObserverBeginEditSessionCompletesWithCommit)
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool commitFinished = false;
+    bool callbackFinished = false;
+    std::string commitError;
+    std::string callbackError;
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object != _drivenObject) {
+            return;
+        }
+        try {
+            const auto session = _source->collaborationService().beginEditSession("deferred-touch");
+            static_cast<void>(session);
+        }
+        catch (const std::exception& exception) {
+            callbackError = exception.what();
+        }
+        catch (...) {
+            callbackError = "beginEditSession failed";
+        }
+        {
+            std::lock_guard lock(mutex);
+            callbackFinished = true;
+        }
+        cv.notify_all();
+    });
+    std::thread commitThread;
+    struct Cleanup
+    {
+        std::thread* worker {nullptr};
+        fastsignals::connection* connection {nullptr};
+        ~Cleanup()
+        {
+            if (connection) {
+                connection->disconnect();
+            }
+            if (worker && worker->joinable()) {
+                worker->join();
+            }
+        }
+    } cleanup {&commitThread, &connection};
+
+    commitThread = std::thread([&] {
+        try {
+            const auto result = _source->collaborationService().commitCompatibilityMutation({}, [&] {
+                _sourceObject->Float.setValue(42.0);
+            });
+            if (!result.committed()) {
+                commitError = result.message;
+            }
+        }
+        catch (const std::exception& exception) {
+            commitError = exception.what();
+        }
+        catch (...) {
+            commitError = "commit failed";
+        }
+        {
+            std::lock_guard lock(mutex);
+            commitFinished = true;
+        }
+        cv.notify_all();
+    });
+
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(
+            lock,
+            std::chrono::seconds(5),
+            [&] { return commitFinished && callbackFinished; }
+        )) << "commitFinished="
+           << commitFinished << " callbackFinished=" << callbackFinished;
+    }
+    if (commitThread.joinable()) {
+        commitThread.join();
+    }
+    cleanup.worker = nullptr;
+    connection.disconnect();
+    cleanup.connection = nullptr;
+
+    EXPECT_TRUE(commitError.empty()) << commitError;
+    EXPECT_TRUE(callbackError.empty()) << callbackError;
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, cancelledCloseClaimStillTouchesLiveTarget)
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool settled = false;
+    bool releaseSettle = false;
+    bool claimEntered = false;
+    bool releaseClaim = false;
+    bool dispatchQueued = false;
+    std::thread closer;
+    std::thread barrier;
+    struct ReleaseLatches
+    {
+        std::mutex* mutex {nullptr};
+        std::condition_variable* cv {nullptr};
+        bool* releaseSettle {nullptr};
+        bool* releaseClaim {nullptr};
+        std::thread* closer {nullptr};
+        std::thread* barrier {nullptr};
+        ~ReleaseLatches()
+        {
+            if (mutex && cv && releaseSettle && releaseClaim) {
+                std::lock_guard lock(*mutex);
+                *releaseSettle = true;
+                *releaseClaim = true;
+            }
+            if (cv) {
+                cv->notify_all();
+            }
+            if (closer && closer->joinable()) {
+                closer->join();
+            }
+            if (barrier && barrier->joinable()) {
+                barrier->join();
+            }
+        }
+    } releaseLatches {&mutex, &cv, &releaseSettle, &releaseClaim, &closer, &barrier};
+    setProvisionalApplicationCloseClaimHookForTesting([&] {
+        {
+            std::lock_guard lock(mutex);
+            claimEntered = true;
+        }
+        cv.notify_all();
+        std::unique_lock lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseClaim; });
+    });
+    setProvisionalCloseDispatchQueuedHookForTesting([&] {
+        {
+            std::lock_guard lock(mutex);
+            dispatchQueued = true;
+        }
+        cv.notify_all();
+    });
+
+    std::atomic<int> touches {0};
+    auto connection = _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+        if (&object == _drivenObject) {
+            ++touches;
+        }
+    });
+    const auto modelKey = DocumentRevisionKey::objectModel(_drivenObject->getNameInDocument());
+    const auto revisionBefore = _driven->collaborationRevisions().current(modelKey);
+    _sourceObject->Float.setValue(42.0);
+
+    barrier = std::thread([&] {
+        App::Internal::DocumentStructuralCompatibilityTestAccess::runDeferredExternalRecomputeBarrier(
+            *_source,
+            *_sourceObject,
+            [&] {
+                {
+                    std::lock_guard lock(mutex);
+                    settled = true;
+                }
+                cv.notify_all();
+                std::unique_lock lock(mutex);
+                cv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseSettle; });
+            }
+        );
+    });
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return settled; }));
+    }
+
+    bool closeSucceeded = true;
+    closer = std::thread([&] {
+        closeSucceeded = GetApplication().closeDocument(_drivenName.c_str());
+    });
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return claimEntered; }));
+    }
+
+    // Held across the rest of closeDocument(), so the claim is cancelled rather
+    // than becoming an irrevocable close.
+    auto admission = App::Internal::DocumentCommitCoordinatorTestAccess::holdPreparedMutationTarget(
+        *_driven
+    );
+    {
+        std::lock_guard lock(mutex);
+        releaseSettle = true;
+    }
+    cv.notify_all();
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return dispatchQueued; }));
+    }
+    {
+        std::lock_guard lock(mutex);
+        releaseClaim = true;
+    }
+    cv.notify_all();
+
+    closer.join();
+    barrier.join();
+    releaseLatches.closer = nullptr;
+    releaseLatches.barrier = nullptr;
+    // The prepared admission is still held, so the owner task only queues a
+    // repost. Release it, then drain the target lane for the single touch.
+    setProvisionalApplicationCloseClaimHookForTesting(nullptr);
+    setProvisionalCloseDispatchQueuedHookForTesting(nullptr);
+    admission.reset();
+    ASSERT_TRUE(_driven->collaborationService().runOnOwnerThread([] { return true; }));
+    connection.disconnect();
+
+    EXPECT_FALSE(closeSucceeded);
+    EXPECT_NE(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+    EXPECT_EQ(touches.load(), 1);
+    EXPECT_GT(_driven->collaborationRevisions().current(modelKey), revisionBefore);
+    EXPECT_TRUE(_drivenObject->isTouched());
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, closeDuringExternalDependentCaptureSkipsBothTraversalModes)
+{
+    auto group = GetApplication().GetParameterGroupByPath("User parameter:BaseApp/Preferences/General");
+    ASSERT_TRUE(group);
+    const bool previous = group->GetBool("FineGrainedRecompute", true);
+    struct RestorePreference
+    {
+        ParameterGrp::handle group;
+        bool previous {false};
+        ~RestorePreference()
+        {
+            if (group) {
+                group->SetBool("FineGrainedRecompute", previous);
+            }
+        }
+    } restore {group, previous};
+
+    const auto exercise = [&](const bool fineGrained) {
+        group->SetBool("FineGrainedRecompute", fineGrained);
+        const std::string sourceName = GetApplication().getUniqueDocumentName("CaptureSource");
+        const std::string drivenName = GetApplication().getUniqueDocumentName("CaptureDriven");
+        auto* source = GetApplication().newDocument(sourceName.c_str(), "CaptureSource");
+        auto* driven = GetApplication().newDocument(drivenName.c_str(), "CaptureDriven");
+        ASSERT_NE(source, nullptr);
+        ASSERT_NE(driven, nullptr);
+        auto* sourceObject = source->addObject<FeatureTest>("SourceObj");
+        auto* drivenObject = driven->addObject<FeatureTest>("DrivenObj");
+        ASSERT_NE(sourceObject, nullptr);
+        ASSERT_NE(drivenObject, nullptr);
+        sourceObject->Float.setValue(6.0);
+        drivenObject->Float.setValue(10.0);
+        const auto directory = std::filesystem::temp_directory_path()
+            / ("fc-capture-close-" + std::to_string(fineGrained));
+        std::filesystem::create_directories(directory);
+        ASSERT_TRUE(source->saveAs((directory / "source.FCStd").string().c_str()));
+        ASSERT_TRUE(driven->saveAs((directory / "driven.FCStd").string().c_str()));
+        const std::string expression = sourceName + "#" + sourceObject->getNameInDocument()
+            + ".Float";
+        drivenObject->setExpression(
+            ObjectIdentifier(drivenObject->Float),
+            std::shared_ptr<Expression>(Expression::parse(drivenObject, expression))
+        );
+        static_cast<void>(source->recompute());
+        static_cast<void>(driven->recompute());
+        sourceObject->Float.setValue(42.0);
+
+        std::atomic<int> captures {0};
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setExternalDependentCaptureHook([&] {
+            ++captures;
+            static_cast<void>(GetApplication().closeDocument(drivenName.c_str()));
+        });
+        App::Internal::DocumentStructuralCompatibilityTestAccess::runDeferredExternalRecomputeBarrier(
+            *source,
+            *sourceObject,
+            nullptr
+        );
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setExternalDependentCaptureHook(
+            nullptr
+        );
+
+        EXPECT_EQ(captures.load(), 1) << "fineGrained=" << fineGrained;
+        EXPECT_EQ(GetApplication().getDocument(drivenName.c_str()), nullptr);
+        EXPECT_FALSE(source->getMutationReadiness().poisoned);
+        if (GetApplication().getDocument(sourceName.c_str())) {
+            GetApplication().closeDocument(sourceName.c_str());
+        }
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    };
+
+    exercise(true);
+    exercise(false);
 }

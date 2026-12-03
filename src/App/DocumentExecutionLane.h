@@ -90,6 +90,12 @@ enum class UnresponsiveLaneAction
 AppExport void notifyDocumentExecutionLaneCloseAdmissionReleased(
     const Document& document) noexcept;
 
+/** Test hook: runs after a provisional close claim is published, before admission is decided. */
+using ExecutionLaneTestHook = std::function<void()>;
+AppExport void setProvisionalApplicationCloseClaimHookForTesting(ExecutionLaneTestHook hook);
+/** Test hook: runs when owner work is queued while a provisional close claim is held. */
+AppExport void setProvisionalCloseDispatchQueuedHookForTesting(ExecutionLaneTestHook hook);
+
 /** True while the GUI thread pumps Qt inside dispatchToOwner's wait loop. */
 [[nodiscard]] AppExport bool documentExecutionLaneGuiDispatchPumpActive() noexcept;
 
@@ -187,6 +193,7 @@ public:
         -> std::future<std::invoke_result_t<Fn>>
     {
         auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
+        bool queuedDuringProvisionalClose = false;
         {
             std::lock_guard lock(_mutex);
             if (ownerDispatchRejectedLocked()) {
@@ -201,7 +208,11 @@ public:
                     && !_recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire);
             }
             _dispatchQueue.push_back(std::move(task));
+            queuedDuringProvisionalClose = _applicationClosing && !_applicationCloseIrrevocable;
             _workAvailable.notify_one();
+        }
+        if (queuedDuringProvisionalClose) {
+            notifyProvisionalCloseDispatchQueued();
         }
         return std::move(future);
     }
@@ -381,10 +392,15 @@ private:
             && documentCommandKindBlocksOwnerDispatch(_active->command.kind);
     }
 
-    /** Holds _mutex. Reject posts during Close, after the document is gone, and after shutdown. */
+    /** Invoke the provisional-close dispatch hook. Must not hold _mutex. */
+    void notifyProvisionalCloseDispatchQueued() noexcept;
+
     [[nodiscard]] bool ownerDispatchRejectedLocked() const
     {
-        return _shutdownRequested || !_ownerDocumentAlive || _applicationClosing
+        // A provisional claim (_applicationClosing, not yet irrevocable) still
+        // accepts owner dispatch and holds it until the claim is cancelled or
+        // close becomes irrevocable. Rejecting here dropped committed touches.
+        return _shutdownRequested || !_ownerDocumentAlive || _applicationCloseIrrevocable
             || (_active && _active->command.kind == DocumentCommandKind::Close);
     }
 
@@ -556,6 +572,8 @@ private:
     bool _ownerDocumentAlive {true};
     /** True while Application::closeDocument has claimed close admission. */
     bool _applicationClosing {false};
+    /** True once close passed admission and queued owner work must be dropped. */
+    bool _applicationCloseIrrevocable {false};
     /** Thread currently inside the Close command's marshalled closeDocument(). */
     std::thread::id _marshalledCloseThread {};
 

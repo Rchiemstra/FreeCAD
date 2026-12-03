@@ -2142,6 +2142,8 @@ private:
     void beginCollaborationCommitNotificationBarrier();
     void prepareCollaborationCommitFinalization();
     struct DeferredExternalRecomputeAttempt;
+    static void setExternalDependentCaptureHookForTesting(std::function<void()> hook);
+    void destroyObjectsForTeardown();
     static bool executeDeferredExternalRecompute(
         const DeferredExternalRecomputeAttempt& attempt,
         bool asyncFailureRouting
