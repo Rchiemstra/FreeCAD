@@ -149,20 +149,25 @@ TEST(PropertyPythonObject, RestoreReleasesAllocatedInstance)
 
 namespace
 {
-// Restore calls PyType_GenericAlloc directly, which does not go through tp_alloc.
-// That malloc happens before the new instance increfs its type, so the class
-// refcount there is exactly the references that still exist: our held reference
-// plus the one getAttr handed to Restore. The slots make that malloc larger than
-// anything else Restore allocates; the size is measured, not assumed.
-PyObject* gHeldClass = nullptr;
-Py_ssize_t gRefAtHandoff = 0;
-Py_ssize_t gRefAtAlloc = -1;
-int gAllocHits = 0;
-int gArmed = 0;
-int gCalibrating = 0;
-int gCalibHits = 0;
-size_t gBasicSize = 0;
-size_t gInstanceAllocSize = 0;
+// PyType_GenericAlloc mallocs the instance before that instance increfs its
+// type, so the class refcount there is the references that still exist: the
+// one this test holds plus the one getAttr handed to Restore. The slot list
+// makes that malloc large; its size is measured, not assumed.
+//
+// The object allocator is process-wide. Counters are thread-local, and the
+// probe records the first matching allocation on this thread, then disarms.
+// loads() allocates another DynamicProbe of the same size after that, and a
+// later hit must not replace the sample or fail the one-allocation check.
+// The saved allocator stays process-wide so other threads still forward to it.
+thread_local PyObject* gHeldClass = nullptr;
+thread_local Py_ssize_t gRefAtHandoff = 0;
+thread_local Py_ssize_t gRefAtAlloc = -1;
+thread_local int gAllocHits = 0;
+thread_local int gArmed = 0;
+thread_local int gCalibrating = 0;
+thread_local int gCalibHits = 0;
+thread_local size_t gBasicSize = 0;
+thread_local size_t gInstanceAllocSize = 0;
 PyMemAllocatorEx gPreviousAllocator {};
 
 void* watchInstanceMalloc(void* ctx, size_t size)
@@ -172,10 +177,9 @@ void* watchInstanceMalloc(void* ctx, size_t size)
         gInstanceAllocSize = size;
     }
     else if (gArmed && gInstanceAllocSize != 0 && size == gInstanceAllocSize) {
-        if (gAllocHits == 0) {
-            gRefAtAlloc = Py_REFCNT(gHeldClass);
-        }
-        ++gAllocHits;
+        gRefAtAlloc = Py_REFCNT(gHeldClass);
+        gAllocHits = 1;
+        gArmed = 0;
     }
     return gPreviousAllocator.malloc(ctx, size);
 }
@@ -280,6 +284,7 @@ TEST(PropertyPythonObject, RestoreKeepsClassAttributeAlive)
         "    __slots__ = pad + ('answer',)\n"
         "    def loads(self, state):\n"
         "        self.answer = state['answer']\n"
+        "        type(self)()  # same-sized instance after Restore's allocation\n"
         "def __getattr__(name):\n"
         "    if name != 'DynamicProbe':\n"
         "        raise AttributeError(name)\n"
@@ -392,12 +397,15 @@ TEST(PropertyPythonObject, RestoreTrailingBackslashUnencoded)
 {
     tests::initApplication();
     XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
     std::stringstream data;
     data << R"(<Property><Python json='yes' value='{&quot;answer&quot;:\n42}\'/></Property>)";
     Base::XMLReader reader("Document.xml", data);
     App::PropertyPythonObject prop;
-    prop.Restore(reader);
-    Base::PyGILStateLocker lock;
+    {
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    }
     Py::Object value = prop.getValue();
     ASSERT_TRUE(value.isDict());
     PyObject* answer = PyDict_GetItemString(value.ptr(), "answer");
