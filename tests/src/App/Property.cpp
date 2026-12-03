@@ -36,6 +36,7 @@
 #include <App/Expression.h>
 #include <App/ObjectIdentifier.h>
 #include <App/PropertyLinks.h>
+#include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
 #include <App/VarSet.h>
 
@@ -88,6 +89,62 @@ TEST_F(PropertyFloatTest, testWriteRead)
     App::PropertyFloat prop2;
     prop2.Restore(reader);
     EXPECT_DOUBLE_EQ(prop2.getValue(), value);
+}
+
+TEST(PropertyPythonObject, RestoreReleasesAllocatedInstance)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+    constexpr auto moduleName = "_freecad_test_issue816";
+    PyObject* module = PyImport_AddModule(moduleName);
+    ASSERT_NE(module, nullptr);
+    struct ModuleCleanup
+    {
+        const char* name;
+        ~ModuleCleanup()
+        {
+            PyDict_DelItemString(PyImport_GetModuleDict(), name);
+        }
+    } cleanup {moduleName};
+    PyObject* dict = PyModule_GetDict(module);
+    PyObject* result = PyRun_String(
+        "destroyed = 0\n"
+        "class Probe:\n"
+        "    def loads(self, state):\n"
+        "        self.answer = state['answer']\n"
+        "    def __del__(self):\n"
+        "        global destroyed\n"
+        "        destroyed += 1\n",
+        Py_file_input,
+        dict,
+        dict
+    );
+    ASSERT_NE(result, nullptr);
+    Py_DECREF(result);
+    App::PropertyPythonObject prop;
+    auto restore = [&prop](const char* value) {
+        std::stringstream data;
+        data << "<Property><Python module='_freecad_test_issue816' class='Probe' value='" << value
+             << "'/></Property>";
+        Base::XMLReader reader("Document.xml", data);
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    };
+    restore("");
+    EXPECT_TRUE(prop.getValue().isNone());
+    EXPECT_EQ(PyLong_AsLong(PyDict_GetItemString(dict, "destroyed")), 1);
+    restore("{&quot;answer&quot;:42}");
+    {
+        Py::Object value = prop.getValue();
+        EXPECT_EQ(PyObject_IsInstance(value.ptr(), PyDict_GetItemString(dict, "Probe")), 1);
+        PyObject* answer = PyObject_GetAttrString(value.ptr(), "answer");
+        ASSERT_NE(answer, nullptr);
+        EXPECT_EQ(PyLong_AsLong(answer), 42);
+        Py_DECREF(answer);
+    }
+    prop.setValue(Py::None());
+    EXPECT_EQ(PyLong_AsLong(PyDict_GetItemString(dict, "destroyed")), 2);
 }
 
 App::Document* RenameProperty::doc {nullptr};

@@ -642,20 +642,70 @@ DocumentCommandSnapshot DocumentExecutionLane::commandStatus(DocumentCommandId i
     return unavailable;
 }
 
+bool DocumentExecutionLane::activeRecomputeMatchesLocked(DocumentRecomputeId id) const
+{
+    return _active && _active->snapshot.recompute
+        && (_active->recomputeId == id || _active->snapshot.recompute->id == id);
+}
+
+bool DocumentExecutionLane::waitForActiveRecompute(
+    DocumentRecomputeId id,
+    std::chrono::steady_clock::time_point deadline
+) const
+{
+    std::optional<Base::PyGILStateRelease> release;
+    std::unique_lock lock(_mutex);
+    if (!activeRecomputeMatchesLocked(id)) {
+        return false;
+    }
+    if (isOwnerThread() || std::chrono::steady_clock::now() >= deadline) {
+        return true;
+    }
+
+    const bool onGui = DocumentWouldBlock::isGuiThread();
+    if (onGui && MainThreadSignalConfig::insideBlockingInvoke()) {
+        throw DocumentWouldBlock(
+            "cannot wait for recompute from inside a notification the document owner is blocked on"
+        );
+    }
+    lock.unlock();
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        release.emplace();
+    }
+    lock.lock();
+
+    if (onGui) {
+        DocumentExecutionLaneGuiDispatchPumpScope pumping;
+        while (activeRecomputeMatchesLocked(id) && std::chrono::steady_clock::now() < deadline) {
+            lock.unlock();
+            MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(2));
+            lock.lock();
+        }
+    }
+    else {
+        _recomputeFinished.wait_until(lock, deadline, [&] {
+            return !activeRecomputeMatchesLocked(id);
+        });
+    }
+    return true;
+}
+
 std::optional<DocumentRecomputeSnapshot> DocumentExecutionLane::recomputeStatus(
     DocumentRecomputeId id) const
 {
     {
         std::lock_guard lock(_mutex);
-        // Check by recomputeId (set at trySubmit under mutex, updated after submission).
-        if (_active && _active->recomputeId == id && _active->snapshot.recompute) {
-            return recomputeSnapshotFromObservation(*_active->snapshot.recompute);
-        }
-        // H5: also match by the admission id stored in the snapshot (covers the window
-        // between trySubmit and coordinator submission; with M3 they are always equal).
-        if (_active && _active->snapshot.recompute
-            && static_cast<DocumentRecomputeId>(_active->snapshot.recompute->id) == id) {
-            return recomputeSnapshotFromObservation(*_active->snapshot.recompute);
+        if (activeRecomputeMatchesLocked(id)) {
+            auto snapshot = recomputeSnapshotFromObservation(*_active->snapshot.recompute);
+            // The coordinator can finish before the lane has finalized presentation
+            // and released the active command. Publish terminal status only after both.
+            if (snapshot.terminal()) {
+                const bool cancelling = snapshot.state == DocumentRecomputeState::Cancelled
+                    || _active->snapshot.state == DocumentCommandState::Cancelling;
+                snapshot.state = cancelling ? DocumentRecomputeState::Cancelling
+                                            : DocumentRecomputeState::Running;
+            }
+            return snapshot;
         }
         for (const auto& [commandId, snapshot] : _terminalSnapshots) {
             static_cast<void>(commandId);
@@ -1491,6 +1541,7 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         completedCommandId = _active->id;
         rememberTerminalSnapshotLocked(_active->id, _active->snapshot);
         _active.reset();
+        _recomputeFinished.notify_all();
         _workAvailable.notify_all();
     }
     // M4/M9: publish to the process-level terminal archive so

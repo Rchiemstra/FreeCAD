@@ -53,6 +53,8 @@ public:
      * features' execute() synchronously inside this call, and a single such
      * feature can exceed the timeout on its own. Check the snapshot before
      * relying on wait() for bounded latency.
+     * For an active lane command, the owner thread returns its current snapshot
+     * immediately so the command can continue after the call.
      */
     [[nodiscard]] DocumentRecomputeSnapshot wait(
         std::chrono::milliseconds timeout = std::chrono::minutes(6));
