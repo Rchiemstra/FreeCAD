@@ -584,7 +584,7 @@ bool submitDocumentClose(App::Document& document, const bool allowApplicationClo
     if (!App::DocumentWouldBlock::isGuiThread() || !document.executionLane()) {
         return App::GetApplication().closeDocument(&document);
     }
-    if (!document.isClosable()) {
+    if (!document.isClosable() || document.isCloseExcluded()) {
         return false;
     }
     const auto outcome =

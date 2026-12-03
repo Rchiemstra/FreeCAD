@@ -253,10 +253,10 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
             exception.setPyException();
             return nullptr;
         }
-        // The transaction lock covers inline creation notifications on this
-        // thread. Refuse before admission or a lane wait: close would destroy
-        // the document before the caller that holds the lock resumes.
-        if (!doc->isClosable() || doc->isTransactionLocked()) {
+        // Close exclusion covers inline creation notifications. The counter is
+        // atomic, so this GUI-thread read stays defined while the owner thread
+        // acquires or releases it. Refuse before admission or a lane wait.
+        if (!doc->isClosable() || doc->isCloseExcluded()) {
             PyErr_Format(
                 PyExc_RuntimeError,
                 "The document '%s' is not closable for the moment",
