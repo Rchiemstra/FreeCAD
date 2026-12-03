@@ -325,12 +325,81 @@ TEST_F(GuiPythonGateTest, RestoringWorkerYieldsToGuiAfterProbe)
 
 namespace
 {
+std::mutex consecutiveProbeMutex;
+std::condition_variable consecutiveProbeCv;
+int consecutiveRequests = 0;
+int consecutiveCompletions = 0;
+bool consecutiveProbeReleased = false;
+
+void onConsecutiveProbe(GilProbePhase phase)
+{
+    std::unique_lock lock(consecutiveProbeMutex);
+    if (phase == GilProbePhase::Requested) {
+        ++consecutiveRequests;
+        consecutiveProbeCv.notify_all();
+        if (consecutiveRequests == 1) {
+            EXPECT_TRUE(consecutiveProbeCv.wait_for(lock, 5s, [] {
+                return consecutiveCompletions == 1;
+            }));
+        }
+    }
+    else if (phase == GilProbePhase::Released) {
+        consecutiveProbeReleased = true;
+    }
+    else if (phase == GilProbePhase::Completed && consecutiveProbeReleased) {
+        consecutiveProbeReleased = false;
+        ++consecutiveCompletions;
+        consecutiveProbeCv.notify_all();
+        if (consecutiveCompletions == 1) {
+            // The helper sees the slot busy with the second request when it
+            // resumes handling the first completion.
+            EXPECT_TRUE(consecutiveProbeCv.wait_for(lock, 5s, [] {
+                return consecutiveRequests == 2;
+            }));
+        }
+    }
+}
+}  // namespace
+
+TEST_F(GuiPythonGateTest, ConsecutiveProbesRecognizeNewRequest)
+{
+    {
+        std::lock_guard lock(consecutiveProbeMutex);
+        consecutiveRequests = 0;
+        consecutiveCompletions = 0;
+        consecutiveProbeReleased = false;
+    }
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onConsecutiveProbe);
+    const auto resetHook = qScopeGuard([] { Gui::GuiPythonGateTestAccess::setProbeHook(nullptr); });
+
+    using Result = Gui::GuiPythonGateAdmissionResult;
+    int executed = 0;
+    const auto admit = [&] {
+        const auto outcome = Gui::GuiPythonGate::tryAdmit(
+            Gui::GuiPythonGateCallbackKind::ModelTouching,
+            [&] { ++executed; },
+            _document
+        );
+        return outcome.result;
+    };
+
+    EXPECT_EQ(admit(), Result::Executed);
+    EXPECT_EQ(admit(), Result::Executed);
+    EXPECT_EQ(executed, 2);
+
+    std::unique_lock lock(consecutiveProbeMutex);
+    EXPECT_TRUE(consecutiveProbeCv.wait_for(lock, 5s, [] { return consecutiveCompletions == 2; }));
+}
+
+namespace
+{
 std::mutex timeoutMutex;
 std::condition_variable timeoutCv;
 int requests = 0;
 bool probeReleased = false;
 bool allowCompletion = false;
 bool probeCompleted = false;
+bool completeAtExpiry = false;
 GilHolderThread* competingHolder = nullptr;
 
 void onTimeoutProbe(GilProbePhase phase)
@@ -352,9 +421,15 @@ void onTimeoutProbe(GilProbePhase phase)
         timeoutCv.notify_all();
         EXPECT_TRUE(timeoutCv.wait_for(lock, 5s, [] { return allowCompletion; }));
     }
-    else if (phase == GilProbePhase::Completed) {
+    else if (phase == GilProbePhase::Completed && probeReleased) {
         probeCompleted = true;
         timeoutCv.notify_all();
+    }
+    else if (phase == GilProbePhase::TimedOut && completeAtExpiry) {
+        // Publish the late result before the GUI admission returns.
+        allowCompletion = true;
+        timeoutCv.notify_all();
+        EXPECT_TRUE(timeoutCv.wait_for(lock, 5s, [] { return probeCompleted; }));
     }
     else if (phase == GilProbePhase::BeforeAcquire && competingHolder) {
         // A stale success would block the GUI. Release the holder here so
@@ -366,14 +441,16 @@ void onTimeoutProbe(GilProbePhase phase)
 
 TEST_F(GuiPythonGateTest, TimedOutProbeCannotAdmitAnotherRequest)
 {
-    {
+    const auto resetProbe = [](bool completeWhenExpired) {
         std::lock_guard lock(timeoutMutex);
         requests = 0;
         probeReleased = false;
         allowCompletion = false;
         probeCompleted = false;
-    }
-    Gui::GuiPythonGateTestAccess::setProbeHook(&onTimeoutProbe, 500ms);
+        completeAtExpiry = completeWhenExpired;
+    };
+    resetProbe(false);
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onTimeoutProbe);
     const auto resetHook = qScopeGuard([] {
         Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
         std::lock_guard lock(timeoutMutex);
@@ -410,6 +487,13 @@ TEST_F(GuiPythonGateTest, TimedOutProbeCannotAdmitAnotherRequest)
         ASSERT_TRUE(timeoutCv.wait_for(lock, 5s, [] { return probeCompleted; }));
     }
     holder.release();
+
+    resetProbe(true);
+    EXPECT_EQ(admit(), Result::RejectedGilBusy);
+    {
+        std::lock_guard lock(timeoutMutex);
+        EXPECT_TRUE(probeCompleted);
+    }
 
     Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s);
     EXPECT_EQ(admit(), Result::Executed);
@@ -467,10 +551,9 @@ TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
 
     sawFullBatch = false;
     Gui::GuiPythonGateTestAccess::setScheduledPumpHook(&onScheduledPump);
-    const auto resetHooks = qScopeGuard([] {
+    const auto resetHook = qScopeGuard([] {
         failedPumpLoop = nullptr;
         Gui::GuiPythonGateTestAccess::setScheduledPumpHook(nullptr);
-        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
     });
     {
         QEventLoop loop;
@@ -486,7 +569,6 @@ TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
     EXPECT_TRUE(drain->loop.isNull());
     holder.release();
 
-    Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 500ms);
     QEventLoop loop;
     drain->loop = &loop;
     QTimer::singleShot(5s, &loop, &QEventLoop::quit);

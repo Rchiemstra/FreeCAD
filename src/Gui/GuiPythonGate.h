@@ -28,6 +28,7 @@ enum class GilProbePhase
     Requested,
     Released,
     Completed,
+    TimedOut,
     BeforeAcquire
 };
 }  // namespace detail

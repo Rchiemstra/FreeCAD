@@ -129,19 +129,20 @@ public:
         _cv.notify_one();
         notifyProbeHook(GilProbePhase::Requested);
 
-        {
-            std::unique_lock<std::mutex> lock(_mutex);
-            _cv.wait_for(lock, timeout, [this] { return _probeReady; });
-        }
+        bool ready = false;
         bool accepted = false;
         {
-            std::lock_guard<std::mutex> lock(_mutex);
-            accepted = _probeReady && _probeResult && !_cancelled && _generation == myGeneration;
+            std::unique_lock<std::mutex> lock(_mutex);
+            ready = _cv.wait_for(lock, timeout, [this] { return _probeReady; });
+            accepted = ready && _probeResult && !_cancelled && _generation == myGeneration;
             if (!accepted && _generation == myGeneration && _busy) {
                 // The helper can still be inside Ensure, or between its release
                 // and this result. Leave the slot occupied until it notices.
                 _cancelled = true;
             }
+        }
+        if (!ready) {
+            notifyProbeHook(GilProbePhase::TimedOut);
         }
         if (!accepted) {
             return false;
@@ -218,12 +219,13 @@ private:
             _cv.notify_one();
             notifyProbeHook(GilProbePhase::Completed);
 
-            // Wait briefly for the caller to acquire before accepting a new request.
-            // A cancelled request has already dropped _busy.
+            // The caller can finish and publish a new request before the helper
+            // observes the slot becoming idle.
             if (!cancelled) {
                 std::unique_lock<std::mutex> lock(_mutex);
-                _cv.wait_for(lock, std::chrono::milliseconds(50),
-                             [this] { return !_busy || _shutdown; });
+                _cv.wait(lock, [this, generation] {
+                    return _shutdown || !_busy || _generation != generation;
+                });
             }
         }
     }
