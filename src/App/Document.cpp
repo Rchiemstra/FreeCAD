@@ -39,6 +39,7 @@
 #include <iterator>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <cstdio>
 #include <filesystem>
@@ -1392,6 +1393,91 @@ bool Document::collaborationStableNotificationActive() const noexcept
     return d->collaborationStableNotificationDepth.load(std::memory_order_acquire) != 0;
 }
 
+namespace
+{
+// Set on the thread that raised the guard and must drop it. Close on that
+// thread cannot wait: it is the thread the wait would block on.
+thread_local int collaborationStableNotificationGuardDepth = 0;
+
+class CollaborationStableNotificationGuardOwner
+{
+public:
+    CollaborationStableNotificationGuardOwner() noexcept
+    {
+        ++collaborationStableNotificationGuardDepth;
+    }
+
+    ~CollaborationStableNotificationGuardOwner()
+    {
+        --collaborationStableNotificationGuardDepth;
+    }
+
+    CollaborationStableNotificationGuardOwner(const CollaborationStableNotificationGuardOwner&) =
+        delete;
+    CollaborationStableNotificationGuardOwner& operator=(
+        const CollaborationStableNotificationGuardOwner&) = delete;
+};
+
+std::mutex recomputeTeardownAdmissionHookMutex;
+std::function<void()> recomputeTeardownAdmissionHook;
+std::mutex stableCloseWaitHookMutex;
+std::function<void()> stableCloseWaitHook;
+}  // namespace
+
+bool Document::collaborationStableNotificationGuardOwnedByThisThread() noexcept
+{
+    return collaborationStableNotificationGuardDepth > 0;
+}
+
+std::unique_lock<std::mutex> Document::acquireCollaborationTeardownCloseAdmission()
+{
+    static std::mutex admission;
+    return std::unique_lock<std::mutex>(admission);
+}
+
+unsigned int Document::raiseCollaborationStableNotification() const
+{
+    std::lock_guard lock(d->collaborationStableNotificationMutex);
+    return d->collaborationStableNotificationDepth.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void Document::dropCollaborationStableNotification() const noexcept
+{
+    {
+        std::lock_guard lock(d->collaborationStableNotificationMutex);
+        d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
+    }
+    d->collaborationStableNotificationCv.notify_all();
+}
+
+void Document::waitUntilCollaborationStableNotificationsIdle() const
+{
+    std::function<void()> hook;
+    {
+        std::lock_guard lock(stableCloseWaitHookMutex);
+        hook = stableCloseWaitHook;
+    }
+    if (hook) {
+        hook();
+    }
+    std::unique_lock lock(d->collaborationStableNotificationMutex);
+    d->collaborationStableNotificationCv.wait(lock, [this] {
+        return d->collaborationStableNotificationDepth.load(std::memory_order_acquire) == 0;
+    });
+}
+
+void Document::setRecomputeTeardownAdmissionHookForTesting(std::function<void()> hook)
+{
+    std::lock_guard lock(recomputeTeardownAdmissionHookMutex);
+    recomputeTeardownAdmissionHook = std::move(hook);
+}
+
+void Document::setStableCloseWaitHookForTesting(std::function<void()> hook)
+{
+    std::lock_guard lock(stableCloseWaitHookMutex);
+    stableCloseWaitHook = std::move(hook);
+}
+
 bool Document::collaborationPendingRemovalProcessing() const noexcept
 {
     return d->pendingRemovalProcessing.load(std::memory_order_acquire);
@@ -1399,20 +1485,22 @@ bool Document::collaborationPendingRemovalProcessing() const noexcept
 
 void Document::emitCollaborationBecameStable() const
 {
-    const auto previous =
-        d->collaborationStableNotificationDepth.fetch_add(1, std::memory_order_acq_rel);
+    // Same-thread close must fail. Another thread's close waits until this
+    // signal returns and the depth drops.
+    CollaborationStableNotificationGuardOwner guard;
+    const auto previous = raiseCollaborationStableNotification();
     if (previous == std::numeric_limits<unsigned int>::max()) {
-        d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
+        dropCollaborationStableNotification();
         throw Base::RuntimeError("collaboration stable notification depth overflow");
     }
     try {
         signalBecameStable(*this);
     }
     catch (...) {
-        d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
+        dropCollaborationStableNotification();
         throw;
     }
-    d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
+    dropCollaborationStableNotification();
 }
 
 Document::CollaborationStructuralMutationGrant
@@ -8677,35 +8765,52 @@ void Document::finalizeCollaborationRecomputeTeardown()
         return;
     }
 
-    const auto teardownDocuments = GetApplication().getDocuments();
-    std::size_t protectedDocumentCount = 0;
-    try {
-        for (auto* teardownDocument : teardownDocuments) {
-            const auto previous =
-                teardownDocument->d->collaborationStableNotificationDepth.fetch_add(
-                    1, std::memory_order_acq_rel);
-            if (previous == std::numeric_limits<unsigned int>::max()) {
-                teardownDocument->d->collaborationStableNotificationDepth.fetch_sub(
-                    1, std::memory_order_release);
-                throw Base::RuntimeError(
-                    "recompute teardown lifecycle depth overflow");
+    // Held for the whole pass, including the depth bump below. Close on this
+    // thread fails; close on any other thread waits until the guard drops.
+    // The admission lock covers the document list and the bump so a close that
+    // already observed a clear guard cannot destroy one of these documents
+    // while this pass still uses it. The body releases the lock; the scope
+    // exit takes it again to drop the guard.
+    CollaborationStableNotificationGuardOwner guardOwner;
+    std::vector<Document*> teardownDocuments;
+    {
+        const auto admission = acquireCollaborationTeardownCloseAdmission();
+        teardownDocuments = GetApplication().getDocuments();
+        std::size_t protectedDocumentCount = 0;
+        try {
+            for (auto* teardownDocument : teardownDocuments) {
+                const auto previous = teardownDocument->raiseCollaborationStableNotification();
+                if (previous == std::numeric_limits<unsigned int>::max()) {
+                    teardownDocument->dropCollaborationStableNotification();
+                    throw Base::RuntimeError(
+                        "recompute teardown lifecycle depth overflow");
+                }
+                ++protectedDocumentCount;
             }
-            ++protectedDocumentCount;
         }
-    }
-    catch (...) {
-        for (std::size_t index = 0; index < protectedDocumentCount; ++index) {
-            teardownDocuments[index]->d->collaborationStableNotificationDepth.fetch_sub(
-                1, std::memory_order_release);
+        catch (...) {
+            for (std::size_t index = 0; index < protectedDocumentCount; ++index) {
+                teardownDocuments[index]->dropCollaborationStableNotification();
+            }
+            throw;
         }
-        throw;
     }
     BOOST_SCOPE_EXIT_ALL(&) {
+        const auto admission = acquireCollaborationTeardownCloseAdmission();
         for (auto* teardownDocument : teardownDocuments) {
-            teardownDocument->d->collaborationStableNotificationDepth.fetch_sub(
-                1, std::memory_order_release);
+            teardownDocument->dropCollaborationStableNotification();
         }
     };
+    {
+        std::function<void()> hook;
+        {
+            std::lock_guard lock(recomputeTeardownAdmissionHookMutex);
+            hook = recomputeTeardownAdmissionHook;
+        }
+        if (hook) {
+            hook();
+        }
+    }
 
     std::size_t readinessProtectedDocumentCount = 0;
     try {

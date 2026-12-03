@@ -267,6 +267,16 @@ public:
         Document::setExternalDependentCaptureHookForTesting(std::move(hook));
     }
 
+    static void setRecomputeTeardownAdmissionHook(std::function<void()> hook)
+    {
+        Document::setRecomputeTeardownAdmissionHookForTesting(std::move(hook));
+    }
+
+    static void setStableCloseWaitHook(std::function<void()> hook)
+    {
+        Document::setStableCloseWaitHookForTesting(std::move(hook));
+    }
+
     static void replayDeferredExternalTouchedObjects(
         Document& document,
         const std::vector<std::pair<long, DocumentObject*>>& touches
@@ -5749,6 +5759,10 @@ protected:
         App::Internal::DocumentStructuralCompatibilityTestAccess::setExternalDependentCaptureHook(
             nullptr
         );
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setRecomputeTeardownAdmissionHook(
+            nullptr
+        );
+        App::Internal::DocumentStructuralCompatibilityTestAccess::setStableCloseWaitHook(nullptr);
         setProvisionalApplicationCloseClaimHookForTesting(nullptr);
         setProvisionalCloseDispatchQueuedHookForTesting(nullptr);
         if (GetApplication().getDocument(_drivenName.c_str())) {
@@ -5989,8 +6003,12 @@ TEST_F(DeferredExternalRecomputeTest, concurrentForeignCloseWaitsForPinnedExtern
     _sourceObject->Float.setValue(55.0);
     static_cast<void>(_source->recompute());
     {
-        std::lock_guard lock(startMutex);
-        startClose = true;
+        // The touch signal starts close. Do not close first: that destroys the
+        // target before the observer can see the pin.
+        std::unique_lock lock(startMutex);
+        if (!startCv.wait_for(lock, std::chrono::seconds(5), [&] { return startClose; })) {
+            startClose = true;
+        }
     }
     startCv.notify_one();
     closer.join();
@@ -5999,6 +6017,65 @@ TEST_F(DeferredExternalRecomputeTest, concurrentForeignCloseWaitsForPinnedExtern
     EXPECT_TRUE(closeAdmissionSeen.load());
     EXPECT_FALSE(drainedWhileObserverActive.load());
     EXPECT_TRUE(closerResult.load());
+    EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, peerTeardownGuardDefersForeignCloseUntilGuardDrops)
+{
+    // Recompute teardown raises the stable-notification guard on every open
+    // document. Close used to fail immediately in that window, so a touch
+    // observer that closed the foreign document lost the race. Close from
+    // another thread must wait until the guard drops, then finish.
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool closeWaiting = false;
+    bool sawCloseWait = false;
+    std::atomic<bool> closeResult {false};
+    std::thread closer;
+    struct JoinCloser
+    {
+        std::thread* worker {nullptr};
+        ~JoinCloser()
+        {
+            if (worker && worker->joinable()) {
+                worker->join();
+            }
+        }
+    } joinCloser {&closer};
+
+    App::Internal::DocumentStructuralCompatibilityTestAccess::setStableCloseWaitHook([&] {
+        std::lock_guard lock(mutex);
+        closeWaiting = true;
+        cv.notify_all();
+    });
+    App::Internal::DocumentStructuralCompatibilityTestAccess::setRecomputeTeardownAdmissionHook(
+        [&] {
+            App::Internal::DocumentStructuralCompatibilityTestAccess::
+                setRecomputeTeardownAdmissionHook(nullptr);
+            closer = std::thread([&] {
+                closeResult.store(GetApplication().closeDocument(_drivenName.c_str()));
+            });
+            std::unique_lock lock(mutex);
+            sawCloseWait = cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                return closeWaiting;
+            });
+        }
+    );
+
+    _sourceObject->Float.setValue(56.0);
+    static_cast<void>(_source->recompute());
+    App::Internal::DocumentStructuralCompatibilityTestAccess::setStableCloseWaitHook(nullptr);
+    App::Internal::DocumentStructuralCompatibilityTestAccess::setRecomputeTeardownAdmissionHook(
+        nullptr
+    );
+
+    EXPECT_TRUE(sawCloseWait);
+    if (closer.joinable()) {
+        closer.join();
+    }
+    joinCloser.worker = nullptr;
+    EXPECT_TRUE(closeResult.load());
     EXPECT_EQ(GetApplication().getDocument(_drivenName.c_str()), nullptr);
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }

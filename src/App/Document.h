@@ -1951,6 +1951,15 @@ private:
     void endCollaborationPreparedAtomicPresentationAudit() noexcept;
     void emitCollaborationBecameStable() const;
     [[nodiscard]] bool collaborationStableNotificationActive() const noexcept;
+    // True on the thread currently inside recompute teardown or a stable signal.
+    // Close on that thread must fail instead of waiting for a guard it owns.
+    [[nodiscard]] static bool collaborationStableNotificationGuardOwnedByThisThread() noexcept;
+    void waitUntilCollaborationStableNotificationsIdle() const;
+    // Serializes teardown's document list with close. Held across the guard
+    // bump and, in close, from a clear guard through destruction.
+    [[nodiscard]] static std::unique_lock<std::mutex> acquireCollaborationTeardownCloseAdmission();
+    [[nodiscard]] unsigned int raiseCollaborationStableNotification() const;
+    void dropCollaborationStableNotification() const noexcept;
     [[nodiscard]] bool collaborationPendingRemovalProcessing() const noexcept;
 
     Internal::DocumentFileReplacementResult saveToFileWithPolicy(
@@ -2143,6 +2152,8 @@ private:
     void prepareCollaborationCommitFinalization();
     struct DeferredExternalRecomputeAttempt;
     static void setExternalDependentCaptureHookForTesting(std::function<void()> hook);
+    static void setRecomputeTeardownAdmissionHookForTesting(std::function<void()> hook);
+    static void setStableCloseWaitHookForTesting(std::function<void()> hook);
     void destroyObjectsForTeardown();
     static bool executeDeferredExternalRecompute(
         const DeferredExternalRecomputeAttempt& attempt,

@@ -30,6 +30,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <list>
@@ -271,6 +272,10 @@ struct DocumentP
         collaborationAtomicPresentationAllowedWrites;
     std::atomic<unsigned int> collaborationLifecycleMutationBlockDepth {0};
     std::atomic<unsigned int> collaborationStableNotificationDepth {0};
+    // Taken around depth changes so a close can wait for the guard to drop
+    // without missing the wake. mutable: emitCollaborationBecameStable is const.
+    mutable std::mutex collaborationStableNotificationMutex;
+    mutable std::condition_variable collaborationStableNotificationCv;
     std::atomic<unsigned int> collaborationRecomputeTeardownDepth {0};
     std::recursive_mutex collaborationCommitMutex;
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
