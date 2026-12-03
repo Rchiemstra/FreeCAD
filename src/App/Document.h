@@ -2141,6 +2141,15 @@ private:
     void setCollaborationRevisionPublicationSuppressed(bool suppressed) noexcept;
     void beginCollaborationCommitNotificationBarrier();
     void prepareCollaborationCommitFinalization();
+    struct DeferredExternalRecomputeAttempt;
+    static bool executeDeferredExternalRecompute(
+        const DeferredExternalRecomputeAttempt& attempt,
+        bool asyncFailureRouting
+    );
+    void replayDeferredExternalTouchedObjects(
+        const DocumentIdentity& expectedIdentity,
+        const std::vector<std::pair<long, DocumentObject*>>& touches
+    );
     void finishCollaborationCommitNotificationBarrier(bool committed) noexcept;
     void emitCollaborationObjectBeforeChange(DocumentObject& object, const Property& property);
     void emitCollaborationObjectEarlyChanged(DocumentObject& object, const Property& property);

@@ -7,6 +7,7 @@
 #include <FCGlobal.h>
 #include <Base/Exception.h>
 
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -95,6 +96,36 @@ private:
  * retained prepared edit before attempting admission again.
  */
 [[nodiscard]] AppExport bool waitForLivePresentationRefresh();
+
+/**
+ * Serializes one foreign-document touch with process-wide mutation admission.
+ *
+ * Acquired means no mutation target is bound and the touch mutex stays held
+ * until destruction, so a new target cannot begin during the touch. Unacquired
+ * means a target was already bound: the repost was queued and runs, outside
+ * the admission mutex, when that target is finally released. A repost may only
+ * enqueue owner-lane work.
+ */
+class AppExport CollaborationExternalTouchLease final
+{
+public:
+    CollaborationExternalTouchLease(const CollaborationExternalTouchLease&) = delete;
+    CollaborationExternalTouchLease& operator=(const CollaborationExternalTouchLease&) = delete;
+    ~CollaborationExternalTouchLease() noexcept = default;
+
+    [[nodiscard]] bool acquired() const noexcept
+    {
+        return _acquired;
+    }
+
+private:
+    friend class Document;
+
+    explicit CollaborationExternalTouchLease(std::function<void()> repost);
+
+    std::unique_lock<std::mutex> _touchLock;
+    bool _acquired {false};
+};
 
 /**
  * Unforgeable process-target ownership used by the native commit coordinator.

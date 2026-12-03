@@ -1801,14 +1801,16 @@ void Document::prepareCollaborationCommitFinalization()
 namespace
 {
 
-thread_local std::pair<const Document*, std::vector<DocumentObject*>*>
+thread_local std::pair<const Document*, std::vector<std::pair<long, DocumentObject*>>*>
     deferredExternalTouchedObjectSink {nullptr, nullptr};
 
 class DeferredExternalTouchedObjectScope final
 {
 public:
-    DeferredExternalTouchedObjectScope(const Document& document,
-                                       std::vector<DocumentObject*>& sink) noexcept
+    DeferredExternalTouchedObjectScope(
+        const Document& document,
+        std::vector<std::pair<long, DocumentObject*>>& sink
+    ) noexcept
         : _previous(deferredExternalTouchedObjectSink)
     {
         deferredExternalTouchedObjectSink = {&document, &sink};
@@ -1824,7 +1826,7 @@ public:
         delete;
 
 private:
-    std::pair<const Document*, std::vector<DocumentObject*>*> _previous;
+    std::pair<const Document*, std::vector<std::pair<long, DocumentObject*>>*> _previous;
 };
 
 class DocumentGraphWriteGuard final
@@ -1868,6 +1870,249 @@ private:
 };
 
 }  // namespace
+
+struct Document::DeferredExternalRecomputeAttempt
+{
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> lifetimeGate;
+    DocumentIdentity documentIdentity;
+    DocumentObject* object {nullptr};
+    long objectId {0};
+    std::vector<std::string> propertyNames;
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> sourceLifetimeGate;
+    std::optional<DocumentIdentity> sourceIdentity;
+    std::weak_ptr<DocumentExecutionLane> targetLane;
+    bool allowSyncWait {false};
+    std::shared_ptr<bool> targetLaneWasIdle;
+    bool runInline {false};
+};
+
+namespace
+{
+
+bool deferredExternalIdentityMatches(const Document& document, const DocumentIdentity& expected)
+{
+    if (GetApplication().collaborationRegistry().validate(expected.instanceId, expected.lifecycleEpoch)
+        != DocumentIdentityValidation::Valid) {
+        return false;
+    }
+    const auto current = GetApplication().collaborationRegistry().identity(document);
+    return current.has_value() && *current == expected;
+}
+
+}  // namespace
+
+bool Document::executeDeferredExternalRecompute(
+    const DeferredExternalRecomputeAttempt& attempt,
+    const bool asyncFailureRouting
+)
+{
+    const auto callerWillPoison = !asyncFailureRouting
+        && (attempt.runInline
+            || (attempt.allowSyncWait && attempt.targetLaneWasIdle && *attempt.targetLaneWasIdle));
+
+    const auto poisonSourceAsync = [&]() noexcept {
+        if (callerWillPoison) {
+            return;
+        }
+        if (!attempt.sourceLifetimeGate || !attempt.sourceIdentity) {
+            return;
+        }
+        try {
+            std::shared_ptr<DocumentExecutionLane> sourceLane;
+            bool poisonInline = false;
+            {
+                const DocumentCollaborationService::LifecyclePin sourcePin(attempt.sourceLifetimeGate);
+                auto* sourceDoc = sourcePin.document();
+                if (!sourceDoc
+                    || !deferredExternalIdentityMatches(*sourceDoc, *attempt.sourceIdentity)) {
+                    return;
+                }
+                if (auto* lane = sourceDoc->executionLane(); lane && !lane->isOwnerThread()) {
+                    sourceLane = lane->shared_from_this();
+                }
+                else {
+                    poisonInline = true;
+                }
+            }
+            auto poisonTask = [gate = attempt.sourceLifetimeGate,
+                               identity = *attempt.sourceIdentity]() noexcept {
+                try {
+                    const DocumentCollaborationService::LifecyclePin pin(gate);
+                    auto* doc = pin.document();
+                    if (!doc || !deferredExternalIdentityMatches(*doc, identity)) {
+                        return;
+                    }
+                    std::lock_guard<std::recursive_mutex> commitLock(doc->collaborationCommitMutex());
+                    DocumentGraphWriteGuard graphLock(*doc->d);
+                    doc->poisonCollaborationCommit("deferred external recompute propagation failed");
+                }
+                catch (...) {
+                }
+            };
+            if (poisonInline) {
+                poisonTask();
+            }
+            else if (sourceLane) {
+                static_cast<void>(sourceLane->postToOwner(std::move(poisonTask), true));
+            }
+        }
+        catch (...) {
+        }
+    };
+
+    const auto poisonTarget = [](Document& target) noexcept {
+        try {
+            std::lock_guard<std::recursive_mutex> commitLock(target.collaborationCommitMutex());
+            DocumentGraphWriteGuard graphLock(*target.d);
+            target.poisonCollaborationCommit("deferred external recompute propagation failed");
+        }
+        catch (...) {
+            target.poisonCollaborationCommit("deferred external recompute propagation failed");
+        }
+    };
+
+    try {
+        if (const auto lane = attempt.targetLane.lock(); lane && lane->isClosingOrShuttingDown()) {
+            return true;
+        }
+
+        const DocumentCollaborationService::LifecyclePin ownerPin(attempt.lifetimeGate);
+        auto* targetDocument = ownerPin.document();
+        if (!targetDocument
+            || !deferredExternalIdentityMatches(*targetDocument, attempt.documentIdentity)) {
+            return true;
+        }
+
+        // Queued only when a mutation target is already bound. The callable
+        // posts a fresh attempt; it does not run the touch on the releasing thread.
+        std::function<void()> repost = [attempt]() {
+            const auto lane = attempt.targetLane.lock();
+            if (!lane || lane->isClosingOrShuttingDown()) {
+                return;
+            }
+            try {
+                static_cast<void>(lane->postToOwner(
+                    [attempt]() noexcept {
+                        try {
+                            static_cast<void>(
+                                Document::executeDeferredExternalRecompute(attempt, true)
+                            );
+                        }
+                        catch (...) {
+                        }
+                    },
+                    true
+                ));
+            }
+            catch (const DocumentWouldBlock&) {
+            }
+            catch (...) {
+            }
+        };
+
+        std::vector<std::pair<long, DocumentObject*>> touchedToEmit;
+        bool failed = false;
+        {
+            // Take the touch lease before any document lock. Waiting for the
+            // touch mutex while a commit or graph lock is held can deadlock a
+            // touch that already holds the mutex and needs that same lock.
+            CollaborationExternalTouchLease lease(std::move(repost));
+            if (!lease.acquired()) {
+                return true;
+            }
+            std::lock_guard<std::recursive_mutex> commitLock(
+                targetDocument->collaborationCommitMutex()
+            );
+            if (!deferredExternalIdentityMatches(*targetDocument, attempt.documentIdentity)) {
+                return true;
+            }
+            DocumentGraphWriteGuard graphLock(*targetDocument->d);
+            auto* resolved = targetDocument->getObjectByID(attempt.objectId);
+            if (!resolved || resolved != attempt.object
+                || std::ranges::find(targetDocument->d->objectArray, resolved)
+                    == targetDocument->d->objectArray.end()) {
+                return true;
+            }
+            try {
+                DeferredExternalTouchedObjectScope deferTouched(*targetDocument, touchedToEmit);
+                resolved->enforceRecompute(attempt.propertyNames);
+            }
+            catch (const std::exception& exception) {
+                FC_ERR("Deferred external recompute propagation failed: " << exception.what());
+                failed = true;
+            }
+            catch (...) {
+                FC_ERR("Deferred external recompute propagation failed with unknown exception");
+                failed = true;
+            }
+            if (failed) {
+                poisonTarget(*targetDocument);
+            }
+        }
+        if (failed) {
+            poisonSourceAsync();
+            return false;
+        }
+        try {
+            targetDocument->replayDeferredExternalTouchedObjects(attempt.documentIdentity, touchedToEmit);
+        }
+        catch (const std::exception& exception) {
+            FC_ERR("Deferred external recompute propagation failed: " << exception.what());
+            poisonTarget(*targetDocument);
+            poisonSourceAsync();
+            return false;
+        }
+        catch (...) {
+            FC_ERR("Deferred external recompute propagation failed with unknown exception");
+            poisonTarget(*targetDocument);
+            poisonSourceAsync();
+            return false;
+        }
+        return true;
+    }
+    catch (const std::exception& exception) {
+        FC_ERR("Deferred external recompute propagation failed: " << exception.what());
+        poisonSourceAsync();
+        return false;
+    }
+    catch (...) {
+        FC_ERR("Deferred external recompute propagation failed with unknown exception");
+        poisonSourceAsync();
+        return false;
+    }
+}
+
+void Document::replayDeferredExternalTouchedObjects(
+    const DocumentIdentity& expectedIdentity,
+    const std::vector<std::pair<long, DocumentObject*>>& touches
+)
+{
+    const auto gate = d->collaborationService ? d->collaborationService->lifetimeGate() : nullptr;
+    const DocumentCollaborationService::LifecyclePin pin(gate);
+    if (gate && !pin.document()) {
+        return;
+    }
+    for (const auto& touch : touches) {
+        DocumentObject* live = nullptr;
+        {
+            if (!deferredExternalIdentityMatches(*this, expectedIdentity)) {
+                return;
+            }
+            std::lock_guard<std::recursive_mutex> commitLock(collaborationCommitMutex());
+            if (!deferredExternalIdentityMatches(*this, expectedIdentity)) {
+                return;
+            }
+            DocumentGraphWriteGuard graphLock(*d);
+            auto* resolved = getObjectByID(touch.first);
+            if (!resolved || resolved != touch.second
+                || std::ranges::find(d->objectArray, resolved) == d->objectArray.end()) {
+                continue;
+            }
+            live = resolved;
+        }
+        signalTouchedObject(*live);
+    }
+}
 
 void Document::finishCollaborationCommitNotificationBarrier(bool committed) noexcept
 {
@@ -1988,6 +2233,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         const auto sourceIdentity = GetApplication().collaborationRegistry().identity(*this);
         const auto poisonSourceHere = [this]() noexcept {
             try {
+                std::lock_guard<std::recursive_mutex> commitLock(collaborationCommitMutex());
                 DocumentGraphWriteGuard graphLock(*d);
                 poisonCollaborationCommit("deferred external recompute propagation failed");
             }
@@ -2021,9 +2267,11 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
                     if (!currentIdentity || *currentIdentity != record.documentIdentity) {
                         continue;
                     }
-                    if (auto* lane = targetDocument->executionLane();
-                        lane && !lane->isOwnerThread()) {
+                    if (auto* lane = targetDocument->executionLane()) {
+                        // Keep a weak lane even on the owner thread so a deferred
+                        // attempt can be posted back after foreign admission ends.
                         targetLane = lane->shared_from_this();
+                        runInline = lane->isOwnerThread();
                     }
                     else {
                         runInline = true;
@@ -2036,227 +2284,27 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
                     !onGuiThread || !MainThreadSignalConfig::insideBlockingInvoke();
                 auto targetLaneWasIdle = std::make_shared<bool>(false);
 
-                auto applyOnTargetOwner = [lifetimeGate = record.lifetimeGate,
-                                           documentIdentity = record.documentIdentity,
-                                           object = record.object,
-                                           objectId = record.objectId,
-                                           propertyNames = std::move(record.propertyNames),
-                                           sourceLifetimeGate,
-                                           sourceIdentity,
-                                           allowSyncWait,
-                                           targetLaneWasIdle,
-                                           runInline]() noexcept -> bool {
-                    const auto poisonSourceAsync = [&]() noexcept {
-                        if (runInline || (allowSyncWait && *targetLaneWasIdle)) {
-                            return;
-                        }
-                        if (!sourceLifetimeGate || !sourceIdentity) {
-                            return;
-                        }
-                        try {
-                            std::shared_ptr<DocumentExecutionLane> sourceLane;
-                            bool poisonInline = false;
-                            {
-                                const DocumentCollaborationService::LifecyclePin sourcePin(
-                                    sourceLifetimeGate);
-                                auto* sourceDoc = sourcePin.document();
-                                if (!sourceDoc) {
-                                    return;
-                                }
-                                if (GetApplication().collaborationRegistry().validate(
-                                        sourceIdentity->instanceId,
-                                        sourceIdentity->lifecycleEpoch)
-                                    != DocumentIdentityValidation::Valid) {
-                                    return;
-                                }
-                                if (auto* lane = sourceDoc->executionLane();
-                                    lane && !lane->isOwnerThread()) {
-                                    sourceLane = lane->shared_from_this();
-                                }
-                                else {
-                                    poisonInline = true;
-                                }
-                            }
-                            auto poisonTask = [sourceLifetimeGate,
-                                               sourceIdentity = *sourceIdentity]() noexcept {
-                                try {
-                                    const DocumentCollaborationService::LifecyclePin pin(
-                                        sourceLifetimeGate);
-                                    auto* doc = pin.document();
-                                    if (!doc) {
-                                        return;
-                                    }
-                                    if (GetApplication().collaborationRegistry().validate(
-                                            sourceIdentity.instanceId,
-                                            sourceIdentity.lifecycleEpoch)
-                                        != DocumentIdentityValidation::Valid) {
-                                        return;
-                                    }
-                                    std::lock_guard<std::recursive_mutex> commitLock(
-                                        doc->collaborationCommitMutex());
-                                    DocumentGraphWriteGuard graphLock(*doc->d);
-                                    doc->poisonCollaborationCommit(
-                                        "deferred external recompute propagation failed");
-                                }
-                                catch (...) {
-                                }
-                            };
-                            if (poisonInline) {
-                                poisonTask();
-                            }
-                            else if (sourceLane) {
-                                static_cast<void>(
-                                    sourceLane->postToOwner(std::move(poisonTask), true));
-                            }
-                        }
-                        catch (...) {
-                        }
-                    };
-
-                    const auto validateTarget = [&](const Document& target) {
-                        if (GetApplication().collaborationRegistry().validate(
-                                documentIdentity.instanceId,
-                                documentIdentity.lifecycleEpoch)
-                            != DocumentIdentityValidation::Valid) {
-                            return false;
-                        }
-                        const auto currentIdentity =
-                            GetApplication().collaborationRegistry().identity(target);
-                        return currentIdentity.has_value()
-                            && *currentIdentity == documentIdentity;
-                    };
-
-                    const auto poisonTarget = [](Document& target) noexcept {
-                        try {
-                            std::lock_guard<std::recursive_mutex> commitLock(
-                                target.collaborationCommitMutex());
-                            DocumentGraphWriteGuard graphLock(*target.d);
-                            target.poisonCollaborationCommit(
-                                "deferred external recompute propagation failed");
-                        }
-                        catch (...) {
-                            target.poisonCollaborationCommit(
-                                "deferred external recompute propagation failed");
-                        }
-                    };
-
+                DeferredExternalRecomputeAttempt attempt {
+                    record.lifetimeGate,
+                    record.documentIdentity,
+                    record.object,
+                    record.objectId,
+                    std::move(record.propertyNames),
+                    sourceLifetimeGate,
+                    sourceIdentity,
+                    targetLane,
+                    allowSyncWait,
+                    targetLaneWasIdle,
+                    runInline,
+                };
+                auto applyOnTargetOwner = [attempt]() noexcept -> bool {
                     try {
-                        constexpr auto maxAdmissionWait = std::chrono::milliseconds(500);
-                        constexpr int maxAdmissionRetries = 3;
-                        const auto waitDeadline =
-                            std::chrono::steady_clock::now() + maxAdmissionWait;
-                        const auto waitForForeignAdmission = [&]() -> bool {
-                            if (runInline) {
-                                return true;
-                            }
-                            while (atomicPresentationMutationAdmissionActive()
-                                   && std::chrono::steady_clock::now() < waitDeadline) {
-                                {
-                                    const DocumentCollaborationService::LifecyclePin checkPin(
-                                        lifetimeGate);
-                                    auto* doc = checkPin.document();
-                                    if (!doc || !validateTarget(*doc)) {
-                                        return false;
-                                    }
-                                    if (atomicPresentationMutationAdmissionHeldFor(*doc)) {
-                                        break;
-                                    }
-                                }
-                                std::this_thread::yield();
-                            }
-                            return true;
-                        };
-
-                        if (!waitForForeignAdmission()) {
-                            return true;
-                        }
-
-                        for (int attempt = 0; attempt <= maxAdmissionRetries; ++attempt) {
-                            const DocumentCollaborationService::LifecyclePin ownerPin(lifetimeGate);
-                            auto* targetDocument = ownerPin.document();
-                            if (!targetDocument || !validateTarget(*targetDocument)) {
-                                return true;
-                            }
-                            bool retryForForeignAdmission = false;
-                            try {
-                                std::vector<DocumentObject*> touchedToEmit;
-                                {
-                                    std::lock_guard<std::recursive_mutex> commitLock(
-                                        targetDocument->collaborationCommitMutex());
-                                    if (!validateTarget(*targetDocument)) {
-                                        return true;
-                                    }
-                                    DocumentGraphWriteGuard graphLock(*targetDocument->d);
-                                    auto* resolved = targetDocument->getObjectByID(objectId);
-                                    if (!resolved || resolved != object
-                                        || std::ranges::find(
-                                               targetDocument->d->objectArray, resolved)
-                                            == targetDocument->d->objectArray.end()) {
-                                        return true;
-                                    }
-                                    DeferredExternalTouchedObjectScope deferTouched(
-                                        *targetDocument, touchedToEmit);
-                                    try {
-                                        resolved->enforceRecompute(propertyNames);
-                                    }
-                                    catch (const Base::RuntimeError&) {
-                                        if (!runInline && attempt < maxAdmissionRetries
-                                            && std::chrono::steady_clock::now() < waitDeadline
-                                            && atomicPresentationMutationAdmissionActive()
-                                            && !atomicPresentationMutationAdmissionHeldFor(
-                                                *targetDocument)) {
-                                            retryForForeignAdmission = true;
-                                        }
-                                        else {
-                                            throw;
-                                        }
-                                    }
-                                }
-                                if (!retryForForeignAdmission) {
-                                    for (auto* touched : touchedToEmit) {
-                                        if (!validateTarget(*targetDocument)) {
-                                            break;
-                                        }
-                                        targetDocument->signalTouchedObject(*touched);
-                                    }
-                                    return true;
-                                }
-                            }
-                            catch (const std::exception& exception) {
-                                FC_ERR("Deferred external recompute propagation failed: "
-                                       << exception.what());
-                                poisonTarget(*targetDocument);
-                                poisonSourceAsync();
-                                return false;
-                            }
-                            catch (...) {
-                                FC_ERR("Deferred external recompute propagation failed with "
-                                       "unknown exception");
-                                poisonTarget(*targetDocument);
-                                poisonSourceAsync();
-                                return false;
-                            }
-                            // Release ownerPin before waiting for a concurrent foreign commit.
-                            if (!waitForForeignAdmission()) {
-                                return true;
-                            }
-                        }
-                        return true;
-                    }
-                    catch (const std::exception& exception) {
-                        FC_ERR("Deferred external recompute propagation failed: "
-                               << exception.what());
-                        poisonSourceAsync();
-                        return false;
+                        return executeDeferredExternalRecompute(attempt, false);
                     }
                     catch (...) {
-                        FC_ERR("Deferred external recompute propagation failed with unknown "
-                               "exception");
-                        poisonSourceAsync();
                         return false;
                     }
                 };
-
                 if (runInline) {
                     if (!applyOnTargetOwner()) {
                         poisonSourceHere();
@@ -2740,7 +2788,7 @@ void Document::emitCollaborationTouchedObject(DocumentObject& object)
     }
     if (deferredExternalTouchedObjectSink.first == this
         && deferredExternalTouchedObjectSink.second) {
-        deferredExternalTouchedObjectSink.second->push_back(&object);
+        deferredExternalTouchedObjectSink.second->emplace_back(object.getID(), &object);
         return;
     }
     signalTouchedObject(object);
