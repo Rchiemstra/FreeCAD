@@ -1064,10 +1064,12 @@ def test_heartbeat_is_50ms_and_startup_and_gap_detection_are_bounded() -> None:
     backend = _read_source(REPO_ROOT / BACKEND_SOURCE)
     # The application may stretch the two heartbeat limits by a bounded factor,
     # and change nothing else.
+    scale = _compact(_body_for(backend, "App::Internal::geometryWorkerTimeScale"))
+    assert scale.strip("{}") == "returnstd::clamp(qEnvironmentVariableIntValue(),1,100);"
     scaled = _compact(_body_for(backend, "App::Internal::applicationGeometryProcessBackendOptions"))
     assert scaled.strip("{}") == (
         "GeometryProcessBackendOptionsoptions;"
-        "constintscale=std::clamp(qEnvironmentVariableIntValue(),1,100);"
+        "constintscale=geometryWorkerTimeScale();"
         "options.startupHeartbeatTimeout*=scale;"
         "options.heartbeatTimeout*=scale;"
         "returnoptions;"
