@@ -578,8 +578,10 @@ void onSettleNext(GilProbePhase phase)
 }
 }  // namespace
 
-// The GUI can cancel a published request before the helper consumes it.
-// The barrier must wait for the helper to retire that request before the next admission.
+// Hold the helper before it consumes a published request, so the 2 ms deadline
+// is missed without a scheduling race. The barrier must report that it is
+// waiting before the helper is released. The next request must reach Requested
+// and execute.
 TEST_F(GuiPythonGateTest, CancelledProbeSettlesBeforeNextRequest)
 {
     {

@@ -35,10 +35,6 @@ namespace
 using detail::GilProbePhase;
 std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
 std::atomic<void (*)(bool, bool, bool)> g_completionHook {nullptr};
-std::mutex g_probeIdleMutex;
-std::condition_variable g_probeIdleCv;
-bool g_probeIdle {false};
-std::atomic<bool> g_probeThreadStarted {false};
 std::atomic<std::chrono::milliseconds> g_probeTimeout {std::chrono::milliseconds(2)};
 std::atomic<void (*)(std::size_t)> g_scheduledPumpHook {nullptr};
 std::mutex g_queueMutex;
@@ -68,15 +64,6 @@ void notifyProbeHook(GilProbePhase phase)
     }
 }
 
-void setProbeIdle(bool idle)
-{
-    std::lock_guard<std::mutex> lock(g_probeIdleMutex);
-    g_probeIdle = idle;
-    if (idle) {
-        g_probeIdleCv.notify_all();
-    }
-}
-
 /**
  * M6: Single long-lived GIL probe thread.
  *
@@ -99,11 +86,33 @@ public:
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _shutdown = true;
+            _settledCv.notify_all();
         }
         _cv.notify_one();
         if (_thread.joinable()) {
             _thread.join();
         }
+    }
+
+    /**
+     * Block until the latest published generation has finished its completion
+     * hooks. onWait runs only when that generation is still in flight. When no
+     * request has been published, the settled generation already matches and
+     * the wait returns without blocking.
+     */
+    bool waitUntilSettled(void (*onWait)(), const std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(_mutex);
+        auto published = _generation;
+        if (_settledGeneration < published && !_shutdown && onWait) {
+            lock.unlock();
+            onWait();
+            lock.lock();
+            published = _generation;
+        }
+        return _settledCv.wait_for(lock, timeout, [this, &published] {
+            return _settledGeneration >= published || _shutdown;
+        });
     }
 
     /**
@@ -179,24 +188,28 @@ public:
     }
 
 private:
+    void markSettled(std::uint64_t generation)
+    {
+        if (generation > _settledGeneration) {
+            _settledGeneration = generation;
+        }
+        _settledCv.notify_all();
+    }
+
     void threadMain()
     {
-        g_probeThreadStarted.store(true, std::memory_order_release);
         while (true) {
             std::uint64_t generation = 0;
             {
                 std::unique_lock<std::mutex> lock(_mutex);
-                // Idle only after Completed (and, on success, the completion
-                // hook) has returned. The next test can install its hook then.
-                setProbeIdle(true);
                 _cv.wait(lock, [this] { return _busy || _shutdown; });
                 if (auto hook = g_probeHook.load(); hook && !_shutdown) {
                     lock.unlock();
                     hook(GilProbePhase::BeforeConsume);
                     lock.lock();
                 }
-                setProbeIdle(false);
                 if (_shutdown) {
+                    _settledCv.notify_all();
                     break;
                 }
                 generation = _generation;
@@ -212,6 +225,7 @@ private:
                         _busy = false;
                         _cancelled = false;
                     }
+                    markSettled(generation);
                 }
                 _cv.notify_one();
                 continue;
@@ -245,7 +259,8 @@ private:
             notifyProbeHook(GilProbePhase::Completed);
 
             // The caller can finish and publish a new request before the helper
-            // observes the slot becoming idle.
+            // observes the slot becoming idle. Settle only the generation this
+            // pass finished, after its completion hooks have returned.
             if (!cancelled) {
                 std::unique_lock<std::mutex> lock(_mutex);
                 const auto canAdvance = [this, generation] {
@@ -255,18 +270,25 @@ private:
                     hook(_busy, _generation != generation, canAdvance());
                 }
                 _cv.wait(lock, canAdvance);
+                markSettled(generation);
+            }
+            else {
+                std::lock_guard<std::mutex> lock(_mutex);
+                markSettled(generation);
             }
         }
     }
 
     std::mutex _mutex;
     std::condition_variable _cv;
+    std::condition_variable _settledCv;
     bool _busy {false};
     bool _shutdown {false};
     bool _cancelled {false};
     bool _probeReady {false};
     bool _probeResult {false};
     std::uint64_t _generation {0};
+    std::uint64_t _settledGeneration {0};
     // Declared last so all state members are initialized before the constructor starts the thread.
     std::thread _thread;
 };
@@ -439,24 +461,12 @@ void GuiPythonGate::setProbeHook(void (*hook)(detail::GilProbePhase), std::chron
 
 bool GuiPythonGate::waitForProbeIdle(void (*onWait)(), const std::chrono::milliseconds timeout)
 {
-    // The helper starts on the first admission. Nothing is in flight before that.
-    if (!g_probeThreadStarted.load(std::memory_order_acquire)) {
-        return true;
-    }
-
-    // A cancelled probe is blocked in PyGILState_Ensure until this thread drops the GIL.
+    // A cancelled probe blocks in PyGILState_Ensure until this thread drops the GIL.
     std::unique_ptr<Base::PyGILStateRelease> releaseGil;
     if (Py_IsInitialized() && PyGILState_Check()) {
         releaseGil = std::make_unique<Base::PyGILStateRelease>();
     }
-
-    std::unique_lock<std::mutex> lock(g_probeIdleMutex);
-    if (!g_probeIdle && onWait) {
-        lock.unlock();
-        onWait();
-        lock.lock();
-    }
-    return g_probeIdleCv.wait_for(lock, timeout, [] { return g_probeIdle; });
+    return gilProbeService().waitUntilSettled(onWait, timeout);
 }
 
 void GuiPythonGate::setCompletionHook(void (*hook)(bool, bool, bool))
