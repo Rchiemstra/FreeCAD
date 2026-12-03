@@ -5,6 +5,7 @@
 
 #include <FCGlobal.h>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <string>
@@ -19,6 +20,17 @@ namespace Gui
 {
 
 class ViewProvider;
+
+namespace detail
+{
+enum class GilProbePhase
+{
+    Requested,
+    Released,
+    Completed,
+    BeforeAcquire
+};
+}  // namespace detail
 
 /** Classification for GUI-side Python admission. */
 enum class GuiPythonGateCallbackKind
@@ -113,7 +125,8 @@ public:
 
 private:
     friend class GuiPythonGateTestAccess;
-    static void setPostProbeHook(void (*hook)());
+    static void setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout);
+    static void setScheduledPumpHook(void (*hook)(std::size_t));
 };
 
 }  // namespace Gui

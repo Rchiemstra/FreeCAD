@@ -11,15 +11,18 @@
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QPointer>
+#include <QScopeGuard>
+#include <QTimer>
 
 using namespace std::chrono_literals;
 
@@ -28,9 +31,14 @@ namespace Gui
 class GuiPythonGateTestAccess
 {
 public:
-    static void setHook(void (*hook)())
+    static void setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout = 2ms)
     {
-        GuiPythonGate::setPostProbeHook(hook);
+        GuiPythonGate::setProbeHook(hook, timeout);
+    }
+
+    static void setScheduledPumpHook(void (*hook)(std::size_t))
+    {
+        GuiPythonGate::setScheduledPumpHook(hook);
     }
 };
 }  // namespace Gui
@@ -89,16 +97,14 @@ public:
     GilHolderThread()
         : _thread([this] {
             Base::PyGILStateLocker lock;
-            _held.store(true, std::memory_order_release);
-            while (!_release.load(std::memory_order_acquire)) {
-                std::this_thread::sleep_for(1ms);
-            }
+            std::unique_lock guard(_mutex);
+            _held = true;
+            _cv.notify_all();
+            _cv.wait(guard, [this] { return _release; });
         })
     {
-        const auto deadline = std::chrono::steady_clock::now() + 10s;
-        while (!holding() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(1ms);
-        }
+        std::unique_lock guard(_mutex);
+        _cv.wait_for(guard, 10s, [this] { return _held; });
     }
 
     ~GilHolderThread()
@@ -111,20 +117,27 @@ public:
 
     bool holding() const
     {
-        return _held.load(std::memory_order_acquire);
+        std::lock_guard guard(_mutex);
+        return _held;
     }
 
     void release()
     {
-        _release.store(true, std::memory_order_release);
+        {
+            std::lock_guard guard(_mutex);
+            _release = true;
+            _cv.notify_all();
+        }
         if (_thread.joinable()) {
             _thread.join();
         }
     }
 
 private:
-    std::atomic<bool> _held {false};
-    std::atomic<bool> _release {false};
+    mutable std::mutex _mutex;
+    std::condition_variable _cv;
+    bool _held {false};
+    bool _release {false};
     std::thread _thread;  // last: the flags must exist before the worker starts
 };
 
@@ -146,19 +159,19 @@ std::size_t pumpQueuedCallbacksWithinDeadline()
 
 TEST_F(GuiPythonGateTest, NonModelCallbackQueuesWhenGilIsHeldElsewhere)
 {
-    std::atomic<bool> ran {false};
+    auto ran = std::make_shared<bool>(false);
     GilHolderThread holder;
     ASSERT_TRUE(holder.holding());
 
-    const auto outcome = Gui::GuiPythonGate::tryAdmit(
-        Gui::GuiPythonGateCallbackKind::NonModel,
-        [&ran] { ran.store(true, std::memory_order_relaxed); });
+    const auto outcome = Gui::GuiPythonGate::tryAdmit(Gui::GuiPythonGateCallbackKind::NonModel, [ran] {
+        *ran = true;
+    });
     EXPECT_TRUE(outcome.queued());
 
     holder.release();
 
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
-    EXPECT_TRUE(ran.load(std::memory_order_relaxed));
+    EXPECT_TRUE(*ran);
 }
 
 TEST_F(GuiPythonGateTest, ModelTouchingRejectsWhenGilIsBusy)
@@ -211,12 +224,25 @@ void onReleaseYieldWait()
     handoffCv.notify_all();
 }
 
-void onPostProbe()
+using Gui::detail::GilProbePhase;
+
+void onHandoffProbe(GilProbePhase phase)
 {
     std::unique_lock lock(handoffMutex);
-    restoreRequested = true;
-    handoffCv.notify_all();
-    handoffCv.wait_for(lock, 2s, [] { return yielded || restored; });
+    if (phase == GilProbePhase::Requested) {
+        // Keep the GUI at request publication until the worker has attempted
+        // to restore after the probe dropped the GIL.
+        EXPECT_TRUE(handoffCv.wait_for(lock, 5s, [] { return yielded || restored; }));
+    }
+    else if (phase == GilProbePhase::Released) {
+        restoreRequested = true;
+        handoffCv.notify_all();
+    }
+    else if (phase == GilProbePhase::BeforeAcquire && restored) {
+        // Let the GUI finish on a regression so the assertions report it.
+        releaseWorker = true;
+        handoffCv.notify_all();
+    }
 }
 }  // namespace
 
@@ -244,42 +270,23 @@ TEST_F(GuiPythonGateTest, RestoringWorkerYieldsToGuiAfterProbe)
         handoffCv.notify_all();
         handoffCv.wait(lock, [] { return releaseWorker; });
     });
-    std::thread watchdog([] {
-        std::unique_lock lock(handoffMutex);
-        if (!handoffCv.wait_for(lock, 3s, [] { return releaseWorker; })) {
+    const auto stop = qScopeGuard([&] {
+        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+        Base::PyGILStateReleaseTestAccess::setYieldWaitHook(nullptr);
+        {
+            std::lock_guard lock(handoffMutex);
             releaseWorker = true;
             handoffCv.notify_all();
         }
+        worker.join();
     });
-    struct StopThreads
-    {
-        std::thread& worker;
-        std::thread& watchdog;
-        ~StopThreads()
-        {
-            {
-                std::lock_guard lock(handoffMutex);
-                restoreRequested = true;
-                releaseWorker = true;
-                handoffCv.notify_all();
-            }
-            Gui::GuiPythonGateTestAccess::setHook(nullptr);
-            Base::PyGILStateReleaseTestAccess::setYieldWaitHook(nullptr);
-            if (worker.joinable()) {
-                worker.join();
-            }
-            if (watchdog.joinable()) {
-                watchdog.join();
-            }
-        }
-    } stop {worker, watchdog};
     {
         std::unique_lock lock(handoffMutex);
         ASSERT_TRUE(handoffCv.wait_for(lock, 5s, [] { return workerDetached; }));
     }
 
     Base::PyGILStateReleaseTestAccess::setYieldWaitHook(&onReleaseYieldWait);
-    Gui::GuiPythonGateTestAccess::setHook(&onPostProbe);
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onHandoffProbe, 5s);
     bool ranBeforeRestore = false;
     const auto outcome = Gui::GuiPythonGate::tryAdmit(
         Gui::GuiPythonGateCallbackKind::ModelTouching,
@@ -303,6 +310,100 @@ TEST_F(GuiPythonGateTest, RestoringWorkerYieldsToGuiAfterProbe)
     EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::Executed);
 }
 
+namespace
+{
+std::mutex timeoutMutex;
+std::condition_variable timeoutCv;
+int requests = 0;
+bool probeReleased = false;
+bool allowCompletion = false;
+bool probeCompleted = false;
+GilHolderThread* competingHolder = nullptr;
+
+void onTimeoutProbe(GilProbePhase phase)
+{
+    std::unique_lock lock(timeoutMutex);
+    if (phase == GilProbePhase::Requested) {
+        ++requests;
+        if (requests == 1) {
+            EXPECT_TRUE(timeoutCv.wait_for(lock, 5s, [] { return probeReleased; }));
+        }
+        else if (requests == 2) {
+            // On a regression, let A publish its result while B is waiting.
+            allowCompletion = true;
+            timeoutCv.notify_all();
+        }
+    }
+    else if (phase == GilProbePhase::Released && !probeReleased) {
+        probeReleased = true;
+        timeoutCv.notify_all();
+        EXPECT_TRUE(timeoutCv.wait_for(lock, 5s, [] { return allowCompletion; }));
+    }
+    else if (phase == GilProbePhase::Completed) {
+        probeCompleted = true;
+        timeoutCv.notify_all();
+    }
+    else if (phase == GilProbePhase::BeforeAcquire && competingHolder) {
+        // A stale success would block the GUI. Release the holder here so
+        // the regression reports an erroneous admission instead of hanging.
+        competingHolder->release();
+    }
+}
+}  // namespace
+
+TEST_F(GuiPythonGateTest, TimedOutProbeCannotAdmitAnotherRequest)
+{
+    {
+        std::lock_guard lock(timeoutMutex);
+        requests = 0;
+        probeReleased = false;
+        allowCompletion = false;
+        probeCompleted = false;
+    }
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onTimeoutProbe, 500ms);
+    const auto resetHook = qScopeGuard([] {
+        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+        std::lock_guard lock(timeoutMutex);
+        allowCompletion = true;
+        timeoutCv.notify_all();
+    });
+    const auto admit = [this] {
+        const auto outcome = Gui::GuiPythonGate::tryAdmit(
+            Gui::GuiPythonGateCallbackKind::ModelTouching,
+            [] {},
+            _document
+        );
+        return outcome.result;
+    };
+    using Result = Gui::GuiPythonGateAdmissionResult;
+
+    EXPECT_EQ(admit(), Result::RejectedGilBusy);
+    {
+        std::unique_lock lock(timeoutMutex);
+        ASSERT_TRUE(timeoutCv.wait_for(lock, 5s, [] { return probeReleased; }));
+        EXPECT_FALSE(probeCompleted);
+    }
+
+    GilHolderThread holder;
+    ASSERT_TRUE(holder.holding());
+    competingHolder = &holder;
+    EXPECT_EQ(admit(), Result::RejectedGilBusy);
+    competingHolder = nullptr;
+    {
+        std::unique_lock lock(timeoutMutex);
+        EXPECT_EQ(requests, 1);
+        allowCompletion = true;
+        timeoutCv.notify_all();
+        ASSERT_TRUE(timeoutCv.wait_for(lock, 5s, [] { return probeCompleted; }));
+    }
+    holder.release();
+
+    Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s);
+    EXPECT_EQ(admit(), Result::Executed);
+}
+
+namespace
+{
 void ensureQtApplication()
 {
     if (QCoreApplication::instance()) {
@@ -314,32 +415,69 @@ void ensureQtApplication()
     new QApplication(argc, argv);
 }
 
+struct CallbackDrain
+{
+    int ran = 0;
+    QPointer<QEventLoop> loop;
+};
+
+QEventLoop* failedPumpLoop = nullptr;
+bool sawFullBatch = false;
+
+void onScheduledPump(std::size_t processed)
+{
+    if (failedPumpLoop) {
+        EXPECT_EQ(processed, 0U);
+        failedPumpLoop->exit(1);
+    }
+    sawFullBatch |= processed == 64;
+}
+}  // namespace
+
 TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
 {
     ensureQtApplication();
     ASSERT_NE(QCoreApplication::instance(), nullptr);
 
-    std::atomic<int> ran {0};
+    auto drain = std::make_shared<CallbackDrain>();
     GilHolderThread holder;
     ASSERT_TRUE(holder.holding());
     for (int i = 0; i < 65; ++i) {
-        const auto outcome = Gui::GuiPythonGate::tryAdmit(
-            Gui::GuiPythonGateCallbackKind::NonModel,
-            [&ran] { ran.fetch_add(1, std::memory_order_relaxed); }
-        );
+        const auto outcome
+            = Gui::GuiPythonGate::tryAdmit(Gui::GuiPythonGateCallbackKind::NonModel, [drain] {
+                  if (++drain->ran == 65 && drain->loop) {
+                      drain->loop->quit();
+                  }
+              });
         ASSERT_TRUE(outcome.queued());
     }
 
-    const auto heldUntil = std::chrono::steady_clock::now() + 200ms;
-    while (std::chrono::steady_clock::now() < heldUntil) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    sawFullBatch = false;
+    Gui::GuiPythonGateTestAccess::setScheduledPumpHook(&onScheduledPump);
+    const auto resetHooks = qScopeGuard([] {
+        failedPumpLoop = nullptr;
+        Gui::GuiPythonGateTestAccess::setScheduledPumpHook(nullptr);
+        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+    });
+    {
+        QEventLoop loop;
+        drain->loop = &loop;
+        failedPumpLoop = &loop;
+        QTimer::singleShot(5s, &loop, &QEventLoop::quit);
+        // Force this wait to end while the queue is still full, then destroy
+        // its event loop with the callbacks still pending.
+        EXPECT_EQ(loop.exec(), 1);
+        failedPumpLoop = nullptr;
+        EXPECT_EQ(drain->ran, 0);
     }
-    EXPECT_EQ(ran.load(std::memory_order_relaxed), 0);
-
+    EXPECT_TRUE(drain->loop.isNull());
     holder.release();
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
-    while (ran.load(std::memory_order_relaxed) < 65 && std::chrono::steady_clock::now() < deadline) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
-    }
-    EXPECT_EQ(ran.load(std::memory_order_relaxed), 65);
+
+    Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 500ms);
+    QEventLoop loop;
+    drain->loop = &loop;
+    QTimer::singleShot(5s, &loop, &QEventLoop::quit);
+    loop.exec();
+    EXPECT_TRUE(sawFullBatch);
+    EXPECT_EQ(drain->ran, 65);
 }

@@ -30,7 +30,10 @@ namespace Gui
 namespace
 {
 
-std::atomic<void (*)()> g_postProbeHook {nullptr};
+using detail::GilProbePhase;
+std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
+std::atomic<std::chrono::milliseconds> g_probeTimeout {std::chrono::milliseconds(2)};
+std::atomic<void (*)(std::size_t)> g_scheduledPumpHook {nullptr};
 std::mutex g_queueMutex;
 bool g_pumpScheduled {false};
 std::deque<GuiPythonGateCallback> g_deferredCallbacks;
@@ -49,6 +52,13 @@ bool anyDocumentExecutionLaneBusy() noexcept
         }
     }
     return false;
+}
+
+void notifyProbeHook(GilProbePhase phase)
+{
+    if (auto hook = g_probeHook.load()) {
+        hook(phase);
+    }
 }
 
 /**
@@ -99,6 +109,7 @@ public:
             _probeResult = false;
         }
         _cv.notify_one();
+        notifyProbeHook(GilProbePhase::Requested);
 
         // Hold the handoff across the probe and the GUI Ensure so another
         // PyGILStateLocker cannot take the GIL in the gap (M6).
@@ -123,9 +134,7 @@ public:
             return false;
         }
 
-        if (auto hook = g_postProbeHook.load()) {
-            hook();
-        }
+        notifyProbeHook(GilProbePhase::BeforeAcquire);
         // Probe has acquired and released the GIL; call Ensure now on our thread.
         *outState = PyGILState_Ensure();
 
@@ -161,6 +170,7 @@ private:
 
             PyGILState_STATE probeState = PyGILState_Ensure();
             PyGILState_Release(probeState);
+            notifyProbeHook(GilProbePhase::Released);
 
             {
                 std::lock_guard<std::mutex> lock(_mutex);
@@ -168,6 +178,7 @@ private:
                 _probeReady = true;
             }
             _cv.notify_one();
+            notifyProbeHook(GilProbePhase::Completed);
 
             // Wait briefly for the caller to acquire before accepting a new request.
             {
@@ -196,8 +207,7 @@ GilProbeService& gilProbeService()
 
 bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
-    using namespace std::chrono_literals;
-    return gilProbeService().tryAcquire(state, g_postProbeHook.load() ? 5s : 2ms);
+    return gilProbeService().tryAcquire(state, g_probeTimeout.load());
 }
 
 /**
@@ -340,15 +350,24 @@ void scheduleQueuedCallbackPump(int delayMs)
             std::lock_guard lock(g_queueMutex);
             g_pumpScheduled = false;
         }
-        static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(64));
+        const auto processed = GuiPythonGate::pumpQueuedCallbacks(64);
+        if (auto hook = g_scheduledPumpHook.load()) {
+            hook(processed);
+        }
     });
 }
 
 }  // namespace
 
-void GuiPythonGate::setPostProbeHook(void (*hook)())
+void GuiPythonGate::setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout)
 {
-    g_postProbeHook.store(hook);
+    g_probeTimeout.store(timeout);
+    g_probeHook.store(hook);
+}
+
+void GuiPythonGate::setScheduledPumpHook(void (*hook)(std::size_t))
+{
+    g_scheduledPumpHook.store(hook);
 }
 
 bool GuiPythonGate::gilAvailableForNonBlockingAcquire() noexcept
