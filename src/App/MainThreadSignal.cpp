@@ -22,6 +22,9 @@
 #include "PreCompiled.h"
 
 #include "MainThreadSignal.h"
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+#include "private/MainThreadSignalTestHooks.h"
+#endif
 
 #include <atomic>
 #include <thread>
@@ -52,6 +55,18 @@ void MainThreadSignalConfig::setServiceHook(const ServiceFn service)
 {
     gService.store(service, std::memory_order_release);
 }
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+App::Test::MainThreadSignalHooks
+App::Test::exchangeMainThreadSignalHooks(const MainThreadSignalHooks hooks) noexcept
+{
+    const MainThreadSignalHooks previous {gIsMainThread, gInvoke, gService};
+    gIsMainThread = hooks.isMainThread;
+    gInvoke = hooks.invoke;
+    gService = hooks.service;
+    return previous;
+}
+#endif
 
 bool MainThreadSignalConfig::serviceMarshalledTasks(const std::chrono::milliseconds maxWait)
 {
