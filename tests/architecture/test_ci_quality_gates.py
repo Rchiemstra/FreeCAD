@@ -36,7 +36,14 @@ class WorkflowQualityGateTests(unittest.TestCase):
         return yaml.safe_load((WOODPECKER / name).read_text(encoding="utf-8"))
 
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
+        # ci.yml leaves the cez/* pull requests to its copy ci-dell.yml. These
+        # workflows have no such copy, so they run for every pull request.
+        not_cez = ' && !(CI_COMMIT_SOURCE_BRANCH startsWith "cez/")'
         base_when = self.load_workflow("ci.yml")["when"]
+        for entry in base_when:
+            if "evaluate" in entry:
+                self.assertTrue(entry["evaluate"].endswith(not_cez), entry)
+                entry["evaluate"] = entry["evaluate"].removesuffix(not_cez)
         weekly = {"event": "cron", "cron": "valgrind-weekly"}
         # The weekly Valgrind run needs its build and the native tests too.
         also_weekly = {"ci-build-debug.yml", "ci-valgrind-memcheck.yml", "ci-valgrind-helgrind.yml"}
