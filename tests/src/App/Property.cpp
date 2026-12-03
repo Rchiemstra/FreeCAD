@@ -149,126 +149,71 @@ TEST(PropertyPythonObject, RestoreReleasesAllocatedInstance)
 
 namespace
 {
-// Python 3.14's collector is incremental and only runs from the eval loop, and a heap
-// class keeps itself alive through its MRO and descriptor cycles. Dropping the external
-// reference in PropertyPythonObject::Restore therefore does not free the class before
-// PyType_GenericAlloc re-anchors it. Cancel those counted internal references so the
-// object returned by the module attribute hook has no owner except the reference
-// Restore receives. A metaclass deallocator records whether that reference hits zero.
-int gDynamicClassReleased = 0;
-int gDynamicClassArmed = 0;
-int gDynamicClassInternalRefs = 0;
-PyObject* gWatchedDynamicClass = nullptr;
-destructor gOriginalClassDealloc = nullptr;
-PyTypeObject* gHookedMetaclass = nullptr;
+// Restore calls PyType_GenericAlloc directly, which does not go through tp_alloc.
+// That malloc happens before the new instance increfs its type, so the class
+// refcount there is exactly the references that still exist: our held reference
+// plus the one getAttr handed to Restore. The slots make that malloc larger than
+// anything else Restore allocates; the size is measured, not assumed.
+PyObject* gHeldClass = nullptr;
+Py_ssize_t gRefAtHandoff = 0;
+Py_ssize_t gRefAtAlloc = -1;
+int gAllocHits = 0;
+int gArmed = 0;
+int gCalibrating = 0;
+int gCalibHits = 0;
+size_t gBasicSize = 0;
+size_t gInstanceAllocSize = 0;
+PyMemAllocatorEx gPreviousAllocator {};
 
-void watchDynamicClassDealloc(PyObject* self)
+void* watchInstanceMalloc(void* ctx, size_t size)
 {
-    if (gDynamicClassArmed && self == gWatchedDynamicClass) {
-        gDynamicClassReleased = 1;
-        Py_SET_REFCNT(self, 1);
-        return;
+    if (gCalibrating && size >= gBasicSize) {
+        ++gCalibHits;
+        gInstanceAllocSize = size;
     }
-    gOriginalClassDealloc(self);
-}
-
-PyObject* makeSoleOwnerClass(PyObject* /*self*/, PyObject* /*args*/)
-{
-    gDynamicClassReleased = 0;
-    gDynamicClassArmed = 1;
-    gDynamicClassInternalRefs = 0;
-    PyObject* gcModule = PyImport_ImportModule("gc");
-    if (gcModule) {
-        PyObject* disabled = PyObject_CallMethod(gcModule, "disable", nullptr);
-        Py_XDECREF(disabled);
-        Py_DECREF(gcModule);
-    }
-    PyObject* module = PyImport_AddModule("_freecad_test_issue824");
-    PyObject* dict = PyModule_GetDict(module);
-    PyObject* code = PyRun_String(
-        "seen = None\n"
-        "class Meta(type):\n"
-        "    pass\n"
-        "class DynamicProbe(metaclass=Meta):\n"
-        "    def loads(self, state):\n"
-        "        global seen\n"
-        "        seen = state['answer']\n"
-        "        self.answer = state['answer']\n",
-        Py_file_input,
-        dict,
-        dict
-    );
-    if (!code) {
-        return nullptr;
-    }
-    Py_DECREF(code);
-    PyObject* cls = PyDict_GetItemString(dict, "DynamicProbe");
-    PyObject* meta = PyDict_GetItemString(dict, "Meta");
-    if (!cls || !meta) {
-        PyErr_SetString(PyExc_RuntimeError, "DynamicProbe was not created");
-        return nullptr;
-    }
-    Py_INCREF(cls);
-    if (PyDict_DelItemString(dict, "DynamicProbe") < 0) {
-        Py_DECREF(cls);
-        return nullptr;
-    }
-    // Leave exactly the reference we are about to return. The other references are the
-    // class's own MRO entry and type descriptors; their pointers stay in place.
-    while (Py_REFCNT(cls) > 1) {
-        Py_DECREF(cls);
-        ++gDynamicClassInternalRefs;
-    }
-    if (Py_REFCNT(cls) != 1) {
-        Py_DECREF(cls);
-        PyErr_SetString(PyExc_RuntimeError, "DynamicProbe was not left with one owner");
-        return nullptr;
-    }
-    gWatchedDynamicClass = cls;
-    auto* metaType = reinterpret_cast<PyTypeObject*>(meta);
-    if (gHookedMetaclass != metaType) {
-        if (gHookedMetaclass && gOriginalClassDealloc) {
-            gHookedMetaclass->tp_dealloc = gOriginalClassDealloc;
+    else if (gArmed && gInstanceAllocSize != 0 && size == gInstanceAllocSize) {
+        if (gAllocHits == 0) {
+            gRefAtAlloc = Py_REFCNT(gHeldClass);
         }
-        gOriginalClassDealloc = metaType->tp_dealloc;
-        metaType->tp_dealloc = watchDynamicClassDealloc;
-        gHookedMetaclass = metaType;
+        ++gAllocHits;
     }
-    return cls;
+    return gPreviousAllocator.malloc(ctx, size);
 }
 
-PyMethodDef gSoleOwnerClassMethod[] = {
-    {"make_sole_owner_class", makeSoleOwnerClass, METH_NOARGS, nullptr},
+// Returns a new reference to the held class and records its refcount, which
+// includes the reference Restore is about to own.
+PyObject* holdAndReturnClass(PyObject* /*self*/, PyObject* /*args*/)
+{
+    if (!gHeldClass) {
+        PyErr_SetString(PyExc_RuntimeError, "DynamicProbe is not held");
+        return nullptr;
+    }
+    Py_INCREF(gHeldClass);
+    gRefAtHandoff = Py_REFCNT(gHeldClass);
+    gRefAtAlloc = -1;
+    gAllocHits = 0;
+    gArmed = 1;
+    return gHeldClass;
+}
+
+PyMethodDef gHoldClassMethod[] = {
+    {"hold_and_return_class", holdAndReturnClass, METH_NOARGS, nullptr},
     {nullptr, nullptr, 0, nullptr},
 };
-
-void restoreDynamicClassOwnership()
-{
-    gDynamicClassArmed = 0;
-    if (gWatchedDynamicClass) {
-        for (int i = 0; i < gDynamicClassInternalRefs; ++i) {
-            Py_INCREF(gWatchedDynamicClass);
-        }
-        gWatchedDynamicClass = nullptr;
-        gDynamicClassInternalRefs = 0;
-    }
-    if (gHookedMetaclass && gOriginalClassDealloc) {
-        gHookedMetaclass->tp_dealloc = gOriginalClassDealloc;
-        gHookedMetaclass = nullptr;
-        gOriginalClassDealloc = nullptr;
-    }
-    PyObject* gcModule = PyImport_ImportModule("gc");
-    if (gcModule) {
-        PyObject* enabled = PyObject_CallMethod(gcModule, "enable", nullptr);
-        Py_XDECREF(enabled);
-        PyErr_Clear();
-        Py_DECREF(gcModule);
-    }
-}
 }  // namespace
 
 TEST(PropertyPythonObject, RestoreKeepsClassAttributeAlive)
 {
+    gHeldClass = nullptr;
+    gRefAtHandoff = 0;
+    gRefAtAlloc = -1;
+    gAllocHits = 0;
+    gArmed = 0;
+    gCalibrating = 0;
+    gCalibHits = 0;
+    gBasicSize = 0;
+    gInstanceAllocSize = 0;
+
     tests::initApplication();
     XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
     Base::PyGILStateLocker lock;
@@ -284,28 +229,61 @@ TEST(PropertyPythonObject, RestoreKeepsClassAttributeAlive)
             PyErr_Clear();
         }
     } cleanup {moduleName};
-    struct ClassOwnershipGuard
+    struct HeldClassGuard
     {
-        bool released = false;
-        void release()
+        ~HeldClassGuard()
         {
-            if (!released) {
-                released = true;
-                restoreDynamicClassOwnership();
+            Py_XDECREF(gHeldClass);
+            gHeldClass = nullptr;
+        }
+    } heldGuard;
+    struct GcStateGuard
+    {
+        PyObject* gc = nullptr;
+        int incoming = 0;
+        explicit GcStateGuard(PyObject* module)
+            : gc(module)
+        {
+            if (gc) {
+                incoming = isEnabled();
             }
         }
-        ~ClassOwnershipGuard()
+        ~GcStateGuard()
         {
-            release();
+            if (gc) {
+                setEnabled(incoming);
+                Py_DECREF(gc);
+            }
         }
-    };
-    ASSERT_EQ(PyModule_AddFunctions(module, gSoleOwnerClassMethod), 0);
+        int isEnabled() const
+        {
+            PyObject* value = PyObject_CallMethod(gc, "isenabled", nullptr);
+            const int enabled = value != nullptr && PyObject_IsTrue(value) == 1;
+            Py_XDECREF(value);
+            PyErr_Clear();
+            return enabled;
+        }
+        void setEnabled(int enabled) const
+        {
+            PyObject* value = PyObject_CallMethod(gc, enabled ? "enable" : "disable", nullptr);
+            Py_XDECREF(value);
+            PyErr_Clear();
+        }
+    } gcGuard(PyImport_ImportModule("gc"));
+    ASSERT_NE(gcGuard.gc, nullptr);
+
+    ASSERT_EQ(PyModule_AddFunctions(module, gHoldClassMethod), 0);
     PyObject* dict = PyModule_GetDict(module);
     PyObject* result = PyRun_String(
+        "pad = tuple(f'p{i}' for i in range(400))\n"
+        "class DynamicProbe:\n"
+        "    __slots__ = pad + ('answer',)\n"
+        "    def loads(self, state):\n"
+        "        self.answer = state['answer']\n"
         "def __getattr__(name):\n"
         "    if name != 'DynamicProbe':\n"
         "        raise AttributeError(name)\n"
-        "    return make_sole_owner_class()\n",
+        "    return hold_and_return_class()\n",
         Py_file_input,
         dict,
         dict
@@ -316,27 +294,98 @@ TEST(PropertyPythonObject, RestoreKeepsClassAttributeAlive)
     ASSERT_NE(result, nullptr);
     Py_DECREF(result);
 
+    PyObject* cls = PyDict_GetItemString(dict, "DynamicProbe");
+    ASSERT_NE(cls, nullptr);
+    Py_INCREF(cls);
+    gHeldClass = cls;
+    ASSERT_EQ(PyDict_DelItemString(dict, "DynamicProbe"), 0);
+    // One owned reference must move the count. An immortal class would not, and
+    // the allocation check below would then pass even if Restore dropped its ref.
+    const Py_ssize_t owned = Py_REFCNT(gHeldClass);
+    Py_INCREF(gHeldClass);
+    ASSERT_EQ(Py_REFCNT(gHeldClass), owned + 1);
+    Py_DECREF(gHeldClass);
+    ASSERT_EQ(Py_REFCNT(gHeldClass), owned);
+
+    gBasicSize = static_cast<size_t>(reinterpret_cast<PyTypeObject*>(gHeldClass)->tp_basicsize);
+    ASSERT_GT(gBasicSize, static_cast<size_t>(2000));
+    struct AllocatorGuard
+    {
+        bool installed = false;
+        AllocatorGuard()
+        {
+            PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &gPreviousAllocator);
+            PyMemAllocatorEx hooked = gPreviousAllocator;
+            hooked.malloc = watchInstanceMalloc;
+            PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &hooked);
+            installed = true;
+        }
+        ~AllocatorGuard()
+        {
+            if (installed) {
+                gArmed = 0;
+                gCalibrating = 0;
+                PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &gPreviousAllocator);
+                installed = false;
+            }
+        }
+    } allocatorGuard;
+
+    gCalibrating = 1;
+    gCalibHits = 0;
+    gInstanceAllocSize = 0;
+    PyObject* sample = PyType_GenericAlloc(reinterpret_cast<PyTypeObject*>(gHeldClass), 0);
+    gCalibrating = 0;
+    ASSERT_NE(sample, nullptr);
+    ASSERT_EQ(gCalibHits, 1) << "allocation size " << gInstanceAllocSize;
+    Py_DECREF(sample);
+    ASSERT_EQ(Py_REFCNT(gHeldClass), owned);
+
     App::PropertyPythonObject prop;
-    ClassOwnershipGuard ownership;
-    {
-        std::stringstream data;
-        data << "<Property><Python module='_freecad_test_issue824' class='DynamicProbe' "
-                "value='{&quot;answer&quot;:7}'/></Property>";
-        Base::XMLReader reader("Document.xml", data);
-        Base::PyGILStateRelease release;
-        prop.Restore(reader);
+    for (int enabled : {0, 1}) {
+        gcGuard.setEnabled(enabled);
+        ASSERT_EQ(gcGuard.isEnabled(), enabled);
+        {
+            std::stringstream data;
+            data << "<Property><Python module='_freecad_test_issue824' class='DynamicProbe' "
+                    "value='{&quot;answer&quot;:7}'/></Property>";
+            Base::XMLReader reader("Document.xml", data);
+            struct Disarm
+            {
+                ~Disarm()
+                {
+                    gArmed = 0;
+                }
+            } disarm;
+            Base::PyGILStateRelease release;
+            prop.Restore(reader);
+        }
+        EXPECT_EQ(gAllocHits, 1) << "allocation size " << gInstanceAllocSize;
+        EXPECT_EQ(gRefAtAlloc, gRefAtHandoff);
+        EXPECT_EQ(gcGuard.isEnabled(), enabled);
+        {
+            Py::Object value = prop.getValue();
+            EXPECT_FALSE(value.isNone());
+            PyObject* answer = PyObject_GetAttrString(value.ptr(), "answer");
+            if (!answer) {
+                PyErr_Print();
+            }
+            ASSERT_NE(answer, nullptr);
+            EXPECT_EQ(PyLong_AsLong(answer), 7);
+            Py_DECREF(answer);
+        }
     }
-    EXPECT_EQ(gDynamicClassReleased, 0);
-    {
-        Py::Object value = prop.getValue();
-        EXPECT_FALSE(value.isNone());
-        PyObject* answer = PyObject_GetAttrString(value.ptr(), "answer");
-        ASSERT_NE(answer, nullptr);
-        EXPECT_EQ(PyLong_AsLong(answer), 7);
-        Py_DECREF(answer);
-    }
-    ownership.release();
     prop.setValue(Py::None());
+    // Cleanup must put back a disabled collector. The old probe called gc.enable()
+    // unconditionally, so a caller that entered with GC off left with it on.
+    gcGuard.setEnabled(0);
+    {
+        GcStateGuard nested(PyImport_ImportModule("gc"));
+        ASSERT_NE(nested.gc, nullptr);
+        ASSERT_EQ(nested.incoming, 0);
+    }
+    EXPECT_EQ(gcGuard.isEnabled(), 0);
+    gcGuard.setEnabled(gcGuard.incoming);
 }
 
 TEST(PropertyPythonObject, RestoreTrailingBackslashUnencoded)
