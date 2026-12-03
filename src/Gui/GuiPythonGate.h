@@ -73,12 +73,16 @@ using GuiPythonObserverValueEventHandler =
 /**
  * Central gate for GUI-thread Python entry.
  *
- * Checks document and GIL availability before acquisition. Observer delivery
- * and non-model callbacks that wrap GUI Python objects are queued when called
- * off the GUI thread (or when the GIL is held by document Python).
- * Model-touching work on the GUI thread is rejected immediately when the
- * document lane or GIL is busy. The native GUI event loop never blocks waiting
- * for the GIL.
+ * Admission on the GUI thread uses a bounded GIL probe, then PyGILState_Ensure.
+ * For that gap, Base::GilGuiHandoff makes Base::PyGILStateLocker and
+ * Base::PyGILStateRelease yield instead of taking the interpreter. Observer
+ * delivery and non-model callbacks are queued off the GUI thread, or when the
+ * document lane or the probe says the GIL is busy. Model-touching work on the
+ * GUI thread is rejected in those cases.
+ *
+ * A thread that acquires the interpreter with raw CPython calls, or that
+ * restores a saved thread state outside these wrappers, is outside this
+ * reservation and can still block the GUI thread's own acquisition.
  */
 class GuiExport GuiPythonGate
 {
@@ -104,13 +108,12 @@ public:
 
     static void enqueueObserverValueEvent(GuiPythonObserverValueEvent event);
 
+    /** Optional delivery sink for queued pointer-free observer value events. */
+    static void setObserverValueEventHandler(GuiPythonObserverValueEventHandler handler);
+
 private:
     friend class GuiPythonGateTestAccess;
     static void setPostProbeHook(void (*hook)());
-
-public:
-    /** Optional delivery sink for queued pointer-free observer value events. */
-    static void setObserverValueEventHandler(GuiPythonObserverValueEventHandler handler);
 };
 
 }  // namespace Gui
