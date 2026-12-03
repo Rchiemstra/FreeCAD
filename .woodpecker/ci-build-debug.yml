@@ -7,6 +7,8 @@ when:
   - event: pull_request_metadata
     branch: *ci_pr_targets
     evaluate: 'CI_PIPELINE_EVENT_REASON == "ready_for_review"'
+  - event: cron
+    cron: valgrind-weekly
 
 labels:
   backend: docker

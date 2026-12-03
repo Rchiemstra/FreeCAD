@@ -1,4 +1,7 @@
 # Valgrind Memcheck against the shared Debug artifact. It does not compile FreeCAD.
+# A pull request runs every native test binary, a FreeCAD smoke test and the
+# scenarios of ci/woodpecker/valgrind/scenarios.txt that its changes need.
+# ci-valgrind-weekly.yml runs the complete Python and GUI suites.
 depends_on:
   - ci-build-debug
 
@@ -10,12 +13,15 @@ when:
   - event: pull_request_metadata
     branch: *ci_pr_targets
     evaluate: 'CI_PIPELINE_EVENT_REASON == "ready_for_review"'
+  - event: cron
+    cron: valgrind-weekly
 
 labels:
   backend: docker
 
 variables:
-  - &freecad_ci_deps_image 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
+  # The deps image plus the Python packages of the MCP scenario.
+  - &freecad_ci_mcp_image 127.0.0.1:5001/freecad-ci-mcp:24.04-03c0058aadb7
   - &freecad_artifact_env
     FREECAD_CI_IMAGE: 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
     FREECAD_ARTIFACT_ROOT: /woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts
@@ -32,7 +38,7 @@ clone:
 
 steps:
   - name: freecad-valgrind-memcheck
-    image: *freecad_ci_deps_image
+    image: *freecad_ci_mcp_image
     pull: true
     depends_on: []
     environment:

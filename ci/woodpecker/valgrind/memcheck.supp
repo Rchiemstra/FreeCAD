@@ -43,6 +43,17 @@
    fun:_ZN22IGESControl_Controller4InitEv
 }
 
+# OCCT creates its table of presentation drivers once, with the first XCAF
+# application, and never frees it. Found by the import scenario.
+{
+   occt-presentation-driver-table
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   fun:_ZN19TPrsStd_DriverTable3GetEv
+   fun:_ZN19XCAFApp_ApplicationC?Ev
+}
+
 # Coin loses its "realTime" global field at exit. The same leak is in
 # sanitizers/lsan.supp.
 {
@@ -123,6 +134,32 @@
    fun:add_dependency
    fun:_dl_lookup_symbol_x
 }
+{
+   glibc-loader-module-scopes
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:malloc
+   fun:malloc
+   fun:resize_scopes
+   fun:dl_open_worker_begin
+}
+
+# pydantic's compiled core builds a few tables when Python loads the module and
+# keeps them for the life of the process. Found by the mcp scenario.
+{
+   pydantic-core-module-data
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:realloc
+   obj:*/_pydantic_core.cpython-*.so
+   obj:*/_pydantic_core.cpython-*.so
+   obj:*/_pydantic_core.cpython-*.so
+   obj:*/_pydantic_core.cpython-*.so
+   obj:*/_pydantic_core.cpython-*.so
+   obj:*/_pydantic_core.cpython-*.so
+   ...
+   fun:PyModule_ExecDef
+}
 
 # Coin describes each OpenGL context once. When the context goes away,
 # coin_glglue_destruct() forgets the description without freeing it. Coin is a
@@ -153,15 +190,65 @@
    obj:*/libshiboken6.abi3.so*
    fun:_ZN8Shiboken11Conversions29addPythonToCppValueConversion*
 }
+# PySide creates the static values of a module, such as the standard colours, when
+# Python imports the module, and never frees them. A C program that only embeds
+# Python and imports PySide6.QtGui reports the same 167 blocks.
 {
-   pyside-qtcore-module-data
+   pyside-module-data
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:_Znwm
+   obj:*/PySide6/Qt*.abi3.so
+   obj:*/PySide6/Qt*.abi3.so
+   obj:*/PySide6/Qt*.abi3.so
+   fun:PyModule_ExecDef
+}
+
+# The default argument in "def rowCount(self, parent=QModelIndex())" lives as long
+# as the Python class, which is until the process ends. The frames are: PySide
+# creates the value, for the body of a class, at the top level of a module. The C
+# program above reports it too for a class of its own.
+{
+   pyside-value-in-class-body
    Memcheck:Leak
    match-leak-kinds: definite,indirect
    fun:_Znwm
    obj:*/PySide6/QtCore.abi3.so
+   obj:*/libpython3*.so*
+   fun:_PyObject_MakeTpCall
+   fun:_PyEval_EvalFrameDefault
+   obj:*/libpython3*.so*
+   obj:*/libpython3*.so*
+   fun:PyObject_Vectorcall
+   fun:_PyEval_EvalFrameDefault
+   fun:PyEval_EvalCode
+}
+
+# The *_rc.py files that the build generates register a Qt resource file, which
+# FreeCAD needs until it ends. Qt forgets its list of resource files at exit
+# without freeing the entries.
+{
+   qt-registered-resource-file
+   Memcheck:Leak
+   match-leak-kinds: definite
+   fun:_Znwm
+   fun:_ZN9QResource16registerResourceERK7QStringS2_
+   obj:*/PySide6/QtCore.abi3.so
+}
+{
+   qt-registered-resource-file-name
+   Memcheck:Leak
+   match-leak-kinds: indirect
+   fun:malloc
+   fun:_ZN10QArrayData9allocate2*
+   fun:_ZN7QString10fromLatin1*
+   fun:_ZN6PySide18pyUnicodeToQString*
    obj:*/PySide6/QtCore.abi3.so
    obj:*/PySide6/QtCore.abi3.so
-   fun:PyModule_ExecDef
+   obj:*/libpython3*.so*
+   fun:_PyObject_MakeTpCall
+   fun:_PyEval_EvalFrameDefault
+   fun:PyEval_EvalCode
 }
 
 # Qt 6.11 loses nodes of its private dock layout when a tab group is dragged out
@@ -191,4 +278,21 @@
    obj:*/libQt6Widgets.so*
    obj:*/libQt6Widgets.so*
    fun:_ZN11QMainWindow12restoreStateERK10QByteArrayi
+}
+
+# Mesa, the software OpenGL driver of the test image, loses one small record that
+# it allocates itself while Coin switches the depth test on (19 frames inside the
+# driver, below the glEnable() call in SoGLDepthBufferElement::updategl). The
+# caller only passes a number to OpenGL there. Found by the GUI smoke test.
+{
+   mesa-gallium-driver-record
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:calloc
+   obj:*/libgallium-*.so
+   obj:*/libgallium-*.so
+   obj:*/libgallium-*.so
+   obj:*/libgallium-*.so
+   obj:*/libgallium-*.so
+   obj:*/libgallium-*.so
 }

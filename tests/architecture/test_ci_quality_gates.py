@@ -37,6 +37,10 @@ class WorkflowQualityGateTests(unittest.TestCase):
 
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
         base_when = self.load_workflow("ci.yml")["when"]
+        weekly = {"event": "cron", "cron": "valgrind-weekly"}
+        # The weekly Valgrind run needs its build and the native tests too.
+        also_weekly = {"ci-build-debug.yml", "ci-valgrind-memcheck.yml", "ci-valgrind-helgrind.yml"}
+        self.assertEqual(self.load_workflow("ci-valgrind-weekly.yml")["when"], [weekly])
         for wf_name in (
             "ci-build-address.yml",
             "ci-build-ubsan.yml",
@@ -51,7 +55,8 @@ class WorkflowQualityGateTests(unittest.TestCase):
         ):
             with self.subTest(workflow=wf_name):
                 wf = self.load_workflow(wf_name)
-                self.assertEqual(wf["when"], base_when)
+                expected = base_when + [weekly] if wf_name in also_weekly else base_when
+                self.assertEqual(wf["when"], expected)
                 for entry in wf["when"]:
                     self.assertNotIn("main", entry.get("branch", []))
 
@@ -155,6 +160,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "ci-tsan.yml": "ci-build-tsan",
             "ci-valgrind-memcheck.yml": "ci-build-debug",
             "ci-valgrind-helgrind.yml": "ci-build-debug",
+            "ci-valgrind-weekly.yml": "ci-build-debug",
         }
         for name, producer in pairs.items():
             workflow = self.load_workflow(name)

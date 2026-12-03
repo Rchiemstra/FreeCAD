@@ -1,0 +1,29 @@
+# Memcheck scenarios that start FreeCAD, for the memcheck step of a pull request.
+#
+# name, kind, tests, paths and reason, separated by tabs. The step runs a
+# scenario when a changed file matches one of its paths, where "*" also matches
+# "/". Runs without a pull request and changes to the Valgrind scripts run all.
+# FreeCAD is 10 to 40 times slower under Memcheck, so each scenario is a small
+# part of a suite. The normal jobs run the complete suites on every pull request
+# and the weekly Valgrind workflow runs them under Memcheck.
+#
+# kind cmd: unittest names for FreeCADCmd
+# kind gui: unittest names for FreeCAD under Xvfb
+# kind mcp: pytest files below tools/mcp/freecad-mcp
+smoke-cmd	cmd	FreeCADSmoke	*	FreeCADCmd: model, undo, save, reopen and STEP exchange
+smoke-gui	gui	FreeCADSmoke	*	the same work in FreeCAD with a 3D view
+document	cmd	Document.DocumentSaveRestoreCases Document.DocumentRecomputeCases Document.UndoRedoCases	src/App/* src/Base/* src/Main/* src/Mod/Test/Document.py	document storage, recompute and undo
+gui-tree	gui	TestTreeSelection TestSelectionVisual TestMDIView TestQuarterViewGui	src/Gui/* src/Main/* src/Mod/Test/*Gui* src/Mod/Test/TestTreeSelection.py src/Mod/Test/TestSelectionVisual.py src/Mod/Test/TestMDIView.py	tree view, selection and 3D views
+gui-link	gui	TestViewProviderLink	src/Gui/ViewProviderLink* src/Gui/ViewProviderDocumentObject* src/App/Link* src/Mod/Test/TestViewProviderLink.py	link view providers
+part	gui	TestPartGui	src/Mod/Part/*	Part commands and view providers
+partdesign	cmd	PartDesignTests.TestPad	src/Mod/PartDesign/*	PartDesign features
+sketcher	gui	SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_untouched_reset_edit SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_changed_close_button SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_cancel_restores_backup SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_geometry_recompute_request_during_edit_survives SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_solver_callback_persistent_edit SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_cross_document_body_tempovis	src/Mod/Sketcher/*	sketch edit mode
+assembly	gui	AssemblyTests.TestCommandInsertLink AssemblyTests.TestOverlayIconsAndOrigin	src/Mod/Assembly/*	assembly commands and overlays
+import	gui	TestImportGui.ExportImportTest TestStepPmiGui.StepPmiGuiTest.test_import_dialog_saves_and_restores_option TestStepPmiGui.StepPmiGuiTest.test_export_dialog_option_and_roundtrip TestStepPmiGui.StepPmiGuiTest.test_user_attribute_native_unit_editors	src/Mod/Import/*	STEP exchange with colours, dialogs and user attributes
+spreadsheet	gui	TestSpreadsheetWindowGui	src/Mod/Spreadsheet/*	spreadsheet window
+techdraw	cmd	TestTechDrawApp	src/Mod/TechDraw/*	drawing pages and views
+material	gui	TestMaterialsGui	src/Mod/Material/*	material editor
+mesh	cmd	MeshTestsApp.MeshTopoTestCases MeshTestsApp.MeshGeoTestCases MeshTestsApp.LoadMeshInThreadsCases	src/Mod/Mesh/* src/Mod/MeshPart/*	mesh topology and parallel loading
+cam	cmd	CAMTests.TestPathCore CAMTests.TestPathGeom	src/Mod/CAM/*	toolpath commands and geometry
+fem	cmd	femtest.app.test_object femtest.app.test_mesh	src/Mod/Fem/*	FEM objects and meshes
+mcp	mcp	tests/native/test_native_create_document.py tests/native/test_native_recompute_document.py tests/native/test_native_undo.py tests/native/test_native_export_step.py	tools/mcp/* ci/woodpecker/freecad-mcp-* src/App/DocumentCollaboration* src/App/DocumentRecompute* src/App/DocumentPyImp.cpp src/App/GeometryProcess* src/App/GenericIsolatedRecompute*	MCP commands against a native document

@@ -1,9 +1,15 @@
 #!/bin/sh
 # Non-sanitized Valgrind merge gate.
 #
-# VALGRIND_TOOL=memcheck  every native test binary, then Python integration,
-#                         GUI end-to-end, and the MCP tests that launch FreeCAD.
+# VALGRIND_TOOL=memcheck  every native test binary, a FreeCAD smoke test, and
+#                         the scenarios of valgrind/scenarios.txt that cover
+#                         what the pull request changes.
 # VALGRIND_TOOL=helgrind  the concurrency manifest in valgrind/helgrind-targets.txt.
+#
+# VALGRIND_SCOPE=suites   with memcheck: instead the complete Python
+#                         integration, GUI end-to-end and MCP suites. They need
+#                         most of a day, so they run weekly. Every pull request
+#                         runs the same suites without Valgrind.
 #
 # Workers run isolated Valgrind processes. The pool size follows the CPU count
 # and available memory; it does not drop tests. Reports are XML, one file per
@@ -14,6 +20,12 @@ tool="${VALGRIND_TOOL:-memcheck}"
 case "$tool" in
   memcheck|helgrind) ;;
   *) echo "FATAL: VALGRIND_TOOL must be memcheck or helgrind" >&2; exit 2 ;;
+esac
+scope="${VALGRIND_SCOPE:-pull-request}"
+case "$tool-$scope" in
+  memcheck-pull-request|helgrind-pull-request) job="valgrind-$tool" ;;
+  memcheck-suites) job="valgrind-$tool-suites" ;;
+  *) echo "FATAL: VALGRIND_SCOPE=$scope is not defined for $tool" >&2; exit 2 ;;
 esac
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -35,7 +47,7 @@ cleanup() {
   trap - EXIT
   if [ -n "$reports" ] && [ -d "$reports" ]; then
     python3 "$script_dir/build_artifact.py" save-reports \
-      --repo "$repo_root" --job "valgrind-$tool" --source "$reports" || true
+      --repo "$repo_root" --job "$job" --source "$reports" || true
   fi
   if [ "${FREECAD_VALGRIND_KEEP_REPORTS:-0}" != 1 ]; then
     rm -rf "$reports"
@@ -85,7 +97,10 @@ if [ "$tool" = "memcheck" ]; then
   # of every child, and tests that check the code of a process they start then
   # fail with "99 != 0". The XML reports decide instead. run-one and the
   # inventories read those of all processes and fail on every counted error.
-  common_flags="$common_flags --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect,possible --track-origins=yes"
+  # Possibly lost blocks are in the reports but do not fail the gate; the last
+  # inventory compares them with valgrind/possibly-lost-baseline.txt. Still
+  # reachable blocks stay out: they made up most of a 240 MB GUI report.
+  common_flags="$common_flags --leak-check=full --show-leak-kinds=definite,indirect,possible --errors-for-leak-kinds=definite,indirect --track-origins=yes"
   # These two children exist to crash, hang or be killed, so their reports
   # would always be unfinished. They check the parent, which stays traced, as
   # does the real FreeCADCmd worker.
@@ -100,15 +115,26 @@ if [ "$tool" = "memcheck" ]; then
   # exec, are not reported.
   child_flags="$child_flags --child-silent-after-fork=yes"
   # Deadlines that only a hang should reach. App_tests_run alone takes 14 to
-  # 20 s to run one isolated test here, and over a minute on a busy machine.
-  # A hang is still caught, only later.
-  export FREECAD_TEST_TIME_SCALE=20
-  export FREECAD_GEOMETRY_WORKER_TIME_SCALE=20
+  # 20 s to run one isolated test here, and over a minute on a busy machine. A
+  # geometry worker sends its first heartbeat after loading the debug
+  # information of every library, which took longer than the 40 s that a factor
+  # of 20 allows. A hang is still caught, only later. Tests wait for the worker,
+  # so both factors are the same.
+  export FREECAD_TEST_TIME_SCALE=60
+  export FREECAD_GEOMETRY_WORKER_TIME_SCALE=60
   # Qt compiles regular expressions to machine code that reads its input in
   # blocks, past both ends. Memcheck reports that as uninitialised values and
   # invalid reads, with no symbol to name in a suppression. Qt's interpreter
   # gives the same matches.
   export QT_ENABLE_REGEXP_JIT=0
+  # The hash function that Qt uses with a random seed reads the last bytes of a
+  # string in a block of 16, past the end of the buffer. Qt checks that the block
+  # does not cross a memory page, so that is safe, but memcheck reports an invalid
+  # read. With seed 0 Qt uses its ordinary hash function.
+  export QT_HASH_SEED=0
+  # Names the functions of a library that is unloaded before the leak check, such
+  # as the OpenGL driver. Without it those frames are empty.
+  common_flags="$common_flags --keep-debuginfo=yes"
 else
   common_flags="$common_flags --error-exitcode=99"
   # The isolated recompute venue starts tests/FreeCADCmd and waits 30 s for
@@ -180,8 +206,8 @@ fi
 
 # shellcheck disable=SC1091
 . "$script_dir/job-isolation.sh"
-isolate_ci_job "valgrind-$tool"
-build_dir="$repo_root/build/fetched-debug-$tool"
+isolate_ci_job "$job"
+build_dir="$repo_root/build/fetched-debug-$job"
 python3 "$script_dir/build_artifact.py" fetch \
   --repo "$repo_root" \
   --variant debug \
@@ -242,55 +268,85 @@ exit "\$report_rc"
 EOF
 chmod +x "$reports/run-one"
 
+# FreeCAD itself starts through launchers, so the scripts of the normal jobs run
+# unchanged. The binaries stay in place: FreeCAD finds its worker next to them,
+# and Valgrind follows that child by itself. VALGRIND_REPORT names the reports.
+launch_dir="$reports/launch"
+mkdir -p "$launch_dir/bin"
+for program in FreeCADCmd FreeCAD; do
+  if [ ! -x "$build_dir/bin/$program" ]; then
+    echo "FATAL: missing $build_dir/bin/$program" >&2
+    exit 1
+  fi
+  cat > "$launch_dir/bin/$program" << EOF
+#!/bin/sh
+exec valgrind $common_flags $child_flags "--xml-file=$reports/\${VALGRIND_REPORT:-$program}.%p.xml" "$build_dir/bin/$program" "\$@"
+EOF
+  chmod +x "$launch_dir/bin/$program"
+done
+
 expect="$reports/expect.txt"
 : > "$expect"
-if [ "$tool" = "helgrind" ]; then
-  python3 "$script_dir/check-valgrind-results.py" helgrind-targets \
-    --manifest "$script_dir/valgrind/helgrind-targets.txt" > "$reports/helgrind-plan.txt"
-  plan="$script_dir/valgrind/helgrind-targets.txt"
-else
-  plan=""
-  for name in $targets; do
-    printf '%s\n' "$name" >> "$expect"
-  done
-fi
 
+# A pool of $slots workers: launch takes a token from the pipe and the worker
+# puts it back. The pipe has no name once it is open, so nothing can block on it.
 pids=""
+mkfifo "$reports/tokens"
+exec 9<> "$reports/tokens"
+rm "$reports/tokens"
+slot=0
+while [ "$slot" -lt "$slots" ]; do
+  echo >&9
+  slot=$((slot + 1))
+done
+launch() {
+  read -r _ <&9
+  (
+    rc=0
+    "$@" 9>&- || rc=$?
+    echo >&9
+    [ "$rc" -eq 0 ] || echo "FATAL: exit $rc from: $*" >&2
+    exit "$rc"
+  ) &
+  pids="$pids $!"
+}
 reap() {
   pool_rc=0
   for pid in $pids; do
-    if ! wait "$pid"; then
-      pool_rc=1
-    fi
+    wait "$pid" || pool_rc=1
   done
   pids=""
-  if [ "$pool_rc" -ne 0 ]; then
-    echo "FATAL: a Valgrind test process failed" >&2
-    python3 "$script_dir/check-valgrind-results.py" summarize \
-      --reports "$reports" --limit 12 || true
-    exit 1
-  fi
 }
-launch() {
-  "$@" &
-  pids="$pids $!"
-  count=0
-  for pid in $pids; do
-    count=$((count + 1))
-  done
-  if [ "$count" -ge "$slots" ]; then
-    reap
-  fi
-}
+
 if [ "$tool" = "helgrind" ]; then
+  plan="$script_dir/valgrind/helgrind-targets.txt"
+  python3 "$script_dir/check-valgrind-results.py" helgrind-targets \
+    --manifest "$plan" > "$reports/helgrind-plan.txt"
   while IFS=$(printf '\t') read -r name filter reason; do
     case "$name" in ''|\#*) continue ;; esac
     printf '%s\n' "$name" >> "$expect"
     echo "== [helgrind] $name ($reason) =="
     launch "$reports/run-one" "$name" "$filter"
   done < "$plan"
-else
-  for name in $targets; do
+  reap
+  python3 "$script_dir/check-valgrind-results.py" inventory \
+    --tool helgrind --reports "$reports" --expect "$expect" || pool_rc=1
+elif [ "$scope" = "pull-request" ]; then
+  export VALGRIND_REPORTS="$reports"
+  export VALGRIND_LAUNCH="$launch_dir"
+  # Without a target branch (tag, manual and cron runs) every scenario runs.
+  python3 "$script_dir/valgrind_scenarios.py" --repo "$repo_root" \
+    --manifest "$script_dir/valgrind/scenarios.txt" \
+    --target "${CI_COMMIT_TARGET_BRANCH:-}" > "$reports/scenario-plan.txt"
+
+  # These three take one to three hours each, the others minutes. They start
+  # first, so the pool does not wait for one of them at the end.
+  order=""
+  for name in Part_tests_run Sketcher_tests_run App_tests_run $targets; do
+    case " $order " in *" $name "*) continue ;; esac
+    case " $targets " in *" $name "*) order="$order $name" ;; esac
+  done
+  for name in $order; do
     filter='*'
     case "$name" in
       Base_tests_run)
@@ -299,70 +355,64 @@ else
         filter='-CrashReporterTests.realCrashCapturesUsableFrames'
         ;;
     esac
+    printf '%s\n' "$name" >> "$expect"
     echo "== [memcheck] $name =="
     launch "$reports/run-one" "$name" "$filter"
   done
-fi
-reap
-
-python3 "$script_dir/check-valgrind-results.py" inventory \
-  --tool "$tool" --reports "$reports" --expect "$expect"
-
-if [ "$tool" != "memcheck" ]; then
-  echo "ARTIFACT test_seconds=$(( $(date +%s) - test_started ))"
-  echo "freecad-valgrind ($tool): PASS"
-  exit 0
-fi
-
-wrap_binary() {
-  case "$build_dir" in
-    "${FREECAD_ARTIFACT_ROOT:-/nonexistent}"|"${FREECAD_ARTIFACT_ROOT:-/nonexistent}"/*)
-      echo "FATAL: refusing to wrap a binary in the shared artifact" >&2
-      exit 1
-      ;;
-  esac
-  path="$build_dir/bin/$1"
-  if [ ! -x "$path" ] || [ -f "$path.unwrapped" ]; then
-    echo "FATAL: cannot wrap $path" >&2
-    exit 1
+  while IFS=$(printf '\t') read -r name kind tests; do
+    printf '%s\n' "$name" >> "$expect"
+    echo "== [memcheck] scenario $name ($kind): $tests =="
+    launch sh "$script_dir/valgrind-scenario.sh" "$name" "$kind" "$tests"
+  done < "$reports/scenario-plan.txt"
+  reap
+  python3 "$script_dir/check-valgrind-results.py" inventory \
+    --tool memcheck --reports "$reports" --expect "$expect" \
+    --possibly-lost-baseline "$script_dir/valgrind/possibly-lost-baseline.txt" || pool_rc=1
+else
+  # One suite after the other, each with its own report name. A failed suite
+  # does not stop the next one. The time limits are those of the normal jobs
+  # times the slowdown of FreeCAD under memcheck, which is 10 to 40.
+  suite_jobs=$slots
+  if [ "$suite_jobs" -gt 4 ]; then
+    suite_jobs=4
   fi
-  # The wrapper replaces the private extract only. The published artifact stays intact.
-  mv "$path" "$path.unwrapped"
-  cat > "$path" << EOF
-#!/bin/sh
-exec valgrind $common_flags --trace-children=yes --xml-file=$reports/$1.%p.xml "$path.unwrapped" "\$@"
-EOF
-  chmod +x "$path"
-}
+  export CI_WORKSPACE="$repo_root"
+  export FREECAD_BUILD_DIR="$launch_dir"
+  export FREECAD_CMD="$launch_dir/bin/FreeCADCmd"
+  export FREECAD_MCP_ISOLATED_FREECAD="$launch_dir/bin/FreeCAD"
+  export FREECAD_INTEGRATION_JOBS="${FREECAD_INTEGRATION_JOBS:-$suite_jobs}"
+  export FREECAD_INTEGRATION_TEST_TIMEOUT="${FREECAD_INTEGRATION_TEST_TIMEOUT:-43200}"
+  export FREECAD_GUI_TEST_JOBS="${FREECAD_GUI_TEST_JOBS:-$suite_jobs}"
+  export FREECAD_GUI_TEST_STALL_TIMEOUT="${FREECAD_GUI_TEST_STALL_TIMEOUT:-10800}"
+  export FREECAD_GUI_TEST_MODULE_TIMEOUT="${FREECAD_GUI_TEST_MODULE_TIMEOUT:-43200}"
+  export MARKER=core
+  pool_rc=0
+  run_suite() {
+    suite=$1
+    shift
+    printf '%s\n' "$suite" >> "$expect"
+    echo "== [memcheck] suite $suite =="
+    suite_started=$(date +%s)
+    suite_rc=0
+    VALGRIND_REPORT="$suite" nice -n 10 sh "$@" || suite_rc=$?
+    echo "suite $suite: exit=$suite_rc seconds=$(( $(date +%s) - suite_started ))"
+    [ "$suite_rc" -eq 0 ] || pool_rc=1
+  }
+  run_suite integration "$script_dir/freecad-integration-tests.sh"
+  run_suite mcp-core "$script_dir/freecad-mcp-freecad-tests.sh"
+  run_suite mcp-live-gui "$script_dir/freecad-mcp-live-gui.sh"
+  # The longest one last: if the pipeline limit cuts it off, the others are done.
+  run_suite gui "$script_dir/freecad-e2e.sh"
+  python3 "$script_dir/check-valgrind-results.py" inventory \
+    --tool memcheck --reports "$reports" --expect "$expect" \
+    --possibly-lost-baseline "$script_dir/valgrind/possibly-lost-baseline.txt" || pool_rc=1
+fi
 
-echo "== [memcheck] Python integration, GUI, and MCP tests that launch FreeCAD =="
-wrap_binary FreeCADCmd
-wrap_binary FreeCAD
-export CI_WORKSPACE="$repo_root"
-export FREECAD_BUILD_DIR="$build_dir"
-export FREECAD_CMD="$build_dir/bin/FreeCADCmd"
-export FREECAD_MCP_ISOLATED_FREECAD="$build_dir/bin/FreeCAD"
-export FREECAD_INTEGRATION_JOBS="${FREECAD_INTEGRATION_JOBS:-2}"
-sh "$script_dir/freecad-integration-tests.sh"
-export FREECAD_GUI_TEST_JOBS="${FREECAD_GUI_TEST_JOBS:-2}"
-sh "$script_dir/freecad-e2e.sh"
-export MARKER=core
-sh "$script_dir/freecad-mcp-freecad-tests.sh"
-sh "$script_dir/freecad-mcp-live-gui.sh"
-
-python3 - << PY
-from pathlib import Path
-import sys
-reports = Path("$reports")
-names = ("FreeCADCmd", "FreeCAD")
-missing = [name for name in names if not list(reports.glob(name + ".*.xml"))]
-if missing:
-    print("FATAL: wrapped FreeCAD runs produced no Valgrind report for " + ", ".join(missing), file=sys.stderr)
-    sys.exit(1)
-expect = reports / "wrapped.txt"
-expect.write_text("\\n".join(names) + "\\n", encoding="utf-8")
-PY
-python3 "$script_dir/check-valgrind-results.py" inventory \
-  --tool memcheck --reports "$reports" --expect "$reports/wrapped.txt"
+if [ "$pool_rc" -ne 0 ]; then
+  echo "FATAL: Valgrind found errors or a test failed" >&2
+  python3 "$script_dir/check-valgrind-results.py" summarize \
+    --reports "$reports" --limit 12 || true
+  exit 1
+fi
 echo "ARTIFACT test_seconds=$(( $(date +%s) - test_started ))"
-echo "freecad-valgrind (memcheck): PASS"
+echo "freecad-valgrind ($job): PASS"
