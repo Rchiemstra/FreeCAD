@@ -1898,18 +1898,25 @@ void Document::poisonDeferredExternalRecomputeSource(
 
 void Document::executeDeferredExternalRecompute(const CollaborationDeferredExternalRecompute& record)
 {
-    const DocumentCollaborationService::LifecyclePin pin(record.lifetimeGate.lock());
-    Document* target = pin.document();
-    if (!target || !target->isCollaborationOwnerThread()) {
-        return;
-    }
+    // The pin outlives the scope exit so a concurrent close cannot destroy the
+    // document before stable-read capture ends. Construction is inside the try
+    // so an allocation failure poisons the source instead of vanishing into
+    // postExternalRecompute's discarded future.
+    std::unique_ptr<DocumentCollaborationService::LifecyclePin> pin;
+    Document* target = nullptr;
     bool stable = false;
     BOOST_SCOPE_EXIT_ALL(&) {
-        if (stable) {
+        if (stable && target) {
             target->finishCollaborationStableReadCapture();
         }
     };
     try {
+        pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(
+            record.lifetimeGate.lock());
+        target = pin->document();
+        if (!target || !target->isCollaborationOwnerThread()) {
+            return;
+        }
         {
             std::lock_guard commitLock(target->collaborationCommitMutex());
             DocumentGraphWriteGuard graphGuard(*target);
@@ -1984,14 +1991,16 @@ void Document::executeDeferredExternalRecompute(const CollaborationDeferredExter
         }
     }
     catch (...) {
-        try {
-            std::lock_guard commitLock(target->collaborationCommitMutex());
-            DocumentGraphWriteGuard graphGuard(*target);
-            if (deferredExternalIdentityMatches(*target, record.document)) {
-                target->poisonCollaborationCommit(DeferredExternalRecomputeFailure);
+        if (target) {
+            try {
+                std::lock_guard commitLock(target->collaborationCommitMutex());
+                DocumentGraphWriteGuard graphGuard(*target);
+                if (deferredExternalIdentityMatches(*target, record.document)) {
+                    target->poisonCollaborationCommit(DeferredExternalRecomputeFailure);
+                }
             }
-        }
-        catch (...) {
+            catch (...) {
+            }
         }
         Document::poisonDeferredExternalRecomputeSource(record);
     }

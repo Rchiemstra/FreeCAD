@@ -364,6 +364,14 @@ public:
     [[nodiscard]] static std::shared_ptr<DocumentExecutionLane> find(
         DocumentInstanceId instanceId);
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    /** Test hook run after a reversible close is dropped and before the owner wakes. */
+    static void setBeforeApplicationCloseWakeHookForTesting(void (*hook)()) noexcept
+    {
+        _beforeApplicationCloseWakeTestHook.store(hook, std::memory_order_release);
+    }
+#endif
+
 private:
     friend struct DocumentHandle::State;
     friend class Internal::DocumentExecutionLaneTestAccess;
@@ -593,6 +601,7 @@ private:
     inline static std::atomic<PumpTestHook> _pumpSnapshotCaptureTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _prePublishActiveSnapshotTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _preCancelSnapshotMutationTestHook {nullptr};
+    inline static std::atomic<PumpTestHook> _beforeApplicationCloseWakeTestHook {nullptr};
 };
 
 }  // namespace App

@@ -439,6 +439,15 @@ void DocumentExecutionLane::cancelApplicationClose() noexcept
         std::lock_guard lock(_mutex);
         _applicationClosing = false;
     }
+    // Refused GUI close unseals the lifetime gate before cancelling. Observe
+    // that here, still before the owner may drain a queued external touch.
+    if (const auto hook = _beforeApplicationCloseWakeTestHook.load(std::memory_order_acquire)) {
+        try {
+            hook();
+        }
+        catch (...) {
+        }
+    }
     _workAvailable.notify_all();
 }
 
