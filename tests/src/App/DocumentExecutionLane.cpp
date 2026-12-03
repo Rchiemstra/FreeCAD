@@ -20,6 +20,7 @@
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <array>
 #include <atomic>
@@ -432,9 +433,9 @@ TEST_F(DocumentExecutionLaneTest, ResultTransferExceptionReachesFutureAndLaneCon
     ASSERT_NE(lane, nullptr);
     auto failed = lane->postToOwner([] { return ThrowOnPromiseMove {}; });
     auto next = lane->postToOwner([] { return 42; });
-    ASSERT_EQ(failed.wait_for(5s), std::future_status::ready);
+    ASSERT_EQ(failed.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
     EXPECT_THROW(static_cast<void>(failed.get()), std::runtime_error);
-    ASSERT_EQ(next.wait_for(5s), std::future_status::ready);
+    ASSERT_EQ(next.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
     EXPECT_EQ(next.get(), 42);
 }
 
@@ -1099,7 +1100,7 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
             tests::initApplication();
             std::promise<void> watchdog;
             std::thread([done = watchdog.get_future()] {
-                if (done.wait_for(3s) != std::future_status::ready) {
+                if (done.wait_for(tests::scaledTimeout(3s)) != std::future_status::ready) {
                     std::fputs("owner thread did not exit within the shutdown deadline\n", stderr);
                     std::_Exit(2);
                 }
@@ -1126,7 +1127,7 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                         entered->set_value();
                         release.wait();
                     });
-                ASSERT_EQ(ownerEntered.wait_for(3s), std::future_status::ready);
+                ASSERT_EQ(ownerEntered.wait_for(tests::scaledTimeout(3s)), std::future_status::ready);
 
                 auto counter = std::make_shared<std::atomic<int>>(0);
                 std::array<std::future<int>, 4> queued;
