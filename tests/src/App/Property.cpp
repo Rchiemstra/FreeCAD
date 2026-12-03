@@ -147,6 +147,215 @@ TEST(PropertyPythonObject, RestoreReleasesAllocatedInstance)
     EXPECT_EQ(PyLong_AsLong(PyDict_GetItemString(dict, "destroyed")), 2);
 }
 
+namespace
+{
+// Python 3.14's collector is incremental and only runs from the eval loop, and a heap
+// class keeps itself alive through its MRO and descriptor cycles. Dropping the external
+// reference in PropertyPythonObject::Restore therefore does not free the class before
+// PyType_GenericAlloc re-anchors it. Cancel those counted internal references so the
+// object returned by the module attribute hook has no owner except the reference
+// Restore receives. A metaclass deallocator records whether that reference hits zero.
+int gDynamicClassReleased = 0;
+int gDynamicClassArmed = 0;
+int gDynamicClassInternalRefs = 0;
+PyObject* gWatchedDynamicClass = nullptr;
+destructor gOriginalClassDealloc = nullptr;
+PyTypeObject* gHookedMetaclass = nullptr;
+
+void watchDynamicClassDealloc(PyObject* self)
+{
+    if (gDynamicClassArmed && self == gWatchedDynamicClass) {
+        gDynamicClassReleased = 1;
+        Py_SET_REFCNT(self, 1);
+        return;
+    }
+    gOriginalClassDealloc(self);
+}
+
+PyObject* makeSoleOwnerClass(PyObject* /*self*/, PyObject* /*args*/)
+{
+    gDynamicClassReleased = 0;
+    gDynamicClassArmed = 1;
+    gDynamicClassInternalRefs = 0;
+    PyObject* gcModule = PyImport_ImportModule("gc");
+    if (gcModule) {
+        PyObject* disabled = PyObject_CallMethod(gcModule, "disable", nullptr);
+        Py_XDECREF(disabled);
+        Py_DECREF(gcModule);
+    }
+    PyObject* module = PyImport_AddModule("_freecad_test_issue824");
+    PyObject* dict = PyModule_GetDict(module);
+    PyObject* code = PyRun_String(
+        "seen = None\n"
+        "class Meta(type):\n"
+        "    pass\n"
+        "class DynamicProbe(metaclass=Meta):\n"
+        "    def loads(self, state):\n"
+        "        global seen\n"
+        "        seen = state['answer']\n"
+        "        self.answer = state['answer']\n",
+        Py_file_input,
+        dict,
+        dict
+    );
+    if (!code) {
+        return nullptr;
+    }
+    Py_DECREF(code);
+    PyObject* cls = PyDict_GetItemString(dict, "DynamicProbe");
+    PyObject* meta = PyDict_GetItemString(dict, "Meta");
+    if (!cls || !meta) {
+        PyErr_SetString(PyExc_RuntimeError, "DynamicProbe was not created");
+        return nullptr;
+    }
+    Py_INCREF(cls);
+    if (PyDict_DelItemString(dict, "DynamicProbe") < 0) {
+        Py_DECREF(cls);
+        return nullptr;
+    }
+    // Leave exactly the reference we are about to return. The other references are the
+    // class's own MRO entry and type descriptors; their pointers stay in place.
+    while (Py_REFCNT(cls) > 1) {
+        Py_DECREF(cls);
+        ++gDynamicClassInternalRefs;
+    }
+    if (Py_REFCNT(cls) != 1) {
+        Py_DECREF(cls);
+        PyErr_SetString(PyExc_RuntimeError, "DynamicProbe was not left with one owner");
+        return nullptr;
+    }
+    gWatchedDynamicClass = cls;
+    auto* metaType = reinterpret_cast<PyTypeObject*>(meta);
+    if (gHookedMetaclass != metaType) {
+        if (gHookedMetaclass && gOriginalClassDealloc) {
+            gHookedMetaclass->tp_dealloc = gOriginalClassDealloc;
+        }
+        gOriginalClassDealloc = metaType->tp_dealloc;
+        metaType->tp_dealloc = watchDynamicClassDealloc;
+        gHookedMetaclass = metaType;
+    }
+    return cls;
+}
+
+PyMethodDef gSoleOwnerClassMethod[] = {
+    {"make_sole_owner_class", makeSoleOwnerClass, METH_NOARGS, nullptr},
+    {nullptr, nullptr, 0, nullptr},
+};
+
+void restoreDynamicClassOwnership()
+{
+    gDynamicClassArmed = 0;
+    if (gWatchedDynamicClass) {
+        for (int i = 0; i < gDynamicClassInternalRefs; ++i) {
+            Py_INCREF(gWatchedDynamicClass);
+        }
+        gWatchedDynamicClass = nullptr;
+        gDynamicClassInternalRefs = 0;
+    }
+    if (gHookedMetaclass && gOriginalClassDealloc) {
+        gHookedMetaclass->tp_dealloc = gOriginalClassDealloc;
+        gHookedMetaclass = nullptr;
+        gOriginalClassDealloc = nullptr;
+    }
+    PyObject* gcModule = PyImport_ImportModule("gc");
+    if (gcModule) {
+        PyObject* enabled = PyObject_CallMethod(gcModule, "enable", nullptr);
+        Py_XDECREF(enabled);
+        PyErr_Clear();
+        Py_DECREF(gcModule);
+    }
+}
+}  // namespace
+
+TEST(PropertyPythonObject, RestoreKeepsClassAttributeAlive)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+    constexpr auto moduleName = "_freecad_test_issue824";
+    PyObject* module = PyImport_AddModule(moduleName);
+    ASSERT_NE(module, nullptr);
+    struct ModuleCleanup
+    {
+        const char* name;
+        ~ModuleCleanup()
+        {
+            PyDict_DelItemString(PyImport_GetModuleDict(), name);
+            PyErr_Clear();
+        }
+    } cleanup {moduleName};
+    struct ClassOwnershipGuard
+    {
+        bool released = false;
+        void release()
+        {
+            if (!released) {
+                released = true;
+                restoreDynamicClassOwnership();
+            }
+        }
+        ~ClassOwnershipGuard()
+        {
+            release();
+        }
+    };
+    ASSERT_EQ(PyModule_AddFunctions(module, gSoleOwnerClassMethod), 0);
+    PyObject* dict = PyModule_GetDict(module);
+    PyObject* result = PyRun_String(
+        "def __getattr__(name):\n"
+        "    if name != 'DynamicProbe':\n"
+        "        raise AttributeError(name)\n"
+        "    return make_sole_owner_class()\n",
+        Py_file_input,
+        dict,
+        dict
+    );
+    if (!result) {
+        PyErr_Print();
+    }
+    ASSERT_NE(result, nullptr);
+    Py_DECREF(result);
+
+    App::PropertyPythonObject prop;
+    ClassOwnershipGuard ownership;
+    {
+        std::stringstream data;
+        data << "<Property><Python module='_freecad_test_issue824' class='DynamicProbe' "
+                "value='{&quot;answer&quot;:7}'/></Property>";
+        Base::XMLReader reader("Document.xml", data);
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    }
+    EXPECT_EQ(gDynamicClassReleased, 0);
+    {
+        Py::Object value = prop.getValue();
+        EXPECT_FALSE(value.isNone());
+        PyObject* answer = PyObject_GetAttrString(value.ptr(), "answer");
+        ASSERT_NE(answer, nullptr);
+        EXPECT_EQ(PyLong_AsLong(answer), 7);
+        Py_DECREF(answer);
+    }
+    ownership.release();
+    prop.setValue(Py::None());
+}
+
+TEST(PropertyPythonObject, RestoreTrailingBackslashUnencoded)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    std::stringstream data;
+    data << R"(<Property><Python json='yes' value='{&quot;answer&quot;:\n42}\'/></Property>)";
+    Base::XMLReader reader("Document.xml", data);
+    App::PropertyPythonObject prop;
+    prop.Restore(reader);
+    Base::PyGILStateLocker lock;
+    Py::Object value = prop.getValue();
+    ASSERT_TRUE(value.isDict());
+    PyObject* answer = PyDict_GetItemString(value.ptr(), "answer");
+    ASSERT_NE(answer, nullptr);
+    EXPECT_EQ(PyLong_AsLong(answer), 42);
+}
+
 App::Document* RenameProperty::doc {nullptr};
 
 // Tests whether we can rename a property

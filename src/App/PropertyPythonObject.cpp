@@ -390,7 +390,12 @@ std::string PropertyPythonObject::decodeValue(const std::string& str) const
     for (std::string::const_iterator it = str.begin(); it != str.end(); ++it) {
         if (*it == '\\') {
             ++it;
-            if (it != str.end() && *it == 'n') {
+            // A trailing backslash leaves the iterator at end(). The for-loop
+            // increment would then step past end(), which is undefined.
+            if (it == str.end()) {
+                break;
+            }
+            if (*it == 'n') {
                 tmp += '\n';
             }
         }
@@ -520,7 +525,11 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
                     throw Py::Exception();
                 }
                 std::string className = reader.getAttribute<const char*>("class");
-                PyObject* cls = mod.getAttr(className).ptr();
+                // Keep the looked-up object alive through the type check and allocation.
+                // getAttr() returns a new reference; taking .ptr() off the temporary
+                // drops it before PyType_Check when the attribute has no other owner.
+                Py::Object clsObj = mod.getAttr(className);
+                PyObject* cls = clsObj.ptr();
                 if (!cls) {
                     std::stringstream s;
                     s << "Module " << moduleName << " has no class " << className;
