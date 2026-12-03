@@ -129,6 +129,11 @@ private:
     static void setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout);
     static void setCompletionHook(void (*hook)(bool, bool, bool));
     static void setScheduledPumpHook(void (*hook)(std::size_t));
+    // Wait until a cancelled probe has cleared the slot and returned from its
+    // completion notification. Drops the GIL while waiting so the helper can
+    // finish PyGILState_Ensure. onWait runs only when a probe is still in flight.
+    static bool waitForProbeIdle(void (*onWait)() = nullptr,
+                                 std::chrono::milliseconds timeout = std::chrono::seconds(5));
 };
 
 }  // namespace Gui

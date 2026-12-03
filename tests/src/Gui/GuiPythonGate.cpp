@@ -47,6 +47,12 @@ public:
     {
         GuiPythonGate::setScheduledPumpHook(hook);
     }
+
+    // GIL is released for the wait. onWait runs only while a probe is still in flight.
+    static bool waitForProbeIdle(void (*onWait)() = nullptr, std::chrono::milliseconds timeout = 5s)
+    {
+        return GuiPythonGate::waitForProbeIdle(onWait, timeout);
+    }
 };
 }  // namespace Gui
 
@@ -304,6 +310,8 @@ TEST_F(GuiPythonGateTest, RestoringWorkerYieldsToGuiAfterProbe)
     }
 
     Base::PyGILStateReleaseTestAccess::setYieldWaitHook(&onReleaseYieldWait);
+    // The worker has dropped the GIL. A probe cancelled by an earlier test can finish.
+    ASSERT_TRUE(Gui::GuiPythonGateTestAccess::waitForProbeIdle());
     Gui::GuiPythonGateTestAccess::setProbeHook(&onHandoffProbe, 5s);
     bool ranBeforeRestore = false;
     const auto outcome = Gui::GuiPythonGate::tryAdmit(
@@ -397,6 +405,7 @@ TEST_F(GuiPythonGateTest, ConsecutiveProbesRecognizeNewRequest)
         consecutiveProbeReleased = false;
         snapshotReady = false;
     }
+    ASSERT_TRUE(Gui::GuiPythonGateTestAccess::waitForProbeIdle());
     Gui::GuiPythonGateTestAccess::setCompletionHook(&onCompletionWait);
     Gui::GuiPythonGateTestAccess::setProbeHook(&onConsecutiveProbe, 5s);
     const auto resetHook = qScopeGuard([] {
@@ -482,6 +491,7 @@ TEST_F(GuiPythonGateTest, TimedOutProbeCannotAdmitAnotherRequest)
         completeAtExpiry = completeWhenExpired;
     };
     resetProbe(false);
+    ASSERT_TRUE(Gui::GuiPythonGateTestAccess::waitForProbeIdle());
     Gui::GuiPythonGateTestAccess::setProbeHook(&onTimeoutProbe);
     const auto resetHook = qScopeGuard([] {
         Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
@@ -529,6 +539,114 @@ TEST_F(GuiPythonGateTest, TimedOutProbeCannotAdmitAnotherRequest)
 
     Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s);
     EXPECT_EQ(admit(), Result::Executed);
+}
+
+namespace
+{
+std::mutex settleMutex;
+std::condition_variable settleCv;
+bool settleHeldAtReleased = false;
+bool settleReleaseHelper = false;
+bool settleBarrierWaiting = false;
+int settleNextRequested = 0;
+
+void onSettleHold(GilProbePhase phase)
+{
+    if (phase != GilProbePhase::Released) {
+        return;
+    }
+    std::unique_lock lock(settleMutex);
+    settleHeldAtReleased = true;
+    settleCv.notify_all();
+    settleCv.wait(lock, [] { return settleReleaseHelper; });
+}
+
+void onSettleBarrierWait()
+{
+    std::lock_guard lock(settleMutex);
+    settleBarrierWaiting = true;
+    settleCv.notify_all();
+}
+
+void onSettleNext(GilProbePhase phase)
+{
+    if (phase == GilProbePhase::Requested) {
+        std::lock_guard lock(settleMutex);
+        ++settleNextRequested;
+    }
+}
+}  // namespace
+
+// A cancelled probe can still be inside Released after the admitting test has
+// joined its GIL holder. The next scenario must wait for that cancellation and
+// its completion notification, then its first request has to run.
+TEST_F(GuiPythonGateTest, CancelledProbeSettlesBeforeNextRequest)
+{
+    {
+        std::lock_guard lock(settleMutex);
+        settleHeldAtReleased = false;
+        settleReleaseHelper = false;
+        settleBarrierWaiting = false;
+        settleNextRequested = 0;
+    }
+    ASSERT_TRUE(Gui::GuiPythonGateTestAccess::waitForProbeIdle());
+
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onSettleHold);
+    GilHolderThread holder;
+    const auto releaseProbe = qScopeGuard([&] {
+        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+        std::lock_guard lock(settleMutex);
+        settleReleaseHelper = true;
+        settleBarrierWaiting = true;
+        settleCv.notify_all();
+    });
+    ASSERT_TRUE(holder.holding());
+
+    using Result = Gui::GuiPythonGateAdmissionResult;
+    const auto cancelled = Gui::GuiPythonGate::tryAdmit(
+        Gui::GuiPythonGateCallbackKind::ModelTouching,
+        [] {},
+        _document);
+    EXPECT_EQ(cancelled.result, Result::RejectedGilBusy);
+    holder.release();
+    {
+        std::unique_lock lock(settleMutex);
+        ASSERT_TRUE(settleCv.wait_for(lock, 5s, [] { return settleHeldAtReleased; }));
+    }
+
+    std::thread releaser([] {
+        std::unique_lock lock(settleMutex);
+        settleCv.wait(lock, [] { return settleBarrierWaiting || settleReleaseHelper; });
+        settleReleaseHelper = true;
+        settleCv.notify_all();
+    });
+    const auto joinReleaser = qScopeGuard([&] {
+        {
+            std::lock_guard lock(settleMutex);
+            settleBarrierWaiting = true;
+            settleReleaseHelper = true;
+            settleCv.notify_all();
+        }
+        if (releaser.joinable()) {
+            releaser.join();
+        }
+    });
+
+    ASSERT_TRUE(Gui::GuiPythonGateTestAccess::waitForProbeIdle(&onSettleBarrierWait));
+    EXPECT_TRUE(settleBarrierWaiting);
+
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onSettleNext, 5s);
+    int executed = 0;
+    const auto next = Gui::GuiPythonGate::tryAdmit(
+        Gui::GuiPythonGateCallbackKind::ModelTouching,
+        [&] { ++executed; },
+        _document);
+    EXPECT_EQ(next.result, Result::Executed);
+    EXPECT_EQ(executed, 1);
+    {
+        std::lock_guard lock(settleMutex);
+        EXPECT_EQ(settleNextRequested, 1);
+    }
 }
 
 namespace

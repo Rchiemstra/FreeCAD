@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -34,6 +35,10 @@ namespace
 using detail::GilProbePhase;
 std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
 std::atomic<void (*)(bool, bool, bool)> g_completionHook {nullptr};
+std::mutex g_probeIdleMutex;
+std::condition_variable g_probeIdleCv;
+bool g_probeIdle {false};
+std::atomic<bool> g_probeThreadStarted {false};
 std::atomic<std::chrono::milliseconds> g_probeTimeout {std::chrono::milliseconds(2)};
 std::atomic<void (*)(std::size_t)> g_scheduledPumpHook {nullptr};
 std::mutex g_queueMutex;
@@ -60,6 +65,15 @@ void notifyProbeHook(GilProbePhase phase)
 {
     if (auto hook = g_probeHook.load()) {
         hook(phase);
+    }
+}
+
+void setProbeIdle(bool idle)
+{
+    std::lock_guard<std::mutex> lock(g_probeIdleMutex);
+    g_probeIdle = idle;
+    if (idle) {
+        g_probeIdleCv.notify_all();
     }
 }
 
@@ -167,11 +181,16 @@ public:
 private:
     void threadMain()
     {
+        g_probeThreadStarted.store(true, std::memory_order_release);
         while (true) {
             std::uint64_t generation = 0;
             {
                 std::unique_lock<std::mutex> lock(_mutex);
+                // Idle only after Completed (and, on success, the completion
+                // hook) has returned. The next test can install its hook then.
+                setProbeIdle(true);
                 _cv.wait(lock, [this] { return _busy || _shutdown; });
+                setProbeIdle(false);
                 if (_shutdown) {
                     break;
                 }
@@ -411,6 +430,28 @@ void GuiPythonGate::setProbeHook(void (*hook)(detail::GilProbePhase), std::chron
 {
     g_probeTimeout.store(timeout);
     g_probeHook.store(hook);
+}
+
+bool GuiPythonGate::waitForProbeIdle(void (*onWait)(), const std::chrono::milliseconds timeout)
+{
+    // The helper starts on the first admission. Nothing is in flight before that.
+    if (!g_probeThreadStarted.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    // A cancelled probe is blocked in PyGILState_Ensure until this thread drops the GIL.
+    std::unique_ptr<Base::PyGILStateRelease> releaseGil;
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        releaseGil = std::make_unique<Base::PyGILStateRelease>();
+    }
+
+    std::unique_lock<std::mutex> lock(g_probeIdleMutex);
+    if (!g_probeIdle && onWait) {
+        lock.unlock();
+        onWait();
+        lock.lock();
+    }
+    return g_probeIdleCv.wait_for(lock, timeout, [] { return g_probeIdle; });
 }
 
 void GuiPythonGate::setCompletionHook(void (*hook)(bool, bool, bool))
