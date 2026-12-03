@@ -11,6 +11,7 @@
 #include <App/DocumentObjectGroup.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
@@ -24,6 +25,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -138,6 +140,7 @@ protected:
     void SetUp() override
     {
         deletionMainThread = std::this_thread::get_id();
+        hooks.emplace();
         App::MainThreadSignalConfig::setHooks(&isDeletionMainThread, &invokeDeletionMainThread);
         App::MainThreadSignalConfig::setServiceHook(&serviceDeletionMainThread);
         App::DocumentInitFlags flags;
@@ -150,8 +153,7 @@ protected:
     {
         Gui::Selection().clearSelection();
         App::GetApplication().closeDocument(doc->getName());
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
-        App::MainThreadSignalConfig::setServiceHook(nullptr);
+        hooks.reset();
     }
 
     void checkDeletionReplay(bool openTransaction = false, bool reuseName = false,
@@ -159,6 +161,7 @@ protected:
 
     App::Document* doc = nullptr;
     RetirementProbe probe;
+    std::optional<App::Test::ScopedMainThreadSignalHooks> hooks;
 };
 }
 

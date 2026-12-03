@@ -568,6 +568,9 @@ public:
     /// Return the authoritative base file state.
     [[nodiscard]] DocumentFileState getFileChangeState() const;
 
+    /// Opaque persistent-content tokens, excluding canonical save/failure bookkeeping.
+    [[nodiscard]] std::array<std::uint64_t, 6> getPersistentFileChangeTokens() const;
+
     /// Return persistent change categories relative to the canonical savepoint.
     [[nodiscard]] DocumentFileChanges getPendingFileChanges() const;
 

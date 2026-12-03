@@ -100,6 +100,7 @@
 #include "GuiPythonGate.h"
 #include "DockWindowManager.h"
 #include "DocumentChangesWidget.h"
+#include "DocumentSetSnapshot.h"
 #include "DownloadManager.h"
 #include "FileDialog.h"
 #include "InputHintWidget.h"
@@ -1139,6 +1140,7 @@ int MainWindow::confirmSave(App::Document* doc, QWidget* parent, bool addCheckbo
 
 bool MainWindow::closeAllDocuments(bool close)
 {
+    DocumentSetSnapshot authorizedDocuments;
     auto docs = App::GetApplication().getDocuments();
     try {
         docs = App::Document::getDependentDocuments(docs, true);
@@ -1166,6 +1168,9 @@ bool MainWindow::closeAllDocuments(bool close)
     }
 
     for (auto doc : docs) {
+        if (!authorizedDocuments.matches()) {
+            return false;
+        }
         auto gdoc = Application::Instance->getDocument(doc);
         if (!gdoc) {
             continue;
@@ -1175,7 +1180,7 @@ bool MainWindow::closeAllDocuments(bool close)
         if (gdoc->isPendingLaneClose()) {
             continue;
         }
-        if (!gdoc->canClose(false)) {
+        if (!gdoc->canClose(false) || !authorizedDocuments.matches()) {
             return false;
         }
         if (gdoc->skipsSaveOnClose() || !gdoc->isModified()
@@ -1186,6 +1191,9 @@ bool MainWindow::closeAllDocuments(bool close)
         bool save = saveAll;
         if (!save && checkModify) {
             int res = confirmSave(doc, this, docs.size() > 1);
+            if (!authorizedDocuments.matches()) {
+                return false;
+            }
             switch (res) {
                 case ConfirmSaveResult::Cancel:
                     return false;
@@ -1207,15 +1215,26 @@ bool MainWindow::closeAllDocuments(bool close)
                 // saveAs() shows a dialog. An admitted lane Save As sets the
                 // application-close pending flag and must not be judged by
                 // FileName, which the lane has not written yet (N9 / B3).
-                gdoc->saveAs(Document::PendingLaneCloseKind::Application);
+                if (!doc->executionLane()) {
+                    authorizedDocuments.beginSynchronousSave(doc);
+                }
+                const bool saved = gdoc->saveAs(Document::PendingLaneCloseKind::Application);
+                authorizedDocuments.endSynchronousSave(doc);
+                if (!authorizedDocuments.matches()) {
+                    return false;
+                }
                 if (gdoc->isPendingLaneClose()) {
                     anyNewPendingSave = true;
                     continue;
                 }
-                if (!doc->isSaved()) {
+                if (!saved || !doc->isSaved()) {
                     failedSaves++;
                     continue;
                 }
+                if (gdoc->isModified()) {
+                    return false;
+                }
+                authorizedDocuments.acceptChanges(doc);
                 continue;
             }
             if (doc->executionLane()) {
@@ -1237,8 +1256,20 @@ bool MainWindow::closeAllDocuments(bool close)
                 }
             }
             else {
-                if (!gdoc->save()) {
+                authorizedDocuments.beginSynchronousSave(doc);
+                const bool saved = gdoc->save();
+                authorizedDocuments.endSynchronousSave(doc);
+                if (!authorizedDocuments.matches()) {
+                    return false;
+                }
+                if (!saved) {
                     failedSaves++;
+                }
+                else {
+                    if (gdoc->isModified()) {
+                        return false;
+                    }
+                    authorizedDocuments.acceptChanges(doc);
                 }
             }
         }
@@ -1253,6 +1284,9 @@ bool MainWindow::closeAllDocuments(bool close)
 
     // Also defer if a doc from a prior pass still has its pending-close flag
     // (its save completion callback hasn't fired yet).
+    if (!authorizedDocuments.matches()) {
+        return false;
+    }
     for (auto* doc : docs) {
         if (auto* gdoc = Application::Instance->getDocument(doc)) {
             if (gdoc->isPendingLaneClose()) {
@@ -1277,6 +1311,12 @@ bool MainWindow::closeAllDocuments(bool close)
         if (ret == QMessageBox::Cancel) {
             return false;
         }
+    }
+
+    // Both save dialogs and the aggregate failed-save dialog run callbacks.
+    // Their decisions cannot authorize added/replaced documents or later edits.
+    if (!authorizedDocuments.matches() || authorizedDocuments.hasUnapprovedChanges()) {
+        return false;
     }
 
     if (close) {

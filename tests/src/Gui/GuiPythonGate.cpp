@@ -7,12 +7,14 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 using namespace std::chrono_literals;
@@ -36,18 +38,30 @@ protected:
     void SetUp() override
     {
         tests::initApplication();
-        App::MainThreadSignalConfig::setHooks(&testIsMainThread, &testInvokeOnMain);
-        _document = App::GetApplication().newDocument("GuiPythonGate");
+        // Keep a dispatcher installed by an earlier suite. An inline hook makes
+        // every thread look like the GUI thread, so owner-lane document signals
+        // touch Qt widgets and later reuse a freed timer id.
+        if (!App::MainThreadSignalConfig::hasHooks()) {
+            _hooks.emplace();
+            App::MainThreadSignalConfig::setHooks(&testIsMainThread, &testInvokeOnMain);
+        }
+        // A previous suite may have started Gui::Application without a main
+        // window. The default view builds command menus that call
+        // MainWindow::activeWindow() and segfault when that window is absent.
+        App::DocumentInitFlags flags;
+        flags.createView = false;
+        _document = App::GetApplication().newDocument("GuiPythonGate", "testUser", flags);
         ASSERT_NE(_document, nullptr);
     }
 
     void TearDown() override
     {
         App::GetApplication().closeDocument("GuiPythonGate");
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        _hooks.reset();
     }
 
     App::Document* _document {nullptr};
+    std::optional<App::Test::ScopedMainThreadSignalHooks> _hooks;
 };
 
 // Holds the GIL on a worker thread until released. The constructor waits until

@@ -171,6 +171,24 @@ protected:
     }
 };
 
+bool drainOwnerDispatch(App::Document& document, const std::function<void()>& afterFenceQueued = {})
+{
+    // isIdle() excludes arbitrary dispatches, including a cancelled recovery
+    // job still unwinding. A FIFO fence retires those tasks and their captures
+    // before close tests application admission. Pump GUI work needed by IO.
+    auto barrier = document.executionLane()->postToOwner([] {});
+    if (afterFenceQueued) {
+        afterFenceQueued();
+    }
+    if (!processEventsUntil([&] {
+            return barrier.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+        })) {
+        return false;
+    }
+    barrier.get();
+    return true;
+}
+
 class AutoSaverRecoveryTest: public RecoveryGuiTest
 {
 protected:
@@ -211,7 +229,7 @@ protected:
         cleanupDocument();
     }
 
-    void cleanupDocument()
+    void cleanupDocument(const std::function<void()>& afterFenceQueued = {})
     {
         if (auto* current = App::GetApplication().getDocument(documentName.c_str())) {
             // A fatal assertion may leave an unpolled completion capturing
@@ -219,6 +237,7 @@ protected:
             // in the next suite, then retire the writer before closing.
             auto lane = current->executionLane()->shared_from_this();
             Gui::AutoSaver::instance()->cancelRecoveryWrite(*current);
+            EXPECT_TRUE(drainOwnerDispatch(*current, afterFenceQueued));
             EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
         }
         document = App::GetApplication().getDocument(documentName.c_str());
@@ -1478,6 +1497,60 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerDirectCloseBeforeCompletionPoll)
     verifyCloseBeforeCompletionPoll(ClosePath::Direct);
 }
 
+TEST_F(AutoSaverRecoveryTest, CancelledRecoveryRequiresOwnerDispatchDrainBeforeClose)
+{
+    using namespace std::chrono_literals;
+    auto lane = document->executionLane()->shared_from_this();
+    auto& owner = Gui::AutoSaver::instance()->recoveryWrites();
+    std::promise<void> entered;
+    auto ready = entered.get_future();
+    auto didRelease = std::make_shared<bool>(false);
+    auto releasePromise = std::make_shared<std::promise<void>>();
+    auto released = releasePromise->get_future();
+    auto task = lane->postToOwner([&entered, released = std::move(released)]() mutable {
+        entered.set_value();
+        released.wait();
+    });
+    // Shared by the cleanup callback and the scope guard. The second release
+    // must not set the promise again.
+    const auto releaseWorker = [didRelease, releasePromise] {
+        if (*didRelease) {
+            return;
+        }
+        *didRelease = true;
+        releasePromise->set_value();
+    };
+    const auto finish = qScopeGuard([&, releaseWorker] {
+        // cleanupDocument() may already have closed the document. Release the
+        // blocked worker either way, and do not use the document if it is gone.
+        releaseWorker();
+        task.wait();
+        if (!App::GetApplication().getDocument(documentName.c_str())) {
+            document = nullptr;
+            guiDocument = nullptr;
+            object = nullptr;
+        }
+    });
+    ASSERT_EQ(ready.wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(owner.schedule(*document, {}, [](bool, std::exception_ptr) {}));
+    owner.cancelDocument(*document);
+
+    // Cancellation clears recovery work, but isIdle() does not account for
+    // arbitrary owner dispatch. Closing must still be refused until it exits.
+    ASSERT_TRUE(lane->isIdle());
+    ASSERT_FALSE(document->collaborationService().closeAdmissionActive());
+    ASSERT_TRUE(App::MainThreadSignalConfig::hasHooks());
+    ASSERT_TRUE(App::MainThreadSignalConfig::isMainThread());
+    EXPECT_FALSE(App::GetApplication().closeDocument(documentName.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocument(documentName.c_str()), document);
+
+    // isIdle() is already true, so cleanup would otherwise pump once and
+    // return. Release the worker only after the FIFO fence is queued; the
+    // drain then retires the cancelled recovery task queued behind it.
+    cleanupDocument(releaseWorker);
+    EXPECT_EQ(App::GetApplication().getDocument(documentName.c_str()), nullptr);
+}
+
 TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWrite)
 {
     using namespace std::chrono_literals;
@@ -1493,8 +1566,11 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
         for (auto& task : tasks) task.wait();
         for (auto* doc : blockers) {
             auto lane = doc->executionLane()->shared_from_this();
+            EXPECT_TRUE(drainOwnerDispatch(*doc));
             EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
-            App::GetApplication().closeDocument(doc->getName());
+            const std::string name = doc->getName();
+            EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str())) << name;
+            EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr) << name;
         }
     });
     for (int i = 0; i < 2; ++i) {
@@ -1507,7 +1583,8 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
     for (auto* doc : blockers) {
         std::promise<void> entered;
         auto ready = entered.get_future();
-        tasks.push_back(doc->executionLane()->postToOwner([&entered, released] {
+        tasks.push_back(doc->executionLane()->postToOwner([entered = std::move(entered),
+                                                           released]() mutable {
             entered.set_value();
             released.wait();
         }));

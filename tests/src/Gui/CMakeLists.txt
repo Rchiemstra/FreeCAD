@@ -39,7 +39,7 @@ add_executable(Gui_tests_run
         DocumentExecutionWaitTestHelpers.cpp
         DeferredDocumentObserverDelivery.cpp
         GuiPythonGate.cpp
-        # Repeated gate/observer runs must cover hooks cleared with Gui alive.
+        MainThreadSignalHookIsolation.cpp
         DocumentObserverPython.cpp
         UpdateGuiThread.cpp
         ColorScaleOverlayTest.cpp
@@ -60,6 +60,7 @@ add_executable(Gui_tests_run
         StyleParameters/ColorShadingTest.cpp
         InputHintTest.cpp
         MainWindow.cpp
+        CloseAllDocuments.cpp
         TreeDocumentRename.cpp
         NotificationAreaReentrancy.cpp
         NotificationClipboardTest.cpp
