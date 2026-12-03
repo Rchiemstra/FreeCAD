@@ -7,6 +7,7 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
@@ -15,6 +16,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include <QApplication>
@@ -74,18 +76,29 @@ protected:
     void SetUp() override
     {
         tests::initApplication();
-        App::MainThreadSignalConfig::setHooks(&testIsMainThread, &testInvokeOnMain);
-        _document = App::GetApplication().newDocument("GuiPythonGate");
+        _previousHooks = App::Test::exchangeMainThreadSignalHooks(
+            {&testIsMainThread, &testInvokeOnMain, nullptr}
+        );
+        // Default createView opens a 3D view. After an observer suite has
+        // constructed Gui::Application in this process, that path calls
+        // MainWindow::activeWindow on a null main window.
+        App::DocumentInitFlags flags;
+        flags.createView = false;
+        _document = App::GetApplication().newDocument("GuiPythonGate", "GuiPythonGate", flags);
         ASSERT_NE(_document, nullptr);
     }
 
     void TearDown() override
     {
         App::GetApplication().closeDocument("GuiPythonGate");
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        if (_previousHooks) {
+            static_cast<void>(App::Test::exchangeMainThreadSignalHooks(*_previousHooks));
+            _previousHooks.reset();
+        }
     }
 
     App::Document* _document {nullptr};
+    std::optional<App::Test::MainThreadSignalHooks> _previousHooks;
 };
 
 // Holds the GIL on a worker thread until released. The constructor waits until

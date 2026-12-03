@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -95,25 +96,29 @@ public:
      * GIL is now held by the calling thread (*outState from PyGILState_Ensure).
      * Returns false if the probe timed out, the probe is busy, or Python is
      * not initialised.
+     *
+     * The handoff is reserved before the request is published, so a
+     * PyGILStateRelease cannot restore in the gap between waking the probe and
+     * the reservation. A timed-out request stays busy until the helper
+     * acknowledges it, and only that request's generation can be consumed.
      */
     bool tryAcquire(PyGILState_STATE* outState,
                     const std::chrono::milliseconds timeout) noexcept
     {
+        std::uint64_t myGeneration = 0;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             if (_busy || _shutdown) {
                 return false;
             }
+            Base::GilGuiHandoff::reserve();
+            ++_generation;
+            myGeneration = _generation;
+            _cancelled = false;
             _busy = true;
             _probeReady = false;
             _probeResult = false;
         }
-        _cv.notify_one();
-        notifyProbeHook(GilProbePhase::Requested);
-
-        // Hold the handoff across the probe and the GUI Ensure so another
-        // PyGILStateLocker cannot take the GIL in the gap (M6).
-        Base::GilGuiHandoff::reserve();
         struct ReleaseHandoff
         {
             ~ReleaseHandoff()
@@ -121,16 +126,24 @@ public:
                 Base::GilGuiHandoff::release();
             }
         } releaseHandoff;
+        _cv.notify_one();
+        notifyProbeHook(GilProbePhase::Requested);
 
-        bool signalled = false;
         {
             std::unique_lock<std::mutex> lock(_mutex);
-            signalled = _cv.wait_for(lock, timeout, [this] { return _probeReady; });
+            _cv.wait_for(lock, timeout, [this] { return _probeReady; });
         }
-        if (!signalled || !_probeResult) {
+        bool accepted = false;
+        {
             std::lock_guard<std::mutex> lock(_mutex);
-            _busy = false;
-            _cv.notify_one();
+            accepted = _probeReady && _probeResult && !_cancelled && _generation == myGeneration;
+            if (!accepted && _generation == myGeneration && _busy) {
+                // The helper can still be inside Ensure, or between its release
+                // and this result. Leave the slot occupied until it notices.
+                _cancelled = true;
+            }
+        }
+        if (!accepted) {
             return false;
         }
 
@@ -140,7 +153,10 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(_mutex);
-            _busy = false;
+            if (_generation == myGeneration) {
+                _busy = false;
+                _cancelled = false;
+            }
         }
         _cv.notify_one();
         return true;
@@ -150,20 +166,27 @@ private:
     void threadMain()
     {
         while (true) {
+            std::uint64_t generation = 0;
             {
                 std::unique_lock<std::mutex> lock(_mutex);
                 _cv.wait(lock, [this] { return _busy || _shutdown; });
                 if (_shutdown) {
                     break;
                 }
+                generation = _generation;
             }
 
             if (!Py_IsInitialized()) {
                 // Python already finalized; cannot acquire GIL.
-                std::lock_guard<std::mutex> lock(_mutex);
-                _probeResult = false;
-                _probeReady = true;
-                _busy = false;
+                {
+                    std::lock_guard<std::mutex> lock(_mutex);
+                    if (_generation == generation) {
+                        _probeResult = false;
+                        _probeReady = true;
+                        _busy = false;
+                        _cancelled = false;
+                    }
+                }
                 _cv.notify_one();
                 continue;
             }
@@ -172,16 +195,32 @@ private:
             PyGILState_Release(probeState);
             notifyProbeHook(GilProbePhase::Released);
 
+            bool cancelled = false;
             {
                 std::lock_guard<std::mutex> lock(_mutex);
-                _probeResult = true;
-                _probeReady = true;
+                if (_generation == generation) {
+                    cancelled = _cancelled;
+                    if (cancelled) {
+                        _probeResult = false;
+                        _probeReady = true;
+                        _busy = false;
+                        _cancelled = false;
+                    }
+                    else {
+                        _probeResult = true;
+                        _probeReady = true;
+                    }
+                }
+                else {
+                    cancelled = true;
+                }
             }
             _cv.notify_one();
             notifyProbeHook(GilProbePhase::Completed);
 
             // Wait briefly for the caller to acquire before accepting a new request.
-            {
+            // A cancelled request has already dropped _busy.
+            if (!cancelled) {
                 std::unique_lock<std::mutex> lock(_mutex);
                 _cv.wait_for(lock, std::chrono::milliseconds(50),
                              [this] { return !_busy || _shutdown; });
@@ -193,8 +232,10 @@ private:
     std::condition_variable _cv;
     bool _busy {false};
     bool _shutdown {false};
+    bool _cancelled {false};
     bool _probeReady {false};
     bool _probeResult {false};
+    std::uint64_t _generation {0};
     // Declared last so all state members are initialized before the constructor starts the thread.
     std::thread _thread;
 };
