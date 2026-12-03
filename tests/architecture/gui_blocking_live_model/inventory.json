@@ -2203,6 +2203,14 @@
       "evidence": "_cv.wait(lock, [this] { return _busy || _shutdown; });"
     },
     {
+      "path": "src/Gui/GuiPythonGate.cpp",
+      "occurrence": 1,
+      "category": "thread-waits",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "_cv.wait(lock, canAdvance);"
+    },
+    {
       "path": "src/Gui/MDIView.cpp",
       "occurrence": 1,
       "category": "live-reference-callback",
