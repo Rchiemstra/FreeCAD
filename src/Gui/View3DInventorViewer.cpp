@@ -1463,7 +1463,9 @@ View3DInventorViewer::~View3DInventorViewer()
     delete viewerEventFilter;
 
     if (_viewerPy) {
+        Base::PyGILStateLocker lock;
         static_cast<View3DInventorViewerPy*>(_viewerPy)->_viewer = nullptr;
+        Py_CLEAR(_viewerPy);
     }
 
     // In the init() function we have overridden the default SoGLRenderAction with our
