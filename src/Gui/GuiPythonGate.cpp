@@ -33,6 +33,7 @@ namespace
 
 using detail::GilProbePhase;
 std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
+std::atomic<void (*)(bool, bool, bool)> g_completionHook {nullptr};
 std::atomic<std::chrono::milliseconds> g_probeTimeout {std::chrono::milliseconds(2)};
 std::atomic<void (*)(std::size_t)> g_scheduledPumpHook {nullptr};
 std::mutex g_queueMutex;
@@ -223,9 +224,13 @@ private:
             // observes the slot becoming idle.
             if (!cancelled) {
                 std::unique_lock<std::mutex> lock(_mutex);
-                _cv.wait(lock, [this, generation] {
+                const auto canAdvance = [this, generation] {
                     return _shutdown || !_busy || _generation != generation;
-                });
+                };
+                if (auto hook = g_completionHook.load()) {
+                    hook(_busy, _generation != generation, canAdvance());
+                }
+                _cv.wait(lock, canAdvance);
             }
         }
     }
@@ -406,6 +411,11 @@ void GuiPythonGate::setProbeHook(void (*hook)(detail::GilProbePhase), std::chron
 {
     g_probeTimeout.store(timeout);
     g_probeHook.store(hook);
+}
+
+void GuiPythonGate::setCompletionHook(void (*hook)(bool, bool, bool))
+{
+    g_completionHook.store(hook);
 }
 
 void GuiPythonGate::setScheduledPumpHook(void (*hook)(std::size_t))

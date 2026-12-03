@@ -127,6 +127,7 @@ public:
 private:
     friend class GuiPythonGateTestAccess;
     static void setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout);
+    static void setCompletionHook(void (*hook)(bool, bool, bool));
     static void setScheduledPumpHook(void (*hook)(std::size_t));
 };
 

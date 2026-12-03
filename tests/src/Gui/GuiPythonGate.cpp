@@ -38,6 +38,11 @@ public:
         GuiPythonGate::setProbeHook(hook, timeout);
     }
 
+    static void setCompletionHook(void (*hook)(bool, bool, bool))
+    {
+        GuiPythonGate::setCompletionHook(hook);
+    }
+
     static void setScheduledPumpHook(void (*hook)(std::size_t))
     {
         GuiPythonGate::setScheduledPumpHook(hook);
@@ -330,6 +335,22 @@ std::condition_variable consecutiveProbeCv;
 int consecutiveRequests = 0;
 int consecutiveCompletions = 0;
 bool consecutiveProbeReleased = false;
+bool snapshotReady = false;
+bool snapshotBusy = false;
+bool snapshotNewer = false;
+bool snapshotCanAdvance = false;
+
+void onCompletionWait(bool busy, bool newer, bool canAdvance)
+{
+    std::lock_guard lock(consecutiveProbeMutex);
+    if (consecutiveRequests == 2 && consecutiveCompletions == 1) {
+        snapshotBusy = busy;
+        snapshotNewer = newer;
+        snapshotCanAdvance = canAdvance;
+        snapshotReady = true;
+        consecutiveProbeCv.notify_all();
+    }
+}
 
 void onConsecutiveProbe(GilProbePhase phase)
 {
@@ -341,6 +362,12 @@ void onConsecutiveProbe(GilProbePhase phase)
             EXPECT_TRUE(consecutiveProbeCv.wait_for(lock, 5s, [] {
                 return consecutiveCompletions == 1;
             }));
+        }
+        else if (consecutiveRequests == 2) {
+            EXPECT_TRUE(consecutiveProbeCv.wait_for(lock, 5s, [] { return snapshotReady; }));
+            EXPECT_TRUE(snapshotBusy);
+            EXPECT_TRUE(snapshotNewer);
+            EXPECT_TRUE(snapshotCanAdvance);
         }
     }
     else if (phase == GilProbePhase::Released) {
@@ -368,9 +395,14 @@ TEST_F(GuiPythonGateTest, ConsecutiveProbesRecognizeNewRequest)
         consecutiveRequests = 0;
         consecutiveCompletions = 0;
         consecutiveProbeReleased = false;
+        snapshotReady = false;
     }
-    Gui::GuiPythonGateTestAccess::setProbeHook(&onConsecutiveProbe);
-    const auto resetHook = qScopeGuard([] { Gui::GuiPythonGateTestAccess::setProbeHook(nullptr); });
+    Gui::GuiPythonGateTestAccess::setCompletionHook(&onCompletionWait);
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onConsecutiveProbe, 5s);
+    const auto resetHook = qScopeGuard([] {
+        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+        Gui::GuiPythonGateTestAccess::setCompletionHook(nullptr);
+    });
 
     using Result = Gui::GuiPythonGateAdmissionResult;
     int executed = 0;
@@ -519,7 +551,7 @@ struct CallbackDrain
 };
 
 QEventLoop* failedPumpLoop = nullptr;
-bool sawFullBatch = false;
+std::vector<std::size_t> scheduledCounts;
 
 void onScheduledPump(std::size_t processed)
 {
@@ -527,7 +559,7 @@ void onScheduledPump(std::size_t processed)
         EXPECT_EQ(processed, 0U);
         failedPumpLoop->exit(1);
     }
-    sawFullBatch |= processed == 64;
+    scheduledCounts.push_back(processed);
 }
 }  // namespace
 
@@ -549,7 +581,7 @@ TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
         ASSERT_TRUE(outcome.queued());
     }
 
-    sawFullBatch = false;
+    scheduledCounts.clear();
     Gui::GuiPythonGateTestAccess::setScheduledPumpHook(&onScheduledPump);
     const auto resetHook = qScopeGuard([] {
         failedPumpLoop = nullptr;
@@ -569,10 +601,13 @@ TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
     EXPECT_TRUE(drain->loop.isNull());
     holder.release();
 
+    Base::PyGILStateLocker gil;
     QEventLoop loop;
     drain->loop = &loop;
     QTimer::singleShot(5s, &loop, &QEventLoop::quit);
     loop.exec();
-    EXPECT_TRUE(sawFullBatch);
+    EXPECT_EQ(scheduledCounts, (std::vector<std::size_t> {0, 64, 1}));
     EXPECT_EQ(drain->ran, 65);
+    drain->loop = nullptr;
+    (void)Gui::GuiPythonGate::pumpQueuedCallbacks();
 }
