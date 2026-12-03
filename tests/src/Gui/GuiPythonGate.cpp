@@ -13,9 +13,20 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 using namespace std::chrono_literals;
+
+namespace Gui
+{
+class GuiPythonGateTestAccess
+{
+public:
+    static void setHook(void (*hook)()) { GuiPythonGate::setPostProbeHook(hook); }
+};
+}
 
 namespace
 {
@@ -162,4 +173,63 @@ TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)
     event.payloadJson = "{\"name\":\"Box\"}";
     Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
+}
+
+namespace {
+std::mutex handoffMutex;
+std::condition_variable handoffCv;
+bool workerDetached = false;
+bool restoreRequested = false;
+bool workerRestored = false;
+bool releaseWorker = false;
+
+void postProbeHook()
+{
+    std::unique_lock lock(handoffMutex);
+    restoreRequested = true;
+    handoffCv.notify_all();
+    handoffCv.wait_for(lock, 2s, [] { return workerRestored; });
+    // On the unfixed implementation, release the worker so the test cannot hang.
+    if (workerRestored) {
+        releaseWorker = true;
+        handoffCv.notify_all();
+    }
+}
+}
+
+TEST_F(GuiPythonGateTest, RestoringWorkerYieldsToGuiAfterProbe)
+{
+    workerDetached = restoreRequested = workerRestored = releaseWorker = false;
+    std::thread worker([] {
+        Base::PyGILStateLocker gil;
+        {
+            Base::PyGILStateRelease release;
+            std::unique_lock lock(handoffMutex);
+            workerDetached = true;
+            handoffCv.notify_all();
+            handoffCv.wait(lock, [] { return restoreRequested; });
+        }
+        std::unique_lock lock(handoffMutex);
+        workerRestored = true;
+        handoffCv.notify_all();
+        handoffCv.wait(lock, [] { return releaseWorker; });
+    });
+    {
+        std::unique_lock lock(handoffMutex);
+        handoffCv.wait(lock, [] { return workerDetached; });
+    }
+    Gui::GuiPythonGateTestAccess::setHook(&postProbeHook);
+    bool ran = false;
+    auto outcome = Gui::GuiPythonGate::tryAdmit(
+        Gui::GuiPythonGateCallbackKind::ModelTouching, [&] { ran = true; }, _document);
+    Gui::GuiPythonGateTestAccess::setHook(nullptr);
+    {
+        std::lock_guard lock(handoffMutex);
+        EXPECT_FALSE(workerRestored);
+        releaseWorker = true;
+        handoffCv.notify_all();
+    }
+    worker.join();
+    EXPECT_TRUE(ran);
+    EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::Executed);
 }

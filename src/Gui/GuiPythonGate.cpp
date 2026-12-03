@@ -28,6 +28,7 @@ namespace Gui
 namespace
 {
 
+std::atomic<void (*)()> g_postProbeHook {nullptr};
 std::mutex g_queueMutex;
 std::deque<GuiPythonGateCallback> g_deferredCallbacks;
 std::deque<GuiPythonObserverValueEvent> g_deferredObserverEvents;
@@ -119,6 +120,9 @@ public:
             return false;
         }
 
+        if (auto hook = g_postProbeHook.load()) {
+            hook();
+        }
         // Probe has acquired and released the GIL; call Ensure now on our thread.
         *outState = PyGILState_Ensure();
 
@@ -190,7 +194,7 @@ GilProbeService& gilProbeService()
 bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
     using namespace std::chrono_literals;
-    return gilProbeService().tryAcquire(state, 2ms);
+    return gilProbeService().tryAcquire(state, g_postProbeHook.load() ? 5s : 2ms);
 }
 
 /**
@@ -319,6 +323,11 @@ void scheduleQueuedCallbackPump()
 }
 
 }  // namespace
+
+void GuiPythonGate::setPostProbeHook(void (*hook)())
+{
+    g_postProbeHook.store(hook);
+}
 
 bool GuiPythonGate::gilAvailableForNonBlockingAcquire() noexcept
 {

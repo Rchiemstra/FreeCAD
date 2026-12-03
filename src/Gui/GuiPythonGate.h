@@ -104,6 +104,11 @@ public:
 
     static void enqueueObserverValueEvent(GuiPythonObserverValueEvent event);
 
+private:
+    friend class GuiPythonGateTestAccess;
+    static void setPostProbeHook(void (*hook)());
+
+public:
     /** Optional delivery sink for queued pointer-free observer value events. */
     static void setObserverValueEventHandler(GuiPythonObserverValueEventHandler handler);
 };
