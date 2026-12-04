@@ -206,6 +206,11 @@ def main(argv: list[str] | None = None) -> int:
             FC_LEAK_WARMUP=str(args.warmup),
             FC_LEAK_MEASURED=str(args.measured),
         )
+        # OpenCASCADE's TBB pool starts its workers on demand, up to the number
+        # of usable CPUs. On a loaded machine the last one can start after the
+        # warmup and look like a leaked thread. With two CPUs the pool has one
+        # worker, which the first boolean operation starts.
+        os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[:2])
         proc = subprocess.run(
             [str(exe), "-c", f"exec(open({str(driver)!r}).read())"],
             env=env,
