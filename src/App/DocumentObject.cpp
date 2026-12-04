@@ -23,6 +23,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <atomic>
 #include <stack>
 #include <memory>
 #include <map>
@@ -73,6 +74,26 @@ std::mutex& Internal::recomputeBacklinkMutex() noexcept
 {
     static auto* mutex = new std::mutex;
     return *mutex;
+}
+
+std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
+{
+    static std::atomic<Internal::InListExAdjacencyTestHook> hook {nullptr};
+    return hook;
+}
+
+std::atomic<Internal::InListExPropAdjacencyTestHook>&
+Internal::inListExPropAdjacencyTestHook() noexcept
+{
+    static std::atomic<Internal::InListExPropAdjacencyTestHook> hook {nullptr};
+    return hook;
+}
+
+std::atomic<Internal::DocumentObjectPointerTestHook>&
+Internal::documentObjectGetDocumentTestHook() noexcept
+{
+    static std::atomic<Internal::DocumentObjectPointerTestHook> hook {nullptr};
+    return hook;
 }
 
 DocumentObject::DocumentObject()
@@ -709,6 +730,9 @@ void DocumentObject::getInListEx(std::set<App::DocumentObject*>& inSet,
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     const auto& links = _recomputeBacklinkTarget->inList;
+    if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook(*this);
+    }
     if (!recursive) {
         inSet.insert(links.begin(), links.end());
         if (inList) {
@@ -751,6 +775,10 @@ void DocumentObject::getInListExProp(
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     const auto& links = _recomputeBacklinkTarget->inListProp;
+    if (const auto hook =
+            Internal::inListExPropAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook();
+    }
     if (!recursive) {
         inSet.insert(links.begin(), links.end());
         return;
@@ -966,6 +994,11 @@ void DocumentObject::onLostLinkToObject(DocumentObject*)
 
 App::Document* DocumentObject::getDocument() const
 {
+    // Lets a test prove planning did not dereference a removed dependent.
+    if (const auto hook =
+            Internal::documentObjectGetDocumentTestHook().load(std::memory_order_acquire)) {
+        hook(this);
+    }
     return _pDoc;
 }
 

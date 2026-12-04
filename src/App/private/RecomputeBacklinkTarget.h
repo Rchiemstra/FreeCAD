@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -9,6 +10,7 @@
 
 #include <App/CollaborationRegistry.h>
 #include <App/DepEdge.h>
+#include <FCGlobal.h>
 
 namespace App
 {
@@ -47,6 +49,16 @@ struct RecomputeBacklinkTarget
 // Protects the backlink vectors, their parallel tokens, the binding, and
 // `attached`. Never dereference a document or run observers while holding this
 // mutex.
-std::mutex& recomputeBacklinkMutex() noexcept;
+AppExport std::mutex& recomputeBacklinkMutex() noexcept;
+
+// Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
+// first adjacency read, so a writer can observe that it is excluded.
+using InListExAdjacencyTestHook = void (*)(const DocumentObject&);
+using InListExPropAdjacencyTestHook = void (*)();
+using DocumentObjectPointerTestHook = void (*)(const DocumentObject*);
+
+AppExport std::atomic<InListExAdjacencyTestHook>& inListExAdjacencyTestHook() noexcept;
+AppExport std::atomic<InListExPropAdjacencyTestHook>& inListExPropAdjacencyTestHook() noexcept;
+AppExport std::atomic<DocumentObjectPointerTestHook>& documentObjectGetDocumentTestHook() noexcept;
 
 }  // namespace App::Internal

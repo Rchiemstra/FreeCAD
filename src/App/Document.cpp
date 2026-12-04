@@ -8500,10 +8500,8 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
     std::map<DocumentObject*, std::pair<int, int>> countMap;
 
     for (auto objectIt : objects) {
-        // we need inlist with unique entries
-        auto in = objectIt->getInList();
-        std::sort(in.begin(), in.end());
-        in.erase(std::unique(in.begin(), in.end()), in.end());
+        // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
+        const auto in = objectIt->getInListEx(false);
 
         // we need outlist with unique entries
         auto out = objectIt->getOutList();
@@ -8569,10 +8567,8 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
             degOut.push_front(degOutIt->first);
             degOutIt->second.second = degOutIt->second.second - 1;
 
-            // we need inlist with unique entries
-            auto in = degOutIt->first->getInList();
-            std::sort(in.begin(), in.end());
-            in.erase(std::unique(in.begin(), in.end()), in.end());
+            // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
+            const auto in = degOutIt->first->getInListEx(false);
 
             for (auto inListIt : in) {
                 auto inListMapIt = countMap.find(inListIt);
@@ -8611,10 +8607,8 @@ DocumentP::topologicalSort(const std::vector<DocumentObject*>& objects) const
         if (!objectIt->isAttachedToDocument()) {
             continue;
         }
-        // we need inlist with unique entries
-        auto in = objectIt->getInList();
-        std::sort(in.begin(), in.end());
-        in.erase(std::unique(in.begin(), in.end()), in.end());
+        // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
+        const auto in = objectIt->getInListEx(false);
 
         countMap[objectIt] = in.size();
     }
