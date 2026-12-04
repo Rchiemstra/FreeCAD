@@ -93,7 +93,11 @@ class DiffCoverageBranchTests(unittest.TestCase):
             "include missing.ninja\n"
         )
         self.assertIn("out.o", edges)
-        self.assertEqual(edges["out.o"].explicit[0], "in.cpp")
+        self.assertEqual(edges["out.o"].explicit, ["in.cpp"])
+        self.assertEqual(edges["out.o"].implicit, ["implicit"])
+        self.assertEqual(edges["bare.o"].implicit, ["onlyimplicit"])
+        self.assertEqual(edges["both.o"].explicit, ["both.cpp", "in2"])
+        self.assertEqual(edges["both.o"].implicit, [])
         self.assertEqual(rules["CXX"], "g++ -c -o $out $in")
         argv = gate.compile_with_coverage(
             "g++ --coverage -fprofile-update=atomic -c file.cpp -o out.o",
@@ -179,10 +183,16 @@ class DiffCoverageBranchTests(unittest.TestCase):
             ])
             self.assertEqual(len(names), 2)
             (build / "tests" / "Gui_tests_run").write_text("x", encoding="utf-8")
+            (build / "tests" / "AppSecond_tests_run").write_text("x", encoding="utf-8")
             edges = {
                 "app": gate.NinjaEdge("tests/App_tests_run", "LINK", ["src/App/Widget.cpp.o"], {}),
                 "gui": gate.NinjaEdge(
                     "tests/Gui_tests_run", "LINK", ["src/Gui/Main.cpp.o", "lib/libFreeCADApp.so"], {},
+                ),
+                # CMake lists the linked libraries as implicit inputs.
+                "second": gate.NinjaEdge(
+                    "tests/AppSecond_tests_run", "LINK", ["tests/Second.cpp.o"], {},
+                    ["lib/libFreeCADApp.so", "/usr/lib/libz.so"],
                 ),
                 "other": gate.NinjaEdge("tests/Other_tests_run", "LINK", ["src/Other/Main.cpp.o"], {}),
             }
@@ -194,7 +204,7 @@ class DiffCoverageBranchTests(unittest.TestCase):
             )
             self.assertEqual(
                 {path.name for path in relevant},
-                {"App_tests_run", "Gui_tests_run"},
+                {"App_tests_run", "Gui_tests_run", "AppSecond_tests_run"},
             )
         with self.assertRaises(RuntimeError):
             gate.require_cpp_execution([], 0)

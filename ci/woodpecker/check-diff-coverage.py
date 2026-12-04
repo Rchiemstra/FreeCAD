@@ -641,6 +641,8 @@ class NinjaEdge:
     rule: str
     explicit: list[str]
     variables: dict[str, str]
+    # Inputs after a single "|": CMake lists the libraries of a program there.
+    implicit: list[str] = field(default_factory=list)
 
 
 def _logical_lines(text: str) -> list[str]:
@@ -716,13 +718,9 @@ def parse_ninja(text: str) -> tuple[dict[str, str], dict[str, NinjaEdge]]:
             outputs, _, rest = header.partition(":")
             rest = rest.strip()
             rule, _, inputs = rest.partition(" ")
-            explicit = inputs
-            if "||" in explicit:
-                explicit = explicit.split("||", 1)[0]
-            if "|" in explicit:
-                explicit = explicit.split("|", 1)[0]
+            explicit, _, implicit = inputs.partition("||")[0].partition("|")
             output = outputs.split()[0]
-            current_edge = NinjaEdge(output, rule, explicit.split(), {})
+            current_edge = NinjaEdge(output, rule, explicit.split(), {}, implicit.split())
             edges[output] = current_edge
             continue
         if line.startswith(" ") and current_rule and "=" in line:
@@ -1146,7 +1144,7 @@ def relevant_test_binaries(
     for edge in edges.values():
         if not Path(edge.output).name.endswith("_tests_run"):
             continue
-        inputs = edge.explicit
+        inputs = edge.explicit + edge.implicit
         if not (set(inputs) & objects or any(Path(item).name in linked_names for item in inputs)):
             continue
         path = build_dir / edge.output
