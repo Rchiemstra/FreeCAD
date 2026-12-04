@@ -1686,6 +1686,7 @@ void PropertyString::setValue(const char* newValue)
         return;
     }
 
+    PropertyLinkBase::LabelReferenceRename rename;
     std::vector<PropertyLinkBase::LabelReferenceUpdate> propChanges;
     std::string newValueStr = newValue;
     auto obj = freecad_cast<DocumentObject*>(getContainer());
@@ -1699,7 +1700,7 @@ void PropertyString::setValue(const char* newValue)
     });
 
     if (obj && this == &obj->Label) {
-        propChanges = obj->onProposedLabelChange(newValueStr);
+        propChanges = obj->onProposedLabelChange(newValueStr, rename);
         if (_cValue == newValueStr) {
             // OnProposedLabelChange has changed the new value to what the current value is
             return;
@@ -1722,7 +1723,11 @@ void PropertyString::setValue(const char* newValue)
         Internal::PreparedLabelReferenceUpdates::activate(*obj->getDocument());
     }
     aboutToSetValue();
-    _cValue = newValueStr;
+    const bool unregisterOldLabel = rename.active();
+    rename.commit(_cValue, newValueStr);
+    if (unregisterOldLabel) {
+        obj->getDocument()->unregisterLabel(newValueStr);
+    }
     hasSetValue();
 
     for (auto& change : propChanges) {

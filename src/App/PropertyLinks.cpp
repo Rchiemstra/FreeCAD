@@ -82,8 +82,7 @@ struct ReferenceRegistration
 {
     ReferenceOwner owner;
     std::uint64_t generation;
-    // Only set for label paths whose first lookup stays within a plain group.
-    DocumentInstanceId labelDocument = 0;
+    std::set<DocumentInstanceId> labelDocuments {};
 };
 
 using ReferenceBucket = std::map<PropertyLinkBase*, ReferenceRegistration>;
@@ -111,17 +110,70 @@ struct ElementReferenceBucket
 // excludes their owner work. Direct dynamic-property removal takes the same
 // admission. Recheck the generation and owner's property table before use:
 // a retired property may still be in the cleaner queue or reuse an address.
-// ReferenceUse also rejects reentrant removal of the active property, including
-// the parent of an unnamed XLink child, during each callback.
+// ReferenceUse excludes reentrant root removal and XLink child replacement
+// while a callback uses the child and its subname and shadow storage. The same
+// mutex tracks old-label registrations and XLink writes across a rename snapshot.
+// Only the label string swap is done under the mutex, between model callbacks.
 static std::mutex linkReferenceMutex;
 static std::uint64_t linkReferenceGeneration = 0;
 static std::unordered_map<std::string, ReferenceBucket> _LabelMap;
 static std::unordered_map<DocumentObject*, ElementReferenceBucket> _ElementRefMap;
+static std::vector<PropertyLinkBase::LabelReferenceRename*> activeLabelRenames;
+static std::vector<const PropertyLinkBase::LabelReferenceDocuments*> activeXLinkLabelWrites;
 
 static DocumentInstanceId referenceDocumentId(const Document* document)
 {
     const auto* lane = document ? document->executionLane() : nullptr;
     return lane ? lane->identity().documentInstanceId : 0;
+}
+
+bool PropertyLinkBase::LabelReferenceRename::matches(
+    const std::string& name,
+    const std::set<DocumentInstanceId>& documents
+) const
+{
+    return name == label && (documents.contains(0) || documents.contains(document));
+}
+
+void PropertyLinkBase::LabelReferenceRename::begin(const DocumentObject& object)
+{
+    label = object.Label.getStrValue();
+    const auto id = referenceDocumentId(object.getDocument());
+    if (!id) {
+        return;
+    }
+    std::lock_guard lock(linkReferenceMutex);
+    document = id;
+    for (const auto* write : activeXLinkLabelWrites) {
+        if (const auto found = write->find(label);
+            found != write->end() && matches(found->first, found->second)) {
+            throw DocumentWouldBlock("cannot rename a label while an XLink subname is changing");
+        }
+    }
+    activeLabelRenames.push_back(this);
+}
+
+PropertyLinkBase::LabelReferenceRename::~LabelReferenceRename()
+{
+    if (active()) {
+        std::lock_guard lock(linkReferenceMutex);
+        std::erase(activeLabelRenames, this);
+    }
+}
+
+void PropertyLinkBase::LabelReferenceRename::commit(std::string& value, std::string& proposed)
+{
+    if (!active()) {
+        value.swap(proposed);
+        return;
+    }
+    std::lock_guard lock(linkReferenceMutex);
+    if (invalidated) {
+        throw DocumentWouldBlock("cannot rename a label while a new reference is being registered");
+    }
+    value.swap(proposed);
+    std::erase(activeLabelRenames, this);
+    document = 0;
 }
 
 static std::shared_ptr<Document> accessReferenceDocument(DocumentInstanceId id)
@@ -174,8 +226,9 @@ namespace
 class ReferenceUse
 {
 public:
-    ReferenceUse(const Property* root, const DocumentObject* target)
-        : root(root)
+    ReferenceUse(const Property* property, const Property* root, const DocumentObject* target)
+        : property(property)
+        , root(root)
         , target(target)
     {
         active = this;
@@ -197,8 +250,36 @@ public:
         return false;
     }
 
+    static void ensureChildrenCanChange(const Property* parent)
+    {
+        if (any([&](const ReferenceUse& use) {
+                return use.root == parent && use.property != parent;
+            })) {
+            throw DocumentWouldBlock("cannot replace an XLink child during a link reference callback");
+        }
+    }
+
+    static void ensureValueCanChange(const Property* property)
+    {
+        if (any([&](const ReferenceUse& use) { return use.property == property && use.notifying; })) {
+            throw DocumentWouldBlock("cannot change an XLink during its link reference notification");
+        }
+    }
+
+    static ReferenceUse* forChild(const PropertyXLink& child)
+    {
+        for (auto* use = active; use; use = use->previous) {
+            if (use->property == &child && use->root != &child) {
+                return use;
+            }
+        }
+        return nullptr;
+    }
+
+    const Property* property;
     const Property* root;
     const DocumentObject* target;
+    bool notifying = false;
 
 private:
     ReferenceUse* previous = active;
@@ -348,62 +429,151 @@ void PropertyLinkBase::getLabelReferences(std::vector<std::string>& subs, const 
     }
 }
 
-void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels, bool reset)
+void PropertyLinkBase::addLabelReferenceDocument(
+    LabelReferenceDocuments& labels,
+    const std::string& label,
+    const Document* document
+)
 {
-    registerLabelReferences(std::move(labels), reset, 0);
+    labels[label].insert(referenceDocumentId(document));
 }
 
-void PropertyLinkBase::registerLabelReferences(
-    std::vector<std::string>&& labels,
-    bool reset,
-    DocumentInstanceId labelDocument
+static void collectSubnameLabels(
+    PropertyLinkBase::LabelReferenceDocuments& labels,
+    const DocumentObject* head,
+    const std::string& sub
 )
+{
+    std::vector<std::string> names;
+    PropertyLinkBase::getLabelReferences(names, sub.c_str());
+    const bool localFirst = head && sub.starts_with('$') && !names.empty()
+        && head->getTypeId() == DocumentObjectGroup::getClassTypeId();
+    for (const auto& name : names) {
+        // A plain group's first lookup is local. Deeper paths may traverse links.
+        PropertyLinkBase::addLabelReferenceDocument(
+            labels,
+            name,
+            localFirst && &name == &names.front() ? head->getDocument() : nullptr
+        );
+    }
+}
+
+// A setter may signal or resolve elements before registering the new subnames.
+// Track the write from entry so a rename cannot commit in that interval.
+class XLinkLabelWrite
+{
+public:
+    XLinkLabelWrite(const DocumentObject* head, const std::vector<std::string>& subs)
+    {
+        for (const auto& sub : subs) {
+            collectSubnameLabels(labels, head, sub);
+        }
+        if (labels.empty()) {
+            return;
+        }
+        std::lock_guard lock(linkReferenceMutex);
+        activeXLinkLabelWrites.push_back(&labels);
+        for (auto* rename : activeLabelRenames) {
+            for (const auto& [label, documents] : labels) {
+                if (rename->matches(label, documents)) {
+                    rename->invalidate();
+                    break;
+                }
+            }
+        }
+    }
+
+    ~XLinkLabelWrite()
+    {
+        if (!labels.empty()) {
+            std::lock_guard lock(linkReferenceMutex);
+            std::erase(activeXLinkLabelWrites, &labels);
+        }
+    }
+
+    XLinkLabelWrite(const XLinkLabelWrite&) = delete;
+    XLinkLabelWrite& operator=(const XLinkLabelWrite&) = delete;
+
+private:
+    PropertyLinkBase::LabelReferenceDocuments labels;
+};
+
+void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels, bool reset)
+{
+    LabelReferenceDocuments documents;
+    for (auto& label : labels) {
+        documents[std::move(label)].insert(0);
+    }
+    registerLabelReferenceDocuments(std::move(documents), reset);
+}
+
+void PropertyLinkBase::registerLabelReferenceDocuments(LabelReferenceDocuments labels, bool reset)
 {
     const auto owner = labels.empty() ? ReferenceOwner {} : referenceOwner(this);
     std::lock_guard lock(linkReferenceMutex);
     if (reset) {
         unregisterLabelReferencesLocked();
     }
-    for (auto& label : labels) {
-        auto& bucket = _LabelMap[*_LabelRefs.insert(std::move(label)).first];
+    for (auto& [label, documents] : labels) {
+        auto& bucket = _LabelMap[*_LabelRefs.insert(label).first];
         const auto existing = bucket.find(this);
+        if (existing == bucket.end()
+            || !std::includes(
+                existing->second.labelDocuments.begin(),
+                existing->second.labelDocuments.end(),
+                documents.begin(),
+                documents.end()
+            )) {
+            for (auto* rename : activeLabelRenames) {
+                if (rename->matches(label, documents)) {
+                    rename->invalidate();
+                }
+            }
+        }
         if (existing == bucket.end()) {
             bucket.emplace(
                 this,
-                ReferenceRegistration {owner, ++linkReferenceGeneration, labelDocument}
+                ReferenceRegistration {owner, ++linkReferenceGeneration, std::move(documents)}
             );
         }
-        else if (existing->second.labelDocument != labelDocument) {
-            existing->second.labelDocument = 0;
-            existing->second.generation = ++linkReferenceGeneration;
+        else {
+            auto& current = existing->second.labelDocuments;
+            const auto size = current.size();
+            current.merge(documents);
+            if (size != current.size()) {
+                existing->second.generation = ++linkReferenceGeneration;
+            }
         }
     }
 }
 
 void PropertyLinkBase::checkLabelReferences(const std::vector<std::string>& subs, bool reset)
 {
-    std::vector<std::string> labels;
-    bool directGroupLabels = reset;
-    for (const auto& sub : subs) {
-        const auto first = labels.size();
-        getLabelReferences(labels, sub.c_str());
-        if (labels.size() != first && (sub.front() != '$' || labels.size() != first + 1)) {
-            directGroupLabels = false;
+    if (std::none_of(subs.begin(), subs.end(), [](const auto& sub) {
+            return sub.find('$') != std::string::npos;
+        })) {
+        if (reset) {
+            unregisterLabelReferences();
         }
+        return;
     }
 
-    DocumentInstanceId labelDocument = 0;
-    if (directGroupLabels && !labels.empty()) {
-        std::vector<DocumentObject*> objects;
-        getLinks(objects, true);
-        // A plain group's Group property only accepts local objects. Deeper
-        // paths and other heads may traverse links to other documents.
-        if (objects.size() == 1
-            && objects.front()->getTypeId() == DocumentObjectGroup::getClassTypeId()) {
-            labelDocument = referenceDocumentId(objects.front()->getDocument());
+    LabelReferenceDocuments labels;
+    if (const auto* list = freecad_cast<PropertyLinkSubList*>(this)) {
+        const auto& objects = list->getValues();
+        for (std::size_t i = 0; i < subs.size(); ++i) {
+            collectSubnameLabels(labels, i < objects.size() ? objects[i] : nullptr, subs[i]);
         }
     }
-    registerLabelReferences(std::move(labels), reset, labelDocument);
+    else {
+        std::vector<DocumentObject*> objects;
+        getLinks(objects, true);
+        const auto* head = objects.size() == 1 ? objects.front() : nullptr;
+        for (const auto& sub : subs) {
+            collectSubnameLabels(labels, head, sub);
+        }
+    }
+    registerLabelReferenceDocuments(std::move(labels), reset);
 }
 
 std::string PropertyLinkBase::updateLabelReference(const App::DocumentObject* parent,
@@ -461,7 +631,8 @@ std::vector<PropertyLinkBase::LabelReferenceUpdate> PropertyLinkBase::updateLabe
     const auto sourceInstance = obj->Label.getID();
     const std::string ref = "$" + label + '.';
     for (const auto& [property, registration] : properties) {
-        if (registration.labelDocument && registration.labelDocument != sourceId) {
+        if (!registration.labelDocuments.contains(0)
+            && !registration.labelDocuments.contains(sourceId)) {
             continue;
         }
         const auto owner = registration.owner.document == sourceId
@@ -491,7 +662,7 @@ std::vector<PropertyLinkBase::LabelReferenceUpdate> PropertyLinkBase::updateLabe
                              root = registration.owner.root,
                              obj](const std::function<void(Property&)>& use) {
             if (auto* live = resolve()) {
-                ReferenceUse lifetime(root, obj);
+                ReferenceUse lifetime(live, root, obj);
                 use(*live);
                 return true;
             }
@@ -584,7 +755,7 @@ static void visitElementReference(
     auto* currentTarget = target->getObjectByID(identity.objectId);
     if (currentTarget && currentTarget == feature && currentTarget->Label.getID() == identity.instance
         && referenceOwnerContains(*owner, registration.owner)) {
-        ReferenceUse lifetime(registration.owner.root, currentTarget);
+        ReferenceUse lifetime(property, registration.owner.root, currentTarget);
         visitor(*property, *currentTarget);
     }
 }
@@ -4371,6 +4542,7 @@ void PropertyXLink::unlink()
 
 void PropertyXLink::detach()
 {
+    ReferenceUse::ensureValueCanChange(this);
     if (docInfo && _pcLink) {
         aboutToSetValue();
         resetLinkNoNotify();
@@ -4381,7 +4553,12 @@ void PropertyXLink::detach()
 
 void PropertyXLink::aboutToSetValue()
 {
-    if (parentProp) {
+    ReferenceUse::ensureValueCanChange(this);
+    if (auto* use = ReferenceUse::forChild(*this)) {
+        Base::FlagToggler<bool> notifying(use->notifying);
+        parentProp->aboutToSetChildValue(*this);
+    }
+    else if (parentProp) {
         parentProp->aboutToSetChildValue(*this);
     }
     else {
@@ -4410,6 +4587,7 @@ void PropertyXLink::setSubName(const char* subname)
 
 void PropertyXLink::setSubValues(std::vector<std::string>&& subs, std::vector<ShadowSub>&& shadows)
 {
+    XLinkLabelWrite labelWrite(_pcLink, subs);
     aboutToSetValue();
     setSubValuesNoNotify(std::move(subs), std::move(shadows));
     hasSetValue();
@@ -4418,6 +4596,7 @@ void PropertyXLink::setSubValues(std::vector<std::string>&& subs, std::vector<Sh
 void PropertyXLink::setSubValuesNoNotify(std::vector<std::string>&& subs,
                                          std::vector<ShadowSub>&& shadows)
 {
+    ReferenceUse::ensureValueCanChange(this);
     _SubList = std::move(subs);
     _ShadowSubList.clear();
     if (shadows.size() == _SubList.size()) {
@@ -4446,6 +4625,7 @@ void PropertyXLink::setValue(App::DocumentObject* lValue, const char* subname)
 
 void PropertyXLink::restoreLink(App::DocumentObject* lValue)
 {
+    ReferenceUse::ensureValueCanChange(this);
     assert(!_pcLink && lValue && docInfo);
 
     auto owner = freecad_cast<DocumentObject*>(getContainer());
@@ -4495,6 +4675,7 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
         throw Base::ValueError("self linking");
     }
 
+    XLinkLabelWrite labelWrite(lValue, subs);
     aboutToSetValue();
 
     DocInfoPtr info;
@@ -4551,6 +4732,7 @@ void PropertyXLink::setValue(std::string&& filename,
                              std::vector<std::string>&& subs,
                              std::vector<ShadowSub>&& shadows)
 {
+    ReferenceUse::ensureValueCanChange(this);
     if (name.empty()) {
         setValue(nullptr, std::move(subs), std::move(shadows));
         return;
@@ -4560,6 +4742,7 @@ void PropertyXLink::setValue(std::string&& filename,
         throw Base::RuntimeError("invalid container");
     }
 
+    XLinkLabelWrite labelWrite(nullptr, subs);
     DocumentObject* pObject = nullptr;
     DocInfoPtr info;
     if (!filename.empty()) {
@@ -4651,6 +4834,7 @@ void PropertyXLink::breakLink(App::DocumentObject* obj, bool clear)
 
 bool PropertyXLink::upgrade(Base::XMLReader& reader, const char* typeName)
 {
+    ReferenceUse::ensureValueCanChange(this);
     if (typeName == App::PropertyLinkGlobal::getClassTypeId().getName()
         || typeName == App::PropertyLink::getClassTypeId().getName()
         || typeName == App::PropertyLinkChild::getClassTypeId().getName()) {
@@ -4715,6 +4899,7 @@ int PropertyXLink::checkRestore(std::string* msg) const
 
 void PropertyXLink::afterRestore()
 {
+    ReferenceUse::ensureValueCanChange(this);
     assert(_SubList.size() == _ShadowSubList.size());
     if (!testFlag(LinkRestoreLabel) || !_pcLink || !_pcLink->isAttachedToDocument()) {
         return;
@@ -4728,6 +4913,7 @@ void PropertyXLink::afterRestore()
 
 void PropertyXLink::onContainerRestored()
 {
+    ReferenceUse::ensureValueCanChange(this);
     if (!_pcLink || !_pcLink->isAttachedToDocument()) {
         return;
     }
@@ -4738,6 +4924,7 @@ void PropertyXLink::onContainerRestored()
 
 void PropertyXLink::updateElementReference(DocumentObject* feature, bool reverse, bool notify)
 {
+    ReferenceUse::ensureValueCanChange(this);
     if (!updateLinkReference(this,
                              feature,
                              reverse,
@@ -4881,6 +5068,7 @@ void PropertyXLink::Save(Base::Writer& writer) const
 
 void PropertyXLink::Restore(Base::XMLReader& reader)
 {
+    ReferenceUse::ensureValueCanChange(this);
     // read my element
     reader.readElement("XLink");
     std::string stampAttr, file;
@@ -5586,6 +5774,7 @@ void PropertyXLinkSubList::setValues(
 void PropertyXLinkSubList::setValues(
     std::map<App::DocumentObject*, std::vector<std::string>>&& values)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     for (auto& v : values) {
         if (!v.first) {
             FC_THROWM(Base::ValueError, "invalid document object");
@@ -5624,6 +5813,7 @@ void PropertyXLinkSubList::addValue(App::DocumentObject* obj,
                                     std::vector<std::string>&& subs,
                                     bool reset)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (!obj) {
         FC_THROWM(Base::ValueError, "invalid document object");
     }
@@ -5704,6 +5894,7 @@ void PropertyXLinkSubList::addLink(const PropertyXLinkSub& link)
 
 void PropertyXLinkSubList::removeIndices(int start, int count)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (start < 0 || count < 0 || start + count > getSize()) {
         throw Base::RuntimeError("index out of bound");
     }
@@ -5730,6 +5921,7 @@ void PropertyXLinkSubList::setValue(DocumentObject* lValue, const std::vector<st
 
 void PropertyXLinkSubList::setValues(const std::vector<DocumentObject*>& values)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     for (auto* value : values) {
         validateXLinkSubListEndpoint(*this, value);
     }
@@ -5746,6 +5938,7 @@ void PropertyXLinkSubList::set1Value(int idx,
                                      DocumentObject* value,
                                      const std::vector<std::string>& SubList)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (idx < -1 || idx > getSize()) {
         throw Base::RuntimeError("index out of bound");
     }
@@ -5820,6 +6013,7 @@ DocumentObject* PropertyXLinkSubList::getValue() const
 
 int PropertyXLinkSubList::removeValue(App::DocumentObject* lValue)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     atomic_change guard(*this, false);
     int ret = 0;
     for (auto it = _Links.begin(); it != _Links.end();) {
@@ -5897,6 +6091,7 @@ void PropertyXLinkSubList::setPyObject(PyObject* value)
 
 void PropertyXLinkSubList::afterRestore()
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     for (auto& l : _Links) {
         l.afterRestore();
     }
@@ -5904,6 +6099,7 @@ void PropertyXLinkSubList::afterRestore()
 
 void PropertyXLinkSubList::onContainerRestored()
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     for (auto& l : _Links) {
         l.onContainerRestored();
     }
@@ -5913,6 +6109,7 @@ void PropertyXLinkSubList::updateElementReference(DocumentObject* feature,
                                                   bool reverse,
                                                   bool notify)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     for (auto& l : _Links) {
         l.updateElementReference(feature, reverse, notify);
     }
@@ -5945,6 +6142,7 @@ void PropertyXLinkSubList::Save(Base::Writer& writer) const
 
 void PropertyXLinkSubList::Restore(Base::XMLReader& reader)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     reader.readElement("XLinkSubList");
     setFlag(LinkAllowPartial,
             reader.hasAttribute("partial") && reader.getAttribute<bool>("partial"));
@@ -6104,6 +6302,7 @@ Property* PropertyXLinkSubList::Copy() const
 
 void PropertyXLinkSubList::Paste(const Property& from)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (!from.isDerivedFrom<PropertyXLinkSubList>()) {
         throw Base::TypeError("Incompatible property to paste to");
     }
@@ -6275,6 +6474,7 @@ void PropertyXLinkSubList::getLinksTo(std::vector<App::ObjectIdentifier>& identi
 
 void PropertyXLinkSubList::breakLink(App::DocumentObject* obj, bool clear)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (clear && getContainer() == obj) {
         setValue(nullptr);
         return;
@@ -6293,6 +6493,7 @@ void PropertyXLinkSubList::breakLink(App::DocumentObject* obj, bool clear)
 
 bool PropertyXLinkSubList::adjustLink(const std::set<App::DocumentObject*>& inList)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (_pcScope == LinkScope::Hidden) {
         return false;
     }
@@ -6340,6 +6541,7 @@ int PropertyXLinkSubList::checkRestore(std::string* msg) const
 
 bool PropertyXLinkSubList::upgrade(Base::XMLReader& reader, const char* typeName)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (typeName == PropertyLinkListGlobal::getClassTypeId().getName()
         || typeName == PropertyLinkList::getClassTypeId().getName()
         || typeName == PropertyLinkListChild::getClassTypeId().getName()) {
@@ -6472,6 +6674,7 @@ PropertyXLinkContainer::~PropertyXLinkContainer() = default;
 
 void PropertyXLinkContainer::afterRestore()
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     _DocMap.clear();
     if (!_XLinkRestores) {
         return;
@@ -6500,6 +6703,7 @@ void PropertyXLinkContainer::afterRestore()
 
 void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     if (!obj || !obj->isAttachedToDocument()) {
         return;
     }
@@ -6650,6 +6854,7 @@ void PropertyXLinkContainer::Save(Base::Writer& writer) const
 
 void PropertyXLinkContainer::Restore(Base::XMLReader& reader)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     reader.readElement("XLinks");
     auto count = reader.getAttribute<unsigned long>("count");
     _XLinkRestores = std::make_unique<std::vector<RestoreInfo>>(count);
@@ -6812,6 +7017,7 @@ void PropertyXLinkContainer::updateDepsProp(
 void PropertyXLinkContainer::updateDeps(std::map<DocumentObject*, bool>&& newDeps,
                                         std::map<std::pair<std::string, DocumentObject*>, bool>* propDeps)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     // We want dependencies in terms of the to- and fromProperty if true.
     // Otherwise we only want the dependencies in terms of HEAD.
     bool fineGrainedProps = propDeps != nullptr;
@@ -6898,6 +7104,7 @@ void PropertyXLinkContainer::updateDeps(std::map<DocumentObject*, bool>&& newDep
 
 void PropertyXLinkContainer::clearDeps()
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     auto owner = dynamic_cast<App::DocumentObject*>(getContainer());
     if (!owner || !owner->isAttachedToDocument()) {
         return;

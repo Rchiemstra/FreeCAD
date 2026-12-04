@@ -4,6 +4,8 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCommandHandle.h>
+#include <App/DocumentObjectGroup.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObserver.h>
 #include <App/DocumentWouldBlock.h>
@@ -16,6 +18,7 @@
 
 #include <chrono>
 #include <future>
+#include <utility>
 
 class FeatureCompoundTest: public ::testing::Test, public PartTestHelpers::PartTestHelperClass
 {
@@ -208,4 +211,136 @@ TEST_F(FeatureCompoundTest, shapeChangeWithBusyExternalReferenceCanBeRetried)
     EXPECT_TRUE(
         target->Shape.getShape().getSubTopoShape(restoredNames.front().c_str()).getShape().IsSame(originalFace)
     );
+}
+
+TEST_F(FeatureCompoundTest, XLinkRemapProtectsActiveChild)
+{
+    auto* target = _doc->addObject<Part::Feature>();
+    auto* holder = _doc->addObject<Part::Feature>();
+    _doc->recompute();
+    const auto first = _boxes[0]->Shape.getShape();
+    const auto second = _boxes[1]->Shape.getShape();
+    target->Shape.setValue(Part::TopoShape().makeElementCompound({first, second}));
+    auto* list = static_cast<App::PropertyXLinkSubList*>(
+        holder->addDynamicProperty("App::PropertyXLinkSubList", "FaceLinks")
+    );
+    ASSERT_NE(list, nullptr);
+    list->addValue(target, {"Face1"});
+    ASSERT_EQ(App::PropertyLinkBase::getElementReferences(target).size(), 1U);
+    const auto originalFace = target->Shape.getShape().getSubTopoShape("Face1").getShape();
+
+    bool attempted = false;
+    fastsignals::scoped_connection beforeChange = holder->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == list && !std::exchange(attempted, true)) {
+                EXPECT_THROW(list->setValue(nullptr, nullptr), App::DocumentWouldBlock);
+            }
+        }
+    );
+    ASSERT_NO_THROW(target->Shape.setValue(Part::TopoShape().makeElementCompound({second, first})));
+    EXPECT_TRUE(attempted);
+    const auto subs = list->getSubValues(target, false);
+    ASSERT_EQ(subs.size(), 1U);
+    EXPECT_TRUE(
+        target->Shape.getShape().getSubTopoShape(subs.front().c_str()).getShape().IsSame(originalFace)
+    );
+    EXPECT_NO_THROW(list->setValue(nullptr, nullptr));
+    EXPECT_EQ(list->getSize(), 0);
+}
+
+TEST_F(FeatureCompoundTest, CancelledClosePreservesExternalReferences)
+{
+    using namespace std::chrono_literals;
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* target = _doc->addObject<Part::Feature>("Target");
+    group->addObject(target);
+    _doc->recompute();
+    const auto first = _boxes[0]->Shape.getShape();
+    const auto second = _boxes[1]->Shape.getShape();
+    const auto before = Part::TopoShape().makeElementCompound({first, second});
+    const auto after = Part::TopoShape().makeElementCompound({second, first});
+    target->Shape.setValue(before);
+    ASSERT_TRUE(_doc->saveAs(App::Application::getTempFileName().c_str()));
+
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("ClosingReference");
+    auto* dependent = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { app.closeDocument(name.c_str()); });
+    ASSERT_TRUE(dependent->saveAs(App::Application::getTempFileName().c_str()));
+    auto* holder = dependent->addObject<Part::Feature>();
+    auto* link = static_cast<App::PropertyXLinkSub*>(
+        holder->addDynamicProperty("App::PropertyXLinkSub", "ExternalFace")
+    );
+    ASSERT_NE(link, nullptr);
+    link->setValue(group, "$Target.Face1");
+    const auto originalFace = before.getSubTopoShape("Face1").getShape();
+    ASSERT_FALSE(originalFace.IsNull());
+
+    auto handle = dependent->executionHandle();
+    auto* lane = dependent->executionLane();
+    // Simulate a restore refresh with the shape already changed and the old
+    // shadow still registered. Close is admitted but cannot run past the gate.
+    link->unregisterElementReference();
+    target->Shape.setValue(after);
+    auto sub = std::string(link->getSubName());
+    auto shadow = link->getShadowSubs().front();
+    link->_registerElementReference(group, sub, shadow);
+    ASSERT_TRUE(App::PropertyLinkBase::getElementReferences(target).contains(link));
+
+    std::promise<App::DocumentCommandSubmitOutcome> entered;
+    auto started = entered.get_future();
+    std::promise<void> release;
+    auto released = release.get_future();
+    auto busy = lane->postToOwner([&] {
+        App::DocumentCommand closeCommand;
+        closeCommand.kind = App::DocumentCommandKind::Close;
+        closeCommand.document = handle.identity();
+        entered.set_value(handle.trySubmit(closeCommand));
+        EXPECT_EQ(released.wait_for(5s), std::future_status::ready);
+    });
+    bool openedGate = false;
+    Base::ScopeGuard join([&] {
+        if (!openedGate) {
+            release.set_value();
+        }
+        busy.wait();
+    });
+    ASSERT_EQ(started.wait_for(5s), std::future_status::ready);
+    const auto outcome = started.get();
+    ASSERT_TRUE(outcome.accepted());
+    App::DocumentCommandHandle receipt(outcome.commandId, handle.identity());
+    Base::ScopeGuard cancel([&] { (void)receipt.cancel("test close cancelled"); });
+
+    auto refreshed = std::make_shared<std::promise<void>>();
+    auto completed = refreshed->get_future();
+    fastsignals::scoped_connection changed = holder->signalChanged.connect(
+        [link, refreshed](const App::DocumentObject&, const App::Property& property) {
+            if (&property == link) {
+                refreshed->set_value();
+            }
+        }
+    );
+    EXPECT_THROW(target->Label.setValue("Renamed"), App::DocumentWouldBlock);
+    EXPECT_THROW(target->Shape.setValue(before), App::DocumentWouldBlock);
+    EXPECT_EQ(target->Label.getStrValue(), "Target");
+    EXPECT_TRUE(target->Shape.getShape().getShape().IsSame(after.getShape()));
+    App::PropertyLinkBase::updateAllElementReferences({App::DocumentT(_doc)});
+    EXPECT_EQ(completed.wait_for(0s), std::future_status::timeout);
+
+    ASSERT_TRUE(receipt.cancel("test close cancelled"));
+    release.set_value();
+    openedGate = true;
+    ASSERT_EQ(completed.wait_for(5s), std::future_status::ready);
+    const auto names = lane->dispatchToOwner([&] { return link->getSubValues(false); });
+    changed.disconnect();
+    EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Cancelled);
+    ASSERT_EQ(names.size(), 1U);
+    EXPECT_EQ(group->getSubObject(names.front().c_str()), target);
+    const auto dot = names.front().find('.');
+    ASSERT_NE(dot, std::string::npos);
+    EXPECT_TRUE(
+        after.getSubTopoShape(names.front().substr(dot + 1).c_str()).getShape().IsSame(originalFace)
+    );
+    ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+    EXPECT_EQ(group->getSubObject(link->getSubName()), target);
 }

@@ -1060,9 +1060,13 @@ void ObjectIdentifier::getDepLabels(std::vector<std::string>& labels) const
     getDepLabels(ResolveResults(*this), labels);
 }
 
-void ObjectIdentifier::getDepLabels(const ResolveResults& result,
-                                    std::vector<std::string>& labels) const
+void ObjectIdentifier::getDepLabels(
+    const ResolveResults& result,
+    std::vector<std::string>& labels,
+    const Document** firstLabelDocument
+) const
 {
+    const auto count = labels.size();
     if (!documentObjectName.getString().empty()) {
         if (documentObjectName.isRealString()) {
             labels.push_back(documentObjectName.getString());
@@ -1071,26 +1075,35 @@ void ObjectIdentifier::getDepLabels(const ResolveResults& result,
     else if (result.propertyIndex == 1) {
         labels.push_back(components[0].name.getString());
     }
+    if (firstLabelDocument) {
+        *firstLabelDocument = labels.size() != count ? result.resolvedDocument : nullptr;
+    }
     if (!subObjectName.getString().empty()) {
         PropertyLinkBase::getLabelReferences(labels, subObjectName.getString().c_str());
     }
 }
 
-ObjectIdentifier::Dependencies ObjectIdentifier::getDep(bool needProps,
-                                                        std::vector<std::string>* labels) const
+ObjectIdentifier::Dependencies ObjectIdentifier::getDep(
+    bool needProps,
+    std::vector<std::string>* labels,
+    const Document** firstLabelDocument
+) const
 {
     Dependencies deps;
-    getDep(deps, needProps, labels);
+    getDep(deps, needProps, labels, firstLabelDocument);
     return deps;
 }
 
-void ObjectIdentifier::getDep(Dependencies& deps,
-                              bool needProps,
-                              std::vector<std::string>* labels) const
+void ObjectIdentifier::getDep(
+    Dependencies& deps,
+    bool needProps,
+    std::vector<std::string>* labels,
+    const Document** firstLabelDocument
+) const
 {
     ResolveResults result(*this);
     if (labels) {
-        getDepLabels(result, *labels);
+        getDepLabels(result, *labels, firstLabelDocument);
     }
 
     if (!result.resolvedDocumentObject) {

@@ -87,13 +87,13 @@ PropertyExpressionContainer::PropertyExpressionContainer()
                 }
                 if (affected) {
                     std::map<DocumentObject*, bool> deps;
-                    std::vector<std::string> labels;
+                    LabelReferenceDocuments labels;
                     for (const auto& binding : expressions) {
                         if (binding.second) {
-                            binding.second->getDepObjects(deps, &labels);
+                            binding.second->getDepObjects(deps, nullptr, nullptr, &labels);
                         }
                     }
-                    container->registerLabelReferences(std::move(labels));
+                    container->registerLabelReferenceDocuments(std::move(labels));
                     container->updateDeps(std::move(deps));
                     owner->clearOutListCache();
                     container->StatusBits.set(Property::Touched);
@@ -448,14 +448,14 @@ void PropertyExpressionEngine::rebuildDependencies()
 {
     std::map<App::DocumentObject*, bool> deps;
     std::map<std::pair<std::string, App::DocumentObject*>, bool> propDeps;
-    std::vector<std::string> labels;
+    LabelReferenceDocuments labels;
     std::map<std::string, Private::ExternalSource> externalSources;
     const auto* owner = freecad_cast<DocumentObject*>(getContainer());
     for (auto& e : expressions) {
         auto expr = e.second.expression;
         if (expr) {
             std::map<App::DocumentObject*, bool> expressionDeps;
-            expr->getDepObjects(expressionDeps, &labels, &propDeps);
+            expr->getDepObjects(expressionDeps, nullptr, &propDeps, &labels);
             for (const auto& [source, hidden] : expressionDeps) {
                 const auto [it, inserted] = deps.emplace(source, hidden);
                 if (!hidden || inserted) {
@@ -476,7 +476,7 @@ void PropertyExpressionEngine::rebuildDependencies()
             }
         }
     }
-    registerLabelReferences(std::move(labels));
+    registerLabelReferenceDocuments(std::move(labels));
 
     // A closed source has no live dependency objects. Retained bindings still
     // need their detached file links so reopening can reattach and rebuild the

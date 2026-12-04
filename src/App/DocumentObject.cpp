@@ -1245,7 +1245,8 @@ void DocumentObject::onBeforeChange(const Property* prop)
 }
 
 std::vector<PropertyLinkBase::LabelReferenceUpdate> DocumentObject::onProposedLabelChange(
-    std::string& newLabel
+    std::string& newLabel,
+    PropertyLinkBase::LabelReferenceRename& rename
 )
 {
     // Note that this work can't be done in onBeforeChangeLabel because FeaturePython overrides this
@@ -1305,10 +1306,8 @@ std::vector<PropertyLinkBase::LabelReferenceUpdate> DocumentObject::onProposedLa
         return {};
     }
 
-    auto updates = PropertyLinkBase::updateLabelReferences(this, newLabel.c_str());
-    // Remove the old label once its reference updates have been prepared.
-    doc->unregisterLabel(oldLabel);
-    return updates;
+    rename.begin(*this);
+    return PropertyLinkBase::updateLabelReferences(this, newLabel.c_str());
 }
 
 void DocumentObject::onEarlyChange(const Property* prop)

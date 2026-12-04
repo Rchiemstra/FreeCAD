@@ -564,6 +564,8 @@ private:
     bool _ownerDocumentAlive {true};
     /** True while Application::closeDocument has claimed close admission. */
     bool _applicationClosing {false};
+    /** True once the close can no longer be cancelled. */
+    bool _applicationCloseCommitted {false};
     /** Thread currently inside the Close command's marshalled closeDocument(). */
     std::thread::id _marshalledCloseThread {};
 

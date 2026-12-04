@@ -1817,19 +1817,19 @@ void PropertySheet::hasSetValue()
     updateCount = 0;
 
     std::map<App::DocumentObject*, bool> deps;
-    std::vector<std::string> labels;
+    LabelReferenceDocuments labels;
     unregisterElementReference();
     UpdateElementReferenceExpressionVisitor<PropertySheet> v(*this);
     for (auto& d : data) {
         auto expr = d.second->expression.get();
         if (expr) {
-            expr->getDepObjects(deps, &labels);
+            expr->getDepObjects(deps, nullptr, nullptr, &labels);
             if (!restoring) {
                 expr->visit(v);
             }
         }
     }
-    registerLabelReferences(std::move(labels));
+    registerLabelReferenceDocuments(std::move(labels));
 
     updateDeps(std::move(deps));
 
@@ -1925,12 +1925,12 @@ void PropertySheet::onContainerRestored()
     unregisterElementReference();
     UpdateElementReferenceExpressionVisitor<PropertySheet> v(*this);
     std::map<App::DocumentObject*, bool> deps;
-    std::vector<std::string> labels;
+    LabelReferenceDocuments labels;
     for (auto& d : data) {
         auto expr = d.second->expression.get();
         if (expr) {
             expr->visit(v);
-            expr->getDepObjects(deps, &labels);
+            expr->getDepObjects(deps, nullptr, nullptr, &labels);
         }
         // Grouped replay can paste a formula before its source Label exists.
         // Repair both cell-level maps and runtime source connections now that
@@ -1938,7 +1938,7 @@ void PropertySheet::onContainerRestored()
         removeDependencies(d.first);
         addDependencies(d.first);
     }
-    registerLabelReferences(std::move(labels));
+    registerLabelReferenceDocuments(std::move(labels));
     updateDeps(std::move(deps));
     updateCount = 0;
 }

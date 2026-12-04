@@ -956,19 +956,33 @@ ExpressionDeps Expression::getDeps(int option)  const {
     return deps;
 }
 
-void Expression::getDepObjects(std::map<App::DocumentObject*, bool>& deps,
-                               std::vector<std::string>* labels,
-                               std::map<std::pair<std::string, App::DocumentObject*>, bool>* propDeps) const
+void Expression::getDepObjects(
+    std::map<App::DocumentObject*, bool>& deps,
+    std::vector<std::string>* labels,
+    std::map<std::pair<std::string, App::DocumentObject*>, bool>* propDeps,
+    PropertyLinkBase::LabelReferenceDocuments* labelDocuments
+) const
 {
     for(auto &v : getIdentifiers()) {
         bool hidden = v.second;
         const ObjectIdentifier &var = v.first;
         std::vector<std::string> strings;
-        for(auto &dep : var.getDep(propDeps != nullptr, &strings)) {
+        const Document* firstLabelDocument = nullptr;
+        for (auto& dep : var.getDep(propDeps != nullptr, &strings, &firstLabelDocument)) {
             DocumentObject *obj = dep.first;
             if (!obj->testStatus(ObjectStatus::Remove)) {
                 if (labels) {
                     std::copy(strings.begin(), strings.end(), std::back_inserter(*labels));
+                }
+
+                if (labelDocuments) {
+                    for (const auto& label : strings) {
+                        PropertyLinkBase::addLabelReferenceDocument(
+                            *labelDocuments,
+                            label,
+                            &label == &strings.front() ? firstLabelDocument : nullptr
+                        );
+                    }
                 }
 
                 auto res = deps.insert(std::make_pair(obj, hidden));

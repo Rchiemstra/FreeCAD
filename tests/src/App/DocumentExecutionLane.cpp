@@ -13,6 +13,7 @@
 #include <App/DocumentObjectGroup.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/DocumentExecutionTelemetry.h>
+#include <App/Expression.h>
 #include <App/FeatureTest.h>
 #include <App/GeoFeature.h>
 #include <App/MainThreadSignal.h>
@@ -778,6 +779,22 @@ TEST_F(DocumentExecutionLaneTest, RelabelIgnoresLocalReferencesInBusyDocument)
         return target;
     };
     auto* busyTarget = addLocalLink(*doc());
+    auto* secondGroup = doc()->addObject<App::DocumentObjectGroup>("SecondGroup");
+    secondGroup->addObject(doc()->addObject<App::FeatureTest>("SecondTarget"));
+    auto* listOwner = doc()->addObject<App::FeatureTest>("ListOwner");
+    auto* list = static_cast<App::PropertyLinkSubList*>(
+        listOwner->addDynamicProperty("App::PropertyLinkSubList", "LocalGroups")
+    );
+    ASSERT_NE(list, nullptr);
+    list->setValues(
+        std::vector<App::DocumentObject*> {doc()->getObject("Group"), secondGroup},
+        std::vector<std::string> {"$Target.", "$SecondTarget."}
+    );
+    auto* expressionOwner = doc()->addObject<App::FeatureTest>("ExpressionOwner");
+    expressionOwner->setExpression(
+        App::ObjectIdentifier::parse(expressionOwner, "Float"),
+        App::Expression::parse(expressionOwner, "<<Target>>.Float + 1")
+    );
     auto& app = App::GetApplication();
     const auto name = app.getUniqueDocumentName("other-label-document");
     auto* other = app.newDocument(name.c_str(), "testUser");
@@ -802,6 +819,67 @@ TEST_F(DocumentExecutionLaneTest, RelabelIgnoresLocalReferencesInBusyDocument)
     EXPECT_EQ(busyTarget->Label.getStrValue(), "Target");
     auto* owner = static_cast<App::FeatureTest*>(other->getObject("Owner"));
     EXPECT_EQ(owner->LinkSub.getSubValues(), (std::vector<std::string> {"$Renamed."}));
+}
+
+TEST_F(DocumentExecutionLaneTest, RelabelContendsWithNewExternalSubname)
+{
+    auto* group = doc()->addObject<App::DocumentObjectGroup>("Group");
+    auto* target = doc()->addObject<App::FeatureTest>("Target");
+    group->addObject(target);
+    ASSERT_TRUE(doc()->saveAs(App::Application::getTempFileName().c_str()));
+
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("external-subname");
+    auto* other = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { closeDocumentAllowingLaneWait(name.c_str()); });
+    ASSERT_TRUE(other->saveAs(App::Application::getTempFileName().c_str()));
+    auto* owner = other->addObject<App::FeatureTest>("Owner");
+    auto* link = static_cast<App::PropertyXLinkSub*>(
+        owner->addDynamicProperty("App::PropertyXLinkSub", "ExternalGroup")
+    );
+    ASSERT_NE(link, nullptr);
+    link->setValue(group);
+
+    fastsignals::scoped_connection beforeChange = target->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == &target->Label) {
+                other->executionLane()->dispatchToOwner([&] { link->setSubName("$Target."); });
+            }
+        }
+    );
+    EXPECT_THROW(target->Label.setValue("Renamed"), App::DocumentWouldBlock);
+    beforeChange.disconnect();
+    EXPECT_EQ(group->getSubObject(link->getSubName()), target);
+    ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+    EXPECT_STREQ(link->getSubName(), "$Renamed.");
+    EXPECT_EQ(group->getSubObject(link->getSubName()), target);
+}
+
+TEST_F(DocumentExecutionLaneTest, XLinkRelabelProtectsActiveChild)
+{
+    auto* group = doc()->addObject<App::DocumentObjectGroup>("Group");
+    auto* target = doc()->addObject<App::FeatureTest>("Target");
+    auto* owner = doc()->addObject<App::FeatureTest>("Owner");
+    group->addObject(target);
+    auto* list = static_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "GroupLinks")
+    );
+    ASSERT_NE(list, nullptr);
+    list->addValue(group, {"$Target."});
+
+    bool attempted = false;
+    fastsignals::scoped_connection beforeChange = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == list && !std::exchange(attempted, true)) {
+                EXPECT_THROW(list->setValue(nullptr, nullptr), App::DocumentWouldBlock);
+            }
+        }
+    );
+    ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+    EXPECT_TRUE(attempted);
+    EXPECT_EQ(list->getSubValues(group), (std::vector<std::string> {"$Renamed."}));
+    EXPECT_NO_THROW(list->setValue(nullptr, nullptr));
+    EXPECT_EQ(list->getSize(), 0);
 }
 
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)

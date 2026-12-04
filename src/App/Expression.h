@@ -449,7 +449,8 @@ public:
     void getDepObjects(
         std::map<App::DocumentObject*, bool>& deps,
         std::vector<std::string>* labels = nullptr,
-        std::map<std::pair<std::string, DocumentObject*>, bool>* propDeps = nullptr
+        std::map<std::pair<std::string, DocumentObject*>, bool>* propDeps = nullptr,
+        PropertyLinkBase::LabelReferenceDocuments* labelDocuments = nullptr
     ) const;
 
     /**

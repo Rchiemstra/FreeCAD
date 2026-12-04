@@ -25,7 +25,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
+#include <set>
 #include <list>
 #include <map>
 #include <string>
@@ -151,6 +153,15 @@ public:
      *  registering
      */
     void registerLabelReferences(std::vector<std::string>&& labels, bool reset = true);
+
+    // ID zero means that the label lookup may reach any document.
+    using LabelReferenceDocuments = std::map<std::string, std::set<std::uint64_t>>;
+    static void addLabelReferenceDocument(
+        LabelReferenceDocuments& labels,
+        const std::string& label,
+        const Document* document
+    );
+    void registerLabelReferenceDocuments(LabelReferenceDocuments labels, bool reset = true);
 
     /** Check subnames for label registration
      *
@@ -581,6 +592,32 @@ public:
      */
     static void getLabelReferences(std::vector<std::string>& labels, const char* subname);
 
+    class LabelReferenceRename
+    {
+    public:
+        LabelReferenceRename() = default;
+        ~LabelReferenceRename();
+        LabelReferenceRename(const LabelReferenceRename&) = delete;
+        LabelReferenceRename& operator=(const LabelReferenceRename&) = delete;
+
+        void begin(const DocumentObject& object);
+        void commit(std::string& value, std::string& proposed);
+        bool matches(const std::string& label, const std::set<std::uint64_t>& documents) const;
+        void invalidate()
+        {
+            invalidated = true;
+        }
+        bool active() const
+        {
+            return document != 0;
+        }
+
+    private:
+        std::string label;
+        std::uint64_t document = 0;
+        bool invalidated = false;
+    };
+
     struct LabelReferenceUpdate
     {
         std::function<bool(const std::function<void(Property&)>&)> withProperty;
@@ -676,11 +713,6 @@ protected:
 
 private:
     void unregisterLabelReferencesLocked();
-    void registerLabelReferences(
-        std::vector<std::string>&& labels,
-        bool reset,
-        std::uint64_t labelDocument
-    );
     void registerElementReference(DocumentObject* feature);
 
     std::set<std::string> _LabelRefs;

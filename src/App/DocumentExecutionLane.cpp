@@ -310,11 +310,12 @@ std::shared_ptr<Document> DocumentExecutionLane::accessLinkReferences()
     access->lane = shared_from_this();
     {
         std::lock_guard lock(_mutex);
-        if (ownerDispatchRejectedLocked()) {
+        if (_shutdownRequested || !_ownerDocumentAlive || _applicationCloseCommitted) {
             return {};
         }
         const auto caller = std::this_thread::get_id();
-        if ((_linkReferenceAccessDepth && _linkReferenceAccessThread != caller)
+        if (_applicationClosing || (_active && _active->command.kind == DocumentCommandKind::Close)
+            || (_linkReferenceAccessDepth && _linkReferenceAccessThread != caller)
             || (!isOwnerThread()
                 && (_active || _activeDispatchCount != 0 || !_dispatchQueue.empty()
                     || _recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)))) {
@@ -338,7 +339,7 @@ void DocumentExecutionLane::postLinkReferenceUpdate(std::function<void()> update
 {
     {
         std::lock_guard lock(_mutex);
-        if (ownerDispatchRejectedLocked()) {
+        if (_shutdownRequested || !_ownerDocumentAlive || _applicationCloseCommitted) {
             return;
         }
         _linkReferenceUpdates.push_back(std::move(update));
@@ -520,6 +521,7 @@ void DocumentExecutionLane::commitApplicationClose() noexcept
     {
         std::lock_guard lock(_mutex);
         _applicationClosing = true;
+        _applicationCloseCommitted = true;
         dropped.swap(_dispatchQueue);
         droppedReferenceUpdates.swap(_linkReferenceUpdates);
     }

@@ -1080,7 +1080,10 @@ public:
      *
      * @return Link updates with their documents admitted through relabeling.
      */
-    std::vector<PropertyLinkBase::LabelReferenceUpdate> onProposedLabelChange(std::string& newLabel);
+    std::vector<PropertyLinkBase::LabelReferenceUpdate> onProposedLabelChange(
+        std::string& newLabel,
+        PropertyLinkBase::LabelReferenceRename& rename
+    );
 
     /**
      * @brief Called to ensure that the object can control its relabeling.

@@ -1171,7 +1171,11 @@ public:
      * first referred object dependency. Or else, all object and property
      * dependencies will be returned.
      */
-    Dependencies getDep(bool needProps, std::vector<std::string>* labels = nullptr) const;
+    Dependencies getDep(
+        bool needProps,
+        std::vector<std::string>* labels = nullptr,
+        const Document** firstLabelDocument = nullptr
+    ) const;
 
     /**
      * @brief Get the dependencies of this object identifier.
@@ -1182,8 +1186,12 @@ public:
      *
      * @see ObjectIdentifier::getDep(bool,std::vector<std::string>*) const
      */
-    void
-    getDep(Dependencies& deps, bool needProps, std::vector<std::string>* labels = nullptr) const;
+    void getDep(
+        Dependencies& deps,
+        bool needProps,
+        std::vector<std::string>* labels = nullptr,
+        const Document** firstLabelDocument = nullptr
+    ) const;
 
     /**
      * @brief Returns all label references in the object identifier.
@@ -1552,7 +1560,11 @@ protected:
      * @param[in] result The result of the resolve method.
      * @param[in,out] labels The container in which the labels are returned.
      */
-    void getDepLabels(const ResolveResults& result, std::vector<std::string>& labels) const;
+    void getDepLabels(
+        const ResolveResults& result,
+        std::vector<std::string>& labels,
+        const Document** firstLabelDocument = nullptr
+    ) const;
 
     /// The owner of the object identifier.
     App::DocumentObject* owner;
