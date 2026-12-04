@@ -37,7 +37,7 @@ case "${1:-check}" in
         .woodpecker/ci-build-address.yml .woodpecker/ci-build-ubsan.yml \
         .woodpecker/ci-build-tsan.yml .woodpecker/ci-build-debug.yml \
         .woodpecker/ci-valgrind-memcheck.yml .woodpecker/ci-valgrind-helgrind.yml \
-        .woodpecker/ci-valgrind-weekly.yml; do
+        .woodpecker/ci-valgrind-suites.yml; do
       [ -f "$workflow" ] || continue
       for which in deps mcp; do
         case "$which" in deps) key=$deps_key ;; mcp) key=$mcp_key ;; esac

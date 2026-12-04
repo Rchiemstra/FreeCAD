@@ -44,10 +44,16 @@ class WorkflowQualityGateTests(unittest.TestCase):
             if "evaluate" in entry:
                 self.assertTrue(entry["evaluate"].endswith(not_cez), entry)
                 entry["evaluate"] = entry["evaluate"].removesuffix(not_cez)
-        weekly = {"event": "cron", "cron": "valgrind-weekly"}
-        # The weekly Valgrind run needs its build and the native tests too.
-        also_weekly = {"ci-build-debug.yml", "ci-valgrind-memcheck.yml", "ci-valgrind-helgrind.yml"}
-        self.assertEqual(self.load_workflow("ci-valgrind-weekly.yml")["when"], [weekly])
+        # Pull requests run a part of Memcheck, so the complete set is scheduled.
+        weekly, suites = "valgrind-weekly", "valgrind-suites"
+        schedules = {
+            "ci-build-debug.yml": [weekly, suites],
+            "ci-valgrind-memcheck.yml": weekly,
+            "ci-valgrind-helgrind.yml": weekly,
+        }
+        self.assertEqual(
+            self.load_workflow("ci-valgrind-suites.yml")["when"], [{"event": "cron", "cron": suites}]
+        )
         for wf_name in (
             "ci-build-address.yml",
             "ci-build-ubsan.yml",
@@ -62,7 +68,8 @@ class WorkflowQualityGateTests(unittest.TestCase):
         ):
             with self.subTest(workflow=wf_name):
                 wf = self.load_workflow(wf_name)
-                expected = base_when + [weekly] if wf_name in also_weekly else base_when
+                cron = schedules.get(wf_name)
+                expected = base_when + [{"event": "cron", "cron": cron}] if cron else base_when
                 self.assertEqual(wf["when"], expected)
                 for entry in wf["when"]:
                     self.assertNotIn("main", entry.get("branch", []))
@@ -164,7 +171,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "ci-tsan.yml": "ci-build-tsan",
             "ci-valgrind-memcheck.yml": "ci-build-debug",
             "ci-valgrind-helgrind.yml": "ci-build-debug",
-            "ci-valgrind-weekly.yml": "ci-build-debug",
+            "ci-valgrind-suites.yml": "ci-build-debug",
         }
         for name, producer in pairs.items():
             workflow = self.load_workflow(name)

@@ -1,16 +1,19 @@
 # The complete Python integration, GUI and MCP suites under Valgrind Memcheck.
-# They need most of a day, so they run weekly. Every pull request runs the same
-# suites without Valgrind, and the native tests under Valgrind.
+# Every pull request runs the same suites without Valgrind.
 #
-# The cron job "valgrind-weekly" in the Woodpecker repository settings (branch
-# FreeCAD-start, schedule @weekly) starts this workflow together with the native
-# Memcheck and Helgrind workflows. Nothing runs weekly until that job exists.
+# Two cron jobs in the Woodpecker repository settings (branch FreeCAD-start)
+# start the scheduled Valgrind runs. Nothing is scheduled until they exist.
+#   valgrind-weekly  all native test programs and scenarios under Memcheck, and
+#                    Helgrind: ci-valgrind-memcheck.yml, ci-valgrind-helgrind.yml.
+#   valgrind-suites  this workflow. It has its own job because it needs most of a
+#                    day, longer than the CI runner lets one pipeline run (8
+#                    hours). Split it before you schedule it on that runner.
 depends_on:
   - ci-build-debug
 
 when:
   - event: cron
-    cron: valgrind-weekly
+    cron: valgrind-suites
 
 labels:
   backend: docker
