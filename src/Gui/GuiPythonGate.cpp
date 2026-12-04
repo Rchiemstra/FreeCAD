@@ -77,17 +77,26 @@ void notifyProbeHook(GilProbePhase phase)
 class GilProbeService
 {
 public:
-    GilProbeService() : _thread([this] { threadMain(); }) {}
+    GilProbeService() = default;
 
     ~GilProbeService()
     {
+        shutdown();
+    }
+
+    // Idempotent. The join runs outside _mutex so the helper can observe
+    // _shutdown and leave its waits. A second call joins nothing.
+    void shutdown()
+    {
+        std::thread worker;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _shutdown = true;
+            worker.swap(_thread);
         }
-        _cv.notify_one();
-        if (_thread.joinable()) {
-            _thread.join();
+        _cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
         }
     }
 
@@ -111,6 +120,12 @@ public:
             if (_busy || _shutdown) {
                 return false;
             }
+            // Start under the lock, after the shutdown guard and before the
+            // first request is published, so a shutdown that wins the lock
+            // first never leaves a helper running.
+            if (!_thread.joinable()) {
+                _thread = std::thread([this] { threadMain(); });
+            }
             Base::GilGuiHandoff::reserve();
             ++_generation;
             myGeneration = _generation;
@@ -133,8 +148,9 @@ public:
         bool accepted = false;
         {
             std::unique_lock<std::mutex> lock(_mutex);
-            ready = _cv.wait_for(lock, timeout, [this] { return _probeReady; });
-            accepted = ready && _probeResult && !_cancelled && _generation == myGeneration;
+            ready = _cv.wait_for(lock, timeout, [this] { return _probeReady || _shutdown; });
+            accepted = ready && _probeResult && !_cancelled && !_shutdown
+                && _generation == myGeneration;
             if (!accepted && _generation == myGeneration && _busy) {
                 // The helper can still be inside Ensure, or between its release
                 // and this result. Leave the slot occupied until it notices.
@@ -239,7 +255,7 @@ private:
     bool _probeReady {false};
     bool _probeResult {false};
     std::uint64_t _generation {0};
-    // Declared last so all state members are initialized before the constructor starts the thread.
+    // Default-constructed. tryAcquire starts it under _mutex on the first probe.
     std::thread _thread;
 };
 
@@ -253,6 +269,24 @@ bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
     return gilProbeService().tryAcquire(state, g_probeTimeout.load());
 }
+
+}  // namespace
+
+void GuiPythonGate::shutdownProbeService()
+{
+    // Finalization restores the main thread state directly. Join the helper
+    // only after this thread has dropped the GIL, then put that state back.
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        PyThreadState* saved = PyEval_SaveThread();
+        gilProbeService().shutdown();
+        PyEval_RestoreThread(saved);
+        return;
+    }
+    gilProbeService().shutdown();
+}
+
+namespace
+{
 
 /**
  * GIL ownership for GUI admission.

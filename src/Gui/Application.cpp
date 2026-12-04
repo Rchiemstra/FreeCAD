@@ -61,6 +61,7 @@
 #include <ranges>
 #include <utility>
 
+#include <App/CleanupProcess.h>
 #include <App/Document.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/CollaborationRegistry.h>
@@ -92,6 +93,7 @@
 #include "Command.h"
 #include "DocumentExecutionIngress.h"
 #include "DocumentObserverPython.h"
+#include "GuiPythonGate.h"
 #include "CommandActionPy.h"
 #include "CommandPy.h"
 #include "Control.h"
@@ -3033,6 +3035,9 @@ void Application::initApplication()
         init_resources();
         setCategoryFilterRules();
         old_qtmsg_handler = qInstallMessageHandler(messageHandler);
+        // Application::destruct calls this before InterpreterSingleton::finalize,
+        // while the helper can still leave PyGILState_Ensure.
+        App::CleanupProcess::registerCleanup([]() { GuiPythonGate::shutdownProbeService(); });
         init = true;
     }
     catch (...) {

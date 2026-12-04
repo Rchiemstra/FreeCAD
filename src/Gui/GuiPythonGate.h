@@ -125,6 +125,13 @@ public:
     /** Optional delivery sink for queued pointer-free observer value events. */
     static void setObserverValueEventHandler(GuiPythonObserverValueEventHandler handler);
 
+    /**
+     * Stop admitting probes and join the helper while Python is still alive.
+     * A caller that holds the GIL must already have released it, or this
+     * method releases and restores that state around the join.
+     */
+    static void shutdownProbeService();
+
 private:
     friend class GuiPythonGateTestAccess;
     static void setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout);
