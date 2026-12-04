@@ -472,38 +472,21 @@ class GateSemanticsTests(unittest.TestCase):
 
     def test_checked_in_baseline_is_valid(self):
         loaded = checker.load_baseline(BASELINE_PATH)
-        self.assertIn("TestDraftGui", loaded)
         self.assertIn("TestArchGui", loaded)
         self.assertIn("femtest", loaded)
         self.assertNotIn("tests/live_gui/test_live_gui_review_group_branch.py", loaded)
-        sep_sig = (
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent "
-            "child 0x<ADDR> (Separator)"
-        )
-        sw_sig = (
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent "
-            "child 0x<ADDR> (Switch)"
-        )
-        delay_sig = (
-            "Coin warning in SoDelayQueueSensor::unschedule(): "
-            "tried to unschedule a sensor which is not scheduled"
-        )
-        self.assertEqual(loaded["TestDraftGui"][sep_sig] + loaded["TestDraftGui"][sw_sig], 208)
-        self.assertEqual(loaded["TestArchGui"][sep_sig] + loaded["TestArchGui"][sw_sig], 166)
 
-        expected_objects = {
-            ("AssemblyTests.TestIsolateSelectionGui", delay_sig): 35,
-            ("TestAssemblyGui", delay_sig): 42,
-        }
+        # The causes of these messages are fixed, so no module may have a known count.
+        fixed_errors = (
+            "SoGroup::removeChild()",
+            "SoEventCallback::removeEventCallback()",
+            "SbRotation::setValue()",
+            "SoDelayQueueSensor::unschedule()",
+        )
         for module, entries in loaded.items():
             for sig, entry in entries.items():
-                key = (module, sig)
-                if key in expected_objects:
-                    self.assertIsInstance(entry, dict)
-                    self.assertEqual(entry["max"], expected_objects[key])
-                    self.assertIsInstance(entry.get("observed"), str)
-                    self.assertIsInstance(entry.get("reason"), str)
-                else:
+                with self.subTest(module=module, signature=sig):
+                    self.assertFalse(any(error in sig for error in fixed_errors))
                     self.assertIsInstance(entry, int)
                     self.assertNotIsInstance(entry, bool)
 
@@ -684,9 +667,9 @@ class CiLogsCorpusTests(unittest.TestCase):
             copy_path.write_text(injected, encoding="utf-8")
             res = self.run_cli("--format", "e2e", "--baseline", BASELINE_PATH, copy_path)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn(
-            "FAIL: [TestDraftGui] count above baseline (actual=75, baseline=74):",
+        self.assertRegex(
             res.stderr,
+            r"FAIL: \[TestDraftGui\] new error signature \(actual=\d+, baseline=0\):",
         )
         self.assertIn(
             "Coin error in SoGroup::removeChild(): tried to remove non-existent "
