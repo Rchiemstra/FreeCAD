@@ -126,6 +126,46 @@ class DiffCoverageBranchTests(unittest.TestCase):
         self.assertEqual(included_rules["EXTRA"], "echo extra")
         self.assertIn("extra.o", included_edges)
 
+    def test_suites_that_need_freecad_are_left_to_its_own_runner(self) -> None:
+        gate = self.gate
+        case = "def test_ok():\n    assert True\n"
+        package = "src/Mod/Fem/femtest"
+        files = {
+            f"{package}/__init__.py": "",
+            f"{package}/support.py": "import FreeCAD\n",
+            f"{package}/plain.py": "import os\n",
+            f"{package}/ring_a.py": "from . import ring_b\n",
+            f"{package}/ring_b.py": "from . import ring_a\n",
+            f"{package}/test_direct.py": "import os, FreeCAD\n",
+            f"{package}/test_from.py": "from FreeCAD import Units\n",
+            f"{package}/test_gui.py": "import FreeCADGui\n",
+            f"{package}/test_relative.py": "from .support import thing\n",
+            f"{package}/test_sibling.py": "from . import support\n",
+            f"{package}/app/test_parent.py": "from ..support import thing\n",
+            f"{package}/test_plain.py": "import os\nfrom .plain import thing\n",
+            f"{package}/test_ring.py": "from . import ring_a\n",
+            f"{package}/test_missing.py": "from .missing import thing\n",
+            f"{package}/test_optional.py": (
+                "try:\n    import FreeCAD\nexcept ImportError:\n    FreeCAD = None\n"
+            ),
+            f"{package}/test_inside.py": "def load():\n    import FreeCAD\n",
+            "tests/test_tool.py": "import FreeCAD\n",
+        }
+        left_out = {"direct", "from", "gui", "relative", "sibling", "parent"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                is_test = path.name.startswith("test_")
+                path.write_text(text + (case if is_test else ""), encoding="utf-8")
+            tests = {name for name in files if Path(name).name.startswith("test_")}
+            needs = {name for name in tests if gate._needs_freecad(root, name)}
+            self.assertEqual({Path(name).stem.removeprefix("test_") for name in needs}, left_out)
+            self.assertFalse(gate._needs_freecad(root, f"{package}/test_absent.py"))
+            found = gate._python_test_files(root, tests)
+            self.assertEqual(found, sorted(tests - needs))
+
     def test_python_discovery_link_filter_and_binaries(self):
         gate = self.gate
         with tempfile.TemporaryDirectory() as tmp:

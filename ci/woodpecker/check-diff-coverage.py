@@ -970,6 +970,46 @@ def _defines_tests(path: Path) -> bool:
     )
 
 
+def _needs_freecad(repo_root: Path, name: str, seen: set[str] | None = None) -> bool:
+    """Tell whether loading a module under src/ needs FreeCAD's own interpreter.
+
+    FreeCAD's module suites import FreeCAD at the top, or a module of their own
+    package that does. Plain Python cannot load them. ``FreeCAD -t`` runs them in
+    the unit, integration and e2e steps. An import inside ``try`` or a function
+    does not stop pytest, so it does not count.
+    """
+    seen = set() if seen is None else seen
+    if name in seen or not name.startswith(_FREECAD_PREFIXES):
+        return False
+    seen.add(name)
+    path = repo_root / name
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            modules = [node.module or ""]
+        elif isinstance(node, ast.ImportFrom):
+            package = path.parents[node.level - 1].joinpath(*(node.module or "").split("."))
+            candidates = [package.with_suffix(".py"), package / "__init__.py"]
+            candidates += [package / f"{alias.name}.py" for alias in node.names]
+            if any(
+                _needs_freecad(repo_root, candidate.relative_to(repo_root).as_posix(), seen)
+                for candidate in candidates
+                if candidate.is_file()
+            ):
+                return True
+            continue
+        else:
+            continue
+        if any(module.split(".")[0] in {"FreeCAD", "FreeCADGui"} for module in modules):
+            return True
+    return False
+
+
 def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
     tests: set[str] = set()
     roots: set[Path] = set()
@@ -992,7 +1032,11 @@ def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
             if any(part in {".git", "__pycache__", "3rdParty"} for part in candidate.parts):
                 continue
             tests.add(candidate.relative_to(repo_root).as_posix())
-    return sorted(name for name in tests if _defines_tests(repo_root / name))
+    tests = {name for name in tests if _defines_tests(repo_root / name)}
+    left_out = {name for name in tests if _needs_freecad(repo_root, name)}
+    for name in sorted(left_out):
+        print(f"left to FreeCAD's own test runner: {name}")
+    return sorted(tests - left_out)
 
 
 def gtest_cases_ran(output: str) -> int:
