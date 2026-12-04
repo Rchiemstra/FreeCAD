@@ -32,6 +32,7 @@
 #include <Gui/DocumentRecoveryInternal.h>
 #include <Gui/MainWindow.h>
 #include "CollaborationGuiTestHelpers.h"
+#include <src/TimeScale.h>
 #include "DocumentExecutionWaitTestHelpers.h"
 #include <src/App/InitApplication.h>
 
@@ -150,7 +151,7 @@ std::string metadataXmlWithProvenance(std::string_view provenanceXml)
 
 bool processEventsUntil(const std::function<bool()>& predicate)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(std::chrono::seconds(30));
     while (std::chrono::steady_clock::now() < deadline) {
         QCoreApplication::sendPostedEvents(nullptr, 0);
         QCoreApplication::processEvents(QEventLoop::AllEvents);

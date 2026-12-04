@@ -26,6 +26,7 @@
 #include <Mod/Part/Gui/DocumentRecomputeIngress.h>
 #endif
 #include "CollaborationGuiTestHelpers.h"
+#include <src/TimeScale.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <Gui/Application.h>
 #include <Gui/ApplicationPy.h>
@@ -534,7 +535,7 @@ TEST_F(CollaborationResponsivenessTest, partRecomputeAttachedObjectPreservesSele
     ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
     ASSERT_NE(outcome.commandId, 0U);
     App::DocumentCommandHandle handle(outcome.commandId, _document->executionHandle().identity());
-    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
     auto snapshot = handle.status();
     while ((!snapshot.terminal() || !lane->isIdle())
            && std::chrono::steady_clock::now() < deadline) {
@@ -582,7 +583,7 @@ TEST_F(CollaborationResponsivenessTest, guiIngressRecomputesUntouchedFeatureOnly
         ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
         App::DocumentCommandHandle handle(
             outcome.commandId, _document->executionHandle().identity());
-        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
         auto snapshot = handle.status();
         while ((!snapshot.terminal() || !lane->isIdle())
                && std::chrono::steady_clock::now() < deadline) {

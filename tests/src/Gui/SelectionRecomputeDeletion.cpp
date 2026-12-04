@@ -20,6 +20,8 @@
 #include <Gui/Selection/SelectionView.h>
 #include <src/App/InitApplication.h>
 
+#include <src/TimeScale.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -285,7 +287,8 @@ void SelectionRecomputeDeletionTest::checkDeletionReplay(
     else {
         recompute();
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now()
+        + tests::scaledTimeout(std::chrono::seconds(30));
     while (!done && std::chrono::steady_clock::now() < deadline) {
         QApplication::processEvents();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -294,7 +297,7 @@ void SelectionRecomputeDeletionTest::checkDeletionReplay(
         // A stalled worker still owns document pointers and may be waiting for
         // GUI replay. Fail this test process instead of hanging in join() or
         // tearing down its document under a live worker.
-        ADD_FAILURE() << "worker recompute exceeded 30 seconds";
+        ADD_FAILURE() << "worker recompute did not finish before the deadline";
         std::abort();
     }
     if (worker.joinable()) {
