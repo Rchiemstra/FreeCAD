@@ -157,4 +157,18 @@ TEST_F(TopoShapeTest, TestGetSubshape)
     EXPECT_THROW(cube1.getSubShape("WOOHOO", false), Base::ValueError);  // Invalid
 }
 
+TEST_F(TopoShapeTest, distToShapeReportsDistanceAndEverySolution)
+{
+    // Two unit cubes that are three apart along x: the facing faces are parallel,
+    // so each of their four corners is a solution.
+    EXPECT_NO_THROW(Base::Interpreter().runString(
+        "import FreeCAD, Part\n"
+        "near = Part.makeBox(1, 1, 1)\n"
+        "far = Part.makeBox(1, 1, 1, FreeCAD.Vector(4, 0, 0))\n"
+        "distance, points, info = near.distToShape(far)\n"
+        "assert abs(distance - 3) < 1e-7, distance\n"
+        "assert len(points) == len(info) == 4, points\n"
+        "assert all(a.x == 1 and b.x == 4 for a, b in points), points\n"));
+}
+
 // clang-format on

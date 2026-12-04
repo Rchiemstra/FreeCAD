@@ -136,3 +136,14 @@ TEST(ServiceProvider, unregisterImplementation)
     serviceProvider.unregisterImplementation<SimpleService>(&first);
     EXPECT_EQ(serviceProvider.provide<SimpleService>(), nullptr);
 }
+
+TEST(ServiceProvider, unregisterFromEmptyProvider)
+{
+    Base::ServiceProvider serviceProvider;
+    FirstServiceImplementation unknown;
+
+    serviceProvider.unregisterImplementation<SimpleService>(&unknown);
+
+    EXPECT_EQ(serviceProvider.provide<SimpleService>(), nullptr);
+    EXPECT_TRUE(serviceProvider.all<SimpleService>().empty());
+}
