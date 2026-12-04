@@ -20,6 +20,8 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
+
 #include <QColor>
 #include <QDir>
 #include <QFileInfo>
@@ -368,9 +370,27 @@ View3DInventorPy::View3DInventorPy(View3DInventor* vi)
 View3DInventorPy::~View3DInventorPy()
 {
     Base::PyGILStateLocker lock;
-    for (auto it : callbacks) {
-        Py_DECREF(it);
+    for (const auto& callback : callbacks) {
+        Py_DECREF(callback.method);
     }
+}
+
+void View3DInventorPy::holdCallback(const Callback& callback)
+{
+    callbacks.push_back(callback);
+    Py_INCREF(callback.method);
+}
+
+void View3DInventorPy::releaseCallback(const Callback& callback)
+{
+    // The caller may ask for a function that was registered in another view, for
+    // another event, or never. Coin ignores that, so its reference must stay, too.
+    const auto it = std::ranges::find(callbacks, callback);
+    if (it == callbacks.end()) {
+        return;
+    }
+    callbacks.erase(it);
+    Py_DECREF(callback.method);
 }
 
 View3DInventor* View3DInventorPy::getView3DInventorPtr()
@@ -2140,8 +2160,7 @@ Py::Object View3DInventorPy::addEventCallback(const Py::Tuple& args)
             View3DInventorPy::eventCallback,
             method
         );
-        callbacks.push_back(method);
-        Py_INCREF(method);
+        holdCallback({eventId.getName().getString(), nullptr, eventCallback, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
@@ -2173,8 +2192,7 @@ Py::Object View3DInventorPy::removeEventCallback(const Py::Tuple& args)
             View3DInventorPy::eventCallback,
             method
         );
-        callbacks.remove(method);
-        Py_DECREF(method);
+        releaseCallback({eventId.getName().getString(), nullptr, eventCallback, method});
         return Py::None();
     }
     catch (const Py::Exception&) {
@@ -2336,8 +2354,7 @@ Py::Object View3DInventorPy::addEventCallbackPivy(const Py::Tuple& args)
         SoEventCallbackCB* callback
             = (ex == 1 ? View3DInventorPy::eventCallbackPivyEx : View3DInventorPy::eventCallbackPivy);
         getView3DInventorPtr()->getViewer()->addEventCallback(*eventId, callback, method);
-        callbacks.push_back(method);
-        Py_INCREF(method);
+        holdCallback({eventId->getName().getString(), nullptr, callback, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
@@ -2398,8 +2415,7 @@ Py::Object View3DInventorPy::removeEventCallbackPivy(const Py::Tuple& args)
         SoEventCallbackCB* callback
             = (ex == 1 ? View3DInventorPy::eventCallbackPivyEx : View3DInventorPy::eventCallbackPivy);
         getView3DInventorPtr()->getViewer()->removeEventCallback(*eventId, callback, method);
-        callbacks.remove(method);
-        Py_DECREF(method);
+        releaseCallback({eventId->getName().getString(), nullptr, callback, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
@@ -2510,8 +2526,7 @@ Py::Object View3DInventorPy::addDraggerCallback(const Py::Tuple& args)
             throw Py::TypeError(s_out.str());
         }
 
-        callbacks.push_back(method);
-        Py_INCREF(method);
+        holdCallback({type, drag, nullptr, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
@@ -2561,8 +2576,7 @@ Py::Object View3DInventorPy::removeDraggerCallback(const Py::Tuple& args)
             throw Py::TypeError(s_out.str());
         }
 
-        callbacks.remove(method);
-        Py_DECREF(method);
+        releaseCallback({type, drag, nullptr, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
