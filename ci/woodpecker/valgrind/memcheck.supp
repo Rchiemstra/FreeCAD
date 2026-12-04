@@ -190,6 +190,19 @@
    obj:*/libshiboken6.abi3.so*
    fun:_ZN8Shiboken11Conversions29addPythonToCppValueConversion*
 }
+# Shiboken builds the source of its Python part once, when Python first imports it,
+# and never frees the string. Whether memcheck calls it definitely or possibly lost
+# depends on what the memory holds at exit.
+{
+   shiboken-python-part
+   Memcheck:Leak
+   match-leak-kinds: definite,indirect
+   fun:malloc
+   ...
+   fun:Py_BuildValue
+   obj:*/libshiboken6.abi3.so*
+   fun:_ZN8Shiboken19initShibokenSupportEP7_object
+}
 # PySide creates the static values of a module, such as the standard colours, when
 # Python imports the module, and never frees them. A C program that only embeds
 # Python and imports PySide6.QtGui reports the same 167 blocks.
