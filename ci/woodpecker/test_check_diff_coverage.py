@@ -104,6 +104,25 @@ class DiffAndThresholdTests(unittest.TestCase):
 
 
 class LoaderTests(unittest.TestCase):
+    def test_test_file_is_not_taken_for_the_source_file_it_mirrors(self):
+        known = {"src/App/Widget.cpp"}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            payload = {
+                "files": [
+                    {"file": f"{root}/src/App/Widget.cpp", "lines": [{"line_number": 7, "count": 1}]},
+                    {"file": f"{root}/tests/src/App/Widget.cpp", "lines": [{"line_number": 9, "count": 1}]},
+                ]
+            }
+            for repo_root in (root, None):
+                with self.subTest(repo_root=repo_root):
+                    loaded = gate.load_gcov_json(payload, repo_root, known)
+                    self.assertEqual(list(loaded["src/App/Widget.cpp"]), [7])
+            self.assertIsNone(gate._match_source(f"{root}/tests/src/App/Widget.cpp", root, known))
+            self.assertEqual(
+                gate._match_source(f"{root}/src/App/Widget.cpp", root, known), "src/App/Widget.cpp"
+            )
+
     def test_gcov_merges_duplicate_lines_and_branch_counts(self):
         payload = {
             "files": [{

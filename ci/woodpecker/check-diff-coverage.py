@@ -157,10 +157,17 @@ def _repo_key(candidate: str, repo_root: Path | None, known: set[str]) -> str:
         except OSError:
             resolved = text
         if resolved == root or resolved.startswith(root + "/"):
-            text = resolved[len(root) + 1 :]
+            return resolved[len(root) + 1 :]
     if text in known:
         return text
-    matches = [name for name in known if text.endswith("/" + name)]
+    # A report written elsewhere: its root is unknown, so compare the ends. The
+    # tests mirror the source tree, so tests/src/App/X.cpp is not src/App/X.cpp.
+    matches = [
+        name
+        for name in known
+        if text.endswith("/" + name)
+        and not _TEST_DIR.fullmatch(text[: -len(name) - 1].rsplit("/", 1)[-1])
+    ]
     if len(matches) == 1:
         return matches[0]
     return text
