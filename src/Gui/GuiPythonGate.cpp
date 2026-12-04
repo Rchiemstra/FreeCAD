@@ -192,6 +192,7 @@ private:
                 continue;
             }
 
+            notifyProbeHook(GilProbePhase::BeforeProbeAcquire);
             PyGILState_STATE probeState = PyGILState_Ensure();
             PyGILState_Release(probeState);
             notifyProbeHook(GilProbePhase::Released);

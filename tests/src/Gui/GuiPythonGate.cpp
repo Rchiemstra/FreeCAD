@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include <Python.h>
 #include <gtest/gtest.h>
+
+#include <App/CleanupProcess.h>
+#include <Gui/Application.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -575,4 +579,68 @@ TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
     loop.exec();
     EXPECT_TRUE(sawFullBatch);
     EXPECT_EQ(drain->ran, 65);
+}
+
+namespace
+{
+std::mutex shutdownMutex;
+std::condition_variable shutdownCv;
+bool shutdownParked = false;
+bool shutdownRelease = false;
+bool shutdownCompleted = false;
+int shutdownRequests = 0;
+
+void onShutdownProbe(GilProbePhase phase)
+{
+    std::unique_lock lock(shutdownMutex);
+    if (phase == GilProbePhase::Requested) {
+        ++shutdownRequests;
+        EXPECT_TRUE(shutdownCv.wait_for(lock, 5s, [] { return shutdownParked; }));
+    }
+    else if (phase == GilProbePhase::BeforeProbeAcquire) {
+        shutdownParked = true;
+        shutdownCv.notify_all();
+        EXPECT_TRUE(shutdownCv.wait_for(lock, 5s, [] { return shutdownRelease; }));
+    }
+    else if (phase == GilProbePhase::Completed) {
+        shutdownCompleted = true;
+    }
+}
+}
+
+TEST(GuiPythonGateShutdownDeathTest, CleanupJoinsTimedOutProbe)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        tests::initApplication();
+        Gui::Application::initApplication();
+        static_cast<void>(App::Test::exchangeMainThreadSignalHooks(
+            {&testIsMainThread, &testInvokeOnMain, nullptr}));
+        Gui::GuiPythonGateTestAccess::setProbeHook(&onShutdownProbe);
+        const auto admit = [] {
+            return Gui::GuiPythonGate::tryAdmit(Gui::GuiPythonGateCallbackKind::ModelTouching, [] {}).result;
+        };
+        using Result = Gui::GuiPythonGateAdmissionResult;
+        EXPECT_EQ(admit(), Result::RejectedGilBusy);
+        auto state = PyGILState_Ensure();
+        {
+            std::lock_guard lock(shutdownMutex);
+            shutdownRelease = true;
+            shutdownCv.notify_all();
+        }
+        App::CleanupProcess::callCleanup();
+        {
+            std::lock_guard lock(shutdownMutex);
+            if (!shutdownCompleted) {
+                std::fprintf(stderr, "probe did not complete during cleanup\n");
+            }
+            EXPECT_TRUE(shutdownCompleted);
+        }
+        EXPECT_TRUE(Py_IsInitialized());
+        EXPECT_TRUE(PyGILState_Check());
+        PyGILState_Release(state);
+        EXPECT_EQ(admit(), Result::RejectedGilBusy);
+        EXPECT_EQ(shutdownRequests, 1);
+        _Exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
 }
