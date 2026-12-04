@@ -5769,7 +5769,10 @@ TEST_F(DeferredExternalRecomputeTest, propagatesOnForeignOwnerThreadUnderLifecyc
 
     EXPECT_EQ(touchCount, 1);
     EXPECT_EQ(touchedThread, _driven->executionLane()->ownerThreadId());
-    EXPECT_TRUE(closeAdmissionActive);
+    // The lifetime pin covers the mutation and is released before the signal,
+    // so this observer can close the document. Non-owner close is still refused
+    // for the duration of the owner dispatch.
+    EXPECT_FALSE(closeAdmissionActive);
     EXPECT_TRUE(_drivenObject->isTouched());
 }
 

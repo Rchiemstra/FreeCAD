@@ -1803,6 +1803,29 @@ namespace
 constexpr const char* DeferredExternalRecomputeFailure =
     "deferred external recompute propagation failed";
 
+// Destroyed when the owner task finishes or is dropped. The source owner waits
+// on this so a touch observer can run, and can call back into the source,
+// before the source commit returns.
+struct ExternalRecomputeCompletion
+{
+    std::shared_ptr<std::atomic<bool>> done;
+    std::shared_ptr<DocumentExecutionLane> sourceLane;
+
+    ~ExternalRecomputeCompletion() noexcept
+    {
+        try {
+            if (done) {
+                done->store(true, std::memory_order_release);
+            }
+            if (sourceLane) {
+                sourceLane->wakeExternalWaiters();
+            }
+        }
+        catch (...) {
+        }
+    }
+};
+
 bool deferredExternalIdentityMatches(const Document& document, const DocumentIdentity& expected)
 {
     const auto identity = GetApplication().collaborationRegistry().identity(document);
@@ -1898,16 +1921,18 @@ void Document::poisonDeferredExternalRecomputeSource(
 
 void Document::executeDeferredExternalRecompute(const CollaborationDeferredExternalRecompute& record)
 {
-    // The pin outlives the scope exit so a concurrent close cannot destroy the
-    // document before stable-read capture ends. Construction is inside the try
-    // so an allocation failure poisons the source instead of vanishing into
-    // postExternalRecompute's discarded future.
+    // The pin covers the mutation only. It is released before the touch signal
+    // so an observer on this owner thread can close the document; other threads
+    // still cannot, because this dispatch is in progress. Construction is inside
+    // the try so an allocation failure poisons the source instead of vanishing
+    // into postExternalRecompute's discarded future.
     std::unique_ptr<DocumentCollaborationService::LifecyclePin> pin;
     Document* target = nullptr;
     bool stable = false;
     BOOST_SCOPE_EXIT_ALL(&) {
         if (stable && target) {
             target->finishCollaborationStableReadCapture();
+            stable = false;
         }
     };
     try {
@@ -1917,6 +1942,7 @@ void Document::executeDeferredExternalRecompute(const CollaborationDeferredExter
         if (!target || !target->isCollaborationOwnerThread()) {
             return;
         }
+        DocumentObject* live = nullptr;
         {
             std::lock_guard commitLock(target->collaborationCommitMutex());
             DocumentGraphWriteGuard graphGuard(*target);
@@ -1962,6 +1988,7 @@ void Document::executeDeferredExternalRecompute(const CollaborationDeferredExter
                 object->enforceRecomputeWithoutSignal(record.propertyNames);
                 target->beginCollaborationStableReadCapture();
                 stable = true;
+                live = object;
             }
             catch (...) {
                 target->poisonCollaborationCommit(DeferredExternalRecomputeFailure);
@@ -1969,26 +1996,38 @@ void Document::executeDeferredExternalRecompute(const CollaborationDeferredExter
                 return;
             }
         }
-
-        DocumentObject* live = nullptr;
-        {
-            std::lock_guard commitLock(target->collaborationCommitMutex());
-            DocumentGraphWriteGuard graphGuard(*target);
+        if (stable) {
+            target->finishCollaborationStableReadCapture();
+            stable = false;
+        }
+        // Drop the pin before observers run so this owner thread can close the
+        // document. A foreign close is refused while the dispatch is still
+        // active and no lifetime pin remains; a dispatch that still holds a
+        // pin is drained by close before the document is deleted.
+        pin.reset();
+        if (!live) {
+            return;
+        }
+        try {
             if (deferredExternalIdentityMatches(*target, record.document)) {
-                live = target->getObjectByID(record.objectId);
-                if (live) {
-                    std::lock_guard backlinks(Internal::recomputeBacklinkMutex());
-                    const auto token = record.object.lock();
-                    if (!token || live->_recomputeBacklinkTarget != token
-                        || token->attachmentId != record.attachmentId) {
-                        live = nullptr;
-                    }
-                }
+                target->emitCollaborationTouchedObject(*live);
             }
         }
-        if (live) {
-            target->emitCollaborationTouchedObject(*live);
+        catch (...) {
+            try {
+                const auto identity = GetApplication().collaborationRegistry().identity(
+                    record.document.instanceId);
+                if (identity && *identity == record.document) {
+                    target->poisonCollaborationCommit(DeferredExternalRecomputeFailure);
+                }
+            }
+            catch (...) {
+            }
+            Document::poisonDeferredExternalRecomputeSource(record);
         }
+        // The signal may have closed the document. Do not touch it again.
+        target = nullptr;
+        live = nullptr;
     }
     catch (...) {
         if (target) {
@@ -2019,9 +2058,47 @@ void Document::enqueueDeferredExternalRecompute(
         if (!lane) {
             return;
         }
-        lane->postExternalRecompute([record] {
-            Document::executeDeferredExternalRecompute(record);
-        });
+        // Already on the foreign owner: run here. Waiting for our own queue
+        // would deadlock.
+        if (lane->isOwnerThread()) {
+            executeDeferredExternalRecompute(record);
+            return;
+        }
+
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        auto completion = std::make_shared<ExternalRecomputeCompletion>();
+        completion->done = done;
+        std::shared_ptr<DocumentExecutionLane> sourceLane;
+        if (isCollaborationOwnerThread()) {
+            sourceLane = DocumentExecutionLane::find(record.sourceDocument.instanceId);
+            completion->sourceLane = sourceLane;
+        }
+        // The task owns the only completion handle, so dropping the task
+        // (irrevocable close) wakes a waiter instead of leaving it blocked.
+        auto [future, task] = DocumentExecutionLane::makeDispatchTask(
+            [record, completion = std::move(completion)] {
+                static_cast<void>(completion);
+                Document::executeDeferredExternalRecompute(record);
+            });
+        static_cast<void>(future);
+
+        bool waitForCompletion = false;
+        {
+            std::lock_guard lock(lane->_mutex);
+            if (lane->_shutdownRequested || !lane->_ownerDocumentAlive || lane->_closeIrrevocable) {
+                return;
+            }
+            // Only an idle owner is waited on. A busy owner (open command, or a
+            // dispatch that may be waiting for us) keeps the touch queued.
+            waitForCompletion = static_cast<bool>(sourceLane) && !lane->_active
+                && lane->_activeDispatchCount == 0 && !lane->_applicationClosing
+                && lane->_dispatchQueue.empty();
+            lane->_dispatchQueue.push_back(std::move(task));
+            lane->_workAvailable.notify_one();
+        }
+        if (waitForCompletion) {
+            sourceLane->drainDispatchQueueUntil(*done);
+        }
     }
     catch (const DocumentWouldBlock&) {
     }
@@ -2154,6 +2231,13 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         d->collaborationLifecycleMutationBlockDepth.fetch_sub(1, std::memory_order_release);
         emitBecameStable();
         return;
+    }
+
+    // Touch foreign dependents before observer replay. An idle owner runs the
+    // touch before this returns, so an observer can close that document during
+    // publication. A busy owner keeps the touch queued.
+    for (const auto& record : externalRecomputes) {
+        enqueueDeferredExternalRecompute(record);
     }
 
     d->collaborationReplayingNotifications.store(true, std::memory_order_release);
@@ -2524,9 +2608,6 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         delete evictedUndo;
     }
     d->collaborationLifecycleMutationBlockDepth.fetch_sub(1, std::memory_order_release);
-    for (const auto& record : externalRecomputes) {
-        enqueueDeferredExternalRecompute(record);
-    }
     emitBecameStable();
 }
 

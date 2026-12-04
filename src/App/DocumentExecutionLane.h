@@ -361,6 +361,12 @@ public:
 
     void notifyCloseAdmissionReleased() const noexcept;
 
+    /** Wake an owner blocked in drainDispatchQueueUntil(). */
+    void wakeExternalWaiters() noexcept
+    {
+        _workAvailable.notify_all();
+    }
+
     [[nodiscard]] static std::shared_ptr<DocumentExecutionLane> find(
         DocumentInstanceId instanceId);
 
@@ -538,7 +544,11 @@ private:
     void startOwnerThread();
 
     void threadMain();
+    /** True when a non-owner close would destroy the document under a running dispatch. */
+    [[nodiscard]] bool unpinnedOwnerDispatchBlocksForeignClose() const noexcept;
     void drainDispatchQueue();
+    /** Owner thread: run queued dispatches until \p done, including ones posted by them. */
+    void drainDispatchQueueUntil(const std::atomic<bool>& done);
     void executeActiveCommand();
     void executeActiveRecompute();
     [[nodiscard]] bool executeInstantCommand(ActiveCommand& command);
