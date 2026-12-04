@@ -7,6 +7,7 @@ set -e
 . ci/woodpecker/build-jobs.sh
 if build_cache_enabled; then
   build_cache_lock build/debug
+  python3 ci/woodpecker/build_cache.py check-owner --build-dir build/debug
 fi
 jobs=$(cap_build_jobs "${FREECAD_BUILD_JOBS:-$(nproc)}")
 

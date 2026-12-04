@@ -9,6 +9,7 @@ python3 tests/cmake/test_e57_compiler_launchers.py -v
 if build_cache_enabled; then
   # freecad-debug-build saves the stamp after it compiles. The lock covers each
   # step, not the gap between them; build/debug is shared by every ci.yml run.
+  # freecad-debug-build stops if another pipeline restored the tree in that gap.
   build_cache_lock build/debug
   python3 ci/woodpecker/build_cache.py restore \
     --repo . \

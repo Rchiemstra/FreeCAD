@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "ci/woodpecker/build_cache.py"
@@ -154,6 +155,41 @@ class BuildCacheTests(unittest.TestCase):
         stamp["created"] -= 8 * 86400
         stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
         self.assertFalse(self.restore(max_age_days=7)["reused"])
+
+    def test_a_build_by_a_branch_without_the_cache_invalidates_the_stamp(self) -> None:
+        log = self.build / ".ninja_log"
+        self.restore()
+        log.write_text("# ninja log v5\n", encoding="utf-8")
+        self.save()
+        self.assertTrue(self.restore()["reused"])
+        self.save()
+
+        log.write_text("# ninja log v5\n0\t1\t2\ta.o\tff\n", encoding="utf-8")
+        (self.build / "a.o").write_text("object of another branch", encoding="utf-8")
+        self.assertFalse(self.restore()["reused"])
+        self.assertFalse((self.build / "a.o").exists())
+
+    def test_a_stamp_without_a_log_hash_is_still_accepted(self) -> None:
+        self.restore()
+        self.save()
+        stamp_path = self.build / self.mod.STAMP
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+        del stamp["ninja_log"]
+        stamp_path.write_text(json.dumps(stamp), encoding="utf-8")
+        self.assertTrue(self.restore()["reused"])
+
+    def test_only_the_pipeline_that_restored_the_tree_may_build_it(self) -> None:
+        with self.assertRaisesRegex(self.mod.CacheError, "not prepared"):
+            self.mod.check_owner(self.build)
+        command = ["check-owner", "--build-dir", str(self.build)]
+        with mock.patch.dict(os.environ, {"CI_PIPELINE_NUMBER": "7"}):
+            self.restore()
+            self.assertEqual(self.mod.main(command), 0)
+        with mock.patch.dict(os.environ, {"CI_PIPELINE_NUMBER": "8"}):
+            with self.assertRaisesRegex(self.mod.CacheError, "pipeline 7 took over"):
+                self.mod.check_owner(self.build)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.mod.main(command), 2)
 
     def test_save_without_restore_writes_nothing(self) -> None:
         self.build.mkdir(parents=True)

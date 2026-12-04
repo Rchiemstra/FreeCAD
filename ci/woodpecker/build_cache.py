@@ -25,6 +25,10 @@ Two files live inside the build tree:
 part way therefore leaves a tree that the next pipeline rebuilds from scratch,
 never one that claims to match its sources.
 
+A branch without this script can build in the same tree and leave the stamp in
+place. The stamp therefore holds a hash of Ninja's log, which every build
+changes. A tree whose log no longer matches is rebuilt from scratch.
+
 The tree is rebuilt from scratch when the key changes. The key covers the
 variant, the checkout and build paths, the CI image, the compiler, the
 configure options and the contents of the configure scripts. CMakeCache.txt
@@ -46,6 +50,7 @@ import time
 SCHEMA = 1
 STAMP = ".ci-build-cache.json"
 PENDING = ".ci-build-cache.pending.json"
+NINJA_LOG = ".ninja_log"
 GITLINK = "160000"
 
 
@@ -137,6 +142,13 @@ def _unlink(path: Path) -> None:
         pass
 
 
+def _ninja_log_hash(build_dir: Path) -> str:
+    try:
+        return hashlib.sha256((build_dir / NINJA_LOG).read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return "missing"
+
+
 def _inside(child: Path, parent: Path) -> bool:
     return child != parent and parent in child.parents
 
@@ -158,7 +170,9 @@ def wipe(repo: Path, build_dir: Path) -> None:
             child.unlink()
 
 
-def _reuse_reason(stamp: dict | None, key: str, now: float, max_age_days: float) -> str | None:
+def _reuse_reason(
+    stamp: dict | None, key: str, ninja_log: str, now: float, max_age_days: float
+) -> str | None:
     """Return why the tree cannot be reused, or None when it can."""
     if stamp is None:
         return "no stamp from a finished build"
@@ -168,6 +182,9 @@ def _reuse_reason(stamp: dict | None, key: str, now: float, max_age_days: float)
         return "image, compiler, paths or configure options changed"
     if not isinstance(stamp.get("files"), dict):
         return "stamp has no file list"
+    # Stamps saved before the log was recorded have no entry for it.
+    if stamp.get("ninja_log", ninja_log) != ninja_log:
+        return "another build used the tree after the stamp was saved"
     created = stamp.get("created")
     if not isinstance(created, (int, float)) or now - created > max_age_days * 86400:
         return f"tree is older than {max_age_days:g} days"
@@ -194,7 +211,7 @@ def restore(
     _unlink(stamp_path)
     _unlink(pending_path)
     now = time.time()
-    reason = _reuse_reason(stamp, key, now, max_age_days)
+    reason = _reuse_reason(stamp, key, _ninja_log_hash(build_dir), now, max_age_days)
     current: dict[str, str] | None = None
     if reason is None:
         try:
@@ -244,6 +261,20 @@ def restore(
     return result
 
 
+def check_owner(build_dir: Path) -> None:
+    """Fail unless this pipeline was the last one to restore ``build_dir``."""
+    pending = _read_json(build_dir.resolve() / PENDING)
+    if pending is None:
+        raise CacheError(f"{build_dir} was not prepared by a restore, or was built since")
+    owner = pending.get("pipeline")
+    current = os.environ.get("CI_PIPELINE_NUMBER", "")
+    if owner != current:
+        raise CacheError(
+            f"pipeline {owner or '?'} took over {build_dir} after pipeline {current or '?'} "
+            "configured it; run this pipeline again"
+        )
+
+
 def save(repo: Path, build_dir: Path) -> bool:
     repo = repo.resolve()
     build_dir = build_dir.resolve()
@@ -266,6 +297,7 @@ def save(repo: Path, build_dir: Path) -> bool:
             continue
     stamp = dict(pending)
     stamp["files"] = files
+    stamp["ninja_log"] = _ninja_log_hash(build_dir)
     stamp["saved"] = time.time()
     _write_json(build_dir / STAMP, stamp)
     _unlink(pending_path)
@@ -289,6 +321,9 @@ def _parser() -> argparse.ArgumentParser:
     sav = sub.add_parser("save", help="record the sources this tree was built from")
     sav.add_argument("--repo", type=Path, default=default_repo)
     sav.add_argument("--build-dir", type=Path, required=True)
+
+    own = sub.add_parser("check-owner", help="fail if another pipeline prepared the tree since our restore")
+    own.add_argument("--build-dir", type=Path, required=True)
     return parser
 
 
@@ -304,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.key_file,
                 max_age_days=args.max_age_days,
             )
+        elif args.command == "check-owner":
+            check_owner(args.build_dir)
         else:
             save(args.repo, args.build_dir)
     except CacheError as exc:
