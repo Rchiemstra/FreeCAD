@@ -892,6 +892,21 @@ def _python_package_root(name: str) -> Path:
     return path.parent
 
 
+def _defines_tests(path: Path) -> bool:
+    """Tell a pytest module from a product file such as CAM's test_post.py.
+
+    A file that cannot be parsed counts as a test, so pytest reports the error.
+    """
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return True
+    return any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test")
+        for node in ast.walk(tree)
+    )
+
+
 def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
     tests: set[str] = set()
     roots: set[Path] = set()
@@ -914,7 +929,7 @@ def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
             if any(part in {".git", "__pycache__", "3rdParty"} for part in candidate.parts):
                 continue
             tests.add(candidate.relative_to(repo_root).as_posix())
-    return sorted(tests)
+    return sorted(name for name in tests if _defines_tests(repo_root / name))
 
 
 def gtest_cases_ran(output: str) -> int:

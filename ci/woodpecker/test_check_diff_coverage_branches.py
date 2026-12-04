@@ -135,6 +135,8 @@ class DiffCoverageBranchTests(unittest.TestCase):
             nested = root / "src" / "Mod" / "Part" / "Gui"
             nested.mkdir(parents=True)
             (nested / "test_gui.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            (nested / "test_post.py").write_text("import FreeCAD\n", encoding="utf-8")
+            (nested / "test_broken.py").write_text("def broken(:\n", encoding="utf-8")
             (root / "src" / "Mod" / "Part" / "App").mkdir()
             (root / "src" / "Mod" / "Part" / "App" / "Foo.py").write_text("x = 1\n", encoding="utf-8")
             found = gate._python_test_files(root, {
@@ -146,6 +148,8 @@ class DiffCoverageBranchTests(unittest.TestCase):
             })
             self.assertIn("pkg/test_self.py", found)
             self.assertIn("src/Mod/Part/Gui/test_gui.py", found)
+            self.assertNotIn("src/Mod/Part/Gui/test_post.py", found)
+            self.assertIn("src/Mod/Part/Gui/test_broken.py", found)
             self.assertEqual(gate.run_python_coverage(root, {"missing/dir/file.py"}, root / "out.json"), {})
         edges = {
             "empty": gate.NinjaEdge("empty", "CXX", [], {}),
