@@ -37,9 +37,14 @@
 # endif
 #endif
 
-#if defined(FC_PART_THREAD_SANITIZER) && OCC_VERSION_HEX >= 0x070400
 namespace
 {
+#if defined(FC_PART_THREAD_SANITIZER)
+constexpr bool underThreadSanitizer = true;
+#else
+constexpr bool underThreadSanitizer = false;
+#endif
+
 // ThreadSanitizer cannot see TBB's task handoff, because libtbb is not
 // instrumented. On a TBB-built OCCT every parallel algorithm then shows up as
 // calloc/free and Standard_Mutex init/lock races between the caller and a
@@ -47,25 +52,18 @@ namespace
 // hands tasks over through pthread conditions, which ThreadSanitizer
 // intercepts. makeElementBoolean switches production to that pool on its
 // first call. A ThreadSanitizer build switches when Part loads, so a parallel
-// algorithm that runs before any makeElementBoolean is checked as well.
-const bool useOcctThreadsUnderThreadSanitizer = [] {
-    OSD_Parallel::SetUseOcctThreads(Standard_True);
-    return true;
+// algorithm that runs before any makeElementBoolean is checked as well. Every
+// other build keeps the pool that OCCT chose.
+const bool usesOcctThreads = [] {
+    OSD_Parallel::SetUseOcctThreads(underThreadSanitizer || OSD_Parallel::ToUseOcctThreads());
+    return OSD_Parallel::ToUseOcctThreads();
 }();
 }  // namespace
-#endif
 
 bool Part::booleanRunParallel(bool requested)
 {
-    if (!requested) {
-        return false;
-    }
     // 7.9 mutex race and OCCT 8 myState race. Older versions honor requested.
-#if OCC_VERSION_HEX >= 0x070900
-    return false;
-#else
-    return true;
-#endif
+    return requested && OCC_VERSION_HEX < 0x070900;
 }
 
 void Part::setBooleanParallelMode(bool requested)

@@ -270,10 +270,7 @@ class BaseExport StringWriter: public Writer
 {
 
 public:
-    ~StringWriter() override
-    {
-        closeCharStream();
-    }
+    ~StringWriter() override;
     std::ostream& Stream() override
     {
         return StrStream;

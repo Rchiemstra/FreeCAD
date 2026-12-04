@@ -109,8 +109,9 @@ void MeasureManager::addMeasureType(std::string id,
                                     MeasureValidateMethod validatorCb,
                                     MeasurePrioritizeMethod prioritizeCb)
 {
-    addMeasureType(
-        new MeasureType {id, label, measureObj, validatorCb, prioritizeCb, false, nullptr});
+    MeasureType* mType =
+        new MeasureType {id, label, measureObj, validatorCb, prioritizeCb, false, nullptr};
+    _mMeasureTypes.emplace_back(mType);
 }
 
 void MeasureManager::addMeasureType(const char* id,

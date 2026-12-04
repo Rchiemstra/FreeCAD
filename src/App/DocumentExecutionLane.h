@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <future>
 #include <functional>
 #include <memory>
@@ -382,6 +383,13 @@ private:
             || (_active && _active->command.kind == DocumentCommandKind::Close);
     }
 
+    static void rethrowFailure(const std::exception_ptr& failure)
+    {
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    }
+
     template<typename Fn>
     static auto makeDispatchTask(
         Fn&& fn
@@ -414,11 +422,7 @@ private:
                     }
                     sharedFn.reset();
                     finishDispatch();
-                    (*deliver)([&failure] {
-                        if (failure) {
-                            std::rethrow_exception(failure);
-                        }
-                    });
+                    (*deliver)([&failure] { rethrowFailure(failure); });
                 }
                 else if constexpr (std::is_reference_v<Result>) {
                     std::remove_reference_t<Result>* resultPtr = nullptr;
@@ -431,9 +435,7 @@ private:
                     sharedFn.reset();
                     finishDispatch();
                     (*deliver)([&failure, resultPtr]() -> Result {
-                        if (failure) {
-                            std::rethrow_exception(failure);
-                        }
+                        rethrowFailure(failure);
                         return *resultPtr;
                     });
                 }
@@ -448,9 +450,7 @@ private:
                     sharedFn.reset();
                     finishDispatch();
                     (*deliver)([&failure, &result]() -> Result {
-                        if (failure) {
-                            std::rethrow_exception(failure);
-                        }
+                        rethrowFailure(failure);
                         // Destroy the lane's object on this owner thread before the future
                         // wakes a waiter, also when moving it out throws.
                         struct Release

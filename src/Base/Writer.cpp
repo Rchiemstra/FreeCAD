@@ -392,6 +392,11 @@ ZipWriter::~ZipWriter()
     ZipStream.close();
 }
 
+StringWriter::~StringWriter()
+{
+    closeCharStream();
+}
+
 // ----------------------------------------------------------------------------
 
 FileWriter::FileWriter(const char* DirName)

@@ -265,9 +265,6 @@ bool RecoveryWriteExecutor::cancelDocument(App::Document& document, bool complet
             ++it;  // Any running task holds its own pin and keeps its reservation.
         }
     }
-    if (cancelled && d->jobs.empty()) {
-        d->timer.stop();
-    }
     return cancelled;
 }
 
