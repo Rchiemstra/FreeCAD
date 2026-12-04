@@ -384,6 +384,7 @@ class DiscoveryFalseGreenTests(unittest.TestCase):
             "TestCoinNodeSnapshots",
             "TestViewProviderLink",
             "TestPartPreview",
+            "TestStartGui",
         )
         rc, suites, err = discover_gui_suites(
             0,
@@ -433,6 +434,7 @@ class DiscoveryFalseGreenTests(unittest.TestCase):
             *FULL_SUITES,
             "TestPartPreview",
             "TestPartPreview",
+            "TestStartGui",
         )
         rc, suites, err = discover_gui_suites(
             0,
@@ -442,7 +444,7 @@ class DiscoveryFalseGreenTests(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertEqual(err, "")
-        self.assertEqual(suites, ["Workbench", "Menu", *FULL_SUITES, "TestPartPreview"])
+        self.assertEqual(suites, ["Workbench", "Menu", *FULL_SUITES, "TestPartPreview", "TestStartGui"])
 
     def test_failed_console_listing_is_preserved(self):
         rc, suites, err = discover_gui_suites(
@@ -600,6 +602,7 @@ class GateVerdicts(unittest.TestCase):
             "TestCoinNodeSnapshots",
             "TestViewProviderLink",
             "TestPartPreview",
+            "TestStartGui",
         )
         run, seen = _fake_freecad(
             {"Workbench": (1, _unittest_output(2, "FAILED (failures=1)"))},

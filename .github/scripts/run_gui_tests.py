@@ -80,6 +80,7 @@ NEWLY_REQUIRED_GUI_SUITES: tuple[str, ...] = (
     "TestCoinNodeSnapshots",
     "TestViewProviderLink",
     "TestPartPreview",
+    "TestStartGui",
 )
 
 # Diagnostic class units. Never a substitute for the aggregate TestSketcherGui.
