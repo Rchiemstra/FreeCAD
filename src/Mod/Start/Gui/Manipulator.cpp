@@ -79,7 +79,10 @@ void StartGui::Manipulator::modifyMenuBar(Gui::MenuItem* menuBar)
 
     // Not every workbench has this entry: the help menu of the NoneWorkbench does not.
     Gui::MenuItem* helpMenu = menuBar->findItem("&Help");
-    Gui::MenuItem* firstItem = helpMenu ? helpMenu->findItem("Std_FreeCADUserHub") : nullptr;
+    if (!helpMenu) {
+        return;
+    }
+    Gui::MenuItem* firstItem = helpMenu->findItem("Std_FreeCADUserHub");
     if (!firstItem) {
         return;
     }

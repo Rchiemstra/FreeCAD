@@ -141,6 +141,10 @@ bool samePlacementValues(const Base::Placement& left, const Base::Placement& rig
            ) == 0;
 }
 
+void logFailure(const char* step, const char* reason)
+{
+    FC_ERR(step << " failed: " << reason);
+}
 
 SolveResult validateSolvedJointRelations(
     AssemblyObject* assembly, const std::vector<App::DocumentObject*>* joints = nullptr
@@ -187,7 +191,7 @@ SolveResult validateSolvedJointRelations(
         }
         Py::Object result(checked, true);
         if (!PyList_Check(result.ptr())) {
-            FC_ERR("Assembly relation validation failed: violatedJointLabels must return a list");
+            logFailure("Assembly relation validation", "violatedJointLabels must return a list");
             return SolveResult::ValidationFailed;
         }
         if (PyList_Size(result.ptr()) > 0) {
@@ -196,7 +200,7 @@ SolveResult validateSolvedJointRelations(
         return SolveResult::Success;
     }
     catch (const Base::Exception& exception) {
-        FC_ERR("Assembly relation validation failed: " << exception.what());
+        logFailure("Assembly relation validation", exception.what());
         return SolveResult::ValidationFailed;
     }
     catch (const Py::Exception&) {
@@ -991,11 +995,11 @@ SolveResult AssemblyObject::solve(bool enableRedo)
         return finish(result);
     }
     catch (const Base::Exception& e) {
-        FC_ERR("Solve failed: " << e.what());
+        logFailure("Solve", e.what());
         return finish(SolveResult::SolverFailure);
     }
     catch (const std::exception& e) {
-        FC_ERR("Solve failed: " << e.what());
+        logFailure("Solve", e.what());
         return finish(SolveResult::SolverFailure);
     }
     catch (const Py::Exception&) {
@@ -1003,7 +1007,7 @@ SolveResult AssemblyObject::solve(bool enableRedo)
             // Native callers need not hold the GIL, see validateSolvedJointRelations().
             Base::PyGILStateLocker gil;
             Base::PyException exception;
-            FC_ERR("Solve failed: " << exception.what());
+            logFailure("Solve", exception.what());
             exception.reportException();
         }
         return finish(SolveResult::SolverFailure);
