@@ -1073,7 +1073,9 @@ void noteInListAdjacency(const App::DocumentObject& object)
     state->entered = true;
     state->snapped = state->seen.back();
     state->cv.notify_all();
-    static_cast<void>(state->cv.wait_for(lock, 3s, [&] { return state->release; }));
+    // The writer signals on both the probe and its own timeout. A timed wait
+    // returns while that thread is still storing `excluded`.
+    state->cv.wait(lock, [&] { return state->release; });
     if (state->writer) {
         const auto& links = object.getInList();
         state->snapshotContainsWriter =
@@ -1093,7 +1095,8 @@ void notePropAdjacency()
     }
     state->entered = true;
     state->cv.notify_all();
-    static_cast<void>(state->cv.wait_for(lock, 3s, [&] { return state->release; }));
+    // Same as noteInListAdjacency: stay paused until the writer signals.
+    state->cv.wait(lock, [&] { return state->release; });
 }
 
 void probeBacklinkMutex(BacklinkPause& state)
@@ -1144,6 +1147,19 @@ PauseObservation pauseDuringAdjacencyRead(Operation&& operation,
     struct Guard {
         std::thread& writerThread;
         bool propertyReader;
+        bool joined {false};
+
+        void joinWriter()
+        {
+            if (joined) {
+                return;
+            }
+            if (writerThread.joinable()) {
+                writerThread.join();
+            }
+            joined = true;
+        }
+
         ~Guard()
         {
             if (propertyReader) {
@@ -1157,14 +1173,15 @@ PauseObservation pauseDuringAdjacencyRead(Operation&& operation,
                 activeBacklinkPause->release = true;
                 activeBacklinkPause->cv.notify_all();
             }
-            if (writerThread.joinable()) {
-                writerThread.join();
-            }
+            joinWriter();
             activeBacklinkPause = nullptr;
         }
     } guard {writerThread, propertyReader};
 
     std::forward<Operation>(operation)();
+    // The writer's store of `excluded` happens-before this join. Copying the
+    // observation first raced that store when the writer was still delayed.
+    guard.joinWriter();
     PauseObservation observation;
     observation.entered = state.entered;
     observation.excluded = state.excluded;
