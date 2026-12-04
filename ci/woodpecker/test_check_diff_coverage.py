@@ -790,6 +790,146 @@ class ToolSmokeTests(unittest.TestCase):
             self.assertEqual(covered[name][4].count, 1)
             self.assertTrue(all(count > 0 for count in covered[name][3].branches))
 
+    def test_relinked_programs_and_suites_run_from_a_copy_of_the_build_tree(self):
+        if shutil.which("g++") is None or shutil.which("gcov") is None:
+            self.skipTest("g++/gcov are not installed")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            test = root / "tests" / "src" / "App" / "Widget.cpp"
+            library = root / "src" / "Mod" / "Import" / "App" / "Reader.cpp"
+            for path in (test, library):
+                path.parent.mkdir(parents=True)
+            # Like a FreeCAD test program: the data lies next to the program's own directory.
+            test.write_text(
+                "#include <cstdio>\n"
+                "#include <filesystem>\n"
+                "int main() {\n"
+                "  auto home = std::filesystem::read_symlink(\"/proc/self/exe\").parent_path().parent_path();\n"
+                "  if (!std::filesystem::exists(home / \"tests\" / \"data\" / \"model.txt\"))\n"
+                "    return 5;\n"
+                "  std::puts(\"[==========] 1 test from 1 test suite ran.\");\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            library.write_text(
+                "extern \"C\" int read_part(int value) {\n"
+                "  return value + 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            build = root / "build"
+            module = build / "Mod" / "Import"
+            for path in (module, build / "tests" / "data", build / "bin"):
+                path.mkdir(parents=True)
+            (build / "tests" / "data" / "model.txt").write_text("model", encoding="utf-8")
+            (module / "Init.py").write_text(
+                "import FreeCAD\n"
+                "# FreeCAD.__unit_test__ += [\"TestDisabled\"]\n"
+                "FreeCAD.__unit_test__ += [\"TestReader\"]\n",
+                encoding="utf-8",
+            )
+            command = root / "command.cpp"
+            command.write_text(
+                "#include <cstdio>\n"
+                "#include <cstdlib>\n"
+                "#include <cstring>\n"
+                "#include <dlfcn.h>\n"
+                "int main(int argc, char** argv) {\n"
+                "  if (argc != 3 || std::strcmp(argv[2], \"TestReader\") || !std::getenv(\"FREECAD_USER_HOME\"))\n"
+                "    return 3;\n"
+                f"  void* lib = dlopen(\"{module / 'Import.so'}\", RTLD_NOW);\n"
+                "  if (!lib || reinterpret_cast<int (*)(int)>(dlsym(lib, \"read_part\"))(1) != 2)\n"
+                "    return 4;\n"
+                "  std::fputs(\"Ran 2 tests in 0.001s\\n\\nOK (skipped=1)\\n\", stderr);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            program = build / "tests" / "App_tests_run"
+            for arguments in (
+                ["-shared", "-fPIC", "-o", str(module / "Import.so"), str(library)],
+                ["-std=c++17", "-o", str(build / "bin" / "FreeCADCmd"), str(command), "-ldl"],
+                ["-std=c++17", "-o", str(program), str(test)],
+            ):
+                subprocess.run(["g++", *arguments], check=True)
+            (build / "build.ninja").write_text(
+                "rule CXX\n"
+                "  command = g++ -std=c++17 -fPIC -o $out -c $in\n"
+                "rule LINKSO\n"
+                "  command = g++ -shared -o $TARGET_FILE $in\n"
+                "rule LINKEXE\n"
+                "  command = g++ -o $TARGET_FILE $in\n"
+                f"build tests/Widget.cpp.o: CXX {test}\n"
+                f"build src/Mod/Import/App/Reader.cpp.o: CXX {library}\n"
+                "build Mod/Import/Import.so: LINKSO src/Mod/Import/App/Reader.cpp.o\n"
+                "build tests/App_tests_run: LINKEXE tests/Widget.cpp.o\n",
+                encoding="utf-8",
+            )
+            names = {"tests/src/App/Widget.cpp", "src/Mod/Import/App/Reader.cpp"}
+            covered = gate.run_cpp_coverage(root, build, names, jobs=1)
+            self.assertEqual(covered["tests/src/App/Widget.cpp"][7].count, 1)
+            self.assertEqual(covered["src/Mod/Import/App/Reader.cpp"][2].count, 1)
+            with mock.patch.object(gate, "unittest_cases_ran", return_value=0):
+                with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
+                    gate.run_cpp_coverage(root, build, names, jobs=1)
+
+    def test_functional_suites_cover_libraries_without_a_test_program(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            (tree / "tests").mkdir()
+            for name in ("Assembly", "AssemblyGui", "Material"):
+                (tree / "tests" / f"{name}_tests_run").write_text("", encoding="utf-8")
+            for module, name, text in (
+                ("Assembly", "Init.py", "FreeCAD.__unit_test__ += ['TestAssemblyWorkbench']\n"),
+                ("Material", "Init.py", "FreeCAD.__unit_test__ += ['TestMaterialsApp']\n"),
+                ("Part", "Init.py", "FreeCAD.__unit_test__ += ['TestPartApp']\n"),
+                ("Part", "InitGui.py",
+                 "count += 1\nApp.__unit_test__ += ['TestPartGui']\nApp.__unit_test__ += ['TestPartPreview']\n"),
+            ):
+                (tree / "Mod" / module).mkdir(parents=True, exist_ok=True)
+                (tree / "Mod" / module / name).write_text(text, encoding="utf-8")
+            self.assertEqual(
+                gate.functional_suites(tree, [
+                    "lib/libFreeCADApp.so",
+                    "tests/App_tests_run",
+                    "Mod/Start/StartGui.so",
+                    "Mod/Part/PartGui.so",
+                    "Mod/Part/Part.so",
+                    "Mod/Assembly/AssemblyApp.so",
+                    "Mod/Assembly/AssemblyGui.so",
+                    "Mod/Material/Materials.so",
+                ]),
+                [("TestPartApp", False), ("TestPartGui", True), ("TestPartPreview", True)],
+            )
+
+    def test_a_gui_suite_gets_a_display_and_a_home_of_its_own(self):
+        calls = []
+
+        def run(command, cwd, env):
+            calls.append((command, cwd, env))
+            return subprocess.CompletedProcess(command, 0, "", "Ran 3 tests in 1.5s\n\nOK\n")
+
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            with mock.patch.object(gate, "_run", side_effect=run):
+                self.assertEqual(gate.run_suite(root, "TestPartGui", True, {"DISPLAY": ":0"}, root / "home"), 3)
+            command, cwd, env = calls[0]
+            self.assertEqual(command[0], "xvfb-run")
+            self.assertEqual(command[-3:], [str(root / "bin" / "FreeCAD"), "-t", "TestPartGui"])
+            self.assertEqual(cwd, root)
+            self.assertNotIn("DISPLAY", env)
+            self.assertEqual(env["QT_QPA_PLATFORM"], "xcb")
+            self.assertTrue(Path(env["FREECAD_USER_DATA"]).is_dir())
+
+    def test_unittest_cases_ran_counts_executed_tests(self):
+        for output, expected in (
+            ("Ran 3 tests in 0.1s\n\nOK\n", 3),
+            ("Ran 1 test in 0.1s\n\nOK (skipped=1)\n", 0),
+            ("Ran 4 tests in 0.1s\n\nOK (expected failures=1, skipped=2)\n", 2),
+            ("no summary", 0),
+        ):
+            self.assertEqual(gate.unittest_cases_ran(output), expected)
+
     def test_the_library_redirect_needs_a_compiler(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             with mock.patch.object(gate, "_which", return_value=None):

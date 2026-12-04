@@ -1175,6 +1175,9 @@ def require_cpp_execution(gcda_files, executed_tests):
         )
 
 
+# A hung suite must not hold the step until the pipeline ends.
+_SUITE_TIMEOUT = 1800
+
 _REDIRECT_SOURCE = r"""
 // Python imports a module by its path in the build tree (Mod/Part/Part.so),
 // which LD_LIBRARY_PATH does not affect. Without this shim the test process
@@ -1229,6 +1232,91 @@ def coverage_run_environment(build_dir: Path, lib_dir: Path, shim: Path) -> dict
     env["FC_DIFFCOV_BUILD_DIR"] = str(build_dir.resolve())
     env["FC_DIFFCOV_LIB_DIR"] = str(lib_dir.resolve())
     return env
+
+
+def run_tree(build_dir: Path, lib_dir: Path, private: Path, linked_outputs: list[str]) -> Path:
+    """The build tree as the tests see it: every relinked program is its instrumented copy.
+
+    A program finds its home directory, and with it the test data, through
+    /proc/self/exe. So the copies must lie at the same place in a build tree;
+    all other entries are links to the real one.
+    """
+    programs = {output for output in linked_outputs if Path(output).suffix != ".so"}
+    directories = {str(parent) for output in programs for parent in Path(output).parents}
+    tree = private / "tree"
+    for directory in sorted(directories | {"."}):
+        (tree / directory).mkdir()
+        source = build_dir / directory
+        for entry in sorted(source.iterdir()) if source.is_dir() else ():
+            name = str(Path(directory) / entry.name)
+            if name not in programs and name not in directories:
+                (tree / name).symlink_to(entry.resolve())
+    for output in programs:
+        os.link(lib_dir / Path(output).name, tree / output)
+    return tree
+
+
+def registered_suites(init: Path) -> list[str]:
+    """The test suites that a module's Init.py or InitGui.py adds to FreeCAD.__unit_test__."""
+    if not init.is_file():
+        return []
+    return [
+        name
+        for node in ast.walk(ast.parse(init.read_text(encoding="utf-8")))
+        if isinstance(node, ast.AugAssign)
+        and isinstance(node.target, ast.Attribute)
+        and node.target.attr == "__unit_test__"
+        for name in ast.literal_eval(node.value)
+    ]
+
+
+def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
+    """(suite, needs a GUI) for every instrumented module library without its own test program.
+
+    Nothing else would execute the changed code of such a library. The suites of
+    the other modules run in the unit, integration and e2e steps.
+    """
+    suites: list[tuple[str, bool]] = []
+    for output in sorted(linked_outputs):
+        library = Path(output)
+        if library.parts[0] != "Mod" or library.suffix != ".so":
+            continue
+        module, stem = library.parts[1], library.stem
+        gui = stem.endswith("Gui")
+        programs = {stem} if gui else {stem, stem.removesuffix("App"), module}
+        if any((tree / "tests" / f"{name}_tests_run").is_file() for name in programs):
+            continue
+        init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
+        suites += [(name, gui) for name in registered_suites(init)]
+    return list(dict.fromkeys(suites))
+
+
+def unittest_cases_ran(output: str) -> int:
+    """How many tests of a unittest run were executed and not skipped."""
+    ran = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
+    skipped = re.findall(r"^OK \(.*?\bskipped=(\d+)", output, re.MULTILINE)
+    return int(ran[-1]) - int(skipped[-1] if skipped else 0) if ran else 0
+
+
+def run_suite(tree: Path, name: str, gui: bool, env: dict[str, str], home: Path) -> int:
+    """Run one suite inside FreeCAD with a home directory of its own."""
+    env = dict(env)
+    for variable, directory in (
+        ("HOME", "home"), ("FREECAD_USER_HOME", "home"), ("TMPDIR", "tmp"),
+        ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("FREECAD_USER_DATA", "data"),
+    ):
+        path = home / directory
+        path.mkdir(parents=True, exist_ok=True)
+        env[variable] = str(path)
+    command = ["timeout", "-k", "30", str(_SUITE_TIMEOUT)]
+    if gui:
+        env.pop("DISPLAY", None)
+        env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+        env["QT_QPA_PLATFORM"] = "xcb"
+        command = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24", *command]
+    program = tree / "bin" / ("FreeCAD" if gui else "FreeCADCmd")
+    proc = _run([*command, str(program), "-t", name], cwd=tree, env=env)
+    return unittest_cases_ran(proc.stdout + proc.stderr)
 
 
 def run_cpp_coverage(
@@ -1287,9 +1375,11 @@ def run_cpp_coverage(
         _run(["sh", str(script)], cwd=build_dir)
         linked_outputs.append(edge.output)
     env = coverage_run_environment(build_dir, lib_dir, build_library_redirect(private))
-    binaries = relevant_test_binaries(build_dir, edges, linked_outputs, set(object_map))
-    if not binaries:
-        binaries = binaries_to_run(build_dir, lib_dir, linked_outputs)
+    tree = run_tree(build_dir, lib_dir, private, linked_outputs)
+    binaries = relevant_test_binaries(tree, edges, linked_outputs, set(object_map))
+    suites = functional_suites(tree, linked_outputs)
+    if not binaries and not suites:
+        binaries = binaries_to_run(tree, lib_dir, linked_outputs)
     executed_tests = 0
     for binary in binaries:
         print(f"== coverage run {binary.name} ==", flush=True)
@@ -1301,6 +1391,12 @@ def run_cpp_coverage(
         ran = gtest_cases_ran(proc.stdout + proc.stderr)
         if ran <= 0:
             raise RuntimeError(f"{binary.name} executed zero tests")
+        executed_tests += ran
+    for name, gui in suites:
+        print(f"== coverage run {name} ==", flush=True)
+        ran = run_suite(tree, name, gui, env, private / "home" / name)
+        if ran <= 0:
+            raise RuntimeError(f"{name} executed zero tests")
         executed_tests += ran
     gcda_files = list((private / "obj").rglob("*.gcda"))
     require_cpp_execution(gcda_files, executed_tests)
