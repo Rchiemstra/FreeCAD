@@ -392,11 +392,19 @@ public:
                        App::DocumentObject* newObj,
                        const std::vector<std::string>& subs);
 
+    /// Keep affected documents admitted across a geometry change that needs the old shape.
+    static std::vector<std::shared_ptr<Document>> admitElementReferences(DocumentObject* feature);
+
     /// Update all element references in all link properties of \a feature
     static void updateElementReferences(DocumentObject* feature, bool reverse = false);
 
     /// Update all element references in the _ElementRefMap
     static void updateAllElementReferences(const std::vector<DocumentT>& newDocs, bool reverse = false);
+
+    /// Refuse reentrant removal of a property serving a link reference callback.
+    static void ensureReferenceRemovalAllowed(const Property*);
+    static void ensureReferenceObjectRemovalAllowed(const DocumentObject*);
+    static void ensureReferenceDocumentClearAllowed(const Document*);
 
     /// Snapshot of property addresses for identity comparisons.
     static std::unordered_set<PropertyLinkBase*> getElementReferences(DocumentObject*);
@@ -575,7 +583,7 @@ public:
 
     struct LabelReferenceUpdate
     {
-        std::function<Property*()> resolve;
+        std::function<bool(const std::function<void(Property&)>&)> withProperty;
         std::unique_ptr<Property> value;
     };
 
@@ -668,6 +676,11 @@ protected:
 
 private:
     void unregisterLabelReferencesLocked();
+    void registerLabelReferences(
+        std::vector<std::string>&& labels,
+        bool reset,
+        std::uint64_t labelDocument
+    );
     void registerElementReference(DocumentObject* feature);
 
     std::set<std::string> _LabelRefs;

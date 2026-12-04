@@ -1715,9 +1715,9 @@ void PropertyString::setValue(const char* newValue)
 
     if (obj && obj->getDocument() && this == &obj->Label) {
         for (auto& change : propChanges) {
-            if (auto* property = change.resolve()) {
-                Internal::PreparedLabelReferenceUpdates::admit(*obj->getDocument(), *property);
-            }
+            change.withProperty([&](Property& property) {
+                Internal::PreparedLabelReferenceUpdates::admit(*obj->getDocument(), property);
+            });
         }
         Internal::PreparedLabelReferenceUpdates::activate(*obj->getDocument());
     }
@@ -1729,14 +1729,12 @@ void PropertyString::setValue(const char* newValue)
         if (obj
             && Internal::PreparedLabelReferenceUpdates::apply(
                 *obj->getDocument(),
-                change.resolve,
+                change.withProperty,
                 *change.value
             )) {
             continue;
         }
-        if (auto* property = change.resolve()) {
-            property->Paste(*change.value);
-        }
+        change.withProperty([&](Property& property) { property.Paste(*change.value); });
     }
     // Commit notifications may dispatch work to a referencing document.
     propChanges.clear();

@@ -40,6 +40,7 @@
 #include <App/DocumentObject.h>
 #include <App/DynamicProperty.h>
 #include <App/ObjectIdentifier.h>
+#include <App/PropertyLinks.h>
 #include <Base/Console.h>
 #include <Base/Exception.h>
 #include <Base/FileInfo.h>
@@ -64,8 +65,22 @@ PropertyPartShape::PropertyPartShape() = default;
 
 PropertyPartShape::~PropertyPartShape() = default;
 
+static std::vector<std::shared_ptr<App::Document>> admitShapeReferences(
+    const PropertyPartShape& property
+)
+{
+    auto* feature = freecad_cast<Part::Feature*>(property.getContainer());
+    auto* document = feature ? feature->getDocument() : nullptr;
+    if (!document || document->testStatus(App::Document::Restoring)
+        || document->isPerformingTransaction()) {
+        return {};
+    }
+    return App::PropertyLinkBase::admitElementReferences(feature);
+}
+
 void PropertyPartShape::setValue(const TopoShape& sh)
 {
+    const auto references = admitShapeReferences(*this);
     aboutToSetValue();
     _Shape = sh;
     auto obj = freecad_cast<App::DocumentObject*>(getContainer());
@@ -96,6 +111,7 @@ void PropertyPartShape::setValue(const TopoShape& sh)
 
 void PropertyPartShape::setValue(const TopoDS_Shape& sh, bool resetElementMap)
 {
+    const auto references = admitShapeReferences(*this);
     aboutToSetValue();
     auto obj = dynamic_cast<App::DocumentObject*>(getContainer());
     if (obj) {
@@ -172,6 +188,7 @@ Base::Matrix4D PropertyPartShape::getTransform() const
 
 void PropertyPartShape::transformGeometry(const Base::Matrix4D& rclTrf)
 {
+    const auto references = admitShapeReferences(*this);
     aboutToSetValue();
     _Shape.transformGeometry(rclTrf);
     hasSetValue();
@@ -558,6 +575,7 @@ void PropertyPartShape::Restore(Base::XMLReader& reader)
     }
 
     if (!shape.isNull() || !_Shape.isNull()) {
+        const auto references = admitShapeReferences(*this);
         aboutToSetValue();
         _Shape.setShape(shape.getShape(), false);
         hasSetValue();

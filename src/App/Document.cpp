@@ -2541,6 +2541,10 @@ Property* Document::addDynamicProperty(std::string_view type,
                                        bool ro,
                                        bool hidden)
 {
+    auto admission = d->executionLane ? d->executionLane->accessLinkReferences() : nullptr;
+    if (d->executionLane && !admission) {
+        throw DocumentWouldBlock("cannot add a property while the document is closing");
+    }
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::addDynamicProperty");
@@ -2580,6 +2584,10 @@ bool Document::changeDynamicProperty(const Property* property,
 
 bool Document::renameDynamicProperty(Property* property, const char* name)
 {
+    auto admission = d->executionLane ? d->executionLane->accessLinkReferences() : nullptr;
+    if (d->executionLane && !admission) {
+        return false;
+    }
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::renameDynamicProperty");
@@ -2592,10 +2600,15 @@ bool Document::renameDynamicProperty(Property* property, const char* name)
 
 bool Document::removeDynamicProperty(const char* name)
 {
+    auto admission = d->executionLane ? d->executionLane->accessLinkReferences() : nullptr;
+    if (d->executionLane && !admission) {
+        return false;
+    }
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::removeDynamicProperty");
     auto* property = getDynamicPropertyByName(name);
+    PropertyLinkBase::ensureReferenceRemovalAllowed(property);
     const bool track = dynamicPropertySchemaAffectsPersistence(property);
     const bool removed = PropertyContainer::removeDynamicProperty(name);
     if (removed && track) {
@@ -3816,12 +3829,26 @@ bool Document::isTransactionEmpty() const
         // return d->activeUndoTransaction->isEmpty();
 }
 
+static std::shared_ptr<Document> admitObjectIndexMutation(Document& document)
+{
+    if (auto* lane = document.executionLane()) {
+        auto admission = lane->accessLinkReferences();
+        if (!admission) {
+            throw DocumentWouldBlock("cannot edit objects while the document is closing");
+        }
+        return admission;
+    }
+    return {};
+}
+
 static std::vector<DocumentRevisionPublicationRequest>
 documentClearPublicationRequests(const Document& document,
                                  const std::vector<DocumentObject*>& objects);
 
 void Document::clearDocument() // NOLINT
 {
+    const auto admission = admitObjectIndexMutation(*this);
+    PropertyLinkBase::ensureReferenceDocumentClearAllowed(this);
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::clearDocument");
@@ -6743,6 +6770,8 @@ void Document::restore(const char* filename,
                        bool delaySignal,
                        const std::vector<std::string>& objNames)
 {
+    const auto admission = admitObjectIndexMutation(*this);
+    PropertyLinkBase::ensureReferenceDocumentClearAllowed(this);
     enforceAtomicPresentationMutationTarget(*this);
     const bool previousFileChangeSuppression = d->suppressFileChangeTracking;
     d->suppressFileChangeTracking = true;
@@ -8535,6 +8564,7 @@ DocumentObject* Document::addObject(
     const bool isPartial
 )
 {
+    const auto admission = admitObjectIndexMutation(*this);
     std::string mutation = "addObject(";
     mutation += sType;
     mutation += ")";
@@ -8571,6 +8601,7 @@ DocumentObject* Document::addObject(
 std::vector<DocumentObject*>
 Document::addObjects(const char* sType, const std::vector<std::string>& objectNames, bool isNew)
 {
+    const auto admission = admitObjectIndexMutation(*this);
     std::string mutation = "addObjects(";
     mutation += sType ? sType : "?";
     mutation += ")";
@@ -8614,6 +8645,7 @@ Document::addObjects(const char* sType, const std::vector<std::string>& objectNa
 
 void Document::addObject(DocumentObject* obj, const char* name)
 {
+    const auto admission = admitObjectIndexMutation(*this);
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "addObject(DocumentObject*)");
     if (obj->getDocument()) {
@@ -8765,6 +8797,7 @@ void Document::removeObject(const DocumentObject* object)
 /// Remove an object out of the document
 void Document::removeObject(const char* sName)
 {
+    const auto admission = admitObjectIndexMutation(*this);
     std::string mutation = "removeObject(";
     mutation += sName ? sName : "?";
     mutation += ")";
@@ -8796,6 +8829,8 @@ void Document::removeObject(const char* sName)
 }
 void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions options)
 {
+    const auto admission = admitObjectIndexMutation(*this);
+    PropertyLinkBase::ensureReferenceObjectRemovalAllowed(pcObject);
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "_removeObject");
     if (!options.testFlag(RemoveObjectOption::MayRemoveWhileRecomputing) && testStatus(Document::Recomputing)) {
@@ -9795,7 +9830,7 @@ bool PreparedLabelReferenceUpdates::failed() const noexcept
 
 bool PreparedLabelReferenceUpdates::apply(
     Document& source,
-    const std::function<Property*()>& resolve,
+    const std::function<bool(const std::function<void(Property&)>&)>& withProperty,
     const Property& value
 )
 {
@@ -9803,11 +9838,12 @@ bool PreparedLabelReferenceUpdates::apply(
     if (!context || &context->state->source != &source) {
         return false;
     }
-    auto* property = resolve();
-    if (!property) {
+    Document* dependent = nullptr;
+    if (!withProperty([&](Property& property) {
+            dependent = documentFromPropertyContainer(property.getContainer());
+        })) {
         return true;
     }
-    auto* dependent = documentFromPropertyContainer(property->getContainer());
     if (!dependent || dependent == &source) {
         return false;
     }
@@ -9818,9 +9854,7 @@ bool PreparedLabelReferenceUpdates::apply(
     if (const auto hook = rewriteTestHook.load()) {
         hook();
     }
-    if (auto* liveProperty = resolve()) {
-        liveProperty->Paste(value);
-    }
+    withProperty([&](Property& property) { property.Paste(value); });
     return true;
 }
 

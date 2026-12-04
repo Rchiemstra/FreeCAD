@@ -40,6 +40,7 @@
 #include "Application.h"
 #include "ElementNamingUtils.h"
 #include "Document.h"
+#include "DocumentExecutionLane.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "DocumentObject.h"
@@ -922,6 +923,11 @@ void DocumentObject::setDocument(App::Document* doc)
 
 bool DocumentObject::removeDynamicProperty(const char* name)
 {
+    auto* lane = _pDoc ? _pDoc->executionLane() : nullptr;
+    auto admission = lane ? lane->accessLinkReferences() : nullptr;
+    if (lane && !admission) {
+        return false;
+    }
     Property* prop = getDynamicPropertyByName(name);
     if (!prop) {
         return false;
@@ -953,6 +959,7 @@ bool DocumentObject::removeDynamicPropertyImpl(
     Internal::SpreadsheetCellRemovalPhysical* capability)
 {
     auto* prop = &property;
+    PropertyLinkBase::ensureReferenceRemovalAllowed(prop);
     if (prop->isDerivedFrom<PropertyLinkBase>()) {
         clearOutListCache();
     }
@@ -1010,6 +1017,11 @@ bool DocumentObject::changeDynamicProperty(const Property* prop,
 
 bool DocumentObject::renameDynamicProperty(Property* prop, const char* name)
 {
+    auto* lane = _pDoc ? _pDoc->executionLane() : nullptr;
+    auto admission = lane ? lane->accessLinkReferences() : nullptr;
+    if (lane && !admission) {
+        return false;
+    }
     if (_pDoc) {
         Internal::CollaborationStructuralMutationRecorder::
             ensurePropertySchemaMutationAllowed(*_pDoc, *this);
@@ -1111,6 +1123,14 @@ Property* DocumentObject::moveDynamicProperty(Property* prop,
         FC_THROWM(Base::RuntimeError, "The property does not exist");
     }
 
+    auto* lane = _pDoc ? _pDoc->executionLane() : nullptr;
+    auto admission = lane ? lane->accessLinkReferences() : nullptr;
+    auto* targetLane = targetObj && targetObj->_pDoc ? targetObj->_pDoc->executionLane() : nullptr;
+    auto targetAdmission = targetLane ? targetLane->accessLinkReferences() : nullptr;
+    if ((lane && !admission) || (targetLane && !targetAdmission)) {
+        throw DocumentWouldBlock("cannot move a property while its document is closing");
+    }
+    PropertyLinkBase::ensureReferenceRemovalAllowed(prop);
     const char* propertyName = prop->getName();
 
     if (targetObj == nullptr) {
@@ -1186,6 +1206,11 @@ App::Property* DocumentObject::addDynamicProperty(
     bool hidden
 )
 {
+    auto* lane = _pDoc ? _pDoc->executionLane() : nullptr;
+    auto admission = lane ? lane->accessLinkReferences() : nullptr;
+    if (lane && !admission) {
+        throw DocumentWouldBlock("cannot add a property while the document is closing");
+    }
     if (_pDoc) {
         _pDoc->ensureCollaborationDynamicPropertyMutationAllowed(*this, attr);
     }

@@ -14,6 +14,7 @@
 #include "Property.h"
 #include "RecomputeHandle.h"
 
+#include <Base/Console.h>
 #include <Base/Exception.h>
 #include <Base/Persistence.h>
 
@@ -297,8 +298,11 @@ std::shared_ptr<Document> DocumentExecutionLane::accessLinkReferences()
             if (commitLock.owns_lock()) {
                 commitLock.unlock();
             }
-            std::lock_guard lock(lane->_mutex);
-            --lane->_linkReferenceAccessDepth;
+            {
+                std::lock_guard lock(lane->_mutex);
+                --lane->_linkReferenceAccessDepth;
+            }
+            lane->_workAvailable.notify_all();
         }
     };
 
@@ -328,6 +332,18 @@ std::shared_ptr<Document> DocumentExecutionLane::accessLinkReferences()
         throw DocumentWouldBlock("cannot access link references during a document commit");
     }
     return {std::move(access), &_document};
+}
+
+void DocumentExecutionLane::postLinkReferenceUpdate(std::function<void()> update)
+{
+    {
+        std::lock_guard lock(_mutex);
+        if (ownerDispatchRejectedLocked()) {
+            return;
+        }
+        _linkReferenceUpdates.push_back(std::move(update));
+    }
+    _workAvailable.notify_one();
 }
 
 DocumentExecutionLane::DocumentExecutionLane(Document& document, DocumentRevisionIdentityBinding identity)
@@ -442,7 +458,7 @@ void DocumentExecutionLane::endRecoverySnapshotOwnerWork() noexcept
 bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 {
     std::lock_guard lock(_mutex);
-    if (_linkReferenceAccessDepth) {
+    if (_linkReferenceAccessDepth || _runningLinkReferenceUpdate) {
         return false;
     }
     if (_active) {
@@ -468,7 +484,7 @@ bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 bool DocumentExecutionLane::tryBeginApplicationClose() noexcept
 {
     std::lock_guard lock(_mutex);
-    if (_linkReferenceAccessDepth) {
+    if (_linkReferenceAccessDepth || _runningLinkReferenceUpdate) {
         return false;
     }
     if (_active) {
@@ -500,10 +516,12 @@ void DocumentExecutionLane::cancelApplicationClose() noexcept
 void DocumentExecutionLane::commitApplicationClose() noexcept
 {
     std::deque<std::function<void(const std::function<void()>&)>> dropped;
+    std::deque<std::function<void()>> droppedReferenceUpdates;
     {
         std::lock_guard lock(_mutex);
         _applicationClosing = true;
         dropped.swap(_dispatchQueue);
+        droppedReferenceUpdates.swap(_linkReferenceUpdates);
     }
     // Destroy dropped tasks outside _mutex so their promises break and any
     // captured destructors (for example LifecyclePin or PyGILStateLocker) run
@@ -574,7 +592,7 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         return false;
     };
 
-    if (foreignLinkReferenceAccessLocked()
+    if (foreignLinkReferenceAccessLocked() || _runningLinkReferenceUpdate
         || _recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)) {
         if (rejectBusyCommandKinds(command.kind)) {
             return outcome;
@@ -843,13 +861,46 @@ void DocumentExecutionLane::threadMain()
             std::unique_lock lock(_mutex);
             _workAvailable.wait(lock, [this] {
                 return _shutdownRequested || _active.has_value()
-                    || (!_dispatchQueue.empty() && (!_applicationClosing || !_ownerDocumentAlive));
+                    || (!_dispatchQueue.empty() && (!_applicationClosing || !_ownerDocumentAlive))
+                    || (!_linkReferenceUpdates.empty() && !_applicationClosing
+                        && _ownerDocumentAlive && !foreignLinkReferenceAccessLocked());
             });
         }
 
         drainDispatchQueue();
 
         std::unique_lock lock(_mutex);
+        if (!_active && !_shutdownRequested && !_applicationClosing && _ownerDocumentAlive
+            && !foreignLinkReferenceAccessLocked() && !_linkReferenceUpdates.empty()) {
+            std::unique_lock commitLock(_document.collaborationCommitMutex(), std::try_to_lock);
+            if (!commitLock.owns_lock()) {
+                // A foreign commit may release its lock without notifying the lane.
+                _workAvailable.wait_for(lock, std::chrono::milliseconds(10));
+                continue;
+            }
+            auto update = std::move(_linkReferenceUpdates.front());
+            _linkReferenceUpdates.pop_front();
+            _runningLinkReferenceUpdate = true;
+            ++_activeDispatchCount;
+            lock.unlock();
+            try {
+                update();
+            }
+            catch (const Base::Exception& error) {
+                error.reportException();
+            }
+            catch (const std::exception& error) {
+                Base::Console().error("Failed to refresh element reference: {}\n", error.what());
+            }
+            catch (...) {
+                Base::Console().error("Failed to refresh element reference\n");
+            }
+            commitLock.unlock();
+            lock.lock();
+            _runningLinkReferenceUpdate = false;
+            --_activeDispatchCount;
+            continue;
+        }
         if (_active) {
             if (!_ownerDocumentAlive) {
                 std::string reason = _shutdownReason.empty() ? "document closing" : _shutdownReason;

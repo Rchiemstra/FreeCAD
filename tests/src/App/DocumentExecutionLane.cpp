@@ -26,6 +26,7 @@
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <array>
 #include <chrono>
 #include <condition_variable>
@@ -653,6 +654,154 @@ TEST_F(DocumentExecutionLaneTest, RelabelSkipsRemovedLinkReference)
     ASSERT_NE(replacement, nullptr);
     EXPECT_EQ(replacement->getValue(), nullptr);
     EXPECT_EQ(target->Label.getStrValue(), "Renamed");
+    connection.disconnect();
+
+    replacement->setValue(group, {"$Renamed."});
+    std::promise<void> pasteStarted;
+    auto ready = pasteStarted.get_future();
+    auto removeDuringPaste = std::async(std::launch::async, [&] {
+        if (ready.wait_for(5s) != std::future_status::ready) {
+            throw std::runtime_error("relabel paste did not start");
+        }
+        try {
+            return owner->removeDynamicProperty("RenamedRelabelProbe");
+        }
+        catch (const App::DocumentWouldBlock&) {
+            return false;
+        }
+    });
+    fastsignals::scoped_connection onPaste = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == replacement) {
+                pasteStarted.set_value();
+                ASSERT_EQ(removeDuringPaste.wait_for(5s), std::future_status::ready);
+                EXPECT_FALSE(removeDuringPaste.get());
+            }
+        }
+    );
+    target->Label.setValue("FinalLabel");
+    ASSERT_EQ(owner->getDynamicPropertyByName("RenamedRelabelProbe"), replacement);
+    EXPECT_EQ(replacement->getSubValues(), (std::vector<std::string> {"$FinalLabel."}));
+}
+
+TEST_F(DocumentExecutionLaneTest, CrossDocumentElementRegistrationDuringStructuralEdits)
+{
+    auto& app = App::GetApplication();
+    const auto sourceName = app.getUniqueDocumentName("xlink-source");
+    auto* source = app.newDocument(sourceName.c_str(), "testUser");
+    Base::ScopeGuard close([&] { closeDocumentAllowingLaneWait(sourceName.c_str()); });
+    auto* feature = doc()->addObject("App::GeoFeature", "ElementTarget");
+    auto* owner = source->addObject<App::FeatureTest>("Owner");
+    auto* link = static_cast<App::PropertyXLinkSub*>(
+        owner->addDynamicProperty("App::PropertyXLinkSub", "CrossDocumentProbe")
+    );
+    ASSERT_NE(link, nullptr);
+    ASSERT_TRUE(doc()->saveAs(App::Application::getTempFileName().c_str()));
+    ASSERT_TRUE(source->saveAs(App::Application::getTempFileName().c_str()));
+    link->setValue(feature, "Face1");
+
+    std::barrier iteration(2);
+    auto edits = doc()->executionLane()->postToOwner([&] {
+        Base::ScopeGuard leave([&] { iteration.arrive_and_drop(); });
+        for (int i = 0; i < 32; ++i) {
+            iteration.arrive_and_wait();
+            doc()->addObject("App::FeatureTest", "Unrelated");
+            doc()->removeObject("Unrelated");
+            iteration.arrive_and_wait();
+        }
+    });
+    auto registrations = source->executionLane()->postToOwner([&] {
+        Base::ScopeGuard leave([&] { iteration.arrive_and_drop(); });
+        for (int i = 0; i < 32; ++i) {
+            iteration.arrive_and_wait();
+            std::string sub = "Face1";
+            App::PropertyLinkBase::ShadowSub shadow = i % 2 == 0
+                ? App::PropertyLinkBase::ShadowSub {}
+                : App::PropertyLinkBase::ShadowSub {"Face1", "Face1"};
+            link->_registerElementReference(feature, sub, shadow);
+            EXPECT_TRUE(App::PropertyLinkBase::getElementReferences(feature).contains(link));
+            link->unregisterElementReference();
+            iteration.arrive_and_wait();
+        }
+    });
+    edits.wait();
+    registrations.wait();
+    edits.get();
+    registrations.get();
+    EXPECT_TRUE(App::PropertyLinkBase::getElementReferences(feature).empty());
+}
+
+TEST_F(DocumentExecutionLaneTest, LinkReferenceVisitExcludesDynamicRemoval)
+{
+    auto* feature = doc()->addObject("App::GeoFeature", "Target");
+    auto* owner = doc()->addObject<App::FeatureTest>("Owner");
+    auto* link = static_cast<App::PropertyLinkSub*>(
+        owner->addDynamicProperty("App::PropertyLinkSub", "RemovalProbe")
+    );
+    ASSERT_NE(link, nullptr);
+    link->setValue(feature, {"Face1"});
+    ASSERT_TRUE(App::PropertyLinkBase::getElementReferences(feature).contains(link));
+
+    std::promise<void> validated;
+    auto ready = validated.get_future();
+    auto removal = std::async(std::launch::async, [&] {
+        if (ready.wait_for(5s) != std::future_status::ready) {
+            throw std::runtime_error("element registration was not visited");
+        }
+        try {
+            return owner->removeDynamicProperty("RemovalProbe");
+        }
+        catch (const App::DocumentWouldBlock&) {
+            return false;
+        }
+    });
+    App::PropertyLinkBase::visitElementReferences(feature, [&](App::PropertyLinkBase& live) {
+        ASSERT_EQ(&live, link);
+        validated.set_value();
+        ASSERT_EQ(removal.wait_for(5s), std::future_status::ready);
+        ASSERT_FALSE(removal.get());
+        EXPECT_THROW(owner->removeDynamicProperty("RemovalProbe"), App::DocumentWouldBlock);
+        EXPECT_EQ(static_cast<App::PropertyLinkSub&>(live).getValue(), feature);
+    });
+    ASSERT_EQ(owner->getDynamicPropertyByName("RemovalProbe"), link);
+    EXPECT_TRUE(owner->removeDynamicProperty("RemovalProbe"));
+}
+
+TEST_F(DocumentExecutionLaneTest, RelabelIgnoresLocalReferencesInBusyDocument)
+{
+    auto addLocalLink = [](App::Document& document) {
+        auto* group = document.addObject<App::DocumentObjectGroup>("Group");
+        auto* target = document.addObject<App::FeatureTest>("Target");
+        auto* owner = document.addObject<App::FeatureTest>("Owner");
+        group->addObject(target);
+        owner->LinkSub.setValue(group, {"$Target."});
+        return target;
+    };
+    auto* busyTarget = addLocalLink(*doc());
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("other-label-document");
+    auto* other = app.newDocument(name.c_str(), "testUser");
+    Base::ScopeGuard close([&] { closeDocumentAllowingLaneWait(name.c_str()); });
+    auto* target = addLocalLink(*other);
+
+    fastsignals::scoped_connection beforeRecompute = doc()->signalBeforeRecompute.connect(
+        [state = _blocking](const App::Document&) { state->block({}); }
+    );
+    Base::ScopeGuard release([&] { _blocking->release(); });
+    const auto outcome = doc()->executionHandle().trySubmit(
+        makeRecomputeCommand("busy-local-label-reference")
+    );
+    ASSERT_TRUE(outcome.accepted());
+    ASSERT_TRUE(_blocking->waitUntilStarted());
+    EXPECT_NO_THROW(target->Label.setValue("Renamed"));
+    EXPECT_EQ(target->Label.getStrValue(), "Renamed");
+    _blocking->release();
+    ASSERT_TRUE(
+        App::Internal::DocumentExecutionLaneTestAccess::waitForCommandToFinish(*doc()->executionLane(), 5s)
+    );
+    EXPECT_EQ(busyTarget->Label.getStrValue(), "Target");
+    auto* owner = static_cast<App::FeatureTest*>(other->getObject("Owner"));
+    EXPECT_EQ(owner->LinkSub.getSubValues(), (std::vector<std::string> {"$Renamed."}));
 }
 
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)

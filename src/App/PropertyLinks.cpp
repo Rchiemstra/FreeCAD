@@ -48,6 +48,7 @@
 #include "Document.h"
 #include "DocumentExecutionLane.h"
 #include "DocumentObject.h"
+#include "DocumentObjectGroup.h"
 #include "DocumentObjectPy.h"
 #include "DocumentObserver.h"
 #include "ObjectIdentifier.h"
@@ -81,6 +82,8 @@ struct ReferenceRegistration
 {
     ReferenceOwner owner;
     std::uint64_t generation;
+    // Only set for label paths whose first lookup stays within a plain group.
+    DocumentInstanceId labelDocument = 0;
 };
 
 using ReferenceBucket = std::map<PropertyLinkBase*, ReferenceRegistration>;
@@ -89,7 +92,9 @@ struct ElementTarget
 {
     DocumentInstanceId document = 0;
     long objectId = 0;
-    std::string identity;
+    // Every object embeds a Label with a lifetime-unique, immutable property ID.
+    // Registration can read it without consulting a foreign document's object table.
+    std::int64_t instance = 0;
 
     bool operator==(const ElementTarget&) const = default;
 };
@@ -103,10 +108,11 @@ struct ElementReferenceBucket
 // This mutex protects both indexes, the registration generations and the
 // per-property membership sets. Readers copy the entries and release it before
 // accessing the model. A lane admission keeps the endpoint documents alive and
-// excludes their owner work. Recheck the generation and the owner's property
-// table before dereferencing a snapshot pointer. Removal can leave a property in
-// the cleaner queue and a later registration can reuse its address. Element
-// targets are also checked against their document's stable object identity.
+// excludes their owner work. Direct dynamic-property removal takes the same
+// admission. Recheck the generation and owner's property table before use:
+// a retired property may still be in the cleaner queue or reuse an address.
+// ReferenceUse also rejects reentrant removal of the active property, including
+// the parent of an unnamed XLink child, during each callback.
 static std::mutex linkReferenceMutex;
 static std::uint64_t linkReferenceGeneration = 0;
 static std::unordered_map<std::string, ReferenceBucket> _LabelMap;
@@ -160,6 +166,71 @@ static bool referenceOwnerContains(const Document& document, const ReferenceOwne
         container->visitProperties([&](const Property* property) { found |= property == owner.root; });
     }
     return found;
+}
+
+namespace
+{
+
+class ReferenceUse
+{
+public:
+    ReferenceUse(const Property* root, const DocumentObject* target)
+        : root(root)
+        , target(target)
+    {
+        active = this;
+    }
+
+    ~ReferenceUse()
+    {
+        active = previous;
+    }
+
+    template<typename Predicate>
+    static bool any(Predicate predicate)
+    {
+        for (auto* use = active; use; use = use->previous) {
+            if (predicate(*use)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const Property* root;
+    const DocumentObject* target;
+
+private:
+    ReferenceUse* previous = active;
+    static inline thread_local ReferenceUse* active = nullptr;
+};
+
+}  // namespace
+
+void PropertyLinkBase::ensureReferenceRemovalAllowed(const Property* property)
+{
+    if (ReferenceUse::any([&](const ReferenceUse& use) { return use.root == property; })) {
+        throw DocumentWouldBlock("cannot remove a property during a link reference callback");
+    }
+}
+
+void PropertyLinkBase::ensureReferenceObjectRemovalAllowed(const DocumentObject* object)
+{
+    if (ReferenceUse::any([&](const ReferenceUse& use) {
+            return use.target == object || use.root->getContainer() == object;
+        })) {
+        throw DocumentWouldBlock("cannot remove an object during a link reference callback");
+    }
+}
+
+void PropertyLinkBase::ensureReferenceDocumentClearAllowed(const Document* document)
+{
+    if (ReferenceUse::any([&](const ReferenceUse& use) {
+            return use.target->getDocument() == document
+                || documentFromPropertyContainer(use.root->getContainer()) == document;
+        })) {
+        throw DocumentWouldBlock("cannot clear a document during a link reference callback");
+    }
 }
 
 static bool hasRegistration(
@@ -279,18 +350,32 @@ void PropertyLinkBase::getLabelReferences(std::vector<std::string>& subs, const 
 
 void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels, bool reset)
 {
+    registerLabelReferences(std::move(labels), reset, 0);
+}
+
+void PropertyLinkBase::registerLabelReferences(
+    std::vector<std::string>&& labels,
+    bool reset,
+    DocumentInstanceId labelDocument
+)
+{
     const auto owner = labels.empty() ? ReferenceOwner {} : referenceOwner(this);
     std::lock_guard lock(linkReferenceMutex);
     if (reset) {
         unregisterLabelReferencesLocked();
     }
     for (auto& label : labels) {
-        auto res = _LabelRefs.insert(std::move(label));
-        if (res.second) {
-            _LabelMap[*res.first].emplace(
+        auto& bucket = _LabelMap[*_LabelRefs.insert(std::move(label)).first];
+        const auto existing = bucket.find(this);
+        if (existing == bucket.end()) {
+            bucket.emplace(
                 this,
-                ReferenceRegistration {owner, ++linkReferenceGeneration}
+                ReferenceRegistration {owner, ++linkReferenceGeneration, labelDocument}
             );
+        }
+        else if (existing->second.labelDocument != labelDocument) {
+            existing->second.labelDocument = 0;
+            existing->second.generation = ++linkReferenceGeneration;
         }
     }
 }
@@ -298,10 +383,27 @@ void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels
 void PropertyLinkBase::checkLabelReferences(const std::vector<std::string>& subs, bool reset)
 {
     std::vector<std::string> labels;
+    bool directGroupLabels = reset;
     for (const auto& sub : subs) {
+        const auto first = labels.size();
         getLabelReferences(labels, sub.c_str());
+        if (labels.size() != first && (sub.front() != '$' || labels.size() != first + 1)) {
+            directGroupLabels = false;
+        }
     }
-    registerLabelReferences(std::move(labels), reset);
+
+    DocumentInstanceId labelDocument = 0;
+    if (directGroupLabels && !labels.empty()) {
+        std::vector<DocumentObject*> objects;
+        getLinks(objects, true);
+        // A plain group's Group property only accepts local objects. Deeper
+        // paths and other heads may traverse links to other documents.
+        if (objects.size() == 1
+            && objects.front()->getTypeId() == DocumentObjectGroup::getClassTypeId()) {
+            labelDocument = referenceDocumentId(objects.front()->getDocument());
+        }
+    }
+    registerLabelReferences(std::move(labels), reset, labelDocument);
 }
 
 std::string PropertyLinkBase::updateLabelReference(const App::DocumentObject* parent,
@@ -356,8 +458,12 @@ std::vector<PropertyLinkBase::LabelReferenceUpdate> PropertyLinkBase::updateLabe
         return updates;
     }
     const auto sourceObjectId = obj->getID();
+    const auto sourceInstance = obj->Label.getID();
     const std::string ref = "$" + label + '.';
     for (const auto& [property, registration] : properties) {
+        if (registration.labelDocument && registration.labelDocument != sourceId) {
+            continue;
+        }
         const auto owner = registration.owner.document == sourceId
             ? source
             : accessReferenceDocument(registration.owner.document);
@@ -365,7 +471,8 @@ std::vector<PropertyLinkBase::LabelReferenceUpdate> PropertyLinkBase::updateLabe
             continue;
         }
         auto resolve =
-            [label, property, registration, owner, source, obj, sourceObjectId]() -> Property* {
+            [label, property, registration, owner, source, obj, sourceObjectId, sourceInstance]()
+            -> Property* {
             {
                 std::lock_guard lock(linkReferenceMutex);
                 const auto found = _LabelMap.find(label);
@@ -375,15 +482,27 @@ std::vector<PropertyLinkBase::LabelReferenceUpdate> PropertyLinkBase::updateLabe
                 }
             }
             return source->getObjectByID(sourceObjectId) == obj
+                    && obj->Label.getID() == sourceInstance
                     && referenceOwnerContains(*owner, registration.owner)
                 ? property
                 : nullptr;
         };
-        if (resolve()) {
-            std::unique_ptr<Property> copy(property->CopyOnLabelChange(obj, ref, newLabel));
-            if (copy) {
-                updates.push_back({std::move(resolve), std::move(copy)});
+        auto withProperty = [resolve = std::move(resolve),
+                             root = registration.owner.root,
+                             obj](const std::function<void(Property&)>& use) {
+            if (auto* live = resolve()) {
+                ReferenceUse lifetime(root, obj);
+                use(*live);
+                return true;
             }
+            return false;
+        };
+        std::unique_ptr<Property> copy;
+        withProperty([&](Property& live) {
+            copy.reset(static_cast<PropertyLinkBase&>(live).CopyOnLabelChange(obj, ref, newLabel));
+        });
+        if (copy) {
+            updates.push_back({std::move(withProperty), std::move(copy)});
         }
     }
     return updates;
@@ -419,60 +538,74 @@ std::unordered_set<PropertyLinkBase*> PropertyLinkBase::getElementReferences(Doc
     return result;
 }
 
-static std::shared_ptr<Document> accessElementReferenceDocument(DocumentInstanceId id)
+using ElementReferenceVisitor = std::function<void(PropertyLinkBase&, DocumentObject&)>;
+
+static void visitElementReference(
+    DocumentObject* feature,
+    const ElementTarget& identity,
+    PropertyLinkBase* property,
+    const ReferenceRegistration& registration,
+    const ElementReferenceVisitor& visitor,
+    const std::function<void(DocumentInstanceId)>& defer = {}
+)
 {
-    try {
-        return accessReferenceDocument(id);
+    const auto stillRegistered = [&] {
+        std::lock_guard lock(linkReferenceMutex);
+        const auto found = _ElementRefMap.find(feature);
+        return found != _ElementRefMap.end()
+            && hasRegistration(found->second.properties, property, registration);
+    };
+    if (!stillRegistered()) {
+        return;
     }
-    catch (const DocumentWouldBlock& error) {
-        FC_ERR(error.what());
-        return {};
+
+    auto blocked = identity.document;
+    std::shared_ptr<Document> target;
+    std::shared_ptr<Document> owner;
+    try {
+        target = accessReferenceDocument(blocked);
+        if (!target) {
+            return;
+        }
+        blocked = registration.owner.document;
+        owner = blocked == identity.document ? target : accessReferenceDocument(blocked);
+    }
+    catch (const DocumentWouldBlock&) {
+        if (!defer) {
+            throw;
+        }
+        target.reset();
+        defer(blocked);
+        return;
+    }
+    if (!owner || !stillRegistered()) {
+        return;
+    }
+    auto* currentTarget = target->getObjectByID(identity.objectId);
+    if (currentTarget && currentTarget == feature && currentTarget->Label.getID() == identity.instance
+        && referenceOwnerContains(*owner, registration.owner)) {
+        ReferenceUse lifetime(registration.owner.root, currentTarget);
+        visitor(*property, *currentTarget);
     }
 }
 
-static void visitElementReferenceBucket(
-    DocumentObject* feature,
-    const ElementReferenceBucket& bucket,
-    const std::set<DocumentInstanceId>* newDocs,
-    const std::function<void(PropertyLinkBase&, DocumentObject&)>& visitor
-)
+std::vector<std::shared_ptr<Document>> PropertyLinkBase::admitElementReferences(DocumentObject* feature)
 {
-    const bool targetIsNew = newDocs && newDocs->contains(bucket.target.document);
-    std::shared_ptr<Document> target;
-    for (const auto& [property, registration] : bucket.properties) {
-        const auto& owner = registration.owner;
-        if (newDocs && (!owner.objectId || (!targetIsNew && !newDocs->contains(owner.document)))) {
-            continue;
-        }
-        if (!target) {
-            target = accessElementReferenceDocument(bucket.target.document);
-            if (!target) {
-                return;
-            }
-        }
-        auto ownerDocument = owner.document == bucket.target.document
-            ? target
-            : accessElementReferenceDocument(owner.document);
-        if (!ownerDocument) {
-            continue;
-        }
-        {
-            std::lock_guard lock(linkReferenceMutex);
-            const auto found = _ElementRefMap.find(feature);
-            if (found == _ElementRefMap.end()
-                || !hasRegistration(found->second.properties, property, registration)) {
-                continue;
-            }
-        }
-        auto* currentTarget = target->getObjectByID(bucket.target.objectId);
-        if (!currentTarget || currentTarget != feature
-            || target->collaborationObjectIdentity(*currentTarget) != bucket.target.identity) {
-            return;
-        }
-        if (referenceOwnerContains(*ownerDocument, owner)) {
-            visitor(*property, *currentTarget);
+    const auto bucket = snapshotElementReferences(feature);
+    std::vector<std::shared_ptr<Document>> admissions;
+    if (bucket.properties.empty()) {
+        return admissions;
+    }
+    std::set<DocumentInstanceId> documents {bucket.target.document};
+    for (const auto& entry : bucket.properties) {
+        documents.insert(entry.second.owner.document);
+    }
+    for (const auto id : documents) {
+        if (auto document = accessReferenceDocument(id)) {
+            admissions.push_back(std::move(document));
         }
     }
+    return admissions;
 }
 
 void PropertyLinkBase::visitElementReferences(
@@ -480,12 +613,16 @@ void PropertyLinkBase::visitElementReferences(
     const std::function<void(PropertyLinkBase&)>& visitor
 )
 {
-    visitElementReferenceBucket(
-        feature,
-        snapshotElementReferences(feature),
-        nullptr,
-        [&](PropertyLinkBase& property, DocumentObject&) { visitor(property); }
-    );
+    const auto bucket = snapshotElementReferences(feature);
+    for (const auto& [property, registration] : bucket.properties) {
+        visitElementReference(
+            feature,
+            bucket.target,
+            property,
+            registration,
+            [&](PropertyLinkBase& link, DocumentObject&) { visitor(link); }
+        );
+    }
 }
 
 static void updateRegisteredElementReference(
@@ -507,16 +644,38 @@ static void updateRegisteredElementReference(
     }
 }
 
-void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool reverse)
+static void refreshElementReference(
+    DocumentObject* feature,
+    const ElementTarget& identity,
+    PropertyLinkBase* property,
+    const ReferenceRegistration& registration,
+    bool reverse
+)
 {
-    visitElementReferenceBucket(
+    visitElementReference(
         feature,
-        snapshotElementReferences(feature),
-        nullptr,
-        [reverse](PropertyLinkBase& property, DocumentObject& target) {
-            updateRegisteredElementReference(property, target, reverse);
+        identity,
+        property,
+        registration,
+        [reverse](PropertyLinkBase& link, DocumentObject& target) {
+            updateRegisteredElementReference(link, target, reverse);
+        },
+        [&](DocumentInstanceId blocked) {
+            if (auto lane = DocumentExecutionLane::find(blocked)) {
+                lane->postLinkReferenceUpdate([=] {
+                    refreshElementReference(feature, identity, property, registration, reverse);
+                });
+            }
         }
     );
+}
+
+void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool reverse)
+{
+    const auto bucket = snapshotElementReferences(feature);
+    for (const auto& [property, registration] : bucket.properties) {
+        refreshElementReference(feature, bucket.target, property, registration, reverse);
+    }
 }
 
 void PropertyLinkBase::updateAllElementReferences(const std::vector<DocumentT>& newDocs, bool reverse)
@@ -534,14 +693,13 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<DocumentT>& 
         references = _ElementRefMap;
     }
     for (const auto& [feature, bucket] : references) {
-        visitElementReferenceBucket(
-            feature,
-            bucket,
-            &newDocSet,
-            [reverse](PropertyLinkBase& property, DocumentObject& target) {
-                updateRegisteredElementReference(property, target, reverse);
+        const bool targetIsNew = newDocSet.contains(bucket.target.document);
+        for (const auto& [property, registration] : bucket.properties) {
+            const auto& owner = registration.owner;
+            if (owner.objectId && (targetIsNew || newDocSet.contains(owner.document))) {
+                refreshElementReference(feature, bucket.target, property, registration, reverse);
             }
-        );
+        }
     }
 }
 
@@ -580,7 +738,7 @@ void PropertyLinkBase::registerElementReference(DocumentObject* feature)
     auto* document = feature->getDocument();
     ElementTarget target;
     if (const auto id = referenceDocumentId(document)) {
-        target = {id, feature->getID(), document->collaborationObjectIdentity(*feature)};
+        target = {id, feature->getID(), feature->Label.getID()};
     }
 
     std::lock_guard lock(linkReferenceMutex);

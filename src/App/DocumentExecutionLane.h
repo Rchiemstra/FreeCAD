@@ -369,6 +369,9 @@ public:
      */
     [[nodiscard]] std::shared_ptr<Document> accessLinkReferences();
 
+    /** Queue a refresh to retry when this lane can admit link reference access. */
+    void postLinkReferenceUpdate(std::function<void()> update);
+
 private:
     friend struct DocumentHandle::State;
     friend class Internal::DocumentExecutionLaneTestAccess;
@@ -574,6 +577,8 @@ private:
     std::size_t _activeDispatchCount {0};
     std::thread::id _linkReferenceAccessThread {};
     std::size_t _linkReferenceAccessDepth {0};
+    std::deque<std::function<void()>> _linkReferenceUpdates;
+    bool _runningLinkReferenceUpdate {false};
 
     std::atomic<bool> _recoverySnapshotOwnerWorkInFlight {false};
 

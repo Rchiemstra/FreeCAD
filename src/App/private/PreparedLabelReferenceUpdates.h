@@ -52,7 +52,11 @@ public:
     // Shared native replay entry for the collaboration coordinator.
     static bool replay(Document& source, bool undo, int transactionId = 0,
                        bool grouped = true);
-    static bool apply(Document& source, const std::function<Property*()>& resolve, const Property& value);
+    static bool apply(
+        Document& source,
+        const std::function<bool(const std::function<void(Property&)>&)>& withProperty,
+        const Property& value
+    );
 
 private:
     friend class App::DocumentCommitCoordinator;
