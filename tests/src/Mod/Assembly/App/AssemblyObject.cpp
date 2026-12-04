@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <stdexcept>
 
 #include <FCConfig.h>
@@ -138,6 +139,19 @@ void stopStartedPatches() noexcept
     catch (...) {
     }
 }
+
+// An assembly whose Python wrapper a test can replace, to fail the relation
+// check at the point where the assembly is handed to Python.
+class AssemblyWithPyObject: public Assembly::AssemblyObject
+{
+public:
+    std::function<PyObject*()> pyObject;
+
+    PyObject* getPyObject() override
+    {
+        return pyObject ? pyObject() : AssemblyObject::getPyObject();
+    }
+};
 }  // namespace
 
 namespace Assembly
@@ -193,6 +207,13 @@ protected:
     Assembly::AssemblyObject* getObject()
     {
         return _assemblyObj;
+    }
+
+    // Run the following steps of a test on another assembly of the document.
+    void useAssembly(Assembly::AssemblyObject* assembly)
+    {
+        _assemblyObj = assembly;
+        _jointGroupObj = assembly->addObject<Assembly::JointGroup>("otherJointGroup");
     }
 
     App::Document* getDocument() const
@@ -546,6 +567,79 @@ TEST_F(AssemblyObjectTest, validatorNonListIsFailure)  // NOLINT
             std::string("patch('UtilsAssembly.violatedJointLabels', return_value=") + value + ")";
         expectValidationFailure(patchExpression.c_str());
     }
+}
+
+TEST_F(AssemblyObjectTest, validatorWithoutAssemblyWrapperIsFailure)  // NOLINT
+{
+    auto* assembly = new AssemblyWithPyObject;
+    getDocument()->addObject(assembly, "FailingWrapper");
+    useAssembly(assembly);
+    makeSolveFixture();
+
+    int calls = 0;
+    const auto expectFailure = [&](std::function<PyObject*()> pyObject) {
+        calls = 0;
+        assembly->pyObject = std::move(pyObject);
+        EXPECT_EQ(assembly->solve(), Assembly::SolveResult::ValidationFailed);
+        assembly->pyObject = nullptr;
+        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(assembly->getLastSolverStatus(), -7);
+        Base::PyGILStateLocker lock;
+        EXPECT_EQ(PyErr_Occurred(), nullptr) << "the Python error must be consumed";
+    };
+    expectFailure([&]() -> PyObject* {
+        ++calls;
+        PyErr_SetString(PyExc_RuntimeError, "no wrapper");
+        return nullptr;
+    });
+    expectFailure([&]() -> PyObject* {
+        ++calls;
+        throw Base::RuntimeError("no wrapper");
+    });
+    expectFailure([&]() -> PyObject* {
+        ++calls;
+        throw Py::RuntimeError("no wrapper");
+    });
+    EXPECT_EQ(assembly->solve(), Assembly::SolveResult::Success);
+}
+
+TEST_F(AssemblyObjectTest, placementObserverExceptionsRejectSolve)  // NOLINT
+{
+    makeSolveFixture();
+    ASSERT_EQ(getObject()->solve(), Assembly::SolveResult::Success);
+    auto* lid = getDocument()->getObject("Lid");
+    const Base::Placement original(Base::Vector3d(30, 0, 0), Base::Rotation());
+
+    const auto expectFailure = [&](const std::function<void()>& raise) {
+        lid->getPlacementProperty()->setValue(original);
+        bool notified = false;
+        auto connection = getDocument()->signalChangedObject.connect(
+            [&](const App::DocumentObject& object, const App::Property& property) {
+                // Only the tentative placement fails; the rollback must get through.
+                if (!notified && &object == lid && &property == lid->getPlacementProperty()) {
+                    notified = true;
+                    raise();
+                }
+            }
+        );
+        EXPECT_EQ(getObject()->solve(), Assembly::SolveResult::SolverFailure);
+        connection.disconnect();
+        EXPECT_TRUE(notified);
+        EXPECT_EQ(getObject()->getLastSolverStatus(), -1);
+        EXPECT_TRUE(lid->getPlacementProperty()->getValue().isSame(original));
+    };
+    expectFailure([] { throw Base::RuntimeError("placement observer failure"); });
+    expectFailure([] { throw std::runtime_error("placement observer failure"); });
+    expectFailure([] {
+        Base::PyGILStateLocker lock;
+        throw Py::RuntimeError("placement observer failure");
+    });
+    expectFailure([] { throw 1; });
+    {
+        Base::PyGILStateLocker lock;
+        EXPECT_EQ(PyErr_Occurred(), nullptr) << "the Python error must be consumed";
+    }
+    EXPECT_EQ(getObject()->solve(), Assembly::SolveResult::Success);
 }
 
 TEST_F(AssemblyObjectTest, rejectedDragPreservesPlacementsAndTouchedState)  // NOLINT

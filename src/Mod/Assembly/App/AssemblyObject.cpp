@@ -152,14 +152,13 @@ SolveResult validateSolvedJointRelations(
     // outside solve()'s solver try, and a throw here also skips unittest.mock's
     // __exit__, so the replacement of UtilsAssembly stays in sys.modules.
     Base::PyGILStateLocker lock;
+    const auto validationError = [] {
+        Base::PyException exception;
+        FC_ERR("Assembly relation validation failed");
+        exception.reportException();
+        return SolveResult::ValidationFailed;
+    };
     try {
-        const auto validationError = [] {
-            Base::PyException exception;
-            FC_ERR("Assembly relation validation failed");
-            exception.reportException();
-            return SolveResult::ValidationFailed;
-        };
-
         PyObject* imported = PyImport_ImportModule("UtilsAssembly");
         if (!imported) {
             return validationError();
@@ -201,10 +200,7 @@ SolveResult validateSolvedJointRelations(
         return SolveResult::ValidationFailed;
     }
     catch (const Py::Exception&) {
-        Base::PyException exception;
-        FC_ERR("Assembly relation validation failed");
-        exception.reportException();
-        return SolveResult::ValidationFailed;
+        return validationError();
     }
 }
 
@@ -1003,9 +999,13 @@ SolveResult AssemblyObject::solve(bool enableRedo)
         return finish(SolveResult::SolverFailure);
     }
     catch (const Py::Exception&) {
-        Base::PyException exception;
-        FC_ERR("Solve failed: " << exception.what());
-        exception.reportException();
+        {
+            // Native callers need not hold the GIL, see validateSolvedJointRelations().
+            Base::PyGILStateLocker gil;
+            Base::PyException exception;
+            FC_ERR("Solve failed: " << exception.what());
+            exception.reportException();
+        }
         return finish(SolveResult::SolverFailure);
     }
     catch (...) {
