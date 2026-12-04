@@ -2615,10 +2615,13 @@ struct IsolatedSubprocessResult
 # endif
 }
 
+// With a startMarker the timeout begins when the child has printed it, so that a slow start of the
+// child on a loaded machine does not use up the time.
 [[nodiscard]] IsolatedSubprocessResult runIsolatedSubprocess(
     const std::string& testFilter,
     const std::string& modeValue,
-    const std::chrono::milliseconds timeout
+    const std::chrono::milliseconds timeout,
+    const std::string& startMarker = {}
 )
 {
     IsolatedSubprocessResult result;
@@ -2726,7 +2729,9 @@ struct IsolatedSubprocessResult
         }
     };
 
-    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
+    bool waitingForStart = !startMarker.empty();
+    auto deadline = std::chrono::steady_clock::now()
+        + tests::scaledTimeout(waitingForStart ? std::chrono::seconds(60) : timeout);
     bool childReaped = false;
     bool pipeOpen = true;
     int status = 0;
@@ -2750,6 +2755,10 @@ struct IsolatedSubprocessResult
             const int prc = ::poll(&pfd, 1, pollMs);
             if (prc > 0) {
                 drainPipe(pipeOpen);
+            }
+            if (waitingForStart && result.output.find(startMarker) != std::string::npos) {
+                waitingForStart = false;
+                deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
             }
         }
         else {
@@ -2778,7 +2787,8 @@ struct IsolatedSubprocessResult
 [[nodiscard]] IsolatedSubprocessResult runIsolatedSubprocess(
     const std::string&,
     const std::string&,
-    const std::chrono::milliseconds
+    const std::chrono::milliseconds,
+    const std::string& = {}
 )
 {
     IsolatedSubprocessResult result;
@@ -2853,7 +2863,9 @@ template<typename Runner>
         modeValue,
         timeout,
         kIsolatedSubprocessSupported,
-        &runIsolatedSubprocess,
+        [](const std::string& filter, const std::string& mode, const std::chrono::milliseconds limit) {
+            return runIsolatedSubprocess(filter, mode, limit);
+        },
         skipReason
     );
 }
@@ -3930,7 +3942,8 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
     RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS(
         "boundedTestHarnessTimeoutReportsFailureAndCleansUp",
         "boundedTestHarnessTimeoutReportsFailureAndCleansUp",
-        std::chrono::seconds(30)
+        // More than the limits of the three children below together.
+        std::chrono::seconds(120)
     );
 
     // 1. BoundedHookBarrier timeout path: an unreleased hook wait expires within its bound,
@@ -3991,7 +4004,8 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
         const auto result = runIsolatedSubprocess(
             "DocumentCollaborationServiceTest.boundedTestHarnessTimeoutReportsFailureAndCleansUp",
             "harness_timeout_probe",
-            std::chrono::seconds(2)
+            std::chrono::seconds(2),
+            "entered harness_timeout_probe"
         );
         ASSERT_TRUE(result.supported);
         ASSERT_TRUE(result.started) << result.startError;
