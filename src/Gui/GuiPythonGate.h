@@ -132,6 +132,15 @@ public:
      */
     static void shutdownProbeService();
 
+    /**
+     * Register shutdownProbeService with Python's atexit module.
+     * A host that imports FreeCADGui never calls App::Application::destruct,
+     * so the CleanupProcess hook does not run. atexit runs from Py_FinalizeEx
+     * while the interpreter can still release the GIL. Py_AtExit runs only
+     * after that, which is too late to join the helper.
+     */
+    static void registerProbeShutdownAtExit();
+
 private:
     friend class GuiPythonGateTestAccess;
     static void setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout);

@@ -3036,8 +3036,10 @@ void Application::initApplication()
         setCategoryFilterRules();
         old_qtmsg_handler = qInstallMessageHandler(messageHandler);
         // Application::destruct calls this before InterpreterSingleton::finalize,
-        // while the helper can still leave PyGILState_Ensure.
+        // while the helper can still leave PyGILState_Ensure. Importing
+        // FreeCADGui never reaches destruct; Python atexit covers that path.
         App::CleanupProcess::registerCleanup([]() { GuiPythonGate::shutdownProbeService(); });
+        GuiPythonGate::registerProbeShutdownAtExit();
         init = true;
     }
     catch (...) {

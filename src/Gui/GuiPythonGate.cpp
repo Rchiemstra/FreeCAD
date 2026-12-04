@@ -287,6 +287,50 @@ void GuiPythonGate::shutdownProbeService()
 
 namespace
 {
+PyObject* callShutdownProbeAtExit(PyObject* /*self*/, PyObject* /*args*/)
+{
+    GuiPythonGate::shutdownProbeService();
+    Py_RETURN_NONE;
+}
+
+PyMethodDef callShutdownProbeAtExitDef
+    = {"_gui_shutdown_probe_service", &callShutdownProbeAtExit, METH_NOARGS, nullptr};
+}  // namespace
+
+void GuiPythonGate::registerProbeShutdownAtExit()
+{
+    if (!Py_IsInitialized()) {
+        return;
+    }
+    // initApplication runs both with the GIL held (FreeCADGui import) and
+    // after InterpreterSingleton::init has released it (MainGui).
+    Base::PyGILStateLocker lock;
+    static bool registered = false;
+    if (registered) {
+        return;
+    }
+
+    PyObject* atexit = PyImport_ImportModule("atexit");
+    if (!atexit) {
+        throw Base::PyException();
+    }
+    PyObject* callback = PyCFunction_New(&callShutdownProbeAtExitDef, nullptr);
+    if (!callback) {
+        Py_DECREF(atexit);
+        throw Base::PyException();
+    }
+    PyObject* registeredCallback = PyObject_CallMethod(atexit, "register", "O", callback);
+    Py_DECREF(callback);
+    Py_DECREF(atexit);
+    if (!registeredCallback) {
+        throw Base::PyException();
+    }
+    Py_DECREF(registeredCallback);
+    registered = true;
+}
+
+namespace
+{
 
 /**
  * GIL ownership for GUI admission.
