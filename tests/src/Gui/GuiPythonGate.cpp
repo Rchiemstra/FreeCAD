@@ -644,3 +644,88 @@ TEST(GuiPythonGateShutdownDeathTest, CleanupJoinsTimedOutProbe)
         _Exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
 }
+
+namespace
+{
+bool hostShutdownChecked = false;
+
+Gui::GuiPythonGateAdmissionResult admitHostProbe()
+{
+    auto* state = PyEval_SaveThread();
+    const auto outcome
+        = Gui::GuiPythonGate::tryAdmit(Gui::GuiPythonGateCallbackKind::ModelTouching, [] {});
+    PyEval_RestoreThread(state);
+    return outcome.result;
+}
+
+PyObject* checkHostProbeShutdown(PyObject*, PyObject*)
+{
+    {
+        std::lock_guard lock(shutdownMutex);
+        if (!shutdownCompleted) {
+            // Avoid advancing finalization with a live helper on failure.
+            std::fprintf(stderr, "probe did not complete during Python atexit\n");
+            _Exit(1);
+        }
+    }
+    EXPECT_EQ(admitHostProbe(), Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+    EXPECT_EQ(shutdownRequests, 1);
+    hostShutdownChecked = true;
+    Py_RETURN_NONE;
+}
+
+PyMethodDef hostShutdownCheck
+    = {"checkHostProbeShutdown", &checkHostProbeShutdown, METH_NOARGS, nullptr};
+}  // namespace
+
+TEST(GuiPythonGateShutdownDeathTest, HostFinalizationJoinsTimedOutProbe)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            Py_Initialize();
+            PyObject* moduleDir = PyUnicode_DecodeFSDefault(FREECAD_TEST_PY_MODULE_DIR);
+            if (!moduleDir || PyList_Insert(PySys_GetObject("path"), 0, moduleDir) < 0) {
+                PyErr_Print();
+                _Exit(1);
+            }
+            Py_DECREF(moduleDir);
+
+            // Python runs exit callbacks in reverse order of registration.
+            PyObject* atexit = PyImport_ImportModule("atexit");
+            PyObject* check = PyCFunction_New(&hostShutdownCheck, nullptr);
+            PyObject* registered = atexit && check
+                ? PyObject_CallMethod(atexit, "register", "O", check)
+                : nullptr;
+            if (!registered) {
+                PyErr_Print();
+                _Exit(1);
+            }
+            Py_DECREF(registered);
+            Py_DECREF(check);
+            Py_DECREF(atexit);
+
+            PyObject* gui = PyImport_ImportModule("FreeCADGui");
+            if (!gui) {
+                PyErr_Print();
+                _Exit(1);
+            }
+            Py_DECREF(gui);
+            static_cast<void>(App::Test::exchangeMainThreadSignalHooks(
+                {&testIsMainThread, &testInvokeOnMain, nullptr}
+            ));
+            Gui::GuiPythonGateTestAccess::setProbeHook(&onShutdownProbe);
+            EXPECT_EQ(admitHostProbe(), Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            {
+                std::lock_guard lock(shutdownMutex);
+                shutdownRelease = true;
+                shutdownCv.notify_all();
+            }
+            EXPECT_EQ(Py_FinalizeEx(), 0);
+            EXPECT_TRUE(hostShutdownChecked);
+            _Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
