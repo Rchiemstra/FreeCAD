@@ -16,7 +16,8 @@ either a plain non-negative integer (exact baseline) or a bounded object
   * New signature not in the module's baseline (baseline = 0): FAIL (exit 1)
   * Signature count above baseline / max:                      FAIL (exit 1)
   * Plain integer count equal to baseline:                     PASS
-  * Plain integer count below baseline:                        PASS with NOTE
+  * Plain integer count below baseline:                        FAIL (exit 1)
+    (lower or remove the entry, or it would hide the message when it returns)
   * Bounded object count in 1..max:                            PASS (no NOTE)
   * Bounded object count equal to 0:                           PASS with NOTE
     (entry can be removed)
@@ -304,12 +305,12 @@ def evaluate(
     """Compare observed counts against baseline and return ``(failures, notes)``.
 
     * Failures: any ``actual > limit`` (including ``limit == 0`` for new
-      signatures).
-    * Notes (for modules observed in the current log):
-      - Plain integer entry: any ``actual < baseline`` so baselines ratchet
-        down toward zero as bugs are fixed.
-      - Bounded object entry (``{"max": N, ...}``): only when ``actual == 0``
-        (the entry can be removed); counts ``1..max`` emit no note.
+      signatures), and, for modules observed in the current log, a plain integer
+      entry with ``actual < baseline``. A baseline that is too high would accept
+      the fixed message again.
+    * Notes: a bounded object entry (``{"max": N, ...}``) with ``actual == 0``.
+      Its count depends on timing, so one log does not prove that the entry can
+      be removed. Counts ``1..max`` emit no note.
     """
     failures: list[dict[str, object]] = []
     notes: list[dict[str, object]] = []
@@ -353,7 +354,7 @@ def evaluate(
                         }
                     )
             elif actual < expected:
-                notes.append(
+                failures.append(
                     {
                         "kind": "below",
                         "module": module,
@@ -393,8 +394,8 @@ def build_baseline_payload(
         "schema_version": 1,
         "description": (
             "Per-module baseline counts of known CI log error/warning signatures. "
-            "New signatures or counts above baseline fail CI; counts below baseline "
-            "pass with a note so entries can ratchet down to zero as bugs are fixed."
+            "New signatures and counts above or below baseline fail CI: lower or "
+            "remove the entry in the change that fixes the message."
         ),
         "modules": sorted_modules,
     }
@@ -417,22 +418,24 @@ def check_log_file(
     total_matched = sum(sum(sig_counts.values()) for sig_counts in observed.values())
 
     for note in notes:
-        if note.get("kind") == "removable":
-            print(
-                f"NOTE: [{note['module']}] below baseline "
-                f"(actual=0, max={note['baseline']}): entry can be removed: {note['signature']}"
-            )
-        else:
-            print(
-                f"NOTE: [{note['module']}] below baseline "
-                f"(actual={note['actual']}, baseline={note['baseline']}): {note['signature']}"
-            )
+        print(
+            f"NOTE: [{note['module']}] below baseline "
+            f"(actual=0, max={note['baseline']}): entry can be removed: {note['signature']}"
+        )
 
     for failure in failures:
         if failure["kind"] == "new":
             print(
                 f"FAIL: [{failure['module']}] new error signature "
                 f"(actual={failure['actual']}, baseline=0): {failure['signature']}",
+                file=sys.stderr,
+            )
+        elif failure["kind"] == "below":
+            action = f"lower it to {failure['actual']} in" if failure["actual"] else "remove it from"
+            print(
+                f"FAIL: [{failure['module']}] count below baseline "
+                f"(actual={failure['actual']}, baseline={failure['baseline']}), "
+                f"{action} {DEFAULT_BASELINE.name}: {failure['signature']}",
                 file=sys.stderr,
             )
         elif failure.get("bounded"):
@@ -448,11 +451,12 @@ def check_log_file(
                 file=sys.stderr,
             )
 
+    below_baseline = len(notes) + sum(failure["kind"] == "below" for failure in failures)
     status = "PASS" if not failures else "FAIL"
     summary = (
         f"log-gate: {status} ({path.name}, format={resolved}, "
         f"modules={len(seen_modules)}, matched={total_matched}, "
-        f"failures={len(failures)}, below_baseline={len(notes)})"
+        f"failures={len(failures)}, below_baseline={below_baseline})"
     )
     print(summary, file=sys.stderr if failures else sys.stdout)
     return not failures
