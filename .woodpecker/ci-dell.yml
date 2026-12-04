@@ -424,13 +424,9 @@ steps:
   # Diff-line coverage: gcov/llvm-cov and coverage.py on PR-modified lines.
   # FreeCAD code (src/) and CI tooling are scored apart: changed lines and the
   # branches on them must each be >= 85% per group. Test files run unscored.
-  # REPORT-ONLY for one validation run of the new scoring: a failure shows in
-  # red but does not fail the pipeline. Remove `failure: ignore` (and the
-  # allowance in tests/architecture/test_ci_quality_gates.py) before merging.
   - name: freecad-diff-coverage
     image: *freecad_ci_deps_image
     pull: true
-    failure: ignore
     depends_on: [freecad-debug-build]
     commands:
       - cat .ci-images/identity.txt
