@@ -5,6 +5,7 @@
 #include <App/Application.h>
 #include <App/CollaborativeOperation.h>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/FeatureTest.h>
 #include <App/PropertyLinks.h>
@@ -16,6 +17,7 @@
 #include <src/App/InitApplication.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -27,6 +29,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -245,6 +248,66 @@ std::string readFileBytes(const std::filesystem::path& path)
 
 }  // namespace
 
+// Counts isAttachedToDocument() only when the source document's owner calls it.
+// Traversal must not enter a foreign object, so a correct walk leaves this at zero.
+class SourceLaneAttachmentProbe: public App::DocumentObject
+{
+public:
+    explicit SourceLaneAttachmentProbe(const std::thread::id sourceLane)
+        : _sourceLane(sourceLane)
+    {}
+
+    bool isAttachedToDocument() const override
+    {
+        if (std::this_thread::get_id() == _sourceLane) {
+            _sourceLaneCalls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return App::DocumentObject::isAttachedToDocument();
+    }
+
+    int sourceLaneCalls() const
+    {
+        return _sourceLaneCalls.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::thread::id _sourceLane;
+    mutable std::atomic<int> _sourceLaneCalls {0};
+};
+
+class SyntheticForeignBacklinks final
+{
+public:
+    App::DocumentObject* source {nullptr};
+    SourceLaneAttachmentProbe* probe {nullptr};
+    App::DocumentObject* downstream {nullptr};
+    App::Document* foreign {nullptr};
+    std::string foreignName;
+    const char* fromProp {"Probe"};
+    const char* toProp {"Source"};
+
+    ~SyntheticForeignBacklinks()
+    {
+        if (foreign && foreign->executionLane()) {
+            try {
+                foreign->executionLane()->dispatchToOwner([] {});
+            }
+            catch (...) {
+            }
+        }
+        if (source && probe) {
+            source->_removeBackLink(probe);
+            source->_removeBackLinkProp(fromProp, probe, toProp);
+        }
+        if (probe && downstream) {
+            probe->_removeBackLink(downstream);
+        }
+        if (foreign && App::GetApplication().getDocument(foreignName.c_str()) == foreign) {
+            App::GetApplication().closeDocument(foreignName.c_str());
+        }
+    }
+};
+
 TEST_F(RecomputeHandleTest, asyncFacadeCommitsThroughTheProductionFreeCADCmdBackend)
 {
     auto* feature = _document->addObject<App::FeatureTestColumn>("AsyncProcessColumn");
@@ -361,6 +424,61 @@ TEST_F(RecomputeHandleTest,
     EXPECT_FALSE(second->mustRecompute());
     EXPECT_TRUE(first->isValid());
     EXPECT_TRUE(second->isValid());
+}
+
+TEST_F(RecomputeHandleTest, AsyncBacklinksDoNotCallForeignAttachment)
+{
+    ASSERT_NE(_document->executionLane(), nullptr);
+    const auto sourceLane = _document->executionLane()->ownerThreadId();
+    ASSERT_NE(sourceLane, std::this_thread::get_id());
+
+    SyntheticForeignBacklinks links;
+    links.foreignName = App::GetApplication().getUniqueDocumentName("asyncBacklinkForeign");
+    links.foreign = App::GetApplication().newDocument(links.foreignName.c_str(), "Foreign");
+    ASSERT_NE(links.foreign, nullptr);
+    ASSERT_NE(links.foreign->executionLane(), nullptr);
+    ASSERT_NE(links.foreign->executionLane()->ownerThreadId(), sourceLane);
+
+    links.source = _document->addObject<App::FeatureTest>("BacklinkSource");
+    links.downstream = _document->addObject<App::FeatureTest>("BacklinkDownstream");
+    ASSERT_NE(links.source, nullptr);
+    ASSERT_NE(links.downstream, nullptr);
+
+    auto probeOwner = std::make_unique<SourceLaneAttachmentProbe>(sourceLane);
+    links.probe = probeOwner.get();
+    links.foreign->addObject(links.probe, "ForeignProbe");
+    probeOwner.release();
+    ASSERT_TRUE(links.probe->isAttachedToDocument());
+    ASSERT_EQ(links.probe->getDocument(), links.foreign);
+    ASSERT_EQ(links.probe->sourceLaneCalls(), 0);
+
+    links.source->_addBackLink(links.probe);
+    links.source->_addBackLinkProp(links.fromProp, links.probe, links.toProp);
+    links.probe->_addBackLink(links.downstream);
+
+    const App::DepEdge foreignEdge(links.probe, links.fromProp, links.source, links.toProp);
+    std::unique_ptr<App::RecomputeHandle> handle;
+    _document->executionLane()->dispatchToOwner([&] {
+        const auto reached = links.source->getInListRecursive();
+        EXPECT_NE(std::ranges::find(reached, links.probe), reached.end());
+        EXPECT_NE(std::ranges::find(reached, links.downstream), reached.end());
+        EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
+
+        const auto edges = links.source->getInListExProp(true);
+        EXPECT_TRUE(edges.contains(foreignEdge));
+        EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
+
+        links.source->touch();
+        handle = _document->recomputeAsync({links.source});
+        EXPECT_NE(handle, nullptr);
+        EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
+    });
+
+    ASSERT_NE(handle, nullptr);
+    ASSERT_TRUE(handle->cancel("foreign attachment probe"));
+    const auto snapshot = handle->wait(30s);
+    EXPECT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
+    EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
 }
 
 TEST_F(RecomputeHandleTest,

@@ -1568,13 +1568,9 @@ private:
     void touchImpl(bool noRecompute, bool emitSignal);
     void enforceRecomputeWithoutSignal(const std::vector<std::string>& propNames);
 
-    // Back pointer to all the fathers in a DAG of the document
-    // this is used by the document (via friend) to have a effective DAG handling
-    std::vector<App::DocumentObject*> _inList;
-    std::vector<DepEdge> _inListProp;
+    // In-list adjacency is stored on the recompute token so a reader can walk
+    // it without calling into a foreign object. Binding resets keep the vectors.
     const std::shared_ptr<Internal::RecomputeBacklinkTarget> _recomputeBacklinkTarget;
-    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputeBacklinks;
-    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputePropertyBacklinks;
     mutable std::vector<App::DocumentObject*> _outList;
     mutable std::vector<DepEdge> _outListProp;
     mutable std::unordered_map<const char*, App::DocumentObject*, CStringHasher, CStringHasher>
