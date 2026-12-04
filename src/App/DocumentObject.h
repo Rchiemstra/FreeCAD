@@ -551,6 +551,8 @@ public:
      * @see OutListOption for available options.
      */
     void getOutListProp(int options, std::vector<DepEdge>& res);
+    void getOutListProp(int options, std::vector<DepEdge>& res,
+                        const std::unordered_set<const DocumentObject*>& liveMembers);
 
     /// Get a list of objects this object links to.
     const std::vector<App::DocumentObject*>& getOutList() const;
@@ -576,6 +578,8 @@ public:
      * @see OutListOption for available options.
      */
     void getOutList(int option, std::vector<App::DocumentObject*>& res) const;
+    void getOutList(int option, std::vector<App::DocumentObject*>& res,
+                    const std::unordered_set<const DocumentObject*>& liveMembers) const;
 
     /**
      * @brief Get a list of objects that a property links to.

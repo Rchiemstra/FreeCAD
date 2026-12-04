@@ -7802,7 +7802,8 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
                                  std::vector<DocumentObject*>* depObjs,
                                  DependencyList* depList,
                                  std::map<DocumentObject*, Vertex>* objectMap,
-                                 bool* touchCheck = nullptr)
+                                 bool* touchCheck = nullptr,
+                                 const Internal::RecomputeLiveMembers* liveMembers = nullptr)
 {
     std::map<DocumentObject*, std::vector<DocumentObject*>> outLists;
     std::deque<DocumentObject*> objs;
@@ -7845,7 +7846,8 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
         while (!objs.empty()) {
             auto objF = objs.front();
             objs.pop_front();
-            if (!objF || !objF->isAttachedToDocument()) {
+            if (!objF || (liveMembers && !liveMembers->contains(objF))
+                || !objF->isAttachedToDocument()) {
                 continue;
             }
 
@@ -7869,7 +7871,11 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
             }
 
             auto& outList = outLists[objF];
-            if (GetApplication().isFineGrainedRecomputeEnabled()) {
+            if (liveMembers) {
+                outList = Internal::planDependencies(
+                    *objF, *liveMembers, GetApplication().isFineGrainedRecomputeEnabled());
+            }
+            else if (GetApplication().isFineGrainedRecomputeEnabled()) {
                 outList = getOutListFineGrained(objF, op);
             }
             else {
@@ -7882,7 +7888,13 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
     if (objectMap && depList) {
         for (const auto& [key, objects] : outLists) {
             for (auto obj : objects) {
-                if (obj && obj->isAttachedToDocument()) {
+                if (liveMembers) {
+                    auto target = objectMap->find(obj);
+                    if (target != objectMap->end()) {
+                        add_edge(objectMap->at(key), target->second, *depList);
+                    }
+                }
+                else if (obj && obj->isAttachedToDocument()) {
                     add_edge((*objectMap)[key], (*objectMap)[obj], *depList);
                 }
             }
@@ -7890,12 +7902,13 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
     }
 }
 
-std::vector<DocumentObject*>
-Document::getDependencyList(const std::vector<DocumentObject*>& objs, int options)
+static std::vector<DocumentObject*>
+getDependencyListImpl(const std::vector<DocumentObject*>& objs, int options,
+                      const Internal::RecomputeLiveMembers* liveMembers)
 {
     std::vector<DocumentObject*> ret;
-    if ((options & DepSort) == 0) {
-        buildDependencyList(objs, options, &ret, nullptr, nullptr);
+    if ((options & Document::DepSort) == 0) {
+        buildDependencyList(objs, options, &ret, nullptr, nullptr, nullptr, liveMembers);
         return ret;
     }
 
@@ -7903,7 +7916,7 @@ Document::getDependencyList(const std::vector<DocumentObject*>& objs, int option
     std::map<DocumentObject*, Vertex> objectMap;
     std::map<Vertex, DocumentObject*> vertexMap;
 
-    buildDependencyList(objs, options, nullptr, &depList, &objectMap);
+    buildDependencyList(objs, options, nullptr, &depList, &objectMap, nullptr, liveMembers);
 
     for (auto& v : objectMap) {
         vertexMap[v.second] = v.first;
@@ -7914,7 +7927,7 @@ Document::getDependencyList(const std::vector<DocumentObject*>& objs, int option
         boost::topological_sort(depList, std::front_inserter(make_order));
     }
     catch (const std::exception& e) {
-        if ((options & DepNoCycle) != 0) {
+        if ((options & Document::DepNoCycle) != 0) {
             // Use boost::strong_components to find cycles. It groups strongly
             // connected vertices as components, and therefore each component
             // forms a cycle.
@@ -7938,6 +7951,12 @@ Document::getDependencyList(const std::vector<DocumentObject*>& objs, int option
                     // check if there it is self looping.
                     auto it = vertexMap.find(vertexes[0]);
                     if (it == vertexMap.end()) {
+                        continue;
+                    }
+                    if (liveMembers) {
+                        if (boost::edge(vertexes[0], vertexes[0], depList).second) {
+                            ss << '\n' << it->second->getFullName() << '\n';
+                        }
                         continue;
                     }
                     // Try search the object in its own out list
@@ -7966,7 +7985,7 @@ Document::getDependencyList(const std::vector<DocumentObject*>& objs, int option
             FC_THROWM(Base::BadGraphError, e.what());
         }
         FC_ERR(e.what());
-        ret = DocumentP::partialTopologicalSort(objs);
+        ret = DocumentP::partialTopologicalSort(objs, liveMembers);
         std::reverse(ret.begin(), ret.end());
         return ret;
     }
@@ -7975,6 +7994,12 @@ Document::getDependencyList(const std::vector<DocumentObject*>& objs, int option
         ret.push_back(vertexMap[*i]);
     }
     return ret;
+}
+
+std::vector<DocumentObject*>
+Document::getDependencyList(const std::vector<DocumentObject*>& objs, int options)
+{
+    return getDependencyListImpl(objs, options, nullptr);
 }
 
 std::vector<Document*> Document::getDependentDocuments(const bool sort)
@@ -8143,9 +8168,10 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // recompute callers; the derived pass selects dirty work and downstream
     // dependents only.
     const bool forceFeatureExecution = force && !collaborationDerivedRecomputeGranted();
-    const auto ordered = getDependencyList(
+    const auto liveMembers = Internal::recomputeLiveMembers(*this);
+    const auto ordered = getDependencyListImpl(
         objs.empty() ? d->objectArray : objs,
-        DepSort | options);
+        DepSort | options, &liveMembers);
     // Legacy recompute decides whether each downstream object must execute
     // only after its upstream dependencies have committed.  A detached plan
     // must therefore include the in-document downstream closure of every
@@ -8492,7 +8518,8 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
   https://en.wikipedia.org/wiki/Tarjan%E2%80%99s_strongly_connected_components_algorithm
  */
 std::vector<DocumentObject*>
-DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
+DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects,
+                                  const Internal::RecomputeLiveMembers* liveMembers)
 {
     std::vector<DocumentObject*> ret;
     ret.reserve(objects.size());
@@ -8500,11 +8527,18 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
     std::map<DocumentObject*, std::pair<int, int>> countMap;
 
     for (auto objectIt : objects) {
+        if (liveMembers && !liveMembers->contains(objectIt)) {
+            continue;
+        }
         // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
-        const auto in = objectIt->getInListEx(false);
+        auto in = objectIt->getInListEx(false);
+        if (liveMembers) {
+            std::erase_if(in, [&](auto* object) { return !liveMembers->contains(object); });
+        }
 
         // we need outlist with unique entries
-        auto out = objectIt->getOutList();
+        auto out = liveMembers ? Internal::planDependencies(*objectIt, *liveMembers, false)
+                               : objectIt->getOutList();
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
 
@@ -8531,7 +8565,9 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
             degInIt->second.first = degInIt->second.first - 1;
 
             // we need outlist with unique entries
-            auto out = degInIt->first->getOutList();
+            auto out = liveMembers
+                ? Internal::planDependencies(*degInIt->first, *liveMembers, false)
+                : degInIt->first->getOutList();
             std::sort(out.begin(), out.end());
             out.erase(std::unique(out.begin(), out.end()), out.end());
 
@@ -8568,7 +8604,10 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
             degOutIt->second.second = degOutIt->second.second - 1;
 
             // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
-            const auto in = degOutIt->first->getInListEx(false);
+            auto in = degOutIt->first->getInListEx(false);
+            if (liveMembers) {
+                std::erase_if(in, [&](auto* object) { return !liveMembers->contains(object); });
+            }
 
             for (auto inListIt : in) {
                 auto inListMapIt = countMap.find(inListIt);

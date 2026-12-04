@@ -2338,9 +2338,6 @@ void ensureGenericIsolatedRecomputeRegistered()
     });
 }
 
-namespace
-{
-
 /** The edges the recompute plan must order its nodes by.
  *
  * Mirrors the getOutListFineGrained() lambda in Document::buildDependencyList().
@@ -2349,14 +2346,18 @@ namespace
  * written by its dependents, so depending on the object as a whole turns a
  * legal property-level edge into a cycle and the plan is rejected outright.
  */
-std::vector<DocumentObject*> planDependencies(DocumentObject& object)
+std::vector<DocumentObject*> planDependencies(
+    DocumentObject& object, const RecomputeLiveMembers& liveMembers, bool fineGrained)
 {
-    if (!GetApplication().isFineGrainedRecomputeEnabled()) {
-        return object.getOutList();
-    }
     std::vector<DocumentObject*> outList;
+    if (!fineGrained) {
+        object.getOutList(0, outList, liveMembers);
+        return outList;
+    }
     std::unordered_set<DocumentObject*> seen;
-    for (const auto& [fromObj, fromProp, toObj, toProp] : object.getOutListProp(0)) {
+    std::vector<DepEdge> edges;
+    object.getOutListProp(0, edges, liveMembers);
+    for (const auto& [fromObj, fromProp, toObj, toProp] : edges) {
         if (!toObj) {
             continue;
         }
@@ -2373,6 +2374,9 @@ std::vector<DocumentObject*> planDependencies(DocumentObject& object)
     }
     return outList;
 }
+
+namespace
+{
 
 // Kahn's algorithm cannot tell a cycle member from an acyclic consumer sitting
 // downstream of one: both are simply missing from its ordered set. Relaxing
@@ -2457,6 +2461,12 @@ std::map<std::string, std::size_t> stronglyConnectedComponents(
 
 }  // namespace
 
+RecomputeLiveMembers recomputeLiveMembers(const Document& document)
+{
+    const auto& objects = document.getObjects();
+    return {objects.begin(), objects.end()};
+}
+
 std::atomic<void (*)()>& recursiveInListPlanTestHook() noexcept
 {
     static std::atomic<void (*)()> hook {nullptr};
@@ -2475,9 +2485,7 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     // Pointer identity against the owning array. containsObject() and
     // getDocument() both dereference, and a foreign dependent collected by
     // getInListRecursive() may already have been destroyed.
-    const auto& liveObjects = document.getObjects();
-    const std::unordered_set<const DocumentObject*> liveMembers(
-        liveObjects.begin(), liveObjects.end());
+    const auto liveMembers = recomputeLiveMembers(document);
     std::map<std::string, DocumentObject*> byName;
     for (auto* object : features) {
         if (!object || !liveMembers.contains(object)) {
@@ -2523,9 +2531,8 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
         // know this up front, not only after execute() has already run.
         node.ownerThreadExecution = ownerThreadExecution || !object->canRecomputeOnWorker();
         node.provenance = std::string(provenance);
-        for (auto* dependency : planDependencies(*object)) {
-            if (dependency && dependency != object && dependency->getDocument() == &document
-                && dependency->getNameInDocument()
+        for (auto* dependency : planDependencies(*object, liveMembers, GetApplication().isFineGrainedRecomputeEnabled())) {
+            if (dependency != object && dependency->getNameInDocument()
                 && byName.contains(dependency->getNameInDocument())) {
                 node.dependencies.emplace_back(dependency->getNameInDocument());
             }

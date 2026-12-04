@@ -424,7 +424,8 @@ struct DocumentP
     std::vector<App::DocumentObject*>
     topologicalSort(const std::vector<App::DocumentObject*>& objects) const;
     static std::vector<App::DocumentObject*>
-    partialTopologicalSort(const std::vector<App::DocumentObject*>& objects);
+    partialTopologicalSort(const std::vector<App::DocumentObject*>& objects,
+                           const std::unordered_set<const App::DocumentObject*>* liveMembers = nullptr);
     static void checkStringHasher(const Base::XMLReader& reader);
 };
 
