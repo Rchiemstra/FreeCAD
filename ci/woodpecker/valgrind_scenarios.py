@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Choose the Memcheck scenarios for a change from valgrind/scenarios.txt.
+"""Choose the Memcheck work for a change from valgrind/scenarios.txt.
 
-Each line printed for the runner is `name<TAB>kind<TAB>tests`. The reason for
-every choice goes to stderr. When the changed files cannot be determined, all
-scenarios run.
+Each line printed for the runner is `name<TAB>kind<TAB>tests`, in the order of
+the manifest. The reason for every choice goes to stderr. When the changed files
+cannot be determined, everything runs.
 """
 
 from __future__ import annotations
@@ -16,13 +16,32 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
-KINDS = ("cmd", "gui", "mcp")
+KINDS = ("native", "cmd", "gui", "mcp")
 # The name is part of the report file names, which use dots as separators.
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-# A change to the gate itself must prove every scenario.
+# A change to the gate itself must prove every row of the manifest.
 GATE_PATHS = (
     "ci/woodpecker/*valgrind*",
     ".woodpecker/ci-valgrind-*.yml",
+)
+# These are part of every program, so no row of the manifest lists them.
+SHARED_PATHS = (
+    "CMakeLists.txt",
+    "src/CMakeLists.txt",
+    "src/Mod/CMakeLists.txt",
+    "tests/CMakeLists.txt",
+    "tests/src/CMakeLists.txt",
+    "tests/src/Mod/CMakeLists.txt",
+    "cMake/*",
+    "src/3rdParty/*",
+    "src/Tools/bindings/*",
+    "src/FCConfig.h",
+    "src/FCGlobal.h",
+    "src/config.h.cmake",
+    "tests/src/App/InitApplication.h",
+    "tests/src/LocaleTestHelpers.h",
+    "tests/src/TempDirectory.h",
+    "tests/src/TimeScale.h",
 )
 
 
@@ -88,12 +107,13 @@ def _first_match(patterns: tuple[str, ...], files: list[str]) -> str | None:
 
 
 def choose(scenarios: list[Scenario], changed: list[str] | None) -> list[tuple[Scenario, str]]:
-    """The scenarios to run, each with the reason it was chosen."""
+    """The rows to run, each with the reason it was chosen."""
     if changed is None:
         return [(scenario, "changed files unknown") for scenario in scenarios]
-    gate = _first_match(GATE_PATHS, changed)
-    if gate:
-        return [(scenario, f"gate changed: {gate}") for scenario in scenarios]
+    for what, patterns in (("gate", GATE_PATHS), ("shared file", SHARED_PATHS)):
+        match = _first_match(patterns, changed)
+        if match:
+            return [(scenario, f"{what} changed: {match}") for scenario in scenarios]
     chosen = []
     for scenario in scenarios:
         if scenario.paths == ("*",):
@@ -119,9 +139,9 @@ def main(argv: list[str] | None = None) -> int:
     chosen = choose(scenarios, changed_files(args.repo, args.target))
     for scenario, why in chosen:
         print(f"{scenario.name}\t{scenario.kind}\t{scenario.tests}")
-        print(f"scenario {scenario.name}: {why}", file=sys.stderr)
+        print(f"{scenario.name}: {why}", file=sys.stderr)
     skipped = [scenario.name for scenario in scenarios if scenario not in [found for found, _ in chosen]]
-    print(f"scenarios: {len(chosen)} of {len(scenarios)}; not needed: {' '.join(skipped) or 'none'}", file=sys.stderr)
+    print(f"memcheck: {len(chosen)} of {len(scenarios)}; not needed: {' '.join(skipped) or 'none'}", file=sys.stderr)
     return 0
 
 

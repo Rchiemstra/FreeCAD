@@ -1,7 +1,8 @@
 # Valgrind Memcheck against the shared Debug artifact. It does not compile FreeCAD.
-# A pull request runs every native test binary, a FreeCAD smoke test and the
-# scenarios of ci/woodpecker/valgrind/scenarios.txt that its changes need.
-# ci-valgrind-weekly.yml runs the complete Python and GUI suites.
+# A pull request runs a FreeCAD smoke test, and the native test programs and
+# scenarios of ci/woodpecker/valgrind/scenarios.txt that its changes need. All of
+# them run weekly and when the gate itself changes.
+# ci-valgrind-suites.yml runs the complete Python and GUI suites.
 depends_on:
   - ci-build-debug
 

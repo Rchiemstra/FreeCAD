@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""The choice of Memcheck scenarios for a change."""
+"""The choice of Memcheck work for a change.
+
+tests/architecture/test_valgrind_manifest.py checks the committed manifest.
+"""
 
 from __future__ import annotations
 
 import contextlib
-import fnmatch
 import importlib.util
 from io import StringIO
 from pathlib import Path
@@ -16,7 +18,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "ci/woodpecker/valgrind_scenarios.py"
-MANIFEST = ROOT / "ci/woodpecker/valgrind/scenarios.txt"
 
 
 def load():
@@ -47,11 +48,13 @@ class ManifestTests(unittest.TestCase):
             "# name kind tests paths reason\n\n"
             + row("core", "cmd", "Document Units", "src/App/* src/Base/*", "document core")
             + row("mcp", "mcp", "tests/a.py", "tools/mcp/*", "commands  # with a comment")
+            + row("App_tests_run", "native", "-Crash.*", "src/App/*", "a program")
         )
-        self.assertEqual([s.name for s in scenarios], ["core", "mcp"])
+        self.assertEqual([s.name for s in scenarios], ["core", "mcp", "App_tests_run"])
         self.assertEqual(scenarios[0].tests, "Document Units")
         self.assertEqual(scenarios[0].paths, ("src/App/*", "src/Base/*"))
         self.assertEqual(scenarios[1].reason, "commands")
+        self.assertEqual((scenarios[2].kind, scenarios[2].tests), ("native", "-Crash.*"))
 
     def test_invalid_manifests_are_refused(self):
         good = row("core", "cmd", "Document", "*", "why")
@@ -66,34 +69,6 @@ class ManifestTests(unittest.TestCase):
         for message, text in cases.items():
             with self.subTest(message), self.assertRaisesRegex(self.mod.ManifestError, message):
                 self.parse(text)
-
-    def test_the_committed_manifest_covers_what_a_pull_request_must_run(self):
-        scenarios = self.mod.load_scenarios(MANIFEST)
-        always = {s.kind for s in scenarios if s.paths == ("*",)}
-        self.assertLessEqual({"cmd", "gui"}, always, "both programs need a smoke test on every change")
-        self.assertIn("mcp", {s.kind for s in scenarios})
-
-        def chosen(path):
-            return {s.name for s, _ in self.mod.choose(scenarios, [path])}
-
-        smoke = chosen("README.md")
-        self.assertEqual(smoke, {s.name for s in scenarios if s.paths == ("*",)})
-        for path in ("src/Gui/Application.cpp", "src/App/Document.cpp", "tools/mcp/freecad-mcp"):
-            self.assertGreater(chosen(path), smoke, path)
-
-    def test_every_pattern_still_matches_a_file(self):
-        # A renamed directory would otherwise switch its scenario off silently.
-        listed = subprocess.run(
-            ["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True, check=False
-        )
-        if listed.returncode != 0:
-            self.skipTest("not a git checkout")
-        files = listed.stdout.splitlines()
-        patterns = {p for s in self.mod.load_scenarios(MANIFEST) for p in s.paths}
-        for pattern in sorted(patterns | set(self.mod.GATE_PATHS)):
-            self.assertTrue(
-                any(fnmatch.fnmatchcase(path, pattern) for path in files), f"{pattern} matches nothing"
-            )
 
 
 class ChoiceTests(unittest.TestCase):
@@ -116,7 +91,7 @@ class ChoiceTests(unittest.TestCase):
         # PartDesign is not Part.
         self.assertEqual(self.names(["src/Mod/PartDesign/A.cpp"]), ["smoke"])
 
-    def test_unknown_changes_and_a_changed_gate_run_everything(self):
+    def test_unknown_changes_and_changes_to_everything_run_everything(self):
         everything = ["smoke", "gui", "part"]
         self.assertEqual(self.names(None), everything)
         for path in (
@@ -124,8 +99,14 @@ class ChoiceTests(unittest.TestCase):
             "ci/woodpecker/valgrind-scenario.sh",
             "ci/woodpecker/valgrind/memcheck.supp",
             ".woodpecker/ci-valgrind-memcheck.yml",
+            "CMakeLists.txt",
+            "cMake/FreeCAD_Helpers/SetupQt.cmake",
+            "src/3rdParty/json/json.hpp",
+            "tests/src/TimeScale.h",
         ):
             self.assertEqual(self.names([path]), everything, path)
+        # The build files of one module are not shared.
+        self.assertEqual(self.names(["src/Mod/Part/CMakeLists.txt"]), ["smoke", "part"])
 
 
 class ChangedFilesTests(unittest.TestCase):
@@ -179,8 +160,8 @@ class ChangedFilesTests(unittest.TestCase):
         rc, plan, err = self.run_main("target")
         self.assertEqual(rc, 0)
         self.assertEqual(plan, [["smoke", "cmd", "Smoke"], ["gui", "gui", "Tree"]])
-        self.assertIn("scenario gui: changed: src/Gui/Old.cpp", err)
-        self.assertIn("scenarios: 2 of 3; not needed: part", err)
+        self.assertIn("gui: changed: src/Gui/Old.cpp", err)
+        self.assertIn("memcheck: 2 of 3; not needed: part", err)
 
     def test_everything_runs_without_a_usable_target(self):
         for target in ("", "no-such-branch"):

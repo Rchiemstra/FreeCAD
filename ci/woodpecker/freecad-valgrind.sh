@@ -1,15 +1,16 @@
 #!/bin/sh
 # Non-sanitized Valgrind merge gate.
 #
-# VALGRIND_TOOL=memcheck  every native test binary, a FreeCAD smoke test, and
-#                         the scenarios of valgrind/scenarios.txt that cover
-#                         what the pull request changes.
+# VALGRIND_TOOL=memcheck  a FreeCAD smoke test, and the native test programs and
+#                         FreeCAD scenarios of valgrind/scenarios.txt that cover
+#                         what the pull request changes. Runs without a pull
+#                         request, such as the weekly one, run all of them.
 # VALGRIND_TOOL=helgrind  the concurrency manifest in valgrind/helgrind-targets.txt.
 #
 # VALGRIND_SCOPE=suites   with memcheck: instead the complete Python
 #                         integration, GUI end-to-end and MCP suites. They need
-#                         most of a day, so they run weekly. Every pull request
-#                         runs the same suites without Valgrind.
+#                         most of a day, so they have a schedule of their own.
+#                         Every pull request runs them without Valgrind.
 #
 # Workers run isolated Valgrind processes. The pool size follows the CPU count
 # and available memory; it does not drop tests. Reports are XML, one file per
@@ -214,7 +215,6 @@ case "$build_dir" in
     exit 1
     ;;
 esac
-targets=$(awk '!/^#/ && NF {printf "%s ", $0}' "$script_dir/debug-test-binaries.txt")
 python3 "$script_dir/check-test-results.py" inventory "$build_dir/tests" >/dev/null
 
 cat > "$reports/run-one" << EOF
@@ -330,36 +330,23 @@ if [ "$tool" = "helgrind" ]; then
 elif [ "$scope" = "pull-request" ]; then
   export VALGRIND_REPORTS="$reports"
   export VALGRIND_LAUNCH="$launch_dir"
-  # Without a target branch (tag, manual and cron runs) every scenario runs.
+  # Only a pull request may leave something out. Other events can also carry a
+  # branch name, and must run everything.
+  case "${CI_PIPELINE_EVENT:-}" in
+    pull_request*) target="${CI_COMMIT_TARGET_BRANCH:-}" ;;
+    *) target="" ;;
+  esac
   python3 "$script_dir/valgrind_scenarios.py" --repo "$repo_root" \
     --manifest "$script_dir/valgrind/scenarios.txt" \
-    --target "${CI_COMMIT_TARGET_BRANCH:-}" > "$reports/scenario-plan.txt"
-
-  # These three take one to three hours each, the others minutes. They start
-  # first, so the pool does not wait for one of them at the end.
-  order=""
-  for name in Part_tests_run Sketcher_tests_run App_tests_run $targets; do
-    case " $order " in *" $name "*) continue ;; esac
-    case " $targets " in *" $name "*) order="$order $name" ;; esac
-  done
-  for name in $order; do
-    filter='*'
-    case "$name" in
-      Base_tests_run)
-        # The test raises SIGSEGV on purpose so the crash reporter can write
-        # .fcrash. Memcheck reports that access; it is not a product defect.
-        filter='-CrashReporterTests.realCrashCapturesUsableFrames'
-        ;;
-    esac
-    printf '%s\n' "$name" >> "$expect"
-    echo "== [memcheck] $name =="
-    launch "$reports/run-one" "$name" "$filter"
-  done
+    --target "$target" > "$reports/memcheck-plan.txt"
   while IFS=$(printf '\t') read -r name kind tests; do
     printf '%s\n' "$name" >> "$expect"
-    echo "== [memcheck] scenario $name ($kind): $tests =="
-    launch sh "$script_dir/valgrind-scenario.sh" "$name" "$kind" "$tests"
-  done < "$reports/scenario-plan.txt"
+    echo "== [memcheck] $name ($kind): $tests =="
+    case "$kind" in
+      native) launch "$reports/run-one" "$name" "$tests" ;;
+      *) launch sh "$script_dir/valgrind-scenario.sh" "$name" "$kind" "$tests" ;;
+    esac
+  done < "$reports/memcheck-plan.txt"
   reap
   python3 "$script_dir/check-valgrind-results.py" inventory \
     --tool memcheck --reports "$reports" --expect "$expect" \
