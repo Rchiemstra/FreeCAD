@@ -281,6 +281,55 @@ std::shared_ptr<DocumentExecutionLane> DocumentExecutionLane::find(DocumentInsta
     return found->second.lock();
 }
 
+std::shared_ptr<Document> DocumentExecutionLane::accessLinkReferences()
+{
+    struct Admission
+    {
+        std::shared_ptr<DocumentExecutionLane> lane;
+        std::unique_lock<std::recursive_mutex> commitLock;
+        bool admitted {false};
+
+        ~Admission()
+        {
+            if (!admitted) {
+                return;
+            }
+            if (commitLock.owns_lock()) {
+                commitLock.unlock();
+            }
+            std::lock_guard lock(lane->_mutex);
+            --lane->_linkReferenceAccessDepth;
+        }
+    };
+
+    auto access = std::make_shared<Admission>();
+    access->lane = shared_from_this();
+    {
+        std::lock_guard lock(_mutex);
+        if (ownerDispatchRejectedLocked()) {
+            return {};
+        }
+        const auto caller = std::this_thread::get_id();
+        if ((_linkReferenceAccessDepth && _linkReferenceAccessThread != caller)
+            || (!isOwnerThread()
+                && (_active || _activeDispatchCount != 0 || !_dispatchQueue.empty()
+                    || _recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)))) {
+            throw DocumentWouldBlock("cannot access link references while the document lane is busy");
+        }
+        _linkReferenceAccessThread = caller;
+        ++_linkReferenceAccessDepth;
+        access->admitted = true;
+    }
+
+    // Close checks the admission above. The commit lock also serializes with
+    // cross-document transactions that can change links from outside this lane.
+    access->commitLock = std::unique_lock(_document.collaborationCommitMutex(), std::try_to_lock);
+    if (!access->commitLock.owns_lock()) {
+        throw DocumentWouldBlock("cannot access link references during a document commit");
+    }
+    return {std::move(access), &_document};
+}
+
 DocumentExecutionLane::DocumentExecutionLane(Document& document, DocumentRevisionIdentityBinding identity)
     : _document(document)
     , _lifetimeGate(document.collaborationService().lifetimeGate())
@@ -393,6 +442,9 @@ void DocumentExecutionLane::endRecoverySnapshotOwnerWork() noexcept
 bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 {
     std::lock_guard lock(_mutex);
+    if (_linkReferenceAccessDepth) {
+        return false;
+    }
     if (_active) {
         if (_active->command.kind == DocumentCommandKind::Close
             && (isOwnerThread() || std::this_thread::get_id() == _marshalledCloseThread)) {
@@ -416,6 +468,9 @@ bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 bool DocumentExecutionLane::tryBeginApplicationClose() noexcept
 {
     std::lock_guard lock(_mutex);
+    if (_linkReferenceAccessDepth) {
+        return false;
+    }
     if (_active) {
         if (_active->command.kind == DocumentCommandKind::Close
             && (isOwnerThread() || std::this_thread::get_id() == _marshalledCloseThread)) {
@@ -519,7 +574,8 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         return false;
     };
 
-    if (_recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)) {
+    if (foreignLinkReferenceAccessLocked()
+        || _recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)) {
         if (rejectBusyCommandKinds(command.kind)) {
             return outcome;
         }

@@ -1686,7 +1686,7 @@ void PropertyString::setValue(const char* newValue)
         return;
     }
 
-    std::vector<std::pair<Property*, std::unique_ptr<Property>>> propChanges;
+    std::vector<PropertyLinkBase::LabelReferenceUpdate> propChanges;
     std::string newValueStr = newValue;
     auto obj = freecad_cast<DocumentObject*>(getContainer());
     bool commit = false;
@@ -1715,7 +1715,9 @@ void PropertyString::setValue(const char* newValue)
 
     if (obj && obj->getDocument() && this == &obj->Label) {
         for (auto& change : propChanges) {
-            Internal::PreparedLabelReferenceUpdates::admit(*obj->getDocument(), *change.first);
+            if (auto* property = change.resolve()) {
+                Internal::PreparedLabelReferenceUpdates::admit(*obj->getDocument(), *property);
+            }
         }
         Internal::PreparedLabelReferenceUpdates::activate(*obj->getDocument());
     }
@@ -1724,11 +1726,20 @@ void PropertyString::setValue(const char* newValue)
     hasSetValue();
 
     for (auto& change : propChanges) {
-        if (!obj || !Internal::PreparedLabelReferenceUpdates::apply(
-                        *obj->getDocument(), *change.first, *change.second)) {
-            change.first->Paste(*change.second);
+        if (obj
+            && Internal::PreparedLabelReferenceUpdates::apply(
+                *obj->getDocument(),
+                change.resolve,
+                *change.value
+            )) {
+            continue;
+        }
+        if (auto* property = change.resolve()) {
+            property->Paste(*change.value);
         }
     }
+    // Commit notifications may dispatch work to a referencing document.
+    propChanges.clear();
 
     if (commit) {
         obj->getDocument()->commitTransaction();

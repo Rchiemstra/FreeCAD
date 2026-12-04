@@ -364,15 +364,26 @@ public:
     [[nodiscard]] static std::shared_ptr<DocumentExecutionLane> find(
         DocumentInstanceId instanceId);
 
+    /** Keep the document alive and exclude foreign model work until the result is released.
+     *  Release it on the acquiring thread. Throws DocumentWouldBlock if the model is busy.
+     */
+    [[nodiscard]] std::shared_ptr<Document> accessLinkReferences();
+
 private:
     friend struct DocumentHandle::State;
     friend class Internal::DocumentExecutionLaneTestAccess;
 
-    /** True when the active command must finish before a dispatch may run. Holds _mutex. */
+    /** True when model work must finish before a dispatch may run. Holds _mutex. */
     [[nodiscard]] bool commandBlocksDispatchLocked(const bool allowWhileCommandActive) const
     {
-        return _active && !allowWhileCommandActive
-            && documentCommandKindBlocksOwnerDispatch(_active->command.kind);
+        return foreignLinkReferenceAccessLocked()
+            || (_active && !allowWhileCommandActive
+                && documentCommandKindBlocksOwnerDispatch(_active->command.kind));
+    }
+
+    [[nodiscard]] bool foreignLinkReferenceAccessLocked() const noexcept
+    {
+        return _linkReferenceAccessDepth && _linkReferenceAccessThread != _ownerThreadId;
     }
 
     /** Holds _mutex. Reject posts during Close, after the document is gone, and after shutdown. */
@@ -561,6 +572,8 @@ private:
 
     std::deque<std::function<void(const std::function<void()>&)>> _dispatchQueue;
     std::size_t _activeDispatchCount {0};
+    std::thread::id _linkReferenceAccessThread {};
+    std::size_t _linkReferenceAccessDepth {0};
 
     std::atomic<bool> _recoverySnapshotOwnerWorkInFlight {false};
 

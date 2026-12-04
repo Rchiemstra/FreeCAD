@@ -9793,12 +9793,22 @@ bool PreparedLabelReferenceUpdates::failed() const noexcept
     return state->failed;
 }
 
-bool PreparedLabelReferenceUpdates::apply(Document& source, Property& property,
-                                         const Property& value)
+bool PreparedLabelReferenceUpdates::apply(
+    Document& source,
+    const std::function<Property*()>& resolve,
+    const Property& value
+)
 {
     auto* context = activeLabelReferenceUpdates;
-    auto* dependent = documentFromPropertyContainer(property.getContainer());
-    if (!context || &context->state->source != &source || !dependent || dependent == &source) {
+    if (!context || &context->state->source != &source) {
+        return false;
+    }
+    auto* property = resolve();
+    if (!property) {
+        return true;
+    }
+    auto* dependent = documentFromPropertyContainer(property->getContainer());
+    if (!dependent || dependent == &source) {
         return false;
     }
     // Admission was completed for the entire rewrite set before the Label changed.
@@ -9808,7 +9818,9 @@ bool PreparedLabelReferenceUpdates::apply(Document& source, Property& property,
     if (const auto hook = rewriteTestHook.load()) {
         hook();
     }
-    property.Paste(value);
+    if (auto* liveProperty = resolve()) {
+        liveProperty->Paste(value);
+    }
     return true;
 }
 

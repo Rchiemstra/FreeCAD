@@ -1219,15 +1219,16 @@ void DocumentObject::onBeforeChange(const Property* prop)
     }
 }
 
-std::vector<std::pair<Property*, std::unique_ptr<Property>>>
-DocumentObject::onProposedLabelChange(std::string& newLabel)
+std::vector<PropertyLinkBase::LabelReferenceUpdate> DocumentObject::onProposedLabelChange(
+    std::string& newLabel
+)
 {
     // Note that this work can't be done in onBeforeChangeLabel because FeaturePython overrides this
     // method and does not initially base-call it.
 
     // We re only called if the new label differs from the old one, and our code to check duplicates
     // may not work if this is not the case.
-    std::string_view oldLabel = Label.getStrValue();
+    const std::string oldLabel = Label.getStrValue();
     assert(newLabel != oldLabel);
     if (!isAttachedToDocument()) {
         return {};
@@ -1279,10 +1280,10 @@ DocumentObject::onProposedLabelChange(std::string& newLabel)
         return {};
     }
 
-    // Remove the old label to free it up for future use.
+    auto updates = PropertyLinkBase::updateLabelReferences(this, newLabel.c_str());
+    // Remove the old label once its reference updates have been prepared.
     doc->unregisterLabel(oldLabel);
-    
-    return PropertyLinkBase::updateLabelReferences(this, newLabel.c_str());
+    return updates;
 }
 
 void DocumentObject::onEarlyChange(const Property* prop)

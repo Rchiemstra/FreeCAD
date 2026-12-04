@@ -10,10 +10,13 @@
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/DocumentExecutionStall.h>
 #include <App/DocumentHandle.h>
+#include <App/DocumentObjectGroup.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/DocumentExecutionTelemetry.h>
 #include <App/FeatureTest.h>
+#include <App/GeoFeature.h>
 #include <App/MainThreadSignal.h>
+#include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
@@ -63,6 +66,12 @@ public:
     {
         std::unique_lock<std::mutex> probe(lane._mutex, std::try_to_lock);
         return probe.owns_lock();
+    }
+
+    static bool waitForCommandToFinish(const DocumentExecutionLane& lane, std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(lane._mutex);
+        return lane._workAvailable.wait_for(lock, timeout, [&] { return !lane._active; });
     }
 
     static void setPrePumpSnapshotCaptureHook(Hook hook) noexcept
@@ -512,6 +521,138 @@ TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)
     } while (std::chrono::steady_clock::now() < deadline);
 
     EXPECT_TRUE(snapshot.terminal());
+}
+
+TEST_F(DocumentExecutionLaneTest, ConcurrentLinkReferenceRegistration)
+{
+    auto* first = doc()->addObject("App::GeoFeature", "First");
+    ASSERT_NE(first, nullptr);
+    auto registerElement = [](App::PropertyLinkSub& link, App::DocumentObject* feature) {
+        std::string sub = "Face1";
+        App::PropertyLinkBase::ShadowSub shadow;
+        link._registerElementReference(feature, sub, shadow);
+    };
+    {
+        App::PropertyLinkSub link;
+        App::PropertyLinkSub anotherLink;
+        registerElement(link, first);
+        const auto& snapshot = App::PropertyLinkBase::getElementReferences(first);
+        ASSERT_TRUE(snapshot.contains(&link));
+        registerElement(anotherLink, first);
+        ASSERT_EQ(snapshot.size(), 1U);
+    }
+
+    const auto secondName = App::GetApplication().getUniqueDocumentName("lane-link-test");
+    auto* secondDoc = App::GetApplication().newDocument(secondName.c_str(), "testUser");
+    Base::ScopeGuard closeSecond([&] { closeDocumentAllowingLaneWait(secondName.c_str()); });
+    auto* second = secondDoc->addObject("App::GeoFeature", "Second");
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(doc()->executionLane()->ownerThreadId(), secondDoc->executionLane()->ownerThreadId());
+    auto* firstLink = static_cast<App::PropertyLinkSub*>(
+        first->addDynamicProperty("App::PropertyLinkSub", "LinkSub")
+    );
+    auto* secondLink = static_cast<App::PropertyLinkSub*>(
+        second->addDynamicProperty("App::PropertyLinkSub", "LinkSub")
+    );
+    ASSERT_NE(firstLink, nullptr);
+    ASSERT_NE(secondLink, nullptr);
+
+    struct Rendezvous
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        int arrived = 0;
+    };
+    auto rendezvous = std::make_shared<Rendezvous>();
+    auto exercise = [rendezvous,
+                     registerElement](App::DocumentObject* feature, App::PropertyLinkSub* link) {
+        return [rendezvous, registerElement, feature, link](const App::Document& document) {
+            EXPECT_EQ(std::this_thread::get_id(), document.executionLane()->ownerThreadId());
+            {
+                std::unique_lock lock(rendezvous->mutex);
+                ++rendezvous->arrived;
+                rendezvous->changed.notify_all();
+                ASSERT_TRUE(rendezvous->changed.wait_for(lock, 5s, [&] {
+                    return rendezvous->arrived == 2;
+                }));
+            }
+            for (int i = 0; i < 64; ++i) {
+                link->registerLabelReferences({"SharedLabel"});
+                registerElement(*link, feature);
+                bool visited = false;
+                App::PropertyLinkBase::visitElementReferences(
+                    feature,
+                    [&](App::PropertyLinkBase& registration) {
+                        EXPECT_EQ(&registration, link);
+                        registration.unregisterElementReference();
+                        visited = true;
+                    }
+                );
+                EXPECT_TRUE(visited);
+                link->unregisterLabelReferences();
+            }
+        };
+    };
+    fastsignals::scoped_connection firstConnection = doc()->signalBeforeRecompute.connect(
+        exercise(first, firstLink)
+    );
+    fastsignals::scoped_connection secondConnection = secondDoc->signalBeforeRecompute.connect(
+        exercise(second, secondLink)
+    );
+    auto command = makeRecomputeCommand("concurrent-link-reference-registration");
+    auto firstHandle = doc()->executionHandle();
+    auto secondHandle = secondDoc->executionHandle();
+    const auto firstOutcome = firstHandle.trySubmit(command);
+    command.document = secondHandle.identity();
+    const auto secondOutcome = secondHandle.trySubmit(command);
+    ASSERT_TRUE(firstOutcome.accepted());
+    ASSERT_TRUE(secondOutcome.accepted());
+    App::DocumentCommandHandle firstReceipt(firstOutcome.commandId, firstHandle.identity());
+    App::DocumentCommandHandle secondReceipt(secondOutcome.commandId, secondHandle.identity());
+    using App::Internal::DocumentExecutionLaneTestAccess;
+    ASSERT_TRUE(DocumentExecutionLaneTestAccess::waitForCommandToFinish(*doc()->executionLane(), 10s));
+    ASSERT_TRUE(
+        DocumentExecutionLaneTestAccess::waitForCommandToFinish(*secondDoc->executionLane(), 10s)
+    );
+    EXPECT_EQ(firstReceipt.status().state, App::DocumentCommandState::Completed);
+    EXPECT_EQ(secondReceipt.status().state, App::DocumentCommandState::Completed);
+    EXPECT_EQ(rendezvous->arrived, 2);
+    EXPECT_TRUE(App::PropertyLinkBase::getElementReferences(first).empty());
+    EXPECT_TRUE(App::PropertyLinkBase::getElementReferences(second).empty());
+}
+
+TEST_F(DocumentExecutionLaneTest, RelabelSkipsRemovedLinkReference)
+{
+    auto* group = doc()->addObject<App::DocumentObjectGroup>("Group");
+    auto* target = doc()->addObject<App::FeatureTest>("Target");
+    auto* owner = doc()->addObject<App::FeatureTest>("Owner");
+    group->addObject(target);
+    auto* link = static_cast<App::PropertyLinkSub*>(
+        owner->addDynamicProperty("App::PropertyLinkSub", "RelabelProbe")
+    );
+    ASSERT_NE(link, nullptr);
+    link->setValue(group, {"$Target."});
+    ASSERT_TRUE(owner->renameDynamicProperty(link, "RenamedRelabelProbe"));
+    target->Label.setValue("Intermediate");
+    ASSERT_EQ(link->getSubValues(), (std::vector<std::string> {"$Intermediate."}));
+
+    App::PropertyLinkSub* replacement = nullptr;
+    fastsignals::scoped_connection connection = target->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == &target->Label) {
+                ASSERT_TRUE(owner->removeDynamicProperty("RenamedRelabelProbe"));
+                replacement = static_cast<App::PropertyLinkSub*>(
+                    owner->addDynamicProperty("App::PropertyLinkSub", "RenamedRelabelProbe")
+                );
+            }
+        }
+    );
+
+    target->Label.setValue("Renamed");
+
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(replacement->getValue(), nullptr);
+    EXPECT_EQ(target->Label.getStrValue(), "Renamed");
 }
 
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)

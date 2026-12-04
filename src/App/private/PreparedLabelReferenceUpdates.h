@@ -5,6 +5,7 @@
 #include <memory>
 #include <list>
 #include <atomic>
+#include <functional>
 
 namespace App
 {
@@ -51,7 +52,7 @@ public:
     // Shared native replay entry for the collaboration coordinator.
     static bool replay(Document& source, bool undo, int transactionId = 0,
                        bool grouped = true);
-    static bool apply(Document& source, Property& property, const Property& value);
+    static bool apply(Document& source, const std::function<Property*()>& resolve, const Property& value);
 
 private:
     friend class App::DocumentCommitCoordinator;

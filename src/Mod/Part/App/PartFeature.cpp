@@ -1493,13 +1493,10 @@ void Feature::onBeforeChange(const App::Property* prop)
             && !getDocument()->isPerformingTransaction()) {
             std::vector<App::DocumentObject*> objs;
             std::vector<std::string> subs;
-            for (auto prop : App::PropertyLinkBase::getElementReferences(this)) {
-                if (!prop->getContainer()) {
-                    continue;
-                }
+            App::PropertyLinkBase::visitElementReferences(this, [&](App::PropertyLinkBase& link) {
                 objs.clear();
                 subs.clear();
-                prop->getLinks(objs, true, &subs, false);
+                link.getLinks(objs, true, &subs, false);
                 for (auto& sub : subs) {
                     auto element = Data::findElementName(sub.c_str());
                     if (!element || !element[0] || Data::hasMissingElement(element)) {
@@ -1533,7 +1530,7 @@ void Feature::onBeforeChange(const App::Property* prop)
                         );
                     }
                 }
-            }
+            });
         }
     }
     GeoFeature::onBeforeChange(prop);

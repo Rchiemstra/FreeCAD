@@ -1078,12 +1078,9 @@ public:
      *
      * @param[in,out] newLabel The proposed new label for the document object.
      *
-     * @return A vector of referencing (linking) properties as produced by
-     * PropertyLinkBase::updateLabelReferences(), which is needed for undo/redo
-     * purposes.
+     * @return Link updates with their documents admitted through relabeling.
      */
-    std::vector<std::pair<Property*, std::unique_ptr<Property>>>
-    onProposedLabelChange(std::string& newLabel);
+    std::vector<PropertyLinkBase::LabelReferenceUpdate> onProposedLabelChange(std::string& newLabel);
 
     /**
      * @brief Called to ensure that the object can control its relabeling.

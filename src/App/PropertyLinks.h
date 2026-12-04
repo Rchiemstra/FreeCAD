@@ -25,6 +25,7 @@
 
 #pragma once
 
+#include <functional>
 #include <list>
 #include <map>
 #include <string>
@@ -397,8 +398,14 @@ public:
     /// Update all element references in the _ElementRefMap
     static void updateAllElementReferences(const std::vector<DocumentT>& newDocs, bool reverse = false);
 
-    /// Obtain link properties that contain element references to a given object
-    static const std::unordered_set<PropertyLinkBase*>& getElementReferences(DocumentObject*);
+    /// Snapshot of property addresses for identity comparisons.
+    static std::unordered_set<PropertyLinkBase*> getElementReferences(DocumentObject*);
+
+    /// Visit registrations under document admission after releasing the index mutex.
+    static void visitElementReferences(
+        DocumentObject* feature,
+        const std::function<void(PropertyLinkBase&)>& visitor
+    );
 
     /**
      * @brief Update individual element references.
@@ -566,20 +573,28 @@ public:
      */
     static void getLabelReferences(std::vector<std::string>& labels, const char* subname);
 
+    struct LabelReferenceUpdate
+    {
+        std::function<Property*()> resolve;
+        std::unique_ptr<Property> value;
+    };
+
     /**
      * @brief Update label references on label change of a document object.
      *
      * This helper function collects changed properties when an object re-label
-     * takes place.  It returns a map from affected properties to copies of
-     * those affectedd propertiess with updated subname references.
+     * takes place. Each result keeps the documents admitted and resolves the
+     * property again before its replacement is applied.
      *
      * @param[in] obj The object that owns the label that is changed.
      * @param[in] newLabel The new label of the object.
      *
-     * @return The map from affected property to a copy of it.
+     * @return Pending updates for the affected properties.
      */
-    static std::vector<std::pair<Property*, std::unique_ptr<Property>>>
-    updateLabelReferences(App::DocumentObject* obj, const char* newLabel);
+    static std::vector<LabelReferenceUpdate> updateLabelReferences(
+        App::DocumentObject* obj,
+        const char* newLabel
+    );
 
     /** Helper function to update subname reference on label change
      *
@@ -652,6 +667,9 @@ protected:
                      const std::vector<PropertyLinkBase::ShadowSub>& shadows) const;
 
 private:
+    void unregisterLabelReferencesLocked();
+    void registerElementReference(DocumentObject* feature);
+
     std::set<std::string> _LabelRefs;
     std::set<App::DocumentObject*> _ElementRefs;
 };
