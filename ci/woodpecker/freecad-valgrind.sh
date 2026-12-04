@@ -62,18 +62,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-jobs=$(nproc)
-available_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
-slots=$((available_kb / 3000000))
-if [ "$slots" -lt 1 ]; then
-  slots=1
-fi
-if [ "$slots" -gt "$jobs" ]; then
-  slots=$jobs
-fi
-if [ -n "${VALGRIND_JOBS:-}" ]; then
-  slots=$VALGRIND_JOBS
-fi
+# One worker per 3 GB that the container may use. Seven workers in an 8 GiB
+# container needed up to 2.8 GB each, swapped, and one was OOM-killed (pipeline
+# 1368). Counted before the fetch, whose page cache counts as used memory.
+# shellcheck disable=SC1091
+. "$script_dir/build-jobs.sh"
+slots=${VALGRIND_JOBS:-$(FREECAD_BUILD_JOB_KB=3000000 cap_build_jobs "$(nproc)")}
 echo "== [$tool] workers=$slots =="
 
 supp="$script_dir/valgrind/$tool.supp"
@@ -247,7 +241,9 @@ case "\$name" in
 esac
 rm -f "\$log" "\$gtest"
 set +e
-(cd "\${TMPDIR:-/tmp}" && "\$@" env $preload valgrind $common_flags $child_flags "--xml-file=$reports/\$name.%p.xml" \\
+# A hang must end with a log that names the test. The slowest binary (Part)
+# takes about 95 minutes under memcheck.
+(cd "\${TMPDIR:-/tmp}" && timeout -k 60 14400 "\$@" env $preload valgrind $common_flags $child_flags "--xml-file=$reports/\$name.%p.xml" \\
   "\$exe" "--gtest_filter=\$filter" "--gtest_output=xml:\$gtest") >"\$log" 2>&1
 rc=\$?
 set -e

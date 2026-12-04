@@ -185,7 +185,9 @@ run_checked_gtest() {
     return 0
   fi
   rm -f "$xml" "$log"
-  set -- "$exe" "--gtest_filter=$filter" "--gtest_output=xml:$xml"
+  # A hang must end with a log that names the test. All binaries together take
+  # about 20 minutes. TSan hung for three hours in pipeline 1368.
+  set -- timeout -k 60 3600 "$exe" "--gtest_filter=$filter" "--gtest_output=xml:$xml"
   if [ "$repeat" -gt 1 ]; then
     set -- "$@" "--gtest_repeat=$repeat"
   fi
