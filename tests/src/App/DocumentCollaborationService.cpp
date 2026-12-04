@@ -1757,6 +1757,25 @@ TEST_F(DocumentCollaborationServiceTest, sessionsAreAdvisoryAndCancellable)
     EXPECT_EQ(cancelled->cancellationReason(), std::optional<std::string>("done"));
 }
 
+TEST_F(DocumentCollaborationServiceTest, onlyIdleSessionsAreDiscarded)
+{
+    auto& service = _document->collaborationService();
+    EXPECT_FALSE(service.discardUnadoptedEditSession({}));
+    EXPECT_FALSE(service.discardUnadoptedEditSession("no-such-session"));
+
+    const auto idle = service.beginEditSession("actor-b");
+    const auto executionId = service.prepareEditAsync(
+        _session.sessionId(), "pending", detachedIntent("After"), "native-detached-test");
+    ASSERT_TRUE(service.preparedEditStatus(executionId).has_value());
+
+    // A preparation still refers to the first session, so only the idle one goes.
+    EXPECT_FALSE(service.discardUnadoptedEditSession(_session.sessionId()));
+    EXPECT_TRUE(service.sessionStatus(_session.sessionId()).has_value());
+    EXPECT_TRUE(service.discardUnadoptedEditSession(idle.sessionId()));
+    EXPECT_FALSE(service.sessionStatus(idle.sessionId()).has_value());
+    EXPECT_FALSE(service.discardUnadoptedEditSession(idle.sessionId()));
+}
+
 TEST_F(DocumentCollaborationServiceTest, dirtyLiveDocumentKeepsStatusAndCancellationAvailable)
 {
     const auto executionId = _document->collaborationService().prepareEditAsync(
@@ -2089,22 +2108,31 @@ TEST_F(DocumentCollaborationServiceTest, callsStartedAfterSealRejectWithoutTouch
     auto cancellation = std::async(std::launch::async, [&] {
         return service->cancelEdit(_session.sessionId(), "sealed rejection");
     });
+    auto discard = std::async(std::launch::async, [&] {
+        return service->discardUnadoptedEditSession(_session.sessionId());
+    });
 
     const bool statusReady =
         status.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     const bool cancellationReady =
         cancellation.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool discardReady =
+        discard.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     afterDrain.release();
     Internal::DocumentCollaborationServiceTestAccess::setPostAccessDrainHook(nullptr);
 
     EXPECT_TRUE(drained);
     EXPECT_TRUE(statusReady);
     EXPECT_TRUE(cancellationReady);
+    EXPECT_TRUE(discardReady);
     if (statusReady) {
         EXPECT_FALSE(status.get().has_value());
     }
     if (cancellationReady) {
         EXPECT_FALSE(cancellation.get());
+    }
+    if (discardReady) {
+        EXPECT_FALSE(discard.get());
     }
     ASSERT_EQ(close.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     const bool closed = close.get();

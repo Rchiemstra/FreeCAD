@@ -413,6 +413,26 @@ TEST(PropertyPythonObject, RestoreTrailingBackslashUnencoded)
     EXPECT_EQ(PyLong_AsLong(answer), 42);
 }
 
+TEST(PropertyPythonObject, RestoreUnencodedKeepsOnlyNewlineEscapes)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+    std::stringstream data;
+    data << R"(<Property><Python json='yes' value='{&quot;answer&quot;:\n4\t2}'/></Property>)";
+    Base::XMLReader reader("Document.xml", data);
+    App::PropertyPythonObject prop;
+    {
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    }
+    Py::Object value = prop.getValue();
+    ASSERT_TRUE(value.isDict());
+    PyObject* answer = PyDict_GetItemString(value.ptr(), "answer");
+    ASSERT_NE(answer, nullptr);
+    EXPECT_EQ(PyLong_AsLong(answer), 42);
+}
+
 App::Document* RenameProperty::doc {nullptr};
 
 // Tests whether we can rename a property

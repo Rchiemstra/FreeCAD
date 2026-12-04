@@ -560,6 +560,58 @@ TEST_F(DocumentExecutionLaneTest, DispatchPreservesCallableQualifiersOnOwnedCopy
     EXPECT_EQ(results[3], 44);
 }
 
+TEST(MainThreadSignalConfigTest, anIncompleteSetOfHooksRunsCallbacksDirectly)
+{
+    using App::MainThreadSignalConfig;
+    static bool serviced;
+    serviced = false;
+
+    // Without a service hook waiting only sleeps.
+    EXPECT_FALSE(MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(1)));
+
+    MainThreadSignalConfig::setHooks([]() { return false; }, nullptr);
+    MainThreadSignalConfig::setServiceHook([](std::chrono::milliseconds) { serviced = true; });
+    const bool complete = MainThreadSignalConfig::hasHooks();
+    const bool isMain = MainThreadSignalConfig::isMainThread();
+    bool called = false;
+    MainThreadSignalConfig::invoke([&called]() { called = true; }, true);
+    const bool hadService =
+        MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(1));
+    MainThreadSignalConfig::setServiceHook(nullptr);
+    MainThreadSignalConfig::setHooks(nullptr, nullptr);
+
+    EXPECT_FALSE(complete);
+    EXPECT_FALSE(isMain);
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(hadService);
+    EXPECT_TRUE(serviced);
+    EXPECT_TRUE(MainThreadSignalConfig::isMainThread());
+}
+
+TEST_F(DocumentExecutionLaneTest, DispatchDeliversReferencesAndExceptions)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    int target = 7;
+    const auto reference = [&target](const bool fail) -> int& {
+        if (fail) {
+            throw std::runtime_error("reference");
+        }
+        return target;
+    };
+    EXPECT_EQ(&lane->postToOwner([&]() -> int& { return reference(false); }).get(), &target);
+    EXPECT_EQ(&lane->dispatchToOwner([&]() -> int& { return reference(false); }), &target);
+    EXPECT_THROW(lane->dispatchToOwner([&]() -> int& { return reference(true); }),
+                 std::runtime_error);
+
+    EXPECT_THROW(lane->dispatchToOwner([] { throw std::invalid_argument("void"); }),
+                 std::invalid_argument);
+    EXPECT_THROW(lane->dispatchToOwner([]() -> std::string { throw std::out_of_range("value"); }),
+                 std::out_of_range);
+    // A failed dispatch leaves the lane usable.
+    EXPECT_EQ(lane->dispatchToOwner([] { return 3; }), 3);
+}
+
 TEST_F(DocumentExecutionLaneTest, OwnerThreadIsLaneThread)
 {
     auto* lane = doc()->executionLane();

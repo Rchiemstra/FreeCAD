@@ -1053,6 +1053,40 @@ TEST_F(SketchObjectTest, testTrimEndEffectOnSymmetricConstraints)
     EXPECT_TRUE(solverUpdated);
 }
 
+TEST_F(SketchObjectTest, testTrimBSplineAtItsOwnInternalGeometry)
+{
+    // Arrange
+    Part::GeomLineSegment unrelated;
+    unrelated.setPoints(Base::Vector3d {5.0, 5.0, 0.0}, Base::Vector3d {6.0, 5.0, 0.0});
+    const int geoIdUnrelated = getObject()->addGeometry(&unrelated);
+    auto horizontal = std::make_unique<Sketcher::Constraint>();
+    horizontal->Type = Sketcher::ConstraintType::Horizontal;
+    horizontal->First = geoIdUnrelated;
+    getObject()->addConstraint(std::move(horizontal));
+    auto nonPeriodicBSpline = createTypicalNonPeriodicBSpline();
+    const int geoId = getObject()->addGeometry(nonPeriodicBSpline.get());
+    getObject()->exposeInternalGeometry(geoId);
+    ASSERT_GT(countConstraintsOfType(getObject(), Sketcher::InternalAlignment), 0);
+
+    // The circles around the poles cut the spline. Trimming there deletes those circles, so the
+    // new constraints between a piece and such a circle have to go as well.
+    const Base::Vector3d trimPoint(getPointAtNormalizedParameter(*nonPeriodicBSpline, 0.5));
+
+    // Act
+    const auto result = getObject()->trim(geoId, trimPoint);
+
+    // Assert
+    EXPECT_EQ(result, SketchSolveStatus::Success);
+    EXPECT_EQ(countConstraintsOfType(getObject(), Sketcher::None), 0);
+    EXPECT_EQ(countConstraintsOfType(getObject(), Sketcher::PointOnObject), 0);
+    EXPECT_EQ(countConstraintsOfType(getObject(), Sketcher::InternalAlignment), 0);
+    EXPECT_EQ(countConstraintsOfType(getObject(), Sketcher::Horizontal), 1);
+    for (const auto* constr : getObject()->Constraints.getValues()) {
+        EXPECT_LE(constr->First, getObject()->getHighestCurveIndex());
+        EXPECT_LE(constr->Second, getObject()->getHighestCurveIndex());
+    }
+}
+
 TEST_F(SketchObjectTest, testTrimEndEffectOnUnrelatedTangent)
 {
     // See https://github.com/AstoCAD/FreeCAD/issues/24

@@ -44,6 +44,7 @@ add_executable(App_tests_run
         Link.cpp
         MappedElement.cpp
         MappedName.cpp
+        MeasureManager.cpp
         Metadata.cpp
         ProjectFile.cpp
         PreparedEdit.cpp
