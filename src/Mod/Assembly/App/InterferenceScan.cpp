@@ -58,6 +58,7 @@
 #include <cctype>
 #include <limits>
 #include <Standard_Failure.hxx>
+#include <Standard_Version.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
