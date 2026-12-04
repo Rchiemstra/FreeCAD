@@ -42,7 +42,7 @@
 *	9	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::WorkbenchGroup::refreshWorkbenchList < Gui::WorkbenchGroup::WorkbenchGroup
 *	7	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < StdCmdDrawStyle::createAction < Gui::Command::initAction
 *	74	QtSharedPointer::ExternalRefCountData::getAndRef < QWeakPointer::QWeakPointer < QPointer::QPointer < Gui::ShortcutManager::ActionData::ActionData
-*	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
+*	2	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
 *	3	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
 *	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::resolveLazyClasses
 *	1	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
@@ -55,6 +55,7 @@
 *	1	XMLTools::toStdString[abi:cxx11] < StrXUTF8::StrXUTF8 < App::Meta::License::License < construct
 *	3	XMLTools::toStdString[abi:cxx11] < StrXUTF8::StrXUTF8 < App::Meta::Url::Url < construct
 *	2	XMLTools::toStdString[abi:cxx11] < StrXUTF8::StrXUTF8 < App::Metadata::parseVersion1 < App::Metadata::loadFromInputSource
+*	1	[QtCore.abi3.so] < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
 *	1	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 *	1	[libpython3.12.so] < PyUnicode_New < [libpython3.12.so] < _PyEval_EvalFrameDefault
 *	75	[libpython3.12.so] < PyUnicode_New < _PyUnicode_FromASCII < _PyEval_EvalFrameDefault
@@ -499,9 +500,8 @@ assembly	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyOb
 assembly	22	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 assembly	7	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
 assembly	1	[libpython3.12.so] < _PyObject_NewVar < _PyCode_New < [libpython3.12.so]
-assembly	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+assembly	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
 assembly	1	_PyBytes_Resize < [libpython3.12.so] < _PyAST_Compile < Py_CompileStringObject
-assembly	1	glglue_strdup < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
 assembly	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
 assembly	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
 assembly	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
@@ -513,6 +513,7 @@ cam	2	Part::Module::makeCircle < Py::ExtensionModule::invoke_method_varargs < Pa
 cam	23	Path::CommandPy::PyInit < Base::PyObjectBase::__PyInit < [libpython3.12.so] < _PyObject_MakeTpCall
 cam	12	Path::CommandPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
 cam	3	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+cam	2	Shiboken::Conversions::createConverter < [QtWidgets.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
 cam	1	Standard_MMgrRaw::Allocate < BRep_Builder::MakeEdge < [libTKTopAlgo.so] < BRepLib_MakeEdge::Init
 cam	1	Standard_MMgrRaw::Allocate < Standard_Transient::operator new < Part::Module::makeCircle < Py::ExtensionModule::invoke_method_varargs
 cam	2	Standard_MMgrRaw::Allocate < [libTKBRep.so] < BRep_Builder::UpdateEdge < [libTKTopAlgo.so]
@@ -524,7 +525,9 @@ cam	45	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.s
 cam	22	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
 cam	7	[libpython3.12.so] < _PyObject_NewVar < _PyCode_New < [libpython3.12.so]
 cam	4	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtGui.abi3.so] < [libshiboken6.abi3.so]
+cam	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtWidgets.abi3.so] < [libshiboken6.abi3.so]
 cam	4	_PyBytes_Resize < [libpython3.12.so] < _PyAST_Compile < Py_CompileStringObject
+cam	1	malloc < resize_scopes < dl_open_worker_begin < _dl_catch_exception
 document	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 document	1	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
 fem	2	Base::UnitPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
@@ -535,7 +538,7 @@ fem	20	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.s
 fem	17	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
 fem	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
 fem	21	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
-gui-link	1	[QtCore.abi3.so] < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+gui-link	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
 gui-link	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 gui-link	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 gui-link	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
@@ -553,14 +556,12 @@ gui-tree	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyOb
 gui-tree	27	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 gui-tree	9	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
 gui-tree	7	[libpython3.12.so] < _PyObject_NewVar < _PyCode_New < [libpython3.12.so]
-gui-tree	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
 gui-tree	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtWidgets.abi3.so] < [libshiboken6.abi3.so]
 gui-tree	4	_PyBytes_Resize < [libpython3.12.so] < _PyAST_Compile < Py_CompileStringObject
 gui-tree	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
 gui-tree	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::expandCapacity < xercesc_3_2::DOMCharacterDataImpl::setNodeValue
 gui-tree	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
 gui-tree	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
-import	2	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
 import	2	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
 import	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 import	19	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
@@ -575,6 +576,8 @@ import	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl
 import	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::releaseBuffer < xercesc_3_2::DOMTextImpl::release < xercesc_3_2::DOMParentNode::release
 import	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
 import	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+material	1	Shiboken::Conversions::createConverter < PySide::SignalManager::init < PySide::init < [QtCore.abi3.so]
+material	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
 material	2	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
 material	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 material	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
@@ -587,17 +590,13 @@ mcp	1	::new < ::get_or_try_init < ::add_class:: < rpds::rpds_py
 mcp	1	Materials::initModule < PyInit_Materials < [libpython3.12.so] < _PyEval_EvalFrameDefault
 mcp	1	Py::MethodTable::MethodTable < Py::ExtensionModuleBase::ExtensionModuleBase < Py::ExtensionModule::ExtensionModule < Materials::Module::Module
 mcp	1	Py::MethodTable::table < Py::ExtensionModuleBase::initialize < Py::ExtensionModule::initialize < Materials::Module::Module
-mcp	2	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+mcp	1	[_pydantic_core.cpython.so] < PyModule_ExecDef < [_pydantic_core.cpython.so] < PyModule_ExecDef
 mcp	1	[_pydantic_core.cpython.so] < PyModule_ExecDef < [libpython3.12.so] < _PyEval_EvalFrameDefault
 mcp	113	[_pydantic_core.cpython.so] < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
 mcp	1	[libpython3.12.so] < PyUnicode_New < [libpython3.12.so] < Py_BuildValue
-mcp	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
 mcp	1	malloc < _dl_map_object_deps < dl_open_worker_begin < _dl_catch_exception
-mcp	24	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DatatypeValidator::setTypeName < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory
 mcp	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
 mcp	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
-mcp	185	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::doCreateMap < xercesc_3_2::BlockRangeFactory::buildRanges < xercesc_3_2::XMLInitializer::initializeStaticData
-mcp	71	xercesc_3_2::XMemory::operator new < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory < xercesc_3_2::XMLInitializer::initializeStaticData
 mesh	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 mesh	1	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
 mesh	7	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
@@ -608,6 +607,7 @@ part	3	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6
 part	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 part	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 part	4	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+part	1	_dbus_string_lengthen < _dbus_read < [libdbus.so] < [libQt6DBus.so]
 part	1	cc_dict_construct < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
 part	3	create_memnode < alloc_from_memnode < cc_memalloc_allocate < cc_dict_put
 part	1	glglue_strdup < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
@@ -624,6 +624,7 @@ partdesign	2	Base::VectorPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall 
 partdesign	2	Shiboken::Conversions::createConverter < [QtWidgets.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
 partdesign	7	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 partdesign	4	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+partdesign	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtGui.abi3.so] < [libshiboken6.abi3.so]
 partdesign	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtWidgets.abi3.so] < [libshiboken6.abi3.so]
 sketcher	1	PartDesign::Body::getPyObject < App::DocumentObserverPython::slotChangedObject < fastsignals::detail::function_proxy_impl::operator() < fastsignals::detail::signal_impl::invoke
 sketcher	189	QArrayData::allocate1 < QByteArray::QByteArray < Gui::ShortcutManager::ActionKey::ActionKey < Gui::ShortcutManager::ActionData::ActionData
@@ -631,7 +632,6 @@ sketcher	1	QArrayData::allocate2 < QString::fromLatin1 < PySide::pyUnicodeToQStr
 sketcher	153	QKeySequence::QKeySequence < Gui::Action::setShortcut < Gui::Command::setShortcut < Gui::Command::initAction
 sketcher	10	QKeySequence::QKeySequence < Gui::Action::setShortcut < Gui::GroupCommand::setup < Gui::GroupCommand::createAction
 sketcher	164	QtSharedPointer::ExternalRefCountData::getAndRef < QWeakPointer::QWeakPointer < QPointer::QPointer < Gui::ShortcutManager::ActionData::ActionData
-sketcher	2	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
 sketcher	1	Sketcher::SketchObject::getPyObject < App::DocumentObserverPython::slotChangedObject < fastsignals::detail::function_proxy_impl::operator() < fastsignals::detail::signal_impl::invoke
 sketcher	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 sketcher	20	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
@@ -642,12 +642,12 @@ sketcher	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLo
 sketcher	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
 smoke-cmd	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 smoke-cmd	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
-smoke-gui	2	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
 smoke-gui	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
-smoke-gui	17	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+smoke-gui	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 smoke-gui	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
 smoke-gui	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
 smoke-gui	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+spreadsheet	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
 spreadsheet	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
 spreadsheet	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
 spreadsheet	1	create_memnode < alloc_from_memnode < cc_memalloc_allocate < cc_dict_put
