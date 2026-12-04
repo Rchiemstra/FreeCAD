@@ -7,6 +7,7 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
@@ -36,7 +37,8 @@ protected:
     void SetUp() override
     {
         tests::initApplication();
-        App::MainThreadSignalConfig::setHooks(&testIsMainThread, &testInvokeOnMain);
+        _previousHooks = App::Test::exchangeMainThreadSignalHooks(
+            {&testIsMainThread, &testInvokeOnMain, nullptr});
         _document = App::GetApplication().newDocument("GuiPythonGate");
         ASSERT_NE(_document, nullptr);
     }
@@ -44,10 +46,11 @@ protected:
     void TearDown() override
     {
         App::GetApplication().closeDocument("GuiPythonGate");
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        static_cast<void>(App::Test::exchangeMainThreadSignalHooks(_previousHooks));
     }
 
     App::Document* _document {nullptr};
+    App::Test::MainThreadSignalHooks _previousHooks {};
 };
 
 // Holds the GIL on a worker thread until released. The constructor waits until

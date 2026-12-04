@@ -5,6 +5,7 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Sequencer.h>
@@ -87,15 +88,16 @@ protected:
     void SetUp() override
     {
         guiTestMainThread = std::this_thread::get_id();
-        App::MainThreadSignalConfig::setHooks(
-            &updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
+        previousHooks = App::Test::exchangeMainThreadSignalHooks(
+            {&updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain, nullptr});
         Base::Console().attachObserver(&errors);
     }
 
     void TearDown() override
     {
         Base::Console().detachObserver(&errors);
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        // Without the hooks of Gui::Application, later tests run GUI work on worker threads.
+        static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previousHooks));
     }
 
     std::string callUpdateGui()
@@ -127,6 +129,7 @@ protected:
         return message.empty() ? "updateGui failed" : message;
     }
 
+    App::Test::MainThreadSignalHooks previousHooks {};
     ErrorLogCapture errors;
 };
 
