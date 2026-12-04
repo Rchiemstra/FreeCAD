@@ -313,6 +313,47 @@ class EvaluateTests(unittest.TestCase):
         self.assertFalse(gate._looks_like_code("     */"))
         self.assertFalse(gate._looks_like_code("    ****************"))
 
+    def evaluate_cpp(self, source: str, counts: dict[int, int]):
+        """Score a fully changed C++ file of which gcov reported these lines."""
+        name = "src/App/Widget.cpp"
+        text = source.splitlines()
+        return gate.evaluate(
+            {name: set(range(1, len(text) + 1))},
+            {name: {number: gate.LineCov(count=count) for number, count in counts.items()}},
+            {name: text},
+            85,
+        )
+
+    def test_cpp_continuation_lines_share_the_result_of_their_statement(self):
+        source = "void run(\n    int first)\n{\n    call(\n        first,\n        2\n    );\n}"
+        report = self.evaluate_cpp(source, {1: 3, 4: 3})
+        self.assertTrue(report.ok, report.missing)
+        self.assertEqual((report.line_covered, report.line_total), (5, 5))
+        report = self.evaluate_cpp(source, {1: 3, 4: 0})
+        self.assertFalse(report.ok)
+        self.assertEqual((report.line_covered, report.line_total, report.unmeasured), (2, 5, 0))
+        self.assertIn("src/App/Widget.cpp:5 line uncovered", report.missing)
+
+    def test_cpp_declarations_need_no_measurement(self):
+        report = self.evaluate_cpp("class Widget\n{\n    int value {0};\n    void run();\n};", {})
+        self.assertTrue(report.ok, report.missing)
+        self.assertEqual(report.line_total, 0)
+
+    def test_cpp_variable_is_skipped_only_in_a_measured_block(self):
+        source = "void run()\n{\n    int value;\n    read(value);\n}"
+        self.assertTrue(self.evaluate_cpp(source, {1: 1, 4: 1}).ok)
+        report = self.evaluate_cpp(source, {})
+        self.assertFalse(report.ok)
+        self.assertEqual(report.unmeasured, 3)
+
+    def test_cpp_code_that_was_never_compiled_stays_missing(self):
+        # A template that no test instantiates, beside a function that ran.
+        source = "template<typename T>\nT twice(T value)\n{\n    return value + value;\n}\nvoid run()\n{\n}"
+        report = self.evaluate_cpp(source, {6: 1})
+        self.assertFalse(report.ok)
+        self.assertEqual(report.unmeasured, 3)
+        self.assertIn("src/App/Widget.cpp:4 unmeasured line", report.missing)
+
     def test_partial_branch_coverage_fails_and_truncates_the_report(self):
         changed = {"src/App/Widget.cpp": set(range(1, 50))}
         coverage = {

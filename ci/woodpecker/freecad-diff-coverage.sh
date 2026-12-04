@@ -38,6 +38,7 @@ if [ -n "$target" ]; then
 fi
 
 python3 -m unittest discover -s ci/woodpecker -p test_check_diff_coverage.py -v
+python3 -m unittest discover -s ci/woodpecker -p test_cpp_statements.py -v
 python3 ci/woodpecker/check-diff-coverage.py --smoke-tools
 python3 ci/woodpecker/check-diff-coverage.py --enforce --build-dir build/debug --jobs "${FREECAD_BUILD_JOBS:-4}"
 echo "freecad-diff-coverage: PASS"

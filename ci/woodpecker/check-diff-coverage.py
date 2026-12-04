@@ -28,6 +28,10 @@ import subprocess
 import sys
 import tempfile
 
+# The tests and "python3 -I" load this file without its folder on the path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cpp_statements  # noqa: E402
+
 THRESHOLD_PERCENT = 85
 _CPP_SUFFIXES = (".c", ".cc", ".cpp", ".cxx")
 _HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx")
@@ -367,6 +371,63 @@ def _python_statement_lines(text: list[str]) -> dict[int, int] | None:
     return starts
 
 
+class _PythonLines:
+    """Result of a Python line that coverage.py did not report."""
+
+    def __init__(self, starts: dict[int, int], reported: dict[int, LineCov]) -> None:
+        self.starts = starts
+        self.reported = reported
+
+    def count(self, number: int) -> int | None:
+        """The run count, or None for a line that cannot execute."""
+        first = self.starts.get(number)
+        if first is None:
+            return None
+        if first not in self.reported:
+            raise LookupError(number)
+        return self.reported[first].count
+
+
+class _CppLines:
+    """Result of a C++ line that gcov did not report.
+
+    A line inside a statement that gcov reported elsewhere takes the lowest
+    count of that statement. A declaration has no code. Everything else is
+    missing data, such as a template that no test instantiates.
+    """
+
+    def __init__(self, text: list[str], reported: dict[int, LineCov]) -> None:
+        self.statements = cpp_statements.statements_by_line("\n".join(text))
+        self.reported = reported
+        self.compiled_blocks = {
+            statement.block
+            for number in reported
+            for statement in self.statements.get(number, ())
+        }
+
+    def count(self, number: int) -> int | None:
+        """The run count, or None for a line that cannot execute."""
+        counts = []
+        for statement in self.statements.get(number, ()):
+            if statement.kind == cpp_statements.DECLARATION:
+                continue
+            known = [self.reported[line].count for line in statement.lines if line in self.reported]
+            if known:
+                counts.append(min(known))
+            elif statement.kind == cpp_statements.CODE or statement.block not in self.compiled_blocks:
+                raise LookupError(number)
+        return min(counts, default=None)
+
+
+def _line_results(name: str, text: list[str] | None, reported: dict[int, LineCov]) -> _PythonLines | _CppLines | None:
+    if text is None:
+        return None
+    if name.endswith(_PY_SUFFIXES):
+        starts = _python_statement_lines(text)
+        return None if starts is None else _PythonLines(starts, reported)
+    return _CppLines(text, reported)
+
+
 def _source_line(sources: dict[str, list[str]], name: str, number: int) -> str | None:
     text = sources.get(name)
     if text is None or not (0 < number <= len(text)):
@@ -389,9 +450,7 @@ def evaluate(
     for name in sorted(changed):
         file_lines = coverage.get(name) or {}
         numbers = changed[name]
-        statements = None
-        if name.endswith(_PY_SUFFIXES) and name in sources:
-            statements = _python_statement_lines(sources[name])
+        results = _line_results(name, sources.get(name), file_lines)
         for number in sorted(numbers):
             line = file_lines.get(number)
             if line is None:
@@ -400,19 +459,18 @@ def evaluate(
                 # incomplete. Do not treat that as a non-executable line.
                 if content is not None and not _looks_like_code(content):
                     continue
-                if statements is not None:
-                    first = statements.get(number)
-                    if first is None:
-                        continue
-                    head = file_lines.get(first)
-                    if first != number and head is not None:
-                        # A later line of a reported statement. Its branches
-                        # are already counted on the first line.
-                        line_total += 1
-                        if head.count > 0:
-                            line_covered += 1
-                        else:
-                            missing.append(f"{name}:{number} line uncovered")
+                if results is not None:
+                    try:
+                        count = results.count(number)
+                    except LookupError:
+                        pass
+                    else:
+                        # Its branches are counted on the reported line.
+                        if count is not None:
+                            line_total += 1
+                            line_covered += count > 0
+                            if not count:
+                                missing.append(f"{name}:{number} line uncovered")
                         continue
                 unmeasured += 1
                 line_total += 1
