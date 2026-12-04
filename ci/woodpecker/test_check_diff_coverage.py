@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _SCRIPT = Path(__file__).with_name("check-diff-coverage.py")
 _spec = importlib.util.spec_from_file_location("check_diff_coverage", _SCRIPT)
@@ -667,6 +668,73 @@ class ToolSmokeTests(unittest.TestCase):
             )
             rules, _edges = gate.load_ninja_build(build)
         self.assertEqual(rules["EXTRA"], "echo extra")
+
+    def test_a_library_opened_by_path_is_the_instrumented_copy(self):
+        if shutil.which("g++") is None or shutil.which("gcov") is None:
+            self.skipTest("g++/gcov are not installed")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            source = root / "src" / "Mod" / "Part" / "App" / "Widget.cpp"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                "static int calls = 0;\n"
+                "extern \"C\" int touch(int value) {\n"
+                "  if (value > 1)\n"
+                "    return ++calls + 100;\n"
+                "  return ++calls;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            build = root / "build"
+            module = build / "Mod" / "Part" / "Part.so"
+            module.parent.mkdir(parents=True)
+            (build / "tests").mkdir()
+            # Like `import Part`: the library that is already linked is opened by its path.
+            main = root / "main.cpp"
+            main.write_text(
+                "#include <dlfcn.h>\n"
+                "#include <cstdio>\n"
+                "extern \"C\" int touch(int);\n"
+                "int main() {\n"
+                "  int linked = touch(1);\n"
+                f"  void* lib = dlopen(\"{module}\", RTLD_NOW);\n"
+                "  if (!lib || !dlopen(\"libm.so.6\", RTLD_NOW) || dlopen(\"/no/such.so\", RTLD_NOW))\n"
+                "    return 3;\n"
+                "  auto opened = reinterpret_cast<int (*)(int)>(dlsym(lib, \"touch\"));\n"
+                "  int second = opened(2);\n"
+                "  std::printf(\"[==========] 1 test from 1 test suite ran.\\n\");\n"
+                "  return linked == 1 && second == 102 ? 0 : 4;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            binary = build / "tests" / "Part_tests_run"
+            for command in (
+                ["g++", "-shared", "-fPIC", "-Wl,-soname,Part.so", "-o", str(module), str(source)],
+                ["g++", "-o", str(binary), str(main), str(module), "-ldl",
+                 f"-Wl,--enable-new-dtags,-rpath,{module.parent}"],
+            ):
+                subprocess.run(command, check=True)
+            (build / "build.ninja").write_text(
+                "rule CXX\n"
+                "  command = g++ $FLAGS -o $out -c $in\n"
+                "rule LINKSO\n"
+                "  command = g++ -shared -Wl,-soname,Part.so -o $TARGET_FILE $in\n"
+                f"build src/Mod/Part/App/Widget.cpp.o: CXX {source}\n"
+                "  FLAGS = -std=c++17 -fPIC\n"
+                "build Mod/Part/Part.so: LINKSO src/Mod/Part/App/Widget.cpp.o\n",
+                encoding="utf-8",
+            )
+            name = "src/Mod/Part/App/Widget.cpp"
+            covered = gate.run_cpp_coverage(root, build, {name}, jobs=1)
+            # Line 4 only runs through the path that was opened.
+            self.assertEqual(covered[name][4].count, 1)
+            self.assertTrue(all(count > 0 for count in covered[name][3].branches))
+
+    def test_the_library_redirect_needs_a_compiler(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            with mock.patch.object(gate, "_which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "no C\\+\\+ compiler"):
+                    gate.build_library_redirect(Path(tmp_name))
 
     def test_inline_python_does_not_start_coverage(self):
         old = sys.argv

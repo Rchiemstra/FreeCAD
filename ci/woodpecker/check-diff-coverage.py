@@ -1112,6 +1112,62 @@ def require_cpp_execution(gcda_files, executed_tests):
         )
 
 
+_REDIRECT_SOURCE = r"""
+// Python imports a module by its path in the build tree (Mod/Part/Part.so),
+// which LD_LIBRARY_PATH does not affect. Without this shim the test process
+// holds the instrumented and the normal copy of one library: the code that
+// runs in the normal copy is not measured, and shared statics are freed twice.
+#include <cstdlib>
+#include <cstring>
+#include <climits>
+#include <string>
+#include <dlfcn.h>
+#include <unistd.h>
+
+extern "C" void* dlopen(const char* name, int flags) noexcept
+{
+    using Open = void* (*)(const char*, int);
+    static const Open next = reinterpret_cast<Open>(dlsym(RTLD_NEXT, "dlopen"));
+    const char* tree = std::getenv("FC_DIFFCOV_BUILD_DIR");
+    const char* libs = std::getenv("FC_DIFFCOV_LIB_DIR");
+    char real[PATH_MAX];
+    if (name && tree && libs && std::strchr(name, '/') && realpath(name, real)) {
+        const std::size_t size = std::strlen(tree);
+        if (std::strncmp(real, tree, size) == 0 && real[size] == '/') {
+            const std::string copy = std::string(libs) + std::strrchr(real, '/');
+            if (access(copy.c_str(), R_OK) == 0) {
+                return next(copy.c_str(), flags);
+            }
+        }
+    }
+    return next(name, flags);
+}
+"""
+
+
+def build_library_redirect(private: Path) -> Path:
+    """Compile the shim that sends dlopen() of a relinked library to its instrumented copy."""
+    compiler = _which(("c++", "g++", "clang++"))
+    if compiler is None:
+        raise RuntimeError("no C++ compiler found for the library redirect")
+    source = private / "redirect.cpp"
+    source.write_text(_REDIRECT_SOURCE, encoding="utf-8")
+    shim = private / "redirect.so"
+    _run([compiler, "-std=c++17", "-D_GNU_SOURCE", "-O1", "-fPIC", "-shared",
+          "-o", str(shim), str(source), "-ldl"], cwd=private)
+    return shim
+
+
+def coverage_run_environment(build_dir: Path, lib_dir: Path, shim: Path) -> dict[str, str]:
+    """Environment in which a test binary only ever loads the instrumented libraries."""
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = str(lib_dir) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    env["LD_PRELOAD"] = " ".join(filter(None, (str(shim), env.get("LD_PRELOAD", ""))))
+    env["FC_DIFFCOV_BUILD_DIR"] = str(build_dir.resolve())
+    env["FC_DIFFCOV_LIB_DIR"] = str(lib_dir.resolve())
+    return env
+
+
 def run_cpp_coverage(
     repo_root: Path,
     build_dir: Path,
@@ -1167,8 +1223,7 @@ def run_cpp_coverage(
         script.write_text(command, encoding="utf-8")
         _run(["sh", str(script)], cwd=build_dir)
         linked_outputs.append(edge.output)
-    env = dict(os.environ)
-    env["LD_LIBRARY_PATH"] = str(lib_dir) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    env = coverage_run_environment(build_dir, lib_dir, build_library_redirect(private))
     binaries = relevant_test_binaries(build_dir, edges, linked_outputs, set(object_map))
     if not binaries:
         binaries = binaries_to_run(build_dir, lib_dir, linked_outputs)
