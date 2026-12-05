@@ -152,8 +152,7 @@ private:
     /// Coin, too, sees it as the same registration.
     struct Callback
     {
-        std::string event;           ///< Event type, or the type of a dragger callback
-        const void* receiver;        ///< Dragger, or nullptr for an event of the view
+        std::string event;           ///< Event type
         SoEventCallbackCB* handler;  ///< C++ side of an event callback
         PyObject* method;
 

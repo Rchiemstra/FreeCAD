@@ -318,7 +318,10 @@ TEST_F(View3DCallbacksTest, draggerCallbackIsReleasedOnce)
     const Py::Object otherDragger = coin("SoTranslate1Dragger()");
     const Py::String finish("addFinishCallback");
     const Py::String motion("addMotionCallback");
+    Callback unregistered;
     call(*first, "addDraggerCallback", dragger, finish, callback.function);
+    call(*first, "removeDraggerCallback", dragger, finish, unregistered.function);
+    EXPECT_EQ(unregistered.heldByViews(), 0);
     EXPECT_EQ(callback.heldByViews(), 1);
 
     call(*first, "removeDraggerCallback", otherDragger, finish, callback.function);
@@ -595,6 +598,15 @@ TEST_F(View3DCallbacksTest, logicalCloseUnregistersBeforeDeferredNativeDeletion)
     static_cast<void>(first.release());
     closing->deleteSelf();
     ASSERT_FALSE(closing.isNull());
+    try {
+        retained.callMemberFunction("addDraggerCallback",
+            Py::TupleN(dragger, Py::String("addValueChangedCallback"), callback.function));
+        ADD_FAILURE() << "logically closed view accepted a dragger callback";
+    }
+    catch (const Py::Exception&) {
+        EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_RuntimeError));
+        PyErr_Clear();
+    }
     EXPECT_EQ(callback.heldByViews(), 0);
     draggerNode(dragger)->valueChanged();
     EXPECT_EQ(calls, 1);
@@ -602,4 +614,56 @@ TEST_F(View3DCallbacksTest, logicalCloseUnregistersBeforeDeferredNativeDeletion)
     EXPECT_TRUE(closing.isNull());
     draggerNode(dragger)->valueChanged();
     EXPECT_EQ(calls, 1);
+}
+
+TEST_F(View3DCallbacksTest, pythonFailureDoesNotEscapeCoinOrStopFollowingCallbacks)
+{
+    Base::PyGILStateLocker lock;
+    int calls = 0;
+    Py::Object previous(PySys_GetObject("stderr"), false);
+    Py::Object diagnostics = evaluate("__import__('io').StringIO()");
+    const auto restore = qScopeGuard([&] { PySys_SetObject("stderr", previous.ptr()); });
+    ASSERT_EQ(PySys_SetObject("stderr", diagnostics.ptr()), 0);
+    Callback failing(evaluate(
+        "lambda *args: (_ for _ in ()).throw(ValueError('expected dragger callback failure'))"));
+    Callback following(nativeCallback([&] { ++calls; }));
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    const Py::String kind("addValueChangedCallback");
+    const auto close = qScopeGuard([&] { first.reset(); });
+    call(*first, "addDraggerCallback", dragger, kind, failing.function);
+    call(*first, "addDraggerCallback", dragger, kind, following.function);
+    EXPECT_NO_THROW(draggerNode(dragger)->valueChanged());
+    EXPECT_NO_THROW(draggerNode(dragger)->valueChanged());
+    EXPECT_EQ(PyErr_Occurred(), nullptr);
+    EXPECT_EQ(calls, 2);
+    const std::string text = Py::String(diagnostics.callMemberFunction("getvalue")).as_std_string();
+    EXPECT_NE(text.find("ValueError: expected dragger callback failure"), std::string::npos);
+}
+
+TEST_F(View3DCallbacksTest, eventRemovalWithUnregisteredCallableKeepsRegisteredFunction)
+{
+    Base::PyGILStateLocker lock;
+    Callback registered;
+    Callback unregistered;
+    call(*first, "addEventCallback", keyboard(), registered.function);
+    call(*first, "removeEventCallback", keyboard(), unregistered.function);
+    EXPECT_EQ(registered.heldByViews(), 1);
+    EXPECT_EQ(unregistered.heldByViews(), 0);
+    call(*first, "removeEventCallback", keyboard(), registered.function);
+    EXPECT_EQ(registered.heldByViews(), 0);
+}
+
+TEST_F(View3DCallbacksTest, documentlessPreviewClosesWithoutPythonCallbacks)
+{
+    auto preview = std::make_unique<CallbackView>(nullptr, nullptr);
+    QPointer<CallbackView> closing(preview.get());
+    const auto cleanup = qScopeGuard([&] {
+        preview.reset();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    });
+    static_cast<void>(preview.release());
+    closing->deleteSelf();
+    ASSERT_FALSE(closing.isNull());
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    EXPECT_TRUE(closing.isNull());
 }

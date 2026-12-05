@@ -161,8 +161,8 @@ View3DInventor::~View3DInventor()
     // Mark it before deleting the embedded viewer because that destruction can
     // process events and re-enter MainWindow::activeWindow().
     markDeleting();
-    if (_viewerPy) {
-        static_cast<View3DInventorPy*>(_viewerPy)->clearDraggerCallbacks();
+    if (auto* pyView = static_cast<View3DInventorPy*>(_viewerPy)) {
+        pyView->clearDraggerCallbacks();
     }
 
     if (_pcDocument) {
@@ -206,8 +206,8 @@ void View3DInventor::deleteSelf()
     // Stop queued viewport paints before clearing its scene graph: otherwise a QOpenGLWidget paint
     // can render the half-destroyed viewer and raise AccessViolation on Windows.
     markDeleting();
-    if (_viewerPy) {
-        static_cast<View3DInventorPy*>(_viewerPy)->clearDraggerCallbacks();
+    if (auto* pyView = static_cast<View3DInventorPy*>(_viewerPy)) {
+        pyView->clearDraggerCallbacks();
     }
     _viewer->setUpdatesEnabled(false);
     _viewer->setSceneGraph(nullptr);

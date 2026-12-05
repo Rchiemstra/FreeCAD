@@ -47,6 +47,7 @@
 #include <Base/Exception.h>
 #include <Base/GeometryPyCXX.h>
 #include <Base/Interpreter.h>
+#include <Base/PyException.h>
 #include <Base/PlacementPy.h>
 #include <Base/PyWrapParseTupleAndKeywords.h>
 #include <Base/RotationPy.h>
@@ -76,29 +77,40 @@ namespace
 {
 
 using DraggerMethod = void (SoDragger::*)(SoDraggerCB*, void*);
+enum class DraggerCallbackType
+{
+    Finish, Start, Motion, ValueChanged
+};
 struct DraggerCallbackKind
 {
-    const char* name;
+    DraggerCallbackType type;
     DraggerMethod add;
     DraggerMethod remove;
 };
 
-const DraggerCallbackKind& draggerCallbackKind(const char* type)
+DraggerCallbackKind draggerCallbackKind(const char* type)
 {
-    static const DraggerCallbackKind kinds[] {
-        {"addFinishCallback", &SoDragger::addFinishCallback, &SoDragger::removeFinishCallback},
-        {"addStartCallback", &SoDragger::addStartCallback, &SoDragger::removeStartCallback},
-        {"addMotionCallback", &SoDragger::addMotionCallback, &SoDragger::removeMotionCallback},
-        {"addValueChangedCallback", &SoDragger::addValueChangedCallback,
-         &SoDragger::removeValueChangedCallback},
-    };
-    for (const auto& kind : kinds) {
-        if (std::strcmp(type, kind.name) == 0) {
-            return kind;
-        }
+    if (std::strcmp(type, "addFinishCallback") == 0) {
+        return {DraggerCallbackType::Finish, &SoDragger::addFinishCallback,
+                &SoDragger::removeFinishCallback};
+    }
+    if (std::strcmp(type, "addStartCallback") == 0) {
+        return {DraggerCallbackType::Start, &SoDragger::addStartCallback,
+                &SoDragger::removeStartCallback};
+    }
+    if (std::strcmp(type, "addMotionCallback") == 0) {
+        return {DraggerCallbackType::Motion, &SoDragger::addMotionCallback,
+                &SoDragger::removeMotionCallback};
+    }
+    if (std::strcmp(type, "addValueChangedCallback") == 0) {
+        return {DraggerCallbackType::ValueChanged, &SoDragger::addValueChangedCallback,
+                &SoDragger::removeValueChangedCallback};
     }
     throw Py::TypeError(std::string(type) + " is not a valid dragger callback type");
 }
+
+// Access is serialized by the GIL, including the exhaustion check below.
+constinit std::uintptr_t nextDraggerCallbackId = 1;
 
 void* draggerCallbackData(std::uintptr_t id)
 {
@@ -113,11 +125,17 @@ void* draggerCallbackData(std::uintptr_t id)
 
 struct View3DInventorPy::DraggerRegistration
 {
+    DraggerRegistration(std::uintptr_t id, View3DInventorPy* owner, SoDragger* node,
+                        PyObject* method, const DraggerCallbackKind& kind)
+        : id(id), owner(owner), node(node), method(method, false),
+          type(kind.type), remove(kind.remove)
+    {}
+
     std::uintptr_t id;
     View3DInventorPy* owner;
     Gui::SoRefPtr<SoDragger> node;
     Py::Callable method;
-    std::string kind;
+    DraggerCallbackType type;
     DraggerMethod remove;
     bool active {true};
 };
@@ -2256,7 +2274,7 @@ Py::Object View3DInventorPy::addEventCallback(const Py::Tuple& args)
             View3DInventorPy::eventCallback,
             method
         );
-        holdCallback({eventId.getName().getString(), nullptr, eventCallback, method});
+        holdCallback({eventId.getName().getString(), eventCallback, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
@@ -2288,7 +2306,7 @@ Py::Object View3DInventorPy::removeEventCallback(const Py::Tuple& args)
             View3DInventorPy::eventCallback,
             method
         );
-        releaseCallback({eventId.getName().getString(), nullptr, eventCallback, method});
+        releaseCallback({eventId.getName().getString(), eventCallback, method});
         return Py::None();
     }
     catch (const Py::Exception&) {
@@ -2450,7 +2468,7 @@ Py::Object View3DInventorPy::addEventCallbackPivy(const Py::Tuple& args)
         SoEventCallbackCB* callback
             = (ex == 1 ? View3DInventorPy::eventCallbackPivyEx : View3DInventorPy::eventCallbackPivy);
         getView3DInventorPtr()->getViewer()->addEventCallback(*eventId, callback, method);
-        holdCallback({eventId->getName().getString(), nullptr, callback, method});
+        holdCallback({eventId->getName().getString(), callback, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
@@ -2511,7 +2529,7 @@ Py::Object View3DInventorPy::removeEventCallbackPivy(const Py::Tuple& args)
         SoEventCallbackCB* callback
             = (ex == 1 ? View3DInventorPy::eventCallbackPivyEx : View3DInventorPy::eventCallbackPivy);
         getView3DInventorPtr()->getViewer()->removeEventCallback(*eventId, callback, method);
-        releaseCallback({eventId->getName().getString(), nullptr, callback, method});
+        releaseCallback({eventId->getName().getString(), callback, method});
         return Py::Callable(method, false);
     }
     catch (const Py::Exception&) {
@@ -2556,37 +2574,31 @@ void View3DInventorPy::draggerCallback(void* ud, SoDragger* n)
 {
     Base::PyGILStateLocker lock;
     try {
-        auto& registrations = draggerRegistrations();
-        const auto found = registrations.find(reinterpret_cast<std::uintptr_t>(ud));
-        if (found == registrations.end()) {
-            return;
-        }
-        const auto registration = found->second.lock();
-        if (!registration) {
-            return;
-        }
-        // Both the function and node must survive proxy allocation and Python GC.
-        Py::Callable method(registration->method);
-        Py::Object dragger(Base::Interpreter().createSWIGPointerObj(
-            "pivy.coin", "SoDragger *", static_cast<void*>(n), 0), true);
-        Py::Tuple args(1);
-        args.setItem(0, dragger);
-        if (registration->active) {
-            method.apply(args);
-        }
-        // The callback can have closed the view. Do not access its owner here.
+        Base::pyWrapCppExceptions([&] {
+            auto& registrations = draggerRegistrations();
+            const auto found = registrations.find(reinterpret_cast<std::uintptr_t>(ud));
+            if (found == registrations.end()) {
+                return;
+            }
+            const auto registration = found->second.lock();
+            if (!registration) {
+                return;
+            }
+            // Both the function and node must survive proxy allocation and Python GC.
+            Py::Callable method(registration->method);
+            Py::Object dragger(Base::Interpreter().createSWIGPointerObj(
+                "pivy.coin", "SoDragger *", static_cast<void*>(n), 0), true);
+            Py::Tuple args(1);
+            args.setItem(0, dragger);
+            if (registration->active) {
+                method.apply(args);
+            }
+            // The callback can have closed the view. Do not access its owner here.
+        });
     }
-    catch (const Base::Exception& error) {
-        Base::Console().error("Dragger callback failed: {}\n", error.what());
-    }
-    catch (const Py::Exception&) {
+    catch (const Py::BaseException&) {
+        // Report and clear native conversion failures as well as Python errors.
         PyErr_Print();
-    }
-    catch (const std::exception& error) {
-        Base::Console().error("Dragger callback failed: {}\n", error.what());
-    }
-    catch (...) {
-        Base::Console().error("Dragger callback failed with an unknown exception\n");
     }
 }
 
@@ -2622,17 +2634,15 @@ Py::Object View3DInventorPy::addDraggerCallback(const Py::Tuple& args)
     if (draggerCallbacksClosing || !view || view->isDeleting()) {
         throw Py::RuntimeError("Cannot add a dragger callback to a closing view");
     }
-    const auto& kind = draggerCallbackKind(type);
+    const auto kind = draggerCallbackKind(type);
     // Coin snapshots callback userdata. Never reuse an identifier, even when
     // allocation fails, so a cancelled snapshot cannot call a new registration.
-    static std::uintptr_t nextId = 1;
-    if (!nextId) {
+    if (!nextDraggerCallbackId) {
         throw Py::RuntimeError("Dragger callback identifiers exhausted");
     }
-    const auto id = nextId++;
+    const auto id = nextDraggerCallbackId++;
     void* data = draggerCallbackData(id);
-    auto registration = std::make_shared<DraggerRegistration>(DraggerRegistration {
-        id, this, Gui::SoRefPtr<SoDragger>(drag), Py::Callable(method, false), type, kind.remove});
+    auto registration = std::make_shared<DraggerRegistration>(id, this, drag, method, kind);
     draggerCallbacks.push_back(registration);
     try {
         draggerRegistrations().emplace(id, registration);
@@ -2671,12 +2681,12 @@ Py::Object View3DInventorPy::removeDraggerCallback(const Py::Tuple& args)
     if (PyCallable_Check(method) == 0) {
         throw Py::TypeError("the method is not callable");
     }
-    static_cast<void>(draggerCallbackKind(type));
+    const auto kind = draggerCallbackKind(type);
     auto& registrations = draggerRegistrations();
     // The node can be shared by views. Coin removes its last matching callback.
     for (auto it = registrations.rbegin(); it != registrations.rend(); ++it) {
         auto registration = it->second.lock();
-        if (registration && registration->node.get() == drag && registration->kind == type
+        if (registration && registration->node.get() == drag && registration->type == kind.type
             && registration->method.ptr() == method) {
             removeDraggerRegistration(registration);
             break;
