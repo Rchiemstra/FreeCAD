@@ -39,6 +39,7 @@
 #include "GeoFeatureGroupExtension.h"
 #include "Link.h"
 #include "LinkBaseExtensionPy.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 // FIXME: ISO C++11 requires at least one argument for the "..." in a variadic macro
 #if defined(__clang__)
@@ -452,6 +453,9 @@ App::DocumentObjectExecReturn* LinkBaseExtension::extensionExecute()
 
 short LinkBaseExtension::extensionMustExecute()
 {
+    if (const auto result = Internal::recomputeLinkMustExecute(getLinkedObjectProperty())) {
+        return *result;
+    }
     auto link = getLink();
     if (!link) {
         return 0;

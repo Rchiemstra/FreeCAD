@@ -4,8 +4,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +19,7 @@
 namespace App
 {
 class DocumentObject;
+class PropertyLink;
 }
 
 namespace App::Internal
@@ -69,14 +72,38 @@ std::vector<RecomputeOutgoingEdge> snapshotRecomputeOutgoing(
 );
 
 
-// Snapshot hooks run under the mutex. The retirement hook runs just before
-// a writer acquires it.
+using AdmitRecomputeDependency = std::function<bool(const RecomputeOutgoingEdge&)>;
+bool mustRecomputeWithLinkAdmission(const DocumentObject& object, const AdmitRecomputeDependency& admit);
+// A disengaged result means the caller is outside async feature selection.
+std::optional<short> recomputeLinkMustExecute(const PropertyLink* property);
+
+// The snapshot reports both ends of its capture under the mutex. Retirement
+// reports the actual write lock's acquisition and any contention it encounters.
+enum class OutgoingSnapshotStage
+{
+    Begin,
+    Captured
+};
+enum class OutgoingRetirementKind
+{
+    LinkTarget,
+    ContainerDependencies
+};
+enum class OutgoingRetirementStage
+{
+    BeforeLock,
+    Contended,
+    Acquired
+};
+using OutgoingSnapshotTestHook = void (*)(const DocumentObject*, OutgoingSnapshotStage);
+using OutgoingRetirementTestHook
+    = void (*)(const DocumentObject*, OutgoingRetirementKind, OutgoingRetirementStage);
 using InListExAdjacencyTestHook = void (*)(const DocumentObject&);
 using InListExPropAdjacencyTestHook = void (*)();
 using DocumentObjectPointerTestHook = void (*)(const DocumentObject*);
 
-AppExport std::atomic<DocumentObjectPointerTestHook>& outgoingSnapshotTestHook() noexcept;
-AppExport std::atomic<DocumentObjectPointerTestHook>& outgoingRetirementTestHook() noexcept;
+AppExport std::atomic<OutgoingSnapshotTestHook>& outgoingSnapshotTestHook() noexcept;
+AppExport std::atomic<OutgoingRetirementTestHook>& outgoingRetirementTestHook() noexcept;
 AppExport std::atomic<InListExAdjacencyTestHook>& inListExAdjacencyTestHook() noexcept;
 AppExport std::atomic<InListExPropAdjacencyTestHook>& inListExPropAdjacencyTestHook() noexcept;
 AppExport std::atomic<DocumentObjectPointerTestHook>& documentObjectGetDocumentTestHook() noexcept;

@@ -762,19 +762,32 @@ void PropertyLink::resetLink()
     hasSetValue();
 }
 
-static void beforeOutgoingRetirement(const DocumentObject* target)
+static std::unique_lock<std::mutex> lockOutgoingWrite(
+    const DocumentObject* retired,
+    Internal::OutgoingRetirementKind kind
+)
 {
-    if (const auto hook = Internal::outgoingRetirementTestHook().load(); hook && target) {
-        hook(target);
+    const auto hook = Internal::outgoingRetirementTestHook().load();
+    auto& mutex = Internal::recomputeBacklinkMutex();
+    if (!retired || !hook) {
+        return std::unique_lock(mutex);
     }
+
+    using Stage = Internal::OutgoingRetirementStage;
+    hook(retired, kind, Stage::BeforeLock);
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        hook(retired, kind, Stage::Contended);
+        lock.lock();
+    }
+    hook(retired, kind, Stage::Acquired);
+    return lock;
 }
 
 static void setLinkTarget(DocumentObject*& storage, DocumentObject* target)
 {
-    if (!target) {
-        beforeOutgoingRetirement(storage);
-    }
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto lock
+        = lockOutgoingWrite(target ? nullptr : storage, Internal::OutgoingRetirementKind::LinkTarget);
     storage = target;
 }
 
@@ -6157,11 +6170,11 @@ static RetiredDependencies retireDependencies(
     std::map<std::pair<std::string, DocumentObject*>, bool>& propertyDependencies
 )
 {
-    beforeOutgoingRetirement(target);
     std::vector<std::string> properties;
     // Capture the backlink removals with the outgoing map edits. The caller
     // can then update the backlinks and notify outside the snapshot lock.
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto lock
+        = lockOutgoingWrite(target, Internal::OutgoingRetirementKind::ContainerDependencies);
     std::erase_if(propertyDependencies, [&](const auto& entry) {
         if (entry.first.second != target) {
             return false;

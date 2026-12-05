@@ -8189,7 +8189,7 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // recompute callers; the derived pass selects dirty work and downstream
     // dependents only.
     const bool forceFeatureExecution = force && !collaborationDerivedRecomputeGranted();
-    const auto ordered = [&] {
+    const auto selected = [&] {
         // Source removal takes the dependent's commit lock before retiring its
         // links. Keep that admission for this document and each foreign hop.
         std::unique_lock ownGraph(collaborationCommitMutex(), std::try_to_lock);
@@ -8214,12 +8214,20 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
                     return;
                 }
                 source->beginCollaborationStableReadCapture();
-                document = source;
-                if (!source->isCollaborationOwnerThread() && source->executionLane()
-                    && !source->executionLane()->isIdle()) {
-                    source->finishCollaborationStableReadCapture();
-                    throw DocumentWouldBlock("foreign dependency graph is being edited");
+                try {
+                    if (!source->isCollaborationOwnerThread()) {
+                        auto* lane = source->executionLane();
+                        if (!lane || !lane->tryBeginDependencyRead()) {
+                            throw DocumentWouldBlock("foreign dependency graph is being edited");
+                        }
+                        reservedLane = lane;
+                    }
                 }
+                catch (...) {
+                    source->finishCollaborationStableReadCapture();
+                    throw;
+                }
+                document = source;
             }
 
             ~ForeignRead()
@@ -8227,19 +8235,23 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
                 if (document) {
                     document->finishCollaborationStableReadCapture();
                 }
+                if (reservedLane) {
+                    lock.unlock();
+                    reservedLane->finishDependencyRead();
+                }
             }
 
             DocumentCollaborationService::LifecyclePin pin;
             std::unique_lock<std::recursive_mutex> lock;
             Document* document {nullptr};
+            DocumentExecutionLane* reservedLane {nullptr};
         };
 
         // Hold one nonblocking admission per foreign document through the
-        // sort, including cycle diagnostics. Only local objects leave it.
+        // sort and execution checks. Only local objects leave this scope.
         std::map<DocumentInstanceId, std::unique_ptr<ForeignRead>> reads;
-        Internal::AdmitRecomputeDependency admitForeign;
-        if (!(options & DepNoXLinked)) {
-            admitForeign = [&](const Internal::RecomputeOutgoingEdge& edge) {
+        const Internal::AdmitRecomputeDependency admitForeign =
+            [&](const Internal::RecomputeOutgoingEdge& edge) {
                 const auto& binding = edge.binding;
                 if (!binding.documentInstanceId) {
                     return false;
@@ -8263,58 +8275,60 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
                     && token->binding.objectId == binding.objectId
                     && token->binding.attachmentId == binding.attachmentId;
             };
-        }
-        return getDependencyListImpl(
+        const auto ordered = getDependencyListImpl(
             objs.empty() ? d->objectArray : objs,
             DepSort | options,
             &liveMembers,
-            admitForeign
+            (options & DepNoXLinked) ? Internal::AdmitRecomputeDependency {} : admitForeign
         );
-    }();
-    // Legacy recompute decides whether each downstream object must execute
-    // only after its upstream dependencies have committed.  A detached plan
-    // must therefore include the in-document downstream closure of every
-    // object that is dirty at capture time; otherwise a dependency that is
-    // clean now can be touched by an upstream result after the immutable plan
-    // has already omitted it.
-    const std::unordered_set<DocumentObject*> documentObjects(
-        d->objectArray.begin(), d->objectArray.end());
-    std::unordered_set<DocumentObject*> scheduled;
-    scheduled.reserve(ordered.size());
-    for (auto* object : ordered) {
-        if (!documentObjects.contains(object)) {
-            continue;
-        }
-        if (!object->isAttachedToDocument()
-            || object->getDocument() != this
-            || (!forceFeatureExecution && !object->isTouched() && object->mustRecompute() == 0)) {
-            continue;
-        }
-        scheduled.insert(object);
-        for (auto* dependent : object->getInListRecursive()) {
-            if (!documentObjects.contains(dependent)) {
+        const Internal::AdmitRecomputeDependency admitLink =
+            [&](const Internal::RecomputeOutgoingEdge& edge) {
+                return liveMembers.contains(edge.object) || admitForeign(edge);
+            };
+        // Legacy recompute decides whether each downstream object must execute
+        // only after its upstream dependencies have committed.  A detached plan
+        // must therefore include the in-document downstream closure of every
+        // object that is dirty at capture time; otherwise a dependency that is
+        // clean now can be touched by an upstream result after the immutable plan
+        // has already omitted it.
+        std::unordered_set<DocumentObject*> scheduled;
+        scheduled.reserve(ordered.size());
+        for (auto* object : ordered) {
+            if (!liveMembers.contains(object)) {
                 continue;
             }
-            if (dependent->isAttachedToDocument() && dependent->getDocument() == this) {
-                scheduled.insert(dependent);
+            if (!object->isAttachedToDocument() || object->getDocument() != this
+                || (!forceFeatureExecution && !object->isTouched()
+                    && !Internal::mustRecomputeWithLinkAdmission(*object, admitLink))) {
+                continue;
+            }
+            scheduled.insert(object);
+            for (auto* dependent : object->getInListRecursive()) {
+                if (!liveMembers.contains(dependent)) {
+                    continue;
+                }
+                if (dependent->isAttachedToDocument() && dependent->getDocument() == this) {
+                    scheduled.insert(dependent);
+                }
             }
         }
-    }
-    std::vector<DocumentObject*> selected;
-    selected.reserve(ordered.size());
-    for (auto* object : ordered) {
-        if (!documentObjects.contains(object)) {
-            continue;
+        std::vector<DocumentObject*> selected;
+        selected.reserve(ordered.size());
+        for (auto* object : ordered) {
+            if (!liveMembers.contains(object)) {
+                continue;
+            }
+            if (object->isAttachedToDocument() && object->getDocument() == this
+                && scheduled.contains(object)) {
+                // A partial recompute must retain diagnostics for native error
+                // objects outside its plan, so unrelated compatibility repairs
+                // preserve the same terminal error boundary.
+                d->clearRecomputeLog(object);
+                selected.push_back(object);
+            }
         }
-        if (object->isAttachedToDocument() && object->getDocument() == this
-            && scheduled.contains(object)) {
-            // A partial recompute must retain diagnostics for native error
-            // objects outside its plan, so unrelated compatibility repairs
-            // preserve the same terminal error boundary.
-            d->clearRecomputeLog(object);
-            selected.push_back(object);
-        }
-    }
+        return selected;
+    }();
 
     Internal::ensureGenericIsolatedRecomputeRegistered();
     auto request = Internal::makeGenericIsolatedRecomputeRequest(

@@ -379,6 +379,27 @@ bool DocumentExecutionLane::isIdle() const noexcept
     return !_active;
 }
 
+bool DocumentExecutionLane::tryBeginDependencyRead()
+{
+    std::lock_guard lock(_mutex);
+    if (_active || _activeDispatchCount != 0 || _dependencyReader != std::thread::id {}
+        || ownerDispatchRejectedLocked()
+        || _recoverySnapshotOwnerWorkInFlight.load(std::memory_order_acquire)) {
+        return false;
+    }
+    _dependencyReader = std::this_thread::get_id();
+    return true;
+}
+
+void DocumentExecutionLane::finishDependencyRead() noexcept
+{
+    {
+        std::lock_guard lock(_mutex);
+        _dependencyReader = {};
+    }
+    _workAvailable.notify_all();
+}
+
 void DocumentExecutionLane::beginRecoverySnapshotOwnerWork() noexcept
 {
     _recoverySnapshotOwnerWorkInFlight.store(true, std::memory_order_release);
@@ -818,14 +839,18 @@ void DocumentExecutionLane::threadMain()
         {
             std::unique_lock lock(_mutex);
             _workAvailable.wait(lock, [this] {
-                return _shutdownRequested || _active.has_value()
-                    || (!_dispatchQueue.empty() && (!_applicationClosing || !_ownerDocumentAlive));
+                return _dependencyReader == std::thread::id {}
+                && (_shutdownRequested || _active.has_value()
+                    || (!_dispatchQueue.empty() && (!_applicationClosing || !_ownerDocumentAlive)));
             });
         }
 
         drainDispatchQueue();
 
         std::unique_lock lock(_mutex);
+        if (_dependencyReader != std::thread::id {}) {
+            continue;
+        }
         if (_active) {
             if (!_ownerDocumentAlive) {
                 std::string reason = _shutdownReason.empty() ? "document closing" : _shutdownReason;
@@ -875,7 +900,8 @@ void DocumentExecutionLane::drainDispatchQueue()
                 dropped.swap(_dispatchQueue);
                 return;
             }
-            if (_applicationClosing || _dispatchQueue.empty()) {
+            if (_applicationClosing || _dispatchQueue.empty()
+                || _dependencyReader != std::thread::id {}) {
                 return;
             }
             task = std::move(_dispatchQueue.front());

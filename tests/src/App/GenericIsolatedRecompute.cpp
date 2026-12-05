@@ -6,6 +6,8 @@
 #include <App/CollaborativeOperation.h>
 #include <App/CollaborativeOperationRegistry.h>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/Expression.h>
 #include <App/FeatureTest.h>
@@ -28,6 +30,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -133,10 +136,14 @@ public:
     short mustExecute() const override
     {
         ++mustExecuteCalls;
+        if (duringMustExecute) {
+            duringMustExecute();
+        }
         return App::FeatureTest::mustExecute();
     }
     mutable std::atomic<int> attachmentCalls {0};
     mutable std::atomic<int> mustExecuteCalls {0};
+    std::function<void()> duringMustExecute;
 };
 
 std::atomic<const App::DocumentObject*> outgoingProbe {nullptr};
@@ -148,58 +155,79 @@ void countOutgoingDocument(const App::DocumentObject* object)
     }
 }
 
+using App::Internal::OutgoingRetirementKind;
+using App::Internal::OutgoingRetirementStage;
+using App::Internal::OutgoingSnapshotStage;
+
 struct OutgoingRetirementBarrier
 {
-    OutgoingRetirementBarrier(const App::DocumentObject* consumer, const App::DocumentObject* target)
+    OutgoingRetirementBarrier(
+        const App::DocumentObject* consumer,
+        const App::DocumentObject* target,
+        OutgoingRetirementKind kind
+    )
         : consumer(consumer)
         , target(target)
+        , kind(kind)
     {}
 
     const App::DocumentObject* consumer;
     const App::DocumentObject* target;
+    OutgoingRetirementKind kind;
     std::mutex mutex;
     std::condition_variable changed;
     bool retiring {false};
     bool collecting {false};
-    bool probed {false};
-    bool excluded {false};
+    bool captured {false};
+    bool contended {false};
+    bool acquired {false};
+    bool acquiredAfterCapture {false};
+    bool writerDone {false};
 };
 
 std::atomic<OutgoingRetirementBarrier*> outgoingRetirementBarrier {nullptr};
 
-void pauseOutgoingSnapshot(const App::DocumentObject* object)
+void pauseOutgoingSnapshot(const App::DocumentObject* object, OutgoingSnapshotStage stage)
 {
     auto* barrier = outgoingRetirementBarrier.load();
     if (!barrier || object != barrier->consumer) {
         return;
     }
     std::unique_lock lock(barrier->mutex);
+    if (stage == OutgoingSnapshotStage::Captured) {
+        barrier->captured = true;
+        return;
+    }
     barrier->collecting = true;
     barrier->changed.notify_all();
-    barrier->changed.wait_for(lock, 5s, [&] { return barrier->probed; });
+    EXPECT_TRUE(barrier->changed.wait_for(lock, 5s, [&] {
+        return barrier->contended || barrier->acquired || barrier->writerDone;
+    }));
 }
 
-void probeOutgoingRetirement(const App::DocumentObject* object)
+void probeOutgoingRetirement(
+    const App::DocumentObject* object,
+    OutgoingRetirementKind kind,
+    OutgoingRetirementStage stage
+)
 {
     auto* barrier = outgoingRetirementBarrier.load();
-    if (!barrier || object != barrier->target) {
+    if (!barrier || object != barrier->target || kind != barrier->kind) {
         return;
     }
     std::unique_lock lock(barrier->mutex);
-    if (barrier->retiring) {
-        return;
+    if (stage == OutgoingRetirementStage::BeforeLock && !barrier->retiring) {
+        barrier->retiring = true;
+        barrier->changed.notify_all();
+        EXPECT_TRUE(barrier->changed.wait_for(lock, 5s, [&] { return barrier->collecting; }));
     }
-    barrier->retiring = true;
-    barrier->changed.notify_all();
-    if (!barrier->changed.wait_for(lock, 5s, [&] { return barrier->collecting; })) {
-        return;
+    else if (stage == OutgoingRetirementStage::Contended) {
+        barrier->contended = true;
     }
-    auto& adjacencyMutex = App::Internal::recomputeBacklinkMutex();
-    barrier->excluded = !adjacencyMutex.try_lock();
-    if (!barrier->excluded) {
-        adjacencyMutex.unlock();
+    else if (stage == OutgoingRetirementStage::Acquired && !barrier->acquired) {
+        barrier->acquired = true;
+        barrier->acquiredAfterCapture = barrier->captured;
     }
-    barrier->probed = true;
     barrier->changed.notify_all();
 }
 
@@ -856,6 +884,66 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSkipsForeignTargets)
             EXPECT_EQ(outgoingDocumentCalls.load(), 0);
         }
         ASSERT_FALSE(_document->isTouched());
+        for (int options : {0, static_cast<int>(App::Document::DepNoXLinked)}) {
+            SCOPED_TRACE(options);
+            std::mutex mutex;
+            std::condition_variable changed;
+            bool executing = false;
+            bool closeChecked = false;
+            bool closeAdmitted = false;
+            bool submissionReturned = false;
+            foreign->mustExecuteCalls = 0;
+            foreign->duringMustExecute = [&] {
+                std::unique_lock lock(mutex);
+                executing = true;
+                changed.notify_all();
+                EXPECT_TRUE(changed.wait_for(lock, 5s, [&] { return closeChecked; }));
+            };
+            // If close overtakes mustExecute in a failing build, pause it
+            // before deletion so the test reports the race without a UAF.
+            auto preDelete = App::GetApplication().signalDeleteDocument.connect(
+                [&](const App::Document& closing) {
+                    if (&closing == other) {
+                        std::unique_lock lock(mutex);
+                        closeAdmitted = true;
+                        closeChecked = true;
+                        changed.notify_all();
+                        EXPECT_TRUE(changed.wait_for(lock, 5s, [&] { return submissionReturned; }));
+                    }
+                }
+            );
+            std::optional<Base::PyGILStateRelease> releaseGil;
+            if (PyGILState_Check()) {
+                releaseGil.emplace();
+            }
+            std::jthread closer([&] {
+                {
+                    std::unique_lock lock(mutex);
+                    if (!changed.wait_for(lock, 5s, [&] { return executing; })) {
+                        return;
+                    }
+                }
+                App::GetApplication().closeDocument(_otherDocumentName.c_str());
+                std::lock_guard lock(mutex);
+                closeChecked = true;
+                changed.notify_all();
+            });
+            std::unique_ptr<App::RecomputeHandle> handle;
+            EXPECT_NO_THROW(handle = _document->recomputeAsync({appLink}, false, options));
+            {
+                std::lock_guard lock(mutex);
+                submissionReturned = true;
+                changed.notify_all();
+            }
+            closer.join();
+            preDelete.disconnect();
+            ASSERT_FALSE(closeAdmitted);
+            foreign->duringMustExecute = {};
+            ASSERT_NE(handle, nullptr);
+            EXPECT_TRUE(closeChecked);
+            EXPECT_EQ(foreign->mustExecuteCalls.load(), 1);
+            EXPECT_TRUE(handle->status().features.empty());
+        }
         _document->setStatus(App::Document::PartialDoc, true);
         foreign->attachmentCalls = 0;
         foreign->mustExecuteCalls = 0;
@@ -943,7 +1031,12 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSerializesForeignRetirement
             }
             const std::string localName = local->getNameInDocument();
             const std::string consumerName = consumer->getNameInDocument();
-            OutgoingRetirementBarrier barrier {consumer, target};
+            OutgoingRetirementBarrier barrier {
+                consumer,
+                target,
+                kind == "expression" ? OutgoingRetirementKind::ContainerDependencies
+                                     : OutgoingRetirementKind::LinkTarget
+            };
             outgoingRetirementBarrier = &barrier;
             App::Internal::outgoingSnapshotTestHook().store(&pauseOutgoingSnapshot);
             App::Internal::outgoingRetirementTestHook().store(&probeOutgoingRetirement);
@@ -955,10 +1048,15 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSerializesForeignRetirement
             bool closed = false;
             std::jthread writer([&] {
                 closed = App::GetApplication().closeDocument(_otherDocumentName.c_str());
+                std::lock_guard lock(barrier.mutex);
+                barrier.writerDone = true;
+                barrier.changed.notify_all();
             });
             {
                 std::unique_lock lock(barrier.mutex);
-                EXPECT_TRUE(barrier.changed.wait_for(lock, 5s, [&] { return barrier.retiring; }));
+                EXPECT_TRUE(barrier.changed.wait_for(lock, 5s, [&] {
+                    return barrier.retiring || barrier.writerDone;
+                }));
             }
             const auto request = App::Internal::makeGenericIsolatedRecomputeRequest(
                 *_document,
@@ -969,12 +1067,65 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSerializesForeignRetirement
             writer.join();
             outgoingRetirementBarrier = nullptr;
             EXPECT_TRUE(closed);
-            EXPECT_TRUE(barrier.probed);
-            EXPECT_TRUE(barrier.excluded);
+            EXPECT_TRUE(barrier.contended);
+            EXPECT_TRUE(barrier.acquired);
+            EXPECT_TRUE(barrier.acquiredAfterCapture);
             EXPECT_EQ(node(request, consumerName).dependencies, std::vector<std::string> {localName});
             ASSERT_TRUE(closed);
         }
     }
+}
+
+TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningRefusesForeignBridgeDuringOwnerEdit)
+{
+    auto* consumer = _document->addObject<App::FeatureTest>("Consumer");
+    auto* local = _document->addObject<App::FeatureTest>("Local");
+    auto* other = createOtherDocument();
+    auto* bridge = other->addObject<App::FeatureTest>("Bridge");
+    _document->FileName.setValue(App::Application::getTempFileName("outgoing-owner.FCStd"));
+    other->FileName.setValue(App::Application::getTempFileName("outgoing-bridge.FCStd"));
+    auto* outgoing = dynamic_cast<App::PropertyXLink*>(
+        consumer->addDynamicProperty("App::PropertyXLink", "Outgoing")
+    );
+    auto* returning = dynamic_cast<App::PropertyXLinkSubList*>(
+        bridge->addDynamicProperty("App::PropertyXLinkSubList", "Returning")
+    );
+    ASSERT_NE(outgoing, nullptr);
+    ASSERT_NE(returning, nullptr);
+    outgoing->setValue(bridge);
+    returning->setValues({local});
+    _document->purgeTouched();
+    other->purgeTouched();
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool editing = false;
+    bool resume = false;
+    auto connection = bridge->signalBeforeChange.connect([&](const App::DocumentObject&,
+                                                             const App::Property& property) {
+        if (&property == returning) {
+            std::unique_lock lock(mutex);
+            editing = true;
+            changed.notify_all();
+            EXPECT_TRUE(changed.wait_for(lock, 5s, [&] { return resume; }));
+        }
+    });
+    auto edit = other->executionLane()->postToOwner([&] {
+        returning->setValues(std::vector<App::DocumentObject*> {});
+    });
+    {
+        std::unique_lock lock(mutex);
+        EXPECT_TRUE(changed.wait_for(lock, 5s, [&] { return editing; }));
+    }
+    EXPECT_THROW(static_cast<void>(_document->recomputeAsync({consumer})), App::DocumentWouldBlock);
+    {
+        std::lock_guard lock(mutex);
+        resume = true;
+        changed.notify_all();
+    }
+    edit.get();
+    connection.disconnect();
+    EXPECT_NO_THROW(static_cast<void>(_document->recomputeAsync({consumer})));
 }
 
 TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningPreservesCrossDocumentReachability)

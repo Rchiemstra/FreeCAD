@@ -30,6 +30,9 @@
 #include <set>
 #include <vector>
 #include <string>
+#include <utility>
+
+#include <boost/scope_exit.hpp>
 
 #include <Base/Console.h>
 #include <Base/Matrix.h>
@@ -571,16 +574,62 @@ std::unordered_map<const DocumentObject*, std::weak_ptr<Internal::RecomputeBackl
     return *objects;
 }
 
-std::atomic<Internal::DocumentObjectPointerTestHook>& Internal::outgoingSnapshotTestHook() noexcept
+std::atomic<Internal::OutgoingSnapshotTestHook>& Internal::outgoingSnapshotTestHook() noexcept
 {
-    static std::atomic<DocumentObjectPointerTestHook> hook {nullptr};
+    static std::atomic<OutgoingSnapshotTestHook> hook {nullptr};
     return hook;
 }
 
-std::atomic<Internal::DocumentObjectPointerTestHook>& Internal::outgoingRetirementTestHook() noexcept
+std::atomic<Internal::OutgoingRetirementTestHook>& Internal::outgoingRetirementTestHook() noexcept
 {
-    static std::atomic<DocumentObjectPointerTestHook> hook {nullptr};
+    static std::atomic<OutgoingRetirementTestHook> hook {nullptr};
     return hook;
+}
+
+namespace
+{
+thread_local const Internal::AdmitRecomputeDependency* currentLinkAdmission = nullptr;
+
+// Caller holds recomputeBacklinkMutex(). Resolve the address without dereferencing it.
+std::optional<Internal::RecomputeOutgoingEdge> captureOutgoingEdge(
+    DocumentObject* target,
+    const std::string& property = {}
+)
+{
+    const auto& attached = Internal::recomputeAttachedObjects();
+    if (const auto found = attached.find(target); found != attached.end()) {
+        if (const auto token = found->second.lock(); token && token->attached) {
+            return Internal::RecomputeOutgoingEdge {target, token->binding, property};
+        }
+    }
+    return std::nullopt;
+}
+}  // namespace
+
+bool Internal::mustRecomputeWithLinkAdmission(
+    const DocumentObject& object,
+    const AdmitRecomputeDependency& admit
+)
+{
+    const auto* previous = std::exchange(currentLinkAdmission, &admit);
+    BOOST_SCOPE_EXIT_ALL(&)
+    {
+        currentLinkAdmission = previous;
+    };
+    return object.mustRecompute();
+}
+
+std::optional<short> Internal::recomputeLinkMustExecute(const PropertyLink* property)
+{
+    if (!currentLinkAdmission) {
+        return std::nullopt;
+    }
+    std::optional<RecomputeOutgoingEdge> edge;
+    if (property) {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        edge = captureOutgoingEdge(property->getValue());
+    }
+    return edge && (*currentLinkAdmission)(*edge) ? edge->object->mustExecute() : 0;
 }
 
 std::vector<Internal::RecomputeOutgoingEdge> Internal::snapshotRecomputeOutgoing(
@@ -593,16 +642,14 @@ std::vector<Internal::RecomputeOutgoingEdge> Internal::snapshotRecomputeOutgoing
     std::vector<RecomputeOutgoingEdge> edges;
     std::vector<DocumentObject*> targets;
     std::lock_guard lock(recomputeBacklinkMutex());
-    if (const auto hook = outgoingSnapshotTestHook().load()) {
-        hook(&object);
+    const auto hook = outgoingSnapshotTestHook().load();
+    if (hook) {
+        hook(&object, OutgoingSnapshotStage::Begin);
     }
 
-    const auto& attached = recomputeAttachedObjects();
     const auto capture = [&](DocumentObject* target, const std::string& property = {}) {
-        if (const auto found = attached.find(target); found != attached.end()) {
-            if (const auto token = found->second.lock(); token && token->attached) {
-                edges.push_back({target, token->binding, property});
-            }
+        if (auto edge = captureOutgoingEdge(target, property)) {
+            edges.push_back(std::move(*edge));
         }
     };
     for (const auto* property : properties) {
@@ -652,6 +699,9 @@ std::vector<Internal::RecomputeOutgoingEdge> Internal::snapshotRecomputeOutgoing
         for (auto* target : targets) {
             capture(target);
         }
+    }
+    if (hook) {
+        hook(&object, OutgoingSnapshotStage::Captured);
     }
     return edges;
 }

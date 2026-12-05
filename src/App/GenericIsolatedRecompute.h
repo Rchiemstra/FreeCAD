@@ -3,11 +3,11 @@
 
 #include "CollaborativeOperationRegistry.h"
 #include "DocumentRecomputeCoordinator.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 #include <FCGlobal.h>
 
 #include <atomic>
-#include <functional>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -27,8 +27,6 @@ namespace Internal
 using RecomputeLiveMembers = std::unordered_set<const DocumentObject*>;
 
 [[nodiscard]] AppExport RecomputeLiveMembers recomputeLiveMembers(const Document& document);
-struct RecomputeOutgoingEdge;
-using AdmitRecomputeDependency = std::function<bool(const RecomputeOutgoingEdge&)>;
 
 [[nodiscard]] std::vector<DocumentObject*> planDependencies(
     DocumentObject& object,

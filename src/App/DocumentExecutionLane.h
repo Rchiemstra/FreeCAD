@@ -244,6 +244,13 @@ public:
             }
         }
 
+        {
+            std::lock_guard lock(_mutex);
+            if (_dependencyReader == std::this_thread::get_id()) {
+                throw DocumentWouldBlock("cannot dispatch to an owner during its dependency read");
+            }
+        }
+
         const bool onGui = DocumentWouldBlock::isGuiThread();
         if (onGui && MainThreadSignalConfig::insideBlockingInvoke()) {
             // The owner may be the sender that is blocked on this very functor.
@@ -544,6 +551,9 @@ private:
     void startOwnerThread();
 
     void threadMain();
+    // A non-owner dependency read reserves an idle lane until the capture ends.
+    [[nodiscard]] bool tryBeginDependencyRead();
+    void finishDependencyRead() noexcept;
     /** True when a non-owner close would destroy the document under a running dispatch. */
     [[nodiscard]] bool unpinnedOwnerDispatchBlocksForeignClose() const noexcept;
     void drainDispatchQueue();
@@ -601,6 +611,7 @@ private:
 
     std::deque<std::function<void(const std::function<void()>&)>> _dispatchQueue;
     std::size_t _activeDispatchCount {0};
+    std::thread::id _dependencyReader {};
 
     std::atomic<bool> _recoverySnapshotOwnerWorkInFlight {false};
 
