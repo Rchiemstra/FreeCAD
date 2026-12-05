@@ -234,7 +234,9 @@ PyMOD_INIT_FUNC(PartGui)
     auto manip = std::make_shared<PartGui::WorkbenchManipulator>();
     Gui::WorkbenchManipulator::installManipulator(manip);
 
-    Base::registerServiceImplementation<Part::PreviewUpdateScheduler>(new PartGui::QtPreviewUpdateScheduler);
+    // The service provider does not own its implementations.
+    static PartGui::QtPreviewUpdateScheduler previewUpdateScheduler;
+    Base::registerServiceImplementation<Part::PreviewUpdateScheduler>(&previewUpdateScheduler);
 
     // instantiating the commands
     CreatePartCommands();

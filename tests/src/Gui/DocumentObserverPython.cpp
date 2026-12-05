@@ -4,7 +4,6 @@
 
 #include <QApplication>
 #include <QEvent>
-#include <QMetaObject>
 #include <QScopeGuard>
 #include <QThread>
 
@@ -27,7 +26,6 @@
 #include <condition_variable>
 #include <exception>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -51,95 +49,9 @@ public:
 namespace
 {
 
-// GuiPythonGateTest clears the invocation hooks even when Gui::Application
-// still exists. Own a fallback only in that case; never replace existing hooks
-// or the application-owned service hook. This fixture pumps Qt for worker work.
-class ScopedObserverTestHooks
-{
-public:
-    ScopedObserverTestHooks()
-    {
-        if (!App::MainThreadSignalConfig::hasHooks()) {
-            App::MainThreadSignalConfig::setHooks(&isMainThread, &invoke);
-            _installed = true;
-        }
-    }
-
-    ~ScopedObserverTestHooks()
-    {
-        if (_installed) {
-            App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
-        }
-    }
-
-    ScopedObserverTestHooks(const ScopedObserverTestHooks&) = delete;
-    ScopedObserverTestHooks& operator=(const ScopedObserverTestHooks&) = delete;
-
-private:
-    static bool isMainThread()
-    {
-        return QThread::currentThread() == qApp->thread();
-    }
-
-    static void invoke(std::function<void()>&& fn, bool blocking)
-    {
-        if (isMainThread()) {
-            fn();
-            return;
-        }
-
-        // Match the production dispatcher: queued Qt delivery, a promise for
-        // completion/exception propagation, and no GIL held while waiting.
-        auto completion = blocking ? std::make_shared<std::promise<void>>() : nullptr;
-        std::future<void> result;
-        if (completion) {
-            result = completion->get_future();
-        }
-        const bool queued = QMetaObject::invokeMethod(
-            qApp,
-            [fn = std::move(fn), completion]() mutable {
-                try {
-                    if (completion) {
-                        App::MainThreadSignalConfig::BlockingInvokeScope scope;
-                        fn();
-                        completion->set_value();
-                    }
-                    else {
-                        fn();
-                    }
-                }
-                catch (...) {
-                    if (completion) {
-                        completion->set_exception(std::current_exception());
-                    }
-                    else {
-                        ADD_FAILURE() << "Asynchronous observer fixture dispatch threw";
-                    }
-                }
-            },
-            Qt::QueuedConnection);
-        if (!queued) {
-            // Qt has not retained fn, so failing admission cannot leave queued
-            // references to the sender's stack behind.
-            throw std::runtime_error("Cannot queue observer fixture dispatch");
-        }
-        if (blocking) {
-            std::optional<Base::PyGILStateRelease> unlocked;
-            if (Py_IsInitialized() && PyGILState_Check()) {
-                unlocked.emplace();
-            }
-            // MainThreadSignal captures self, reference arguments and a stack
-            // result. Never return on a timeout with those captures still queued.
-            result.get();
-        }
-    }
-
-    bool _installed {false};
-};
-
 // Run for every fixture setup, before any document or Python observers exist.
-// This covers both first initialization (production hooks) and repeated runs
-// after GuiPythonGateTest (fallback hooks with Gui::Application already alive).
+// The fixture uses the hooks of Gui::Application; a test before it must not have
+// cleared or replaced them.
 ::testing::AssertionResult verifyObserverTestDispatch()
 {
     if (QThread::currentThread() != qApp->thread()) {
@@ -359,7 +271,6 @@ protected:
 
     void SetUp() override
     {
-        _fallbackHooks.emplace();
         ASSERT_TRUE(verifyObserverTestDispatch());
         Gui::DocumentObserverPython::installValueEventHandler();
 
@@ -423,8 +334,6 @@ protected:
         }
         QApplication::processEvents();
         drainQueue();
-
-        _fallbackHooks.reset();
     }
 
     static void drainQueue()
@@ -495,8 +404,6 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
-    // RAII also removes owned hooks if SetUp/TearDown throws or asserts fatally.
-    std::optional<ScopedObserverTestHooks> _fallbackHooks;
     std::string _docName;
     App::Document* _document {nullptr};
     Gui::Document* _guiDocument {nullptr};

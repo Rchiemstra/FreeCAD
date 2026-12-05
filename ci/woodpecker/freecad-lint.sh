@@ -2,7 +2,11 @@
 set -e
 
 git config --global --add safe.directory '*' 2>/dev/null || true
-apt-get update -qq && apt-get install -y -qq --no-install-recommends git >/dev/null
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck disable=SC1091
+. "$script_dir/apt-update.sh"
+apt_update
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git >/dev/null
 mkdir -p /tmp/logs /tmp/report
 
 # 1) version consistency (stdlib, whole-repo, no file list needed)

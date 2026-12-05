@@ -27,7 +27,7 @@ import unittest
 import FreeCAD as App
 import ImportGui
 from pivy import coin
-from Test.GuiRecompute import close_document, recompute_document
+from Test.GuiRecompute import close_document, close_document_by_name, recompute_document
 from TestStepPmiGui import StepPmiGuiTest
 
 
@@ -112,3 +112,39 @@ class ExportImportTest(unittest.TestCase):
 
         mat = paths.get(1).getTail()
         self.assertEqual(mat.diffuseColor.getNum(), 6)
+
+    def testLegacyExportOfContainer(self):
+        """The old exporter handles App::Part, and its file can be opened and browsed"""
+        import FreeCADGui
+        from PySide import QtWidgets
+
+        part = self.doc.addObject("App::Part", "Part")
+        part.newObject("Part::Box", "Box")
+        recompute_document(self.doc)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "LegacyContainer.step")
+            ImportGui.export([part], path, legacy=True)
+
+            before = set(App.listDocuments())
+            ImportGui.open(path)
+            opened = set(App.listDocuments()) - before
+            for name in opened:
+                self.addCleanup(close_document_by_name, name)
+            self.assertEqual(len(opened), 1)
+            doc = App.getDocument(opened.pop())
+            recompute_document(doc)
+            boxes = [x for x in doc.Objects if x.isDerivedFrom("Part::Feature")]
+            self.assertEqual(len(boxes), 1)
+            self.assertAlmostEqual(boxes[0].Shape.Volume, 1000.0)
+
+            ImportGui.ocaf(path)
+            dialogs = [
+                x
+                for x in FreeCADGui.getMainWindow().findChildren(QtWidgets.QDialog)
+                if x.windowTitle() == "LegacyContainer.step"
+            ]
+            self.assertEqual(len(dialogs), 1)
+            tree = dialogs[0].findChild(QtWidgets.QTreeWidget)
+            self.assertGreater(tree.topLevelItemCount(), 0)
+            dialogs[0].close()

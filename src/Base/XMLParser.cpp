@@ -245,7 +245,8 @@ std::unique_ptr<XMLElement> ParseXMLFile(const fs::path& path)
         parser.setErrorHandler(&errReporter);
         parser.parse(inputSource);
 
-        DOMDocument* document = parser.adoptDocument();
+        // The parser keeps the document and frees it, also when the checks below throw
+        DOMDocument* document = parser.getDocument();
 
         if (!document || !document->getDocumentElement()) {
             throw XMLBaseException("Malformed document: Invalid document");
@@ -261,10 +262,7 @@ std::unique_ptr<XMLElement> ParseXMLFile(const fs::path& path)
         }
 
         DOMElement* rootElement = document->getDocumentElement();
-        auto xmlContent = ::toXMLElement(rootElement);
-        document->release();
-
-        return xmlContent;
+        return ::toXMLElement(rootElement);
     }
     catch (const XMLException& e) {
         throw XMLBaseException {

@@ -101,6 +101,13 @@ auto runOnDocumentOwnerWhilePumpingGui(App::Document& document, Fn&& fn)
 }
 
 /**
+ * Pump Qt until \p finished is set, however long that takes: the worker may need the GUI thread
+ * to finish, so a caller that stops pumping and joins it waits forever. A worker that is not
+ * finished in time fails the test, and the message stays in the log if it never finishes.
+ */
+void pumpGuiUntilWorkerFinished(const std::atomic<bool>& finished);
+
+/**
  * Document-owner collaboration APIs throw DocumentWouldBlock on the GUI thread.
  * Run \p fn on a worker while pumping Qt so detached preparation and the lane
  * keep making progress.
@@ -122,19 +129,10 @@ auto invokeOnOwnerWorkerWhilePumpingGui(Fn&& fn)
             }
             finished.store(true, std::memory_order_release);
         });
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (!finished.load(std::memory_order_acquire)
-               && std::chrono::steady_clock::now() < deadline) {
-            QApplication::processEvents();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        pumpGuiUntilWorkerFinished(finished);
         worker.join();
         if (failure) {
             std::rethrow_exception(failure);
-        }
-        if (!finished.load(std::memory_order_acquire)) {
-            throw std::runtime_error(
-                "owner-thread collaboration call did not finish before timeout");
         }
         return;
     }
@@ -149,19 +147,10 @@ auto invokeOnOwnerWorkerWhilePumpingGui(Fn&& fn)
             }
             finished.store(true, std::memory_order_release);
         });
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        while (!finished.load(std::memory_order_acquire)
-               && std::chrono::steady_clock::now() < deadline) {
-            QApplication::processEvents();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        pumpGuiUntilWorkerFinished(finished);
         worker.join();
         if (failure) {
             std::rethrow_exception(failure);
-        }
-        if (!finished.load(std::memory_order_acquire)) {
-            throw std::runtime_error(
-                "owner-thread collaboration call did not finish before timeout");
         }
         return std::move(*result);
     }

@@ -40,9 +40,17 @@ std::vector<Part::FilletElement> _getFilletEdges(
 class PartTestHelperClass
 {
 public:
-    App::Document* _doc;
+    PartTestHelperClass() = default;
+    /// Closes the document of createTestDoc(), unless the test already did
+    ~PartTestHelperClass();
+    PartTestHelperClass(const PartTestHelperClass&) = delete;
+    PartTestHelperClass(PartTestHelperClass&&) = delete;
+    PartTestHelperClass& operator=(const PartTestHelperClass&) = delete;
+    PartTestHelperClass& operator=(PartTestHelperClass&&) = delete;
+
+    App::Document* _doc = nullptr;
     std::string _docName;
-    std::array<Part::Box*, 6> _boxes;  // NOLINT magic number
+    std::array<Part::Box*, 6> _boxes {};  // NOLINT magic number
     void createTestDoc();
 };
 

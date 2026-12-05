@@ -3,6 +3,8 @@
 #include <FCConfig.h>
 
 #include <cstdlib>
+#include <memory>
+#include <utility>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -715,13 +717,13 @@ TEST_F(SketchObjectTest, testDeleteOnlyUnusedInternalGeometryOfBSpline)
     });
     // One Assert to avoid
     EXPECT_NE(it, constraints.end());
-    auto constraint = new Sketcher::Constraint();  // Ownership will be transferred to the sketch
+    auto constraint = std::make_unique<Sketcher::Constraint>();
     constraint->Type = Sketcher::ConstraintType::Coincident;
     constraint->First = geoIdPnt;
     constraint->FirstPos = Sketcher::PointPos::start;
     constraint->Second = (*it)->First;
     constraint->SecondPos = Sketcher::PointPos::mid;
-    getObject()->addConstraint(constraint);
+    getObject()->addConstraint(std::move(constraint));
 
     // Act
     getObject()->deleteUnusedInternalGeometryAndUpdateGeoId(geoIdBsp);

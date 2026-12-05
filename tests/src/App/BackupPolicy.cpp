@@ -545,7 +545,7 @@ TEST_F(BackupPolicyTest, StandardWithZeroFilesDeletesExisting)
     apply(source.string(), target.string());
 
     // Assert
-    GTEST_SKIP();  // Can't test on a real filesystem, too much caching for reliable results
+    GTEST_SKIP() << "filesystem timestamp caching makes this absence check unreliable";
     EXPECT_FALSE(std::filesystem::exists(target));
 }
 
@@ -687,7 +687,7 @@ TEST_F(BackupPolicyTest, TimestampWithZeroFilesDeletesExisting)
     apply(source.string(), target.string());
 
     // Assert
-    GTEST_SKIP();  // Can't test on a real filesystem, too much caching for reliable results
+    GTEST_SKIP() << "filesystem timestamp caching makes this absence check unreliable";
     EXPECT_FALSE(std::filesystem::exists(target));
 }
 

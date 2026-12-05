@@ -238,7 +238,7 @@ void PropertyPostDataObject::createDataObjectByExternalType(vtkSmartPointer<vtkD
             m_dataObject = vtkSmartPointer<vtkUniformGrid>::New();
             break;
         case VTK_COMPOSITE_DATA_SET:
-            m_dataObject = vtkCompositeDataSet::New();
+            m_dataObject = vtkSmartPointer<vtkDataObject>::Take(vtkCompositeDataSet::New());
             break;
         case VTK_MULTIBLOCK_DATA_SET:
             m_dataObject = vtkSmartPointer<vtkMultiBlockDataSet>::New();
