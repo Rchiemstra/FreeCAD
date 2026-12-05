@@ -22,11 +22,15 @@
 
 #pragma once
 
+#include <list>
+#include <string>
+
+#include <Inventor/nodes/SoEventCallback.h>
+
 #include "MDIView.h"
 #include "MDIViewPy.h"
 
 
-class SoEventCallback;
 class SoDragger;
 class QImage;
 
@@ -138,8 +142,24 @@ private:
     Py::Object getattribute(const char*);
 
 private:
+    /// A Python function registered in Coin. It is equal to another one only if
+    /// Coin, too, sees it as the same registration.
+    struct Callback
+    {
+        std::string event;           ///< Event type, or the type of a dragger callback
+        const void* receiver;        ///< Dragger, or nullptr for an event of the view
+        SoEventCallbackCB* handler;  ///< C++ side of an event callback
+        PyObject* method;
+
+        bool operator==(const Callback&) const = default;
+    };
+    /// Keeps the function alive as long as Coin can call it.
+    void holdCallback(const Callback& callback);
+    /// Releases the function if this view holds it for this registration.
+    void releaseCallback(const Callback& callback);
+
     Gui::MDIViewPy base;
-    std::list<PyObject*> callbacks;
+    std::list<Callback> callbacks;
 };
 
 }  // namespace Gui

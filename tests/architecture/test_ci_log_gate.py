@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -291,7 +292,7 @@ class GateSemanticsTests(unittest.TestCase):
         self.assertNotIn("NOTE:", res.stdout)
         self.assertEqual(res.stderr, "")
 
-    def test_pass_with_note_when_counts_below_baseline(self):
+    def test_fail_when_counts_below_baseline(self):
         sig_sep = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
         sig_sw = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Switch)"
         baseline = self.write_baseline(
@@ -306,11 +307,20 @@ class GateSemanticsTests(unittest.TestCase):
             "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x100 (Separator)\n"
         )
         res = self.run_cli("--baseline", baseline, log)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("log-gate: PASS", res.stdout)
-        self.assertIn("NOTE: [TestDraftGui] below baseline (actual=1, baseline=3):", res.stdout)
-        self.assertIn("NOTE: [TestDraftGui] below baseline (actual=0, baseline=2):", res.stdout)
-        self.assertNotIn("UnseenModule", res.stdout)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("log-gate: FAIL", res.stderr)
+        self.assertIn("failures=2, below_baseline=2", res.stderr)
+        self.assertIn(
+            "FAIL: [TestDraftGui] count below baseline (actual=1, baseline=3), "
+            f"lower it to 1 in log-error-baseline.json: {sig_sep}",
+            res.stderr,
+        )
+        self.assertIn(
+            "FAIL: [TestDraftGui] count below baseline (actual=0, baseline=2), "
+            f"remove it from log-error-baseline.json: {sig_sw}",
+            res.stderr,
+        )
+        self.assertNotIn("UnseenModule", res.stdout + res.stderr)
 
     def test_fail_when_count_exceeds_baseline(self):
         sig = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
@@ -472,38 +482,21 @@ class GateSemanticsTests(unittest.TestCase):
 
     def test_checked_in_baseline_is_valid(self):
         loaded = checker.load_baseline(BASELINE_PATH)
-        self.assertIn("TestDraftGui", loaded)
         self.assertIn("TestArchGui", loaded)
         self.assertIn("femtest", loaded)
         self.assertNotIn("tests/live_gui/test_live_gui_review_group_branch.py", loaded)
-        sep_sig = (
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent "
-            "child 0x<ADDR> (Separator)"
-        )
-        sw_sig = (
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent "
-            "child 0x<ADDR> (Switch)"
-        )
-        delay_sig = (
-            "Coin warning in SoDelayQueueSensor::unschedule(): "
-            "tried to unschedule a sensor which is not scheduled"
-        )
-        self.assertEqual(loaded["TestDraftGui"][sep_sig] + loaded["TestDraftGui"][sw_sig], 208)
-        self.assertEqual(loaded["TestArchGui"][sep_sig] + loaded["TestArchGui"][sw_sig], 166)
 
-        expected_objects = {
-            ("AssemblyTests.TestIsolateSelectionGui", delay_sig): 35,
-            ("TestAssemblyGui", delay_sig): 42,
-        }
+        # The causes of these messages are fixed, so no module may have a known count.
+        fixed_errors = (
+            "SoGroup::removeChild()",
+            "SoEventCallback::removeEventCallback()",
+            "SbRotation::setValue()",
+            "SoDelayQueueSensor::unschedule()",
+        )
         for module, entries in loaded.items():
             for sig, entry in entries.items():
-                key = (module, sig)
-                if key in expected_objects:
-                    self.assertIsInstance(entry, dict)
-                    self.assertEqual(entry["max"], expected_objects[key])
-                    self.assertIsInstance(entry.get("observed"), str)
-                    self.assertIsInstance(entry.get("reason"), str)
-                else:
+                with self.subTest(module=module, signature=sig):
+                    self.assertFalse(any(error in sig for error in fixed_errors))
                     self.assertIsInstance(entry, int)
                     self.assertNotIsInstance(entry, bool)
 
@@ -684,9 +677,9 @@ class CiLogsCorpusTests(unittest.TestCase):
             copy_path.write_text(injected, encoding="utf-8")
             res = self.run_cli("--format", "e2e", "--baseline", BASELINE_PATH, copy_path)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn(
-            "FAIL: [TestDraftGui] count above baseline (actual=75, baseline=74):",
+        self.assertRegex(
             res.stderr,
+            r"FAIL: \[TestDraftGui\] new error signature \(actual=\d+, baseline=0\):",
         )
         self.assertIn(
             "Coin error in SoGroup::removeChild(): tried to remove non-existent "
@@ -752,14 +745,14 @@ class FemUnattributedDiagnosticsTests(unittest.TestCase):
                 self.assertIn("vtkCompositeDataPipeline", result.stderr)
         result = self.run_gate(records)
         self.assertIn("matched=13", result.stderr)
-        self.assertIn("actual=0, baseline=6", result.stdout)
+        self.assertIn("actual=0, baseline=6", result.stderr)
 
-    def test_existing_file_allowance_keeps_counts_and_ratchet_note(self):
+    def test_existing_file_allowance_must_match_the_count(self):
         lines = ["test_one (femtest.other.Test.test_one) ..."] + [self.file.replace("/private/", "/tmp/")] * 3 + ["ok"]
         result = self.run_gate(lines)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("matched=3", result.stdout)
-        self.assertIn("actual=3, baseline=6", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("matched=3", result.stderr)
+        self.assertIn("count below baseline (actual=3, baseline=6)", result.stderr)
 
     def test_diagnostic_outside_test_is_still_scanned(self):
         header = f"{self.names[0]} ({self.cls}{self.names[0]}) ..."
@@ -790,7 +783,9 @@ class FemUnattributedDiagnosticsTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("matched=15", result.stderr)
-        self.assertIn("failures=2", result.stderr)
+        self.assertEqual(
+            len(re.findall(r"new error signature|count above baseline", result.stderr)), 2
+        )
         self.assertIn("vtkCompositeDataPipeline", result.stderr)
         self.assertIn("Error opening file", result.stderr)
 
