@@ -1193,5 +1193,227 @@ class ToolSmokeTests(unittest.TestCase):
                     os.environ["CI_COMMIT_TARGET_BRANCH"] = old
 
 
+def _needs_pytest(case: unittest.TestCase) -> None:
+    try:
+        import coverage  # noqa: F401
+        import pytest  # noqa: F401
+    except ImportError:
+        case.skipTest("coverage.py or pytest is not installed")
+
+
+def _git_repo(root: Path) -> None:
+    for command in (
+        ["git", "init", "-q"],
+        ["git", "config", "user.email", "test@example.com"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(command, cwd=root, check=True)
+    # As in FreeCAD's .gitignore: the gate's scratch folder is never committed.
+    (root / ".gitignore").write_text("/.ci-diff-coverage/\n", encoding="utf-8")
+
+
+def _commit(root: Path, message: str) -> None:
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", message], cwd=root, check=True)
+
+
+_WIDGET_TEST = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "sys.path.insert(0, str(Path(__file__).parent))\n"
+    "import widget\n"
+    "def test_both():\n"
+    "    assert widget.branch(True) == 1\n"
+    "    assert widget.branch(False) == 0\n"
+)
+
+
+class FasterPythonCoverageTests(unittest.TestCase):
+    """Parallel pytest files, the test-only path and the hand-off between steps."""
+
+    def test_every_failing_file_is_reported_and_empty_files_are_skipped(self):
+        _needs_pytest(self)
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            (root / "test_good.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            (root / "test_bad_one.py").write_text("def test_no():\n    assert False\n", encoding="utf-8")
+            (root / "test_bad_two.py").write_text("def test_no():\n    assert 1 == 2\n", encoding="utf-8")
+            (root / "test_empty.py").write_text("VALUE = 1\n", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(
+                    gate.run_pytest_files(root, ["test_good.py", "test_empty.py"], [sys.executable], None, 2), 1,
+                )
+                with self.assertRaises(RuntimeError) as raised:
+                    gate.run_pytest_files(
+                        root, ["test_good.py", "test_bad_one.py", "test_bad_two.py"], [sys.executable], None, 3,
+                    )
+                with self.assertRaisesRegex(RuntimeError, "zero cases"):
+                    gate.run_pytest_files(root, ["test_empty.py"], [sys.executable], None, 1)
+            message = str(raised.exception)
+            self.assertIn("2 file(s)", message)
+            self.assertIn("test_bad_one.py (exit 1)", message)
+            self.assertIn("test_bad_two.py (exit 1)", message)
+            self.assertNotIn("test_good.py (exit", message)
+            self.assertIn("python tests: test_empty.py: 0 cases", out.getvalue())
+
+    def test_a_test_only_change_runs_without_coverage(self):
+        _needs_pytest(self)
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            package = root / "pkg"
+            package.mkdir()
+            (package / "widget.py").write_text(
+                "def branch(value):\n    if value:\n        return 1\n    return 0\n", encoding="utf-8",
+            )
+            (package / "test_widget.py").write_text(_WIDGET_TEST, encoding="utf-8")
+            output = root / "out" / "coverage.json"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(gate.run_python_coverage(root, {"pkg/test_widget.py"}, output, 2), {})
+            self.assertIn("only test files changed; 1 file(s) run without coverage", out.getvalue())
+            self.assertIn("python tests: pkg/test_widget.py: 1 cases", out.getvalue())
+            self.assertFalse(output.parent.exists())
+            # pytest 7 reuses its rewritten bytecode when mtime and size match,
+            # and the rewrite can land in the same second: change the size and
+            # drop the cache so the failing version is the one that runs.
+            (package / "test_widget.py").write_text(
+                _WIDGET_TEST.replace("== 0", "== 50"), encoding="utf-8",
+            )
+            shutil.rmtree(package / "__pycache__", ignore_errors=True)
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "test_widget.py"):
+                gate.run_python_coverage(root, {"pkg/test_widget.py"}, output, 2)
+
+    def test_a_changed_test_pulls_in_only_neighbours_that_name_a_changed_file(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            tests = root / "tools" / "tests"
+            tests.mkdir(parents=True)
+            (root / "lib").mkdir()
+            (root / "lib" / "widget.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (tests / "test_changed.py").write_text("def test_a():\n    assert True\n", encoding="utf-8")
+            (tests / "test_other.py").write_text("def test_b():\n    assert True\n", encoding="utf-8")
+            (tests / "test_widget_use.py").write_text(
+                "import widget\ndef test_c():\n    assert widget.VALUE\n", encoding="utf-8",
+            )
+            self.assertEqual(
+                gate._python_test_files(root, {"tools/tests/test_changed.py"}),
+                ["tools/tests/test_changed.py"],
+            )
+            self.assertEqual(
+                gate._python_test_files(root, {"tools/tests/test_changed.py", "lib/widget.py"}),
+                ["tools/tests/test_changed.py", "tools/tests/test_widget_use.py"],
+            )
+
+    def test_the_saved_result_is_used_only_for_the_same_commit_and_diff(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            _git_repo(root)
+            (root / "widget.py").write_text("VALUE = 1\n", encoding="utf-8")
+            _commit(root, "base")
+            path = root / ".ci-diff-coverage" / "python.json"
+            changed = {"widget.py": {1, 3}}
+            coverage = {"widget.py": {1: gate.LineCov(2, [1, 0]), 3: gate.LineCov(0, [])}}
+            gate.save_python_coverage(path, root, changed, coverage)
+            self.assertFalse(path.with_name("python.json.partial").exists())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                loaded = gate.load_python_coverage(path, root, changed)
+                self.assertEqual(
+                    {name: {n: (line.count, line.branches) for n, line in lines.items()}
+                     for name, lines in loaded.items()},
+                    {"widget.py": {1: (2, [1, 0]), 3: (0, [])}},
+                )
+                self.assertIsNone(gate.load_python_coverage(path, root, {"widget.py": {1}}))
+                (root / "widget.py").write_text("VALUE = 2\n", encoding="utf-8")
+                _commit(root, "next")
+                self.assertIsNone(gate.load_python_coverage(path, root, changed))
+                self.assertIsNone(gate.load_python_coverage(root / "missing.json", root, changed))
+                path.write_text("{not json", encoding="utf-8")
+                self.assertIsNone(gate.load_python_coverage(path, root, changed))
+                path.write_text(json.dumps({"head": "x", "changed": {}, "files": {"a.py": {"1": 3}}}), encoding="utf-8")
+                self.assertIsNone(gate.load_python_coverage(path, root, changed))
+            text = out.getvalue()
+            self.assertIn("python coverage: from", text)
+            self.assertIn("was made for another commit or diff; measuring here", text)
+            self.assertIn("(FileNotFoundError); measuring here", text)
+            self.assertIn("(JSONDecodeError); measuring here", text)
+            self.assertIn("(TypeError); measuring here", text)
+
+    def test_the_python_step_hands_its_result_to_the_verdict_step(self):
+        _needs_pytest(self)
+        old = os.environ.pop("CI_COMMIT_TARGET_BRANCH", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp_name:
+                root = Path(tmp_name)
+                _git_repo(root)
+                package = root / "pkg"
+                package.mkdir()
+                (package / "widget.py").write_text("def branch(value):\n    return 1\n", encoding="utf-8")
+                _commit(root, "base")
+                (package / "widget.py").write_text(
+                    "def branch(value):\n    if value:\n        return 1\n    return 0\n", encoding="utf-8",
+                )
+                (package / "test_widget.py").write_text(_WIDGET_TEST, encoding="utf-8")
+                _commit(root, "change")
+                saved = root / ".ci-diff-coverage" / "python.json"
+                build = root / "build" / "debug"
+                with self.assertRaises(ValueError):
+                    gate.enforce(root, build, 85, 1, python_only=True)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(gate.enforce(root, build, 85, 2, python_json=saved, python_only=True), 0)
+                # The changed test file is measured too, and listed instead of scored.
+                self.assertIn("python coverage: 2 changed file(s), 2 measured", out.getvalue())
+                self.assertTrue(saved.is_file())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), \
+                        mock.patch.object(gate, "run_python_coverage", side_effect=AssertionError("ran again")):
+                    self.assertEqual(gate.enforce(root, build, 85, 2, python_json=saved), 0, out.getvalue())
+                self.assertIn(f"python coverage: from {saved}", out.getvalue())
+                self.assertIn("diff-line coverage [tooling]: lines 3/3 (100.0%) branches 2/2", out.getvalue())
+                # A result for another commit is measured again in the verdict step.
+                (package / "widget.py").write_text(
+                    "def branch(value):\n    if value:\n        return 1\n    return 0\n# note\n",
+                    encoding="utf-8",
+                )
+                _commit(root, "later")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(gate.enforce(root, build, 85, 2, python_json=saved), 0, out.getvalue())
+                self.assertIn("was made for another commit or diff; measuring here", out.getvalue())
+                self.assertIn("python coverage: 1 test file(s), 1 at a time", out.getvalue())
+        finally:
+            if old is not None:
+                os.environ["CI_COMMIT_TARGET_BRANCH"] = old
+
+    def test_the_cli_passes_the_python_flags_to_enforce(self):
+        with mock.patch.object(gate, "enforce", return_value=0) as enforce:
+            self.assertEqual(
+                gate.main(["--enforce", "--python-only", "--python-json", ".ci-diff-coverage/python.json"]), 0,
+            )
+        kwargs = enforce.call_args.kwargs
+        self.assertTrue(kwargs["python_only"])
+        self.assertEqual(kwargs["python_json"].parts[-2:], (".ci-diff-coverage", "python.json"))
+
+    def test_side_by_side_gui_suites_get_their_own_display(self):
+        calls = []
+
+        def run(command, cwd, env):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "", "Ran 1 test in 0.1s\n\nOK\n")
+
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            with mock.patch.object(gate, "_run", side_effect=run):
+                gate.run_suite(root, "TestPartGui", True, {}, root / "a", display=100)
+                gate.run_suite(root, "TestPartGui", True, {}, root / "b")
+                gate.run_suite(root, "TestPartApp", False, {}, root / "c", display=101)
+        self.assertEqual(calls[0][:4], ["xvfb-run", "-a", "-n", "100"])
+        self.assertNotIn("-n", calls[1][:4])
+        self.assertEqual(calls[2][0], "timeout")
+        self.assertTrue(calls[2][-3].endswith("FreeCADCmd"))
+
+
 if __name__ == "__main__":
     unittest.main()
