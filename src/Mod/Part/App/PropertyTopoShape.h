@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <App/PropertyGeo.h>
+#include <App/PropertyLinks.h>
 
 #include <Mod/Part/PartGlobal.h>
 
@@ -118,6 +119,7 @@ public:
     friend class Feature;
 
 private:
+    App::PropertyLinkBase::ElementReferenceChange admitReferences() const;
     void saveToFile(Base::Writer& writer) const;
     void loadFromFile(Base::Reader& reader);
     void loadFromStream(Base::Reader& reader);

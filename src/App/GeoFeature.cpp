@@ -273,6 +273,11 @@ void GeoFeature::updateElementReference()
     PropertyLinkBase::updateElementReferences(this, reset);
 }
 
+PropertyLinkBase::ElementReferenceChange GeoFeature::beforePlacementChange()
+{
+    return PropertyLinkBase::ElementReferenceChange();
+}
+
 void GeoFeature::onChanged(const Property* prop)
 {
     if (prop == getPropertyOfGeometry()) {

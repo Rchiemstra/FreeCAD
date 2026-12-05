@@ -38,7 +38,26 @@ public:
     static void clearRedos(Document& document,
                            std::list<Transaction*>* deferred = nullptr) noexcept;
     static void failed(Document& source) noexcept;
+    static void discardProvisionalTransaction(Document& source, int booking);
     bool failed() const noexcept;
+
+    // Native relabel keeps existing redo entries until the value and rewrites succeed.
+    class NativeRedoScope final
+    {
+    public:
+        explicit NativeRedoScope(Document* source);
+        ~NativeRedoScope();
+        void admit(Document&);
+        void commit() noexcept;
+
+    private:
+        friend class PreparedLabelReferenceUpdates;
+        struct State;
+        std::unique_ptr<State> state;
+        static thread_local State* active;
+        static bool defer(State*, Document&) noexcept;
+    };
+
     class ReplayMode final
     {
     public:

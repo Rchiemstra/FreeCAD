@@ -222,6 +222,8 @@ public:
     static Base::Placement getGlobalPlacement(const DocumentObject* obj);
 
 protected:
+    friend class PropertyPlacement;
+    virtual PropertyLinkBase::ElementReferenceChange beforePlacementChange();
     void onChanged(const Property* prop) override;
     void onDocumentRestored() override;
     void updateElementReference();

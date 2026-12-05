@@ -28,6 +28,9 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
+#include <tuple>
+#include <type_traits>
 
 #include <QDir>
 #include <QFileInfo>
@@ -110,16 +113,18 @@ struct ElementReferenceBucket
 // excludes their owner work. Direct dynamic-property removal takes the same
 // admission. Recheck the generation and owner's property table before use:
 // a retired property may still be in the cleaner queue or reuse an address.
-// ReferenceUse excludes reentrant root removal and XLink child replacement
-// while a callback uses the child and its subname and shadow storage. The same
-// mutex tracks old-label registrations and XLink writes across a rename snapshot.
-// Only the label string swap is done under the mutex, between model callbacks.
+// ReferenceUse protects roots, active children and endpoints from reentrant
+// removal. A subname write owns its inputs and reserves the proposed labels
+// before resolution or notification, through indexing. A remap stages its
+// names, shadows and registrations and publishes them only if its inputs
+// still match after the before-change callback. Admit operations that can
+// refuse before publishing model changes. Run all callbacks unlocked.
 static std::mutex linkReferenceMutex;
 static std::uint64_t linkReferenceGeneration = 0;
 static std::unordered_map<std::string, ReferenceBucket> _LabelMap;
 static std::unordered_map<DocumentObject*, ElementReferenceBucket> _ElementRefMap;
 static std::vector<PropertyLinkBase::LabelReferenceRename*> activeLabelRenames;
-static std::vector<const PropertyLinkBase::LabelReferenceDocuments*> activeXLinkLabelWrites;
+static std::vector<const PropertyLinkBase::LabelReferenceDocuments*> activeLabelWrites;
 
 static DocumentInstanceId referenceDocumentId(const Document* document)
 {
@@ -144,10 +149,10 @@ void PropertyLinkBase::LabelReferenceRename::begin(const DocumentObject& object)
     }
     std::lock_guard lock(linkReferenceMutex);
     document = id;
-    for (const auto* write : activeXLinkLabelWrites) {
+    for (const auto* write : activeLabelWrites) {
         if (const auto found = write->find(label);
             found != write->end() && matches(found->first, found->second)) {
-            throw DocumentWouldBlock("cannot rename a label while an XLink subname is changing");
+            throw DocumentWouldBlock("cannot rename a label while a link subname is changing");
         }
     }
     activeLabelRenames.push_back(this);
@@ -184,7 +189,7 @@ static std::shared_ptr<Document> accessReferenceDocument(DocumentInstanceId id)
     return {};
 }
 
-static ReferenceOwner referenceOwner(PropertyLinkBase* root)
+static PropertyLinkBase* referenceRoot(PropertyLinkBase* root)
 {
     while (auto* link = freecad_cast<PropertyXLink*>(root)) {
         if (!link->parent()) {
@@ -192,6 +197,12 @@ static ReferenceOwner referenceOwner(PropertyLinkBase* root)
         }
         root = link->parent();
     }
+    return root;
+}
+
+static ReferenceOwner referenceOwner(PropertyLinkBase* property)
+{
+    auto* root = referenceRoot(property);
     if (!root->hasName()) {
         return {};
     }
@@ -226,10 +237,16 @@ namespace
 class ReferenceUse
 {
 public:
-    ReferenceUse(const Property* property, const Property* root, const DocumentObject* target)
+    ReferenceUse(
+        const Property* property,
+        const Property* root,
+        const DocumentObject* target = nullptr,
+        std::span<DocumentObject* const> heads = {}
+    )
         : property(property)
         , root(root)
         , target(target)
+        , heads(heads)
     {
         active = this;
     }
@@ -237,6 +254,14 @@ public:
     ~ReferenceUse()
     {
         active = previous;
+    }
+
+    ReferenceUse(const ReferenceUse&) = delete;
+    ReferenceUse& operator=(const ReferenceUse&) = delete;
+
+    void finishTraversal()
+    {
+        property = root;
     }
 
     template<typename Predicate>
@@ -259,27 +284,10 @@ public:
         }
     }
 
-    static void ensureValueCanChange(const Property* property)
-    {
-        if (any([&](const ReferenceUse& use) { return use.property == property && use.notifying; })) {
-            throw DocumentWouldBlock("cannot change an XLink during its link reference notification");
-        }
-    }
-
-    static ReferenceUse* forChild(const PropertyXLink& child)
-    {
-        for (auto* use = active; use; use = use->previous) {
-            if (use->property == &child && use->root != &child) {
-                return use;
-            }
-        }
-        return nullptr;
-    }
-
     const Property* property;
     const Property* root;
     const DocumentObject* target;
-    bool notifying = false;
+    std::span<DocumentObject* const> heads;
 
 private:
     ReferenceUse* previous = active;
@@ -298,7 +306,8 @@ void PropertyLinkBase::ensureReferenceRemovalAllowed(const Property* property)
 void PropertyLinkBase::ensureReferenceObjectRemovalAllowed(const DocumentObject* object)
 {
     if (ReferenceUse::any([&](const ReferenceUse& use) {
-            return use.target == object || use.root->getContainer() == object;
+            return use.target == object || (use.root && use.root->getContainer() == object)
+                || std::ranges::find(use.heads, object) != use.heads.end();
         })) {
         throw DocumentWouldBlock("cannot remove an object during a link reference callback");
     }
@@ -307,8 +316,11 @@ void PropertyLinkBase::ensureReferenceObjectRemovalAllowed(const DocumentObject*
 void PropertyLinkBase::ensureReferenceDocumentClearAllowed(const Document* document)
 {
     if (ReferenceUse::any([&](const ReferenceUse& use) {
-            return use.target->getDocument() == document
-                || documentFromPropertyContainer(use.root->getContainer()) == document;
+            return (use.target && use.target->getDocument() == document)
+                || (use.root && documentFromPropertyContainer(use.root->getContainer()) == document)
+                || std::ranges::any_of(use.heads, [&](const auto* head) {
+                       return head && head->getDocument() == document;
+                   });
         })) {
         throw DocumentWouldBlock("cannot clear a document during a link reference callback");
     }
@@ -460,19 +472,48 @@ static void collectSubnameLabels(
 
 // A setter may signal or resolve elements before registering the new subnames.
 // Track the write from entry so a rename cannot commit in that interval.
-class XLinkLabelWrite
+class LabelReferenceWrite
 {
 public:
-    XLinkLabelWrite(const DocumentObject* head, const std::vector<std::string>& subs)
+    LabelReferenceWrite() = default;
+
+    LabelReferenceWrite(
+        const DocumentObject* head,
+        const std::vector<std::string>& subs,
+        const std::vector<PropertyLinkBase::ShadowSub>& shadows = {}
+    )
     {
-        for (const auto& sub : subs) {
-            collectSubnameLabels(labels, head, sub);
+        add(head, subs);
+        add(head, shadows);
+        reserve();
+    }
+
+    void add(const DocumentObject* head, const PropertyLinkBase::ShadowSub& shadow)
+    {
+        add(head, shadow.newName);
+        add(head, shadow.oldName);
+    }
+
+    void add(const DocumentObject* head, const std::string& sub)
+    {
+        collectSubnameLabels(labels, head, sub);
+    }
+
+    template<class Value>
+    void add(const DocumentObject* head, const std::vector<Value>& values)
+    {
+        for (const auto& value : values) {
+            add(head, value);
         }
+    }
+
+    void reserve()
+    {
         if (labels.empty()) {
             return;
         }
         std::lock_guard lock(linkReferenceMutex);
-        activeXLinkLabelWrites.push_back(&labels);
+        activeLabelWrites.push_back(&labels);
         for (auto* rename : activeLabelRenames) {
             for (const auto& [label, documents] : labels) {
                 if (rename->matches(label, documents)) {
@@ -481,21 +522,23 @@ public:
                 }
             }
         }
+        reserved = true;
     }
 
-    ~XLinkLabelWrite()
+    ~LabelReferenceWrite()
     {
-        if (!labels.empty()) {
+        if (reserved) {
             std::lock_guard lock(linkReferenceMutex);
-            std::erase(activeXLinkLabelWrites, &labels);
+            std::erase(activeLabelWrites, &labels);
         }
     }
 
-    XLinkLabelWrite(const XLinkLabelWrite&) = delete;
-    XLinkLabelWrite& operator=(const XLinkLabelWrite&) = delete;
+    LabelReferenceWrite(const LabelReferenceWrite&) = delete;
+    LabelReferenceWrite& operator=(const LabelReferenceWrite&) = delete;
 
 private:
     PropertyLinkBase::LabelReferenceDocuments labels;
+    bool reserved = false;
 };
 
 void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels, bool reset)
@@ -710,6 +753,7 @@ std::unordered_set<PropertyLinkBase*> PropertyLinkBase::getElementReferences(Doc
 }
 
 using ElementReferenceVisitor = std::function<void(PropertyLinkBase&, DocumentObject&)>;
+using ElementReferenceAdmissions = std::map<DocumentInstanceId, std::shared_ptr<Document>>;
 
 static void visitElementReference(
     DocumentObject* feature,
@@ -717,7 +761,8 @@ static void visitElementReference(
     PropertyLinkBase* property,
     const ReferenceRegistration& registration,
     const ElementReferenceVisitor& visitor,
-    const std::function<void(DocumentInstanceId)>& defer = {}
+    const std::function<void(DocumentInstanceId)>& defer = {},
+    const ElementReferenceAdmissions* admissions = nullptr
 )
 {
     const auto stillRegistered = [&] {
@@ -733,13 +778,20 @@ static void visitElementReference(
     auto blocked = identity.document;
     std::shared_ptr<Document> target;
     std::shared_ptr<Document> owner;
+    const auto access = [&](DocumentInstanceId id) -> std::shared_ptr<Document> {
+        if (!admissions) {
+            return accessReferenceDocument(id);
+        }
+        const auto found = admissions->find(id);
+        return found == admissions->end() ? nullptr : found->second;
+    };
     try {
-        target = accessReferenceDocument(blocked);
+        target = access(blocked);
         if (!target) {
             return;
         }
         blocked = registration.owner.document;
-        owner = blocked == identity.document ? target : accessReferenceDocument(blocked);
+        owner = blocked == identity.document ? target : access(blocked);
     }
     catch (const DocumentWouldBlock&) {
         if (!defer) {
@@ -760,23 +812,59 @@ static void visitElementReference(
     }
 }
 
-std::vector<std::shared_ptr<Document>> PropertyLinkBase::admitElementReferences(DocumentObject* feature)
+struct PropertyLinkBase::ElementReferenceChange::State
 {
-    const auto bucket = snapshotElementReferences(feature);
-    std::vector<std::shared_ptr<Document>> admissions;
-    if (bucket.properties.empty()) {
-        return admissions;
-    }
-    std::set<DocumentInstanceId> documents {bucket.target.document};
-    for (const auto& entry : bucket.properties) {
-        documents.insert(entry.second.owner.document);
-    }
-    for (const auto id : documents) {
-        if (auto document = accessReferenceDocument(id)) {
-            admissions.push_back(std::move(document));
+    DocumentObject* feature;
+    ElementReferenceBucket bucket;
+    ElementReferenceAdmissions admissions;
+    ReferenceUse lifetime;
+    State* previous;
+};
+
+thread_local PropertyLinkBase::ElementReferenceChange::State*
+    PropertyLinkBase::ElementReferenceChange::active = nullptr;
+
+const PropertyLinkBase::ElementReferenceChange::State* PropertyLinkBase::ElementReferenceChange::find(
+    const DocumentObject* feature
+) noexcept
+{
+    for (auto* change = active; change; change = change->previous) {
+        if (change->feature == feature) {
+            return change;
         }
     }
-    return admissions;
+    return nullptr;
+}
+
+PropertyLinkBase::ElementReferenceChange::ElementReferenceChange(DocumentObject* feature)
+{
+    if (!feature || find(feature)) {
+        return;
+    }
+    auto bucket = snapshotElementReferences(feature);
+    ElementReferenceAdmissions admissions;
+    if (!bucket.properties.empty()) {
+        std::set<DocumentInstanceId> documents {bucket.target.document};
+        for (const auto& entry : bucket.properties) {
+            documents.insert(entry.second.owner.document);
+        }
+        for (const auto id : documents) {
+            if (auto document = accessReferenceDocument(id)) {
+                admissions.emplace(id, std::move(document));
+            }
+        }
+    }
+    state.reset(
+        new State {feature, std::move(bucket), std::move(admissions), {nullptr, nullptr, feature}, active}
+    );
+    active = state.get();
+}
+
+PropertyLinkBase::ElementReferenceChange::~ElementReferenceChange()
+{
+    if (state) {
+        active = state->previous;
+    }
 }
 
 void PropertyLinkBase::visitElementReferences(
@@ -784,14 +872,18 @@ void PropertyLinkBase::visitElementReferences(
     const std::function<void(PropertyLinkBase&)>& visitor
 )
 {
-    const auto bucket = snapshotElementReferences(feature);
+    const auto* change = ElementReferenceChange::find(feature);
+    const auto snapshot = change ? ElementReferenceBucket {} : snapshotElementReferences(feature);
+    const auto& bucket = change ? change->bucket : snapshot;
     for (const auto& [property, registration] : bucket.properties) {
         visitElementReference(
             feature,
             bucket.target,
             property,
             registration,
-            [&](PropertyLinkBase& link, DocumentObject&) { visitor(link); }
+            [&](PropertyLinkBase& link, DocumentObject&) { visitor(link); },
+            {},
+            change ? &change->admissions : nullptr
         );
     }
 }
@@ -820,7 +912,8 @@ static void refreshElementReference(
     const ElementTarget& identity,
     PropertyLinkBase* property,
     const ReferenceRegistration& registration,
-    bool reverse
+    bool reverse,
+    const ElementReferenceAdmissions* admissions = nullptr
 )
 {
     visitElementReference(
@@ -837,15 +930,23 @@ static void refreshElementReference(
                     refreshElementReference(feature, identity, property, registration, reverse);
                 });
             }
-        }
+        },
+        admissions
     );
 }
 
 void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool reverse)
 {
+    const auto* change = ElementReferenceChange::find(feature);
     const auto bucket = snapshotElementReferences(feature);
     for (const auto& [property, registration] : bucket.properties) {
-        refreshElementReference(feature, bucket.target, property, registration, reverse);
+        const auto* admissions = change && bucket.target == change->bucket.target
+                && hasRegistration(change->bucket.properties, property, registration)
+            ? &change->admissions
+            : nullptr;
+        // Registrations added during notification use the ordinary deferred
+        // path if their lane is busy.
+        refreshElementReference(feature, bucket.target, property, registration, reverse, admissions);
     }
 }
 
@@ -1003,12 +1104,14 @@ static std::vector<std::string> rescueDriftedElement(const GeoFeature& geo, cons
     return names;
 }
 
-bool PropertyLinkBase::_updateElementReference(DocumentObject* feature,
-                                               App::DocumentObject* obj,
-                                               std::string& sub,
-                                               ShadowSub& shadow,
-                                               bool reverse,
-                                               bool notify)
+bool PropertyLinkBase::_updateElementReference(
+    DocumentObject* feature,
+    App::DocumentObject* obj,
+    std::string& sub,
+    ShadowSub& shadow,
+    bool reverse,
+    std::vector<DocumentObject*>* registrations
+)
 {
     if (!obj || !obj->getNameInDocument()) {
         return false;
@@ -1041,7 +1144,12 @@ bool PropertyLinkBase::_updateElementReference(DocumentObject* feature,
         return false;
     }
 
-    registerElementReference(geo);
+    if (registrations) {
+        registrations->push_back(geo);
+    }
+    else {
+        registerElementReference(geo);
+    }
 
     if (!reverse) {
         if (elementName.newName.empty()) {
@@ -1088,10 +1196,6 @@ bool PropertyLinkBase::_updateElementReference(DocumentObject* feature,
                 }
             }
         }
-    }
-
-    if (notify) {
-        aboutToSetValue();
     }
 
     auto updateSub = [&](const std::string& newSub) {
@@ -1305,6 +1409,7 @@ void PropertyLink::resetLink()
     if (!_pcLink) {
         return;
     }
+    ReferenceUse lifetime(this, referenceRoot(this), _pcLink);
     aboutToSetValue();
     resetLinkNoNotify();
     hasSetValue();
@@ -2029,6 +2134,10 @@ void PropertyLinkSub::setValue(App::DocumentObject* lValue,
             throw Base::ValueError("PropertyLinkSub does not support external object");
         }
     }
+    auto proposedSubs = std::move(subs);
+    auto proposedShadows = std::move(shadows);
+    ReferenceUse lifetime(this, this, lValue);
+    LabelReferenceWrite labels(lValue, proposedSubs, proposedShadows);
     aboutToSetValue();
 
     if (parent) {
@@ -2047,9 +2156,9 @@ void PropertyLinkSub::setValue(App::DocumentObject* lValue,
     }
 
     _pcLinkSub = lValue;
-    _cSubList = std::move(subs);
-    if (shadows.size() == _cSubList.size()) {
-        _ShadowSubList = std::move(shadows);
+    _cSubList = std::move(proposedSubs);
+    if (proposedShadows.size() == _cSubList.size()) {
+        _ShadowSubList = std::move(proposedShadows);
         onContainerRestored();  // re-register element references
     }
     else {
@@ -2206,52 +2315,112 @@ void PropertyLinkSub::setPyObject(PyObject* value)
     }
 }
 
-static bool updateLinkReference(App::PropertyLinkBase* prop,
-                                App::DocumentObject* feature,
-                                bool reverse,
-                                bool notify,
-                                App::DocumentObject* link,
-                                std::vector<std::string>& subs,
-                                std::vector<int>& mapped,
-                                std::vector<PropertyLinkBase::ShadowSub>& shadows)
+template<class Heads>
+void PropertyLinkBase::remapElementReferences(
+    DocumentObject* feature,
+    bool reverse,
+    bool notify,
+    const Heads& heads,
+    std::vector<std::string>& subs,
+    std::vector<ShadowSub>& shadows,
+    std::vector<int>& mapped
+)
 {
-    if (!feature) {
-        shadows.clear();
-        prop->unregisterElementReference();
-    }
-    shadows.resize(subs.size());
-    if (!link || !link->isAttachedToDocument()) {
-        return false;
-    }
-    auto owner = freecad_cast<DocumentObject*>(prop->getContainer());
+    auto* owner = freecad_cast<DocumentObject*>(getContainer());
     if (owner && owner->isRestoring()) {
-        return false;
+        if (!feature) {
+            shadows.clear();
+            unregisterElementReference();
+        }
+        shadows.resize(subs.size());
+        return;
     }
-    int i = 0;
+
+    const auto live = std::tie(heads, subs, shadows, mapped);
+    const auto input = std::make_tuple(heads, subs, shadows, mapped);
+    const auto& [originalHeads, originalSubs, originalShadows, originalMapped] = input;
+    constexpr bool multipleHeads = !std::is_pointer_v<Heads>;
+    const auto endpoints = [&]() -> std::span<DocumentObject* const> {
+        if constexpr (multipleHeads) {
+            return originalHeads;
+        }
+        else {
+            return {&originalHeads, 1};
+        }
+    }();
+    ReferenceUse lifetime(this, referenceRoot(this), feature, endpoints);
+
+    auto newSubs = originalSubs;
+    auto newShadows = feature ? originalShadows : std::vector<ShadowSub> {};
+    newShadows.resize(newSubs.size());
+    LabelReferenceWrite labels;
+    for (std::size_t i = 0; i < originalSubs.size(); ++i) {
+        auto* head = endpoints[multipleHeads ? i : 0];
+        labels.add(head, originalSubs[i]);
+        labels.add(head, newShadows[i]);
+    }
+    labels.reserve();
+
+    std::vector<DocumentObject*> registrations;
     bool touched = false;
-    for (auto& sub : subs) {
-        if (prop->_updateElementReference(feature,
-                                          link,
-                                          sub,
-                                          shadows[i++],
-                                          reverse,
-                                          notify && !touched)) {
-            touched = true;
+    for (std::size_t i = 0; i < newSubs.size(); ++i) {
+        auto* head = endpoints[multipleHeads ? i : 0];
+        if (head && head->isAttachedToDocument()) {
+            touched |= _updateElementReference(
+                feature,
+                head,
+                newSubs[i],
+                newShadows[i],
+                reverse,
+                &registrations
+            );
         }
     }
-    if (!touched) {
-        return false;
-    }
-    for (int idx : mapped) {
-        if (idx < (int)subs.size() && !shadows[idx].newName.empty()) {
-            subs[idx] = shadows[idx].newName;
+
+    std::vector<int> remainingMapped;
+    if (touched) {
+        for (int index : originalMapped) {
+            if (index >= static_cast<int>(newSubs.size())) {
+                continue;
+            }
+            if (!newShadows[index].newName.empty()) {
+                newSubs[index] = newShadows[index].newName;
+            }
+            else if constexpr (multipleHeads) {
+                remainingMapped.push_back(index);
+            }
+        }
+        if (notify) {
+            aboutToSetValue();
         }
     }
-    mapped.clear();
-    if (owner && feature) {
-        owner->onUpdateElementReference(prop);
+
+    if (live != input) {
+        return;  // A callback replaced the reference.
     }
-    return true;
+    if (!feature) {
+        unregisterElementReference();
+    }
+    for (auto* target : registrations) {
+        registerElementReference(target);
+    }
+    const bool namesChanged = subs != newSubs;
+    if (namesChanged) {
+        subs = std::move(newSubs);
+        checkLabelReferences(subs);
+    }
+    if (shadows != newShadows) {
+        shadows = std::move(newShadows);
+    }
+    if (touched) {
+        mapped = std::move(remainingMapped);
+        if (owner && feature) {
+            owner->onUpdateElementReference(this);
+        }
+        if (notify) {
+            hasSetValue();
+        }
+    }
 }
 
 void PropertyLinkSub::afterRestore()
@@ -2264,6 +2433,7 @@ void PropertyLinkSub::afterRestore()
     for (std::size_t i = 0; i < _cSubList.size(); ++i) {
         restoreLabelReference(_pcLinkSub, _cSubList[i], &_ShadowSubList[i]);
     }
+    checkLabelReferences(_cSubList);
 }
 
 void PropertyLinkSub::onContainerRestored()
@@ -2279,19 +2449,7 @@ void PropertyLinkSub::onContainerRestored()
 
 void PropertyLinkSub::updateElementReference(DocumentObject* feature, bool reverse, bool notify)
 {
-    if (!updateLinkReference(this,
-                             feature,
-                             reverse,
-                             notify,
-                             _pcLinkSub,
-                             _cSubList,
-                             _mapped,
-                             _ShadowSubList)) {
-        return;
-    }
-    if (notify) {
-        hasSetValue();
-    }
+    remapElementReferences(feature, reverse, notify, _pcLinkSub, _cSubList, _ShadowSubList, _mapped);
 }
 
 bool PropertyLinkSub::referenceChanged() const
@@ -2919,10 +3077,13 @@ void PropertyLinkSubList::setSize(int newSize)
     if (newSize == getSize()) {
         return;
     }
+    ReferenceUse lifetime(this, this);
     aboutToSetValue();
     _lValueList.resize(newSize);
     _lSubList.resize(newSize);
     _ShadowSubList.resize(newSize);
+    onContainerRestored();
+    checkLabelReferences(_lSubList);
     hasSetValue();
 }
 
@@ -2931,95 +3092,33 @@ int PropertyLinkSubList::getSize() const
     return static_cast<int>(_lValueList.size());
 }
 
-void PropertyLinkSubList::setValue(DocumentObject* lValue, const char* SubName)
+void PropertyLinkSubList::setValue(DocumentObject* value, const char* subName)
 {
-    auto parent = freecad_cast<App::DocumentObject*>(getContainer());
-    verifyObject(lValue, parent);
-    aboutToSetValue();
-
-    // maintain backlinks
-    if (parent) {
-        // before accessing internals make sure the object is not about to be destroyed
-        // otherwise the backlink contains dangling pointers
-        if (!parent->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-            for (auto* obj : _lValueList) {
-                if (obj) {
-                    obj->_removeBackLink(parent);
-                    obj->_removeBackLinkProp(getName(), parent);
-                }
-            }
-            if (lValue) {
-                lValue->_addBackLink(parent);
-                lValue->_addBackLinkProp(getName(), parent);
-            }
-        }
-    }
-
-    if (lValue) {
-        _lValueList.resize(1);
-        _lValueList[0] = lValue;
-        _lSubList.resize(1);
-        _lSubList[0] = SubName;
+    if (value) {
+        setValues({value}, std::vector<std::string> {subName ? subName : ""});
     }
     else {
-        _lValueList.clear();
-        _lSubList.clear();
+        setValues({}, std::vector<std::string> {});
     }
-    updateElementReference(nullptr);
-    checkLabelReferences(_lSubList);
-    hasSetValue();
 }
 
-void PropertyLinkSubList::setValues(const std::vector<DocumentObject*>& lValue,
-                                    const std::vector<const char*>& lSubNames)
+void PropertyLinkSubList::setValues(
+    const std::vector<DocumentObject*>& values,
+    const std::vector<const char*>& names
+)
 {
-    auto parent = freecad_cast<App::DocumentObject*>(getContainer());
-    for (auto obj : lValue) {
-        verifyObject(obj, parent);
-    }
-
-    if (lValue.size() != lSubNames.size()) {
+    if (values.size() != names.size()) {
         throw Base::ValueError(
             "PropertyLinkSubList::setValues: size of subelements list != size of objects list");
     }
-    aboutToSetValue();
-
-    // maintain backlinks.
-    if (parent) {
-        // before accessing internals make sure the object is not about to be destroyed
-        // otherwise the backlink contains dangling pointers
-        if (!parent->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-            //_lValueList can contain items multiple times, but we trust the document
-            // object to ensure that this works
-            for (auto* obj : _lValueList) {
-                if (obj) {
-                    obj->_removeBackLink(parent);
-                    obj->_removeBackLinkProp(getName(), parent);
-                }
-            }
-
-            // maintain backlinks. lValue can contain items multiple times, but we trust the
-            // document object to ensure that the backlink is only added once
-            for (auto* obj : lValue) {
-                if (obj) {
-                    obj->_addBackLink(parent);
-                    obj->_addBackLinkProp(getName(), parent);
-                }
-            }
+    auto subs = _lSubList;
+    subs.resize(names.size());
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        if (names[i]) {
+            subs[i] = names[i];
         }
     }
-    _lValueList = lValue;
-    _lSubList.resize(lSubNames.size());
-    int i = 0;
-    for (std::vector<const char*>::const_iterator it = lSubNames.begin(); it != lSubNames.end();
-         ++it, ++i) {
-        if (*it) {
-            _lSubList[i] = *it;
-        }
-    }
-    updateElementReference(nullptr);
-    checkLabelReferences(_lSubList);
-    hasSetValue();
+    setValues(std::vector<DocumentObject*>(values), std::move(subs));
 }
 
 void PropertyLinkSubList::setValues(const std::vector<DocumentObject*>& lValue,
@@ -3035,6 +3134,16 @@ void PropertyLinkSubList::setValues(std::vector<DocumentObject*>&& lValue,
                                     std::vector<std::string>&& lSubNames,
                                     std::vector<ShadowSub>&& ShadowSubList)
 {
+    setValues(std::move(lValue), std::move(lSubNames), std::move(ShadowSubList), false);
+}
+
+void PropertyLinkSubList::setValues(
+    std::vector<DocumentObject*>&& lValue,
+    std::vector<std::string>&& lSubNames,
+    std::vector<ShadowSub>&& ShadowSubList,
+    bool singleBacklink
+)
+{
     auto parent = freecad_cast<App::DocumentObject*>(getContainer());
     for (auto obj : lValue) {
         verifyObject(obj, parent);
@@ -3043,6 +3152,19 @@ void PropertyLinkSubList::setValues(std::vector<DocumentObject*>&& lValue,
         throw Base::ValueError(
             "PropertyLinkSubList::setValues: size of subelements list != size of objects list");
     }
+    auto values = std::move(lValue);
+    const auto endpoints = values;
+    auto subs = std::move(lSubNames);
+    auto shadows = std::move(ShadowSubList);
+    ReferenceUse lifetime(this, this, nullptr, endpoints);
+    LabelReferenceWrite labels;
+    for (std::size_t i = 0; i < subs.size(); ++i) {
+        labels.add(values[i], subs[i]);
+        if (shadows.size() == subs.size()) {
+            labels.add(values[i], shadows[i]);
+        }
+    }
+    labels.reserve();
     aboutToSetValue();
 
     // maintain backlinks.
@@ -3061,18 +3183,21 @@ void PropertyLinkSubList::setValues(std::vector<DocumentObject*>&& lValue,
 
             // maintain backlinks. lValue can contain items multiple times, but we trust the
             // document object to ensure that the backlink is only added once
-            for (auto* obj : lValue) {
+            for (auto* obj : values) {
                 if (obj) {
                     obj->_addBackLink(parent);
                     obj->_addBackLinkProp(getName(), parent);
+                    if (singleBacklink) {
+                        break;
+                    }
                 }
             }
         }
     }
-    _lValueList = std::move(lValue);
-    _lSubList = std::move(lSubNames);
-    if (ShadowSubList.size() == _lSubList.size()) {
-        _ShadowSubList = std::move(ShadowSubList);
+    _lValueList = std::move(values);
+    _lSubList = std::move(subs);
+    if (shadows.size() == _lSubList.size()) {
+        _ShadowSubList = std::move(shadows);
         onContainerRestored();  // re-register element references
     }
     else {
@@ -3082,114 +3207,58 @@ void PropertyLinkSubList::setValues(std::vector<DocumentObject*>&& lValue,
     hasSetValue();
 }
 
-void PropertyLinkSubList::setValue(DocumentObject* lValue, const std::vector<std::string>& SubList)
+void PropertyLinkSubList::setValue(DocumentObject* value, const std::vector<std::string>& names)
 {
-    auto parent = dynamic_cast<App::DocumentObject*>(getContainer());
-    verifyObject(lValue, parent);
-    aboutToSetValue();
-
-    // maintain backlinks.
-    if (parent) {
-        // before accessing internals make sure the object is not about to be destroyed
-        // otherwise the backlink contains dangling pointers
-        if (!parent->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-            //_lValueList can contain items multiple times, but we trust the document
-            // object to ensure that this works
-            for (auto* obj : _lValueList) {
-                if (obj) {
-                    obj->_removeBackLink(parent);
-                    obj->_removeBackLinkProp(getName(), parent);
-                }
-            }
-
-            // maintain backlinks. lValue can contain items multiple times, but we trust the
-            // document object to ensure that the backlink is only added once
-            if (lValue) {
-                lValue->_addBackLink(parent);
-                lValue->_addBackLinkProp(getName(), parent);
-            }
-        }
+    auto subs = names;
+    if (subs.empty() && value) {
+        subs.emplace_back();
     }
-    std::size_t size = SubList.size();
-    this->_lValueList.clear();
-    this->_lSubList.clear();
-    if (size == 0) {
-        if (lValue) {
-            this->_lValueList.push_back(lValue);
-            this->_lSubList.emplace_back();
-        }
-    }
-    else {
-        this->_lSubList = SubList;
-        this->_lValueList.insert(this->_lValueList.begin(), size, lValue);
-    }
-    updateElementReference(nullptr);
-    checkLabelReferences(_lSubList);
-    hasSetValue();
+    std::vector<DocumentObject*> values(subs.size(), value);
+    setValues(std::move(values), std::move(subs), {}, true);
 }
 
-void PropertyLinkSubList::addValue(App::DocumentObject* obj,
-                                   const std::vector<std::string>& subs,
-                                   bool reset)
+void PropertyLinkSubList::addValue(DocumentObject* obj, const std::vector<std::string>& names, bool reset)
 {
-    auto parent = freecad_cast<App::DocumentObject*>(getContainer());
+    const auto proposed = names;
+    auto* parent = freecad_cast<DocumentObject*>(getContainer());
     verifyObject(obj, parent);
+    ReferenceUse lifetime(this, this, obj);
+    LabelReferenceWrite labels(obj, proposed);
     aboutToSetValue();
 
-    // maintain backlinks.
-    if (parent) {
-        // before accessing internals make sure the object is not about to be destroyed
-        // otherwise the backlink contains dangling pointers
-        if (!parent->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-            //_lValueList can contain items multiple times, but we trust the document
-            // object to ensure that this works
+    // Append to the current list, including any edits made by the observer.
+    std::vector<DocumentObject*> values;
+    std::vector<std::string> subs;
+    for (std::size_t i = 0; i < _lValueList.size(); ++i) {
+        if (!reset || _lValueList[i] != obj) {
+            values.push_back(_lValueList[i]);
+            subs.push_back(_lSubList[i]);
+        }
+    }
+    if (obj) {
+        if (proposed.empty()) {
+            values.push_back(obj);
+            subs.emplace_back();
+        }
+        else {
+            values.insert(values.end(), proposed.size(), obj);
+            subs.insert(subs.end(), proposed.begin(), proposed.end());
+        }
+        if (parent && !parent->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
             if (reset) {
                 for (auto* value : _lValueList) {
-                    if (value && value == obj) {
-                        value->_removeBackLink(parent);
-                        value->_removeBackLinkProp(getName(), parent);
+                    if (value == obj) {
+                        obj->_removeBackLink(parent);
+                        obj->_removeBackLinkProp(getName(), parent);
                     }
                 }
             }
-
-            // maintain backlinks. lValue can contain items multiple times, but we trust the
-            // document object to ensure that the backlink is only added once
-            if (obj) {
-                obj->_addBackLink(parent);
-                obj->_addBackLinkProp(getName(), parent);
-            }
+            obj->_addBackLink(parent);
+            obj->_addBackLinkProp(getName(), parent);
         }
     }
-
-    std::vector<DocumentObject*> valueList;
-    std::vector<std::string> subList;
-
-    if (reset) {
-        for (std::size_t i = 0; i < _lValueList.size(); i++) {
-            if (_lValueList[i] != obj) {
-                valueList.push_back(_lValueList[i]);
-                subList.push_back(_lSubList[i]);
-            }
-        }
-    }
-    else {
-        valueList = _lValueList;
-        subList = _lSubList;
-    }
-
-    std::size_t size = subs.size();
-    if (size == 0) {
-        if (obj) {
-            valueList.push_back(obj);
-            subList.emplace_back();
-        }
-    }
-    else if (obj) {
-        subList.insert(subList.end(), subs.begin(), subs.end());
-        valueList.insert(valueList.end(), size, obj);
-    }
-    _lValueList = valueList;
-    _lSubList = subList;
+    _lValueList = std::move(values);
+    _lSubList = std::move(subs);
     updateElementReference(nullptr);
     checkLabelReferences(_lSubList);
     hasSetValue();
@@ -3434,6 +3503,7 @@ void PropertyLinkSubList::afterRestore()
     for (size_t i = 0; i < _lSubList.size(); ++i) {
         restoreLabelReference(_lValueList[i], _lSubList[i], &_ShadowSubList[i]);
     }
+    checkLabelReferences(_lSubList);
 }
 
 void PropertyLinkSubList::onContainerRestored()
@@ -3446,51 +3516,7 @@ void PropertyLinkSubList::onContainerRestored()
 
 void PropertyLinkSubList::updateElementReference(DocumentObject* feature, bool reverse, bool notify)
 {
-    if (!feature) {
-        _ShadowSubList.clear();
-        unregisterElementReference();
-    }
-    _ShadowSubList.resize(_lSubList.size());
-    auto owner = freecad_cast<DocumentObject*>(getContainer());
-    if (owner && owner->isRestoring()) {
-        return;
-    }
-    int i = 0;
-    bool touched = false;
-    for (auto& sub : _lSubList) {
-        auto obj = _lValueList[i];
-        if (_updateElementReference(feature,
-                                    obj,
-                                    sub,
-                                    _ShadowSubList[i++],
-                                    reverse,
-                                    notify && !touched)) {
-            touched = true;
-        }
-    }
-    if (!touched) {
-        return;
-    }
-
-    std::vector<int> mapped;
-    mapped.reserve(_mapped.size());
-    for (int idx : _mapped) {
-        if (idx < (int)_lSubList.size()) {
-            if (!_ShadowSubList[idx].newName.empty()) {
-                _lSubList[idx] = _ShadowSubList[idx].newName;
-            }
-            else {
-                mapped.push_back(idx);
-            }
-        }
-    }
-    _mapped.swap(mapped);
-    if (owner && feature) {
-        owner->onUpdateElementReference(this);
-    }
-    if (notify) {
-        hasSetValue();
-    }
+    remapElementReferences(feature, reverse, notify, _lValueList, _lSubList, _ShadowSubList, _mapped);
 }
 
 bool PropertyLinkSubList::referenceChanged() const
@@ -4022,6 +4048,26 @@ public:
     App::Document* pcDoc {nullptr};
     std::set<PropertyXLink*> links;
 
+    using RegisteredLink = std::pair<PropertyXLink*, std::int64_t>;
+
+    bool includes(const RegisteredLink& link) const
+    {
+        const auto [property, id] = link;
+        std::lock_guard lock(xlinkRegistryMutex);
+        return links.contains(property) && property->getID() == id;
+    }
+
+    std::vector<RegisteredLink> snapshotRegisteredLinks() const
+    {
+        std::lock_guard lock(xlinkRegistryMutex);
+        std::vector<RegisteredLink> snapshot;
+        snapshot.reserve(links.size());
+        for (auto* property : links) {
+            snapshot.emplace_back(property, property->getID());
+        }
+        return snapshot;
+    }
+
     static std::string getDocPath(const char* filename,
                                   App::Document* pDoc,
                                   bool relative,
@@ -4070,11 +4116,16 @@ public:
         return std::string(path.toUtf8().constData());
     }
 
-    static DocInfoPtr
-    get(const char* filename, App::Document* pDoc, PropertyXLink* l, const char* objName)
+    static DocInfoPtr get(
+        const char* filename,
+        App::Document* pDoc,
+        PropertyXLink* l,
+        const char* objName,
+        std::string* proposedPath = nullptr
+    )
     {
         QString path;
-        l->filePath = getDocPath(filename, pDoc, true, &path);
+        (proposedPath ? *proposedPath : l->filePath) = getDocPath(filename, pDoc, true, &path);
 
         FC_LOG("finding doc " << filename);
 
@@ -4220,13 +4271,14 @@ public:
             pcDoc = doc;
         }
         FC_LOG("attaching " << doc->getName() << ", " << doc->getFileName());
-        std::map<App::PropertyLinkBase*, std::vector<App::PropertyXLink*>> parentLinks;
-        for (auto link : snapshotLinks()) {
-            if (link->_pcLink) {
+        std::map<PropertyLinkBase*, std::vector<RegisteredLink>> parentLinks;
+        for (const auto& entry : snapshotRegisteredLinks()) {
+            auto* link = entry.first;
+            if (!includes(entry) || link->_pcLink) {
                 continue;
             }
             if (link->parentProp) {
-                parentLinks[link->parentProp].push_back(link);
+                parentLinks[link->parentProp].push_back(entry);
                 continue;
             }
             auto obj = doc->getObject(link->objectName.c_str());
@@ -4246,9 +4298,28 @@ public:
             }
         }
         for (auto& v : parentLinks) {
+            std::erase_if(v.second, [&](const auto& link) { return !includes(link); });
+            if (v.second.empty()) {
+                continue;
+            }
+            std::vector<DocumentObject*> endpoints;
+            LabelReferenceWrite labels;
+            for (const auto& [link, id] : v.second) {
+                auto* head = doc->getObject(link->objectName.c_str());
+                endpoints.push_back(head);
+                labels.add(head, link->_SubList);
+            }
+            labels.reserve();
+            ReferenceUse traversal(nullptr, v.first, nullptr, endpoints);
             v.first->setFlag(PropertyLinkBase::LinkRestoring);
+            Base::ScopeGuard restoreFlag([&] {
+                v.first->setFlag(PropertyLinkBase::LinkRestoring, false);
+            });
             v.first->aboutToSetValue();
-            for (auto link : v.second) {
+            for (const auto& [link, id] : v.second) {
+                if (link->_pcLink) {
+                    continue;
+                }
                 auto obj = doc->getObject(link->objectName.c_str());
                 if (obj) {
                     link->restoreLink(obj);
@@ -4265,8 +4336,9 @@ public:
                                        << doc->getName() << "'");
                 }
             }
+            // Dependency rebuilds may replace children after traversal.
+            traversal.finishTraversal();
             v.first->hasSetValue();
-            v.first->setFlag(PropertyLinkBase::LinkRestoring, false);
         }
     }
 
@@ -4410,28 +4482,45 @@ public:
         if (pcDoc != &doc) {
             return;
         }
-        std::map<App::PropertyLinkBase*, std::vector<App::PropertyXLink*>> parentLinks;
-        for (auto link : snapshotLinks()) {
+        std::map<PropertyLinkBase*, std::vector<RegisteredLink>> parentLinks;
+        for (const auto& entry : snapshotRegisteredLinks()) {
+            auto* link = entry.first;
             link->setFlag(PropertyLinkBase::LinkDetached);
             if (link->parentProp) {
-                parentLinks[link->parentProp].push_back(link);
+                parentLinks[link->parentProp].push_back(entry);
             }
             else {
-                parentLinks[nullptr].push_back(link);
+                parentLinks[nullptr].push_back(entry);
             }
         }
         for (auto& v : parentLinks) {
-            if (v.first) {
-                v.first->setFlag(PropertyLinkBase::LinkDetached);
-                v.first->aboutToSetValue();
+            if (!v.first) {
+                for (const auto& link : v.second) {
+                    if (includes(link)) {
+                        link.first->detach();
+                    }
+                }
+                continue;
             }
-            for (auto l : v.second) {
-                l->detach();
+            std::erase_if(v.second, [&](const auto& link) { return !includes(link); });
+            if (v.second.empty()) {
+                continue;
             }
-            if (v.first) {
-                v.first->hasSetValue();
+            std::vector<DocumentObject*> endpoints;
+            for (const auto& [link, id] : v.second) {
+                endpoints.push_back(link->_pcLink);
+            }
+            ReferenceUse traversal(nullptr, v.first, nullptr, endpoints);
+            v.first->setFlag(PropertyLinkBase::LinkDetached);
+            Base::ScopeGuard restoreFlag([&] {
                 v.first->setFlag(PropertyLinkBase::LinkDetached, false);
+            });
+            v.first->aboutToSetValue();
+            for (const auto& [link, id] : v.second) {
+                link->detach();
             }
+            traversal.finishTraversal();
+            v.first->hasSetValue();
         }
         std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
         pcDoc = nullptr;
@@ -4542,9 +4631,13 @@ void PropertyXLink::unlink()
 
 void PropertyXLink::detach()
 {
-    ReferenceUse::ensureValueCanChange(this);
     if (docInfo && _pcLink) {
+        auto* head = _pcLink;
+        ReferenceUse lifetime(this, referenceRoot(this), head);
         aboutToSetValue();
+        if (_pcLink != head) {
+            return;
+        }
         resetLinkNoNotify();
         updateElementReference(nullptr);
         hasSetValue();
@@ -4553,12 +4646,7 @@ void PropertyXLink::detach()
 
 void PropertyXLink::aboutToSetValue()
 {
-    ReferenceUse::ensureValueCanChange(this);
-    if (auto* use = ReferenceUse::forChild(*this)) {
-        Base::FlagToggler<bool> notifying(use->notifying);
-        parentProp->aboutToSetChildValue(*this);
-    }
-    else if (parentProp) {
+    if (parentProp) {
         parentProp->aboutToSetChildValue(*this);
     }
     else {
@@ -4587,20 +4675,27 @@ void PropertyXLink::setSubName(const char* subname)
 
 void PropertyXLink::setSubValues(std::vector<std::string>&& subs, std::vector<ShadowSub>&& shadows)
 {
-    XLinkLabelWrite labelWrite(_pcLink, subs);
+    auto proposedSubs = std::move(subs);
+    auto proposedShadows = std::move(shadows);
+    auto* head = _pcLink;
+    ReferenceUse lifetime(this, referenceRoot(this), head);
+    LabelReferenceWrite labels(head, proposedSubs, proposedShadows);
     aboutToSetValue();
-    setSubValuesNoNotify(std::move(subs), std::move(shadows));
+    if (_pcLink != head) {
+        return;
+    }
+    setSubValuesNoNotify(std::move(proposedSubs), std::move(proposedShadows));
     hasSetValue();
 }
 
 void PropertyXLink::setSubValuesNoNotify(std::vector<std::string>&& subs,
                                          std::vector<ShadowSub>&& shadows)
 {
-    ReferenceUse::ensureValueCanChange(this);
     _SubList = std::move(subs);
     _ShadowSubList.clear();
     if (shadows.size() == _SubList.size()) {
         _ShadowSubList = std::move(shadows);
+        unregisterElementReference();
         onContainerRestored();  // re-register element references
     }
     else {
@@ -4625,7 +4720,6 @@ void PropertyXLink::setValue(App::DocumentObject* lValue, const char* subname)
 
 void PropertyXLink::restoreLink(App::DocumentObject* lValue)
 {
-    ReferenceUse::ensureValueCanChange(this);
     assert(!_pcLink && lValue && docInfo);
 
     auto owner = freecad_cast<DocumentObject*>(getContainer());
@@ -4633,10 +4727,24 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
         throw Base::RuntimeError("invalid container");
     }
 
-    bool touched = owner->isTouched();
+    const auto original = std::make_tuple(docInfo, objectName, _SubList, _ShadowSubList);
+    const auto live = std::tie(docInfo, objectName, _SubList, _ShadowSubList);
+    ReferenceUse lifetime(this, referenceRoot(this), lValue);
+    LabelReferenceWrite labels(lValue, std::get<2>(original), std::get<3>(original));
+    const bool touched = owner->isTouched();
+    const bool detached = testFlag(LinkDetached);
     setFlag(LinkDetached, false);
     setFlag(LinkRestoring);
+    Base::ScopeGuard restoreFlags([&] {
+        setFlag(LinkRestoring, false);
+        if (!_pcLink && live == original) {
+            setFlag(LinkDetached, detached);
+        }
+    });
     aboutToSetValue();
+    if (_pcLink || live != original) {
+        return;
+    }
 
     if (!owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
         lValue->_addBackLink(owner);
@@ -4645,8 +4753,8 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
 
     _pcLink = lValue;
     updateElementReference(nullptr);
+    checkLabelReferences(_SubList);
     hasSetValue();
-    setFlag(LinkRestoring, false);
 
     if (!touched && owner->isTouched() && docInfo && docInfo->pcDoc
         && stamp == docInfo->pcDoc->LastModifiedDate.getValue()) {
@@ -4675,7 +4783,18 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
         throw Base::ValueError("self linking");
     }
 
-    XLinkLabelWrite labelWrite(lValue, subs);
+    if (lValue && lValue->getDocument() != owner->getDocument()
+        && (!docInfo || lValue->getDocument() != docInfo->pcDoc)) {
+        const auto* filename = lValue->getDocument()->getFileName();
+        if (Base::Tools::isNullOrEmpty(filename)) {
+            throw Base::RuntimeError("Linked document not saved");
+        }
+        DocInfo::getDocPath(filename, owner->getDocument(), true);
+    }
+    auto proposedSubs = std::move(subs);
+    auto proposedShadows = std::move(shadows);
+    ReferenceUse lifetime(this, referenceRoot(this), lValue);
+    LabelReferenceWrite labels(lValue, proposedSubs, proposedShadows);
     aboutToSetValue();
 
     DocInfoPtr info;
@@ -4723,7 +4842,7 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
         stamp = docInfo->pcDoc->LastModifiedDate.getValue();
     }
     objectName = name;
-    setSubValuesNoNotify(std::move(subs), std::move(shadows));
+    setSubValuesNoNotify(std::move(proposedSubs), std::move(proposedShadows));
     hasSetValue();
 }
 
@@ -4732,7 +4851,6 @@ void PropertyXLink::setValue(std::string&& filename,
                              std::vector<std::string>&& subs,
                              std::vector<ShadowSub>&& shadows)
 {
-    ReferenceUse::ensureValueCanChange(this);
     if (name.empty()) {
         setValue(nullptr, std::move(subs), std::move(shadows));
         return;
@@ -4742,26 +4860,38 @@ void PropertyXLink::setValue(std::string&& filename,
         throw Base::RuntimeError("invalid container");
     }
 
-    XLinkLabelWrite labelWrite(nullptr, subs);
+    auto path = std::move(filename);
+    auto proposedName = std::move(name);
+    auto proposedSubs = std::move(subs);
+    auto proposedShadows = std::move(shadows);
+    ReferenceUse lifetime(this, referenceRoot(this));
+    LabelReferenceWrite labels(nullptr, proposedSubs, proposedShadows);
     DocumentObject* pObject = nullptr;
     DocInfoPtr info;
-    if (!filename.empty()) {
-        owner->getDocument()->signalLinkXsetValue(filename);
-        info = DocInfo::get(filename.c_str(), owner->getDocument(), this, name.c_str());
+    std::string relativePath;
+    Base::ScopeGuard discardUnpublishedLink([&] {
+        if (info && info != docInfo) {
+            info->remove(this);
+        }
+    });
+    if (!path.empty()) {
+        DocInfo::getDocPath(path.c_str(), owner->getDocument(), true);
+        owner->getDocument()->signalLinkXsetValue(path);
+        info = DocInfo::get(path.c_str(), owner->getDocument(), this, proposedName.c_str(), &relativePath);
         if (info->pcDoc) {
-            pObject = info->pcDoc->getObject(name.c_str());
+            pObject = info->pcDoc->getObject(proposedName.c_str());
         }
     }
     else {
-        pObject = owner->getDocument()->getObject(name.c_str());
+        pObject = owner->getDocument()->getObject(proposedName.c_str());
     }
 
     if (pObject) {
-        setValue(pObject, std::move(subs), std::move(shadows));
+        setValue(pObject, std::move(proposedSubs), std::move(proposedShadows));
         return;
     }
-    setFlag(LinkDetached, false);
     aboutToSetValue();
+    setFlag(LinkDetached, false);
 
     if (_pcLink && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
         _pcLink->_removeBackLink(owner);
@@ -4773,14 +4903,12 @@ void PropertyXLink::setValue(std::string&& filename,
         unlink();
         docInfo = info;
     }
-    if (!docInfo) {
-        filePath.clear();
-    }
+    filePath = std::move(relativePath);
     if (docInfo && docInfo->pcDoc) {
         stamp = docInfo->pcDoc->LastModifiedDate.getValue();
     }
-    objectName = std::move(name);
-    setSubValuesNoNotify(std::move(subs), std::move(shadows));
+    objectName = std::move(proposedName);
+    setSubValuesNoNotify(std::move(proposedSubs), std::move(proposedShadows));
     hasSetValue();
 }
 
@@ -4822,7 +4950,11 @@ void PropertyXLink::breakLink(App::DocumentObject* obj, bool clear)
 
     // Preserve objectName (and DocInfo/filePath) so Manage Exclusions / restore UIs can still
     // show same-document deleted endpoints and cross-doc detached identity.
+    ReferenceUse lifetime(this, referenceRoot(this), obj);
     aboutToSetValue();
+    if (_pcLink != obj) {
+        return;
+    }
     if (objectName.empty() && obj && obj->isAttachedToDocument() && obj->getNameInDocument()) {
         objectName = obj->getNameInDocument();
     }
@@ -4834,7 +4966,6 @@ void PropertyXLink::breakLink(App::DocumentObject* obj, bool clear)
 
 bool PropertyXLink::upgrade(Base::XMLReader& reader, const char* typeName)
 {
-    ReferenceUse::ensureValueCanChange(this);
     if (typeName == App::PropertyLinkGlobal::getClassTypeId().getName()
         || typeName == App::PropertyLink::getClassTypeId().getName()
         || typeName == App::PropertyLinkChild::getClassTypeId().getName()) {
@@ -4899,7 +5030,6 @@ int PropertyXLink::checkRestore(std::string* msg) const
 
 void PropertyXLink::afterRestore()
 {
-    ReferenceUse::ensureValueCanChange(this);
     assert(_SubList.size() == _ShadowSubList.size());
     if (!testFlag(LinkRestoreLabel) || !_pcLink || !_pcLink->isAttachedToDocument()) {
         return;
@@ -4909,11 +5039,11 @@ void PropertyXLink::afterRestore()
     for (size_t i = 0; i < _SubList.size(); ++i) {
         restoreLabelReference(_pcLink, _SubList[i], &_ShadowSubList[i]);
     }
+    checkLabelReferences(_SubList);
 }
 
 void PropertyXLink::onContainerRestored()
 {
-    ReferenceUse::ensureValueCanChange(this);
     if (!_pcLink || !_pcLink->isAttachedToDocument()) {
         return;
     }
@@ -4924,20 +5054,7 @@ void PropertyXLink::onContainerRestored()
 
 void PropertyXLink::updateElementReference(DocumentObject* feature, bool reverse, bool notify)
 {
-    ReferenceUse::ensureValueCanChange(this);
-    if (!updateLinkReference(this,
-                             feature,
-                             reverse,
-                             notify,
-                             _pcLink,
-                             _SubList,
-                             _mapped,
-                             _ShadowSubList)) {
-        return;
-    }
-    if (notify) {
-        hasSetValue();
-    }
+    remapElementReferences(feature, reverse, notify, _pcLink, _SubList, _ShadowSubList, _mapped);
 }
 
 bool PropertyXLink::referenceChanged() const
@@ -5066,12 +5183,27 @@ void PropertyXLink::Save(Base::Writer& writer) const
     }
 }
 
-void PropertyXLink::Restore(Base::XMLReader& reader)
+struct PropertyXLink::RestoredValue
 {
-    ReferenceUse::ensureValueCanChange(this);
-    // read my element
+    DocumentObject* head = nullptr;
+    std::string file;
+    std::string name;
+    std::string stamp;
+    std::vector<std::string> subs;
+    std::vector<ShadowSub> shadows;
+    std::vector<int> mapped;
+    bool allowPartial = false;
+    bool restoreLabel = false;
+};
+
+PropertyXLink::RestoredValue PropertyXLink::readRestoreValue(
+    Base::XMLReader& reader,
+    PropertyContainer* container
+)
+{
     reader.readElement("XLink");
-    std::string stampAttr, file;
+    RestoredValue value;
+    auto& [object, file, name, stampAttr, subs, shadows, mapped, allowPartial, restoreLabel] = value;
     if (reader.hasAttribute("stamp")) {
         stampAttr = reader.getAttribute<const char*>("stamp");
     }
@@ -5079,9 +5211,7 @@ void PropertyXLink::Restore(Base::XMLReader& reader)
         file = reader.getAttribute<const char*>("file");
     }
 
-    setFlag(LinkAllowPartial,
-            reader.hasAttribute("partial") && reader.getAttribute<bool>("partial"));
-    std::string name;
+    allowPartial = reader.hasAttribute("partial") && reader.getAttribute<bool>("partial");
     if (file.empty()) {
         name = reader.getName(reader.getAttribute<const char*>("name"));
     }
@@ -5089,9 +5219,8 @@ void PropertyXLink::Restore(Base::XMLReader& reader)
         name = reader.getAttribute<const char*>("name");
     }
 
-    DocumentObject* object = nullptr;
     if (!name.empty() && file.empty()) {
-        if (auto parent = freecad_cast<DocumentObject*>(getContainer())) {
+        if (auto parent = freecad_cast<DocumentObject*>(container)) {
             Document* document = parent->getDocument();
             object = document ? document->getObject(name.c_str()) : nullptr;
             if (!object && reader.isVerbose()) {
@@ -5102,10 +5231,6 @@ void PropertyXLink::Restore(Base::XMLReader& reader)
         }
     }
 
-    std::vector<std::string> subs;
-    std::vector<ShadowSub> shadows;
-    std::vector<int> mapped;
-    bool restoreLabel = false;
     if (reader.hasAttribute("sub")) {
         if (reader.hasAttribute(ATTR_MAPPED)) {
             mapped.push_back(0);
@@ -5151,6 +5276,18 @@ void PropertyXLink::Restore(Base::XMLReader& reader)
         }
         reader.readEndElement("XLink");
     }
+    return value;
+}
+
+void PropertyXLink::Restore(Base::XMLReader& reader)
+{
+    applyRestoreValue(readRestoreValue(reader, getContainer()));
+}
+
+void PropertyXLink::applyRestoreValue(RestoredValue&& value)
+{
+    auto& [object, file, name, stampAttr, subs, shadows, mapped, allowPartial, restoreLabel] = value;
+    setFlag(LinkAllowPartial, allowPartial);
     setFlag(LinkRestoreLabel, restoreLabel);
 
     if (name.empty()) {
@@ -5253,6 +5390,29 @@ Property* PropertyXLink::Copy() const
     return p.release();
 }
 
+DocumentObject* PropertyXLink::preparePasteValue(
+    const PropertyXLink& from,
+    PropertyXLink& copy,
+    PropertyContainer* container
+)
+{
+    // Match Paste's live/document-name and detached/path cases.
+    copy.docName = from.docName;
+    copy.filePath = from.filePath;
+    copy.objectName = from.objectName;
+    copy._SubList = from._SubList;
+    copy._ShadowSubList = from._ShadowSubList;
+    copy.setFlag(LinkAllowPartial, from.testFlag(LinkAllowPartial));
+    if (!copy.docName.empty()) {
+        auto* doc = GetApplication().getDocument(copy.docName.c_str());
+        return doc ? doc->getObject(copy.objectName.c_str()) : nullptr;
+    }
+    auto* document = documentFromPropertyContainer(container);
+    return document && copy.filePath.empty() && !copy.objectName.empty()
+        ? document->getObject(copy.objectName.c_str())
+        : nullptr;
+}
+
 void PropertyXLink::Paste(const Property& from)
 {
     if (!from.isDerivedFrom<PropertyXLink>()) {
@@ -5260,6 +5420,7 @@ void PropertyXLink::Paste(const Property& from)
     }
 
     const auto& other = static_cast<const PropertyXLink&>(from);
+    const bool allowPartial = other.testFlag(LinkAllowPartial);
     if (!other.docName.empty()) {
         auto doc = GetApplication().getDocument(other.docName.c_str());
         if (!doc) {
@@ -5281,7 +5442,7 @@ void PropertyXLink::Paste(const Property& from)
                  std::vector<std::string>(other._SubList),
                  std::vector<ShadowSub>(other._ShadowSubList));
     }
-    setFlag(LinkAllowPartial, other.testFlag(LinkAllowPartial));
+    setFlag(LinkAllowPartial, allowPartial);
 }
 
 bool PropertyXLink::supportXLink(const App::Property* prop)
@@ -5692,9 +5853,12 @@ void validateXLinkSubListEndpoint(PropertyXLinkSubList& property, DocumentObject
     if (value == owner) {
         throw Base::ValueError("self linking");
     }
-    if (value->getDocument() != owner->getDocument()
-        && Base::Tools::isNullOrEmpty(value->getDocument()->getFileName())) {
-        throw Base::RuntimeError("Linked document not saved");
+    if (value->getDocument() != owner->getDocument()) {
+        const auto* filename = value->getDocument()->getFileName();
+        if (Base::Tools::isNullOrEmpty(filename)) {
+            throw Base::RuntimeError("Linked document not saved");
+        }
+        DocInfo::getDocPath(filename, owner->getDocument(), true);
     }
 }
 
@@ -5775,27 +5939,33 @@ void PropertyXLinkSubList::setValues(
     std::map<App::DocumentObject*, std::vector<std::string>>&& values)
 {
     ReferenceUse::ensureChildrenCanChange(this);
-    for (auto& v : values) {
+    auto proposed = std::move(values);
+    std::vector<DocumentObject*> endpoints;
+    LabelReferenceWrite labels;
+    for (const auto& v : proposed) {
         if (!v.first) {
             FC_THROWM(Base::ValueError, "invalid document object");
         }
         validateXLinkSubListEndpoint(*this, v.first);
+        endpoints.push_back(v.first);
+        labels.add(v.first, v.second);
     }
-
+    labels.reserve();
+    ReferenceUse traversal(nullptr, this, nullptr, endpoints);
     atomic_change guard(*this);
 
     for (auto it = _Links.begin(), itNext = it; it != _Links.end(); it = itNext) {
         ++itNext;
-        auto iter = values.find(it->getValue());
-        if (iter == values.end()) {
+        auto iter = proposed.find(it->getValue());
+        if (iter == proposed.end()) {
             _Links.erase(it);
             continue;
         }
         it->setSubValues(std::move(iter->second));
-        values.erase(iter);
+        proposed.erase(iter);
     }
 
-    for (auto& v : values) {
+    for (auto& v : proposed) {
         _Links.emplace_back(testFlag(LinkAllowPartial), this);
         _Links.back().setValue(v.first, std::move(v.second));
     }
@@ -5819,16 +5989,19 @@ void PropertyXLinkSubList::addValue(App::DocumentObject* obj,
     }
     validateXLinkSubListEndpoint(*this, obj);
 
+    auto proposed = std::move(subs);
+    LabelReferenceWrite labels(obj, proposed);
+    ReferenceUse traversal(nullptr, this, obj);
     atomic_change guard(*this);
     for (auto& l : _Links) {
         if (l.getValue() == obj) {
             auto s = l.getSubValues();
             if (s.empty() || reset) {
-                l.setSubValues(std::move(subs));
+                l.setSubValues(std::move(proposed));
             }
             else {
-                s.reserve(s.size() + subs.size());
-                std::move(subs.begin(), subs.end(), std::back_inserter(s));
+                s.reserve(s.size() + proposed.size());
+                std::move(proposed.begin(), proposed.end(), std::back_inserter(s));
                 l.setSubValues(std::move(s));
             }
             guard.tryInvoke();
@@ -5836,13 +6009,15 @@ void PropertyXLinkSubList::addValue(App::DocumentObject* obj,
         }
     }
     _Links.emplace_back(testFlag(LinkAllowPartial), this);
-    _Links.back().setValue(obj, std::move(subs));
+    _Links.back().setValue(obj, std::move(proposed));
     guard.tryInvoke();
 }
 
 void PropertyXLinkSubList::append(DocumentObject* obj)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     validateXLinkSubListEndpoint(*this, obj);
+    ReferenceUse traversal(nullptr, this, obj);
     atomic_change guard(*this);
     auto appended = _Links.end();
     try {
@@ -5862,8 +6037,11 @@ void PropertyXLinkSubList::append(DocumentObject* obj)
 
 void PropertyXLinkSubList::appendPair(DocumentObject* first, DocumentObject* second)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
     validateXLinkSubListEndpoint(*this, first);
     validateXLinkSubListEndpoint(*this, second);
+    DocumentObject* endpoints[] = {second};
+    ReferenceUse traversal(nullptr, this, first, endpoints);
     atomic_change guard(*this);
     auto firstAppended = _Links.end();
     try {
@@ -5886,9 +6064,24 @@ void PropertyXLinkSubList::appendPair(DocumentObject* first, DocumentObject* sec
 
 void PropertyXLinkSubList::addLink(const PropertyXLinkSub& link)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
+    PropertyXLinkSub proposed;
+    auto* head = PropertyXLink::preparePasteValue(link, proposed, getContainer());
+    if (head) {
+        validateXLinkSubListEndpoint(*this, head);
+    }
+    LabelReferenceWrite labels(head, proposed.getSubValues(), proposed.getShadowSubs());
+    ReferenceUse traversal(nullptr, this, head);
     atomic_change guard(*this);
     _Links.emplace_back(testFlag(LinkAllowPartial), this);
-    _Links.back().Paste(link);
+    try {
+        _Links.back().Paste(proposed);
+    }
+    catch (...) {
+        _Links.pop_back();
+        guard.cancel();
+        throw;
+    }
     guard.tryInvoke();
 }
 
@@ -5901,6 +6094,7 @@ void PropertyXLinkSubList::removeIndices(int start, int count)
     if (count == 0) {
         return;
     }
+    ReferenceUse traversal(nullptr, this);
     atomic_change guard(*this);
     auto it = _Links.begin();
     std::advance(it, start);
@@ -5922,12 +6116,14 @@ void PropertyXLinkSubList::setValue(DocumentObject* lValue, const std::vector<st
 void PropertyXLinkSubList::setValues(const std::vector<DocumentObject*>& values)
 {
     ReferenceUse::ensureChildrenCanChange(this);
-    for (auto* value : values) {
+    const auto proposed = values;
+    for (auto* value : proposed) {
         validateXLinkSubListEndpoint(*this, value);
     }
+    ReferenceUse traversal(nullptr, this, nullptr, proposed);
     atomic_change guard(*this);
     _Links.clear();
-    for (auto obj : values) {
+    for (auto obj : proposed) {
         _Links.emplace_back(testFlag(LinkAllowPartial), this);
         _Links.back().setValue(obj);
     }
@@ -5949,6 +6145,7 @@ void PropertyXLinkSubList::set1Value(int idx,
             addValue(value, SubList);
             return;
         }
+        ReferenceUse traversal(nullptr, this, value);
         atomic_change guard(*this);
         auto appended = _Links.end();
         try {
@@ -6014,6 +6211,7 @@ DocumentObject* PropertyXLinkSubList::getValue() const
 int PropertyXLinkSubList::removeValue(App::DocumentObject* lValue)
 {
     ReferenceUse::ensureChildrenCanChange(this);
+    ReferenceUse traversal(nullptr, this, lValue);
     atomic_change guard(*this, false);
     int ret = 0;
     for (auto it = _Links.begin(); it != _Links.end();) {
@@ -6092,6 +6290,7 @@ void PropertyXLinkSubList::setPyObject(PyObject* value)
 void PropertyXLinkSubList::afterRestore()
 {
     ReferenceUse::ensureChildrenCanChange(this);
+    ReferenceUse traversal(nullptr, this);
     for (auto& l : _Links) {
         l.afterRestore();
     }
@@ -6100,6 +6299,7 @@ void PropertyXLinkSubList::afterRestore()
 void PropertyXLinkSubList::onContainerRestored()
 {
     ReferenceUse::ensureChildrenCanChange(this);
+    ReferenceUse traversal(nullptr, this);
     for (auto& l : _Links) {
         l.onContainerRestored();
     }
@@ -6110,6 +6310,7 @@ void PropertyXLinkSubList::updateElementReference(DocumentObject* feature,
                                                   bool notify)
 {
     ReferenceUse::ensureChildrenCanChange(this);
+    ReferenceUse traversal(nullptr, this, feature);
     for (auto& l : _Links) {
         l.updateElementReference(feature, reverse, notify);
     }
@@ -6144,16 +6345,34 @@ void PropertyXLinkSubList::Restore(Base::XMLReader& reader)
 {
     ReferenceUse::ensureChildrenCanChange(this);
     reader.readElement("XLinkSubList");
-    setFlag(LinkAllowPartial,
-            reader.hasAttribute("partial") && reader.getAttribute<bool>("partial"));
-    int count = reader.getAttribute<long>("count");
-    atomic_change guard(*this, false);
-    _Links.clear();
+    const bool partial = reader.hasAttribute("partial") && reader.getAttribute<bool>("partial");
+    const int count = reader.getAttribute<long>("count");
+    std::vector<PropertyXLink::RestoredValue> values;
+    std::vector<DocumentObject*> endpoints;
+    LabelReferenceWrite labels;
     for (int i = 0; i < count; ++i) {
-        _Links.emplace_back(false, this);
-        _Links.back().Restore(reader);
+        auto& value = values.emplace_back(PropertyXLink::readRestoreValue(reader, getContainer()));
+        endpoints.push_back(value.head);
+        labels.add(value.head, value.subs);
+        labels.add(value.head, value.shadows);
     }
     reader.readEndElement("XLinkSubList");
+    labels.reserve();
+    ReferenceUse traversal(nullptr, this, nullptr, endpoints);
+    atomic_change guard(*this);
+    std::list<PropertyXLinkSub> replacement;
+    try {
+        for (auto& value : values) {
+            replacement.emplace_back(false, this).applyRestoreValue(std::move(value));
+        }
+    }
+    catch (...) {
+        guard.cancel();
+        throw;
+    }
+    _Links.swap(replacement);
+    replacement.clear();
+    setFlag(LinkAllowPartial, partial);
     guard.tryInvoke();
 }
 
@@ -6307,13 +6526,35 @@ void PropertyXLinkSubList::Paste(const Property& from)
         throw Base::TypeError("Incompatible property to paste to");
     }
 
-    aboutToSetValue();
-    _Links.clear();
-    for (auto& l : static_cast<const PropertyXLinkSubList&>(from)._Links) {
-        _Links.emplace_back(testFlag(LinkAllowPartial), this);
-        _Links.back().Paste(l);
+    std::list<PropertyXLinkSub> proposed;
+    std::vector<DocumentObject*> endpoints;
+    LabelReferenceWrite labels;
+    for (const auto& link : static_cast<const PropertyXLinkSubList&>(from)._Links) {
+        auto& copy = proposed.emplace_back();
+        auto* head = PropertyXLink::preparePasteValue(link, copy, getContainer());
+        if (head) {
+            validateXLinkSubListEndpoint(*this, head);
+        }
+        endpoints.push_back(head);
+        labels.add(head, copy._SubList);
+        labels.add(head, copy._ShadowSubList);
     }
-    hasSetValue();
+    labels.reserve();
+    ReferenceUse traversal(nullptr, this, nullptr, endpoints);
+    atomic_change guard(*this);
+    std::list<PropertyXLinkSub> replacement;
+    try {
+        for (const auto& copy : proposed) {
+            replacement.emplace_back(testFlag(LinkAllowPartial), this).Paste(copy);
+        }
+    }
+    catch (...) {
+        guard.cancel();
+        throw;
+    }
+    _Links.swap(replacement);
+    replacement.clear();
+    guard.tryInvoke();
 }
 
 unsigned int PropertyXLinkSubList::getMemSize() const
@@ -6479,6 +6720,7 @@ void PropertyXLinkSubList::breakLink(App::DocumentObject* obj, bool clear)
         setValue(nullptr);
         return;
     }
+    ReferenceUse traversal(nullptr, this, obj);
     atomic_change guard(*this, false);
     for (auto& l : _Links) {
         if (l.getValue() == obj) {
@@ -6578,6 +6820,8 @@ bool PropertyXLinkSubList::upgrade(Base::XMLReader& reader, const char* typeName
 
 void PropertyXLinkSubList::setAllowPartial(bool enable)
 {
+    ReferenceUse::ensureChildrenCanChange(this);
+    ReferenceUse traversal(nullptr, this);
     setFlag(LinkAllowPartial, enable);
     for (auto& l : _Links) {
         l.setAllowPartial(enable);

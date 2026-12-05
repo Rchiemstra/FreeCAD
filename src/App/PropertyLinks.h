@@ -403,8 +403,22 @@ public:
                        App::DocumentObject* newObj,
                        const std::vector<std::string>& subs);
 
-    /// Keep affected documents admitted across a geometry change that needs the old shape.
-    static std::vector<std::shared_ptr<Document>> admitElementReferences(DocumentObject* feature);
+    /// Keep the reference bucket and its admissions through a geometry change.
+    class AppExport ElementReferenceChange
+    {
+    public:
+        explicit ElementReferenceChange(DocumentObject* feature = nullptr);
+        ~ElementReferenceChange();
+        ElementReferenceChange(const ElementReferenceChange&) = delete;
+        ElementReferenceChange& operator=(const ElementReferenceChange&) = delete;
+
+    private:
+        friend class PropertyLinkBase;
+        struct State;
+        static thread_local State* active;
+        static const State* find(const DocumentObject*) noexcept;
+        std::unique_ptr<State> state;
+    };
 
     /// Update all element references in all link properties of \a feature
     static void updateElementReferences(DocumentObject* feature, bool reverse = false);
@@ -443,14 +457,16 @@ public:
      * reference to query for the new style, i.e. mapped element reference when
      * update. If false, then the other way around.
      *
-     * @param[in] notify: if true, call aboutToSetValue() before change
+     * @param[out] registrations Stage registrations in this list if supplied.
      */
-    bool _updateElementReference(App::DocumentObject* feature,
-                                 App::DocumentObject* obj,
-                                 std::string& sub,
-                                 ShadowSub& shadow,
-                                 bool reverse,
-                                 bool notify = false);
+    bool _updateElementReference(
+        App::DocumentObject* feature,
+        App::DocumentObject* obj,
+        std::string& sub,
+        ShadowSub& shadow,
+        bool reverse,
+        std::vector<DocumentObject*>* registrations = nullptr
+    );
 
     /** Helper function to register geometry element reference
      *
@@ -697,6 +713,17 @@ public:
 
 protected:
     void hasSetValue() override;
+
+    template<class Heads>
+    void remapElementReferences(
+        DocumentObject* feature,
+        bool reverse,
+        bool notify,
+        const Heads& heads,
+        std::vector<std::string>& subs,
+        std::vector<ShadowSub>& shadows,
+        std::vector<int>& mapped
+    );
 
 protected:
     std::bitset<32> _Flags;
@@ -1272,6 +1299,12 @@ public:
 
 private:
     void verifyObject(App::DocumentObject*, App::DocumentObject*);
+    void setValues(
+        std::vector<DocumentObject*>&&,
+        std::vector<std::string>&&,
+        std::vector<ShadowSub>&&,
+        bool singleBacklink
+    );
 
 private:
     // FIXME: Do not make two independent lists because this will lead to some inconsistencies!
@@ -1467,6 +1500,16 @@ protected:
     void hasSetValue() override;
 
     friend class PropertyXLinkSubList;
+
+private:
+    struct RestoredValue;
+    static RestoredValue readRestoreValue(Base::XMLReader&, PropertyContainer*);
+    void applyRestoreValue(RestoredValue&&);
+    static DocumentObject* preparePasteValue(
+        const PropertyXLink&,
+        PropertyXLink& copy,
+        PropertyContainer*
+    );
 
 protected:
     DocInfoPtr docInfo;

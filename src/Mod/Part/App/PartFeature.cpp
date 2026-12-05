@@ -1536,6 +1536,11 @@ void Feature::onBeforeChange(const App::Property* prop)
     GeoFeature::onBeforeChange(prop);
 }
 
+App::PropertyLinkBase::ElementReferenceChange Feature::beforePlacementChange()
+{
+    return Shape.admitReferences();
+}
+
 void Feature::onChanged(const App::Property* prop)
 {
     // if the placement has changed apply the change to the point data as well

@@ -65,22 +65,20 @@ PropertyPartShape::PropertyPartShape() = default;
 
 PropertyPartShape::~PropertyPartShape() = default;
 
-static std::vector<std::shared_ptr<App::Document>> admitShapeReferences(
-    const PropertyPartShape& property
-)
+App::PropertyLinkBase::ElementReferenceChange PropertyPartShape::admitReferences() const
 {
-    auto* feature = freecad_cast<Part::Feature*>(property.getContainer());
+    auto* feature = freecad_cast<Part::Feature*>(getContainer());
     auto* document = feature ? feature->getDocument() : nullptr;
     if (!document || document->testStatus(App::Document::Restoring)
         || document->isPerformingTransaction()) {
-        return {};
+        feature = nullptr;
     }
-    return App::PropertyLinkBase::admitElementReferences(feature);
+    return App::PropertyLinkBase::ElementReferenceChange(feature);
 }
 
 void PropertyPartShape::setValue(const TopoShape& sh)
 {
-    const auto references = admitShapeReferences(*this);
+    const auto references = admitReferences();
     aboutToSetValue();
     _Shape = sh;
     auto obj = freecad_cast<App::DocumentObject*>(getContainer());
@@ -111,7 +109,7 @@ void PropertyPartShape::setValue(const TopoShape& sh)
 
 void PropertyPartShape::setValue(const TopoDS_Shape& sh, bool resetElementMap)
 {
-    const auto references = admitShapeReferences(*this);
+    const auto references = admitReferences();
     aboutToSetValue();
     auto obj = dynamic_cast<App::DocumentObject*>(getContainer());
     if (obj) {
@@ -188,7 +186,7 @@ Base::Matrix4D PropertyPartShape::getTransform() const
 
 void PropertyPartShape::transformGeometry(const Base::Matrix4D& rclTrf)
 {
-    const auto references = admitShapeReferences(*this);
+    const auto references = admitReferences();
     aboutToSetValue();
     _Shape.transformGeometry(rclTrf);
     hasSetValue();
@@ -575,7 +573,7 @@ void PropertyPartShape::Restore(Base::XMLReader& reader)
     }
 
     if (!shape.isNull() || !_Shape.isNull()) {
-        const auto references = admitShapeReferences(*this);
+        const auto references = admitReferences();
         aboutToSetValue();
         _Shape.setShape(shape.getShape(), false);
         hasSetValue();

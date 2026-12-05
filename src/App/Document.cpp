@@ -3526,7 +3526,7 @@ void Document::abortCompatibilityTransactionImpl() const
     }
 }
 
-void Document::_abortTransaction()
+void Document::_abortTransaction(int keepBooking)
 {
     ensureCollaborationTransactionControlAllowed();
     if (isPerformingTransaction() || d->committing) {
@@ -3535,7 +3535,7 @@ void Document::_abortTransaction()
         }
     }
 
-    d->bookedTransaction = 0;
+    d->bookedTransaction = keepBooking;
     bool aborted = false;
     if (d->activeUndoTransaction) {
         {
@@ -9751,6 +9751,65 @@ void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
     admitHistory(admitHistory, document);
 }
 
+struct PreparedLabelReferenceUpdates::NativeRedoScope::State
+{
+    PreparedLabelReferenceUpdates::State admissions;
+    std::map<Document*, bool> documents;
+    State* previous;
+};
+
+thread_local PreparedLabelReferenceUpdates::NativeRedoScope::State*
+    PreparedLabelReferenceUpdates::NativeRedoScope::active = nullptr;
+
+PreparedLabelReferenceUpdates::NativeRedoScope::NativeRedoScope(Document* source)
+{
+    if (source && !activeLabelReferenceUpdates) {
+        state.reset(new State {{*source, true, false, false, {}, {}, {}, {}}, {}, active});
+        admit(*source);
+        active = state.get();
+    }
+}
+
+PreparedLabelReferenceUpdates::NativeRedoScope::~NativeRedoScope()
+{
+    if (state) {
+        active = state->previous;
+    }
+}
+
+void PreparedLabelReferenceUpdates::NativeRedoScope::admit(Document& document)
+{
+    if (state && state->documents.try_emplace(&document, false).second
+        && (!document.mRedoTransactions.empty() || !document.d->collaborationParkedRedos.empty())) {
+        state->admissions.admitRedoHistory(document);
+    }
+}
+
+bool PreparedLabelReferenceUpdates::NativeRedoScope::defer(State* scope, Document& document) noexcept
+{
+    for (; scope; scope = scope->previous) {
+        if (const auto found = scope->documents.find(&document); found != scope->documents.end()) {
+            found->second = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+void PreparedLabelReferenceUpdates::NativeRedoScope::commit() noexcept
+{
+    if (!state) {
+        return;
+    }
+    for (const auto& [document, invalidated] : state->documents) {
+        if (invalidated && !defer(state->previous, *document)) {
+            clearRedos(*document);
+        }
+    }
+    active = state->previous;
+    state.reset();
+}
+
 void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
 {
     if (document.mRedoTransactions.empty() && document.d->collaborationParkedRedos.empty()) {
@@ -9765,7 +9824,7 @@ void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
         context->state->admitRedoHistory(document);
         clearRedos(document, &context->state->retiredRedos);
     }
-    else {
+    else if (!NativeRedoScope::defer(NativeRedoScope::active, document)) {
         State admission {document, true, false, false, {}, {}, {}, {}};
         admission.admitRedoHistory(document);
         clearRedos(document);
@@ -9813,6 +9872,15 @@ void PreparedLabelReferenceUpdates::activate(Document& source)
         if (!dependent->_openTransaction("Update object label references", transactionId, true)) {
             throw Base::RuntimeError("dependent refused label reference transaction");
         }
+    }
+}
+
+void PreparedLabelReferenceUpdates::discardProvisionalTransaction(Document& source, int booking)
+{
+    if (!activeLabelReferenceUpdates && booking && source.d->bookedTransaction == booking
+        && source.d->activeUndoTransaction && source.d->activeUndoTransaction->getID() == booking) {
+        // Unwind the provisional local transaction and restore the caller's booking.
+        source._abortTransaction(booking);
     }
 }
 

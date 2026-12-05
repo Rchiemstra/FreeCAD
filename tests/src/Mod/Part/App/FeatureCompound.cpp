@@ -171,9 +171,16 @@ TEST_F(FeatureCompoundTest, shapeChangeWithBusyExternalReferenceCanBeRetried)
         ASSERT_EQ(started.wait_for(5s), std::future_status::ready);
         operation();
     };
+    const auto oldPlacement = target->Placement.getValue();
+    const auto oldTransform = target->Shape.getTransform();
+    auto placement = oldPlacement;
+    placement.setPosition(oldPlacement.getPosition() + Base::Vector3d(3, 5, 7));
     withBusyDependent([&] {
         EXPECT_THROW(target->Shape.setValue(after), App::DocumentWouldBlock);
         EXPECT_TRUE(target->Shape.getShape().getShape().IsSame(before.getShape()));
+        EXPECT_THROW(target->Placement.setValue(placement), App::DocumentWouldBlock);
+        EXPECT_TRUE(target->Placement.getValue().isSame(oldPlacement));
+        EXPECT_EQ(target->Shape.getTransform(), oldTransform);
     });
 
     ASSERT_NO_THROW(target->Shape.setValue(after));
@@ -211,6 +218,55 @@ TEST_F(FeatureCompoundTest, shapeChangeWithBusyExternalReferenceCanBeRetried)
     EXPECT_TRUE(
         target->Shape.getShape().getSubTopoShape(restoredNames.front().c_str()).getShape().IsSame(originalFace)
     );
+
+    ASSERT_NO_THROW(target->Placement.setValue(placement));
+    EXPECT_TRUE(target->Placement.getValue().isSame(placement));
+    EXPECT_EQ(target->Shape.getTransform(), placement.toMatrix());
+}
+
+TEST_F(FeatureCompoundTest, StandaloneRemapKeepsReplacement)
+{
+    auto* target = _doc->addObject<Part::Feature>();
+    auto* holder = _doc->addObject<Part::Feature>();
+    _doc->recompute();
+    const auto first = _boxes[0]->Shape.getShape();
+    const auto second = _boxes[1]->Shape.getShape();
+    const auto before = Part::TopoShape().makeElementCompound({first, second});
+    const auto after = Part::TopoShape().makeElementCompound({second, first});
+    const auto checkReplacement = [&]<class Link>(const char* type, const char* name) {
+        SCOPED_TRACE(type);
+        target->Shape.setValue(before);
+        auto* link = static_cast<Link*>(holder->addDynamicProperty(type, name));
+        ASSERT_NE(link, nullptr);
+        link->setValue(target, std::vector<std::string> {"Face1"});
+        ASSERT_TRUE(App::PropertyLinkBase::getElementReferences(target).contains(link));
+
+        bool replaced = false;
+        const std::vector<std::string> replacement {"Face2", "Face3", "Face4", "Face5"};
+        fastsignals::scoped_connection beforeChange = holder->signalBeforeChange.connect(
+            [&](const App::DocumentObject&, const App::Property& property) {
+                if (&property == link && !std::exchange(replaced, true)) {
+                    link->setValue(target, replacement);
+                }
+            }
+        );
+        ASSERT_NO_THROW(target->Shape.setValue(after));
+        EXPECT_TRUE(replaced);
+        EXPECT_EQ(link->getSubValues(), replacement);
+        EXPECT_EQ(link->getSubValues(false), replacement);
+        const auto& shadows = link->getShadowSubs();
+        ASSERT_EQ(shadows.size(), replacement.size());
+        for (std::size_t i = 0; i < replacement.size(); ++i) {
+            ASSERT_FALSE(shadows[i].newName.empty());
+            const auto mapped = target->Shape.getShape().getSubTopoShape(shadows[i].newName.c_str());
+            const auto expected = after.getSubTopoShape(replacement[i].c_str());
+            EXPECT_TRUE(mapped.getShape().IsSame(expected.getShape()));
+        }
+    };
+    checkReplacement.template operator()<App::PropertyLinkSub>("App::PropertyLinkSub", "Sub");
+    checkReplacement.template operator()<App::PropertyLinkSubList>("App::PropertyLinkSubList", "SubList");
+    checkReplacement.template operator()<App::PropertyXLink>("App::PropertyXLink", "XLink");
+    checkReplacement.template operator()<App::PropertyXLinkSub>("App::PropertyXLinkSub", "XLinkSub");
 }
 
 TEST_F(FeatureCompoundTest, XLinkRemapProtectsActiveChild)

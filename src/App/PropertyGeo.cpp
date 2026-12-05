@@ -37,6 +37,7 @@
 
 #include "ComplexGeoData.h"
 #include "Document.h"
+#include "GeoFeature.h"
 #include "PropertyGeo.h"
 #include "Placement.h"
 #include "ObjectIdentifier.h"
@@ -559,8 +560,13 @@ PropertyPlacement::~PropertyPlacement() = default;
 
 void PropertyPlacement::setValue(const Base::Placement& pos)
 {
+    const auto proposed = pos;
+    auto* feature = freecad_cast<GeoFeature*>(getContainer());
+    const auto references = feature && this == &feature->Placement
+        ? feature->beforePlacementChange()
+        : PropertyLinkBase::ElementReferenceChange();
     aboutToSetValue();
-    _cPos = pos;
+    _cPos = proposed;
     hasSetValue();
 }
 
@@ -890,29 +896,43 @@ void PropertyPlacement::Restore(Base::XMLReader& reader)
 {
     // read my Element
     reader.readElement("PropertyPlacement");
-    // get the value of my Attribute
-    aboutToSetValue();
 
     if (reader.hasAttribute("A")) {
-        _cPos = Base::Placement(Vector3d(reader.getAttribute<double>("Px"),
-                                         reader.getAttribute<double>("Py"),
-                                         reader.getAttribute<double>("Pz")),
-                                Rotation(Vector3d(reader.getAttribute<double>("Ox"),
-                                                  reader.getAttribute<double>("Oy"),
-                                                  reader.getAttribute<double>("Oz")),
-                                         reader.getAttribute<double>("A")));
+        setValue(
+            Base::Placement(
+                Vector3d(
+                    reader.getAttribute<double>("Px"),
+                    reader.getAttribute<double>("Py"),
+                    reader.getAttribute<double>("Pz")
+                ),
+                Rotation(
+                    Vector3d(
+                        reader.getAttribute<double>("Ox"),
+                        reader.getAttribute<double>("Oy"),
+                        reader.getAttribute<double>("Oz")
+                    ),
+                    reader.getAttribute<double>("A")
+                )
+            )
+        );
     }
     else {
-        _cPos = Base::Placement(Vector3d(reader.getAttribute<double>("Px"),
-                                         reader.getAttribute<double>("Py"),
-                                         reader.getAttribute<double>("Pz")),
-                                Rotation(reader.getAttribute<double>("Q0"),
-                                         reader.getAttribute<double>("Q1"),
-                                         reader.getAttribute<double>("Q2"),
-                                         reader.getAttribute<double>("Q3")));
+        setValue(
+            Base::Placement(
+                Vector3d(
+                    reader.getAttribute<double>("Px"),
+                    reader.getAttribute<double>("Py"),
+                    reader.getAttribute<double>("Pz")
+                ),
+                Rotation(
+                    reader.getAttribute<double>("Q0"),
+                    reader.getAttribute<double>("Q1"),
+                    reader.getAttribute<double>("Q2"),
+                    reader.getAttribute<double>("Q3")
+                )
+            )
+        );
     }
-
-    hasSetValue();
 }
 
 
@@ -925,9 +945,7 @@ Property* PropertyPlacement::Copy() const
 
 void PropertyPlacement::Paste(const Property& from)
 {
-    aboutToSetValue();
-    _cPos = dynamic_cast<const PropertyPlacement&>(from)._cPos;
-    hasSetValue();
+    setValue(dynamic_cast<const PropertyPlacement&>(from)._cPos);
 }
 
 

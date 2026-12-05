@@ -1937,7 +1937,7 @@ protected:
      * This method is internally called by Application to abort the running
      * transaction.
      */
-    void _abortTransaction();
+    void _abortTransaction(int keepBooking = 0);
 
 private:
     void beginCollaborationAtomicPresentationAuditImpl(

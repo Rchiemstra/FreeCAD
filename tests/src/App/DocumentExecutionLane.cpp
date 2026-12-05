@@ -825,8 +825,17 @@ TEST_F(DocumentExecutionLaneTest, RelabelContendsWithNewExternalSubname)
 {
     auto* group = doc()->addObject<App::DocumentObjectGroup>("Group");
     auto* target = doc()->addObject<App::FeatureTest>("Target");
+    auto* local = doc()->addObject<App::FeatureTest>("Local");
     group->addObject(target);
+    local->LinkSub.setValue(group, {"$Target."});
     ASSERT_TRUE(doc()->saveAs(App::Application::getTempFileName().c_str()));
+    doc()->setTransactionMode(1);
+    ASSERT_NE(doc()->openTransaction("Make redo entry"), 0);
+    local->Integer.setValue(1);
+    doc()->commitTransaction();
+    ASSERT_TRUE(doc()->undo());
+    const auto redo = doc()->getTransactionID(false);
+    ASSERT_NE(redo, 0);
 
     auto& app = App::GetApplication();
     const auto name = app.getUniqueDocumentName("external-subname");
@@ -848,11 +857,113 @@ TEST_F(DocumentExecutionLaneTest, RelabelContendsWithNewExternalSubname)
         }
     );
     EXPECT_THROW(target->Label.setValue("Renamed"), App::DocumentWouldBlock);
-    beforeChange.disconnect();
+    EXPECT_EQ(target->Label.getStrValue(), "Target");
+    EXPECT_EQ(local->LinkSub.getSubValues(), (std::vector<std::string> {"$Target."}));
+    EXPECT_EQ(doc()->getBookedTransactionID(), 0);
+    EXPECT_FALSE(doc()->hasPendingTransaction());
+    EXPECT_EQ(doc()->getTransactionID(false), redo);
     EXPECT_EQ(group->getSubObject(link->getSubName()), target);
+
+    other->executionLane()->dispatchToOwner([&] { link->setSubValues({}); });
+    const auto callerBooking = doc()->openTransaction("Caller transaction");
+    ASSERT_NE(callerBooking, 0);
+    EXPECT_THROW(target->Label.setValue("Renamed"), App::DocumentWouldBlock);
+    EXPECT_EQ(doc()->getBookedTransactionID(), callerBooking);
+    EXPECT_FALSE(doc()->hasPendingTransaction());
+    EXPECT_EQ(doc()->getTransactionID(false), redo);
+    beforeChange.disconnect();
+    local->Integer.setValue(2);
+    doc()->commitTransaction();
+    EXPECT_EQ(doc()->getAvailableRedos(), 0);
+    const auto undos = doc()->getAvailableUndos();
+
     ASSERT_NO_THROW(target->Label.setValue("Renamed"));
     EXPECT_STREQ(link->getSubName(), "$Renamed.");
     EXPECT_EQ(group->getSubObject(link->getSubName()), target);
+    EXPECT_EQ(local->LinkSub.getSubValues(), (std::vector<std::string> {"$Renamed."}));
+    EXPECT_EQ(doc()->getAvailableUndos(), undos + 1);
+    ASSERT_TRUE(doc()->undo());
+    EXPECT_EQ(target->Label.getStrValue(), "Target");
+    EXPECT_EQ(local->LinkSub.getSubValues(), (std::vector<std::string> {"$Target."}));
+    EXPECT_EQ(local->Integer.getValue(), 2);
+}
+
+TEST_F(DocumentExecutionLaneTest, RelabelDuringSubnameWrite)
+{
+    auto* group = doc()->addObject<App::DocumentObjectGroup>("Group");
+    auto* target = doc()->addObject<App::FeatureTest>("Target");
+    group->addObject(target);
+    ASSERT_TRUE(doc()->saveAs(App::Application::getTempFileName().c_str()));
+
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("subname-write");
+    auto* other = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { closeDocumentAllowingLaneWait(name.c_str()); });
+    ASSERT_TRUE(other->saveAs(App::Application::getTempFileName().c_str()));
+    auto* owner = other->addObject<App::FeatureTest>("Owner");
+    auto* list = static_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "ExternalGroups")
+    );
+    ASSERT_NE(list, nullptr);
+    list->append(other->addObject<App::FeatureTest>("FirstChild"));
+    list->append(group);
+    auto* subList = static_cast<App::PropertyLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyLinkSubList", "SubList")
+    );
+    ASSERT_NE(subList, nullptr);
+    owner->LinkSub.setAllowExternal(true);
+    subList->setAllowExternal(true);
+
+    const auto checkWrite = [&](App::Property& property, const auto& write, const auto& read) {
+        SCOPED_TRACE(property.getName());
+        std::promise<void> entered;
+        auto started = entered.get_future();
+        std::promise<void> release;
+        auto released = release.get_future();
+        fastsignals::scoped_connection beforeChange = owner->signalBeforeChange.connect(
+            [&](const App::DocumentObject&, const App::Property& changed) {
+                if (&changed == &property) {
+                    entered.set_value();
+                    EXPECT_EQ(released.wait_for(5s), std::future_status::ready);
+                }
+            }
+        );
+        auto pending = other->executionLane()->postToOwner(write);
+        {
+            Base::ScopeGuard join([&] {
+                release.set_value();
+                pending.wait();
+            });
+            ASSERT_EQ(started.wait_for(5s), std::future_status::ready);
+            EXPECT_THROW(
+                doc()->executionLane()->dispatchToOwner([&] { target->Label.setValue("Renamed"); }),
+                App::DocumentWouldBlock
+            );
+        }
+        ASSERT_NO_THROW(pending.get());
+        beforeChange.disconnect();
+        ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+        const auto subs = other->executionLane()->dispatchToOwner(read);
+        EXPECT_EQ(subs, (std::vector<std::string> {"$Renamed."}));
+        if (!subs.empty()) {
+            EXPECT_EQ(group->getSubObject(subs.front().c_str()), target);
+        }
+        ASSERT_NO_THROW(target->Label.setValue("Target"));
+    };
+    const std::vector<std::string> subs {"$Target."};
+    checkWrite(
+        owner->LinkSub,
+        [&] { owner->LinkSub.setValue(group, subs); },
+        [&] { return owner->LinkSub.getSubValues(); }
+    );
+    other->executionLane()->dispatchToOwner([&] { owner->LinkSub.setValue(nullptr); });
+    checkWrite(
+        *subList,
+        [&] { subList->setValue(group, subs); },
+        [&] { return subList->getSubValues(); }
+    );
+    other->executionLane()->dispatchToOwner([&] { subList->setValue(nullptr, nullptr); });
+    checkWrite(*list, [&] { list->addValue(group, subs); }, [&] { return list->getSubValues(group); });
 }
 
 TEST_F(DocumentExecutionLaneTest, XLinkRelabelProtectsActiveChild)

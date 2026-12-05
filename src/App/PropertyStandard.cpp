@@ -57,6 +57,8 @@
 #include "Expression.h"
 #include "MaterialPy.h"
 #include "ObjectIdentifier.h"
+#include "MutationClassification.h"
+#include "ScopedDocumentMutation.h"
 
 
 using namespace App;
@@ -1686,54 +1688,88 @@ void PropertyString::setValue(const char* newValue)
         return;
     }
 
-    PropertyLinkBase::LabelReferenceRename rename;
-    std::vector<PropertyLinkBase::LabelReferenceUpdate> propChanges;
-    std::string newValueStr = newValue;
-    auto obj = freecad_cast<DocumentObject*>(getContainer());
-    bool commit = false;
+    auto* obj = freecad_cast<DocumentObject*>(getContainer());
+    auto* document = obj && this == &obj->Label ? obj->getDocument() : nullptr;
+    const int callerBooking = document && !document->hasPendingTransaction()
+        ? document->getBookedTransactionID()
+        : 0;
+    int transactionId = 0;
+    const auto ownsTransaction = [&] {
+        return transactionId && document->getBookedTransactionID() == transactionId
+            && (!document->hasPendingTransaction()
+                || document->getTransactionID(true) == transactionId);
+    };
     const int exceptionDepth = std::uncaught_exceptions();
     Base::ScopeGuard renameFailure([&] {
-        if (obj && obj->getDocument() && this == &obj->Label
-            && std::uncaught_exceptions() > exceptionDepth) {
-            Internal::PreparedLabelReferenceUpdates::failed(*obj->getDocument());
+        if (!document || std::uncaught_exceptions() <= exceptionDepth) {
+            return;
+        }
+        Internal::PreparedLabelReferenceUpdates::failed(*document);
+        // The rename registration and reference admissions have unwound.
+        try {
+            if (ownsTransaction()) {
+                document->abortTransaction();
+            }
+            else if (callerBooking) {
+                Internal::PreparedLabelReferenceUpdates::discardProvisionalTransaction(
+                    *document,
+                    callerBooking
+                );
+            }
+        }
+        catch (Base::Exception& error) {
+            error.reportException();
+        }
+        catch (const std::exception& error) {
+            Base::Console().error("Failed to abort label transaction: {}\n", error.what());
+        }
+        catch (...) {
+            Base::Console().error("Failed to abort label transaction\n");
         }
     });
 
+    PropertyLinkBase::LabelReferenceRename rename;
+    std::vector<PropertyLinkBase::LabelReferenceUpdate> propChanges;
+    std::string newValueStr = newValue;
     if (obj && this == &obj->Label) {
         propChanges = obj->onProposedLabelChange(newValueStr, rename);
         if (_cValue == newValueStr) {
-            // OnProposedLabelChange has changed the new value to what the current value is
             return;
-        }
-        if (!propChanges.empty() && !obj->getDocument()->hasPendingTransaction()
-            && obj->getDocument()->getBookedTransactionID() == 0) {
-            commit = true;
-            std::ostringstream str;
-            str << "Change " << obj->getNameInDocument() << ".Label";
-            obj->getDocument()->openTransaction(str.str().c_str());
         }
     }
 
-    if (obj && obj->getDocument() && this == &obj->Label) {
+    Internal::PreparedLabelReferenceUpdates::NativeRedoScope redo(rename.active() ? document : nullptr);
+    if (document) {
         for (auto& change : propChanges) {
             change.withProperty([&](Property& property) {
-                Internal::PreparedLabelReferenceUpdates::admit(*obj->getDocument(), property);
+                Internal::PreparedLabelReferenceUpdates::admit(*document, property);
+                if (auto* dependent = documentFromPropertyContainer(property.getContainer())) {
+                    ScopedDocumentMutation::check(*dependent);
+                    redo.admit(*dependent);
+                }
             });
         }
-        Internal::PreparedLabelReferenceUpdates::activate(*obj->getDocument());
+        Internal::PreparedLabelReferenceUpdates::activate(*document);
+        if (!propChanges.empty() && !document->hasPendingTransaction()
+            && document->getBookedTransactionID() == 0) {
+            std::ostringstream name;
+            name << "Change " << obj->getNameInDocument() << ".Label";
+            transactionId = document->openTransaction(name.str());
+        }
     }
+
     aboutToSetValue();
     const bool unregisterOldLabel = rename.active();
     rename.commit(_cValue, newValueStr);
     if (unregisterOldLabel) {
-        obj->getDocument()->unregisterLabel(newValueStr);
+        document->unregisterLabel(newValueStr);
     }
     hasSetValue();
 
     for (auto& change : propChanges) {
-        if (obj
+        if (document
             && Internal::PreparedLabelReferenceUpdates::apply(
-                *obj->getDocument(),
+                *document,
                 change.withProperty,
                 *change.value
             )) {
@@ -1741,11 +1777,12 @@ void PropertyString::setValue(const char* newValue)
         }
         change.withProperty([&](Property& property) { property.Paste(*change.value); });
     }
+    redo.commit();
     // Commit notifications may dispatch work to a referencing document.
     propChanges.clear();
 
-    if (commit) {
-        obj->getDocument()->commitTransaction();
+    if (ownsTransaction()) {
+        document->commitTransaction();
     }
 }
 

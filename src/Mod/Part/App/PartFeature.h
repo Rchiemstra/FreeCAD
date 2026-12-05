@@ -219,6 +219,7 @@ protected:
     /// recalculate the feature
     App::DocumentObjectExecReturn* execute() override;
     void onBeforeChange(const App::Property* prop) override;
+    App::PropertyLinkBase::ElementReferenceChange beforePlacementChange() override;
     void onChanged(const App::Property* prop) override;
     void onDocumentRestored() override;
 
