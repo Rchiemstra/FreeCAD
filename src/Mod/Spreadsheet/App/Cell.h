@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <optional>
 #include <set>
 #include <string>
 
@@ -176,6 +177,14 @@ private:
     void _setDisplayUnit(const std::string& unit);
     void _setComputedUnit(const Base::Unit& unit);
 
+    struct ParsedFormula
+    {
+        App::ExpressionPtr expression;
+        std::optional<std::string> error;
+    };
+
+    static ParsedFormula parseFormula(const App::DocumentObject* sheet, const char* value);
+    void setContent(const char* value, ParsedFormula formula);
     void setParseException(const std::string& e);
 
     void setExpression(App::ExpressionPtr&& expr);

@@ -321,6 +321,7 @@ void PropertySheet::Paste(const Property& from)
 {
     const PropertySheet& froms = dynamic_cast<const PropertySheet&>(from);
 
+    const auto reservation = froms.reserveCellLabels();
     AtomicPropertyChange signaller(*this);
 
     std::map<CellAddress, Cell*>::iterator icurr = data.begin();
@@ -722,6 +723,12 @@ Cell* PropertySheet::nonNullCellAt(CellAddress address)
 
 void PropertySheet::setContent(CellAddress address, const char* value)
 {
+    auto formula = Cell::parseFormula(owner, value);
+    LabelReferenceDocuments labels;
+    if (formula.expression) {
+        formula.expression->collectLabelReferences(labels);
+    }
+    const LabelReferenceReservation reservation(std::move(labels));
     // Capture the transaction snapshot before nonNullCellAt() can allocate a
     // new, still-empty Cell. Otherwise rollback records that allocation as
     // pre-existing and cannot restore exact cell membership after a failed
@@ -729,7 +736,7 @@ void PropertySheet::setContent(CellAddress address, const char* value)
     PropertySheet::AtomicPropertyChange signaller(*this);
     Cell* cell = nonNullCellAt(address);
     assert(cell);
-    cell->setContent(value);
+    cell->setContent(value, std::move(formula));
     signaller.tryInvoke();
 }
 
@@ -1797,6 +1804,17 @@ const std::set<std::string>& PropertySheet::getDeps(CellAddress pos) const
     }
 }
 
+App::PropertyLinkBase::LabelReferenceReservation PropertySheet::reserveCellLabels() const
+{
+    LabelReferenceDocuments labels;
+    for (const auto& [_, cell] : data) {
+        if (const auto* expression = cell->getExpression()) {
+            expression->collectLabelReferences(labels);
+        }
+    }
+    return LabelReferenceReservation(std::move(labels));
+}
+
 void PropertySheet::recomputeDependencies(CellAddress key)
 {
     AtomicPropertyChange signaller(*this);
@@ -1814,6 +1832,7 @@ void PropertySheet::hasSetValue()
         return;
     }
 
+    const auto reservation = reserveCellLabels();
     updateCount = 0;
 
     std::map<App::DocumentObject*, bool> deps;
@@ -1921,6 +1940,7 @@ void PropertySheet::afterRestore()
 
 void PropertySheet::onContainerRestored()
 {
+    const auto reservation = reserveCellLabels();
     Base::FlagToggler<bool> flag(restoring);
     unregisterElementReference();
     UpdateElementReferenceExpressionVisitor<PropertySheet> v(*this);
@@ -2104,6 +2124,13 @@ std::map<App::ObjectIdentifier, const App::Expression*> PropertySheet::getExpres
 
 void PropertySheet::setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs)
 {
+    LabelReferenceDocuments labels;
+    for (const auto& [_, expression] : exprs) {
+        if (expression) {
+            expression->collectLabelReferences(labels);
+        }
+    }
+    const LabelReferenceReservation reservation(std::move(labels));
     AtomicPropertyChange signaller(*this);
     for (auto& v : exprs) {
         CellAddress addr(v.first.getPropertyName().c_str());

@@ -80,6 +80,8 @@ public:
     virtual void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) = 0;
 
 protected:
+    LabelReferenceReservation reserveExpressionLabels() const;
+
     /**
      * @brief Handle document relabeling.
      *

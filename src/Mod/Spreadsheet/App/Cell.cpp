@@ -181,6 +181,11 @@ Cell::~Cell() = default;
 
 void Cell::setExpression(App::ExpressionPtr&& expr)
 {
+    App::PropertyLinkBase::LabelReferenceDocuments labels;
+    if (expr) {
+        expr->collectLabelReferences(labels);
+    }
+    const App::PropertyLinkBase::LabelReferenceReservation reservation(std::move(labels));
     PropertySheet::AtomicPropertyChange signaller(*owner);
 
     owner->setDirty(address);
@@ -282,14 +287,37 @@ void Cell::afterRestore()
     }
 }
 
+Cell::ParsedFormula Cell::parseFormula(const App::DocumentObject* sheet, const char* value)
+{
+    if (value && *value == '=' && (!sheet || !sheet->isRestoring())) {
+        try {
+            return {App::ExpressionParser::parse(sheet, value + 1), {}};
+        }
+        catch (const Base::Exception& e) {
+            return {nullptr, e.what()};
+        }
+    }
+    return {};
+}
+
 void Cell::setContent(const char* value)
 {
+    setContent(value, parseFormula(owner->sheet(), value));
+}
+
+void Cell::setContent(const char* value, ParsedFormula formula)
+{
+    App::PropertyLinkBase::LabelReferenceDocuments labels;
+    if (formula.expression) {
+        formula.expression->collectLabelReferences(labels);
+    }
+    const App::PropertyLinkBase::LabelReferenceReservation reservation(std::move(labels));
+    auto* sheet = owner->sheet();
     PropertySheet::AtomicPropertyChange signaller(*owner);
     ExpressionPtr newExpr;
 
     clearException();
     if (value) {
-        Sheet* sheet = owner->sheet();
         if (sheet && sheet->isRestoring()) {
             if (value[0] == '\0' || (value[0] == '\'' && value[1] == '\0')) {
                 return;
@@ -299,12 +327,10 @@ void Cell::setContent(const char* value)
             return;
         }
         if (*value == '=') {
-            try {
-                newExpr = ExpressionPtr(App::ExpressionParser::parse(sheet, value + 1));
-            }
-            catch (Base::Exception& e) {
+            newExpr = std::move(formula.expression);
+            if (formula.error) {
                 newExpr = std::make_unique<App::StringExpression>(sheet, value);
-                setParseException(e.what());
+                setParseException(*formula.error);
             }
         }
         else if (*value == '\'') {

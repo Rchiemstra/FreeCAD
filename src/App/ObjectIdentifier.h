@@ -36,6 +36,7 @@
 #include <FCConfig.h>
 
 #include "ElementNamingUtils.h"
+#include "PropertyLinks.h"
 
 namespace Py
 {
@@ -1199,6 +1200,9 @@ public:
      * @param[in,out] labels The container in which the labels are returned.
      */
     void getDepLabels(std::vector<std::string>& labels) const;
+
+    /// Collect possible label references before resolving any object.
+    void collectLabelReferences(PropertyLinkBase::LabelReferenceDocuments& labels) const;
 
     /**
      * @brief Find a document with the given name.

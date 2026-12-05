@@ -282,6 +282,7 @@ protected:
     void onRemoveDep(App::DocumentObject* obj) override;
 
 private:
+    LabelReferenceReservation reserveCellLabels() const;
     PropertySheet(const PropertySheet& other);
     PropertySheet& operator=(const PropertySheet&);
 

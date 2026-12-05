@@ -125,6 +125,7 @@
 #include "Services.h"
 #include "Document.h"
 #include "DocumentExecutionLane.h"
+#include "DocumentWouldBlock.h"
 #include "DocumentRevisionIndex.h"
 #include "DocumentObjectFileIncluded.h"
 #include "DocumentObjectGroup.h"
@@ -745,6 +746,14 @@ bool Application::closeDocument(const char* name)
     };
 
     if (atomicPresentationMutationAdmissionHeldFor(*pos->second)) {
+        return false;
+    }
+
+    std::optional<PropertyLinkBase::ReferenceRetirement> retirement;
+    try {
+        retirement.emplace(*pos->second);
+    }
+    catch (const DocumentWouldBlock&) {
         return false;
     }
 

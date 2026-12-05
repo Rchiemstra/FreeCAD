@@ -262,6 +262,26 @@ TEST_F(FeatureCompoundTest, StandaloneRemapKeepsReplacement)
             const auto expected = after.getSubTopoShape(replacement[i].c_str());
             EXPECT_TRUE(mapped.getShape().IsSame(expected.getShape()));
         }
+
+        beforeChange.disconnect();
+        target->Shape.setValue(before);
+        link->setValue(target, std::vector<std::string> {"Face1"});
+        const auto originalFace = before.getSubTopoShape("Face1").getShape();
+        bool restored = false;
+        fastsignals::scoped_connection restoreShape = holder->signalBeforeChange.connect(
+            [&](const App::DocumentObject&, const App::Property& property) {
+                if (&property == link && !std::exchange(restored, true)) {
+                    target->Shape.setValue(before);
+                }
+            }
+        );
+        ASSERT_NO_THROW(target->Shape.setValue(after));
+        ASSERT_TRUE(restored);
+        const auto names = link->getSubValues(false);
+        ASSERT_EQ(names.size(), 1U);
+        EXPECT_TRUE(
+            target->Shape.getShape().getSubTopoShape(names.front().c_str()).getShape().IsSame(originalFace)
+        );
     };
     checkReplacement.template operator()<App::PropertyLinkSub>("App::PropertyLinkSub", "Sub");
     checkReplacement.template operator()<App::PropertyLinkSubList>("App::PropertyLinkSubList", "SubList");

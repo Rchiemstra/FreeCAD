@@ -7,7 +7,9 @@
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentCommitCoordinator.h>
 #include <App/DocumentObserverPython.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentRevisionIndex.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/Expression.h>
 #include <App/FeatureTest.h>
 #include <App/ObjectIdentifier.h>
@@ -30,6 +32,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace App::Internal
 {
@@ -1626,4 +1629,42 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, cellHistoryRetiresAddressMappi
             EXPECT_EQ(actual, alias);
         }
     }
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, FirstExternalFormulaProtectsLabelDuringNotification)
+{
+    ScopedTemporaryDirectory temporary("fc_spreadsheet_label_");
+    ASSERT_TRUE(_document->saveAs((temporary.path / "dependent.FCStd").string().c_str()));
+
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("formula-source");
+    auto* source = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { app.closeDocument(name.c_str()); });
+    auto* target = source->addObject<App::FeatureTest>("Source");
+    target->Label.setValue("Original Label");
+    target->Float.setValue(42.5);
+    ASSERT_TRUE(source->saveAs((temporary.path / "source.FCStd").string().c_str()));
+
+    bool notified = false;
+    fastsignals::scoped_connection beforeChange = _sheet->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == _sheet->getCells() && !std::exchange(notified, true)) {
+                EXPECT_THROW(
+                    source->executionLane()->dispatchToOwner([&] {
+                        target->Label.setValue("Renamed");
+                    }),
+                    App::DocumentWouldBlock
+                );
+            }
+        }
+    );
+    const auto formula = std::string("=") + source->getName() + "#<<Original Label>>.Float";
+    ASSERT_NO_THROW(_sheet->setCell("A1", formula.c_str()));
+    ASSERT_TRUE(notified);
+    beforeChange.disconnect();
+    ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+    ASSERT_TRUE(_document->recompute());
+    const auto* value = freecad_cast<App::PropertyFloat*>(_sheet->getPropertyByName("A1"));
+    ASSERT_NE(value, nullptr);
+    EXPECT_DOUBLE_EQ(value->getValue(), 42.5);
 }

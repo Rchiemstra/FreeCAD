@@ -1055,6 +1055,32 @@ enum PseudoPropertyType
     PseudoCadquery,
 };
 
+void ObjectIdentifier::collectLabelReferences(PropertyLinkBase::LabelReferenceDocuments& labels) const
+{
+    const String* candidate = nullptr;
+    if (documentObjectName.isRealString()) {
+        candidate = &documentObjectName;
+    }
+    else if (
+        documentObjectName.getString().empty() && !localProperty && components.size() > 1
+        && components[0].isSimple() && !components[0].name.isForceIdentifier()
+    ) {
+        candidate = &components[0].name;
+    }
+    if (candidate) {
+        const auto* document = documentName.getString().empty()
+            ? (owner ? owner->getDocument() : nullptr)
+            : getDocument(documentName);
+        PropertyLinkBase::addLabelReferenceDocument(labels, candidate->getString(), document);
+    }
+
+    std::vector<std::string> subLabels;
+    PropertyLinkBase::getLabelReferences(subLabels, subObjectName.getString().c_str());
+    for (const auto& label : subLabels) {
+        PropertyLinkBase::addLabelReferenceDocument(labels, label, nullptr);
+    }
+}
+
 void ObjectIdentifier::getDepLabels(std::vector<std::string>& labels) const
 {
     getDepLabels(ResolveResults(*this), labels);

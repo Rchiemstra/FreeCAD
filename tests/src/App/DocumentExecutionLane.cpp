@@ -894,6 +894,8 @@ TEST_F(DocumentExecutionLaneTest, RelabelDuringSubnameWrite)
     auto* target = doc()->addObject<App::FeatureTest>("Target");
     group->addObject(target);
     ASSERT_TRUE(doc()->saveAs(App::Application::getTempFileName().c_str()));
+    doc()->setTransactionMode(1);
+    ASSERT_NE(doc()->openTransaction("Endpoint removal"), 0);
 
     auto& app = App::GetApplication();
     const auto name = app.getUniqueDocumentName("subname-write");
@@ -905,8 +907,8 @@ TEST_F(DocumentExecutionLaneTest, RelabelDuringSubnameWrite)
         owner->addDynamicProperty("App::PropertyXLinkSubList", "ExternalGroups")
     );
     ASSERT_NE(list, nullptr);
-    list->append(other->addObject<App::FeatureTest>("FirstChild"));
-    list->append(group);
+    auto* first = other->addObject<App::FeatureTest>("FirstChild");
+    list->append(first);
     auto* subList = static_cast<App::PropertyLinkSubList*>(
         owner->addDynamicProperty("App::PropertyLinkSubList", "SubList")
     );
@@ -939,6 +941,10 @@ TEST_F(DocumentExecutionLaneTest, RelabelDuringSubnameWrite)
                 doc()->executionLane()->dispatchToOwner([&] { target->Label.setValue("Renamed"); }),
                 App::DocumentWouldBlock
             );
+            EXPECT_THROW(
+                doc()->executionLane()->dispatchToOwner([&] { doc()->removeObject("Group"); }),
+                App::DocumentWouldBlock
+            );
         }
         ASSERT_NO_THROW(pending.get());
         beforeChange.disconnect();
@@ -949,6 +955,7 @@ TEST_F(DocumentExecutionLaneTest, RelabelDuringSubnameWrite)
             EXPECT_EQ(group->getSubObject(subs.front().c_str()), target);
         }
         ASSERT_NO_THROW(target->Label.setValue("Target"));
+        ASSERT_EQ(doc()->getObject("Group"), group);
     };
     const std::vector<std::string> subs {"$Target."};
     checkWrite(
@@ -956,6 +963,7 @@ TEST_F(DocumentExecutionLaneTest, RelabelDuringSubnameWrite)
         [&] { owner->LinkSub.setValue(group, subs); },
         [&] { return owner->LinkSub.getSubValues(); }
     );
+    ASSERT_EQ(doc()->getObject("Group"), group);
     other->executionLane()->dispatchToOwner([&] { owner->LinkSub.setValue(nullptr); });
     checkWrite(
         *subList,
@@ -963,7 +971,105 @@ TEST_F(DocumentExecutionLaneTest, RelabelDuringSubnameWrite)
         [&] { return subList->getSubValues(); }
     );
     other->executionLane()->dispatchToOwner([&] { subList->setValue(nullptr, nullptr); });
-    checkWrite(*list, [&] { list->addValue(group, subs); }, [&] { return list->getSubValues(group); });
+    auto* external = static_cast<App::PropertyXLink*>(
+        owner->addDynamicProperty("App::PropertyXLink", "External")
+    );
+    auto* externalSub = static_cast<App::PropertyXLinkSub*>(
+        owner->addDynamicProperty("App::PropertyXLinkSub", "ExternalSub")
+    );
+    ASSERT_NE(external, nullptr);
+    ASSERT_NE(externalSub, nullptr);
+    const auto checkExternalWrite = [&](App::PropertyXLink& link) {
+        checkWrite(link, [&] { link.setValue(group, subs); }, [&] { return link.getSubValues(); });
+        other->executionLane()->dispatchToOwner([&] { link.setValue(nullptr); });
+    };
+    checkExternalWrite(*external);
+    checkExternalWrite(*externalSub);
+    checkWrite(
+        *list,
+        [&] {
+            list->setValues(
+                std::map<App::DocumentObject*, std::vector<std::string>> {{first, {}}, {group, subs}}
+            );
+        },
+        [&] { return list->getSubValues(group); }
+    );
+}
+
+TEST_F(DocumentExecutionLaneTest, FirstExternalExpressionProtectsLabelDuringNotification)
+{
+    auto* target = doc()->addObject<App::FeatureTest>("Source");
+    target->Label.setValue("Original Label");
+    target->Float.setValue(42);
+    ASSERT_TRUE(doc()->saveAs(App::Application::getTempFileName().c_str()));
+
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("formula-owner");
+    auto* other = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { closeDocumentAllowingLaneWait(name.c_str()); });
+    ASSERT_TRUE(other->saveAs(App::Application::getTempFileName().c_str()));
+    auto* owner = other->addObject<App::FeatureTest>("Owner");
+    bool notified = false;
+    fastsignals::scoped_connection beforeChange = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == &owner->ExpressionEngine && !std::exchange(notified, true)) {
+                EXPECT_THROW(
+                    doc()->executionLane()->dispatchToOwner([&] {
+                        target->Label.setValue("Renamed");
+                    }),
+                    App::DocumentWouldBlock
+                );
+            }
+        }
+    );
+    const std::string formula = std::string(doc()->getName()) + "#<<Original Label>>.Float";
+    ASSERT_NO_THROW(other->executionLane()->dispatchToOwner([&] {
+        owner->setExpression(
+            App::ObjectIdentifier::parse(owner, "Float"),
+            App::Expression::parse(owner, formula)
+        );
+    }));
+    ASSERT_TRUE(notified);
+    beforeChange.disconnect();
+    ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+    ASSERT_TRUE(other->recompute());
+    EXPECT_DOUBLE_EQ(owner->Float.getValue(), 42);
+}
+
+TEST_F(DocumentExecutionLaneTest, XLinkCallbackAllowsUnrelatedRemoval)
+{
+    auto* victim = doc()->addObject<App::FeatureTest>("Victim");
+    auto* sibling = doc()->addObject<App::FeatureTest>("Sibling");
+    auto* earlier = doc()->addObject<App::FeatureTest>("Earlier");
+    auto* owner = doc()->addObject<App::FeatureTest>("Owner");
+    auto* group = doc()->addObject<App::DocumentObjectGroup>("Group");
+    auto* target = doc()->addObject<App::FeatureTest>("Target");
+    group->addObject(target);
+    earlier->Link.setValue(victim);
+    earlier->LinkSub.setValue(sibling, {});
+    auto* list = static_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "GroupLinks")
+    );
+    ASSERT_NE(list, nullptr);
+    list->addValue(group, {"$Target."});
+    list->append(sibling);
+
+    bool notified = false;
+    fastsignals::scoped_connection beforeChange = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == list && !std::exchange(notified, true)) {
+                EXPECT_THROW(doc()->removeObject("Sibling"), App::DocumentWouldBlock);
+                EXPECT_EQ(doc()->getObject("Sibling"), sibling);
+                EXPECT_EQ(earlier->LinkSub.getValue(), sibling);
+                EXPECT_NO_THROW(doc()->removeObject("Victim"));
+            }
+        }
+    );
+    ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+    EXPECT_TRUE(notified);
+    EXPECT_EQ(doc()->getObject("Victim"), nullptr);
+    EXPECT_EQ(earlier->Link.getValue(), nullptr);
+    EXPECT_EQ(list->getSubValues(group), (std::vector<std::string> {"$Renamed."}));
 }
 
 TEST_F(DocumentExecutionLaneTest, XLinkRelabelProtectsActiveChild)

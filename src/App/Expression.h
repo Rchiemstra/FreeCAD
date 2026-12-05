@@ -403,6 +403,8 @@ public:
      */
     std::map<App::ObjectIdentifier,bool> getIdentifiers() const;
 
+    void collectLabelReferences(PropertyLinkBase::LabelReferenceDocuments& labels) const;
+
     /// Options for obtaining the dependencies of an expression.
     enum DepOption
     {

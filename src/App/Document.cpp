@@ -3848,7 +3848,7 @@ documentClearPublicationRequests(const Document& document,
 void Document::clearDocument() // NOLINT
 {
     const auto admission = admitObjectIndexMutation(*this);
-    PropertyLinkBase::ensureReferenceDocumentClearAllowed(this);
+    const PropertyLinkBase::ReferenceRetirement retirement(*this);
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::clearDocument");
@@ -6771,7 +6771,7 @@ void Document::restore(const char* filename,
                        const std::vector<std::string>& objNames)
 {
     const auto admission = admitObjectIndexMutation(*this);
-    PropertyLinkBase::ensureReferenceDocumentClearAllowed(this);
+    const PropertyLinkBase::ReferenceRetirement retirement(*this);
     enforceAtomicPresentationMutationTarget(*this);
     const bool previousFileChangeSuppression = d->suppressFileChangeTracking;
     d->suppressFileChangeTracking = true;
@@ -8830,7 +8830,7 @@ void Document::removeObject(const char* sName)
 void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions options)
 {
     const auto admission = admitObjectIndexMutation(*this);
-    PropertyLinkBase::ensureReferenceObjectRemovalAllowed(pcObject);
+    const PropertyLinkBase::ReferenceRetirement retirement(*this, pcObject);
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "_removeObject");
     if (!options.testFlag(RemoveObjectOption::MayRemoveWhileRecomputing) && testStatus(Document::Recomputing)) {

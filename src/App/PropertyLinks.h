@@ -163,6 +163,19 @@ public:
     );
     void registerLabelReferenceDocuments(LabelReferenceDocuments labels, bool reset = true);
 
+    /// Exclude matching renames until the proposed references are indexed.
+    class AppExport LabelReferenceReservation
+    {
+    public:
+        explicit LabelReferenceReservation(LabelReferenceDocuments labels);
+        ~LabelReferenceReservation();
+        LabelReferenceReservation(const LabelReferenceReservation&) = delete;
+        LabelReferenceReservation& operator=(const LabelReferenceReservation&) = delete;
+
+    private:
+        const LabelReferenceDocuments labels;
+    };
+
     /** Check subnames for label registration
      *
      *  @param subs: subname references
@@ -428,8 +441,20 @@ public:
 
     /// Refuse reentrant removal of a property serving a link reference callback.
     static void ensureReferenceRemovalAllowed(const Property*);
-    static void ensureReferenceObjectRemovalAllowed(const DocumentObject*);
-    static void ensureReferenceDocumentClearAllowed(const Document*);
+
+    /// Exclude link endpoint reservations through object or document retirement.
+    class AppExport ReferenceRetirement
+    {
+    public:
+        explicit ReferenceRetirement(const Document&, const DocumentObject* object = nullptr);
+        ~ReferenceRetirement();
+        ReferenceRetirement(const ReferenceRetirement&) = delete;
+        ReferenceRetirement& operator=(const ReferenceRetirement&) = delete;
+
+    private:
+        const Document* document;
+        const DocumentObject* object;
+    };
 
     /// Snapshot of property addresses for identity comparisons.
     static std::unordered_set<PropertyLinkBase*> getElementReferences(DocumentObject*);

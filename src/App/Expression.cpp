@@ -956,6 +956,32 @@ ExpressionDeps Expression::getDeps(int option)  const {
     return deps;
 }
 
+void Expression::collectLabelReferences(PropertyLinkBase::LabelReferenceDocuments& labels) const
+{
+    class Collector: public ExpressionVisitor
+    {
+    public:
+        explicit Collector(PropertyLinkBase::LabelReferenceDocuments& labels)
+            : labels(labels)
+        {}
+
+        void visit(Expression& expression) override
+        {
+            // Ranges reference cells within the owner. Variable paths can use
+            // object labels, including external ones.
+            if (const auto* variable = freecad_cast<VariableExpression*>(&expression)) {
+                variable->getPath().collectLabelReferences(labels);
+            }
+        }
+
+    private:
+        PropertyLinkBase::LabelReferenceDocuments& labels;
+    };
+
+    Collector collector(labels);
+    const_cast<Expression*>(this)->visit(collector);
+}
+
 void Expression::getDepObjects(
     std::map<App::DocumentObject*, bool>& deps,
     std::vector<std::string>* labels,

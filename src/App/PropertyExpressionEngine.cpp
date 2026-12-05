@@ -75,6 +75,7 @@ PropertyExpressionContainer::PropertyExpressionContainer()
                     || owner->getDocument() == &source) {
                     continue;
                 }
+                const auto reservation = container->reserveExpressionLabels();
                 const auto expressions = container->getExpressions();
                 bool affected = false;
                 for (const auto& binding : expressions) {
@@ -102,6 +103,17 @@ PropertyExpressionContainer::PropertyExpressionContainer()
         });
     }
     _ExprContainers.insert(this);
+}
+
+PropertyLinkBase::LabelReferenceReservation PropertyExpressionContainer::reserveExpressionLabels() const
+{
+    LabelReferenceDocuments labels;
+    for (const auto& [_, expression] : getExpressions()) {
+        if (expression) {
+            expression->collectLabelReferences(labels);
+        }
+    }
+    return LabelReferenceReservation(std::move(labels));
 }
 
 PropertyExpressionContainer::~PropertyExpressionContainer()
@@ -429,6 +441,7 @@ void PropertyExpressionEngine::hasSetValue()
         return;
     }
 
+    const auto reservation = reserveExpressionLabels();
     unregisterElementReference();
     UpdateElementReferenceExpressionVisitor<PropertyExpressionEngine> v(*this);
     for (auto& e : expressions) {
@@ -446,6 +459,7 @@ void PropertyExpressionEngine::hasSetValue()
 
 void PropertyExpressionEngine::rebuildDependencies()
 {
+    const auto reservation = reserveExpressionLabels();
     std::map<App::DocumentObject*, bool> deps;
     std::map<std::pair<std::string, App::DocumentObject*>, bool> propDeps;
     LabelReferenceDocuments labels;
@@ -630,6 +644,7 @@ void PropertyExpressionEngine::Paste(const Property& from)
 {
     const PropertyExpressionEngine& fromee = dynamic_cast<const PropertyExpressionEngine&>(from);
 
+    const auto reservation = fromee.reserveExpressionLabels();
     AtomicPropertyChange signaller(*this);
 
     expressions.clear();
@@ -796,6 +811,7 @@ void PropertyExpressionEngine::tryRestoreExpression(DocumentObject* docObj,
 
 void PropertyExpressionEngine::onContainerRestored()
 {
+    const auto reservation = reserveExpressionLabels();
     Base::FlagToggler<bool> flag(restoring);
     unregisterElementReference();
     UpdateElementReferenceExpressionVisitor<PropertyExpressionEngine> v(*this);
@@ -841,6 +857,9 @@ void PropertyExpressionEngine::setValue(const ObjectIdentifier& path,
     }
 
     if (expr) {
+        LabelReferenceDocuments labels;
+        expr->collectLabelReferences(labels);
+        const LabelReferenceReservation reservation(std::move(labels));
         std::string error = validateExpression(usePath, expr);
         if (!error.empty()) {
             throw Base::RuntimeError(error.c_str());
@@ -1393,6 +1412,13 @@ PropertyExpressionEngine::getExpressions() const
 void PropertyExpressionEngine::setExpressions(
     std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs)
 {
+    LabelReferenceDocuments labels;
+    for (const auto& [_, expression] : exprs) {
+        if (expression) {
+            expression->collectLabelReferences(labels);
+        }
+    }
+    const LabelReferenceReservation reservation(std::move(labels));
     AtomicPropertyChange signaller(*this);
 #ifdef BOOST_NO_CXX11_SMART_PTR
     for (auto& v : exprs) {
