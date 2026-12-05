@@ -11,12 +11,30 @@
 #     as ci/woodpecker/pull_request_metadata/ci
 # Draft PRs start no pipeline and get no Woodpecker status. Converting a PR
 # back to draft does not cancel a pipeline that is already running.
-# PRs from cez/* branches (the Cezar workflow) are skipped here and run the
-# same steps from .woodpecker/ci-dell.yml instead, which only the Dell
-# B6G9WM3 agent (label host=b6g9wm3) takes. ci-dell.yml is GENERATED from this
-# file: after editing it, run `python3 ci/woodpecker/gen-ci-dell.py`.
+# ci runs for every pull request, cez/* branches (the Cezar workflow)
+# included, on any agent: it needs no artifact from another workflow.
 # `main` is intentionally NOT triggered here; .woodpecker/block-main.yml fails
 # every pull request into main instead.
+#
+# Heavy checks: the sanitizer and Valgrind workflows (ci-build-address,
+# ci-build-tsan, ci-build-ubsan, ci-build-debug, ci-asan, ci-lsan, ci-tsan,
+# ci-ubsan, ci-valgrind-helgrind, ci-valgrind-memcheck) take hours, so they do
+# not run on every push. They run for a non-draft pull request with the label
+# `full-ci`: when the label is added (pull_request_metadata with reason
+# label_updated: Woodpecker reports a GitHub "labeled" or "unlabeled" action
+# as label_updated, or label_cleared once no label is left), on "Ready for
+# review", and on every push while the label stays. Adding or removing any
+# other label on such a pull request starts them again. A push does
+# not cancel a run that a label started, because Woodpecker cancels only
+# pipelines of the same event.
+# For now a pull request needs a green ci on its latest commit to merge. Add
+# the label when the heavy checks should run before the merge; a red heavy
+# check then blocks it. GitHub cannot require these statuses: their names
+# depend on the event (ci/woodpecker/pr/... or
+# ci/woodpecker/pull_request_metadata/...).
+# Schedules on FreeCAD-start: cron nightly-sanitizers runs the sanitizer
+# workflows, cron valgrind-weekly runs Memcheck with every row and Helgrind,
+# and cron valgrind-suites runs ci-valgrind-suites.yml.
 #
 # ---------------------------------------------------------------------------
 # CI images (owned by THIS repo, pushed to the LOCAL registry by kaniko as
@@ -151,10 +169,10 @@ when:
   - event: [manual, tag]
   - event: pull_request
     branch: &ci_pr_targets [FreeCAD-start, "fix/*", "chore/*", "integrate/*"]
-    evaluate: 'CI_COMMIT_PULL_REQUEST_DRAFT != "true" && !(CI_COMMIT_SOURCE_BRANCH startsWith "cez/")'
+    evaluate: 'CI_COMMIT_PULL_REQUEST_DRAFT != "true"'
   - event: pull_request_metadata
     branch: *ci_pr_targets
-    evaluate: 'CI_PIPELINE_EVENT_REASON == "ready_for_review" && !(CI_COMMIT_SOURCE_BRANCH startsWith "cez/")'
+    evaluate: 'CI_PIPELINE_EVENT_REASON == "ready_for_review"'
 
 labels:
   backend: docker

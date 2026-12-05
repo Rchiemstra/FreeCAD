@@ -36,17 +36,36 @@ class WorkflowQualityGateTests(unittest.TestCase):
         return yaml.safe_load((WOODPECKER / name).read_text(encoding="utf-8"))
 
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
-        # ci.yml leaves the cez/* pull requests to its copy ci-dell.yml. These
-        # workflows have no such copy, so they run for every pull request.
-        not_cez = ' && !(CI_COMMIT_SOURCE_BRANCH startsWith "cez/")'
-        base_when = self.load_workflow("ci.yml")["when"]
-        for entry in base_when:
-            if "evaluate" in entry:
-                self.assertTrue(entry["evaluate"].endswith(not_cez), entry)
-                entry["evaluate"] = entry["evaluate"].removesuffix(not_cez)
+        # The heavy workflows run for the same pull requests as ci.yml, but only
+        # with the label full-ci ("Heavy checks" in ci.yml).
+        ci_when = self.load_workflow("ci.yml")["when"]
+        self.assertEqual([entry["event"] for entry in ci_when],
+                         [["manual", "tag"], "pull_request", "pull_request_metadata"])
+        targets = ci_when[1]["branch"]
+        self.assertEqual(ci_when[2]["branch"], targets)
+        not_draft = 'CI_COMMIT_PULL_REQUEST_DRAFT != "true"'
+        full_ci = '("," + CI_COMMIT_PULL_REQUEST_LABELS + ",") contains ",full-ci,"'
+        ready_or_labeled = ('(CI_PIPELINE_EVENT_REASON == "ready_for_review"'
+                            ' || CI_PIPELINE_EVENT_REASON == "label_updated")')
+        base_when = [
+            {"event": ["manual", "tag"]},
+            {"event": "pull_request", "branch": targets,
+             "evaluate": f"{not_draft} && {full_ci}"},
+            {"event": "pull_request_metadata", "branch": targets,
+             "evaluate": f"{not_draft} && {ready_or_labeled} && {full_ci}"},
+        ]
         # Pull requests run a part of Memcheck, so the complete set is scheduled.
-        weekly, suites = "valgrind-weekly", "valgrind-suites"
+        # The sanitizers run nightly because pull requests run them only before
+        # a merge.
+        weekly, suites, nightly = "valgrind-weekly", "valgrind-suites", "nightly-sanitizers"
         schedules = {
+            "ci-build-address.yml": nightly,
+            "ci-build-ubsan.yml": nightly,
+            "ci-build-tsan.yml": nightly,
+            "ci-asan.yml": nightly,
+            "ci-ubsan.yml": nightly,
+            "ci-lsan.yml": nightly,
+            "ci-tsan.yml": nightly,
             "ci-build-debug.yml": [weekly, suites],
             "ci-valgrind-memcheck.yml": weekly,
             "ci-valgrind-helgrind.yml": weekly,
@@ -54,23 +73,10 @@ class WorkflowQualityGateTests(unittest.TestCase):
         self.assertEqual(
             self.load_workflow("ci-valgrind-suites.yml")["when"], [{"event": "cron", "cron": suites}]
         )
-        for wf_name in (
-            "ci-build-address.yml",
-            "ci-build-ubsan.yml",
-            "ci-build-tsan.yml",
-            "ci-build-debug.yml",
-            "ci-asan.yml",
-            "ci-ubsan.yml",
-            "ci-lsan.yml",
-            "ci-tsan.yml",
-            "ci-valgrind-memcheck.yml",
-            "ci-valgrind-helgrind.yml",
-        ):
+        for wf_name, cron in schedules.items():
             with self.subTest(workflow=wf_name):
                 wf = self.load_workflow(wf_name)
-                cron = schedules.get(wf_name)
-                expected = base_when + [{"event": "cron", "cron": cron}] if cron else base_when
-                self.assertEqual(wf["when"], expected)
+                self.assertEqual(wf["when"], base_when + [{"event": "cron", "cron": cron}])
                 for entry in wf["when"]:
                     self.assertNotIn("main", entry.get("branch", []))
 
