@@ -1090,6 +1090,7 @@ private:
     using CloseTestHook = void (*)();
     inline static std::atomic<CloseTestHook> _postMarkCollaborationClosingTestHook {nullptr};
     inline static std::atomic<CloseTestHook> _postCollaborationAccessDrainTestHook {nullptr};
+    inline static std::atomic<CloseTestHook> _preCollaborationClosingTestHook {nullptr};
 
     std::map<int, TransactionDescription> _activeTransactionDescriptions; // Maps transaction ID to transaction name
     
