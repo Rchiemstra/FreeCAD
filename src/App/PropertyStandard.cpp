@@ -56,6 +56,7 @@
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "Expression.h"
 #include "MaterialPy.h"
+#include "MutationClassification.h"
 #include "ObjectIdentifier.h"
 
 
@@ -1686,6 +1687,9 @@ void PropertyString::setValue(const char* newValue)
         return;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(
+        getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
     std::vector<std::pair<Property*, std::unique_ptr<Property>>> propChanges;
     std::string newValueStr = newValue;
     auto obj = freecad_cast<DocumentObject*>(getContainer());

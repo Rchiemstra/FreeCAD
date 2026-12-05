@@ -31,6 +31,7 @@
 #include <Inventor/details/SoDetail.h>
 
 
+#include <App/Document.h>
 #include <App/DocumentObjectPy.h>
 #include <App/PropertyTouchPublication.h>
 #include <Base/Interpreter.h>
@@ -777,6 +778,9 @@ void ViewProviderFeaturePythonImp::onChanged(const App::Property* prop)
         return;
     }
 
+    App::DocumentObject* ownerObj = object ? object->getObject() : nullptr;
+    App::Document::PropertyMutationFrameGuard frameGuard(
+        ownerObj ? ownerObj->getDocument() : nullptr);
     // Run the onChanged method of the proxy object.
     Base::PyGILStateLocker lock;
     try {
@@ -810,6 +814,9 @@ void ViewProviderFeaturePythonImp::onBeforeChange(const App::Property* prop)
         return;
     }
 
+    App::DocumentObject* ownerObj = object ? object->getObject() : nullptr;
+    App::Document::PropertyMutationFrameGuard frameGuard(
+        ownerObj ? ownerObj->getDocument() : nullptr);
     // Run the onChanged method of the proxy object.
     Base::PyGILStateLocker lock;
     try {

@@ -207,6 +207,9 @@ const char* ViewProviderDocumentObject::detachFromDocument()
 
 bool ViewProviderDocumentObject::removeDynamicProperty(const char* name)
 {
+    App::DocumentObject* ownerObj = getObject();
+    App::Document::PropertyMutationFrameGuard frameGuard(
+        ownerObj ? ownerObj->getDocument() : nullptr);
     if (Application::Instance) {
         Application::Instance->ensureSharedPresentationStructureMutationAllowed();
     }
@@ -235,6 +238,7 @@ App::Property* ViewProviderDocumentObject::addDynamicProperty(
     bool hidden
 )
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     auto prop = ViewProvider::addDynamicProperty(type, name, group, doc, attr, ro, hidden);
     if (prop) {
         // transactions of view providers are also managed in App::Document.
@@ -280,6 +284,7 @@ bool ViewProviderDocumentObject::changeDynamicProperty(const App::Property* prop
 
 bool ViewProviderDocumentObject::renameDynamicProperty(App::Property* prop, const char* name)
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     const std::string oldName = prop && prop->getName() ? std::string(prop->getName())
                                                         : std::string {};
     const bool renamed = ViewProvider::renameDynamicProperty(prop, name);
@@ -295,6 +300,9 @@ bool ViewProviderDocumentObject::renameDynamicProperty(App::Property* prop, cons
 
 void ViewProviderDocumentObject::onBeforeChange(const App::Property* prop)
 {
+    App::DocumentObject* ownerObj = getObject();
+    App::Document::PropertyMutationFrameGuard frameGuard(
+        ownerObj ? ownerObj->getDocument() : nullptr);
     if (Application::Instance) {
         Application::Instance->preflightSharedPresentationPropertyMutation(
             *this, *prop);
@@ -323,6 +331,8 @@ void ViewProviderDocumentObject::onBeforeChange(const App::Property* prop)
 
 void ViewProviderDocumentObject::onChanged(const App::Property* prop)
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(
+        pcObject ? pcObject->getDocument() : nullptr);
     if (prop == &DisplayMode) {
         setActiveMode();
     }
@@ -998,6 +1008,9 @@ void ViewProviderDocumentObject::onPropertyStatusChanged(const App::Property& pr
         const bool serializedDelta = ((oldStatus ^ prop.getStatus()) & serializedStatusMask) != 0;
         const bool affectsPersistence = serializedDelta
             && !prop.testStatus(App::Property::PropNoPersist);
+        App::DocumentObject* ownerObj = getObject();
+        App::Document::PropertyMutationFrameGuard frameGuard(
+            ownerObj ? ownerObj->getDocument() : nullptr);
         if (Application::Instance) {
             // This marks the preflight-created entry before any subsequent
             // accounting or observer can fail. Rollback can therefore always
