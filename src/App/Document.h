@@ -236,6 +236,9 @@ using DocumentPostDurableSaveCheckpointHook =
     void (*)(DocumentPostDurableSaveCheckpoint);
 AppExport void setDocumentPostDurableSaveCheckpointHookForTesting(
     DocumentPostDurableSaveCheckpointHook hook) noexcept;
+using DocumentRecomputeTeardownListCaptureHook = void (*)(const Document&);
+AppExport void setDocumentRecomputeTeardownListCaptureHookForTesting(
+    DocumentRecomputeTeardownListCaptureHook hook) noexcept;
 #endif
 class AppExport CollaborationImportReplay
 {

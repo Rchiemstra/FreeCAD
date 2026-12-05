@@ -10,7 +10,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,16 +23,23 @@
 #include <vector>
 
 #include <App/Application.h>
+#include <App/CollaborationRegistry.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentCommand.h>
 #include <App/DocumentCommandHandle.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentPresentationBoundary.h>
 #include <App/DocumentRecomputeCoordinator.h>
+#include <App/Expression.h>
 #include <App/FeatureTest.h>
+#include <App/MainThreadSignal.h>
+#include <App/ObjectIdentifier.h>
 #include <App/RecomputeHandle.h>
+#include <Base/Exception.h>
 #include <Base/Parameter.h>
+#include <QTemporaryDir>
 #include <fastsignals/connection.h>
 
 #include <src/App/InitApplication.h>
@@ -910,4 +919,1623 @@ TEST_F(LaneTerminalFinalize, lanePartialFailureObserverResubmitDoesNotRepublish)
     EXPECT_EQ(probe.calls(), 1);
     static_cast<void>(recomputed);
     static_cast<void>(drain);
+}
+
+namespace {
+
+class ScopedTeardownGuiDispatcher
+{
+public:
+    ScopedTeardownGuiDispatcher()
+        : _state(std::make_shared<State>(std::this_thread::get_id()))
+    {
+        {
+            std::lock_guard<std::mutex> lock(activeMutex());
+            activeState() = _state;
+        }
+        MainThreadSignalConfig::setHooks(&isMain, &invoke);
+        MainThreadSignalConfig::setServiceHook(&service);
+    }
+
+    ~ScopedTeardownGuiDispatcher()
+    {
+        MainThreadSignalConfig::setServiceHook(nullptr);
+        MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        {
+            std::lock_guard<std::mutex> lock(activeMutex());
+            if (activeState() == _state) {
+                activeState().reset();
+            }
+        }
+        std::deque<std::shared_ptr<Task>> remaining;
+        {
+            std::lock_guard<std::mutex> lock(_state->mutex);
+            _state->stopped = true;
+            remaining.swap(_state->tasks);
+        }
+        _state->changed.notify_all();
+        for (const auto& task : remaining) {
+            {
+                std::lock_guard<std::mutex> lock(task->mutex);
+                task->done = true;
+            }
+            task->changed.notify_all();
+        }
+    }
+
+    ScopedTeardownGuiDispatcher(const ScopedTeardownGuiDispatcher&) = delete;
+    ScopedTeardownGuiDispatcher& operator=(const ScopedTeardownGuiDispatcher&) = delete;
+
+    [[nodiscard]] bool invokeTimedOut() const
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        return _state->invokeTimedOut;
+    }
+
+private:
+    struct Task
+    {
+        std::function<void()> callback;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool done {false};
+    };
+
+    struct State
+    {
+        explicit State(std::thread::id mainThread)
+            : main(mainThread)
+        {}
+
+        const std::thread::id main;
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<std::shared_ptr<Task>> tasks;
+        bool stopped {false};
+        bool invokeTimedOut {false};
+    };
+
+    static std::mutex& activeMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+    static std::shared_ptr<State>& activeState()
+    {
+        static std::shared_ptr<State> state;
+        return state;
+    }
+
+    static std::shared_ptr<State> currentState()
+    {
+        std::lock_guard<std::mutex> lock(activeMutex());
+        return activeState();
+    }
+
+    static bool isMain()
+    {
+        const auto state = currentState();
+        return state && std::this_thread::get_id() == state->main;
+    }
+
+    static void invoke(std::function<void()>&& callback, const bool blocking)
+    {
+        const auto state = currentState();
+        if (!state || std::this_thread::get_id() == state->main) {
+            callback();
+            return;
+        }
+        auto task = std::make_shared<Task>();
+        task->callback = std::move(callback);
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->stopped) {
+                return;
+            }
+            state->tasks.push_back(task);
+        }
+        state->changed.notify_one();
+        if (!blocking) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(task->mutex);
+        if (!task->changed.wait_for(lock, kTimeout, [&] { return task->done; })) {
+            std::lock_guard<std::mutex> stateLock(state->mutex);
+            state->invokeTimedOut = true;
+        }
+    }
+
+    static void service(const std::chrono::milliseconds maxWait)
+    {
+        const auto state = currentState();
+        if (!state || std::this_thread::get_id() != state->main) {
+            return;
+        }
+        std::deque<std::shared_ptr<Task>> ready;
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            if (state->tasks.empty() && !state->stopped) {
+                state->changed.wait_for(lock, maxWait, [&] {
+                    return !state->tasks.empty() || state->stopped;
+                });
+            }
+            ready.swap(state->tasks);
+        }
+        for (const auto& task : ready) {
+            struct DoneGuard
+            {
+                std::shared_ptr<Task> item;
+                ~DoneGuard()
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(item->mutex);
+                        item->done = true;
+                    }
+                    item->changed.notify_all();
+                }
+            } doneGuard {task};
+            MainThreadSignalConfig::BlockingInvokeScope blockingScope;
+            task->callback();
+        }
+    }
+
+    std::shared_ptr<State> _state;
+};
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+struct TeardownCapturePauseState
+{
+    const Document* target {nullptr};
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool captured {false};
+    bool released {false};
+    bool timedOut {false};
+};
+
+struct TeardownCapturePauseSlot
+{
+    std::mutex mutex;
+    std::shared_ptr<TeardownCapturePauseState> state;
+};
+
+TeardownCapturePauseSlot& teardownCapturePauseSlot()
+{
+    static auto* slot = new TeardownCapturePauseSlot();
+    return *slot;
+}
+
+void teardownCapturePauseTrampoline(const Document& document)
+{
+    std::shared_ptr<TeardownCapturePauseState> state;
+    {
+        std::lock_guard<std::mutex> lock(teardownCapturePauseSlot().mutex);
+        state = teardownCapturePauseSlot().state;
+    }
+    if (!state || state->target != &document) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (state->captured) {
+        return;
+    }
+    state->captured = true;
+    state->changed.notify_all();
+    if (!state->changed.wait_for(lock, kTimeout, [&] { return state->released; })) {
+        state->timedOut = true;
+    }
+}
+
+class ScopedTeardownCapturePause
+{
+public:
+    explicit ScopedTeardownCapturePause(const Document& target)
+        : _state(std::make_shared<TeardownCapturePauseState>())
+    {
+        _state->target = &target;
+        {
+            std::lock_guard<std::mutex> lock(teardownCapturePauseSlot().mutex);
+            teardownCapturePauseSlot().state = _state;
+        }
+        Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(
+            &teardownCapturePauseTrampoline);
+    }
+
+    ~ScopedTeardownCapturePause()
+    {
+        release();
+        Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(nullptr);
+        std::lock_guard<std::mutex> lock(teardownCapturePauseSlot().mutex);
+        if (teardownCapturePauseSlot().state == _state) {
+            teardownCapturePauseSlot().state.reset();
+        }
+    }
+
+    ScopedTeardownCapturePause(const ScopedTeardownCapturePause&) = delete;
+    ScopedTeardownCapturePause& operator=(const ScopedTeardownCapturePause&) = delete;
+
+    [[nodiscard]] bool isCaptured() const
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        return _state->captured;
+    }
+
+    [[nodiscard]] bool timedOut() const
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        return _state->timedOut;
+    }
+
+    void release()
+    {
+        {
+            std::lock_guard<std::mutex> lock(_state->mutex);
+            _state->released = true;
+        }
+        _state->changed.notify_all();
+    }
+
+private:
+    std::shared_ptr<TeardownCapturePauseState> _state;
+};
+#endif
+
+}  // namespace
+
+class RecomputeTeardownLifetimeTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+
+    void TearDown() override
+    {
+        for (auto it = _documentNames.rbegin(); it != _documentNames.rend(); ++it) {
+            if (GetApplication().getDocument(it->c_str())) {
+                GetApplication().closeDocument(it->c_str());
+            }
+        }
+        _documentNames.clear();
+    }
+
+    Document* createDocument(const char* prefix)
+    {
+        const auto name = GetApplication().getUniqueDocumentName(prefix);
+        auto* doc = GetApplication().newDocument(name.c_str(), prefix);
+        if (doc) {
+            _documentNames.push_back(name);
+        }
+        return doc;
+    }
+
+private:
+    std::vector<std::string> _documentNames;
+};
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(RecomputeTeardownLifetimeTest,
+       pausedTeardownAfterListCaptureSkipsGuiClosedForeignDocument)
+{
+    ScopedTeardownGuiDispatcher guiDispatcher;
+
+    auto* docA = createDocument("TeardownPausedA");
+    auto* docB = createDocument("TeardownClosedB");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docB->executionLane(), nullptr);
+
+    const std::string docBName = docB->getName();
+    const auto docBIdentityBefore = GetApplication().collaborationRegistry().identity(*docB);
+    ASSERT_TRUE(docBIdentityBefore.has_value());
+
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    ASSERT_NE(featureA, nullptr);
+    {
+        auto initial = submitLaneRecompute(*docA, "teardown-initial-settle");
+        const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+        while (!initial.status().terminal()) {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(2));
+        }
+        ASSERT_EQ(initial.status().state, DocumentCommandState::Completed);
+    }
+    featureA->touch();
+
+    std::atomic<int> docAStableCalls {0};
+    ::fastsignals::scoped_connection stableConn = docA->signalBecameStable.connect(
+        [&](const Document&) { docAStableCalls.fetch_add(1, std::memory_order_release); });
+
+    ScopedTeardownCapturePause pause(*docA);
+    auto command = submitLaneRecompute(*docA, "teardown-gui-close-foreign");
+
+    const auto captureDeadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!pause.isCaptured()) {
+        ASSERT_LT(std::chrono::steady_clock::now(), captureDeadline)
+            << "timed out waiting for teardown list capture pause";
+        MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(2));
+    }
+
+    // Close idle document B completely on the GUI thread while A is paused right
+    // after capturing its teardown candidate list.
+    EXPECT_TRUE(GetApplication().closeDocument(docBName.c_str()));
+    EXPECT_EQ(GetApplication().getDocument(docBName.c_str()), nullptr);
+    const auto docBIdentityAfter =
+        GetApplication().collaborationRegistry().identity(docBIdentityBefore->instanceId);
+    ASSERT_TRUE(docBIdentityAfter.has_value());
+    EXPECT_EQ(docBIdentityAfter->state, DocumentLifecycleState::Closed);
+
+    pause.release();
+
+    const auto finishDeadline = std::chrono::steady_clock::now() + kTimeout;
+    auto snapshot = command.status();
+    while (!snapshot.terminal()) {
+        ASSERT_LT(std::chrono::steady_clock::now(), finishDeadline)
+            << "timed out waiting for A recompute teardown to complete";
+        MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(2));
+        snapshot = command.status();
+    }
+
+    EXPECT_EQ(snapshot.state, DocumentCommandState::Completed) << snapshot.diagnostic;
+    EXPECT_EQ(docAStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_FALSE(pause.timedOut());
+    EXPECT_FALSE(guiDispatcher.invokeTimedOut());
+    static_cast<void>(stableConn);
+}
+#endif
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       foreignPendingRemovalAndStableNotificationRunOnForeignOwnerThread)
+{
+    auto* docA = createDocument("TeardownOwnerA");
+    auto* docB = createDocument("TeardownOwnerB");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docB->executionLane(), nullptr);
+    ASSERT_NE(docA->executionLane()->ownerThreadId(), docB->executionLane()->ownerThreadId());
+
+    auto* pending = docB->addObject<FeatureTest>("PendingRemoval");
+    ASSERT_NE(pending, nullptr);
+    pending->setStatus(ObjectStatus::PendingRecompute, true);
+    docB->removeObject(pending);
+    pending->setStatus(ObjectStatus::PendingRecompute, false);
+    ASSERT_TRUE(docB->getMutationReadiness().pendingRemoval);
+
+    std::atomic<int> bDeletedCalls {0};
+    std::atomic<int> bStableCalls {0};
+    std::atomic<int> aStableCalls {0};
+    std::thread::id bDeletedThread {};
+    std::thread::id bStableThread {};
+    std::thread::id aStableThread {};
+
+    ::fastsignals::scoped_connection bDeletedConn = docB->signalDeletedObject.connect(
+        [&](const DocumentObject&) {
+            bDeletedThread = std::this_thread::get_id();
+            bDeletedCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection bStableConn = docB->signalBecameStable.connect(
+        [&](const Document&) {
+            bStableThread = std::this_thread::get_id();
+            bStableCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection aStableConn = docA->signalBecameStable.connect(
+        [&](const Document&) {
+            aStableThread = std::this_thread::get_id();
+            aStableCalls.fetch_add(1, std::memory_order_release);
+        });
+
+    EXPECT_NO_THROW(docA->recompute());
+
+    EXPECT_EQ(docB->getObject("PendingRemoval"), nullptr);
+    EXPECT_FALSE(docB->getMutationReadiness().pendingRemoval);
+    EXPECT_TRUE(docB->getMutationReadiness().ready);
+    EXPECT_EQ(bDeletedCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bDeletedThread, docB->executionLane()->ownerThreadId());
+    EXPECT_EQ(bStableThread, docB->executionLane()->ownerThreadId());
+    EXPECT_EQ(aStableThread, docA->executionLane()->ownerThreadId());
+
+    static_cast<void>(bDeletedConn);
+    static_cast<void>(bStableConn);
+    static_cast<void>(aStableConn);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       laneRecomputeDrainsForeignPendingRemovalOnForeignOwnerThread)
+{
+    auto* docA = createDocument("TeardownLaneA");
+    auto* docB = createDocument("TeardownLaneB");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docB->executionLane(), nullptr);
+    ASSERT_NE(docA->executionLane()->ownerThreadId(), docB->executionLane()->ownerThreadId());
+
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    ASSERT_NE(featureA, nullptr);
+    ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    featureA->touch();
+
+    auto* pending = docB->addObject<FeatureTest>("PendingRemoval");
+    ASSERT_NE(pending, nullptr);
+    pending->setStatus(ObjectStatus::PendingRecompute, true);
+    docB->removeObject(pending);
+    pending->setStatus(ObjectStatus::PendingRecompute, false);
+    ASSERT_TRUE(docB->getMutationReadiness().pendingRemoval);
+
+    std::atomic<int> bDeletedCalls {0};
+    std::atomic<int> bStableCalls {0};
+    std::atomic<int> aStableCalls {0};
+    std::thread::id bDeletedThread {};
+    std::thread::id bStableThread {};
+    std::thread::id aStableThread {};
+
+    ::fastsignals::scoped_connection bDeletedConn = docB->signalDeletedObject.connect(
+        [&](const DocumentObject&) {
+            bDeletedThread = std::this_thread::get_id();
+            bDeletedCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection bStableConn = docB->signalBecameStable.connect(
+        [&](const Document&) {
+            bStableThread = std::this_thread::get_id();
+            bStableCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection aStableConn = docA->signalBecameStable.connect(
+        [&](const Document&) {
+            aStableThread = std::this_thread::get_id();
+            aStableCalls.fetch_add(1, std::memory_order_release);
+        });
+
+    auto command = submitLaneRecompute(*docA, "lane-drains-foreign-pending");
+    CommandDrain drain {command};
+    const auto snapshot = waitForLaneCommand(command);
+    static_cast<void>(drain);
+
+    EXPECT_EQ(snapshot.state, DocumentCommandState::Completed) << snapshot.diagnostic;
+    EXPECT_EQ(docB->getObject("PendingRemoval"), nullptr);
+    EXPECT_FALSE(docB->getMutationReadiness().pendingRemoval);
+    EXPECT_TRUE(docB->getMutationReadiness().ready);
+    EXPECT_EQ(bDeletedCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bDeletedThread, docB->executionLane()->ownerThreadId());
+    EXPECT_EQ(bStableThread, docB->executionLane()->ownerThreadId());
+    EXPECT_EQ(aStableThread, docA->executionLane()->ownerThreadId());
+
+    static_cast<void>(bDeletedConn);
+    static_cast<void>(bStableConn);
+    static_cast<void>(aStableConn);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       concurrentTeardownAndForeignOpenCloseStressCompletesSafely)
+{
+    auto* docA = createDocument("TeardownStressA");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    ASSERT_NE(featureA, nullptr);
+    ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+
+    constexpr int iterations = 20;
+    std::vector<std::string> foreignNames;
+    foreignNames.reserve(iterations);
+    for (int i = 0; i < iterations; ++i) {
+        auto* foreign = createDocument("TeardownChurn");
+        ASSERT_NE(foreign, nullptr);
+        foreignNames.emplace_back(foreign->getName());
+    }
+
+    // Trigger each foreign close right as docA finishes signalRecomputed and
+    // enters finalizeCollaborationRecomputeTeardown(), so closeDocument() races
+    // directly against teardown list capture, pinning, and cleanup (outside
+    // commit postconditions).
+    struct TeardownRaceState
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        int readyRound {0};
+        bool finished {false};
+    };
+    auto race = std::make_shared<TeardownRaceState>();
+    ::fastsignals::scoped_connection recomputedConn = docA->signalRecomputed.connect(
+        [race](const Document&, const std::vector<DocumentObject*>&) {
+            {
+                std::lock_guard<std::mutex> lock(race->mutex);
+                ++race->readyRound;
+            }
+            race->changed.notify_all();
+        });
+
+    std::atomic<int> completedRecomputes {0};
+    std::string workerError;
+    std::thread recomputeWorker([&] {
+        try {
+            for (int i = 0; i < iterations; ++i) {
+                docA->executionLane()->dispatchToOwner([featureA] { featureA->touch(); });
+                auto command = submitLaneRecompute(*docA, "teardown-stress");
+                const auto snapshot = waitForLaneCommand(command);
+                if (snapshot.state != DocumentCommandState::Completed) {
+                    workerError = "recompute failed: " + snapshot.diagnostic;
+                    break;
+                }
+                completedRecomputes.fetch_add(1, std::memory_order_release);
+            }
+        }
+        catch (const std::exception& error) {
+            workerError = error.what();
+        }
+        catch (...) {
+            workerError = "unknown exception";
+        }
+        {
+            std::lock_guard<std::mutex> lock(race->mutex);
+            race->finished = true;
+        }
+        race->changed.notify_all();
+    });
+    struct ThreadJoiner
+    {
+        std::thread& thread;
+        ~ThreadJoiner()
+        {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } joinWorker {recomputeWorker};
+
+    int closedCount = 0;
+    for (int round = 1; round <= iterations; ++round) {
+        {
+            std::unique_lock<std::mutex> lock(race->mutex);
+            ASSERT_TRUE(race->changed.wait_for(lock, kTimeout, [&] {
+                return race->readyRound >= round || race->finished;
+            }));
+            if (race->finished && race->readyRound < round) {
+                break;
+            }
+        }
+        const std::string& targetName = foreignNames[static_cast<std::size_t>(round - 1)];
+        const auto closeDeadline = std::chrono::steady_clock::now() + kTimeout;
+        while (GetApplication().getDocument(targetName.c_str()) != nullptr) {
+            ASSERT_LT(std::chrono::steady_clock::now(), closeDeadline)
+                << "foreign document close remained blocked";
+            bool closed = false;
+            try {
+                closed = GetApplication().closeDocument(targetName.c_str());
+            }
+            catch (const Base::RuntimeError&) {
+                closed = false;
+            }
+            if (closed) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        ++closedCount;
+    }
+    recomputeWorker.join();
+    static_cast<void>(joinWorker);
+    static_cast<void>(recomputedConn);
+
+    EXPECT_TRUE(workerError.empty()) << workerError;
+    EXPECT_EQ(completedRecomputes.load(std::memory_order_acquire), iterations);
+    EXPECT_EQ(closedCount, iterations);
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace {
+
+struct DualTeardownBarrierState
+{
+    const Document* first {nullptr};
+    const Document* second {nullptr};
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool firstArrived {false};
+    bool secondArrived {false};
+    bool timedOut {false};
+};
+
+struct DualTeardownBarrierSlot
+{
+    std::mutex mutex;
+    std::shared_ptr<DualTeardownBarrierState> state;
+};
+
+DualTeardownBarrierSlot& dualTeardownBarrierSlot()
+{
+    static auto* slot = new DualTeardownBarrierSlot();
+    return *slot;
+}
+
+void dualTeardownBarrierTrampoline(const Document& document)
+{
+    std::shared_ptr<DualTeardownBarrierState> state;
+    {
+        std::lock_guard<std::mutex> lock(dualTeardownBarrierSlot().mutex);
+        state = dualTeardownBarrierSlot().state;
+    }
+    if (!state || (&document != state->first && &document != state->second)) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (&document == state->first) {
+        state->firstArrived = true;
+    }
+    else {
+        state->secondArrived = true;
+    }
+    state->changed.notify_all();
+    if (!state->changed.wait_for(lock, kTimeout, [&] {
+            return state->firstArrived && state->secondArrived;
+        })) {
+        state->timedOut = true;
+    }
+}
+
+class ScopedDualTeardownBarrier
+{
+public:
+    ScopedDualTeardownBarrier(const Document& first, const Document& second)
+        : _state(std::make_shared<DualTeardownBarrierState>())
+    {
+        _state->first = &first;
+        _state->second = &second;
+        {
+            std::lock_guard<std::mutex> lock(dualTeardownBarrierSlot().mutex);
+            dualTeardownBarrierSlot().state = _state;
+        }
+        Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(
+            &dualTeardownBarrierTrampoline);
+    }
+
+    ~ScopedDualTeardownBarrier()
+    {
+        {
+            std::lock_guard<std::mutex> lock(_state->mutex);
+            _state->firstArrived = true;
+            _state->secondArrived = true;
+        }
+        _state->changed.notify_all();
+        Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(nullptr);
+        std::lock_guard<std::mutex> lock(dualTeardownBarrierSlot().mutex);
+        if (dualTeardownBarrierSlot().state == _state) {
+            dualTeardownBarrierSlot().state.reset();
+        }
+    }
+
+    ScopedDualTeardownBarrier(const ScopedDualTeardownBarrier&) = delete;
+    ScopedDualTeardownBarrier& operator=(const ScopedDualTeardownBarrier&) = delete;
+
+    [[nodiscard]] bool timedOut() const
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        return _state->timedOut;
+    }
+
+private:
+    std::shared_ptr<DualTeardownBarrierState> _state;
+};
+
+}  // namespace
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       concurrentTeardownOnTwoDocumentsWithPendingRemovalsDoesNotDeadlock)
+{
+    auto* docA = createDocument("TeardownDualA");
+    auto* docB = createDocument("TeardownDualB");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docB->executionLane(), nullptr);
+
+    auto* pendingA = docA->addObject<FeatureTest>("PendingA");
+    auto* pendingB = docB->addObject<FeatureTest>("PendingB");
+    ASSERT_NE(pendingA, nullptr);
+    ASSERT_NE(pendingB, nullptr);
+    pendingA->setStatus(ObjectStatus::PendingRecompute, true);
+    docA->removeObject(pendingA);
+    pendingA->setStatus(ObjectStatus::PendingRecompute, false);
+    pendingB->setStatus(ObjectStatus::PendingRecompute, true);
+    docB->removeObject(pendingB);
+    pendingB->setStatus(ObjectStatus::PendingRecompute, false);
+
+    std::atomic<int> aStableCalls {0};
+    std::atomic<int> bStableCalls {0};
+    std::thread::id aDeletedThread {};
+    std::thread::id bDeletedThread {};
+    std::thread::id aStableThread {};
+    std::thread::id bStableThread {};
+
+    ::fastsignals::scoped_connection aDelConn = docA->signalDeletedObject.connect(
+        [&](const DocumentObject&) { aDeletedThread = std::this_thread::get_id(); });
+    ::fastsignals::scoped_connection bDelConn = docB->signalDeletedObject.connect(
+        [&](const DocumentObject&) { bDeletedThread = std::this_thread::get_id(); });
+    ::fastsignals::scoped_connection aStableConn = docA->signalBecameStable.connect(
+        [&](const Document&) {
+            aStableThread = std::this_thread::get_id();
+            aStableCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection bStableConn = docB->signalBecameStable.connect(
+        [&](const Document&) {
+            bStableThread = std::this_thread::get_id();
+            bStableCalls.fetch_add(1, std::memory_order_release);
+        });
+
+    ScopedDualTeardownBarrier barrier(*docA, *docB);
+    std::string errorA;
+    std::string errorB;
+    std::thread threadA([&] {
+        try {
+            docA->recompute();
+        }
+        catch (const std::exception& error) {
+            errorA = error.what();
+        }
+    });
+    std::thread threadB([&] {
+        try {
+            docB->recompute();
+        }
+        catch (const std::exception& error) {
+            errorB = error.what();
+        }
+    });
+
+    threadA.join();
+    threadB.join();
+
+    EXPECT_TRUE(errorA.empty()) << errorA;
+    EXPECT_TRUE(errorB.empty()) << errorB;
+    EXPECT_FALSE(barrier.timedOut());
+    EXPECT_EQ(docA->getObject("PendingA"), nullptr);
+    EXPECT_EQ(docB->getObject("PendingB"), nullptr);
+    EXPECT_TRUE(docA->getMutationReadiness().ready);
+    EXPECT_TRUE(docB->getMutationReadiness().ready);
+    EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(aDeletedThread, docA->executionLane()->ownerThreadId());
+    EXPECT_EQ(bDeletedThread, docB->executionLane()->ownerThreadId());
+    EXPECT_EQ(aStableThread, docA->executionLane()->ownerThreadId());
+    EXPECT_EQ(bStableThread, docB->executionLane()->ownerThreadId());
+
+    static_cast<void>(aDelConn);
+    static_cast<void>(bDelConn);
+    static_cast<void>(aStableConn);
+    static_cast<void>(bStableConn);
+}
+#endif
+
+TEST_F(RecomputeTeardownLifetimeTest, busyForeignDocumentDoesNotStallRecomputeTeardown)
+{
+    auto* docA = createDocument("TeardownBusyForeignA");
+    auto* docB = createDocument("TeardownBusyForeignB");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docB->executionLane(), nullptr);
+
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    ASSERT_NE(featureA, nullptr);
+    ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    featureA->touch();
+
+    struct BusyGate
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered {false};
+        bool release {false};
+    };
+    auto gate = std::make_shared<BusyGate>();
+
+    std::thread holdForeign([docB, gate] {
+        static_cast<void>(docB->collaborationService().serializeCompatibilityCallback([gate] {
+            std::unique_lock<std::mutex> lock(gate->mutex);
+            gate->entered = true;
+            gate->changed.notify_all();
+            gate->changed.wait_for(lock, kTimeout, [&] { return gate->release; });
+        }));
+    });
+    struct ReleaseForeign
+    {
+        std::shared_ptr<BusyGate> gate;
+        std::thread& worker;
+        ~ReleaseForeign()
+        {
+            {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                gate->release = true;
+            }
+            gate->changed.notify_all();
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } releaseGuard {gate, holdForeign};
+
+    {
+        std::unique_lock<std::mutex> lock(gate->mutex);
+        ASSERT_TRUE(gate->changed.wait_for(lock, kTimeout, [&] { return gate->entered; }));
+    }
+
+    std::atomic<int> aStableCalls {0};
+    ::fastsignals::scoped_connection aStableConn = docA->signalBecameStable.connect(
+        [&](const Document&) { aStableCalls.fetch_add(1, std::memory_order_release); });
+
+    auto command = submitLaneRecompute(*docA, "teardown-with-busy-foreign");
+    CommandDrain drain {command};
+    const auto snapshot = waitForLaneCommand(command);
+    static_cast<void>(drain);
+
+    EXPECT_EQ(snapshot.state, DocumentCommandState::Completed) << snapshot.diagnostic;
+    EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(docA->getMutationReadiness().ready);
+    static_cast<void>(aStableConn);
+    static_cast<void>(releaseGuard);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       recomputingDocumentTeardownSkipsGroupedParticipantDuringNotificationReplay)
+{
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+
+    auto* docA = createDocument("TeardownReplaySkipA");
+    auto* docObserver = createDocument("TeardownReplayObserver");
+    auto* docSource = createDocument("TeardownReplaySource");
+    auto* docForeign = createDocument("TeardownReplayForeign");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docObserver, nullptr);
+    ASSERT_NE(docSource, nullptr);
+    ASSERT_NE(docForeign, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docObserver->executionLane(), nullptr);
+    ASSERT_NE(docSource->executionLane(), nullptr);
+    ASSERT_NE(docForeign->executionLane(), nullptr);
+
+    const std::string sourceName = docSource->getName();
+    const std::string foreignName = docForeign->getName();
+    struct CloseSavedDocs
+    {
+        std::string foreign;
+        std::string source;
+        ~CloseSavedDocs()
+        {
+            if (!foreign.empty() && GetApplication().getDocument(foreign.c_str())) {
+                GetApplication().closeDocument(foreign.c_str());
+            }
+            if (!source.empty() && GetApplication().getDocument(source.c_str())) {
+                GetApplication().closeDocument(source.c_str());
+            }
+        }
+    } closeSavedDocs {foreignName, sourceName};
+
+    auto* target = docSource->addObject<FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("Before");
+    ASSERT_EQ(docSource->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+
+    const std::string sourcePath = tempDir.filePath(QStringLiteral("source.FCStd")).toStdString();
+    const std::string foreignPath = tempDir.filePath(QStringLiteral("foreign.FCStd")).toStdString();
+    ASSERT_TRUE(docSource->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(docForeign->saveAs(foreignPath.c_str()));
+
+    auto* dependent = docForeign->addObject<FeatureTest>("Dependent");
+    ASSERT_NE(dependent, nullptr);
+    dependent->setExpression(
+        ObjectIdentifier::parse(dependent, "Float"),
+        Expression::parse(dependent, sourceName + "#<<Before>>.Float + 1"));
+    ASSERT_EQ(docForeign->recomputeAsync()->wait(kTimeout).state,
+              DocumentRecomputeState::Completed);
+
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    ASSERT_NE(featureA, nullptr);
+    ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+
+    // Queue a pending removal on an idle peer so its signalDeletedObject runs
+    // inside docA's finalizeCollaborationRecomputeTeardown() while admitted
+    // foreign documents still hold elevated collaborationRecomputeTeardownDepth.
+    auto* pendingObs = docObserver->addObject<FeatureTest>("PendingObserver");
+    ASSERT_NE(pendingObs, nullptr);
+    pendingObs->setStatus(ObjectStatus::PendingRecompute, true);
+    docObserver->removeObject(pendingObs);
+    pendingObs->setStatus(ObjectStatus::PendingRecompute, false);
+
+    // Public stable-read boundary must observe pending removals via atomic pendingRemoveQueued.
+    EXPECT_THROW(
+        static_cast<void>(docObserver->collaborationService().captureSemanticRevisions({})),
+        Base::RuntimeError);
+
+    std::atomic<bool> triggeredDuringReplay {false};
+    std::atomic<bool> foreignLaneIdleDuringReplay {false};
+    std::atomic<bool> recomputeCompletedDuringReplay {false};
+    std::atomic<int> observerDeletedCalls {0};
+    std::atomic<bool> foreignReplayDuringTeardown {false};
+    std::atomic<bool> foreignRecomputingDuringTeardown {false};
+
+    ::fastsignals::scoped_connection obsDelConn = docObserver->signalDeletedObject.connect(
+        [&](const DocumentObject&) {
+            const auto readiness = docForeign->getMutationReadiness();
+            foreignReplayDuringTeardown.store(readiness.notificationReplay,
+                                              std::memory_order_release);
+            foreignRecomputingDuringTeardown.store(readiness.recomputing,
+                                                   std::memory_order_release);
+            observerDeletedCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection foreignChangedConn = docForeign->signalChangedObject.connect(
+        [&](const DocumentObject&, const Property&) {
+            if (!docForeign->getMutationReadiness().notificationReplay) {
+                return;
+            }
+            if (triggeredDuringReplay.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            foreignLaneIdleDuringReplay.store(docForeign->executionLane()->isIdle(),
+                                              std::memory_order_release);
+            docA->executionLane()->dispatchToOwner([featureA] { featureA->touch(); });
+            auto command = submitLaneRecompute(*docA, "teardown-during-foreign-replay");
+            CommandDrain drain {command};
+            const auto snapshot = waitForLaneCommand(command);
+            static_cast<void>(drain);
+            recomputeCompletedDuringReplay.store(snapshot.state == DocumentCommandState::Completed,
+                                                 std::memory_order_release);
+        });
+
+    const auto commitResult = docSource->collaborationService().commitCompatibilityMutation(
+        {}, [target] { target->Label.setValue("After"); });
+    ASSERT_TRUE(commitResult.committed()) << commitResult.message;
+
+    EXPECT_TRUE(triggeredDuringReplay.load(std::memory_order_acquire));
+    EXPECT_TRUE(foreignLaneIdleDuringReplay.load(std::memory_order_acquire));
+    EXPECT_TRUE(recomputeCompletedDuringReplay.load(std::memory_order_acquire));
+    EXPECT_EQ(observerDeletedCalls.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(foreignReplayDuringTeardown.load(std::memory_order_acquire));
+    EXPECT_FALSE(foreignRecomputingDuringTeardown.load(std::memory_order_acquire));
+    EXPECT_EQ(docObserver->getObject("PendingObserver"), nullptr);
+    EXPECT_TRUE(docA->getMutationReadiness().ready);
+    EXPECT_TRUE(docObserver->getMutationReadiness().ready);
+    EXPECT_NO_THROW(
+        static_cast<void>(docObserver->collaborationService().captureSemanticRevisions({})));
+
+    static_cast<void>(obsDelConn);
+    static_cast<void>(foreignChangedConn);
+    static_cast<void>(closeSavedDocs);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       concurrentSaveAndGetDocumentByPathSynchronizesDocFileMap)
+{
+    QTemporaryDir tempDir;
+    ASSERT_TRUE(tempDir.isValid());
+
+    auto* docSave = createDocument("DocFileMapSave");
+    auto* docOther = createDocument("DocFileMapOther");
+    ASSERT_NE(docSave, nullptr);
+    ASSERT_NE(docOther, nullptr);
+
+    const std::string savedPath = tempDir.filePath(QStringLiteral("saved.FCStd")).toStdString();
+    const std::string otherPath = tempDir.filePath(QStringLiteral("other.FCStd")).toStdString();
+    ASSERT_TRUE(docSave->saveAs(savedPath.c_str()));
+    ASSERT_TRUE(docOther->saveAs(otherPath.c_str()));
+    const std::string otherName = docOther->getName();
+    ASSERT_TRUE(GetApplication().closeDocument(otherName.c_str()));
+
+    ASSERT_EQ(GetApplication().getDocumentByPath(savedPath.c_str(),
+                                                 Application::PathMatchMode::MatchAbsolute),
+              docSave);
+
+    std::atomic<bool> stopReader {false};
+    std::atomic<int> lookupCount {0};
+    std::string readerError;
+    std::thread reader([&] {
+        try {
+            while (!stopReader.load(std::memory_order_acquire)) {
+                auto* found = GetApplication().getDocumentByPath(
+                    savedPath.c_str(), Application::PathMatchMode::MatchAbsolute);
+                if (found != docSave) {
+                    readerError = "unexpected getDocumentByPath lookup result";
+                    break;
+                }
+                lookupCount.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        catch (const std::exception& error) {
+            readerError = error.what();
+        }
+        catch (...) {
+            readerError = "unknown exception";
+        }
+    });
+    struct JoinReader
+    {
+        std::atomic<bool>& stop;
+        std::thread& worker;
+        ~JoinReader()
+        {
+            stop.store(true, std::memory_order_release);
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } joinReader {stopReader, reader};
+
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_TRUE(docSave->save());
+    }
+
+    stopReader.store(true, std::memory_order_release);
+    reader.join();
+    static_cast<void>(joinReader);
+
+    EXPECT_TRUE(readerError.empty()) << readerError;
+    EXPECT_GT(lookupCount.load(std::memory_order_relaxed), 0);
+
+    // Populate DocFileMap and verify openDocumentPrivate updates it under _docMapMutex.
+    ASSERT_EQ(GetApplication().getDocumentByPath(savedPath.c_str(),
+                                                 Application::PathMatchMode::MatchAbsolute),
+              docSave);
+    auto* reopened = GetApplication().openDocument(otherPath.c_str());
+    ASSERT_NE(reopened, nullptr);
+    const std::string reopenedName = reopened->getName();
+    struct CloseReopened
+    {
+        std::string name;
+        ~CloseReopened()
+        {
+            if (!name.empty() && GetApplication().getDocument(name.c_str())) {
+                GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } closeReopened {reopenedName};
+
+    EXPECT_EQ(GetApplication().getDocumentByPath(otherPath.c_str(),
+                                                 Application::PathMatchMode::MatchAbsolute),
+              reopened);
+    const std::string savedName = docSave->getName();
+    EXPECT_TRUE(GetApplication().closeDocument(savedName.c_str()));
+    static_cast<void>(closeReopened);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       foreignTeardownDoesNotHijackSynchronousRecomputeWithPendingRemoval)
+{
+    auto* docA = createDocument("TeardownSyncHijackA");
+    auto* docB = createDocument("TeardownSyncHijackB");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docB->executionLane(), nullptr);
+
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    auto* pendingA = docA->addObject<FeatureTest>("PendingA");
+    auto* featureB = docB->addObject<FeatureTest>("FeatureB");
+    ASSERT_NE(featureA, nullptr);
+    ASSERT_NE(pendingA, nullptr);
+    ASSERT_NE(featureB, nullptr);
+    ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    ASSERT_EQ(docB->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    featureA->touch();
+    featureB->touch();
+
+    struct PauseGate
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered {false};
+        bool release {false};
+        bool timedOut {false};
+    };
+    auto pauseGate = std::make_shared<PauseGate>();
+
+    std::atomic<int> aDeletedCalls {0};
+    std::atomic<int> aStableCalls {0};
+    std::atomic<int> bStableCalls {0};
+    std::thread::id aDeletedThread {};
+    std::thread::id aStableThread {};
+    std::thread::id bStableThread {};
+    std::atomic<bool> queuedPendingOnRecomputedObject {false};
+
+    ::fastsignals::scoped_connection aRecomputedObjectConn =
+        docA->signalRecomputedObject.connect([&](const DocumentObject& object) {
+            if (&object != featureA
+                || queuedPendingOnRecomputedObject.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            pendingA->setStatus(ObjectStatus::PendingRecompute, true);
+            docA->removeObject(pendingA);
+            pendingA->setStatus(ObjectStatus::PendingRecompute, false);
+        });
+    ::fastsignals::scoped_connection aRecomputedConn = docA->signalRecomputed.connect(
+        [pauseGate](const Document&, const std::vector<DocumentObject*>&) {
+            std::unique_lock<std::mutex> lock(pauseGate->mutex);
+            pauseGate->entered = true;
+            pauseGate->changed.notify_all();
+            if (!pauseGate->changed.wait_for(lock, kTimeout, [&] { return pauseGate->release; })) {
+                pauseGate->timedOut = true;
+            }
+        });
+    ::fastsignals::scoped_connection aDeletedConn =
+        docA->signalDeletedObject.connect([&](const DocumentObject&) {
+            aDeletedThread = std::this_thread::get_id();
+            aDeletedCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection aStableConn =
+        docA->signalBecameStable.connect([&](const Document&) {
+            aStableThread = std::this_thread::get_id();
+            aStableCalls.fetch_add(1, std::memory_order_release);
+        });
+    ::fastsignals::scoped_connection bStableConn =
+        docB->signalBecameStable.connect([&](const Document&) {
+            bStableThread = std::this_thread::get_id();
+            bStableCalls.fetch_add(1, std::memory_order_release);
+        });
+
+    std::string errorA;
+    bool pendingRemovedAtReturn = false;
+    bool readyAtReturn = false;
+    int stableAtReturn = 0;
+    std::thread threadA([&] {
+        try {
+            docA->recompute();
+            pendingRemovedAtReturn = (docA->getObject("PendingA") == nullptr);
+            readyAtReturn = docA->getMutationReadiness().ready;
+            stableAtReturn = aStableCalls.load(std::memory_order_acquire);
+        }
+        catch (const std::exception& error) {
+            errorA = error.what();
+        }
+        catch (...) {
+            errorA = "unknown exception";
+        }
+    });
+    struct ReleaseAndJoinA
+    {
+        std::shared_ptr<PauseGate> gate;
+        std::thread& worker;
+        ~ReleaseAndJoinA()
+        {
+            {
+                std::lock_guard<std::mutex> lock(gate->mutex);
+                gate->release = true;
+            }
+            gate->changed.notify_all();
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } releaseGuardA {pauseGate, threadA};
+
+    {
+        std::unique_lock<std::mutex> lock(pauseGate->mutex);
+        ASSERT_TRUE(
+            pauseGate->changed.wait_for(lock, kTimeout, [&] { return pauseGate->entered; }));
+    }
+
+    ASSERT_TRUE(queuedPendingOnRecomputedObject.load(std::memory_order_acquire));
+    ASSERT_FALSE(docA->recomputeCoordinator().hasPendingWork());
+    ASSERT_TRUE(docA->getMutationReadiness().pendingRemoval);
+    ASSERT_TRUE(docA->executionLane()->isIdle());
+    ASSERT_TRUE(docA->executionLane()->hasActiveOwnerWork());
+
+    // Run docB's recompute teardown completely while docA is paused inside
+    // signalRecomputed (with dispatchToOwner active and pending removals queued).
+    struct PeerDoneState
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool done {false};
+        std::string error;
+    };
+    auto peerDone = std::make_shared<PeerDoneState>();
+    std::thread threadB([docB, peerDone] {
+        std::string err;
+        try {
+            docB->recompute();
+        }
+        catch (const std::exception& error) {
+            err = error.what();
+        }
+        catch (...) {
+            err = "unknown exception";
+        }
+        {
+            std::lock_guard<std::mutex> lock(peerDone->mutex);
+            peerDone->error = std::move(err);
+            peerDone->done = true;
+        }
+        peerDone->changed.notify_all();
+    });
+    struct JoinB
+    {
+        std::thread& worker;
+        ~JoinB()
+        {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } joinGuardB {threadB};
+
+    bool docBCompletedWhileAPaused = false;
+    {
+        std::unique_lock<std::mutex> lock(peerDone->mutex);
+        docBCompletedWhileAPaused = peerDone->changed.wait_for(
+            lock, std::chrono::seconds(5), [&] { return peerDone->done; });
+    }
+    const bool docAPendingStillUntouched = (docA->getObject("PendingA") != nullptr);
+    const bool docARecomputingWhilePaused = docA->getMutationReadiness().recomputing;
+
+    {
+        std::lock_guard<std::mutex> lock(pauseGate->mutex);
+        pauseGate->release = true;
+    }
+    pauseGate->changed.notify_all();
+    threadA.join();
+    threadB.join();
+    static_cast<void>(joinGuardB);
+    static_cast<void>(releaseGuardA);
+
+    EXPECT_TRUE(errorA.empty()) << errorA;
+    EXPECT_TRUE(peerDone->error.empty()) << peerDone->error;
+    EXPECT_FALSE(pauseGate->timedOut);
+    EXPECT_TRUE(docBCompletedWhileAPaused)
+        << "docB teardown stalled waiting for docA while docA was paused in signalRecomputed";
+    EXPECT_TRUE(docAPendingStillUntouched);
+    EXPECT_FALSE(docARecomputingWhilePaused);
+    EXPECT_TRUE(pendingRemovedAtReturn);
+    EXPECT_TRUE(readyAtReturn);
+    EXPECT_EQ(stableAtReturn, 1);
+    EXPECT_EQ(aDeletedCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(aDeletedThread, docA->executionLane()->ownerThreadId());
+    EXPECT_EQ(aStableThread, docA->executionLane()->ownerThreadId());
+    EXPECT_EQ(bStableThread, docB->executionLane()->ownerThreadId());
+    EXPECT_TRUE(docA->getMutationReadiness().ready);
+    EXPECT_TRUE(docB->getMutationReadiness().ready);
+    EXPECT_FALSE(docA->executionLane()->hasActiveOwnerWork());
+    EXPECT_FALSE(docB->executionLane()->hasActiveOwnerWork());
+
+    static_cast<void>(aRecomputedObjectConn);
+    static_cast<void>(aRecomputedConn);
+    static_cast<void>(aDeletedConn);
+    static_cast<void>(aStableConn);
+    static_cast<void>(bStableConn);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       foreignTeardownDuringSignalRecomputedDoesNotDropBecameStable)
+{
+    auto* docA = createDocument("TeardownStableDropA");
+    auto* docB = createDocument("TeardownStableDropB");
+    auto* docC = createDocument("TeardownStableDropC");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docC, nullptr);
+    ASSERT_NE(docA->executionLane(), nullptr);
+    ASSERT_NE(docB->executionLane(), nullptr);
+    ASSERT_NE(docC->executionLane(), nullptr);
+
+    auto* featureA = docA->addObject<FeatureTest>("FeatureA");
+    auto* pendingB = docB->addObject<FeatureTest>("PendingB");
+    auto* pendingC = docC->addObject<FeatureTest>("PendingC");
+    ASSERT_NE(featureA, nullptr);
+    ASSERT_NE(pendingB, nullptr);
+    ASSERT_NE(pendingC, nullptr);
+    ASSERT_EQ(docA->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    ASSERT_EQ(docB->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    ASSERT_EQ(docC->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    featureA->touch();
+    pendingB->setStatus(ObjectStatus::PendingRecompute, true);
+    docB->removeObject(pendingB);
+    pendingB->setStatus(ObjectStatus::PendingRecompute, false);
+    pendingC->setStatus(ObjectStatus::PendingRecompute, true);
+    docC->removeObject(pendingC);
+    pendingC->setStatus(ObjectStatus::PendingRecompute, false);
+
+    struct PauseGate
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered {false};
+        bool release {false};
+        bool timedOut {false};
+    };
+    auto pauseA = std::make_shared<PauseGate>();
+    auto pauseC = std::make_shared<PauseGate>();
+
+    std::atomic<int> aStableCalls {0};
+    std::atomic<int> bStableCalls {0};
+    std::atomic<int> cStableCalls {0};
+
+    ::fastsignals::scoped_connection aRecomputedConn = docA->signalRecomputed.connect(
+        [pauseA](const Document&, const std::vector<DocumentObject*>&) {
+            std::unique_lock<std::mutex> lock(pauseA->mutex);
+            pauseA->entered = true;
+            pauseA->changed.notify_all();
+            if (!pauseA->changed.wait_for(lock, kTimeout, [&] { return pauseA->release; })) {
+                pauseA->timedOut = true;
+            }
+        });
+    ::fastsignals::scoped_connection cDeletedConn =
+        docC->signalDeletedObject.connect([pauseC](const DocumentObject&) {
+            std::unique_lock<std::mutex> lock(pauseC->mutex);
+            pauseC->entered = true;
+            pauseC->changed.notify_all();
+            if (!pauseC->changed.wait_for(lock, kTimeout, [&] { return pauseC->release; })) {
+                pauseC->timedOut = true;
+            }
+        });
+    ::fastsignals::scoped_connection aStableConn = docA->signalBecameStable.connect(
+        [&](const Document&) { aStableCalls.fetch_add(1, std::memory_order_release); });
+    ::fastsignals::scoped_connection bStableConn = docB->signalBecameStable.connect(
+        [&](const Document&) { bStableCalls.fetch_add(1, std::memory_order_release); });
+    ::fastsignals::scoped_connection cStableConn = docC->signalBecameStable.connect(
+        [&](const Document&) { cStableCalls.fetch_add(1, std::memory_order_release); });
+
+    std::string errorA;
+    std::thread threadA([&] {
+        try {
+            docA->recompute();
+        }
+        catch (const std::exception& error) {
+            errorA = error.what();
+        }
+    });
+    struct ReleaseGuard
+    {
+        std::shared_ptr<PauseGate> gateA;
+        std::shared_ptr<PauseGate> gateC;
+        std::thread& workerA;
+        ~ReleaseGuard()
+        {
+            {
+                std::lock_guard<std::mutex> lock(gateA->mutex);
+                gateA->release = true;
+            }
+            gateA->changed.notify_all();
+            {
+                std::lock_guard<std::mutex> lock(gateC->mutex);
+                gateC->release = true;
+            }
+            gateC->changed.notify_all();
+            if (workerA.joinable()) {
+                workerA.join();
+            }
+        }
+    } guard {pauseA, pauseC, threadA};
+
+    {
+        std::unique_lock<std::mutex> lock(pauseA->mutex);
+        ASSERT_TRUE(pauseA->changed.wait_for(lock, kTimeout, [&] { return pauseA->entered; }));
+    }
+    ASSERT_FALSE(docA->recomputeCoordinator().hasPendingWork());
+    ASSERT_TRUE(docA->executionLane()->isIdle());
+    ASSERT_TRUE(docA->executionLane()->hasActiveOwnerWork());
+
+    // Start docB's recompute teardown while docA is paused in signalRecomputed,
+    // and hold docB inside its foreign-drain phase (after docB's foreign
+    // admission loop has inspected docA and admitted docC) while docA resumes.
+    auto commandB = submitLaneRecompute(*docB, "peer-teardown-holds-depth");
+    CommandDrain drainB {commandB};
+    {
+        std::unique_lock<std::mutex> lock(pauseC->mutex);
+        ASSERT_TRUE(pauseC->changed.wait_for(lock, kTimeout, [&] { return pauseC->entered; }));
+    }
+    EXPECT_FALSE(docA->getMutationReadiness().recomputing);
+
+    {
+        std::lock_guard<std::mutex> lock(pauseA->mutex);
+        pauseA->release = true;
+    }
+    pauseA->changed.notify_all();
+    threadA.join();
+
+    const int stableCallsAfterAReturned = aStableCalls.load(std::memory_order_acquire);
+    const bool docAReadyAfterReturn = docA->getMutationReadiness().ready;
+
+    {
+        std::lock_guard<std::mutex> lock(pauseC->mutex);
+        pauseC->release = true;
+    }
+    pauseC->changed.notify_all();
+    const auto snapshotB = waitForLaneCommand(commandB);
+    static_cast<void>(drainB);
+    static_cast<void>(guard);
+
+    EXPECT_TRUE(errorA.empty()) << errorA;
+    EXPECT_FALSE(pauseA->timedOut);
+    EXPECT_FALSE(pauseC->timedOut);
+    EXPECT_EQ(snapshotB.state, DocumentCommandState::Completed) << snapshotB.diagnostic;
+    EXPECT_EQ(stableCallsAfterAReturned, 1);
+    EXPECT_TRUE(docAReadyAfterReturn);
+    EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(bStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(cStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(docB->getObject("PendingB"), nullptr);
+    EXPECT_EQ(docC->getObject("PendingC"), nullptr);
+    EXPECT_TRUE(docB->getMutationReadiness().ready);
+    EXPECT_TRUE(docC->getMutationReadiness().ready);
+
+    static_cast<void>(aRecomputedConn);
+    static_cast<void>(cDeletedConn);
+    static_cast<void>(aStableConn);
+    static_cast<void>(bStableConn);
+    static_cast<void>(cStableConn);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       unrelatedIdleDocumentIsNotMarkedRecomputingOrBlockedDuringTeardown)
+{
+    auto* docA = createDocument("TeardownUnrelatedA");
+    auto* docForeignPending = createDocument("TeardownUnrelatedForeignPending");
+    auto* docIdle = createDocument("TeardownUnrelatedIdle");
+    auto* docClosableOwn = createDocument("TeardownClosableOwn");
+    auto* docClosableForeign = createDocument("TeardownClosableForeign");
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docForeignPending, nullptr);
+    ASSERT_NE(docIdle, nullptr);
+    ASSERT_NE(docClosableOwn, nullptr);
+    ASSERT_NE(docClosableForeign, nullptr);
+
+    const std::string closableOwnName = docClosableOwn->getName();
+    const std::string closableForeignName = docClosableForeign->getName();
+
+    auto* pendingA = docA->addObject<FeatureTest>("PendingA");
+    auto* pendingForeign = docForeignPending->addObject<FeatureTest>("PendingForeign");
+    auto* featureIdle = docIdle->addObject<FeatureTest>("FeatureIdle");
+    ASSERT_NE(pendingA, nullptr);
+    ASSERT_NE(pendingForeign, nullptr);
+    ASSERT_NE(featureIdle, nullptr);
+    ASSERT_EQ(docIdle->recomputeAsync()->wait(kTimeout).state, DocumentRecomputeState::Completed);
+    const long initialExecCount = featureIdle->ExecCount.getValue();
+    featureIdle->touch();
+
+    pendingA->setStatus(ObjectStatus::PendingRecompute, true);
+    docA->removeObject(pendingA);
+    pendingA->setStatus(ObjectStatus::PendingRecompute, false);
+
+    struct PauseGate
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered {false};
+        bool release {false};
+        bool timedOut {false};
+    };
+    auto ownDrainGate = std::make_shared<PauseGate>();
+    auto foreignDrainGate = std::make_shared<PauseGate>();
+
+    std::atomic<int> idleStableCalls {0};
+    std::atomic<int> aStableCalls {0};
+    std::atomic<int> foreignPendingStableCalls {0};
+
+    ::fastsignals::scoped_connection aDeletedConn =
+        docA->signalDeletedObject.connect([ownDrainGate](const DocumentObject&) {
+            std::unique_lock<std::mutex> lock(ownDrainGate->mutex);
+            ownDrainGate->entered = true;
+            ownDrainGate->changed.notify_all();
+            if (!ownDrainGate->changed.wait_for(
+                    lock, kTimeout, [&] { return ownDrainGate->release; })) {
+                ownDrainGate->timedOut = true;
+            }
+        });
+    ::fastsignals::scoped_connection foreignDeletedConn =
+        docForeignPending->signalDeletedObject.connect([foreignDrainGate](const DocumentObject&) {
+            std::unique_lock<std::mutex> lock(foreignDrainGate->mutex);
+            foreignDrainGate->entered = true;
+            foreignDrainGate->changed.notify_all();
+            if (!foreignDrainGate->changed.wait_for(
+                    lock, kTimeout, [&] { return foreignDrainGate->release; })) {
+                foreignDrainGate->timedOut = true;
+            }
+        });
+    ::fastsignals::scoped_connection idleStableConn = docIdle->signalBecameStable.connect(
+        [&](const Document&) { idleStableCalls.fetch_add(1, std::memory_order_release); });
+    ::fastsignals::scoped_connection aStableConn = docA->signalBecameStable.connect(
+        [&](const Document&) { aStableCalls.fetch_add(1, std::memory_order_release); });
+    ::fastsignals::scoped_connection foreignStableConn =
+        docForeignPending->signalBecameStable.connect([&](const Document&) {
+            foreignPendingStableCalls.fetch_add(1, std::memory_order_release);
+        });
+
+    auto commandA = submitLaneRecompute(*docA, "unrelated-idle-not-blocked");
+    CommandDrain drainA {commandA};
+    struct ReleaseGates
+    {
+        std::shared_ptr<PauseGate> own;
+        std::shared_ptr<PauseGate> foreign;
+        ~ReleaseGates()
+        {
+            {
+                std::lock_guard<std::mutex> lock(own->mutex);
+                own->release = true;
+            }
+            own->changed.notify_all();
+            {
+                std::lock_guard<std::mutex> lock(foreign->mutex);
+                foreign->release = true;
+            }
+            foreign->changed.notify_all();
+        }
+    } releaseGates {ownDrainGate, foreignDrainGate};
+
+    // Phase 1: docA is draining its own pending removal.
+    {
+        std::unique_lock<std::mutex> lock(ownDrainGate->mutex);
+        ASSERT_TRUE(
+            ownDrainGate->changed.wait_for(lock, kTimeout, [&] { return ownDrainGate->entered; }));
+    }
+    EXPECT_FALSE(docIdle->getMutationReadiness().recomputing);
+    EXPECT_EQ(docIdle->recompute(), 1);
+    EXPECT_EQ(featureIdle->ExecCount.getValue(), initialExecCount + 1);
+    EXPECT_FALSE(featureIdle->isTouched());
+    EXPECT_EQ(idleStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(docIdle->getMutationReadiness().ready);
+    EXPECT_NO_THROW(
+        static_cast<void>(docIdle->collaborationService().captureSemanticRevisions({})));
+    EXPECT_TRUE(GetApplication().closeDocument(closableOwnName.c_str()));
+
+    // Re-dirty docIdle and queue docForeignPending's pending removal before docA
+    // proceeds to foreign pending-removal admission/drain (keeping Phase 1's
+    // docIdle->recompute() from draining docForeignPending prematurely).
+    docIdle->executionLane()->dispatchToOwner([featureIdle] { featureIdle->touch(); });
+    pendingForeign->setStatus(ObjectStatus::PendingRecompute, true);
+    docForeignPending->removeObject(pendingForeign);
+    pendingForeign->setStatus(ObjectStatus::PendingRecompute, false);
+    {
+        std::lock_guard<std::mutex> lock(ownDrainGate->mutex);
+        ownDrainGate->release = true;
+    }
+    ownDrainGate->changed.notify_all();
+
+    // Phase 2: docA is draining docForeignPending's pending removal.
+    {
+        std::unique_lock<std::mutex> lock(foreignDrainGate->mutex);
+        ASSERT_TRUE(foreignDrainGate->changed.wait_for(
+            lock, kTimeout, [&] { return foreignDrainGate->entered; }));
+    }
+    EXPECT_FALSE(docIdle->getMutationReadiness().recomputing);
+    EXPECT_EQ(docIdle->recompute(), 1);
+    EXPECT_EQ(featureIdle->ExecCount.getValue(), initialExecCount + 2);
+    EXPECT_FALSE(featureIdle->isTouched());
+    EXPECT_EQ(idleStableCalls.load(std::memory_order_acquire), 2);
+    EXPECT_TRUE(docIdle->getMutationReadiness().ready);
+    EXPECT_NO_THROW(
+        static_cast<void>(docIdle->collaborationService().captureSemanticRevisions({})));
+    EXPECT_TRUE(GetApplication().closeDocument(closableForeignName.c_str()));
+
+    {
+        std::lock_guard<std::mutex> lock(foreignDrainGate->mutex);
+        foreignDrainGate->release = true;
+    }
+    foreignDrainGate->changed.notify_all();
+
+    const auto snapshotA = waitForLaneCommand(commandA);
+    static_cast<void>(drainA);
+    static_cast<void>(releaseGates);
+
+    EXPECT_FALSE(ownDrainGate->timedOut);
+    EXPECT_FALSE(foreignDrainGate->timedOut);
+    EXPECT_EQ(snapshotA.state, DocumentCommandState::Completed) << snapshotA.diagnostic;
+    EXPECT_EQ(docA->getObject("PendingA"), nullptr);
+    EXPECT_EQ(docForeignPending->getObject("PendingForeign"), nullptr);
+    EXPECT_TRUE(docA->getMutationReadiness().ready);
+    EXPECT_TRUE(docForeignPending->getMutationReadiness().ready);
+    EXPECT_EQ(aStableCalls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(foreignPendingStableCalls.load(std::memory_order_acquire), 1);
+
+    static_cast<void>(aDeletedConn);
+    static_cast<void>(foreignDeletedConn);
+    static_cast<void>(idleStableConn);
+    static_cast<void>(aStableConn);
+    static_cast<void>(foreignStableConn);
 }
