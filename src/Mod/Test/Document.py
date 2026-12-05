@@ -1314,6 +1314,48 @@ class DocumentRecomputeCases(unittest.TestCase):
         self.assertEqual(self.L1.ExecCount, 3)
         self.assertEqual(self.L1.State, ["Up-to-date"])
 
+    def testRecomputeAsyncDoneWaitsUntilPresentationFinishes(self):
+        # done() follows the lane command, not the coordinator. Presentation
+        # still holds the stable-notification gate, and closeDocument refuses
+        # while that gate or the command is active.
+        import threading
+        import time
+
+        self.L1.Integer = self.L1.Integer + 1
+        self.assertEqual(self.Doc.recompute(), 1)
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class Observer:
+            def slotRecomputedDocument(self, doc):
+                if doc.Name != "RecomputeTests":
+                    return
+                entered.set()
+                release.wait(5)
+
+        observer = Observer()
+        FreeCAD.addDocumentObserver(observer)
+        handle = None
+        try:
+            handle = self.Doc.recomputeAsync([self.L1], True, False)
+            self.assertTrue(entered.wait(5), "recompute presentation did not start")
+            self.assertFalse(
+                handle.done(),
+                "done() was true while presentation finalization was still running",
+            )
+        finally:
+            release.set()
+            FreeCAD.removeDocumentObserver(observer)
+
+        self.assertIsNotNone(handle)
+        deadline = time.monotonic() + 10.0
+        while not handle.done():
+            if time.monotonic() >= deadline:
+                self.fail(f"recomputeAsync timed out after presentation: status={handle.status()!r}")
+            time.sleep(0.005)
+        self.assertEqual(self._recomputeStatusState(handle.status()), "completed", handle.status())
+
     def testRecomputeAsyncForceOverridesSkipRecompute(self):
         self.L1.Integer = self.L1.Integer + 1
         self.assertEqual(self.Doc.recompute(), 1)

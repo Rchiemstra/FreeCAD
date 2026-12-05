@@ -656,7 +656,7 @@ bool Application::closeDocument(const char* name)
     }
     if (pos->second->collaborationStableNotificationActive()
         || pos->second->collaborationPendingRemovalProcessing()
-        || pos->second->isTransactionLocked()) {
+        || pos->second->isTransactionLocked() || pos->second->isCloseExcluded()) {
         return false;
     }
     if (MainThreadSignalConfig::hasHooks()
@@ -722,7 +722,7 @@ bool Application::closeDocument(const char* name)
     }
     if (pos->second->collaborationStableNotificationActive()
         || pos->second->collaborationPendingRemovalProcessing()
-        || pos->second->isTransactionLocked()) {
+        || pos->second->isTransactionLocked() || pos->second->isCloseExcluded()) {
         return false;
     }
     if (callerOwnsCollaborationAccess()) {
