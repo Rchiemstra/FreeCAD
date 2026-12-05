@@ -340,6 +340,17 @@ steps:
     commands:
       - sh ci/woodpecker/freecad-debug-build.sh
 
+  # Python half of the diff-line coverage gate: same level as
+  # freecad-debug-build, so the self-tests and coverage.py on the changed
+  # Python files run while FreeCAD compiles. Needs no build.
+  - name: freecad-diff-coverage-py
+    image: *freecad_ci_deps_image
+    pull: true
+    depends_on: [freecad-configure-debug]
+    commands:
+      - cat .ci-images/identity.txt
+      - sh ci/woodpecker/freecad-diff-coverage-py.sh
+
   # Compile the baseline production anchor plus PR-modified C++ translation units
   # using the debug build's generated headers and GCC configuration, with Clang.
   - name: freecad-clang-production
@@ -428,13 +439,15 @@ steps:
       - cat .ci-images/identity.txt
       - sh ci/woodpecker/freecad-backward-compat.sh
 
-  # Diff-line coverage: gcov/llvm-cov and coverage.py on PR-modified lines.
-  # FreeCAD code (src/) and CI tooling are scored apart: changed lines and the
-  # branches on them must each be >= 85% per group. Test files run unscored.
+  # Diff-line coverage: gcov/llvm-cov on PR-modified C/C++ lines (the test
+  # programs and suites run three at a time) plus the Python result of
+  # freecad-diff-coverage-py. FreeCAD code (src/) and CI tooling are scored
+  # apart: changed lines and the branches on them must each be >= 85% per
+  # group. Test files run unscored.
   - name: freecad-diff-coverage
     image: *freecad_ci_deps_image
     pull: true
-    depends_on: [freecad-debug-build]
+    depends_on: [freecad-debug-build, freecad-diff-coverage-py]
     commands:
       - cat .ci-images/identity.txt
       - sh ci/woodpecker/freecad-diff-coverage.sh
@@ -529,16 +542,20 @@ steps:
       - cat .ci-images/identity.txt
       - sh ci/woodpecker/freecad-mcp-live-gui.sh
 
-  # core: four independent shards (collab, sketch, part, rest) run in parallel
-  # after preflight. Each uses TEST_RUN_ID=CORE_SHARD, so its JUnit report and
-  # verdict cannot be overwritten by a sibling. All four must pass independently;
+  # core: four independent shards (collab, sketch, part, rest) run in parallel,
+  # at the same level as preflight, the FreeCAD test steps, live-gui and
+  # diff-coverage. They do not wait for preflight: it only checks that pytest
+  # and freecad_mcp import under FreeCADCmd, which the shards show anyway, and
+  # waiting for it put them a level later, behind the slowest step of that
+  # level. Each uses TEST_RUN_ID=CORE_SHARD, so its JUnit report and verdict
+  # cannot be overwritten by a sibling. All four must pass independently;
   # e2e stays a sibling (does not wait for core).
   # CORE_SHARD selects files; pytest marker stays `core`.
   # Partition: ci/woodpecker/freecad-mcp-core-shards.py
   #
   # Collab, the later shards and e2e use `when.status: [success, failure]`:
-  # without it, a failure in any step of the level before (the FreeCAD unit,
-  # integration and e2e steps, or live-gui) would skip them, although they do
+  # without it, a failure in any step of the level before (arch-tests,
+  # mcp-unit, sidecar or diff-coverage-py) would skip them, although they do
   # not depend on those steps. With it they also run after their own
   # dependencies failed. If images-ready/debug-build never produced FreeCADCmd,
   # freecad-mcp-freecad-tests.sh skips with exit 0 (no 127). If the image gate
@@ -547,7 +564,7 @@ steps:
   - name: freecad-mcp-core-collab
     image: *freecad_ci_mcp_image
     pull: true
-    depends_on: [freecad-mcp-load-preflight, freecad-mcp-unit-tests]
+    depends_on: [freecad-debug-build, freecad-mcp-unit-tests]
     environment:
       MARKER: core
       CORE_SHARD: collab
@@ -566,7 +583,7 @@ steps:
   - name: freecad-mcp-core-sketch
     image: *freecad_ci_mcp_image
     pull: true
-    depends_on: [freecad-mcp-load-preflight, freecad-mcp-unit-tests]
+    depends_on: [freecad-debug-build, freecad-mcp-unit-tests]
     environment:
       MARKER: core
       CORE_SHARD: sketch
@@ -583,7 +600,7 @@ steps:
   - name: freecad-mcp-core-part
     image: *freecad_ci_mcp_image
     pull: true
-    depends_on: [freecad-mcp-load-preflight, freecad-mcp-unit-tests]
+    depends_on: [freecad-debug-build, freecad-mcp-unit-tests]
     environment:
       MARKER: core
       CORE_SHARD: part
@@ -600,7 +617,7 @@ steps:
   - name: freecad-mcp-core-rest
     image: *freecad_ci_mcp_image
     pull: true
-    depends_on: [freecad-mcp-load-preflight, freecad-mcp-unit-tests]
+    depends_on: [freecad-debug-build, freecad-mcp-unit-tests]
     environment:
       MARKER: core
       CORE_SHARD: rest
@@ -617,7 +634,7 @@ steps:
   - name: freecad-mcp-e2e
     image: *freecad_ci_mcp_image
     pull: true
-    depends_on: [freecad-mcp-load-preflight, freecad-mcp-unit-tests]
+    depends_on: [freecad-debug-build, freecad-mcp-unit-tests]
     environment:
       MARKER: e2e
     when:

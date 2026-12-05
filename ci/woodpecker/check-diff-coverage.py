@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 # The tests and "python3 -I" load this file without its folder on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -970,6 +971,23 @@ def _defines_tests(path: Path) -> bool:
     )
 
 
+def _module_files(base: Path, module: str, names: list[str]) -> list[Path]:
+    """The files that ``from <module> import <names>`` may load below ``base``.
+
+    Python runs every package on the way, so a.b.c also loads a/__init__.py and
+    a/b/__init__.py. A name may be a submodule (``from . import support``).
+    """
+    parts = [part for part in module.split(".") if part]
+    candidates = [base / "__init__.py"] if not parts else []
+    for end in range(1, len(parts) + 1):
+        package = base.joinpath(*parts[:end])
+        candidates += [package.with_suffix(".py"), package / "__init__.py"]
+    package = base.joinpath(*parts)
+    for name in names:
+        candidates += [package / f"{name}.py", package / name / "__init__.py"]
+    return candidates
+
+
 def _needs_freecad(repo_root: Path, name: str, seen: set[str] | None = None) -> bool:
     """Tell whether loading a module under src/ needs FreeCAD's own interpreter.
 
@@ -977,6 +995,11 @@ def _needs_freecad(repo_root: Path, name: str, seen: set[str] | None = None) -> 
     package that does. Plain Python cannot load them. ``FreeCAD -t`` runs them in
     the unit, integration and e2e steps. An import inside ``try`` or a function
     does not stop pytest, so it does not count.
+
+    FreeCAD puts src/Mod/<X> on sys.path, and pytest's rootdir logic does the
+    same for a test package inside it. ``from drafttests import auxiliary`` in
+    src/Mod/Draft/drafttests/ is therefore followed into src/Mod/Draft, and an
+    absolute import of a module next to the file is followed too.
     """
     seen = set() if seen is None else seen
     if name in seen or not name.startswith(_FREECAD_PREFIXES):
@@ -987,38 +1010,62 @@ def _needs_freecad(repo_root: Path, name: str, seen: set[str] | None = None) -> 
         tree = ast.parse(path.read_bytes())
     except (OSError, SyntaxError, ValueError):
         return False
+    bases = (repo_root / _python_package_root(name), path.parent)
     for node in tree.body:
         if isinstance(node, ast.Import):
             modules = [alias.name for alias in node.names]
+            candidates = [
+                candidate for module in modules for base in bases for candidate in _module_files(base, module, [])
+            ]
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             modules = [node.module or ""]
+            names = [alias.name for alias in node.names]
+            candidates = [
+                candidate for base in bases for candidate in _module_files(base, node.module or "", names)
+            ]
         elif isinstance(node, ast.ImportFrom):
-            package = path.parents[node.level - 1].joinpath(*(node.module or "").split("."))
-            candidates = [package.with_suffix(".py"), package / "__init__.py"]
-            candidates += [package / f"{alias.name}.py" for alias in node.names]
-            if any(
-                _needs_freecad(repo_root, candidate.relative_to(repo_root).as_posix(), seen)
-                for candidate in candidates
-                if candidate.is_file()
-            ):
-                return True
-            continue
+            modules = []
+            names = [alias.name for alias in node.names]
+            candidates = _module_files(path.parents[node.level - 1], node.module or "", names)
         else:
             continue
         if any(module.split(".")[0] in {"FreeCAD", "FreeCADGui"} for module in modules):
             return True
+        if any(
+            _needs_freecad(repo_root, candidate.relative_to(repo_root).as_posix(), seen)
+            for candidate in candidates
+            if candidate.is_file()
+        ):
+            return True
     return False
 
 
+def _mentions(path: Path, words: set[str]) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(word in text for word in words)
+
+
+def _python_scored(changed: set[str]) -> set[str]:
+    return {name for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES and not is_test_file(name)}
+
+
 def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
-    tests: set[str] = set()
+    """The pytest files to run for the changed Python files.
+
+    Only scored (product) files widen the search: the test_*.py files of their
+    package and folder, and a test_<name>.py next to them. A changed test file
+    runs itself. Next to it, only the tests that name a changed product file
+    run as well, so a one-line test change does not run its whole folder.
+    """
+    python = {name for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES}
+    scored = _python_scored(changed)
+    tests: set[str] = {name for name in python if Path(name).name.startswith("test_")}
     roots: set[Path] = set()
-    for name in changed:
-        if Path(name).suffix.lower() not in _PY_SUFFIXES:
-            continue
+    for name in scored:
         path = Path(name)
-        if path.name.startswith("test_"):
-            tests.add(name)
         sibling = path.with_name("test_" + path.name)
         if (repo_root / sibling).is_file():
             tests.add(sibling.as_posix())
@@ -1032,6 +1079,14 @@ def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
             if any(part in {".git", "__pycache__", "3rdParty"} for part in candidate.parts):
                 continue
             tests.add(candidate.relative_to(repo_root).as_posix())
+    words = {Path(name).stem for name in scored} | {Path(name).stem.replace("-", "_") for name in scored}
+    neighbours = {(repo_root / name).parent for name in python - scored} if words else set()
+    for directory in sorted(neighbours):
+        if not directory.is_dir():
+            continue
+        for candidate in directory.glob("test_*.py"):
+            if _mentions(candidate, words):
+                tests.add(candidate.relative_to(repo_root).as_posix())
     tests = {name for name in tests if _defines_tests(repo_root / name)}
     left_out = {name for name in tests if _needs_freecad(repo_root, name)}
     for name in sorted(left_out):
@@ -1077,11 +1132,72 @@ def coverage_startup_script() -> str:
     )
 
 
-def run_python_coverage(repo_root: Path, changed: set[str], output: Path) -> dict[str, dict[int, LineCov]]:
+# pytest's exit status when a file holds no test it can collect.
+_PYTEST_NO_TESTS = 5
+
+
+def run_pytest_files(
+    repo_root: Path,
+    tests: list[str],
+    prefix: list[str],
+    env: dict[str, str] | None,
+    jobs: int,
+) -> int:
+    """Run each test file in its own pytest process, ``jobs`` at a time.
+
+    pytest-xdist cannot be used: its workers start as ``python -c``, which the
+    coverage start-up script leaves alone. Every failing file is reported, not
+    only the first. Returns the number of cases that ran.
+    """
+
+    def run_one(name: str) -> tuple[str, int, int, str, float]:
+        started = time.monotonic()
+        proc = subprocess.run(
+            [*prefix, "-m", "pytest", "-q", "-p", "no:cacheprovider", name],
+            cwd=repo_root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        return name, proc.returncode, pytest_cases_ran(proc.stdout), proc.stdout, time.monotonic() - started
+
+    executed = 0
+    failures: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        for future in as_completed([pool.submit(run_one, name) for name in tests]):
+            name, status, cases, output, seconds = future.result()
+            print(f"python tests: {name}: {cases} cases, {seconds:.0f}s", flush=True)
+            if status == _PYTEST_NO_TESTS:
+                continue
+            executed += cases
+            if status != 0:
+                failures.append(f"{name} (exit {status}):\n{output[-4000:]}")
+    if failures:
+        raise RuntimeError(f"python tests failed in {len(failures)} file(s):\n" + "\n".join(sorted(failures)))
+    if tests and executed <= 0:
+        raise RuntimeError("python coverage tests executed zero cases")
+    return executed
+
+
+def run_python_coverage(
+    repo_root: Path,
+    changed: set[str],
+    output: Path,
+    jobs: int = 4,
+) -> dict[str, dict[int, LineCov]]:
     tests = _python_test_files(repo_root, changed)
     if not tests:
         return {}
-    sources = sorted({str(Path(name).parent) for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES})
+    scored = _python_scored(changed)
+    if not scored:
+        # Only test files changed. Nothing is scored, so the tests run
+        # without coverage, which is several times faster.
+        print(f"python tests: only test files changed; {len(tests)} file(s) run without coverage", flush=True)
+        run_pytest_files(repo_root, tests, [sys.executable], None, jobs)
+        return {}
+    sources = sorted({str(Path(name).parent) for name in scored})
     output.parent.mkdir(parents=True, exist_ok=True)
     data_file = output.with_suffix(".coverage")
     rc_path = output.with_suffix(".coveragerc")
@@ -1098,13 +1214,10 @@ def run_python_coverage(repo_root: Path, changed: set[str], output: Path) -> dic
     env = dict(os.environ)
     env["COVERAGE_PROCESS_START"] = str(rc_path)
     env["PYTHONPATH"] = str(output.parent) + os.pathsep + env.get("PYTHONPATH", "")
-    proc = _run([
-        sys.executable, "-m", "coverage", "run", f"--rcfile={rc_path}",
-        "-m", "pytest", "-q", *tests,
-    ], cwd=repo_root, env=env)
-    executed = pytest_cases_ran(proc.stdout + proc.stderr)
-    if executed <= 0:
-        raise RuntimeError("python coverage tests executed zero cases")
+    print(f"python coverage: {len(tests)} test file(s), {min(max(1, jobs), len(tests))} at a time", flush=True)
+    run_pytest_files(
+        repo_root, tests, [sys.executable, "-m", "coverage", "run", f"--rcfile={rc_path}"], env, jobs,
+    )
     _run([sys.executable, "-m", "coverage", "combine", f"--rcfile={rc_path}"], cwd=repo_root, env=env)
     _run([
         sys.executable, "-m", "coverage", "json", f"--rcfile={rc_path}", "-o", str(output),
@@ -1342,8 +1455,12 @@ def unittest_cases_ran(output: str) -> int:
     return int(ran[-1]) - int(skipped[-1] if skipped else 0) if ran else 0
 
 
-def run_suite(tree: Path, name: str, gui: bool, env: dict[str, str], home: Path) -> int:
-    """Run one suite inside FreeCAD with a home directory of its own."""
+def private_home(env: dict[str, str], home: Path) -> dict[str, str]:
+    """``env`` with a home, temp, config and data directory of its own.
+
+    Test programs run side by side; FreeCAD's user.cfg, its lock files and
+    temporary documents must not be shared between them.
+    """
     env = dict(env)
     for variable, directory in (
         ("HOME", "home"), ("FREECAD_USER_HOME", "home"), ("TMPDIR", "tmp"),
@@ -1352,15 +1469,33 @@ def run_suite(tree: Path, name: str, gui: bool, env: dict[str, str], home: Path)
         path = home / directory
         path.mkdir(parents=True, exist_ok=True)
         env[variable] = str(path)
+    return env
+
+
+def run_suite(
+    tree: Path, name: str, gui: bool, env: dict[str, str], home: Path, display: int | None = None,
+) -> int:
+    """Run one suite inside FreeCAD with a home directory of its own.
+
+    GUI suites that run side by side get different first display numbers, so
+    two ``xvfb-run -a`` do not pick the same free display at the same moment.
+    """
+    env = private_home(env, home)
     command = ["timeout", "-k", "30", str(_SUITE_TIMEOUT)]
     if gui:
         env.pop("DISPLAY", None)
         env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
         env["QT_QPA_PLATFORM"] = "xcb"
-        command = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24", *command]
+        server = ["-n", str(display)] if display is not None else []
+        command = ["xvfb-run", "-a", *server, "-s", "-screen 0 1024x768x24", *command]
     program = tree / "bin" / ("FreeCAD" if gui else "FreeCADCmd")
     proc = _run([*command, str(program), "-t", name], cwd=tree, env=env)
     return unittest_cases_ran(proc.stdout + proc.stderr)
+
+
+# Test programs that run at once in the coverage step. The step shares the
+# machine with the other test steps of the pipeline.
+_CPP_RUN_JOBS = 3
 
 
 def run_cpp_coverage(
@@ -1424,24 +1559,44 @@ def run_cpp_coverage(
     suites = functional_suites(tree, linked_outputs)
     if not binaries and not suites:
         binaries = binaries_to_run(tree, lib_dir, linked_outputs)
-    executed_tests = 0
-    for binary in binaries:
-        print(f"== coverage run {binary.name} ==", flush=True)
+    def run_binary(binary: Path) -> int:
         proc = _run(
             [str(binary), "--gtest_brief=1"],
             cwd=Path("/tmp") if binary.name == "App_tests_run" else build_dir,
-            env=env,
+            env=private_home(env, private / "home" / binary.name),
         )
-        ran = gtest_cases_ran(proc.stdout + proc.stderr)
-        if ran <= 0:
-            raise RuntimeError(f"{binary.name} executed zero tests")
-        executed_tests += ran
-    for name, gui in suites:
+        return gtest_cases_ran(proc.stdout + proc.stderr)
+
+    # gcov merges the counters of processes that share an object file under a
+    # file lock, so the programs can run at the same time.
+    runs = [(binary.name, lambda binary=binary: run_binary(binary)) for binary in binaries]
+    runs += [
+        (name, lambda name=name, gui=gui, index=index: run_suite(
+            tree, name, gui, env, private / "home" / name, display=100 + 10 * index,
+        ))
+        for index, (name, gui) in enumerate(suites)
+    ]
+
+    def timed(name: str, run) -> tuple[str, int, float]:
         print(f"== coverage run {name} ==", flush=True)
-        ran = run_suite(tree, name, gui, env, private / "home" / name)
-        if ran <= 0:
-            raise RuntimeError(f"{name} executed zero tests")
-        executed_tests += ran
+        started = time.monotonic()
+        return name, run(), time.monotonic() - started
+
+    executed_tests = 0
+    errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, _CPP_RUN_JOBS))) as pool:
+        for future in as_completed([pool.submit(timed, name, run) for name, run in runs]):
+            try:
+                name, ran, seconds = future.result()
+            except RuntimeError as error:
+                errors.append(str(error))
+                continue
+            print(f"== coverage done {name}: {ran} tests, {seconds:.0f}s ==", flush=True)
+            if ran <= 0:
+                errors.append(f"{name} executed zero tests")
+            executed_tests += ran
+    if errors:
+        raise RuntimeError("\n".join(sorted(errors)))
     gcda_files = list((private / "obj").rglob("*.gcda"))
     require_cpp_execution(gcda_files, executed_tests)
     print(f"diff-line coverage: executed {executed_tests} c++ test cases", flush=True)
@@ -1457,19 +1612,102 @@ def run_cpp_coverage(
     return coverage
 
 
-def enforce(repo_root: Path, build_dir: Path, percent: int, jobs: int) -> int:
+# Python coverage works here, inside the checkout: build/ may be a build slot
+# that other pipelines share. Git ignores the folder.
+PYTHON_SCRATCH = Path(".ci-diff-coverage")
+
+
+def _git_head(repo_root: Path) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _python_fingerprint(repo_root: Path, changed: dict[str, set[int]]) -> dict:
+    return {
+        "head": _git_head(repo_root),
+        "changed": {name: sorted(lines) for name, lines in sorted(changed.items())},
+    }
+
+
+def save_python_coverage(
+    path: Path, repo_root: Path, changed: dict[str, set[int]], coverage: dict[str, dict[int, LineCov]],
+) -> None:
+    """Hand the Python result to the step that gives the verdict after the build."""
+    payload = _python_fingerprint(repo_root, changed)
+    payload["files"] = {
+        name: {str(number): [line.count, list(line.branches)] for number, line in sorted(lines.items())}
+        for name, lines in sorted(coverage.items())
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(payload), encoding="utf-8")
+    partial.replace(path)
+
+
+def load_python_coverage(
+    path: Path, repo_root: Path, changed: dict[str, set[int]],
+) -> dict[str, dict[int, LineCov]] | None:
+    """The saved Python result, or None when it is missing or was made for another diff."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        files = {
+            name: {int(number): LineCov(int(count), [int(taken) for taken in branches])
+                   for number, (count, branches) in lines.items()}
+            for name, lines in payload["files"].items()
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f"python coverage: no usable result in {path} ({type(error).__name__}); measuring here", flush=True)
+        return None
+    expected = _python_fingerprint(repo_root, changed)
+    if {key: payload.get(key) for key in expected} != expected:
+        print(f"python coverage: {path} was made for another commit or diff; measuring here", flush=True)
+        return None
+    print(f"python coverage: from {path}", flush=True)
+    return files
+
+
+def enforce(
+    repo_root: Path,
+    build_dir: Path,
+    percent: int,
+    jobs: int,
+    python_json: Path | None = None,
+    python_only: bool = False,
+) -> int:
+    """Run the gate. With ``python_only``, measure the Python lines and save them to ``python_json``.
+
+    The verdict run loads a matching ``python_json`` instead of running the
+    Python tests again, and measures them itself when it does not match.
+    """
     base = detect_git_base(repo_root)
-    print(f"== diff-line coverage against {base} ==")
+    print(f"== diff-line coverage against {base} ==", flush=True)
     changed = measured_sources(parse_added_lines(git_diff(repo_root, base)))
+    py_changed = {name: lines for name, lines in changed.items() if Path(name).suffix.lower() in _PY_SUFFIXES}
+    scratch = repo_root / PYTHON_SCRATCH / "coverage.json"
+    if python_only:
+        if python_json is None:
+            raise ValueError("measuring only Python needs a file to save the result to")
+        coverage = run_python_coverage(repo_root, set(py_changed), scratch, jobs) if py_changed else {}
+        save_python_coverage(python_json, repo_root, py_changed, coverage)
+        print(
+            f"python coverage: {len(py_changed)} changed file(s), {len(coverage)} measured; "
+            "freecad-diff-coverage gives the verdict",
+            flush=True,
+        )
+        return 0
     if not changed:
         print("diff-line coverage: no changed C/C++ or Python lines")
         print("PASS")
         return 0
-    py_names = {name for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES}
+    py_names = set(py_changed)
     cpp_names = {name for name in changed if Path(name).suffix.lower() in _CPP_SUFFIXES + _HEADER_SUFFIXES}
     maps = []
     if py_names:
-        maps.append(run_python_coverage(repo_root, py_names, build_dir.parent / "diff-coverage.json"))
+        saved = load_python_coverage(python_json, repo_root, py_changed) if python_json else None
+        maps.append(saved if saved is not None else run_python_coverage(repo_root, py_names, scratch, jobs))
     if cpp_names:
         maps.append(run_cpp_coverage(repo_root, build_dir, cpp_names, jobs))
     result = evaluate_gate(changed, merge_coverage(*maps), _read_sources(repo_root, changed), percent)
@@ -1500,6 +1738,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gcov-json", action="append", default=[])
     parser.add_argument("--llvm-json", action="append", default=[])
     parser.add_argument("--coverage-json", action="append", default=[])
+    parser.add_argument("--python-only", action="store_true",
+                        help="with --enforce: measure the Python lines only and save them to --python-json")
+    parser.add_argument("--python-json",
+                        help="with --enforce: Python result to save (--python-only) or to load when it matches")
     args = parser.parse_args(argv)
     if args.smoke_tools:
         smoke_tools()
@@ -1517,7 +1759,11 @@ def main(argv: list[str] | None = None) -> int:
         return status
     if args.enforce:
         repo_root = Path(__file__).resolve().parents[2]
-        return enforce(repo_root, repo_root / args.build_dir, args.threshold, args.jobs)
+        python_json = repo_root / args.python_json if args.python_json else None
+        return enforce(
+            repo_root, repo_root / args.build_dir, args.threshold, args.jobs,
+            python_json=python_json, python_only=args.python_only,
+        )
     parser.error("choose --smoke-tools, --enforce, or --diff-file")
     return 2
 

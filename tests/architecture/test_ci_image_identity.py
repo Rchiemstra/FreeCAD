@@ -151,15 +151,17 @@ class KeyTests(ShellFixture):
             {"event": ["tag", "manual"], "status": ["success", "failure"]},
             {"event": ["pull_request", "pull_request_metadata"],
              "status": ["success", "failure"]}]
-        prerequisites = ["freecad-mcp-load-preflight", "freecad-mcp-unit-tests"]
-        for shard in ("collab", "sketch", "part", "rest"):
-            step = steps[f"freecad-mcp-core-{shard}"]
-            self.assertEqual(step["depends_on"], prerequisites)
-            self.assertEqual(step["when"], continue_on_failure)
-        # One level after the FreeCAD test steps and live-gui; a failure there
-        # must not skip them.
-        for name in ("freecad-mcp-core-collab", "freecad-mcp-e2e"):
-            self.assertEqual(steps[name]["when"], continue_on_failure, name)
+        # Same prerequisites as preflight and live-gui, not preflight itself:
+        # waiting for it put the shards one level later.
+        prerequisites = ["freecad-debug-build", "freecad-mcp-unit-tests"]
+        for name in ("freecad-mcp-core-collab", "freecad-mcp-core-sketch", "freecad-mcp-core-part",
+                     "freecad-mcp-core-rest", "freecad-mcp-e2e"):
+            step = steps[name]
+            self.assertEqual(step["depends_on"], prerequisites, name)
+            # A failure in the level before (arch-tests, sidecar,
+            # diff-coverage-py) must not skip them.
+            self.assertEqual(step["when"], continue_on_failure, name)
+        self.assertEqual(steps["freecad-mcp-load-preflight"]["depends_on"], prerequisites)
         self.assertTrue(all(dep in steps for step in steps.values()
                             for dep in step.get("depends_on", [])))
 
