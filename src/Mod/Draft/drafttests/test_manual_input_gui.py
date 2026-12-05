@@ -523,3 +523,84 @@ class DraftGuiManualInput(test_base.DraftTestCaseDoc):
         finally:
             Gui.Snapper.getPoint()
             close_document(other)
+
+
+    def test_point_pick_accept_and_escape_release_real_tracker_callbacks(self):
+        """Accept and Escape stop real mouse tracking before calling the client."""
+        view = gui_utils.get_3d_view()
+        for accept in (True, False):
+            with self.subTest(accept=accept):
+                chosen = []
+                moved = []
+
+                def finished(point):
+                    self.assertIsNone(Gui.Snapper.callbackClick)
+                    self.assertIsNone(Gui.Snapper.callbackMove)
+                    chosen.append(point)
+
+                try:
+                    Gui.Snapper.getPoint(
+                        last=App.Vector(),
+                        callback=finished,
+                        movecallback=lambda point, info: moved.append(point),
+                    )
+                    self.tb.mouse = True
+                    self._move_mouse(view)
+                    self.assertEqual(len(moved), 1)
+                    self.assertIsInstance(moved[0], App.Vector)
+                    self.assertIsNotNone(Gui.Snapper.tracker)
+                    expected = App.Vector(Gui.Snapper.pt)
+                    if accept:
+                        event = coin.SoMouseButtonEvent()
+                        event.setPosition(coin.SbVec2s(50, 50))
+                        event.setButton(coin.SoMouseButtonEvent.BUTTON1)
+                        event.setState(coin.SoButtonEvent.DOWN)
+                        action = coin.SoHandleEventAction(coin.SbViewportRegion(100, 100))
+                        action.setEvent(event)
+                        action.apply(view.getSceneGraph())
+                    else:
+                        self.tb.escape()
+                    self.assertEqual(len(chosen), 1)
+                    if accept:
+                        self._assert_vector_almost_equal(chosen[0], expected)
+                    else:
+                        self.assertIsNone(chosen[0])
+                    self.assertIsNone(Gui.Snapper.callbackClick)
+                    self.assertIsNone(Gui.Snapper.callbackMove)
+                    self._move_mouse(view)
+                    self.assertEqual(len(moved), 1, "finished point pick still tracks the mouse")
+                    self.assertEqual(len(chosen), 1)
+                finally:
+                    Gui.Snapper.getPoint()
+                    Gui.Snapper.off()
+
+    def test_new_point_pick_recovers_after_callback_view_is_closed(self):
+        """A closed callback owner must not prevent picking in the surviving view."""
+        owner = App.newDocument("ClosedPointPickOwner")
+        owner_name = owner.Name
+        closed_view = gui_utils.get_3d_view()
+        moved = []
+        try:
+            Gui.Snapper.getPoint(callback=lambda point: None)
+            self.assertIsNotNone(Gui.Snapper.callbackClick)
+            close_document(owner)
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+            with self.assertRaises(RuntimeError):
+                closed_view.getSceneGraph()
+            App.setActiveDocument(self.doc.Name)
+            Gui.Snapper.getPoint(
+                callback=lambda point: None,
+                movecallback=lambda point, info: moved.append(point),
+            )
+            self.tb.mouse = True
+            self._move_mouse(gui_utils.get_3d_view())
+            self.assertEqual(len(moved), 1)
+            self.assertIsInstance(moved[0], App.Vector)
+            Gui.Snapper.getPoint()
+            self.assertIsNone(Gui.Snapper.callbackClick)
+            self.assertIsNone(Gui.Snapper.callbackMove)
+        finally:
+            Gui.Snapper.getPoint()
+            Gui.Snapper.off()
+            if owner_name in App.listDocuments():
+                close_document(App.getDocument(owner_name))
