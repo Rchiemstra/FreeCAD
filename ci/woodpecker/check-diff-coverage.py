@@ -838,14 +838,18 @@ def coverage_link_command(
     return _expand_ninja(rules[edge.rule], variables)
 
 
-def _run(command: list[str] | str, cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run(
+    command: list[str] | str, cwd: Path | None = None, env: dict[str, str] | None = None,
+    merge_output: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    stderr = subprocess.STDOUT if merge_output else subprocess.PIPE
     if isinstance(command, str):
         proc = subprocess.run(
             ["sh", "-c", command],
             cwd=cwd,
             env=env,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=stderr,
             text=True,
             check=False,
         )
@@ -855,12 +859,12 @@ def _run(command: list[str] | str, cwd: Path | None = None, env: dict[str, str] 
             cwd=cwd,
             env=env,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=stderr,
             text=True,
             check=False,
         )
     if proc.returncode != 0:
-        tail = (proc.stdout + proc.stderr)[-4000:]
+        tail = (proc.stdout + (proc.stderr or ""))[-4000:]
         shown = command if isinstance(command, str) else shlex.join(command)
         raise RuntimeError(f"command failed ({proc.returncode}): {shown}\n{tail}")
     return proc
@@ -1489,8 +1493,117 @@ def run_suite(
         server = ["-n", str(display)] if display is not None else []
         command = ["xvfb-run", "-a", *server, "-s", "-screen 0 1024x768x24", *command]
     program = tree / "bin" / ("FreeCAD" if gui else "FreeCADCmd")
-    proc = _run([*command, str(program), "-t", name], cwd=tree, env=env)
-    return unittest_cases_ran(proc.stdout + proc.stderr)
+    proc = _run([*command, str(program), "-t", name], cwd=tree, env=env, merge_output=True)
+    output = proc.stdout + "\n" + (proc.stderr or "")
+    summaries = list(re.finditer(r"^Ran \d+ tests? in [^\n]*s\s*$", output, re.MULTILINE))
+    tail = output[summaries[-1].end():].lstrip().splitlines() if summaries else []
+    if not tail or not re.fullmatch(r"OK(?: \([^\n]*\))?", tail[0]):
+        raise RuntimeError(f"{name} has no successful final unittest summary\n{output[-4000:]}")
+    return unittest_cases_ran(output)
+
+
+def _freecad_python_names(repo_root: Path, changed: set[str]) -> set[str]:
+    return {name for name in _python_scored(changed)
+            if name.startswith("src/") and _needs_freecad(repo_root, name)}
+
+
+def freecad_python_targets(
+    repo_root: Path, build_dir: Path, changed: set[str],
+) -> tuple[dict[Path, str], list[str]]:
+    """Content-verified build copies and GUI suites for scored embedded Python."""
+    copies: dict[Path, str] = {}
+    suites: set[str] = set()
+    for name in sorted(_freecad_python_names(repo_root, changed)):
+        source = Path(name)
+        if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
+            raise RuntimeError(f"no module GUI suite for embedded Python: {name}")
+        module = source.parts[2]
+        registered = registered_suites(build_dir / "Mod" / module / "InitGui.py")
+        if not registered:
+            raise RuntimeError(f"no GUI test suite registered for {name}")
+        built = build_dir.joinpath(*source.parts[1:])
+        if not built.is_file() or built.read_bytes() != (repo_root / source).read_bytes():
+            raise RuntimeError(f"build copy does not match {name}: {built}")
+        copies[built.resolve()] = name
+        suites.update(registered)
+    return copies, sorted(suites)
+
+
+def load_freecad_python_coverage(
+    payload: dict, repo_root: Path, copies: dict[Path, str],
+) -> dict[str, dict[int, LineCov]]:
+    """Remap only content-verified build files; leave missing data missing."""
+    if payload.get("meta", {}).get("branch_coverage") is not True:
+        raise RuntimeError("embedded Python result has no branch coverage")
+    files = {}
+    for name, entry in payload.get("files", {}).items():
+        path = (repo_root / name).resolve()
+        source = copies.get(path)
+        if source is None:
+            continue
+        if path.read_bytes() != (repo_root / source).read_bytes():
+            raise RuntimeError(f"measured build copy does not match {source}: {path}")
+        files[source] = entry
+    return load_coverage_py_json({"files": files}, repo_root, set(copies.values()))
+
+
+def freecad_coverage_startup_script() -> str:
+    """FreeCAD's CLI sys.exit reaches C exit(), bypassing Python atexit.
+
+    Save before that shortcut without stopping tracing: a test can catch an
+    expected SystemExit and continue running more code afterward.
+    """
+    return coverage_startup_script() + (
+        "import coverage as _fc_diffcov_coverage\n"
+        "_fc_diffcov_exit = sys.exit\n"
+        "def _fc_diffcov_save_and_exit(*args):\n"
+        "    current = _fc_diffcov_coverage.Coverage.current()\n"
+        "    if current is not None:\n"
+        "        current.save()\n"
+        "    _fc_diffcov_exit(*args)\n"
+        "sys.exit = _fc_diffcov_save_and_exit\n"
+    )
+
+
+def run_freecad_python_coverage(
+    repo_root: Path, build_dir: Path, changed: set[str], output: Path,
+) -> dict[str, dict[int, LineCov]]:
+    """Collect branch coverage inside the modules' own FreeCAD GUI runs."""
+    copies, suites = freecad_python_targets(repo_root, build_dir, changed)
+    if not copies:
+        return {}
+    output.parent.mkdir(parents=True, exist_ok=True)
+    private = Path(tempfile.mkdtemp(prefix="gui-", dir=output.parent))
+    rc_path = private / "coveragerc"
+    rc_path.write_text(
+        "[run]\nbranch = True\nparallel = True\n"
+        f"data_file = {private / '.coverage'}\n"
+        "include =\n" + "".join(f"    {path}\n" for path in sorted(copies)),
+        encoding="utf-8",
+    )
+    for suite in suites:
+        home = private / suite
+        env = private_home(dict(os.environ), home)
+        env["COVERAGE_PROCESS_START"] = str(rc_path)
+        # Interpreter.cpp uses PyConfig_InitIsolatedConfig: PYTHONPATH is
+        # ignored, but user_site_directory=1 enables this private user site.
+        version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+        site = Path(env["HOME"]) / ".local" / "lib" / version / "site-packages"
+        site.mkdir(parents=True)
+        # Ubuntu already has sitecustomize.py in the stdlib, ahead of the
+        # user site. usercustomize runs afterward from this private directory.
+        (site / "usercustomize.py").write_text(freecad_coverage_startup_script(), encoding="utf-8")
+        print(f"embedded Python coverage: {suite}", flush=True)
+        if run_suite(build_dir, suite, True, env, home) <= 0:
+            raise RuntimeError(f"{suite} executed zero tests for embedded Python coverage")
+    # Combine the raw arcs before JSON conversion, so different GUI suites
+    # covering opposite branch destinations contribute their union.
+    for command in (
+        ["combine", f"--rcfile={rc_path}"],
+        ["json", f"--rcfile={rc_path}", "-o", str(output)],
+    ):
+        _run([sys.executable, "-m", "coverage", *command], cwd=repo_root)
+    return load_freecad_python_coverage(load_json_path(output), repo_root, copies)
 
 
 # Test programs that run at once in the coverage step. The step shares the
@@ -1707,7 +1820,15 @@ def enforce(
     maps = []
     if py_names:
         saved = load_python_coverage(python_json, repo_root, py_changed) if python_json else None
-        maps.append(saved if saved is not None else run_python_coverage(repo_root, py_names, scratch, jobs))
+        plain = saved if saved is not None else run_python_coverage(repo_root, py_names, scratch, jobs)
+        embedded = _freecad_python_names(repo_root, py_names)
+        # These files must be measured inside FreeCAD. Host mocks cannot
+        # substitute for absent GUI data, or merge branch slots without their
+        # destination identities. The GUI suites combine their raw arcs above.
+        maps.append({name: lines for name, lines in plain.items() if name not in embedded})
+        maps.append(run_freecad_python_coverage(
+            repo_root, build_dir, py_names, repo_root / PYTHON_SCRATCH / "gui" / "coverage.json",
+        ))
     if cpp_names:
         maps.append(run_cpp_coverage(repo_root, build_dir, cpp_names, jobs))
     result = evaluate_gate(changed, merge_coverage(*maps), _read_sources(repo_root, changed), percent)
