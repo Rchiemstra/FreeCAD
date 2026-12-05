@@ -578,7 +578,7 @@ void reportDocumentSaveAdmitted(App::Document& document)
 
 bool submitDocumentClose(App::Document& document, const bool allowApplicationClose)
 {
-    if (App::DocumentWouldBlock::isGuiThread()) {
+    if (App::DocumentWouldBlock::isGuiThread() && !document.propertyMutationFrameActive()) {
         AutoSaver::instance()->cancelRecoveryWrite(document);
     }
     if (!App::DocumentWouldBlock::isGuiThread() || !document.executionLane()) {
