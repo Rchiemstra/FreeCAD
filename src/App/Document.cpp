@@ -7797,13 +7797,15 @@ std::vector<DocumentObject*> Document::getInList(const DocumentObject* me) const
 // assumption is broken by the introduction of PropertyXLink which can link to
 // external object.
 //
-static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
-                                const int options,
-                                 std::vector<DocumentObject*>* depObjs,
-                                 DependencyList* depList,
-                                 std::map<DocumentObject*, Vertex>* objectMap,
-                                 bool* touchCheck = nullptr,
-                                 const Internal::RecomputeLiveMembers* liveMembers = nullptr)
+static void buildDependencyList(
+    const std::vector<DocumentObject*>& objectArray,
+    const int options,
+    std::vector<DocumentObject*>* depObjs,
+    DependencyList* depList,
+    std::map<DocumentObject*, Vertex>* objectMap,
+    bool* touchCheck = nullptr,
+    const Internal::RecomputeLiveMembers* liveMembers = nullptr
+)
 {
     std::map<DocumentObject*, std::vector<DocumentObject*>> outLists;
     std::deque<DocumentObject*> objs;
@@ -7873,7 +7875,10 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
             auto& outList = outLists[objF];
             if (liveMembers) {
                 outList = Internal::planDependencies(
-                    *objF, *liveMembers, GetApplication().isFineGrainedRecomputeEnabled());
+                    *objF,
+                    *liveMembers,
+                    GetApplication().isFineGrainedRecomputeEnabled()
+                );
             }
             else if (GetApplication().isFineGrainedRecomputeEnabled()) {
                 outList = getOutListFineGrained(objF, op);
@@ -7902,9 +7907,11 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
     }
 }
 
-static std::vector<DocumentObject*>
-getDependencyListImpl(const std::vector<DocumentObject*>& objs, int options,
-                      const Internal::RecomputeLiveMembers* liveMembers)
+static std::vector<DocumentObject*> getDependencyListImpl(
+    const std::vector<DocumentObject*>& objs,
+    int options,
+    const Internal::RecomputeLiveMembers* liveMembers
+)
 {
     std::vector<DocumentObject*> ret;
     if ((options & Document::DepSort) == 0) {
@@ -7996,8 +8003,10 @@ getDependencyListImpl(const std::vector<DocumentObject*>& objs, int options,
     return ret;
 }
 
-std::vector<DocumentObject*>
-Document::getDependencyList(const std::vector<DocumentObject*>& objs, int options)
+std::vector<DocumentObject*> Document::getDependencyList(
+    const std::vector<DocumentObject*>& objs,
+    int options
+)
 {
     return getDependencyListImpl(objs, options, nullptr);
 }
@@ -8169,9 +8178,8 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // dependents only.
     const bool forceFeatureExecution = force && !collaborationDerivedRecomputeGranted();
     const auto liveMembers = Internal::recomputeLiveMembers(*this);
-    const auto ordered = getDependencyListImpl(
-        objs.empty() ? d->objectArray : objs,
-        DepSort | options, &liveMembers);
+    const auto ordered
+        = getDependencyListImpl(objs.empty() ? d->objectArray : objs, DepSort | options, &liveMembers);
     // Legacy recompute decides whether each downstream object must execute
     // only after its upstream dependencies have committed.  A detached plan
     // must therefore include the in-document downstream closure of every
@@ -8517,9 +8525,10 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
   An alternative to this method might be:
   https://en.wikipedia.org/wiki/Tarjan%E2%80%99s_strongly_connected_components_algorithm
  */
-std::vector<DocumentObject*>
-DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects,
-                                  const Internal::RecomputeLiveMembers* liveMembers)
+std::vector<DocumentObject*> DocumentP::partialTopologicalSort(
+    const std::vector<DocumentObject*>& objects,
+    const Internal::RecomputeLiveMembers* liveMembers
+)
 {
     std::vector<DocumentObject*> ret;
     ret.reserve(objects.size());
@@ -8565,9 +8574,8 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects,
             degInIt->second.first = degInIt->second.first - 1;
 
             // we need outlist with unique entries
-            auto out = liveMembers
-                ? Internal::planDependencies(*degInIt->first, *liveMembers, false)
-                : degInIt->first->getOutList();
+            auto out = liveMembers ? Internal::planDependencies(*degInIt->first, *liveMembers, false)
+                                   : degInIt->first->getOutList();
             std::sort(out.begin(), out.end());
             out.erase(std::unique(out.begin(), out.end()), out.end());
 

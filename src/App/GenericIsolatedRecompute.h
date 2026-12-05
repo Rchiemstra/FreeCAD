@@ -27,7 +27,10 @@ using RecomputeLiveMembers = std::unordered_set<const DocumentObject*>;
 
 [[nodiscard]] AppExport RecomputeLiveMembers recomputeLiveMembers(const Document& document);
 [[nodiscard]] AppExport std::vector<DocumentObject*> planDependencies(
-    DocumentObject& object, const RecomputeLiveMembers& liveMembers, bool fineGrained);
+    DocumentObject& object,
+    const RecomputeLiveMembers& liveMembers,
+    bool fineGrained
+);
 
 /** Register both trusted sides of the generic isolated-feature protocol. */
 AppExport void ensureGenericIsolatedRecomputeRegistered();

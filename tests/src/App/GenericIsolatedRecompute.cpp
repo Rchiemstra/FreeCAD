@@ -23,6 +23,7 @@
 #include <src/App/InitApplication.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -127,11 +128,11 @@ public:
     mutable std::atomic<int> attachmentCalls {0};
 };
 
-const App::DocumentObject* outgoingProbe = nullptr;
+std::atomic<const App::DocumentObject*> outgoingProbe {nullptr};
 std::atomic<int> outgoingDocumentCalls {0};
 void countOutgoingDocument(const App::DocumentObject* object)
 {
-    if (object == outgoingProbe) {
+    if (object == outgoingProbe.load()) {
         ++outgoingDocumentCalls;
     }
 }
@@ -741,20 +742,30 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSkipsForeignTargets)
     _document->FileName.setValue(App::Application::getTempFileName("outgoing-owner.FCStd"));
     other->FileName.setValue(App::Application::getTempFileName("outgoing-foreign.FCStd"));
     auto* externalLink = dynamic_cast<App::PropertyXLink*>(
-        consumer->addDynamicProperty("App::PropertyXLink", "External"));
+        consumer->addDynamicProperty("App::PropertyXLink", "External")
+    );
     auto* localLink = dynamic_cast<App::PropertyXLink*>(
-        consumer->addDynamicProperty("App::PropertyXLink", "LocalLink"));
+        consumer->addDynamicProperty("App::PropertyXLink", "LocalLink")
+    );
+    auto* externalList = dynamic_cast<App::PropertyXLinkSubList*>(
+        consumer->addDynamicProperty("App::PropertyXLinkSubList", "ExternalList")
+    );
     ASSERT_NE(externalLink, nullptr);
     ASSERT_NE(localLink, nullptr);
+    ASSERT_NE(externalList, nullptr);
     externalLink->setValue(foreign);
     localLink->setValue(local);
+    externalList->setValues({foreign});
     auto preferences = App::GetApplication().GetParameterGroupByPath(
-        "User parameter:BaseApp/Preferences/General");
+        "User parameter:BaseApp/Preferences/General"
+    );
     const bool previous = preferences->GetBool("FineGrainedRecompute", true);
-    struct Guard {
+    struct Guard
+    {
         ParameterGrp::handle preferences;
         bool previous;
-        ~Guard() {
+        ~Guard()
+        {
             App::Internal::documentObjectGetDocumentTestHook().store(nullptr);
             outgoingProbe = nullptr;
             preferences->SetBool("FineGrainedRecompute", previous);
@@ -763,20 +774,27 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSkipsForeignTargets)
     outgoingProbe = foreign;
     App::Internal::documentObjectGetDocumentTestHook().store(&countOutgoingDocument);
     for (bool fine : {false, true}) {
+        SCOPED_TRACE(fine);
         preferences->SetBool("FineGrainedRecompute", fine);
         consumer->purgeTouched();
         local->purgeTouched();
         for (int options : {0, static_cast<int>(App::Document::DepNoXLinked)}) {
+            SCOPED_TRACE(options);
             foreign->attachmentCalls = 0;
             outgoingDocumentCalls = 0;
             auto handle = _document->recomputeAsync({consumer}, false, options);
+            ASSERT_NE(handle, nullptr);
             EXPECT_EQ(foreign->attachmentCalls.load(), 0);
             EXPECT_EQ(outgoingDocumentCalls.load(), 0);
         }
         foreign->attachmentCalls = 0;
         outgoingDocumentCalls = 0;
         const auto request = App::Internal::makeGenericIsolatedRecomputeRequest(
-            *_document, std::vector<App::DocumentObject*> {consumer, local}, "test", "test");
+            *_document,
+            std::vector<App::DocumentObject*> {consumer, local},
+            "test",
+            "test"
+        );
         EXPECT_EQ(foreign->attachmentCalls.load(), 0);
         EXPECT_EQ(outgoingDocumentCalls.load(), 0);
         EXPECT_EQ(node(request, "Consumer").dependencies, std::vector<std::string> {"Local"});
