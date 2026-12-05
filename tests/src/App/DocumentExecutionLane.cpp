@@ -409,11 +409,44 @@ protected:
         return snapshot.terminal();
     }
 
+    void verifyPreSubmitShutdown(const std::string& reason)
+    {
+        auto* lane = doc()->executionLane();
+        ASSERT_NE(lane, nullptr);
+        auto command = lane->dispatchToOwner([&] {
+            auto execution = doc()->executionHandle();
+            const auto outcome = execution.trySubmit(makeRecomputeCommand("shutdown-before-submit"));
+            if (!outcome.accepted()) {
+                throw std::runtime_error(outcome.diagnostic);
+            }
+            App::DocumentCommandHandle handle(outcome.commandId, execution.identity());
+            lane->requestShutdown(reason);
+            return handle;
+        });
+        ASSERT_TRUE(waitForTerminal(command));
+        lane->joinThread();
+        const auto snapshot = command.status();
+        EXPECT_EQ(snapshot.state, App::DocumentCommandState::Cancelled);
+        EXPECT_EQ(snapshot.diagnostic, reason.empty() ? "document closing" : reason);
+        ASSERT_TRUE(snapshot.recompute);
+        EXPECT_FALSE(doc()->recomputeCoordinator().status(snapshot.recompute->id));
+    }
+
     std::string _docName;
     std::string _blockingToken;
     App::Document* _doc {};
     std::shared_ptr<LaneBlockingRecomputeState> _blocking;
 };
+
+TEST_F(DocumentExecutionLaneTest, ShutdownBeforeRecomputeSubmissionKeepsCallerReason)
+{
+    verifyPreSubmitShutdown("native pre-submit shutdown");
+}
+
+TEST_F(DocumentExecutionLaneTest, ShutdownBeforeRecomputeSubmissionUsesDefaultReason)
+{
+    verifyPreSubmitShutdown("");
+}
 
 TEST_F(DocumentExecutionLaneTest, ResultTransferExceptionReachesFutureAndLaneContinues)
 {
@@ -1237,7 +1270,7 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                 }
             }).detach();
 
-            const auto checkShutdown = [] {
+            const auto checkShutdown = [](const std::string& reason) {
                 const auto name = App::GetApplication().getUniqueDocumentName("lane-shutdown");
                 auto* document = App::GetApplication().newDocument(name.c_str(), "testUser");
                 ASSERT_NE(document, nullptr);
@@ -1276,7 +1309,19 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                     EXPECT_EQ(future.wait_for(0s), std::future_status::timeout);
                 }
 
-                lane->requestShutdown("test shutdown with outstanding dispatches");
+                auto execution = document->executionHandle();
+                App::DocumentCommand request;
+                request.kind = App::DocumentCommandKind::Recompute;
+                request.document = execution.identity();
+                request.recompute.emplace();
+                const auto outcome = execution.trySubmit(std::move(request));
+                ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+                App::DocumentCommandHandle command(outcome.commandId, execution.identity());
+                const auto admitted = command.status();
+                ASSERT_TRUE(admitted.recompute);
+                const auto recomputeId = admitted.recompute->id;
+
+                lane->requestShutdown(reason);
                 for (auto& future : queued) {
                     EXPECT_EQ(future.wait_for(0s), std::future_status::timeout);
                 }
@@ -1291,6 +1336,10 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                 // Returning from join proves actual thread exit. The child
                 // watchdog bounds this wait, including a broken shutdown loop.
                 lane->joinThread();
+                EXPECT_EQ(command.status().state, App::DocumentCommandState::Cancelled);
+                EXPECT_EQ(command.status().diagnostic,
+                          reason.empty() ? "document closing" : reason);
+                EXPECT_FALSE(document->recomputeCoordinator().status(recomputeId));
 
                 const auto blockerStatus = blocker.wait_for(0s);
                 EXPECT_EQ(blockerStatus, std::future_status::ready);
@@ -1315,7 +1364,8 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                 }
                 EXPECT_EQ(counter->load(std::memory_order_relaxed), 4);
             };
-            checkShutdown();
+            checkShutdown("test shutdown with outstanding dispatches");
+            checkShutdown("");
             // Fatal assertions return from checkShutdown after releasing the
             // owner. Never enter child fixture teardown on a failing path.
             std::_Exit(::testing::Test::HasFailure() ? 1 : 0);
