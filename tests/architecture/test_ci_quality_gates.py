@@ -37,9 +37,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
 
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
         # The heavy workflows run for the same pull requests as ci.yml, but only
-        # with the label full-ci ("Heavy checks" in ci.yml). ci.yml leaves the
-        # cez/* pull requests to its copy ci-dell.yml. These workflows have no
-        # such copy, so they run for cez/* pull requests too.
+        # with the label full-ci ("Heavy checks" in ci.yml).
         ci_when = self.load_workflow("ci.yml")["when"]
         self.assertEqual([entry["event"] for entry in ci_when],
                          [["manual", "tag"], "pull_request", "pull_request_metadata"])
