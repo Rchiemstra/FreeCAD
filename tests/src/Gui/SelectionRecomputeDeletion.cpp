@@ -22,10 +22,13 @@
 
 #include <src/TimeScale.h>
 
+#include "MainThreadHooks.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -140,8 +143,8 @@ protected:
     void SetUp() override
     {
         deletionMainThread = std::this_thread::get_id();
-        App::MainThreadSignalConfig::setHooks(&isDeletionMainThread, &invokeDeletionMainThread);
-        App::MainThreadSignalConfig::setServiceHook(&serviceDeletionMainThread);
+        hooks.emplace(
+            &isDeletionMainThread, &invokeDeletionMainThread, &serviceDeletionMainThread);
         App::DocumentInitFlags flags;
         flags.createView = false;
         doc = App::GetApplication().newDocument("SelectionRecomputeDeletion", "testUser", flags);
@@ -152,8 +155,7 @@ protected:
     {
         Gui::Selection().clearSelection();
         App::GetApplication().closeDocument(doc->getName());
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
-        App::MainThreadSignalConfig::setServiceHook(nullptr);
+        hooks.reset();
     }
 
     void checkDeletionReplay(bool openTransaction = false, bool reuseName = false,
@@ -161,6 +163,7 @@ protected:
 
     App::Document* doc = nullptr;
     RetirementProbe probe;
+    std::optional<tests::ScopedMainThreadHooks> hooks;
 };
 }
 
