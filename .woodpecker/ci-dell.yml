@@ -34,8 +34,10 @@
 # ci-ubsan, ci-valgrind-helgrind, ci-valgrind-memcheck) take hours, so they do
 # not run on every push. They run for a non-draft pull request with the label
 # `full-ci`: when the label is added (pull_request_metadata with reason
-# labeled), on "Ready for review", and on every push while the label stays.
-# Adding any other label to such a pull request starts them again. A push does
+# label_updated: Woodpecker reports a GitHub "labeled" or "unlabeled" action
+# as label_updated, or label_cleared once no label is left), on "Ready for
+# review", and on every push while the label stays. Adding or removing any
+# other label on such a pull request starts them again. A push does
 # not cancel a run that a label started, because Woodpecker cancels only
 # pipelines of the same event.
 # Add the label when the pull request is ready to merge. Merge only when the

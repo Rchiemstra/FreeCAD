@@ -48,7 +48,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
         not_draft = 'CI_COMMIT_PULL_REQUEST_DRAFT != "true"'
         full_ci = '("," + CI_COMMIT_PULL_REQUEST_LABELS + ",") contains ",full-ci,"'
         ready_or_labeled = ('(CI_PIPELINE_EVENT_REASON == "ready_for_review"'
-                            ' || CI_PIPELINE_EVENT_REASON == "labeled")')
+                            ' || CI_PIPELINE_EVENT_REASON == "label_updated")')
         base_when = [
             {"event": ["manual", "tag"]},
             {"event": "pull_request", "branch": targets,
