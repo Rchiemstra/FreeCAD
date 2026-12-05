@@ -62,6 +62,8 @@ class ResourceLeakTests(unittest.TestCase):
                 "import json, os, sys\n"
                 "from pathlib import Path\n"
                 "mode = os.environ.get('FC_LEAK_MODE', 'pass')\n"
+                "if mode == 'coin':\n"
+                "    print('Coin error: clean report must not allow this')\n"
                 "if mode == 'rc':\n"
                 "    sys.exit(6)\n"
                 "if mode == 'noreport':\n"
@@ -75,6 +77,9 @@ class ResourceLeakTests(unittest.TestCase):
             )
             with mock.patch.dict(os.environ, {"FC_LEAK_MODE": "pass"}):
                 self.assertEqual(self.mod.main([str(exe), "--warmup", "1", "--measured", "2"]), 0)
+            with mock.patch.dict(os.environ, {"FC_LEAK_MODE": "coin"}):
+                with self.assertRaisesRegex(ValueError, "Coin error is never allowed"):
+                    self.mod.main([str(exe), "--warmup", "1", "--measured", "2"])
             for mode in ("rc", "noreport", "leak"):
                 with self.subTest(mode=mode), mock.patch.dict(os.environ, {"FC_LEAK_MODE": mode}):
                     self.assertEqual(self.mod.main([str(exe), "--warmup", "1", "--measured", "2"]), 1)
