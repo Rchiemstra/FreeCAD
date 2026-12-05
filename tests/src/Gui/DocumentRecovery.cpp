@@ -1291,6 +1291,41 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerHonoursGlobalDispatchCap)
     EXPECT_TRUE(QFileInfo::exists(secondArchive));
 }
 
+TEST_F(AutoSaverRecoveryTest, RecoveryOwnerFinishedWriteFreesItsSlotBeforeCompletionPoll)
+{
+    using namespace std::chrono_literals;
+    Gui::RecoveryWriteExecutor owner(nullptr, 1);
+    App::DocumentInitFlags flags; flags.createView = false;
+    const auto name = App::GetApplication().getUniqueDocumentName("recoverySlotSecond");
+    auto* second = App::GetApplication().newDocument(name.c_str(), "second", flags);
+    second->addObject("App::FeatureTest", "Target");
+    Gui::Test::recomputeWithoutBlockingGui(*second);
+    const auto firstLane = document->executionLane()->shared_from_this();
+    const auto secondLane = second->executionLane()->shared_from_this();
+    bool firstDone = false, secondDone = false;
+    const auto cleanup = qScopeGuard([&] {
+        owner.cancelDocument(*document);
+        owner.cancelDocument(*second);
+        EXPECT_TRUE(processEventsUntil([&] { return firstLane->isIdle() && secondLane->isIdle(); }));
+        EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    });
+    // Service only marshalled work: without Qt timers nothing polls the owner.
+    const auto written = [](const std::shared_ptr<App::DocumentExecutionLane>& lane) {
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
+        while (!lane->isIdle() && std::chrono::steady_clock::now() < deadline) {
+            App::MainThreadSignalConfig::serviceMarshalledTasks(2ms);
+        }
+        return lane->isIdle();
+    };
+    ASSERT_TRUE(owner.schedule(*document, {}, [&](bool, std::exception_ptr) { firstDone = true; }));
+    ASSERT_TRUE(written(firstLane));
+    ASSERT_TRUE(owner.schedule(*second, {}, [&](bool, std::exception_ptr) { secondDone = true; }));
+    EXPECT_TRUE(written(secondLane)) << "the finished first write still holds the only slot";
+    EXPECT_FALSE(firstDone);
+    EXPECT_FALSE(secondDone);
+    EXPECT_TRUE(processEventsUntil([&] { return firstDone && secondDone; }));
+}
+
 TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPreservesArchiveAndMetadata)
 {
     Gui::RecoveryWriteExecutor owner;

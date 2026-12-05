@@ -151,9 +151,12 @@ struct RecoveryWriteExecutor::Private
 
     void startPending()
     {
+        // A finished write stays registered until the timer polls it, but it no
+        // longer occupies a worker and must not hold back other documents.
         unsigned running = 0;
         for (const auto& job : jobs) {
-            running += job.future.valid();
+            running += job.future.valid()
+                && job.future.wait_for(0ms) != std::future_status::ready;
         }
         for (auto& job : jobs) {
             if (running == limit) break;
