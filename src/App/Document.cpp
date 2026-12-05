@@ -150,6 +150,16 @@ void invokePostDurableSaveCheckpoint(
         hook(checkpoint);
     }
 }
+
+std::atomic<App::Internal::DocumentRecomputeTeardownListCaptureHook>
+    recomputeTeardownListCaptureHook {nullptr};
+
+void invokeRecomputeTeardownListCapture(const App::Document& document)
+{
+    if (const auto hook = recomputeTeardownListCaptureHook.load(std::memory_order_acquire)) {
+        hook(document);
+    }
+}
 #endif
 
 bool transactionStateBlocksRecoveryWrite(const DocumentP& documentPrivate)
@@ -578,6 +588,12 @@ void Internal::setDocumentPostDurableSaveCheckpointHookForTesting(
     const DocumentPostDurableSaveCheckpointHook hook) noexcept
 {
     postDurableSaveCheckpointHook.store(hook, std::memory_order_release);
+}
+
+void Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(
+    const DocumentRecomputeTeardownListCaptureHook hook) noexcept
+{
+    recomputeTeardownListCaptureHook.store(hook, std::memory_order_release);
 }
 #endif
 
@@ -1042,7 +1058,7 @@ bool Document::collaborationStableReadBlocked() const noexcept
         || mustExecute()
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        || !d->pendingRemove.empty();
+        || d->pendingRemoveQueued.load(std::memory_order_acquire);
 }
 
 bool Document::collaborationRecomputeCaptureBlocked() const noexcept
@@ -1054,7 +1070,7 @@ bool Document::collaborationRecomputeCaptureBlocked() const noexcept
         || d->collaborationReplayingNotifications
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        || !d->pendingRemove.empty();
+        || d->pendingRemoveQueued.load(std::memory_order_acquire);
 }
 
 bool Document::collaborationNestedRecomputeCaptureBlocked() const noexcept
@@ -1073,7 +1089,7 @@ bool Document::collaborationNestedRecomputeCaptureBlocked() const noexcept
         || d->collaborationReplayingNotifications
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        || !d->pendingRemove.empty();
+        || d->pendingRemoveQueued.load(std::memory_order_acquire);
 }
 
 bool Document::collaborationLifecycleMutationBlocked() const noexcept
@@ -1884,7 +1900,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
             return;
         }
         if (d->pendingRemovalProcessing.load(std::memory_order_acquire)
-            || !d->pendingRemove.empty()) {
+            || d->pendingRemoveQueued.load(std::memory_order_acquire)) {
             return;
         }
         try {
@@ -3741,6 +3757,7 @@ CollaborationRollbackResult Document::rollbackCollaborationTransaction() noexcep
         // allocating in the noexcept recovery path.
         d->_RecomputeLog.swap(d->collaborationBoundaryRecomputeLog);
         d->pendingRemove.swap(d->collaborationBoundaryPendingRemove);
+        d->pendingRemoveQueued.store(!d->pendingRemove.empty(), std::memory_order_release);
         d->touchedObjs.swap(d->collaborationBoundaryTouchedObjects);
         for (auto& state : d->collaborationBoundaryObjectSchedulerStates) {
             if (!state.object) {
@@ -5703,7 +5720,7 @@ bool Document::canWriteRecoverySnapshot() const
         && !isPerformingTransaction() && !mustExecute()
         && d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) == 0
         && !d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        && d->pendingRemove.empty();
+        && !d->pendingRemoveQueued.load(std::memory_order_acquire);
 }
 
 DocumentMutationReadiness Document::getMutationReadiness() const
@@ -5721,7 +5738,9 @@ DocumentMutationReadiness Document::getMutationReadiness() const
                 );
                 readiness.recomputing
                     = d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0;
-                readiness.pendingRemoval = d->pendingRemovalProcessing.load(std::memory_order_acquire);
+                readiness.pendingRemoval =
+                    d->pendingRemovalProcessing.load(std::memory_order_acquire)
+                    || d->pendingRemoveQueued.load(std::memory_order_acquire);
                 readiness.ready = false;
                 readiness.diagnostic = readiness.notificationReplay
                     ? "Committed notifications are being replayed"
@@ -5737,7 +5756,7 @@ DocumentMutationReadiness Document::getMutationReadiness() const
     readiness.recomputing = testStatus(Document::Recomputing)
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0;
     readiness.pendingRemoval = d->pendingRemovalProcessing.load(std::memory_order_acquire)
-        || !d->pendingRemove.empty();
+        || d->pendingRemoveQueued.load(std::memory_order_acquire);
     readiness.commitBarrier = d->collaborationCommitNotificationBarrier;
     readiness.notificationReplay = d->collaborationReplayingNotifications;
     readiness.poisoned = d->collaborationCommitPoisoned;
@@ -7940,148 +7959,408 @@ void Document::finalizeEmptyDetachedRecompute()
 
 void Document::finalizeCollaborationRecomputeTeardown()
 {
+    const auto bumpDepth = [](std::atomic<unsigned int>& counter, const char* overflowMessage) {
+        const auto previous = counter.fetch_add(1, std::memory_order_acq_rel);
+        if (previous == std::numeric_limits<unsigned int>::max()) {
+            counter.fetch_sub(1, std::memory_order_release);
+            throw Base::RuntimeError(overflowMessage);
+        }
+    };
+
     // A deletion observer can request a nested recompute while the outer pass
     // is draining pending removals.  The outer pass owns that teardown and is
     // the only pass allowed to publish the subsequent stable notifications.
-    if (d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0) {
-        return;
-    }
-
-    const auto teardownDocuments = GetApplication().getDocuments();
-    std::size_t protectedDocumentCount = 0;
-    try {
-        for (auto* teardownDocument : teardownDocuments) {
-            const auto previous =
-                teardownDocument->d->collaborationStableNotificationDepth.fetch_add(
-                    1, std::memory_order_acq_rel);
-            if (previous == std::numeric_limits<unsigned int>::max()) {
-                teardownDocument->d->collaborationStableNotificationDepth.fetch_sub(
-                    1, std::memory_order_release);
-                throw Base::RuntimeError(
-                    "recompute teardown lifecycle depth overflow");
-            }
-            ++protectedDocumentCount;
-        }
-    }
-    catch (...) {
-        for (std::size_t index = 0; index < protectedDocumentCount; ++index) {
-            teardownDocuments[index]->d->collaborationStableNotificationDepth.fetch_sub(
-                1, std::memory_order_release);
-        }
-        throw;
-    }
+    // Acquire this document's own teardown protection under its serialization
+    // mutex before snapshotting foreign candidates so concurrent teardowns on
+    // other documents cannot double-admit `this` across the snapshot boundary.
+    bool selfNotificationDepthActive = false;
+    bool selfTeardownReadinessActive = false;
     BOOST_SCOPE_EXIT_ALL(&) {
-        for (auto* teardownDocument : teardownDocuments) {
-            teardownDocument->d->collaborationStableNotificationDepth.fetch_sub(
-                1, std::memory_order_release);
+        if (selfTeardownReadinessActive) {
+            d->collaborationRecomputeTeardownDepth.fetch_sub(1, std::memory_order_release);
+        }
+        if (selfNotificationDepthActive) {
+            d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
         }
     };
-
-    std::size_t readinessProtectedDocumentCount = 0;
-    try {
-        for (auto* teardownDocument : teardownDocuments) {
-            const auto previous =
-                teardownDocument->d->collaborationRecomputeTeardownDepth.fetch_add(
-                    1, std::memory_order_acq_rel);
-            if (previous == std::numeric_limits<unsigned int>::max()) {
-                teardownDocument->d->collaborationRecomputeTeardownDepth.fetch_sub(
-                    1, std::memory_order_release);
-                throw Base::RuntimeError(
-                    "recompute teardown readiness depth overflow");
-            }
-            ++readinessProtectedDocumentCount;
+    {
+        std::lock_guard selfCommitLock(collaborationCommitMutex());
+        if (d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0) {
+            return;
         }
+        bumpDepth(d->collaborationStableNotificationDepth,
+                  "recompute teardown lifecycle depth overflow");
+        selfNotificationDepthActive = true;
+        bumpDepth(d->collaborationRecomputeTeardownDepth,
+                  "recompute teardown readiness depth overflow");
+        selfTeardownReadinessActive = true;
     }
-    catch (...) {
-        for (std::size_t index = 0;
-             index < readinessProtectedDocumentCount;
-             ++index) {
-            teardownDocuments[index]->d->collaborationRecomputeTeardownDepth.fetch_sub(
-                1, std::memory_order_release);
-        }
-        throw;
-    }
-    bool teardownReadinessActive = true;
-    BOOST_SCOPE_EXIT_ALL(&) {
-        if (teardownReadinessActive) {
-            for (auto* teardownDocument : teardownDocuments) {
-                teardownDocument->d->collaborationRecomputeTeardownDepth.fetch_sub(
-                    1, std::memory_order_release);
-            }
-        }
-    };
 
-    std::vector<Document*> drainedPendingRemovalDocuments;
-    for (auto* document : teardownDocuments) {
-        decltype(document->d->pendingRemove) objects;
-        objects.swap(document->d->pendingRemove);
-        if (!objects.empty()) {
-            const bool previousProcessing =
-                document->d->pendingRemovalProcessing.exchange(
-                    true, std::memory_order_acq_rel);
-            BOOST_SCOPE_EXIT_ALL(&) {
-                document->d->pendingRemovalProcessing.store(
-                    previousProcessing, std::memory_order_release);
+    const auto drainPendingRemovalsOnOwner = [](Document& target) -> bool {
+        if (target.d->pendingRemove.empty()) {
+            target.d->pendingRemoveQueued.store(false, std::memory_order_release);
+            return false;
+        }
+        const bool previousProcessing =
+            target.d->pendingRemovalProcessing.exchange(true, std::memory_order_acq_rel);
+        decltype(target.d->pendingRemove) objects;
+        objects.swap(target.d->pendingRemove);
+        target.d->pendingRemoveQueued.store(false, std::memory_order_release);
+        BOOST_SCOPE_EXIT_ALL(&) {
+            target.d->pendingRemoveQueued.store(
+                !target.d->pendingRemove.empty(), std::memory_order_release);
+            target.d->pendingRemovalProcessing.store(
+                previousProcessing, std::memory_order_release);
+        };
+        for (auto& object : objects) {
+            auto* const pendingObject =
+                object.getDocumentName() == target.getName()
+                    ? target.getObject(object.getObjectName().c_str())
+                    : nullptr;
+            const auto retainIfStillPending = [&] {
+                if (pendingObject
+                    && target.getObject(object.getObjectName().c_str()) == pendingObject
+                    && std::ranges::find(target.d->pendingRemove, object)
+                        == target.d->pendingRemove.end()) {
+                    target.d->pendingRemove.push_back(object);
+                    target.d->pendingRemoveQueued.store(true, std::memory_order_release);
+                }
             };
-            for (auto& object : objects) {
-                auto* const pendingObject = object.getObject();
-                const auto retainIfStillPending = [&] {
-                    if (pendingObject && object.getObject() == pendingObject
-                        && std::ranges::find(document->d->pendingRemove, object)
-                            == document->d->pendingRemove.end()) {
-                        document->d->pendingRemove.push_back(object);
-                    }
-                };
-                try {
-                    if (pendingObject) {
-                        pendingObject->getDocument()->removeObject(
-                            pendingObject->getNameInDocument());
-                    }
-                    retainIfStillPending();
+            try {
+                if (pendingObject) {
+                    target.removeObject(pendingObject->getNameInDocument());
                 }
-                catch (Base::Exception& error) {
-                    error.reportException();
-                    FC_ERR("error when removing object "
-                           << object.getDocumentName() << '#' << object.getObjectName());
-                    retainIfStillPending();
-                }
-                catch (const std::exception& error) {
-                    FC_ERR("error when removing object "
-                           << object.getDocumentName() << '#' << object.getObjectName()
-                           << ": " << error.what());
-                    retainIfStillPending();
-                }
-                catch (...) {
-                    FC_ERR("unknown error when removing object "
-                           << object.getDocumentName() << '#' << object.getObjectName());
-                    retainIfStillPending();
-                }
+                retainIfStillPending();
+            }
+            catch (Base::Exception& error) {
+                error.reportException();
+                FC_ERR("error when removing object "
+                       << object.getDocumentName() << '#' << object.getObjectName());
+                retainIfStillPending();
+            }
+            catch (const std::exception& error) {
+                FC_ERR("error when removing object "
+                       << object.getDocumentName() << '#' << object.getObjectName()
+                       << ": " << error.what());
+                retainIfStillPending();
+            }
+            catch (...) {
+                FC_ERR("unknown error when removing object "
+                       << object.getDocumentName() << '#' << object.getObjectName());
+                retainIfStillPending();
             }
         }
-        if (!objects.empty() && document->d->pendingRemove.empty()) {
-            drainedPendingRemovalDocuments.push_back(document);
-        }
-    }
+        return target.d->pendingRemove.empty();
+    };
 
-    for (auto* teardownDocument : teardownDocuments) {
-        teardownDocument->d->collaborationRecomputeTeardownDepth.fetch_sub(
-            1, std::memory_order_release);
-    }
-    teardownReadinessActive = false;
-
-    if (d->pendingRemove.empty()
-        && std::ranges::find(drainedPendingRemovalDocuments, this)
-            == drainedPendingRemovalDocuments.end()) {
-        drainedPendingRemovalDocuments.push_back(this);
-    }
-    for (auto* stableDocument : drainedPendingRemovalDocuments) {
-        if (stableDocument->d->collaborationCommitNotificationBarrier) {
-            stableDocument->d->collaborationDeferredNotifications.push_back(
+    const auto publishBecameStableOnOwner = [](Document& target) {
+        if (target.d->collaborationCommitNotificationBarrier) {
+            target.d->collaborationDeferredNotifications.push_back(
                 {CollaborationDeferredNotificationKind::BecameStable});
         }
-        else if (stableDocument->getMutationReadiness().ready) {
-            stableDocument->emitCollaborationBecameStable();
+        else if (target.getMutationReadiness().ready) {
+            target.emitCollaborationBecameStable();
         }
+    };
+
+    // Drain this document's own pending removals first while holding only its
+    // own teardown/notification depths so observers on `*this` never hold
+    // elevated teardown depths on foreign documents.
+    static_cast<void>(drainPendingRemovalsOnOwner(*this));
+
+    // Capture live document identities through the synchronized lifetime
+    // registry instead of traversing Application::DocMap directly.
+    auto& application = GetApplication();
+    const auto candidateIds = application.snapshotLiveCollaborationDocumentIds();
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    invokeRecomputeTeardownListCapture(*this);
+#endif
+
+    // Pin each still-live foreign document before touching any of its state,
+    // and release its LifecyclePin only after its teardown/notification depths
+    // have been restored so closeDocument() cannot destroy it in between.
+    struct AdmittedForeignDocument
+    {
+        Document* document {nullptr};
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+        std::unique_ptr<DocumentCollaborationService::LifecyclePin> pin;
+        bool notificationDepthActive {false};
+        bool teardownDepthActive {false};
+        bool drainedPendingRemoval {false};
+
+        ~AdmittedForeignDocument()
+        {
+            if (document) {
+                if (teardownDepthActive) {
+                    document->d->collaborationRecomputeTeardownDepth.fetch_sub(
+                        1, std::memory_order_release);
+                }
+                if (notificationDepthActive) {
+                    document->d->collaborationStableNotificationDepth.fetch_sub(
+                        1, std::memory_order_release);
+                }
+            }
+            pin.reset();
+        }
+
+        AdmittedForeignDocument() = default;
+        AdmittedForeignDocument(const AdmittedForeignDocument&) = delete;
+        AdmittedForeignDocument& operator=(const AdmittedForeignDocument&) = delete;
+        AdmittedForeignDocument(AdmittedForeignDocument&& other) noexcept
+            : document(std::exchange(other.document, nullptr))
+            , gate(std::move(other.gate))
+            , pin(std::move(other.pin))
+            , notificationDepthActive(std::exchange(other.notificationDepthActive, false))
+            , teardownDepthActive(std::exchange(other.teardownDepthActive, false))
+            , drainedPendingRemoval(std::exchange(other.drainedPendingRemoval, false))
+        {}
+        AdmittedForeignDocument& operator=(AdmittedForeignDocument&&) = delete;
+    };
+
+    const auto selfIdentity = application.collaborationRegistry().identity(*this);
+    const DocumentInstanceId selfInstanceId =
+        selfIdentity ? selfIdentity->instanceId : DocumentInstanceId {0};
+
+    std::vector<AdmittedForeignDocument> admittedForeign;
+    admittedForeign.reserve(candidateIds.size());
+    const auto tryAdmitForeign = [&](const DocumentInstanceId candidateId,
+                                     const bool requirePendingRemoval) -> bool {
+        if (candidateId == 0 || candidateId == selfInstanceId) {
+            return false;
+        }
+        auto gate = application.collaborationLifetimeGate(candidateId);
+        if (!gate) {
+            return false;
+        }
+        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+        if (!*pin) {
+            return false;
+        }
+        Document* const foreign = pin->document();
+        if (!foreign || foreign == this) {
+            return false;
+        }
+        if (requirePendingRemoval
+            && !foreign->d->pendingRemoveQueued.load(std::memory_order_acquire)) {
+            return false;
+        }
+
+        // Synchronize with Application::closeDocument() and active commits
+        // without blocking so overlapping commits cannot AB-BA deadlock.
+        std::unique_lock commitLock(foreign->collaborationCommitMutex(), std::try_to_lock);
+        if (!commitLock.owns_lock()) {
+            return false;
+        }
+        const auto foreignIdentity = application.collaborationRegistry().identity(*foreign);
+        if (!foreignIdentity || foreignIdentity->instanceId != candidateId
+            || foreignIdentity->state != DocumentLifecycleState::Live) {
+            return false;
+        }
+        if (const auto* foreignLane = foreign->executionLane()) {
+            if (foreignLane->isClosingOrShuttingDown() || foreignLane->hasActiveOwnerWork()) {
+                return false;
+            }
+        }
+        if (foreign->testStatus(Document::Recomputing) || foreign->testStatus(Document::Restoring)
+            || foreign->recomputeCoordinator().hasPendingWork()
+            || foreign->collaborationNotificationsReplaying()
+            || foreign->collaborationLifecycleMutationBlocked()
+            || (requirePendingRemoval
+                && !foreign->d->pendingRemoveQueued.load(std::memory_order_acquire))
+            || foreign->d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+
+        AdmittedForeignDocument entry;
+        entry.document = foreign;
+        entry.gate = std::move(gate);
+        entry.pin = std::move(pin);
+        bumpDepth(foreign->d->collaborationStableNotificationDepth,
+                  "recompute teardown lifecycle depth overflow");
+        entry.notificationDepthActive = true;
+        bumpDepth(foreign->d->collaborationRecomputeTeardownDepth,
+                  "recompute teardown readiness depth overflow");
+        entry.teardownDepthActive = true;
+        admittedForeign.push_back(std::move(entry));
+        return true;
+    };
+
+    // Pass 1: admit idle foreign documents that actually have queued pending
+    // removals.  Ordinary recomputes (where no foreign document has pending
+    // removals) short-circuit here without elevating teardown or notification
+    // depths on unrelated idle documents.
+    std::vector<DocumentInstanceId> remainingCandidateIds;
+    remainingCandidateIds.reserve(candidateIds.size());
+    for (const DocumentInstanceId candidateId : candidateIds) {
+        if (candidateId == 0 || candidateId == selfInstanceId) {
+            continue;
+        }
+        if (!tryAdmitForeign(candidateId, /*requirePendingRemoval=*/true)) {
+            remainingCandidateIds.push_back(candidateId);
+        }
+    }
+
+    // Pass 2: when this teardown is actively draining foreign pending removals,
+    // also pin and protect remaining idle live peer documents across the
+    // cross-document deletion and BecameStable notification pass so foreign
+    // deletion/stable observers cannot mutate, commit, or close them mid-pass.
+    if (!admittedForeign.empty()) {
+        for (const DocumentInstanceId candidateId : remainingCandidateIds) {
+            static_cast<void>(tryAdmitForeign(candidateId, /*requirePendingRemoval=*/false));
+        }
+    }
+
+    const auto runOnForeignOwner =
+        [this]<typename Fn>(AdmittedForeignDocument& entry, Fn&& fn)
+            -> std::invoke_result_t<Fn, Document&> {
+        using Result = std::invoke_result_t<Fn, Document&>;
+        Document* const foreign = entry.document;
+        auto* const foreignLane = foreign ? foreign->executionLane() : nullptr;
+        if (!foreign || !foreignLane || foreign->isCollaborationOwnerThread()) {
+            if constexpr (std::is_void_v<Result>) {
+                if (foreign) {
+                    fn(*foreign);
+                }
+                return;
+            }
+            else {
+                return foreign ? fn(*foreign) : Result {};
+            }
+        }
+
+        auto wakeupFlag = std::make_shared<std::atomic<bool>>(false);
+        std::weak_ptr<DocumentExecutionLane> selfLaneWeak;
+        if (auto* selfLane = executionLane(); selfLane && selfLane->isOwnerThread()) {
+            selfLaneWeak = selfLane->shared_from_this();
+        }
+
+        struct CompletionSignal
+        {
+            CompletionSignal(std::shared_ptr<std::atomic<bool>> flagIn,
+                             std::weak_ptr<DocumentExecutionLane> laneIn)
+                : flag(std::move(flagIn))
+                , callerLane(std::move(laneIn))
+            {}
+            CompletionSignal(const CompletionSignal&) = delete;
+            CompletionSignal& operator=(const CompletionSignal&) = delete;
+
+            ~CompletionSignal()
+            {
+                if (flag) {
+                    flag->store(true, std::memory_order_release);
+                }
+                if (auto lane = callerLane.lock()) {
+                    lane->notifyWorkAvailable();
+                }
+            }
+
+            std::shared_ptr<std::atomic<bool>> flag;
+            std::weak_ptr<DocumentExecutionLane> callerLane;
+        };
+        auto completionSignal =
+            std::make_shared<CompletionSignal>(wakeupFlag, std::move(selfLaneWeak));
+
+        auto gate = entry.gate;
+        std::future<Result> future;
+        try {
+            future = foreignLane->postToOwner(
+                [gate = std::move(gate),
+                 fn = std::forward<Fn>(fn),
+                 signal = std::move(completionSignal)]() mutable -> Result {
+                    static_cast<void>(signal);
+                    const DocumentCollaborationService::LifecyclePin ownerPin(gate);
+                    Document* const pinned = ownerPin.document();
+                    if (!pinned) {
+                        if constexpr (std::is_void_v<Result>) {
+                            return;
+                        }
+                        else {
+                            return Result {};
+                        }
+                    }
+                    return fn(*pinned);
+                },
+                /*allowWhileCommandActive=*/false);
+        }
+        catch (const DocumentWouldBlock&) {
+            if constexpr (std::is_void_v<Result>) {
+                return;
+            }
+            else {
+                return Result {};
+            }
+        }
+
+        {
+            std::optional<Base::PyGILStateRelease> releaseGil;
+            if (Py_IsInitialized() && PyGILState_Check()) {
+                releaseGil.emplace();
+            }
+            const auto isReady = [&future] {
+                return future.wait_for(std::chrono::seconds::zero()) == std::future_status::ready;
+            };
+            if (auto* selfLane = executionLane(); selfLane && selfLane->isOwnerThread()) {
+                selfLane->waitForExternalWork(isReady, wakeupFlag);
+            }
+            else if (DocumentWouldBlock::isGuiThread()) {
+                while (!isReady()) {
+                    MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(2));
+                }
+            }
+            else {
+                future.wait();
+            }
+        }
+
+        try {
+            if constexpr (std::is_void_v<Result>) {
+                future.get();
+                return;
+            }
+            else {
+                return future.get();
+            }
+        }
+        catch (const std::future_error&) {
+            if constexpr (std::is_void_v<Result>) {
+                return;
+            }
+            else {
+                return Result {};
+            }
+        }
+    };
+
+    for (auto& entry : admittedForeign) {
+        if (!entry.document->d->pendingRemoveQueued.load(std::memory_order_acquire)) {
+            continue;
+        }
+        entry.drainedPendingRemoval =
+            runOnForeignOwner(entry, [drainPendingRemovalsOnOwner](Document& foreign) {
+                return drainPendingRemovalsOnOwner(foreign);
+            });
+    }
+
+    d->collaborationRecomputeTeardownDepth.fetch_sub(1, std::memory_order_release);
+    selfTeardownReadinessActive = false;
+    for (auto& entry : admittedForeign) {
+        if (entry.teardownDepthActive) {
+            entry.document->d->collaborationRecomputeTeardownDepth.fetch_sub(
+                1, std::memory_order_release);
+            entry.teardownDepthActive = false;
+        }
+    }
+
+    for (auto& entry : admittedForeign) {
+        if (!entry.drainedPendingRemoval) {
+            continue;
+        }
+        runOnForeignOwner(entry, [publishBecameStableOnOwner](Document& foreign) {
+            publishBecameStableOnOwner(foreign);
+        });
+    }
+    if (d->pendingRemove.empty()) {
+        publishBecameStableOnOwner(*this);
     }
 }
 
@@ -8800,6 +9079,7 @@ void Document::removeObject(const char* sName)
         // TODO: shall we allow removal if there is active undo transaction?
         FC_MSG("pending remove of " << sName << " after recomputing document " << getName());
         d->pendingRemove.emplace_back(pos->second);
+        d->pendingRemoveQueued.store(true, std::memory_order_release);
         return;
     }
 
