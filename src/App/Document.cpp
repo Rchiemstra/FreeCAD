@@ -3185,6 +3185,21 @@ Document::InternalTransactionLockScope::~InternalTransactionLockScope()
     _document.unlockTransactionInternal();
 }
 
+Document::CloseExclusionScope::CloseExclusionScope(Document& document)
+    : _document(document)
+{
+    _document.d->closeExclusionDepth.fetch_add(1, std::memory_order_acq_rel);
+}
+
+Document::CloseExclusionScope::~CloseExclusionScope()
+{
+    const auto previous = _document.d->closeExclusionDepth.fetch_sub(1, std::memory_order_acq_rel);
+    if (previous == 0) {
+        _document.d->closeExclusionDepth.store(0, std::memory_order_release);
+        FC_ERR("document close exclusion depth underflow");
+    }
+}
+
 bool Document::isTransactionLocked() const
 {
     return d->TransactionLock > 0;
@@ -7357,6 +7372,11 @@ bool Document::isClosable() const
     return testStatus(Document::Closable);
 }
 
+bool Document::isCloseExcluded() const noexcept
+{
+    return d->closeExclusionDepth.load(std::memory_order_acquire) != 0;
+}
+
 int Document::countObjects() const
 {
     return static_cast<int>(d->objectArray.size());
@@ -8742,6 +8762,12 @@ void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
     d->collaborationInitializationSuppression.erase(pcObject);
 
     publishObjectBoundary();
+
+    // Creation, transaction-append, and activation notifications run inline on
+    // the GUI thread. Refuse close until this function returns so a reentrant
+    // close cannot free the document or the new object before activation
+    // finishes. This does not lock undo: an observer may still book a transaction.
+    CloseExclusionScope closeGuard(*this);
 
     emitCollaborationNewObject(*pcObject);
 

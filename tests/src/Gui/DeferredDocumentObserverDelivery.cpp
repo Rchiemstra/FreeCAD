@@ -7,6 +7,7 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
+#include <App/DocumentObserverPython.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
@@ -626,7 +627,630 @@ protected:
     Gui::Document* _guiDocument {nullptr};
 };
 
+std::string fetchPythonError()
+{
+    PyObject* type = nullptr;
+    PyObject* value = nullptr;
+    PyObject* traceback = nullptr;
+    PyErr_Fetch(&type, &value, &traceback);
+    PyErr_NormalizeException(&type, &value, &traceback);
+    std::string message;
+    if (value) {
+        PyObject* text = PyObject_Str(value);
+        if (text && PyUnicode_Check(text)) {
+            const char* utf8 = PyUnicode_AsUTF8(text);
+            if (utf8) {
+                message = utf8;
+            }
+        }
+        Py_XDECREF(text);
+    }
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(traceback);
+    return message.empty() ? "Python execution failed" : message;
+}
+
+::testing::AssertionResult runPython(PyObject* globals, const char* script)
+{
+    Base::PyGILStateLocker gil;
+    PyObject* result = PyRun_String(script, Py_file_input, globals, globals);
+    if (!result) {
+        return ::testing::AssertionFailure() << fetchPythonError();
+    }
+    Py_DECREF(result);
+    return ::testing::AssertionSuccess();
+}
+
+long pythonLongAttr(PyObject* object, const char* name)
+{
+    PyObject* value = PyObject_GetAttrString(object, name);
+    if (!value) {
+        PyErr_Clear();
+        return -1;
+    }
+    const long number = PyLong_Check(value) ? PyLong_AsLong(value) : -1;
+    Py_DECREF(value);
+    return number;
+}
+
+std::string pythonUnicodeAttr(PyObject* object, const char* name)
+{
+    PyObject* value = PyObject_GetAttrString(object, name);
+    if (!value || value == Py_None) {
+        PyErr_Clear();
+        Py_XDECREF(value);
+        return {};
+    }
+    std::string text;
+    if (PyUnicode_Check(value)) {
+        const char* utf8 = PyUnicode_AsUTF8(value);
+        if (utf8) {
+            text = utf8;
+        }
+    }
+    Py_DECREF(value);
+    return text;
+}
+
+bool pythonIsTrueAttr(PyObject* object, const char* name)
+{
+    PyObject* value = PyObject_GetAttrString(object, name);
+    if (!value) {
+        PyErr_Clear();
+        return false;
+    }
+    const int truth = PyObject_IsTrue(value);
+    Py_DECREF(value);
+    return truth == 1;
+}
+
+class ScopedAppDocumentObserver
+{
+public:
+    /// Takes ownership of one strong reference. The caller acquires it under the GIL.
+    explicit ScopedAppDocumentObserver(PyObject* observer)
+        : _observer(observer)
+    {}
+
+    ~ScopedAppDocumentObserver()
+    {
+        if (!_observer) {
+            return;
+        }
+        Base::PyGILStateLocker gil;
+        App::DocumentObserverPython::removeObserver(Py::Object(_observer, false));
+        Py_DECREF(_observer);
+    }
+
+    ScopedAppDocumentObserver(const ScopedAppDocumentObserver&) = delete;
+    ScopedAppDocumentObserver& operator=(const ScopedAppDocumentObserver&) = delete;
+
+private:
+    PyObject* _observer;
+};
+
+std::string pythonGlobalString(PyObject* globals, const char* name)
+{
+    PyObject* recorded = PyDict_GetItemString(globals, name);
+    if (!recorded || recorded == Py_None || !PyUnicode_Check(recorded)) {
+        return {};
+    }
+    const char* utf8 = PyUnicode_AsUTF8(recorded);
+    return utf8 ? std::string(utf8) : std::string();
+}
+
 }  // namespace
+
+TEST_F(DeferredDocumentObserverDeliveryTest, BlockingCreationCloseDiagnostic)
+{
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* name = PyUnicode_FromString(_documentName.c_str());
+        ASSERT_NE(name, nullptr);
+        ASSERT_EQ(PyDict_SetItemString(_globals, "target_document", name), 0);
+        Py_DECREF(name);
+    }
+
+    // The owner thread emits creation. The GUI slot then runs inside the
+    // blocking invoke while close exclusion is still held.
+    App::Document* document = _document;
+    bool slotRan = false;
+    bool sawBlocking = false;
+    bool sawExcluded = false;
+    const fastsignals::scoped_connection created = document->signalNewObject.connect(
+        [&, document](const App::DocumentObject&) {
+            if (slotRan) {
+                return;
+            }
+            slotRan = true;
+            sawBlocking = App::MainThreadSignalConfig::insideBlockingInvoke();
+            sawExcluded = document->isCloseExcluded();
+            ASSERT_TRUE(runPython(
+                _globals,
+                "import FreeCAD\n"
+                "try:\n"
+                "    FreeCAD.closeDocument(target_document)\n"
+                "except RuntimeError as error:\n"
+                "    creation_close_error = str(error)\n"
+                "else:\n"
+                "    creation_close_error = ''\n"
+            ));
+        }
+    );
+
+    auto* createdObject = _ownerLane->dispatchToOwner([document] {
+        return document->addObject("App::FeatureTest", "CreationCloseProbe");
+    });
+
+    ASSERT_TRUE(slotRan);
+    ASSERT_TRUE(sawBlocking);
+    ASSERT_TRUE(sawExcluded);
+    ASSERT_NE(createdObject, nullptr);
+    ASSERT_EQ(App::GetApplication().getDocument(_documentName.c_str()), document);
+    ASSERT_FALSE(document->isCloseExcluded());
+    const std::string creationError = [&] {
+        Base::PyGILStateLocker gil;
+        return pythonGlobalString(_globals, "creation_close_error");
+    }();
+    EXPECT_NE(creationError.find("close after the notification returns"), std::string::npos)
+        << creationError;
+    EXPECT_EQ(creationError.find("Document.closeAsync()"), std::string::npos) << creationError;
+
+    {
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        ASSERT_TRUE(App::MainThreadSignalConfig::insideBlockingInvoke());
+        ASSERT_FALSE(document->isCloseExcluded());
+        ASSERT_TRUE(runPython(
+            _globals,
+            "import FreeCAD\n"
+            "try:\n"
+            "    FreeCAD.closeDocument(target_document)\n"
+            "except RuntimeError as error:\n"
+            "    blocking_close_error = str(error)\n"
+            "else:\n"
+            "    blocking_close_error = ''\n"
+        ));
+    }
+    const std::string blockingError = [&] {
+        Base::PyGILStateLocker gil;
+        return pythonGlobalString(_globals, "blocking_close_error");
+    }();
+    EXPECT_NE(
+        blockingError.find("use Document.closeAsync() or close after the notification returns"),
+        std::string::npos
+    ) << blockingError;
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), document);
+    EXPECT_EQ(document->getActiveObject(), createdObject);
+}
+
+TEST_F(DeferredDocumentObserverDeliveryTest, CreatedObjectObserverCannotCloseDocument)
+{
+    ASSERT_TRUE(_document->executionLane()->isIdle());
+    ASSERT_FALSE(_document->executionLane()->isOwnerThread());
+    ASSERT_FALSE(App::MainThreadSignalConfig::insideBlockingInvoke());
+    ASSERT_FALSE(_document->isTransactionLocked());
+    ASSERT_FALSE(_document->isCloseExcluded());
+    ASSERT_FALSE(_document->hasPendingTransaction());
+    ASSERT_EQ(_document->getBookedTransactionID(), 0);
+
+    int closeAdmissions = 0;
+    const fastsignals::scoped_connection admission
+        = App::GetApplication().signalBeforeCloseDocumentAdmission.connect([&](App::Document& document) {
+              if (std::string(document.getName()) == _documentName) {
+                  ++closeAdmissions;
+              }
+          });
+    int lifecycleAdmissions = 0;
+    const fastsignals::scoped_connection lifecycleAdmission
+        = App::GetApplication().signalBeforeCloseDocumentLifecycleAdmission.connect(
+            [&](App::Document& document) {
+                if (std::string(document.getName()) == _documentName) {
+                    ++lifecycleAdmissions;
+                }
+            }
+        );
+
+    // Fatal on the base branch before any observer can close the fixture document.
+    {
+        int createdCount = 0;
+        bool createdExcluded = true;
+        bool createdCloseRefused = true;
+        bool createdTransactionOpen = true;
+        bool createdBlocking = false;
+        int activatedCount = 0;
+        bool activatedExcluded = true;
+        bool activatedCloseRefused = true;
+        bool activatedTransactionOpen = true;
+        bool activatedBlocking = false;
+        const auto noteCloseAndTransaction = [&](const char* transactionName,
+                                                 bool& excluded,
+                                                 bool& closeRefused,
+                                                 bool& transactionOpen) {
+            excluded = excluded && _document->isCloseExcluded();
+            // A missing guard must not close the fixture. The fatal assertions
+            // after addObject returns are what report that regression.
+            if (!_document->isCloseExcluded()) {
+                return;
+            }
+            transactionOpen = transactionOpen && !_document->isTransactionLocked();
+            const int booked = _document->openTransaction(transactionName);
+            transactionOpen = transactionOpen && booked != 0
+                && App::GetApplication().getTransactionName(booked) == transactionName;
+            const int admissionsBefore = closeAdmissions;
+            const int lifecycleBefore = lifecycleAdmissions;
+            const bool closed = App::GetApplication().closeDocument(_documentName.c_str());
+            closeRefused = closeRefused && !closed
+                && App::GetApplication().getDocument(_documentName.c_str()) == _document
+                && closeAdmissions == admissionsBefore && lifecycleAdmissions == lifecycleBefore;
+        };
+        const fastsignals::scoped_connection created = _document->signalNewObject.connect(
+            [&](const App::DocumentObject&) {
+                ++createdCount;
+                noteCloseAndTransaction(
+                    "DuringNewObject",
+                    createdExcluded,
+                    createdCloseRefused,
+                    createdTransactionOpen
+                );
+                createdBlocking = createdBlocking
+                    || App::MainThreadSignalConfig::insideBlockingInvoke();
+            }
+        );
+        const fastsignals::scoped_connection activated = _document->signalActivatedObject.connect(
+            [&](const App::DocumentObject&) {
+                ++activatedCount;
+                noteCloseAndTransaction(
+                    "DuringActivatedObject",
+                    activatedExcluded,
+                    activatedCloseRefused,
+                    activatedTransactionOpen
+                );
+                activatedBlocking = activatedBlocking
+                    || App::MainThreadSignalConfig::insideBlockingInvoke();
+            }
+        );
+
+        ASSERT_FALSE(PyGILState_Check());
+        auto* probe = _document->addObject("App::FeatureTest", "LockProbe");
+        ASSERT_NE(probe, nullptr);
+        ASSERT_GE(createdCount, 1);
+        ASSERT_GE(activatedCount, 1);
+        ASSERT_FALSE(createdBlocking);
+        ASSERT_FALSE(activatedBlocking);
+        ASSERT_TRUE(createdExcluded);
+        ASSERT_TRUE(activatedExcluded);
+        ASSERT_TRUE(createdCloseRefused);
+        ASSERT_TRUE(activatedCloseRefused);
+        ASSERT_TRUE(createdTransactionOpen);
+        ASSERT_TRUE(activatedTransactionOpen);
+        EXPECT_FALSE(_document->isCloseExcluded());
+        EXPECT_FALSE(_document->isTransactionLocked());
+        EXPECT_EQ(
+            App::GetApplication().getTransactionName(_document->getBookedTransactionID()),
+            "DuringActivatedObject"
+        );
+        _document->abortTransaction();
+        EXPECT_EQ(_document->getBookedTransactionID(), 0);
+        EXPECT_EQ(_document->getActiveObject(), probe);
+        EXPECT_EQ(closeAdmissions, 0);
+        EXPECT_EQ(lifecycleAdmissions, 0);
+    }
+
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* name = PyUnicode_FromString(_documentName.c_str());
+        ASSERT_NE(name, nullptr);
+        ASSERT_EQ(PyDict_SetItemString(_globals, "target_document", name), 0);
+        Py_DECREF(name);
+    }
+    ASSERT_TRUE(runPython(
+        _globals,
+        "import FreeCAD\n"
+        "\n"
+        "class ClosingObserver:\n"
+        "    def __init__(self):\n"
+        "        self.document_name = target_document\n"
+        "        self.object_name = 'CloseTarget'\n"
+        "        self.calls = 0\n"
+        "        self.error = None\n"
+        "        self.removed = False\n"
+        "        self.booked = False\n"
+        "        self.transaction_error = None\n"
+        "    def slotCreatedObject(self, obj):\n"
+        "        document = getattr(obj, 'Document', None)\n"
+        "        document_name = document.Name if document is not None else None\n"
+        "        if document_name != self.document_name or obj.Name != self.object_name:\n"
+        "            return\n"
+        "        self.calls += 1\n"
+        "        try:\n"
+        "            document.openTransaction('CreatedObject')\n"
+        "            self.booked = True\n"
+        "        except Exception as error:\n"
+        "            self.transaction_error = str(error)\n"
+        "        try:\n"
+        "            FreeCAD.closeDocument(self.document_name)\n"
+        "        except RuntimeError as error:\n"
+        "            self.error = str(error)\n"
+        "        finally:\n"
+        "            if not self.removed:\n"
+        "                FreeCAD.removeDocumentObserver(self)\n"
+        "                self.removed = True\n"
+        "\n"
+        "closing_observer = ClosingObserver()\n"
+        "FreeCAD.addDocumentObserver(closing_observer)\n"
+    ));
+
+    PyObject* observer = nullptr;
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* borrowed = PyDict_GetItemString(_globals, "closing_observer");
+        if (borrowed) {
+            Py_INCREF(borrowed);
+        }
+        observer = borrowed;
+    }
+    ScopedAppDocumentObserver observerGuard(observer);
+    ASSERT_NE(observer, nullptr);
+
+    ASSERT_FALSE(PyGILState_Check());
+    auto* created = _document->addObject("App::FeatureTest", "CloseTarget");
+    ASSERT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+    ASSERT_NE(created, nullptr);
+    ASSERT_EQ(_document->getActiveObject(), created);
+    ASSERT_STREQ(created->getNameInDocument(), "CloseTarget");
+    EXPECT_FALSE(_document->isCloseExcluded());
+    EXPECT_FALSE(_document->isTransactionLocked());
+    EXPECT_EQ(
+        App::GetApplication().getTransactionName(_document->getBookedTransactionID()),
+        "CreatedObject"
+    );
+    EXPECT_EQ(closeAdmissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+
+    long calls = -1;
+    std::string error;
+    std::string transactionError;
+    bool removed = false;
+    bool booked = false;
+    {
+        Base::PyGILStateLocker gil;
+        calls = pythonLongAttr(observer, "calls");
+        error = pythonUnicodeAttr(observer, "error");
+        transactionError = pythonUnicodeAttr(observer, "transaction_error");
+        removed = pythonIsTrueAttr(observer, "removed");
+        booked = pythonIsTrueAttr(observer, "booked");
+    }
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(removed);
+    EXPECT_TRUE(booked) << transactionError;
+    EXPECT_TRUE(transactionError.empty()) << transactionError;
+    EXPECT_NE(error.find(_documentName), std::string::npos) << error;
+    EXPECT_NE(error.find("not closable"), std::string::npos) << error;
+
+    ASSERT_TRUE(runPython(
+        _globals,
+        "import FreeCAD\n"
+        "FreeCAD.closeDocument(target_document)\n"
+    ));
+    ASSERT_EQ(App::GetApplication().getDocument(_documentName.c_str()), nullptr);
+    _document = nullptr;
+    _guiDocument = nullptr;
+}
+
+TEST_F(DeferredDocumentObserverDeliveryTest, OwnerThreadCloseExclusionRefusesGuiCloseUntilRelease)
+{
+    // The owner thread acquires and releases the close guard while this GUI
+    // thread reads it. A later held window must refuse close before admission,
+    // and close must succeed after the guard unwinds.
+    enum class Phase
+    {
+        Start,
+        GuiReading,
+        CyclesDone,
+        ReadyForHold,
+        GuardHeld,
+        GuiSawRefusal,
+        GuardReleased,
+        Abort,
+    };
+    std::mutex mutex;
+    std::condition_variable changed;
+    Phase phase = Phase::Start;
+    int closeAdmissions = 0;
+    int lifecycleAdmissions = 0;
+    const fastsignals::scoped_connection admission
+        = App::GetApplication().signalBeforeCloseDocumentAdmission.connect([&](App::Document& document) {
+              if (std::string(document.getName()) == _documentName) {
+                  ++closeAdmissions;
+              }
+          });
+    const fastsignals::scoped_connection lifecycleAdmission
+        = App::GetApplication().signalBeforeCloseDocumentLifecycleAdmission.connect(
+            [&](App::Document& document) {
+                if (std::string(document.getName()) == _documentName) {
+                    ++lifecycleAdmissions;
+                }
+            }
+        );
+
+    auto ownerTask = _ownerLane->postToOwner([&] {
+        {
+            std::unique_lock lock(mutex);
+            if (!changed.wait_for(lock, 5s, [&] {
+                    return phase == Phase::GuiReading || phase == Phase::Abort;
+                })) {
+                throw std::runtime_error("close exclusion test: GUI did not start reading");
+            }
+            if (phase == Phase::Abort) {
+                return;
+            }
+        }
+        for (int cycle = 0; cycle < 200; ++cycle) {
+            {
+                std::lock_guard lock(mutex);
+                if (phase == Phase::Abort) {
+                    return;
+                }
+            }
+            App::Document::CloseExclusionScope scope(*_document);
+        }
+        {
+            std::lock_guard lock(mutex);
+            if (phase == Phase::Abort) {
+                return;
+            }
+            phase = Phase::CyclesDone;
+        }
+        changed.notify_all();
+        {
+            std::unique_lock lock(mutex);
+            if (!changed.wait_for(lock, 5s, [&] {
+                    return phase == Phase::ReadyForHold || phase == Phase::Abort;
+                })) {
+                throw std::runtime_error("close exclusion test: GUI did not request the held guard");
+            }
+            if (phase == Phase::Abort) {
+                return;
+            }
+        }
+        {
+            App::Document::CloseExclusionScope scope(*_document);
+            {
+                std::lock_guard lock(mutex);
+                if (phase != Phase::Abort) {
+                    phase = Phase::GuardHeld;
+                }
+            }
+            changed.notify_all();
+            std::unique_lock lock(mutex);
+            if (!changed.wait_for(lock, 5s, [&] {
+                    return phase == Phase::GuiSawRefusal || phase == Phase::Abort;
+                })) {
+                throw std::runtime_error("close exclusion test: GUI did not observe the refusal");
+            }
+        }
+        {
+            std::lock_guard lock(mutex);
+            if (phase != Phase::Abort) {
+                phase = Phase::GuardReleased;
+            }
+        }
+        changed.notify_all();
+    });
+    struct ReleaseOwner
+    {
+        std::future<void>& task;
+        std::mutex& mutex;
+        std::condition_variable& changed;
+        Phase& phase;
+        ~ReleaseOwner()
+        {
+            {
+                std::lock_guard lock(mutex);
+                phase = Phase::Abort;
+            }
+            changed.notify_all();
+            if (task.valid()) {
+                task.wait();
+            }
+        }
+    } releaseOwner {ownerTask, mutex, changed, phase};
+
+    {
+        std::lock_guard lock(mutex);
+        phase = Phase::GuiReading;
+    }
+    changed.notify_all();
+    const auto raceDeadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < raceDeadline) {
+        static_cast<void>(_document->isCloseExcluded());
+        std::lock_guard lock(mutex);
+        if (phase == Phase::CyclesDone || phase == Phase::Abort) {
+            break;
+        }
+    }
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(phase, Phase::CyclesDone);
+        phase = Phase::ReadyForHold;
+    }
+    changed.notify_all();
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(lock, 5s, [&] {
+            return phase == Phase::GuardHeld || phase == Phase::Abort;
+        }));
+        ASSERT_EQ(phase, Phase::GuardHeld);
+    }
+
+    ASSERT_TRUE(_document->isCloseExcluded());
+    ASSERT_FALSE(App::GetApplication().closeDocument(_documentName.c_str()));
+    ASSERT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+    EXPECT_EQ(closeAdmissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* name = PyUnicode_FromString(_documentName.c_str());
+        ASSERT_NE(name, nullptr);
+        ASSERT_EQ(PyDict_SetItemString(_globals, "target_document", name), 0);
+        Py_DECREF(name);
+    }
+    ASSERT_TRUE(runPython(
+        _globals,
+        "import FreeCAD\n"
+        "try:\n"
+        "    FreeCAD.closeDocument(target_document)\n"
+        "except RuntimeError as error:\n"
+        "    close_error = str(error)\n"
+        "else:\n"
+        "    close_error = ''\n"
+    ));
+    std::string closeError;
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* recorded = PyDict_GetItemString(_globals, "close_error");
+        if (recorded && PyUnicode_Check(recorded)) {
+            const char* utf8 = PyUnicode_AsUTF8(recorded);
+            if (utf8) {
+                closeError = utf8;
+            }
+        }
+    }
+    EXPECT_NE(closeError.find("not closable"), std::string::npos) << closeError;
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+    EXPECT_EQ(closeAdmissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+
+    {
+        std::lock_guard lock(mutex);
+        phase = Phase::GuiSawRefusal;
+    }
+    changed.notify_all();
+    const auto releaseDeadline = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < releaseDeadline) {
+        static_cast<void>(_document->isCloseExcluded());
+        std::lock_guard lock(mutex);
+        if (phase == Phase::GuardReleased || phase == Phase::Abort) {
+            break;
+        }
+    }
+    {
+        std::lock_guard lock(mutex);
+        ASSERT_EQ(phase, Phase::GuardReleased);
+    }
+    EXPECT_NO_THROW(ownerTask.get());
+    ASSERT_FALSE(_document->isCloseExcluded());
+
+    ASSERT_TRUE(runPython(
+        _globals,
+        "import FreeCAD\n"
+        "FreeCAD.closeDocument(target_document)\n"
+    ));
+    ASSERT_EQ(App::GetApplication().getDocument(_documentName.c_str()), nullptr);
+    _document = nullptr;
+    _guiDocument = nullptr;
+}
 
 TEST_F(DeferredDocumentObserverDeliveryTest,
        DeferredNativeCreationDeliversOncePerIntendedSubscriber)
