@@ -17,6 +17,7 @@
 #include <Base/Exception.h>
 #include <App/PropertyStandard.h>
 #include <Base/Interpreter.h>
+#include <Base/Reader.h>
 #include <Base/Tools.h>
 #include <Mod/Spreadsheet/App/Sheet.h>
 #include <Mod/Spreadsheet/App/Cell.h>
@@ -1662,6 +1663,43 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, FirstExternalFormulaProtectsLa
     ASSERT_NO_THROW(_sheet->setCell("A1", formula.c_str()));
     ASSERT_TRUE(notified);
     beforeChange.disconnect();
+    ASSERT_NO_THROW(target->Label.setValue("Renamed"));
+    ASSERT_TRUE(_document->recompute());
+    const auto* value = freecad_cast<App::PropertyFloat*>(_sheet->getPropertyByName("A1"));
+    ASSERT_NE(value, nullptr);
+    EXPECT_DOUBLE_EQ(value->getValue(), 42.5);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, PastedExternalFormulaProtectsLabelThroughRangeUpdate)
+{
+    ScopedTemporaryDirectory temporary("fc_spreadsheet_paste_label_");
+    ASSERT_TRUE(_document->saveAs((temporary.path / "dependent.FCStd").string().c_str()));
+
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("paste-source");
+    auto* source = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { app.closeDocument(name.c_str()); });
+    auto* target = source->addObject<App::FeatureTest>("Source");
+    target->Label.setValue("Original Label");
+    target->Float.setValue(42.5);
+    ASSERT_TRUE(source->saveAs((temporary.path / "source.FCStd").string().c_str()));
+
+    bool notified = false;
+    fastsignals::scoped_connection rangeUpdated = _sheet->rangeUpdated.connect([&](App::Range) {
+        if (!std::exchange(notified, true)) {
+            EXPECT_THROW(target->Label.setValue("Renamed"), App::DocumentWouldBlock);
+        }
+    });
+    std::istringstream xml(
+        std::string("<Cells count=\"1\"><Range from=\"A1\" to=\"A1\" count=\"1\">")
+        + "<Cell address=\"A1\" content=\"=" + source->getName()
+        + "#&lt;&lt;Original Label&gt;&gt;.Float\"/></Range></Cells>"
+    );
+    Base::XMLReader reader("<memory>", xml);
+    _sheet->getCells()->pasteCells(reader, App::Range("A1:A1"));
+    EXPECT_TRUE(notified);
+    rangeUpdated.disconnect();
+
     ASSERT_NO_THROW(target->Label.setValue("Renamed"));
     ASSERT_TRUE(_document->recompute());
     const auto* value = freecad_cast<App::PropertyFloat*>(_sheet->getPropertyByName("A1"));

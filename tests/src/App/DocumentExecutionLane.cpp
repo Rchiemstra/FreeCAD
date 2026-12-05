@@ -1036,6 +1036,191 @@ TEST_F(DocumentExecutionLaneTest, FirstExternalExpressionProtectsLabelDuringNoti
     EXPECT_DOUBLE_EQ(owner->Float.getValue(), 42);
 }
 
+TEST_F(DocumentExecutionLaneTest, RemovalCallbacksCannotRelinkRetiringObject)
+{
+    doc()->setTransactionMode(0);
+    auto* victim = doc()->addObject<App::FeatureTest>("Victim");
+    auto* first = doc()->addObject<App::FeatureTest>("First");
+    auto* second = doc()->addObject<App::FeatureTest>("Second");
+    first->LinkSub.setValue(victim);
+    second->LinkSub.setValue(victim);
+    bool called = false;
+    fastsignals::scoped_connection changed = second->signalChanged.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == &second->LinkSub && !std::exchange(called, true)) {
+                EXPECT_EQ(first->LinkSub.getValue(), nullptr);
+                EXPECT_THROW(first->LinkSub.setValue(victim), App::DocumentWouldBlock);
+            }
+        }
+    );
+
+    doc()->removeObject("Victim");
+    const auto* remaining = first->LinkSub.getValue();
+    if (remaining) {
+        // Clear without dereferencing a retired object on the regression baseline.
+        first->LinkSub.setScope(App::LinkScope::Hidden);
+        first->LinkSub.setValue(nullptr);
+    }
+    EXPECT_TRUE(called);
+    EXPECT_EQ(remaining, nullptr);
+    EXPECT_EQ(second->LinkSub.getValue(), nullptr);
+    EXPECT_EQ(doc()->getObject("Victim"), nullptr);
+}
+
+TEST_F(DocumentExecutionLaneTest, IndexedLinkReplacementRevalidatesAfterNotification)
+{
+    doc()->setTransactionMode(0);
+    auto* old = doc()->addObject<App::FeatureTest>("Old");
+    auto* proposed = doc()->addObject<App::FeatureTest>("Proposed");
+    auto* replacement = doc()->addObject<App::FeatureTest>("Replacement");
+    auto* owner = doc()->addObject<App::FeatureTest>("Owner");
+    owner->LinkList.setValues({old});
+    {
+        bool called = false;
+        fastsignals::scoped_connection before = owner->signalBeforeChange.connect(
+            [&](const App::DocumentObject&, const App::Property& property) {
+                if (&property == &owner->LinkList && !std::exchange(called, true)) {
+                    EXPECT_THROW(doc()->removeObject("Old"), App::DocumentWouldBlock);
+                }
+            }
+        );
+        owner->LinkList.set1Value(0, proposed);
+        EXPECT_TRUE(called);
+    }
+    EXPECT_EQ(owner->LinkList.getValues(), (std::vector<App::DocumentObject*> {proposed}));
+    ASSERT_EQ(doc()->getObject("Old"), old);
+    EXPECT_FALSE(old->isInInList(owner));
+    EXPECT_TRUE(proposed->isInInList(owner));
+
+    bool called = false;
+    fastsignals::scoped_connection before = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == &owner->LinkList && !std::exchange(called, true)) {
+                owner->LinkList.set1Value(0, replacement);
+            }
+        }
+    );
+    EXPECT_THROW(owner->LinkList.set1Value(0, old), App::DocumentWouldBlock);
+    EXPECT_TRUE(called);
+    EXPECT_EQ(owner->LinkList.getValues(), (std::vector<App::DocumentObject*> {replacement}));
+    EXPECT_TRUE(replacement->isInInList(owner));
+    EXPECT_FALSE(proposed->isInInList(owner));
+    EXPECT_FALSE(old->isInInList(owner));
+}
+
+TEST_F(DocumentExecutionLaneTest, LinkSubRenameRejectsReentrantLabelChange)
+{
+    auto* group = doc()->addObject<App::DocumentObjectGroup>("Group");
+    auto* target = doc()->addObject<App::FeatureTest>("Old");
+    auto* owner = doc()->addObject<App::FeatureTest>("Owner");
+    group->addObject(target);
+    owner->LinkSub.setValue(group, {"$Old."});
+    bool called = false;
+    fastsignals::scoped_connection changed = target->signalChanged.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == &target->Label && !std::exchange(called, true)) {
+                EXPECT_THROW(target->Label.setValue("Final"), App::DocumentWouldBlock);
+            }
+        }
+    );
+
+    target->Label.setValue("Middle");
+    EXPECT_TRUE(called);
+    ASSERT_EQ(owner->LinkSub.getSubValues(), (std::vector<std::string> {"$Middle."}));
+    EXPECT_EQ(group->getSubObject("$Middle."), target);
+    target->Label.setValue("Final");
+    ASSERT_EQ(owner->LinkSub.getSubValues(), (std::vector<std::string> {"$Final."}));
+    EXPECT_EQ(group->getSubObject("$Final."), target);
+}
+
+TEST_F(DocumentExecutionLaneTest, XLinkTeardownRevalidatesLaterList)
+{
+    auto* victim = doc()->addObject<App::FeatureTest>("Victim");
+    ASSERT_TRUE(doc()->saveAs(App::Application::getTempFileName().c_str()));
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("xlink-teardown");
+    auto* other = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { closeDocumentAllowingLaneWait(name.c_str()); });
+    ASSERT_TRUE(other->saveAs(App::Application::getTempFileName().c_str()));
+    auto* owner = other->addObject<App::FeatureTest>("Owner");
+    auto* first = static_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "First")
+    );
+    auto* later = static_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "Later")
+    );
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(later, nullptr);
+    if (std::less {}(
+            static_cast<App::PropertyLinkBase*>(later),
+            static_cast<App::PropertyLinkBase*>(first)
+        )) {
+        std::swap(first, later);
+    }
+    first->append(victim);
+    later->append(victim);
+    const std::string laterName(later->getName());
+    bool cleared = false;
+    fastsignals::scoped_connection changed = owner->signalChanged.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == first && !std::exchange(cleared, true)) {
+                later->setValue(nullptr, nullptr);
+                EXPECT_EQ(later->getSize(), 0);
+                EXPECT_TRUE(owner->removeDynamicProperty(laterName.c_str()));
+            }
+        }
+    );
+
+    doc()->removeObject("Victim");
+    EXPECT_TRUE(cleared);
+    EXPECT_EQ(owner->getDynamicPropertyByName(laterName.c_str()), nullptr);
+    std::vector<App::DocumentObject*> links;
+    first->getLinks(links);
+    EXPECT_TRUE(links.empty());
+}
+
+TEST_F(DocumentExecutionLaneTest, XLinkRestoreWaitsForOwnerSideRemoval)
+{
+    auto* target = doc()->addObject<App::FeatureTest>("Target");
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("xlink-restore-removal");
+    auto* other = app.newDocument(name.c_str());
+    Base::ScopeGuard close([&] { closeDocumentAllowingLaneWait(name.c_str()); });
+    ASSERT_TRUE(other->saveAs(App::Application::getTempFileName().c_str()));
+    auto* owner = other->addObject<App::FeatureTest>("Owner");
+    auto* link = static_cast<App::PropertyXLink*>(
+        owner->addDynamicProperty("App::PropertyXLink", "External")
+    );
+    ASSERT_NE(link, nullptr);
+    const auto path = App::Application::getTempFileName();
+    link->setValue(std::string(path), std::string("Target"), {});
+    ASSERT_EQ(link->getValue(), nullptr);
+
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    std::promise<void> release;
+    auto released = release.get_future();
+    auto pending = other->executionLane()->postToOwner([&] {
+        entered.set_value();
+        if (released.wait_for(5s) == std::future_status::ready) {
+            EXPECT_TRUE(owner->removeDynamicProperty("External"));
+        }
+    });
+    {
+        Base::ScopeGuard join([&] {
+            release.set_value();
+            pending.wait();
+        });
+        ASSERT_EQ(started.wait_for(5s), std::future_status::ready);
+        doc()->FileName.setValue(path.c_str());
+        ASSERT_NO_THROW(App::PropertyXLink::restoreDocument(*doc()));
+        EXPECT_FALSE(target->isInInList(owner));
+    }
+    ASSERT_NO_THROW(pending.get());
+    EXPECT_EQ(owner->getPropertyByName("External"), nullptr);
+    EXPECT_FALSE(target->isInInList(owner));
+}
+
 TEST_F(DocumentExecutionLaneTest, XLinkCallbackAllowsUnrelatedRemoval)
 {
     auto* victim = doc()->addObject<App::FeatureTest>("Victim");
