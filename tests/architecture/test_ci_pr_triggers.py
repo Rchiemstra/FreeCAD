@@ -9,6 +9,9 @@ the same head, so every step that runs for pull_request must run for it too.
 
 Pull requests from cez/* branches (the Cezar workflow) skip ci.yml and run
 ci-dell.yml, a generated copy that only the Dell B6G9WM3 agent takes.
+
+Only ci.yml and ci-dell.yml run on every push. The sanitizer and Valgrind
+workflows need the label full-ci ("Heavy checks" in ci.yml).
 """
 from pathlib import Path
 import subprocess
@@ -79,6 +82,61 @@ class LinuxPipelineTriggers(unittest.TestCase):
                     if "pull_request" in events(entry):
                         self.assertIn("pull_request_metadata", events(entry),
                                       f"{name}: {step['name']}")
+
+
+class HeavyCheckTriggers(unittest.TestCase):
+    """The workflows that take hours run before a merge, not on every push."""
+
+    FULL_CI = '("," + CI_COMMIT_PULL_REQUEST_LABELS + ",") contains ",full-ci,"'
+    EVERY_PUSH = ("ci.yml", "ci-dell.yml", "block-main.yml")
+
+    def setUp(self):
+        self.workflows = {path.name: yaml.safe_load(path.read_text())
+                          for path in sorted((ROOT / ".woodpecker").glob("*.yml"))}
+
+    def pull_request_entries(self, name):
+        return [entry for entry in self.workflows[name].get("when", [])
+                if {"pull_request", "pull_request_metadata"} & set(events(entry))]
+
+    def test_only_ci_runs_on_every_push(self):
+        for name in ("ci.yml", "ci-dell.yml"):
+            for entry in self.pull_request_entries(name):
+                self.assertNotIn("CI_COMMIT_PULL_REQUEST_LABELS", entry.get("evaluate", ""), name)
+        self.assertEqual(self.workflows["block-main.yml"]["when"],
+                         [{"event": "pull_request", "branch": "main"}])
+        heavy = 0
+        for name in self.workflows:
+            if name in self.EVERY_PUSH:
+                continue
+            for entry in self.pull_request_entries(name):
+                with self.subTest(workflow=name, event=entry["event"]):
+                    self.assertIn(self.FULL_CI, entry.get("evaluate", ""),
+                                  "a new workflow on every push needs a decision in ci.yml")
+                    heavy += 1
+        self.assertGreaterEqual(heavy, 20)
+
+    def test_workflows_start_together_with_their_dependencies(self):
+        # A workflow whose dependency does not start for the same event waits
+        # for an artifact that nobody builds.
+        def crons(entries):
+            names = set()
+            for entry in entries:
+                if "cron" in events(entry):
+                    cron = entry.get("cron", [])
+                    names.update([cron] if isinstance(cron, str) else cron)
+            return names
+
+        checked = 0
+        for name, workflow in self.workflows.items():
+            for dependency in workflow.get("depends_on", []):
+                dep_when = self.workflows[f"{dependency}.yml"]["when"]
+                with self.subTest(workflow=name, dependency=dependency):
+                    for entry in workflow["when"]:
+                        if "cron" not in events(entry):
+                            self.assertIn(entry, dep_when)
+                    self.assertLessEqual(crons(workflow["when"]), crons(dep_when))
+                    checked += 1
+        self.assertGreaterEqual(checked, 7)
 
 
 if __name__ == "__main__":

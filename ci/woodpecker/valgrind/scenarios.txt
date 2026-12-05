@@ -8,10 +8,10 @@
 # (GATE_PATHS and SHARED_PATHS in valgrind_scenarios.py).
 #
 # The paths of a native program are its own module, not the modules below it: the
-# sanitizer jobs run all programs on every pull request. FreeCAD is 10 to 40
-# times slower under Memcheck, so a scenario is a small part of a suite. The
-# normal jobs run the complete suites on every pull request and the
-# valgrind-suites workflow runs them under Memcheck.
+# sanitizer jobs run all programs before every merge (label full-ci) and nightly.
+# FreeCAD is 10 to 40 times slower under Memcheck, so a scenario is a small part
+# of a suite. The normal jobs run the complete suites on every pull request and
+# the valgrind-suites workflow runs them under Memcheck.
 #
 # The rows start in this order. The first three take 30 minutes to two hours
 # each, the others minutes, so the step does not wait for one of them at the end.

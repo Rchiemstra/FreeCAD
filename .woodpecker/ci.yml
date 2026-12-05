@@ -18,6 +18,24 @@
 # `main` is intentionally NOT triggered here; .woodpecker/block-main.yml fails
 # every pull request into main instead.
 #
+# Heavy checks: the sanitizer and Valgrind workflows (ci-build-address,
+# ci-build-tsan, ci-build-ubsan, ci-build-debug, ci-asan, ci-lsan, ci-tsan,
+# ci-ubsan, ci-valgrind-helgrind, ci-valgrind-memcheck) take hours, so they do
+# not run on every push. They run for a non-draft pull request with the label
+# `full-ci`: when the label is added (pull_request_metadata with reason
+# labeled), on "Ready for review", and on every push while the label stays.
+# Adding any other label to such a pull request starts them again. A push does
+# not cancel a run that a label started, because Woodpecker cancels only
+# pipelines of the same event.
+# Add the label when the pull request is ready to merge. Merge only when the
+# latest commit has a green ci (or ci-dell) AND green heavy checks, so memory
+# errors still block a merge. GitHub cannot require these statuses: their
+# names depend on the event (ci/woodpecker/pr/... or
+# ci/woodpecker/pull_request_metadata/...).
+# Schedules on FreeCAD-start: cron nightly-sanitizers runs the sanitizer
+# workflows, cron valgrind-weekly runs Memcheck with every row and Helgrind,
+# and cron valgrind-suites runs ci-valgrind-suites.yml.
+#
 # ---------------------------------------------------------------------------
 # CI images (owned by THIS repo, pushed to the LOCAL registry by kaniko as
 # registry-freecad:5000/<repo>:<tag>, then pulled by the Woodpecker Docker daemon via

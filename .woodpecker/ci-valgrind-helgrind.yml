@@ -2,14 +2,19 @@
 depends_on:
   - ci-build-debug
 
+# Not on every push: a pull request runs this before its merge, with the label
+# full-ci (see "Heavy checks" in ci.yml).
 when:
   - event: [manual, tag]
   - event: pull_request
     branch: &ci_pr_targets [FreeCAD-start, "fix/*", "chore/*", "integrate/*"]
-    evaluate: 'CI_COMMIT_PULL_REQUEST_DRAFT != "true"'
+    evaluate: 'CI_COMMIT_PULL_REQUEST_DRAFT != "true" && ("," + CI_COMMIT_PULL_REQUEST_LABELS + ",") contains ",full-ci,"'
   - event: pull_request_metadata
     branch: *ci_pr_targets
-    evaluate: 'CI_PIPELINE_EVENT_REASON == "ready_for_review"'
+    evaluate: >-
+      CI_COMMIT_PULL_REQUEST_DRAFT != "true"
+      && (CI_PIPELINE_EVENT_REASON == "ready_for_review" || CI_PIPELINE_EVENT_REASON == "labeled")
+      && ("," + CI_COMMIT_PULL_REQUEST_LABELS + ",") contains ",full-ci,"
   - event: cron
     cron: valgrind-weekly
 
