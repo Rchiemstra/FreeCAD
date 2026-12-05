@@ -750,7 +750,7 @@ def test_derived_recompute_capture_grant_is_narrow_nonreentrant_and_raii() -> No
         "d->collaborationReplayingNotifications",
         "d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire)!=0",
         "d->pendingRemovalProcessing.load(std::memory_order_acquire)",
-        "!d->pendingRemove.empty()",
+        "d->pendingRemoveQueued.load(std::memory_order_acquire)",
     ):
         assert invariant in capture
 

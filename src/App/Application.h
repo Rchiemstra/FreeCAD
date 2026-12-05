@@ -76,6 +76,7 @@ class AutoTransaction;
 class ExtensionContainer;
 struct DocumentIdentity;
 struct RecoverySnapshotSaveOptions;
+using DocumentInstanceId = std::uint64_t;
 
 namespace Internal
 {
@@ -1044,6 +1045,7 @@ private:
     // open ending information
     std::vector<FileTypeItem> _mImportTypes;
     std::vector<FileTypeItem> _mExportTypes;
+    mutable std::mutex _docMapMutex;
     std::map<std::string,Document*> DocMap;
     mutable std::map<std::string,Document*> DocFileMap;
     std::map<std::string,Base::Reference<ParameterManager>> mpcPramManager;
@@ -1051,10 +1053,13 @@ private:
     std::unique_ptr<CollaborationRegistry> _collaborationRegistry;
     std::unique_ptr<PreparedEditExecutor> _preparedEditExecutor;
     std::unique_ptr<GeometryJobManager> _geometryJobManager;
-    std::mutex _collaborationServiceLifetimeMutex;
+    mutable std::mutex _collaborationServiceLifetimeMutex;
     std::unordered_map<const DocumentCollaborationService*,
                        std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
         _collaborationServiceLifetimeGates;
+    std::unordered_map<DocumentInstanceId,
+                       std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
+        _collaborationLifetimeGatesByInstance;
     App::Document* _pActiveDoc{nullptr};
 
     std::deque<std::string> _pendingDocs;
@@ -1066,8 +1071,14 @@ private:
     std::map<std::string,std::set<std::string> > _docReloadAttempts;
 
     void registerCollaborationServiceLifetime(DocumentCollaborationService& service);
+    void publishCollaborationServiceLifetime(DocumentInstanceId instanceId,
+                                             DocumentCollaborationService& service);
     [[nodiscard]] std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
-    collaborationServiceLifetimeGate(const DocumentCollaborationService& service);
+    collaborationServiceLifetimeGate(const DocumentCollaborationService& service) const;
+    [[nodiscard]] std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
+    collaborationLifetimeGate(DocumentInstanceId instanceId) const;
+    [[nodiscard]] std::vector<DocumentInstanceId>
+    snapshotLiveCollaborationDocumentIds() const;
     void unregisterCollaborationServiceLifetime(const DocumentCollaborationService* service);
 
     bool _isRestoring{false};

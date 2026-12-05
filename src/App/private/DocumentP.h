@@ -196,6 +196,7 @@ struct DocumentP
     std::unordered_map<long, DocumentObject*> objectIdMap;
     std::unordered_map<std::string, bool> partialLoadObjects;
     std::vector<DocumentObjectT> pendingRemove;
+    std::atomic_bool pendingRemoveQueued {false};
     std::atomic_bool pendingRemovalProcessing {false};
     long lastObjectId {};
     DocumentObject* activeObject {nullptr};
