@@ -11,6 +11,7 @@
 
 #include <QApplication>
 #include <QEvent>
+#include <QPointer>
 #include <QScopeGuard>
 
 #include <Inventor/errors/SoDebugError.h>
@@ -386,8 +387,8 @@ TEST_F(View3DCallbacksTest, nativeCloseUnregistersDraggerWithRetainedPythonView)
     Callback callback(nativeCallback([&] { ++calls; }));
     const Py::Object dragger = coin("SoTranslate1Dragger()");
     Py::Object retained(first->getPyObject(), true);
-    call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), callback.function);
     const auto close = qScopeGuard([&] { first.reset(); });
+    call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), callback.function);
     draggerNode(dragger)->valueChanged();
     ASSERT_EQ(calls, 1);
     first.reset();
@@ -427,7 +428,10 @@ TEST_F(View3DCallbacksTest, removalCancelsPendingSnapshotAndReplacementWaitsForN
             call(*first, "addDraggerCallback", dragger, kind, replacement.function);
         }
     }));
-    const auto close = qScopeGuard([&] { first.reset(); second.reset(); });
+    const auto close = qScopeGuard([&] {
+        first.reset();
+        call(*second, "removeDraggerCallback", dragger, kind, removed.function);
+    });
     call(*first, "addDraggerCallback", dragger, kind, leading.function);
     call(*second, "addDraggerCallback", dragger, kind, removed.function);
     draggerNode(dragger)->valueChanged();
@@ -544,4 +548,58 @@ TEST_F(View3DCallbacksTest, deletingNativeViewRejectsRegistrationThroughFreshWra
     }
     EXPECT_EQ(callback.heldByViews(), 0);
     first.reset();
+}
+
+TEST_F(View3DCallbacksTest, activeDispatchKeepsSoleCallableReferenceThroughNativeClose)
+{
+    Base::PyGILStateLocker lock;
+    std::vector<char> events;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    const Py::String kind("addValueChangedCallback");
+    Py::Object weak;
+    Py::Object function = nativeCallback([&] {
+        events.push_back('A');
+        first.reset();
+        EXPECT_NE(PyWeakref_GetObject(weak.ptr()), Py_None);
+        events.push_back('a');
+    });
+    const auto close = qScopeGuard([&] { first.reset(); });
+    PyObject* reference = PyWeakref_NewRef(function.ptr(), nullptr);
+    ASSERT_NE(reference, nullptr);
+    weak = Py::Object(reference, true);
+    call(*first, "addDraggerCallback", dragger, kind, function);
+    function = Py::None();
+    ASSERT_NE(PyWeakref_GetObject(weak.ptr()), Py_None);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(events, (std::vector<char> {'A', 'a'}));
+    EXPECT_EQ(PyWeakref_GetObject(weak.ptr()), Py_None);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(events, (std::vector<char> {'A', 'a'}));
+}
+
+TEST_F(View3DCallbacksTest, logicalCloseUnregistersBeforeDeferredNativeDeletion)
+{
+    Base::PyGILStateLocker lock;
+    int calls = 0;
+    Callback callback(nativeCallback([&] { ++calls; }));
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    Py::Object retained(first->getPyObject(), true);
+    const auto close = qScopeGuard([&] {
+        first.reset();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    });
+    call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), callback.function);
+    draggerNode(dragger)->valueChanged();
+    ASSERT_EQ(calls, 1);
+    QPointer<CallbackView> closing(first.get());
+    static_cast<void>(first.release());
+    closing->deleteSelf();
+    ASSERT_FALSE(closing.isNull());
+    EXPECT_EQ(callback.heldByViews(), 0);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(calls, 1);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    EXPECT_TRUE(closing.isNull());
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(calls, 1);
 }
