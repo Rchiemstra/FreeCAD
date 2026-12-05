@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <App/CollaborationRegistry.h>
@@ -46,17 +48,35 @@ struct RecomputeBacklinkTarget
     std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputePropertyBacklinks;
 };
 
-// Protects the backlink vectors, their parallel tokens, the binding, and
-// `attached`. Never dereference a document or run observers while holding this
-// mutex.
+// Protects backlinks, attachment identities and outgoing link storage read by
+// recompute planning. Release it before dereferencing targets or notifying observers.
 AppExport std::mutex& recomputeBacklinkMutex() noexcept;
 
-// Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
-// first adjacency read, so a writer can observe that it is excluded.
+// Indexed by address so an outgoing pointer can be resolved without calling
+// through it. Entries are published and retired with the object's attachment.
+std::unordered_map<const DocumentObject*, std::weak_ptr<RecomputeBacklinkTarget>>& recomputeAttachedObjects();
+
+struct RecomputeOutgoingEdge
+{
+    DocumentObject* object;
+    RecomputeBacklinkBinding binding;
+    std::string property;
+};
+
+std::vector<RecomputeOutgoingEdge> snapshotRecomputeOutgoing(
+    const DocumentObject& object,
+    bool fineGrained
+);
+
+
+// Snapshot hooks run under the mutex. The retirement hook runs just before
+// a writer acquires it.
 using InListExAdjacencyTestHook = void (*)(const DocumentObject&);
 using InListExPropAdjacencyTestHook = void (*)();
 using DocumentObjectPointerTestHook = void (*)(const DocumentObject*);
 
+AppExport std::atomic<DocumentObjectPointerTestHook>& outgoingSnapshotTestHook() noexcept;
+AppExport std::atomic<DocumentObjectPointerTestHook>& outgoingRetirementTestHook() noexcept;
 AppExport std::atomic<InListExAdjacencyTestHook>& inListExAdjacencyTestHook() noexcept;
 AppExport std::atomic<InListExPropAdjacencyTestHook>& inListExPropAdjacencyTestHook() noexcept;
 AppExport std::atomic<DocumentObjectPointerTestHook>& documentObjectGetDocumentTestHook() noexcept;

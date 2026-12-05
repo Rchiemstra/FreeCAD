@@ -51,6 +51,7 @@
 #include "ElementNamingUtils.h"
 #include "GeoFeature.h"
 #include "ComplexGeoData.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 
 FC_LOG_LEVEL_INIT("PropertyLinks", true, true)
@@ -761,6 +762,22 @@ void PropertyLink::resetLink()
     hasSetValue();
 }
 
+static void beforeOutgoingRetirement(const DocumentObject* target)
+{
+    if (const auto hook = Internal::outgoingRetirementTestHook().load(); hook && target) {
+        hook(target);
+    }
+}
+
+static void setLinkTarget(DocumentObject*& storage, DocumentObject* target)
+{
+    if (!target) {
+        beforeOutgoingRetirement(storage);
+    }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    storage = target;
+}
+
 void PropertyLink::resetLinkNoNotify()
 {
     // in case this property gets dynamically removed
@@ -777,7 +794,7 @@ void PropertyLink::resetLinkNoNotify()
             }
         }
     }
-    _pcLink = nullptr;
+    setLinkTarget(_pcLink, nullptr);
 }
 
 void PropertyLink::setValue(App::DocumentObject* lValue)
@@ -806,7 +823,7 @@ void PropertyLink::setValue(App::DocumentObject* lValue)
         }
     }
 
-    _pcLink = lValue;
+    setLinkTarget(_pcLink, lValue);
     hasSetValue();
 }
 
@@ -4085,7 +4102,7 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
         lValue->_addBackLinkProp(getName(), owner);
     }
 
-    _pcLink = lValue;
+    setLinkTarget(_pcLink, lValue);
     updateElementReference(nullptr);
     hasSetValue();
     setFlag(LinkRestoring, false);
@@ -4159,7 +4176,7 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
     if (!docInfo) {
         filePath.clear();
     }
-    _pcLink = lValue;
+    setLinkTarget(_pcLink, lValue);
     if (docInfo && docInfo->pcDoc) {
         stamp = docInfo->pcDoc->LastModifiedDate.getValue();
     }
@@ -4207,7 +4224,7 @@ void PropertyXLink::setValue(std::string&& filename,
         _pcLink->_removeBackLinkProp(getName(), owner);
     }
 
-    _pcLink = nullptr;
+    setLinkTarget(_pcLink, nullptr);
     if (docInfo != info) {
         unlink();
         docInfo = info;
@@ -6098,7 +6115,10 @@ void PropertyXLinkContainer::afterRestore()
     if (!_XLinkRestores) {
         return;
     }
-    _Deps.clear();
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        _Deps.clear();
+    }
     for (auto& info : *_XLinkRestores) {
         auto obj = info.xlink->getValue();
         if (!obj) {
@@ -6112,12 +6132,46 @@ void PropertyXLinkContainer::afterRestore()
                 _DocMap[App::quote(info.docLabel)] = obj->getDocument()->Label.getValue();
             }
         }
-        if (_Deps.insert(std::make_pair(obj, info.xlink->getScope() == LinkScope::Hidden)).second) {
+        bool added;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            added = _Deps.emplace(obj, info.xlink->getScope() == LinkScope::Hidden).second;
+        }
+        if (added) {
             _XLinks[obj->getFullName()] = std::move(info.xlink);
             onAddDep(obj);
         }
     }
     _XLinkRestores.reset();
+}
+
+struct RetiredDependencies
+{
+    bool removed;
+    std::vector<std::string> properties;
+};
+
+static RetiredDependencies retireDependencies(
+    DocumentObject* target,
+    std::map<DocumentObject*, bool>& dependencies,
+    std::map<std::pair<std::string, DocumentObject*>, bool>& propertyDependencies
+)
+{
+    beforeOutgoingRetirement(target);
+    std::vector<std::string> properties;
+    // Capture the backlink removals with the outgoing map edits. The caller
+    // can then update the backlinks and notify outside the snapshot lock.
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    std::erase_if(propertyDependencies, [&](const auto& entry) {
+        if (entry.first.second != target) {
+            return false;
+        }
+        if (!entry.second) {
+            properties.push_back(entry.first.first);
+        }
+        return true;
+    });
+    return {dependencies.erase(target) != 0, std::move(properties)};
 }
 
 void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
@@ -6145,18 +6199,11 @@ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
             && obj->getDocument() != owner->getDocument()
             && obj->testStatus(ObjectStatus::Remove)
             && atomicPresentationMutationAdmissionHeldFor(*obj->getDocument())) {
-            for (auto prop = _PropDeps.begin(); prop != _PropDeps.end();) {
-                if (prop->first.second != obj) {
-                    ++prop;
-                    continue;
-                }
-                if (!prop->second) {
-                    obj->_removeBackLinkProp(getName(), owner, prop->first.first.c_str());
-                }
-                prop = _PropDeps.erase(prop);
+            const auto retired = retireDependencies(obj, _Deps, _PropDeps);
+            for (const auto& property : retired.properties) {
+                obj->_removeBackLinkProp(getName(), owner, property.c_str());
             }
             _XLinks.erase(obj->getFullName());
-            _Deps.erase(it);
             owner->clearOutListCache();
             StatusBits.set(Property::Touched);
             return;
@@ -6170,7 +6217,10 @@ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
             obj->_removeBackLink(owner);
             obj->_removeBackLinkProp(getName(), owner);
         }
-        _Deps.erase(it);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            _Deps.erase(it);
+        }
         onRemoveDep(obj);
         hasSetValue();
         return;
@@ -6195,9 +6245,12 @@ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
             source->_removeBackLinkProp(getName(), owner, propName.c_str());
         }
     }
-    _PropDeps.clear();
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        _PropDeps.clear();
+        _Deps.clear();
+    }
     _XLinks.clear();
-    _Deps.clear();
 }
 
 int PropertyXLinkContainer::checkRestore(std::string* msg) const
@@ -6314,31 +6367,25 @@ void PropertyXLinkContainer::Restore(Base::XMLReader& reader)
 
 void PropertyXLinkContainer::aboutToSetChildValue(App::Property& prop)
 {
-    auto xlink = dynamic_cast<App::PropertyXLink*>(&prop);
-    if (xlink && xlink->testFlag(LinkDetached)) {
-        auto obj = const_cast<App::DocumentObject*>(xlink->getValue());
-        if (_Deps.erase(obj)) {
-            _onBreakLink(xlink->getValue());
-            onRemoveDep(obj);
-        }
-        // Close detaches this link while the source object is still alive and
-        // then destroys it. Object-level deps are dropped above, but the
-        // fine-grained property edges are left in place because the expression
-        // engine skips rebuildDependencies() while it is marked LinkDetached.
-        // The next dependency walk would call into the freed object.
-        if (obj) {
-            auto* owner = freecad_cast<DocumentObject*>(getContainer());
-            for (auto it = _PropDeps.begin(); it != _PropDeps.end();) {
-                if (it->first.second != obj) {
-                    ++it;
-                    continue;
-                }
-                if (!it->second && owner && owner->isAttachedToDocument()
-                    && obj->isAttachedToDocument()) {
-                    obj->_removeBackLinkProp(getName(), owner, it->first.first.c_str());
-                }
-                it = _PropDeps.erase(it);
-            }
+    auto* xlink = freecad_cast<PropertyXLink*>(&prop);
+    if (!xlink || !xlink->testFlag(LinkDetached)) {
+        return;
+    }
+    auto* object = xlink->getValue();
+    if (!object) {
+        return;
+    }
+
+    // Closing a source retires both views before the target is destroyed.
+    const auto [removed, properties] = retireDependencies(object, _Deps, _PropDeps);
+    if (removed) {
+        _onBreakLink(object);
+        onRemoveDep(object);
+    }
+    auto* owner = freecad_cast<DocumentObject*>(getContainer());
+    if (owner && owner->isAttachedToDocument() && object->isAttachedToDocument()) {
+        for (const auto& property : properties) {
+            object->_removeBackLinkProp(getName(), owner, property.c_str());
         }
     }
 }
@@ -6408,7 +6455,10 @@ void PropertyXLinkContainer::updateDepsProp(
                         obj->_addBackLinkProp(getName(), owner, propName.c_str());
                     }
                 }
-                _PropDeps.erase(it);
+                {
+                    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+                    _PropDeps.erase(it);
+                }
                 continue;
             }
             if (!hidden) {
@@ -6428,7 +6478,10 @@ void PropertyXLinkContainer::updateDepsProp(
         }
     }
 
-    _PropDeps = std::move(propDeps);
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        _PropDeps = std::move(propDeps);
+    }
 }
 
 void PropertyXLinkContainer::updateDeps(std::map<DocumentObject*, bool>&& newDeps,
@@ -6465,7 +6518,10 @@ void PropertyXLinkContainer::updateDeps(std::map<DocumentObject*, bool>&& newDep
                         }
                     }
                 }
-                _Deps.erase(it);
+                {
+                    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+                    _Deps.erase(it);
+                }
                 continue;
             }
             if (owner->getDocument() != obj->getDocument()) {
@@ -6504,7 +6560,10 @@ void PropertyXLinkContainer::updateDeps(std::map<DocumentObject*, bool>&& newDep
         }
         onRemoveDep(obj);
     }
-    _Deps = std::move(newDeps);
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        _Deps = std::move(newDeps);
+    }
 
     _LinkRestored = testFlag(LinkRestoring);
 
@@ -6543,8 +6602,11 @@ void PropertyXLinkContainer::clearDeps()
         }
     }
 
-    _Deps.clear();
-    _PropDeps.clear();
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        _Deps.clear();
+        _PropDeps.clear();
+    }
     _XLinks.clear();
     _LinkRestored = false;
 }

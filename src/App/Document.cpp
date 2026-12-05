@@ -7804,7 +7804,8 @@ static void buildDependencyList(
     DependencyList* depList,
     std::map<DocumentObject*, Vertex>* objectMap,
     bool* touchCheck = nullptr,
-    const Internal::RecomputeLiveMembers* liveMembers = nullptr
+    const Internal::RecomputeLiveMembers* liveMembers = nullptr,
+    const Internal::AdmitRecomputeDependency& admitForeign = {}
 )
 {
     std::map<DocumentObject*, std::vector<DocumentObject*>> outLists;
@@ -7844,12 +7845,17 @@ static void buildDependencyList(
 
     const int op = ((options & Document::DepNoXLinked) != 0) ? DocumentObject::OutListNoXLinked : 0;
     for (auto obj : objectArray) {
+        if (liveMembers && !liveMembers->contains(obj)) {
+            continue;
+        }
         objs.push_back(obj);
         while (!objs.empty()) {
             auto objF = objs.front();
             objs.pop_front();
-            if (!objF || (liveMembers && !liveMembers->contains(objF))
-                || !objF->isAttachedToDocument()) {
+            // The async path enqueues only owner members and admitted foreign
+            // identities. Foreign adjacency remains pinned through the sort.
+            if (!objF
+                || ((!liveMembers || liveMembers->contains(objF)) && !objF->isAttachedToDocument())) {
                 continue;
             }
 
@@ -7877,7 +7883,8 @@ static void buildDependencyList(
                 outList = Internal::planDependencies(
                     *objF,
                     *liveMembers,
-                    GetApplication().isFineGrainedRecomputeEnabled()
+                    GetApplication().isFineGrainedRecomputeEnabled(),
+                    admitForeign
                 );
             }
             else if (GetApplication().isFineGrainedRecomputeEnabled()) {
@@ -7910,12 +7917,13 @@ static void buildDependencyList(
 static std::vector<DocumentObject*> getDependencyListImpl(
     const std::vector<DocumentObject*>& objs,
     int options,
-    const Internal::RecomputeLiveMembers* liveMembers
+    const Internal::RecomputeLiveMembers* liveMembers,
+    const Internal::AdmitRecomputeDependency& admitForeign = {}
 )
 {
     std::vector<DocumentObject*> ret;
     if ((options & Document::DepSort) == 0) {
-        buildDependencyList(objs, options, &ret, nullptr, nullptr, nullptr, liveMembers);
+        buildDependencyList(objs, options, &ret, nullptr, nullptr, nullptr, liveMembers, admitForeign);
         return ret;
     }
 
@@ -7923,7 +7931,7 @@ static std::vector<DocumentObject*> getDependencyListImpl(
     std::map<DocumentObject*, Vertex> objectMap;
     std::map<Vertex, DocumentObject*> vertexMap;
 
-    buildDependencyList(objs, options, nullptr, &depList, &objectMap, nullptr, liveMembers);
+    buildDependencyList(objs, options, nullptr, &depList, &objectMap, nullptr, liveMembers, admitForeign);
 
     for (auto& v : objectMap) {
         vertexMap[v.second] = v.first;
@@ -7998,7 +8006,10 @@ static std::vector<DocumentObject*> getDependencyListImpl(
     }
 
     for (auto i = make_order.rbegin(); i != make_order.rend(); ++i) {
-        ret.push_back(vertexMap[*i]);
+        auto* object = vertexMap[*i];
+        if (!liveMembers || liveMembers->contains(object)) {
+            ret.push_back(object);
+        }
     }
     return ret;
 }
@@ -8140,7 +8151,8 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
         return submitEmpty();
     }
     if (testStatus(Document::PartialDoc)) {
-        if (mustExecute()) {
+        // Virtual mustExecute() can follow links even on a clean local object.
+        if (isTouched()) {
             FC_WARN("Please reload partial document '" << Label.getValue()
                                                        << "' for recomputation.");
         }
@@ -8177,9 +8189,88 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // recompute callers; the derived pass selects dirty work and downstream
     // dependents only.
     const bool forceFeatureExecution = force && !collaborationDerivedRecomputeGranted();
-    const auto liveMembers = Internal::recomputeLiveMembers(*this);
-    const auto ordered
-        = getDependencyListImpl(objs.empty() ? d->objectArray : objs, DepSort | options, &liveMembers);
+    const auto ordered = [&] {
+        // Source removal takes the dependent's commit lock before retiring its
+        // links. Keep that admission for this document and each foreign hop.
+        std::unique_lock ownGraph(collaborationCommitMutex(), std::try_to_lock);
+        if (!ownGraph.owns_lock()) {
+            throw DocumentWouldBlock("dependency graph is being edited");
+        }
+        const auto liveMembers = Internal::recomputeLiveMembers(*this);
+        struct ForeignRead
+        {
+            explicit ForeignRead(const Internal::RecomputeBacklinkBinding& binding)
+                : pin(binding.lifetimeGate.lock())
+            {
+                auto* source = pin.document();
+                if (!source) {
+                    return;
+                }
+                lock = std::unique_lock(source->collaborationCommitMutex(), std::try_to_lock);
+                if (!lock.owns_lock()) {
+                    throw DocumentWouldBlock("foreign dependency graph is being edited");
+                }
+                if (source->collaborationIdentity().state != DocumentLifecycleState::Live) {
+                    return;
+                }
+                source->beginCollaborationStableReadCapture();
+                document = source;
+                if (!source->isCollaborationOwnerThread() && source->executionLane()
+                    && !source->executionLane()->isIdle()) {
+                    source->finishCollaborationStableReadCapture();
+                    throw DocumentWouldBlock("foreign dependency graph is being edited");
+                }
+            }
+
+            ~ForeignRead()
+            {
+                if (document) {
+                    document->finishCollaborationStableReadCapture();
+                }
+            }
+
+            DocumentCollaborationService::LifecyclePin pin;
+            std::unique_lock<std::recursive_mutex> lock;
+            Document* document {nullptr};
+        };
+
+        // Hold one nonblocking admission per foreign document through the
+        // sort, including cycle diagnostics. Only local objects leave it.
+        std::map<DocumentInstanceId, std::unique_ptr<ForeignRead>> reads;
+        Internal::AdmitRecomputeDependency admitForeign;
+        if (!(options & DepNoXLinked)) {
+            admitForeign = [&](const Internal::RecomputeOutgoingEdge& edge) {
+                const auto& binding = edge.binding;
+                if (!binding.documentInstanceId) {
+                    return false;
+                }
+                auto& read = reads[binding.documentInstanceId];
+                if (!read) {
+                    read = std::make_unique<ForeignRead>(binding);
+                }
+                if (!read->document) {
+                    return false;
+                }
+                std::lock_guard lock(Internal::recomputeBacklinkMutex());
+                const auto& attached = Internal::recomputeAttachedObjects();
+                const auto found = attached.find(edge.object);
+                if (found == attached.end()) {
+                    return false;
+                }
+                const auto token = found->second.lock();
+                return token && token->attached
+                    && token->binding.documentInstanceId == binding.documentInstanceId
+                    && token->binding.objectId == binding.objectId
+                    && token->binding.attachmentId == binding.attachmentId;
+            };
+        }
+        return getDependencyListImpl(
+            objs.empty() ? d->objectArray : objs,
+            DepSort | options,
+            &liveMembers,
+            admitForeign
+        );
+    }();
     // Legacy recompute decides whether each downstream object must execute
     // only after its upstream dependencies have committed.  A detached plan
     // must therefore include the in-document downstream closure of every
@@ -9064,6 +9155,7 @@ void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
         pcObject->pcNameInDocument = &(d->objectMap.find(ObjectName)->first);
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            Internal::recomputeAttachedObjects().emplace(pcObject, pcObject->_recomputeBacklinkTarget);
             pcObject->_recomputeBacklinkTarget->attached = true;
         }
         registerLabel(pcObject->Label.getStrValue());
@@ -9326,6 +9418,7 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         pcObject->setStatus(ObjectStatus::Remove, false);  // Unset the bit to be on the safe side
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            Internal::recomputeAttachedObjects().erase(pcObject);
             pcObject->_recomputeBacklinkTarget->binding = {};
             pcObject->_recomputeBacklinkTarget->attached = false;
         }

@@ -60,11 +60,6 @@ namespace Internal
 class SpreadsheetCellClearOperation;
 class SpreadsheetCellRemovalPhysical;
 struct RecomputeBacklinkTarget;
-[[nodiscard]] AppExport std::vector<DocumentObject*> planDependencies(
-    DocumentObject& object,
-    const std::unordered_set<const DocumentObject*>& liveMembers,
-    bool fineGrained
-);
 }
 
 // clang-format off
@@ -1532,22 +1527,6 @@ protected:
     void onPropertyStatusChanged(const Property& prop, unsigned long oldStatus) override;
 
 private:
-    friend std::vector<DocumentObject*> Internal::planDependencies(
-        DocumentObject&,
-        const std::unordered_set<const DocumentObject*>&,
-        bool
-    );
-    void getOutListProp(
-        int options,
-        std::vector<DepEdge>& res,
-        const std::unordered_set<const DocumentObject*>* liveMembers
-    );
-    void getOutList(
-        int options,
-        std::vector<DocumentObject*>& res,
-        const std::unordered_set<const DocumentObject*>* liveMembers
-    ) const;
-
     friend class Internal::SpreadsheetCellClearOperation;
     bool removeDynamicPropertyForCellClear(Internal::SpreadsheetCellClearOperation& operation);
     bool removeDynamicPropertyImpl(const char* name, Property& property,

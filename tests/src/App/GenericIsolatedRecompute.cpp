@@ -20,18 +20,23 @@
 #include <App/RecomputeHandle.h>
 #include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Exception.h>
+#include <Base/Interpreter.h>
 #include <src/App/InitApplication.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -125,7 +130,13 @@ public:
         ++attachmentCalls;
         return App::FeatureTest::isAttachedToDocument();
     }
+    short mustExecute() const override
+    {
+        ++mustExecuteCalls;
+        return App::FeatureTest::mustExecute();
+    }
     mutable std::atomic<int> attachmentCalls {0};
+    mutable std::atomic<int> mustExecuteCalls {0};
 };
 
 std::atomic<const App::DocumentObject*> outgoingProbe {nullptr};
@@ -135,6 +146,61 @@ void countOutgoingDocument(const App::DocumentObject* object)
     if (object == outgoingProbe.load()) {
         ++outgoingDocumentCalls;
     }
+}
+
+struct OutgoingRetirementBarrier
+{
+    OutgoingRetirementBarrier(const App::DocumentObject* consumer, const App::DocumentObject* target)
+        : consumer(consumer)
+        , target(target)
+    {}
+
+    const App::DocumentObject* consumer;
+    const App::DocumentObject* target;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool retiring {false};
+    bool collecting {false};
+    bool probed {false};
+    bool excluded {false};
+};
+
+std::atomic<OutgoingRetirementBarrier*> outgoingRetirementBarrier {nullptr};
+
+void pauseOutgoingSnapshot(const App::DocumentObject* object)
+{
+    auto* barrier = outgoingRetirementBarrier.load();
+    if (!barrier || object != barrier->consumer) {
+        return;
+    }
+    std::unique_lock lock(barrier->mutex);
+    barrier->collecting = true;
+    barrier->changed.notify_all();
+    barrier->changed.wait_for(lock, 5s, [&] { return barrier->probed; });
+}
+
+void probeOutgoingRetirement(const App::DocumentObject* object)
+{
+    auto* barrier = outgoingRetirementBarrier.load();
+    if (!barrier || object != barrier->target) {
+        return;
+    }
+    std::unique_lock lock(barrier->mutex);
+    if (barrier->retiring) {
+        return;
+    }
+    barrier->retiring = true;
+    barrier->changed.notify_all();
+    if (!barrier->changed.wait_for(lock, 5s, [&] { return barrier->collecting; })) {
+        return;
+    }
+    auto& adjacencyMutex = App::Internal::recomputeBacklinkMutex();
+    barrier->excluded = !adjacencyMutex.try_lock();
+    if (!barrier->excluded) {
+        adjacencyMutex.unlock();
+    }
+    barrier->probed = true;
+    barrier->changed.notify_all();
 }
 
 constexpr std::uint32_t GenericProtocolMagic = 0x31524947U;
@@ -756,6 +822,9 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSkipsForeignTargets)
     externalLink->setValue(foreign);
     localLink->setValue(local);
     externalList->setValues({foreign});
+    auto* appLink = _document->addObject<App::Link>("ForeignAppLink");
+    ASSERT_NE(appLink, nullptr);
+    appLink->LinkedObject.setValue(foreign);
     auto preferences = App::GetApplication().GetParameterGroupByPath(
         "User parameter:BaseApp/Preferences/General"
     );
@@ -776,8 +845,7 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSkipsForeignTargets)
     for (bool fine : {false, true}) {
         SCOPED_TRACE(fine);
         preferences->SetBool("FineGrainedRecompute", fine);
-        consumer->purgeTouched();
-        local->purgeTouched();
+        _document->purgeTouched();
         for (int options : {0, static_cast<int>(App::Document::DepNoXLinked)}) {
             SCOPED_TRACE(options);
             foreign->attachmentCalls = 0;
@@ -787,6 +855,18 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSkipsForeignTargets)
             EXPECT_EQ(foreign->attachmentCalls.load(), 0);
             EXPECT_EQ(outgoingDocumentCalls.load(), 0);
         }
+        ASSERT_FALSE(_document->isTouched());
+        _document->setStatus(App::Document::PartialDoc, true);
+        foreign->attachmentCalls = 0;
+        foreign->mustExecuteCalls = 0;
+        outgoingDocumentCalls = 0;
+        auto partial = _document->recomputeAsync({consumer});
+        _document->setStatus(App::Document::PartialDoc, false);
+        ASSERT_NE(partial, nullptr);
+        EXPECT_EQ(foreign->attachmentCalls.load(), 0);
+        EXPECT_EQ(foreign->mustExecuteCalls.load(), 0);
+        EXPECT_EQ(outgoingDocumentCalls.load(), 0);
+
         foreign->attachmentCalls = 0;
         outgoingDocumentCalls = 0;
         const auto request = App::Internal::makeGenericIsolatedRecomputeRequest(
@@ -799,6 +879,163 @@ TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSkipsForeignTargets)
         EXPECT_EQ(outgoingDocumentCalls.load(), 0);
         EXPECT_EQ(node(request, "Consumer").dependencies, std::vector<std::string> {"Local"});
     }
+}
+
+TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningSerializesForeignRetirement)
+{
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/General"
+    );
+    const bool previous = preferences->GetBool("FineGrainedRecompute", true);
+    struct Guard
+    {
+        ParameterGrp::handle preferences;
+        bool previous;
+        ~Guard()
+        {
+            App::Internal::outgoingSnapshotTestHook().store(nullptr);
+            App::Internal::outgoingRetirementTestHook().store(nullptr);
+            outgoingRetirementBarrier = nullptr;
+            preferences->SetBool("FineGrainedRecompute", previous);
+        }
+    } guard {preferences, previous};
+    _document->FileName.setValue(App::Application::getTempFileName("outgoing-owner.FCStd"));
+
+    for (bool fine : {false, true}) {
+        SCOPED_TRACE(fine);
+        preferences->SetBool("FineGrainedRecompute", fine);
+        for (const std::string kind : {"single", "list", "expression"}) {
+            SCOPED_TRACE(kind);
+            auto* consumer = _document->addObject<App::FeatureTest>("Consumer");
+            auto* local = _document->addObject<App::FeatureTest>("Local");
+            consumer->Source1.setValue(local);
+            auto* other = createOtherDocument();
+            other->FileName.setValue(App::Application::getTempFileName("outgoing-foreign.FCStd"));
+            auto* target = other->addObject<App::FeatureTest>("Foreign");
+
+            if (kind == "single") {
+                auto* link = dynamic_cast<App::PropertyXLink*>(
+                    consumer->addDynamicProperty("App::PropertyXLink", "External")
+                );
+                ASSERT_NE(link, nullptr);
+                link->setValue(target);
+            }
+            else if (kind == "list") {
+                auto* list = dynamic_cast<App::PropertyXLinkSubList*>(
+                    consumer->addDynamicProperty("App::PropertyXLinkSubList", "External")
+                );
+                ASSERT_NE(list, nullptr);
+                list->setValues({target});
+            }
+            else {
+                consumer->setExpression(
+                    App::ObjectIdentifier::parse(consumer, "Float"),
+                    App::Expression::parse(consumer, _otherDocumentName + "#Foreign.Float")
+                );
+            }
+            const auto links = consumer->getOutList(0);
+            ASSERT_NE(std::ranges::find(links, target), links.end());
+            if (fine) {
+                const auto edges = consumer->getOutListProp(0);
+                EXPECT_TRUE(std::ranges::any_of(edges, [&](const auto& edge) {
+                    return edge.toObj == target;
+                }));
+            }
+            const std::string localName = local->getNameInDocument();
+            const std::string consumerName = consumer->getNameInDocument();
+            OutgoingRetirementBarrier barrier {consumer, target};
+            outgoingRetirementBarrier = &barrier;
+            App::Internal::outgoingSnapshotTestHook().store(&pauseOutgoingSnapshot);
+            App::Internal::outgoingRetirementTestHook().store(&probeOutgoingRetirement);
+
+            std::optional<Base::PyGILStateRelease> releaseGil;
+            if (PyGILState_Check()) {
+                releaseGil.emplace();
+            }
+            bool closed = false;
+            std::jthread writer([&] {
+                closed = App::GetApplication().closeDocument(_otherDocumentName.c_str());
+            });
+            {
+                std::unique_lock lock(barrier.mutex);
+                EXPECT_TRUE(barrier.changed.wait_for(lock, 5s, [&] { return barrier.retiring; }));
+            }
+            const auto request = App::Internal::makeGenericIsolatedRecomputeRequest(
+                *_document,
+                std::vector<App::DocumentObject*> {consumer, local},
+                "test",
+                "test"
+            );
+            writer.join();
+            outgoingRetirementBarrier = nullptr;
+            EXPECT_TRUE(closed);
+            EXPECT_TRUE(barrier.probed);
+            EXPECT_TRUE(barrier.excluded);
+            EXPECT_EQ(node(request, consumerName).dependencies, std::vector<std::string> {localName});
+            ASSERT_TRUE(closed);
+        }
+    }
+}
+
+TEST_F(GenericIsolatedRecomputeTest, outgoingPlanningPreservesCrossDocumentReachability)
+{
+    auto* consumer = _document->addObject<App::FeatureTest>("Consumer");
+    auto* local = _document->addObject<App::FeatureTest>("Local");
+    auto* other = createOtherDocument();
+    auto* bridge = other->addObject<App::FeatureTest>("Bridge");
+    _document->FileName.setValue(App::Application::getTempFileName("outgoing-owner.FCStd"));
+    other->FileName.setValue(App::Application::getTempFileName("outgoing-bridge.FCStd"));
+    auto* outgoing = dynamic_cast<App::PropertyXLink*>(
+        consumer->addDynamicProperty("App::PropertyXLink", "Outgoing")
+    );
+    auto* returning = dynamic_cast<App::PropertyXLink*>(
+        bridge->addDynamicProperty("App::PropertyXLink", "Returning")
+    );
+    ASSERT_NE(outgoing, nullptr);
+    ASSERT_NE(returning, nullptr);
+    outgoing->setValue(bridge);
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/General"
+    );
+    const bool previous = preferences->GetBool("FineGrainedRecompute", true);
+    for (bool fine : {false, true}) {
+        SCOPED_TRACE(fine);
+        preferences->SetBool("FineGrainedRecompute", fine);
+        returning->setValue(local);
+        _document->purgeTouched();
+        other->purgeTouched();
+        local->touch();
+
+        auto localOnly = _document->recomputeAsync({consumer}, false, App::Document::DepNoXLinked);
+        ASSERT_NE(localOnly, nullptr);
+        EXPECT_TRUE(localOnly->status().features.empty());
+
+        auto crossDocument = _document->recomputeAsync({consumer});
+        ASSERT_NE(crossDocument, nullptr);
+        std::vector<std::string> scheduled;
+        for (const auto& feature : crossDocument->status().features) {
+            scheduled.push_back(feature.featureId);
+        }
+        std::ranges::sort(scheduled);
+        // The dirty local object also schedules its downstream consumer.
+        EXPECT_EQ(scheduled, (std::vector<std::string> {"Consumer", "Local"}));
+        EXPECT_TRUE(crossDocument->cancel());
+
+        returning->setValue(consumer);
+        EXPECT_THROW(
+            static_cast<void>(_document->recomputeAsync({consumer}, false, App::Document::DepNoCycle)),
+            Base::BadGraphError
+        );
+        EXPECT_NO_THROW(
+            static_cast<void>(_document->recomputeAsync(
+                {consumer},
+                false,
+                App::Document::DepNoCycle | App::Document::DepNoXLinked
+            ))
+        );
+        returning->setValue(nullptr);
+    }
+    preferences->SetBool("FineGrainedRecompute", previous);
 }
 
 TEST_F(GenericIsolatedRecomputeTest,

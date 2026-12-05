@@ -13,6 +13,7 @@
 #include "ObjectIdentifier.h"
 #include "PropertyLinks.h"
 #include "PropertyPythonObject.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "private/CollaborativeOperationRegistryInternal.h"
 
 #include <Base/Exception.h>
@@ -2349,30 +2350,22 @@ void ensureGenericIsolatedRecomputeRegistered()
 std::vector<DocumentObject*> planDependencies(
     DocumentObject& object,
     const RecomputeLiveMembers& liveMembers,
-    bool fineGrained
+    bool fineGrained,
+    const AdmitRecomputeDependency& admitForeign
 )
 {
     std::vector<DocumentObject*> outList;
-    if (!fineGrained) {
-        object.getOutList(0, outList, &liveMembers);
-        return outList;
-    }
     std::unordered_set<DocumentObject*> seen;
-    std::vector<DepEdge> edges;
-    object.getOutListProp(0, edges, &liveMembers);
-    for (const auto& [fromObj, fromProp, toObj, toProp] : edges) {
-        if (!toObj) {
+    for (const auto& edge : snapshotRecomputeOutgoing(object, fineGrained)) {
+        if (!liveMembers.contains(edge.object) && (!admitForeign || !admitForeign(edge))) {
             continue;
         }
-        if (toProp.empty()) {
-            if (seen.insert(toObj).second) {
-                outList.push_back(toObj);
+        if ((!fineGrained || !seen.contains(edge.object))
+            && (edge.property.empty() || !edge.object->isInputProperty(edge.property))) {
+            outList.push_back(edge.object);
+            if (fineGrained) {
+                seen.insert(edge.object);
             }
-            continue;
-        }
-        if (!seen.contains(toObj) && !toObj->isInputProperty(toProp)) {
-            seen.insert(toObj);
-            outList.push_back(toObj);
         }
     }
     return outList;

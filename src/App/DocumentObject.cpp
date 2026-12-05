@@ -120,6 +120,7 @@ DocumentObject::~DocumentObject()
 {
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        Internal::recomputeAttachedObjects().erase(this);
         _recomputeBacklinkTarget->binding = {};
         _recomputeBacklinkTarget->attached = false;
     }
@@ -554,6 +555,7 @@ const char* DocumentObject::detachFromDocument()
 {
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        Internal::recomputeAttachedObjects().erase(this);
         _recomputeBacklinkTarget->attached = false;
     }
     const std::string* name = pcNameInDocument;
@@ -561,61 +563,97 @@ const char* DocumentObject::detachFromDocument()
     return name ? name->c_str() : nullptr;
 }
 
-// The pointer must be in the owner's snapshot before querying the target.
-static bool isLiveDependency(
-    const DocumentObject* object,
-    const std::unordered_set<const DocumentObject*>& liveMembers
-)
+std::unordered_map<const DocumentObject*, std::weak_ptr<Internal::RecomputeBacklinkTarget>>& Internal::
+    recomputeAttachedObjects()
 {
-    return object && liveMembers.contains(object) && object->isAttachedToDocument();
+    static auto* objects
+        = new std::unordered_map<const DocumentObject*, std::weak_ptr<RecomputeBacklinkTarget>>;
+    return *objects;
 }
 
-static void collectOutgoingLinks(
-    const PropertyLinkBase& link,
-    bool all,
-    std::vector<DocumentObject*>& result,
-    const std::unordered_set<const DocumentObject*>* liveMembers
+std::atomic<Internal::DocumentObjectPointerTestHook>& Internal::outgoingSnapshotTestHook() noexcept
+{
+    static std::atomic<DocumentObjectPointerTestHook> hook {nullptr};
+    return hook;
+}
+
+std::atomic<Internal::DocumentObjectPointerTestHook>& Internal::outgoingRetirementTestHook() noexcept
+{
+    static std::atomic<DocumentObjectPointerTestHook> hook {nullptr};
+    return hook;
+}
+
+std::vector<Internal::RecomputeOutgoingEdge> Internal::snapshotRecomputeOutgoing(
+    const DocumentObject& object,
+    bool fineGrained
 )
 {
-    if (!liveMembers) {
-        link.getLinks(result, all);
-        return;
+    std::vector<Property*> properties;
+    object.getPropertyList(properties);
+    std::vector<RecomputeOutgoingEdge> edges;
+    std::vector<DocumentObject*> targets;
+    std::lock_guard lock(recomputeBacklinkMutex());
+    if (const auto hook = outgoingSnapshotTestHook().load()) {
+        hook(&object);
     }
 
-    // The usual link getters query attachment while collecting pointers.
-    const auto first = result.size();
-    if (auto* container = freecad_cast<const PropertyXLinkContainer*>(&link)) {
-        container->getLinks(result, all);
-    }
-    else if (all || link.getScope() != LinkScope::Hidden) {
-        if (auto* external = freecad_cast<const PropertyXLinkSubList*>(&link)) {
-            for (const auto& entry : external->getSubListValues()) {
-                result.push_back(entry.getValue());
+    const auto& attached = recomputeAttachedObjects();
+    const auto capture = [&](DocumentObject* target, const std::string& property = {}) {
+        if (const auto found = attached.find(target); found != attached.end()) {
+            if (const auto token = found->second.lock(); token && token->attached) {
+                edges.push_back({target, token->binding, property});
             }
         }
-        else if (auto* single = freecad_cast<const PropertyLink*>(&link)) {
-            result.push_back(single->getValue());
+    };
+    for (const auto* property : properties) {
+        const auto* link = freecad_cast<const PropertyLinkBase*>(property);
+        if (!link || link == &object.ExpressionEngine) {
+            continue;
         }
-        else if (auto* sub = freecad_cast<const PropertyLinkSub*>(&link)) {
-            result.push_back(sub->getValue());
+        if (const auto* container = freecad_cast<const PropertyXLinkContainer*>(link)) {
+            container->PropertyXLinkContainer::getLinks(targets);
         }
-        else if (auto* list = freecad_cast<const PropertyLinkList*>(&link)) {
-            const auto& values = list->getValues();
-            result.insert(result.end(), values.begin(), values.end());
+        else if (link->getScope() != LinkScope::Hidden) {
+            // The public link getters can query the target's attachment.
+            if (const auto* external = freecad_cast<const PropertyXLinkSubList*>(link)) {
+                for (const auto& entry : external->getSubListValues()) {
+                    targets.push_back(entry.getValue());
+                }
+            }
+            else if (const auto* single = freecad_cast<const PropertyLink*>(link)) {
+                targets.push_back(single->getValue());
+            }
+            else if (const auto* sub = freecad_cast<const PropertyLinkSub*>(link)) {
+                targets.push_back(sub->getValue());
+            }
+            else if (const auto* list = freecad_cast<const PropertyLinkList*>(link)) {
+                const auto& values = list->getValues();
+                targets.insert(targets.end(), values.begin(), values.end());
+            }
+            else if (const auto* subs = freecad_cast<const PropertyLinkSubList*>(link)) {
+                const auto& values = subs->getValues();
+                targets.insert(targets.end(), values.begin(), values.end());
+            }
         }
-        else if (auto* subs = freecad_cast<const PropertyLinkSubList*>(&link)) {
-            const auto& values = subs->getValues();
-            result.insert(result.end(), values.begin(), values.end());
+        for (auto* target : targets) {
+            capture(target);
+        }
+        targets.clear();
+    }
+    if (fineGrained) {
+        std::vector<std::pair<std::string, DocumentObject*>> propertyEdges;
+        object.ExpressionEngine.getLinksProp(propertyEdges);
+        for (const auto& [property, target] : propertyEdges) {
+            capture(target, property);
         }
     }
-    result.erase(
-        std::remove_if(
-            result.begin() + first,
-            result.end(),
-            [&](auto* object) { return !isLiveDependency(object, *liveMembers); }
-        ),
-        result.end()
-    );
+    else {
+        object.ExpressionEngine.PropertyXLinkContainer::getLinks(targets);
+        for (auto* target : targets) {
+            capture(target);
+        }
+    }
+    return edges;
 }
 
 // Fully mimics getOutList()
@@ -642,16 +680,7 @@ DocumentObject::getOutListProp(int options)
 // an extra filter for ExpressionEngine that is handled in a later case.
 void DocumentObject::getOutListProp(int options, std::vector<DepEdge>& res)
 {
-    getOutListProp(options, res, nullptr);
-}
-
-void DocumentObject::getOutListProp(
-    int options,
-    std::vector<DepEdge>& res,
-    const std::unordered_set<const DocumentObject*>* liveMembers
-)
-{
-    if (!liveMembers && _outListCachedProp && !options) {
+    if (_outListCachedProp && !options) {
         res.insert(res.end(), _outListProp.begin(), _outListProp.end());
         return;
     }
@@ -665,7 +694,7 @@ void DocumentObject::getOutListProp(
         // Filter for ExpressionEngine, because it is handled in the next if
         // outside of this for loop.
         if (linkProp && linkProp != &ExpressionEngine) {
-            collectOutgoingLinks(*linkProp, noHidden, objs, liveMembers);
+            linkProp->getLinks(objs, noHidden);
         }
         for (auto* obj : objs) {
             res.emplace_back(this, prop->getName(), obj, "");
@@ -676,13 +705,11 @@ void DocumentObject::getOutListProp(
         std::vector<std::pair<std::string, DocumentObject*>> linksProp;
         ExpressionEngine.getLinksProp(linksProp);
         for (auto& [propObj, obj] : linksProp) {
-            if (!liveMembers || isLiveDependency(obj, *liveMembers)) {
-                res.emplace_back(this, "ExpressionEngine", obj, propObj);
-            }
+            res.emplace_back(this, "ExpressionEngine", obj, propObj);
         }
     }
 
-    if (!liveMembers && (options & OutListNoXLinked)) {
+    if (options & OutListNoXLinked) {
         for (auto it = res.begin() + size; it != res.end();) {
             auto& [objFrom, propFrom, objTo, propTo] = *it;
             if (objTo && objTo->getDocument() != getDocument()) {
@@ -714,16 +741,7 @@ std::vector<DocumentObject*> DocumentObject::getOutList(int options) const
 
 void DocumentObject::getOutList(int options, std::vector<DocumentObject*>& res) const
 {
-    getOutList(options, res, nullptr);
-}
-
-void DocumentObject::getOutList(
-    int options,
-    std::vector<DocumentObject*>& res,
-    const std::unordered_set<const DocumentObject*>* liveMembers
-) const
-{
-    if (!liveMembers && _outListCached && !options) {
+    if (_outListCached && !options) {
         res.insert(res.end(), _outList.begin(), _outList.end());
         return;
     }
@@ -734,14 +752,14 @@ void DocumentObject::getOutList(
     for (auto prop : props) {
         auto link = freecad_cast<PropertyLinkBase*>(prop);
         if (link) {
-            collectOutgoingLinks(*link, noHidden, res, liveMembers);
+            link->getLinks(res, noHidden);
         }
     }
     if (!(options & OutListNoExpression)) {
-        collectOutgoingLinks(ExpressionEngine, false, res, liveMembers);
+        ExpressionEngine.getLinks(res);
     }
 
-    if (!liveMembers && (options & OutListNoXLinked)) {
+    if (options & OutListNoXLinked) {
         for (auto it = res.begin() + size; it != res.end();) {
             auto obj = *it;
             if (obj && obj->getDocument() != getDocument()) {
