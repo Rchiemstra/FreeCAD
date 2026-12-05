@@ -108,6 +108,8 @@ class BackwardCompatTests(unittest.TestCase):
                 "import json, os, sys\n"
                 "from pathlib import Path\n"
                 "mode = os.environ.get('FC_COMPAT_MODE', 'pass')\n"
+                "if mode == 'coin':\n"
+                "    print('Coin error: clean report must not allow this')\n"
                 "report = Path(os.environ['FC_COMPAT_REPORT'])\n"
                 "manifest = json.loads(Path(os.environ['FC_COMPAT_MANIFEST']).read_text())\n"
                 "rows = [{'path': item['path'], 'ok': True, 'objects': 2} for item in manifest['fixtures']]\n"
@@ -124,6 +126,9 @@ class BackwardCompatTests(unittest.TestCase):
                 "report.write_text(json.dumps({'ok': ok, 'results': rows}))\n",
             )
             common = [str(exe), "--manifest", str(manifest), "--repo-root", str(root)]
+            with mock.patch.dict(os.environ, {"FC_COMPAT_MODE": "coin"}):
+                with self.assertRaisesRegex(ValueError, "Coin error is never allowed"):
+                    self.mod.main(common)
             outcomes = (
                 ("pass", 0),
                 ("crash", 1),

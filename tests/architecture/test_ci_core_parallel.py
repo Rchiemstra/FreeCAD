@@ -17,6 +17,11 @@ class ShellRunnerTests(unittest.TestCase):
         (root / "build/debug/bin").mkdir(parents=True)
         (root / "ci/woodpecker").mkdir(parents=True)
         (root / "tools/mcp/freecad-mcp").mkdir(parents=True)
+        addon = root / "tools/mcp/freecad-mcp/addon/FreeCADMCP/Init.py"
+        addon.parent.mkdir(parents=True)
+        addon.write_text("# private addon fixture\n")
+        for name in ("mcp-coin-gate.sh", "ci_coin_error_gate.py", "coin_errors.py", "coin_observer.py"):
+            (root / "ci/woodpecker" / name).symlink_to(ROOT / "ci/woodpecker" / name)
         (root / "bin").mkdir()
         (root / "ci/woodpecker/freecad-mcp-core-shards.py").write_text(
             "#!/usr/bin/env python3\nprint('tests/native/test_native_example.py')\n"
@@ -27,6 +32,7 @@ class ShellRunnerTests(unittest.TestCase):
         freecad.write_text(
             "#!/bin/sh\n"
             "sleep 1\n"
+            ": > \"$FREECAD_CI_COIN_ERRORS.active\"\n"
             "printf '0' > \"ci_rc_${MARKER}.txt\"\n"
             "printf '<testsuite tests=\"1\"><testcase/></testsuite>' > \"results_${MARKER}.xml\"\n"
             "exit 0\n"
@@ -61,6 +67,8 @@ class ShellRunnerTests(unittest.TestCase):
     def test_shell_rejects_unsafe_run_id_before_running(self):
         with tempfile.TemporaryDirectory() as temp:
             root = self.workspace(temp)
+            package = root / "tools/mcp/freecad-mcp"
+            original = sorted(path.relative_to(package) for path in package.rglob("*"))
             env = os.environ.copy()
             env.update(PATH=f"{root / 'bin'}:{env['PATH']}", CI_WORKSPACE=str(root),
                        MARKER="core", TEST_RUN_ID="../outside")
@@ -68,7 +76,7 @@ class ShellRunnerTests(unittest.TestCase):
             result = subprocess.run(["sh", str(SHELL_RUNNER)], cwd=root, env=env,
                                     capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertEqual(list((root / "tools/mcp/freecad-mcp").iterdir()), [])
+            self.assertEqual(sorted(path.relative_to(package) for path in package.rglob("*")), original)
 
 
 if __name__ == "__main__":

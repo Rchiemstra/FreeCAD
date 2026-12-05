@@ -190,6 +190,8 @@ class CrossDocStressTests(unittest.TestCase):
                 "import json, os, sys\n"
                 "from pathlib import Path\n"
                 "mode = os.environ.get('FC_STRESS_MODE', 'pass')\n"
+                "if mode == 'coin':\n"
+                "    print('Coin error: clean report must not allow this')\n"
                 "worker = os.environ.get('FC_STRESS_WORKER', '')\n"
                 "report = Path(os.environ['FC_STRESS_REPORT'])\n"
                 "if mode == 'mixed' and worker == 'w1':\n"
@@ -207,6 +209,9 @@ class CrossDocStressTests(unittest.TestCase):
             )
             with mock.patch.dict(os.environ, {"FC_STRESS_MODE": "pass"}):
                 self.assertEqual(self.mod.main([str(exe), "--workers", "1", "--iterations", "1"]), 0)
+            with mock.patch.dict(os.environ, {"FC_STRESS_MODE": "coin"}):
+                with self.assertRaisesRegex(ValueError, "Coin error is never allowed"):
+                    self.mod.main([str(exe), "--workers", "1", "--iterations", "1"])
             with mock.patch.dict(os.environ, {"FC_STRESS_MODE": "mixed"}):
                 self.assertEqual(self.mod.main([str(exe), "--workers", "2", "--iterations", "1"]), 1)
             with mock.patch.dict(os.environ, {"FC_STRESS_MODE": "rc"}):

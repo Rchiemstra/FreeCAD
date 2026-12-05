@@ -25,6 +25,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+
+# Also support importlib-based gate tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from coin_errors import require_clean  # noqa: E402
 import tempfile
 import time
 
@@ -221,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         for fut in as_completed(futs):
             wid, rc, report, out, elapsed = fut.result()
+            require_clean(out)
             if rc != 0 or not report or not report.get("ok") or report.get("iterations") != args.iterations:
                 err = (report or {}).get("error") or out[-1000:]
                 failures.append(f"worker {wid} failed (rc={rc}, report={report}):\n{err}")

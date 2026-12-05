@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Per-module baseline counts of known CI log error/warning signatures. Entries are plain integers (exact baseline; a lower count fails, too, so lower or remove the entry in the change that fixes the message) or {\"max\", \"observed\", \"reason\"} objects for timing-dependent counts (fail only above max; note only at 0 when the entry can be removed).",
+  "description": "Coin errors and Coin read errors always fail CI and cannot be baselined. Per-module baseline counts of known CI log error/warning signatures. Entries are plain integers (exact baseline; a lower count fails, too, so lower or remove the entry in the change that fixes the message) or {\"max\", \"observed\", \"reason\"} objects for timing-dependent counts (fail only above max; note only at 0 when the entry can be removed).",
   "modules": {
     "SketcherTests.TestConstraintCommandsGui.TestConstraintCommandsGui": {
       "Unhandled Base::Exception caught in GUIApplication::notify.": 1
