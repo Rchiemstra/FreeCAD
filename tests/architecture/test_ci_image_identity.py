@@ -44,7 +44,9 @@ class ShellFixture(unittest.TestCase):
             dest = self.root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text("FROM scratch\n" if name.endswith("Dockerfile.ci") else "fixture\n")
-        shutil.copytree(ROOT / "ci/woodpecker", self.root / "ci/woodpecker")
+        # Other tests atomically replace bytecode caches while this fixture copies tools.
+        shutil.copytree(ROOT / "ci/woodpecker", self.root / "ci/woodpecker",
+                        ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copyfile(ROOT / "ci/build-images.sh", self.root / "ci/build-images.sh")
         self.git("init", "-q")
         self.git("update-index", "--add", "--cacheinfo",
