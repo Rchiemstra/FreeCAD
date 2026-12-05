@@ -155,6 +155,22 @@ public:
         _implementations[typeid(T).name()].push_front(descriptor);
     }
 
+    /**
+     * Removes implementation of service T. The provider does not own implementations, so whoever
+     * deletes one must remove it first. Does nothing if the implementation is not registered.
+     *
+     * @tparam T Service interface
+     */
+    template<typename T>
+    void unregisterImplementation(const T* contract)
+    {
+        if (auto it = _implementations.find(typeid(T).name()); it != _implementations.end()) {
+            std::erase_if(it->second, [contract](const ServiceDescriptor& descriptor) {
+                return descriptor.get<T>() == contract;
+            });
+        }
+    }
+
 private:
     std::map<std::string, std::deque<ServiceDescriptor>> _implementations;
 };
@@ -195,6 +211,17 @@ template<typename T>
 void registerServiceImplementation(T* implementation)
 {
     globalServiceProvider.registerImplementation<T>(implementation);
+}
+
+/**
+ * Removes implementation of service from the global service provider.
+ *
+ * @tparam T Service kind to remove.
+ */
+template<typename T>
+void unregisterServiceImplementation(const T* implementation)
+{
+    globalServiceProvider.unregisterImplementation<T>(implementation);
 }
 
 }  // namespace Base

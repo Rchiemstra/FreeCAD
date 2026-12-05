@@ -5,7 +5,6 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/MainThreadSignal.h>
-#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Sequencer.h>
@@ -16,6 +15,8 @@
 #include <Gui/MainWindow.h>
 #include <Gui/ProgressBar.h>
 #include <src/App/InitApplication.h>
+
+#include "MainThreadHooks.h"
 
 #include <QApplication>
 #include <QTimer>
@@ -88,16 +89,14 @@ protected:
     void SetUp() override
     {
         guiTestMainThread = std::this_thread::get_id();
-        previousHooks = App::Test::exchangeMainThreadSignalHooks(
-            {&updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain, nullptr});
+        hooks.emplace(&updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
         Base::Console().attachObserver(&errors);
     }
 
     void TearDown() override
     {
         Base::Console().detachObserver(&errors);
-        // Without the hooks of Gui::Application, later tests run GUI work on worker threads.
-        static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previousHooks));
+        hooks.reset();
     }
 
     std::string callUpdateGui()
@@ -129,8 +128,8 @@ protected:
         return message.empty() ? "updateGui failed" : message;
     }
 
-    App::Test::MainThreadSignalHooks previousHooks {};
     ErrorLogCapture errors;
+    std::optional<tests::ScopedMainThreadHooks> hooks;
 };
 
 }  // namespace

@@ -332,8 +332,15 @@ def test_mutating_reentrancy_is_recursive_and_fails_fast_while_status_observes()
     for method in ("submit", "poll", "cancel"):
         body = _compact(_one_body(source, method))
         lock = body.find("std::lock_guardoperationLock(_operationMutex);")
+        if lock < 0:
+            lock = body.find("std::unique_lockoperationLock(_operationMutex);")
         guard = body.find("OperationAdmissionoperationAdmission(_operationActive);")
         assert 0 <= lock < guard, f"{method} lacks recursive lock plus fail-fast admission"
+
+    poll = _compact(_one_body(source, "poll"))
+    release = poll.find("operationLock.unlock();")
+    commit = poll.find("_service.commitRecomputeEdit(")
+    assert 0 <= release < commit, "poll holds _operationMutex across the commit barrier"
 
     status = _compact(_one_body(source, "status"))
     assert "OperationAdmission" not in status

@@ -248,20 +248,24 @@ std::wstring FileInfo::toStdWString() const
 
 std::string FileInfo::extension() const
 {
-    std::string::size_type pos = FileName.find_last_of('.');
+    // Only the last path component counts: a dot in a directory name such as
+    // "/tmp/run.x1/target" must not turn "x1/target" into the extension.
+    std::string name = fileName();
+    std::string::size_type pos = name.find_last_of('.');
     if (pos == std::string::npos) {
         return {};
     }
-    return FileName.substr(pos + 1);
+    return name.substr(pos + 1);
 }
 
 std::string FileInfo::completeExtension() const
 {
-    std::string::size_type pos = FileName.find_first_of('.');
+    std::string name = fileName();
+    std::string::size_type pos = name.find_first_of('.');
     if (pos == std::string::npos) {
         return {};
     }
-    return FileName.substr(pos + 1);
+    return name.substr(pos + 1);
 }
 
 bool FileInfo::hasExtension(const char* Ext) const

@@ -278,6 +278,12 @@ public:
     /** Queue catchUpIdleLivePresentation() for after replay and the lock clear. */
     void scheduleLivePresentationCatchUp();
     /**
+     * Run a queued catch-up now instead of when the event loop gets to it, for
+     * callers that need the live scene, such as a view fit after an import.
+     * Returns false when live updates must still wait; the catch-up stays queued.
+     */
+    bool applyQueuedLivePresentation();
+    /**
      * Record that a show()/hide() of \a viewProvider was deferred, so the next
      * catch-up re-syncs its scene visibility with Visibility. Providers not
      * recorded keep their scene state (e.g. scene-only temporary visibility).

@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include "Mod/Part/App/FeaturePartFuse.h"
 #include <src/App/InitApplication.h>
 #include "Mod/Part/App/FeatureCompound.h"
@@ -229,7 +231,8 @@ TEST_F(FeaturePartFuseTest, testMustExecute)
 TEST_F(FeaturePartFuseTest, testGetProviderName)
 {
     // Act
-    _fuse->execute();
+    // Without inputs this fails, and the caller owns the returned error
+    const std::unique_ptr<App::DocumentObjectExecReturn> error {_fuse->execute()};
     const char* name = _fuse->getViewProviderName();
     // Assert
     EXPECT_STREQ(name, "PartGui::ViewProviderBoolean");

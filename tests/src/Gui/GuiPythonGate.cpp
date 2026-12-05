@@ -7,13 +7,15 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
-#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
 
+#include "MainThreadHooks.h"
+
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <thread>
 
 using namespace std::chrono_literals;
@@ -37,8 +39,7 @@ protected:
     void SetUp() override
     {
         tests::initApplication();
-        _previousHooks = App::Test::exchangeMainThreadSignalHooks(
-            {&testIsMainThread, &testInvokeOnMain, nullptr});
+        _hooks.emplace(&testIsMainThread, &testInvokeOnMain);
         _document = App::GetApplication().newDocument("GuiPythonGate");
         ASSERT_NE(_document, nullptr);
     }
@@ -46,11 +47,11 @@ protected:
     void TearDown() override
     {
         App::GetApplication().closeDocument("GuiPythonGate");
-        static_cast<void>(App::Test::exchangeMainThreadSignalHooks(_previousHooks));
+        _hooks.reset();
     }
 
     App::Document* _document {nullptr};
-    App::Test::MainThreadSignalHooks _previousHooks {};
+    std::optional<tests::ScopedMainThreadHooks> _hooks;
 };
 
 // Holds the GIL on a worker thread until released. The constructor waits until

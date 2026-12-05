@@ -494,20 +494,16 @@ class TestComponentPatternGui(unittest.TestCase):
     seedJoint = TestComponentPattern.seedJoint
 
     def waitForPanel(self, panel):
-        import time
-        from PySide import QtCore
-        from Test.GuiRecompute import _settle_presentation
+        from Test.GuiRecompute import _pump_gui_until, _settle_presentation
 
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            QtCore.QCoreApplication.processEvents()
-            if panel.recomputeHandle.done() and not getattr(panel, "_pending", False):
-                break
-            time.sleep(0.01)
-        self.assertTrue(panel.recomputeHandle.done(), panel.recomputeHandle.status())
-        self.assertFalse(getattr(panel, "_pending", False))
+        # Copying joints is the slow part: a debug build needs about 10 s of CPU time.
+        _pump_gui_until(
+            lambda: panel.recomputeHandle.done() and not getattr(panel, "_pending", False),
+            120.0,
+            panel.recomputeHandle.status,
+        )
         self.flushGui()
-        _settle_presentation(self.doc, 30)
+        _settle_presentation(self.doc)
 
     def openPanel(self):
         import FreeCADGui as Gui

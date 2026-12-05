@@ -145,6 +145,8 @@ TEST_F(FeaturePartTest, create)
     // The last call to Feature::create acts on otherDoc, which is empty, and therefore that
     // document will have only 1 feature
     EXPECT_EQ(otherDoc->getObjects().size(), 1);
+
+    App::GetApplication().closeDocument(otherDocName.c_str());
 }
 
 TEST_F(FeaturePartTest, getElementHistory)
@@ -227,11 +229,12 @@ TEST_F(FeaturePartTest, getSubObject)
     _common->Base.setValue(_boxes[0]);
     _common->Tool.setValue(_boxes[1]);
     App::DocumentObject sourceObject;
-    PyObject* pyObj;
+    PyObject* pyObj = nullptr;
     Base::PyGILStateLocker lock;  // getSubObject builds a Python wrapper for the shape
     // Act
     _common->execute();
     auto result = _boxes[1]->getSubObject("Face5", &pyObj, nullptr, false, 10);
+    Py_XDECREF(pyObj);
     // Assert
     ASSERT_NE(result, nullptr);
     EXPECT_STREQ(result->getNameInDocument(), "Part__Box001");

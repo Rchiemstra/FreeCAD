@@ -152,6 +152,44 @@ class ProductionClangCheck(unittest.TestCase):
         self.assertIn("-I@literal", forwarded)
         self.assertIn("-DVALUE=@literal", forwarded)
 
+    def test_gcc_only_ext_numeric_literals_dropped_and_fopenmp_accepted(self):
+        args = [self.args[0], "-fext-numeric-literals", "-fopenmp", *self.args[1:]]
+        entry = dict(self.entry, arguments=args)
+        entry.pop("command")
+        result = self.run_check([entry])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        forwarded = json.loads(self.log.read_text())[1]
+        self.assertNotIn("-fext-numeric-literals", forwarded)
+        self.assertIn("-fopenmp", forwarded)
+
+    def test_parallel_multi_source_checks_all_units(self):
+        second = self.root / "src space" / "OtherUnit.cpp"
+        second.write_text("// second unit\n")
+        second_args = [
+            "/usr/bin/g++", "-std=c++23", "-o", "other.o", "-c", str(second)
+        ]
+        second_entry = {
+            "directory": str(self.root),
+            "file": str(second),
+            "command": shlex.join(second_args),
+        }
+        self.db.write_text(json.dumps([self.entry, second_entry]))
+        env = dict(os.environ, FAKE_LOG=str(self.log), FAKE_STATUS="0")
+        result = subprocess.run(
+            [
+                sys.executable, str(SCRIPT),
+                "--database", str(self.db),
+                "--source", str(self.source),
+                "--extra-source", str(second),
+                "--jobs", "2",
+                "--compiler", str(self.compiler),
+            ],
+            env=env, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("2 translation unit(s)", result.stdout)
+        self.assertIn("OK (2 TUs)", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

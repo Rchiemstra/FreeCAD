@@ -146,7 +146,10 @@ int vtkFemFrameSourceAlgorithm::RequestData(
     }
 
     if (!m_data) {
-        outInfo->Set(vtkDataObject::DATA_OBJECT(), vtkUnstructuredGrid::New());
+        outInfo->Set(
+            vtkDataObject::DATA_OBJECT(),
+            vtkSmartPointer<vtkUnstructuredGrid>::New()
+        );
         return 1;
     }
 
