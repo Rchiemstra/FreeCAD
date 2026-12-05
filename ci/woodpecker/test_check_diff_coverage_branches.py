@@ -166,6 +166,42 @@ class DiffCoverageBranchTests(unittest.TestCase):
             found = gate._python_test_files(root, tests)
             self.assertEqual(found, sorted(tests - needs))
 
+    def test_imports_are_followed_from_the_module_root_as_freecad_does(self) -> None:
+        # Draft's tests import their helpers as a top-level package
+        # (src/Mod/Draft is on sys.path), not with a relative import.
+        gate = self.gate
+        case = "def test_ok():\n    assert True\n"
+        draft = "src/Mod/Draft"
+        files = {
+            f"{draft}/drafttests/__init__.py": "",
+            f"{draft}/drafttests/auxiliary.py": "import FreeCAD as App\n",
+            f"{draft}/drafttests/plain_help.py": "import os\n",
+            f"{draft}/draftutils/__init__.py": "",
+            f"{draft}/draftutils/utils.py": "import FreeCAD\n",
+            f"{draft}/draftutils/text.py": "import re\n",
+            f"{draft}/drafttests/test_from_package.py": "from drafttests import auxiliary\n",
+            f"{draft}/drafttests/test_dotted.py": "import draftutils.utils\n",
+            f"{draft}/drafttests/test_next_to_it.py": "import auxiliary\n",
+            f"{draft}/drafttests/test_plain.py": "from drafttests import plain_help\nimport draftutils.text\n",
+            f"{draft}/drafttests/test_stdlib.py": "import json\nfrom os import path\n",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in files.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text + (case if path.name.startswith("test_") else ""), encoding="utf-8")
+            needs = {
+                Path(name).stem.removeprefix("test_")
+                for name in files
+                if Path(name).name.startswith("test_") and gate._needs_freecad(root, name)
+            }
+            self.assertEqual(needs, {"from_package", "dotted", "next_to_it"})
+            self.assertEqual(
+                gate._python_test_files(root, {f"{draft}/drafttests/test_plain.py", f"{draft}/drafttests/test_dotted.py"}),
+                [f"{draft}/drafttests/test_plain.py"],
+            )
+
     def test_python_discovery_link_filter_and_binaries(self):
         gate = self.gate
         with tempfile.TemporaryDirectory() as tmp:
