@@ -1229,6 +1229,28 @@ _WIDGET_TEST = (
 
 
 class FasterPythonCoverageTests(unittest.TestCase):
+    def test_subprocess_coverage_survives_a_different_working_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tools = root / "tools"
+            tools.mkdir()
+            source = tools / "widget.py"
+            source.write_text(
+                "def choose(flag):\n    if flag:\n        return 1\n    return 0\n"
+                "choose(True)\nchoose(False)\n", encoding="utf-8",
+            )
+            (tools / "test_widget.py").write_text(
+                "import subprocess, sys, tempfile\n"
+                "def test_child():\n"
+                "    with tempfile.TemporaryDirectory() as elsewhere:\n"
+                f"        subprocess.run([sys.executable, {str(source)!r}], cwd=elsewhere, check=True)\n",
+                encoding="utf-8",
+            )
+            coverage = gate.run_python_coverage(root, {"tools/widget.py"}, root / "data/coverage.json", jobs=1)
+            self.assertEqual(coverage["tools/widget.py"][3].count, 1)
+            self.assertEqual(coverage["tools/widget.py"][4].count, 1)
+            self.assertEqual(coverage["tools/widget.py"][2].branches, [1, 1])
+
     """Parallel pytest files, the test-only path and the hand-off between steps."""
 
     def test_every_failing_file_is_reported_and_empty_files_are_skipped(self):

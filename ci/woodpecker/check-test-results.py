@@ -9,6 +9,10 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+
+# Also support importlib-based gate tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from coin_errors import require_clean  # noqa: E402
 import xml.etree.ElementTree as ET
 
 
@@ -144,6 +148,7 @@ def gtest_result(args):
             f"{args.binary}: process exit {args.exit_code}; {error}{detail}\n"
             f"-- invocation log tail --\n{tail}"
         ) from error
+    require_clean(args.log.read_text(errors="replace"))
     if args.exit_code == 0:
         print(f"{args.binary}: executed={executed} process exit 0")
         return
@@ -204,6 +209,7 @@ def integration_result(path, exit_code):
     if exit_code != 0:
         raise ValueError(f"integration process exit {exit_code}")
     log = path.read_text(errors="replace")
+    require_clean(log)
     # TestApp.RunConfiguredTextTest uses unittest.TextTestRunner. Inspect its
     # final summary, so an earlier nested runner's OK cannot mask an empty,
     # failed or truncated outer run. Skip counts do not count as execution.

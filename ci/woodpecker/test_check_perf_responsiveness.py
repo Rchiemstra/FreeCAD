@@ -86,6 +86,8 @@ class PerfResponsivenessTests(unittest.TestCase):
                 "import json, os, sys\n"
                 "from pathlib import Path\n"
                 "mode = os.environ.get('FC_PERF_MODE', 'pass')\n"
+                "if mode == 'coin':\n"
+                "    print('Coin error: clean report must not allow this')\n"
                 "joined = ' '.join(sys.argv)\n"
                 "if 'PERF_STARTUP_OK' in joined:\n"
                 "    if mode == 'startup-rc':\n"
@@ -119,6 +121,9 @@ class PerfResponsivenessTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"FC_PERF_MODE": "pass"}):
                 self.assertEqual(self.mod.main([*common, "--metrics-out", str(out)]), 0)
             self.assertIn("startup_sec", json.loads(out.read_text(encoding="utf-8")))
+            with mock.patch.dict(os.environ, {"FC_PERF_MODE": "coin"}):
+                with self.assertRaisesRegex(ValueError, "Coin error is never allowed"):
+                    self.mod.main(common)
             for mode in ("startup-rc", "startup-text", "bench-rc", "noreport", "bench-error", "slow", "missing-metric"):
                 with self.subTest(mode=mode), mock.patch.dict(os.environ, {"FC_PERF_MODE": mode}):
                     self.assertEqual(self.mod.main(common), 1)

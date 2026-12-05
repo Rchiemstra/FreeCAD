@@ -204,6 +204,19 @@ class ResultCheckerTests(unittest.TestCase):
     def test_passed_then_crash_fails(self):
         self.process(message="process exit -11")
 
+    def test_one_coin_error_fails_despite_green_xml_or_quarantine(self):
+        for rc in (0, -11):
+            with self.subTest(rc=rc):
+                self.process(rc=rc, entries=[self.quarantine_entry()],
+                             log="[  PASSED  ] 1 test.\nCoin error: bad child\n",
+                             message="Coin error is never allowed")
+
+    def test_integration_green_summary_cannot_allow_one_coin_error(self):
+        log = self.directory / "integration.log"
+        log.write_text("Coin read error: corrupt scene\nRan 1 test in 0.1s\n\nOK\n")
+        self.check("integration", "--exit-code", "0", log,
+                   message="Coin error is never allowed")
+
     def test_quarantined_exact_case_passes(self):
         self.process(entries=[self.quarantine_entry()], success=True, message="QUARANTINE")
 
