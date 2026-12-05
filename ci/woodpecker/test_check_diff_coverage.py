@@ -1274,9 +1274,13 @@ class FasterPythonCoverageTests(unittest.TestCase):
             self.assertIn("only test files changed; 1 file(s) run without coverage", out.getvalue())
             self.assertIn("python tests: pkg/test_widget.py: 1 cases", out.getvalue())
             self.assertFalse(output.parent.exists())
+            # pytest 7 reuses its rewritten bytecode when mtime and size match,
+            # and the rewrite can land in the same second: change the size and
+            # drop the cache so the failing version is the one that runs.
             (package / "test_widget.py").write_text(
-                _WIDGET_TEST.replace("== 0", "== 5"), encoding="utf-8",
+                _WIDGET_TEST.replace("== 0", "== 50"), encoding="utf-8",
             )
+            shutil.rmtree(package / "__pycache__", ignore_errors=True)
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "test_widget.py"):
                 gate.run_python_coverage(root, {"pkg/test_widget.py"}, output, 2)
 
