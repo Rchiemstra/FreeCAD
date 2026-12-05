@@ -159,6 +159,23 @@ TEST_F(FileInfoTest, TestCopyFile)
 
 // Tests for pathToString / stringToPath UTF-8 round-trip (PR #28222)
 
+TEST(FileInfoExtensionTest, DotInDirectoryIsNotAnExtension)
+{
+    Base::FileInfo fi("/tmp/run.x1/target");
+    EXPECT_EQ(fi.extension(), "");
+    EXPECT_EQ(fi.completeExtension(), "");
+    EXPECT_FALSE(fi.hasExtension("x1/target"));
+}
+
+TEST(FileInfoExtensionTest, ExtensionComesFromFileName)
+{
+    Base::FileInfo fi("/tmp/run.x1/archive.tar.gz");
+    EXPECT_EQ(fi.extension(), "gz");
+    EXPECT_EQ(fi.completeExtension(), "tar.gz");
+    EXPECT_TRUE(fi.hasExtension("GZ"));
+    EXPECT_EQ(fi.fileNamePure(), "archive.tar");
+}
+
 class FileInfoPathConversionTest: public ::testing::Test
 {
 };

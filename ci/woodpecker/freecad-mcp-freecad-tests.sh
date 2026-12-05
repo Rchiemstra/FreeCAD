@@ -7,20 +7,48 @@ set -e
 # cleanly in that case (exit 0). Do not skip when the binary exists -- real
 # test failures must still go red. freecad-mcp-load-preflight and live-gui have
 # no such skip, so a green build without the binary still fails the pipeline.
-FC="$CI_WORKSPACE/build/debug/bin/FreeCADCmd"
+build_dir="${FREECAD_BUILD_DIR:-build/debug}"
+FC="${FREECAD_CMD:-$CI_WORKSPACE/$build_dir/bin/FreeCADCmd}"
 if [ ! -x "$FC" ]; then
 	echo "[freecad-mcp-freecad-tests] MARKER=$MARKER CORE_SHARD=${CORE_SHARD:-}: FreeCADCmd not found at $FC" >&2
 	echo "[freecad-mcp-freecad-tests] images-ready/debug-build did not run; skipping this step (not a test failure)" >&2
 	exit 0
 fi
 
-cd tools/mcp/freecad-mcp
-pip install --no-build-isolation --no-deps -e .
+package_root=$PWD/tools/mcp/freecad-mcp
+result_id=${CORE_SHARD:-${TEST_RUN_ID:-$MARKER}}
+case "$result_id" in
+	''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
+		echo "invalid TEST_RUN_ID '$result_id'; use an alphanumeric prefix followed by letters, digits, '.', '_' or '-'" >&2
+		exit 2
+		;;
+esac
+
+# Parallel shards and e2e run concurrently and must not share result files or
+# an editable-install workspace. Give each invocation a temporary private
+# checkout, then preserve its verdict and JUnit report under its unique name in
+# the shared package directory.
+shard_root=$(mktemp -d "$CI_WORKSPACE/.mcp-core-${result_id}.XXXXXX")
+run_root=$shard_root
+cleanup() {
+	rc=$?
+	trap - EXIT
+	if [ -n "$shard_root" ] && [ -d "$shard_root" ]; then
+		[ ! -f "$shard_root/ci_rc_${MARKER}.txt" ] || cp "$shard_root/ci_rc_${MARKER}.txt" "$package_root/ci_rc_${result_id}.txt"
+		[ ! -f "$shard_root/results_${MARKER}.xml" ] || cp "$shard_root/results_${MARKER}.xml" "$package_root/results_${result_id}.xml"
+		rm -rf "$shard_root"
+	fi
+	exit "$rc"
+}
+trap cleanup EXIT
+cp -a "$package_root/." "$shard_root/"
+cd "$run_root"
 rm -f "ci_rc_${MARKER}.txt" "results_${MARKER}.xml"
+pip install --no-build-isolation --no-deps -e .
 
 # Optional CORE_SHARD=collab|sketch|part|rest restricts pytest -m core to one
-# filename partition via PYTEST_ADDOPTS (pytest.main honours it). Sequential
-# Woodpecker shards then fail fast instead of one ~2.5 h core step.
+# filename partition via PYTEST_ADDOPTS (pytest.main honours it). Independent
+# Woodpecker shards run in parallel with isolated verdict and JUnit filenames.
 if [ -n "${CORE_SHARD:-}" ]; then
 	shard_script="$CI_WORKSPACE/ci/woodpecker/freecad-mcp-core-shards.py"
 	paths=$(python3 "$shard_script" --root "$PWD" --shard "$CORE_SHARD") || {
@@ -36,14 +64,14 @@ if [ -n "${CORE_SHARD:-}" ]; then
 	echo "[freecad-mcp-freecad-tests] CORE_SHARD=$CORE_SHARD PYTEST_ADDOPTS has $(echo "$paths" | wc -w) path(s)"
 fi
 
-export LD_LIBRARY_PATH="$CI_WORKSPACE/build/debug/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$CI_WORKSPACE/$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 set +e
 "$FC" ci/run_freecad_tests.py < /dev/null
 rc=$?
 [ "$rc" -ne 0 ] && exit "$rc"
-if [ ! -f "ci_rc_${MARKER}.txt" ]; then
-	echo "ci_rc_${MARKER}.txt missing: FreeCADCmd exited 0 but never wrote a verdict (likely crashed mid-run); treating as failure" >&2
+if [ ! -f "$run_root/ci_rc_${MARKER}.txt" ]; then
+	echo "$run_root/ci_rc_${MARKER}.txt missing: FreeCADCmd exited 0 but never wrote a verdict (likely crashed mid-run); treating as failure" >&2
 	exit 1
 fi
-exit "$(cat "ci_rc_${MARKER}.txt")"
+exit "$(cat "$run_root/ci_rc_${MARKER}.txt")"

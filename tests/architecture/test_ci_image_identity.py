@@ -138,7 +138,7 @@ class KeyTests(ShellFixture):
                     self.assertIn("CI_SCRIPT", entry[-1])
                     self.assertNotIn("$", entry[-1])
 
-    def test_keyed_shards_preserve_failure_continuation(self):
+    def test_keyed_shards_run_in_parallel_and_preserve_failure_continuation(self):
         workflow = yaml.safe_load((ROOT / ".woodpecker/ci.yml").read_text())
         steps = {step["name"]: step for step in workflow["steps"]}
         def ancestors(name):
@@ -151,10 +151,10 @@ class KeyTests(ShellFixture):
             {"event": ["tag", "manual"], "status": ["success", "failure"]},
             {"event": ["pull_request", "pull_request_metadata"],
              "status": ["success", "failure"]}]
-        for shard, previous in (("sketch", "collab"), ("part", "sketch"),
-                                ("rest", "part")):
+        prerequisites = ["freecad-mcp-load-preflight", "freecad-mcp-unit-tests"]
+        for shard in ("collab", "sketch", "part", "rest"):
             step = steps[f"freecad-mcp-core-{shard}"]
-            self.assertEqual(step["depends_on"], [f"freecad-mcp-core-{previous}"])
+            self.assertEqual(step["depends_on"], prerequisites)
             self.assertEqual(step["when"], continue_on_failure)
         # One level after the FreeCAD test steps and live-gui; a failure there
         # must not skip them.

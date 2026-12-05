@@ -96,6 +96,9 @@ public:
                                           const QString& path);
     std::shared_ptr<Material> getMaterialByPath(const QString& path) const;
 
+    /// Drops all cards. A card and its library hold each other, so this is needed to free them.
+    void releaseMaterials();
+
     bool operator==(const MaterialLibrary& library) const
     {
         return library.isLocal() ? Library::operator==(library) : false;

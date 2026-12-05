@@ -79,15 +79,6 @@
 
 #include "Utils_ExceptHandlers.hxx"
 
-#ifndef WIN32
-#include <boost/thread/thread.hpp>
-#include <boost/bind/bind.hpp>
-#else 
-#include <boost/thread/thread.hpp>
-#include <boost/bind/bind.hpp>
-//#include <pthread.h>
-#endif
-
 using namespace std;
 
 // maximum stored group name length in MED file
@@ -158,27 +149,6 @@ SMESH_Mesh::SMESH_Mesh():
   _subMeshHolder = new SubMeshHolder;
 }
 
-namespace
-{
-#ifndef WIN32
-  void deleteMeshDS(SMESHDS_Mesh* meshDS)
-  {
-    //cout << "deleteMeshDS( " << meshDS << endl;
-    delete meshDS;
-  }
-#else
-  static void* deleteMeshDS(void* meshDS)
-  {
-    //cout << "deleteMeshDS( " << meshDS << endl;
-    SMESHDS_Mesh* m = (SMESHDS_Mesh*)meshDS;
-    if(m) {
-      delete m;
-    }
-    return 0;
-  }
-#endif
-}
-
 //=============================================================================
 /*!
  *
@@ -223,16 +193,13 @@ SMESH_Mesh::~SMESH_Mesh()
     _myDocument->RemoveMesh( _id );
   _myDocument = 0;
 
-  if ( _myMeshDS ) {
-    // delete _myMeshDS, in a thread in order not to block closing a study with large meshes
-#ifndef WIN32
-    boost::thread aThread(boost::bind( & deleteMeshDS, _myMeshDS ));
-#else
-    boost::thread aThread(boost::bind( & deleteMeshDS, _myMeshDS ));
-//    pthread_t thread;
-//    int result=pthread_create(&thread, NULL, deleteMeshDS, (void*)_myMeshDS);
-#endif
-  }
+  // FreeCAD deletes _myMeshDS on the calling thread. SALOME deletes it on a
+  // detached thread so that closing a study with a large mesh does not block.
+  // That thread races the SMDS_MeshNode and SMDS_MeshCell counters with the
+  // next mesh, and can still be running when the process exits and OCCT's
+  // static allocator is destroyed (ThreadSanitizer, MeshPart SMesh tests).
+  delete _myMeshDS;
+  _myMeshDS = 0;
 }
 
 //================================================================================

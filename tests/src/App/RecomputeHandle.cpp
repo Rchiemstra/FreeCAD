@@ -14,6 +14,7 @@
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/DocumentP.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <algorithm>
 #include <chrono>
@@ -75,7 +76,7 @@ public:
     bool waitUntilStarted(const std::chrono::milliseconds timeout = 2s)
     {
         std::unique_lock lock(_mutex);
-        return _changed.wait_for(lock, timeout, [&] { return _started; });
+        return _changed.wait_for(lock, tests::scaledTimeout(timeout), [&] { return _started; });
     }
 
     void release()
@@ -256,7 +257,7 @@ TEST_F(RecomputeHandleTest, asyncFacadeCommitsThroughTheProductionFreeCADCmdBack
     ASSERT_NE(handle, nullptr);
     EXPECT_GT(handle->id(), 0U);
 
-    const auto snapshot = handle->wait(30s);
+    const auto snapshot = handle->wait(tests::scaledTimeout(30s));
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
     EXPECT_EQ(snapshot.id, handle->id());
     EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Completed)
@@ -288,7 +289,7 @@ TEST_F(RecomputeHandleTest,
     auto owner = _document->recomputeAsync({feature});
     EXPECT_EQ(feature->ExecCount.getValue(), 0)
         << "owner-thread work must not begin before the handle is polled";
-    const auto declared = owner->wait(120s);
+    const auto declared = owner->wait(tests::scaledTimeout(120s));
     ASSERT_TRUE(declared.terminal()) << declared.diagnostic;
     ASSERT_EQ(declared.features.size(), 1U);
     EXPECT_TRUE(declared.features.front().ownerThreadExecution);
@@ -310,7 +311,7 @@ TEST_F(RecomputeHandleTest,
     EXPECT_FALSE(pending.terminal());
     EXPECT_EQ(feature->ExecCount.getValue(), 1);
 
-    const auto done = isolated->wait(120s);
+    const auto done = isolated->wait(tests::scaledTimeout(120s));
     ASSERT_TRUE(done.terminal()) << done.diagnostic;
     EXPECT_EQ(done.state, App::DocumentRecomputeState::Completed) << done.diagnostic;
     EXPECT_EQ(feature->ExecCount.getValue(), 2);  // came back from the worker
@@ -327,7 +328,7 @@ TEST_F(RecomputeHandleTest, isolatedVenueStillFallsBackForAnUnoptedFeature)
 
     auto handle = _document->recomputeAsync(
         {blocker}, false, 0, App::RecomputeVenue::Isolated);
-    const auto snapshot = handle->wait(60s);
+    const auto snapshot = handle->wait(tests::scaledTimeout(60s));
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
     // Asked for isolated, got the owner thread, and said so.
     ASSERT_EQ(snapshot.features.size(), 1U);
@@ -349,7 +350,7 @@ TEST_F(RecomputeHandleTest,
 
     auto handle = _document->recomputeAsync();
     ASSERT_NE(handle, nullptr);
-    const auto snapshot = handle->wait(60s);
+    const auto snapshot = handle->wait(tests::scaledTimeout(60s));
 
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
     EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Completed)
@@ -380,7 +381,7 @@ TEST_F(RecomputeHandleTest,
     ASSERT_EQ(storage->mustRecompute(), 0);
     auto handle = _document->recomputeAsync();
     ASSERT_NE(handle, nullptr);
-    const auto snapshot = handle->wait(30s);
+    const auto snapshot = handle->wait(tests::scaledTimeout(30s));
 
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
     EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Completed)
@@ -440,7 +441,7 @@ TEST_F(RecomputeHandleTest, standaloneSyncAndAsyncFacadesDoNotCreateUserUndoEntr
     ASSERT_EQ(_document->getAvailableRedoNames(), redoNamesBefore);
     auto handle = _document->recomputeAsync({feature});
     ASSERT_NE(handle, nullptr);
-    const auto snapshot = handle->wait(30s);
+    const auto snapshot = handle->wait(tests::scaledTimeout(30s));
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
     EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Completed)
         << snapshot.diagnostic;
@@ -474,7 +475,7 @@ TEST_F(RecomputeHandleTest, zeroTimeoutObservesNonterminalWorkAndCancellationTer
     EXPECT_FALSE(handle->poll());
 
     ASSERT_TRUE(handle->cancel("native handle cancellation"));
-    const auto cancelled = handle->wait(3s);
+    const auto cancelled = handle->wait(tests::scaledTimeout(3s));
     EXPECT_TRUE(cancelled.terminal()) << cancelled.diagnostic;
     EXPECT_EQ(cancelled.state, App::DocumentRecomputeState::Cancelled);
     EXPECT_EQ(cancelled.diagnostic, "native handle cancellation");
@@ -488,7 +489,8 @@ TEST_F(RecomputeHandleTest, canonicalSaveRefusesActiveRecomputeWithoutReplacingT
     ASSERT_NE(feature, nullptr);
     feature->Column.setValue("E");
     auto initialRecompute = _document->recomputeAsync({feature});
-    ASSERT_EQ(initialRecompute->wait(30s).state, App::DocumentRecomputeState::Completed);
+    ASSERT_EQ(initialRecompute->wait(tests::scaledTimeout(30s)).state,
+              App::DocumentRecomputeState::Completed);
 
     _savePath = std::filesystem::temp_directory_path()
         / (_documentName + "-pending-save.FCStd");
@@ -510,7 +512,7 @@ TEST_F(RecomputeHandleTest, canonicalSaveRefusesActiveRecomputeWithoutReplacingT
     EXPECT_EQ(readFileBytes(_savePath), canonicalBytes);
 
     _blocking->release();
-    const auto completed = handle->wait(3s);
+    const auto completed = handle->wait(tests::scaledTimeout(3s));
     ASSERT_EQ(completed.state, App::DocumentRecomputeState::Completed)
         << completed.diagnostic;
 
@@ -529,7 +531,7 @@ TEST_F(RecomputeHandleTest, terminalCancelledRecomputeDoesNotBrickCanonicalSave)
     auto handle = blockingHandle();
     ASSERT_TRUE(_blocking->waitUntilStarted());
     ASSERT_TRUE(handle->cancel("terminal cancellation before save"));
-    const auto cancelled = handle->wait(3s);
+    const auto cancelled = handle->wait(tests::scaledTimeout(3s));
     ASSERT_EQ(cancelled.state, App::DocumentRecomputeState::Cancelled)
         << cancelled.diagnostic;
     ASSERT_TRUE(_document->recomputeCoordinator().hasUnresolvedWork());
@@ -587,7 +589,7 @@ TEST_F(RecomputeHandleTest, activeRecomputeInUnrelatedDocumentDoesNotBlockTarget
     EXPECT_TRUE(closed);
 
     ASSERT_TRUE(handle->cancel("unrelated save regression complete"));
-    EXPECT_EQ(handle->wait(3s).state, App::DocumentRecomputeState::Cancelled);
+    EXPECT_EQ(handle->wait(tests::scaledTimeout(3s)).state, App::DocumentRecomputeState::Cancelled);
 }
 
 TEST_F(RecomputeHandleTest,
@@ -639,7 +641,7 @@ TEST_F(RecomputeHandleTest,
     EXPECT_EQ(readFileBytes(_savePath), canonicalBytes);
 
     ASSERT_TRUE(handle->cancel("dependent save regression complete"));
-    EXPECT_EQ(handle->wait(3s).state, App::DocumentRecomputeState::Cancelled);
+    EXPECT_EQ(handle->wait(tests::scaledTimeout(3s)).state, App::DocumentRecomputeState::Cancelled);
     EXPECT_TRUE(App::GetApplication().closeDocument(targetName.c_str()));
 }
 

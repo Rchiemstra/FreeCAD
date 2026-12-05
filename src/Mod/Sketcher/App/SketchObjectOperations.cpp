@@ -1110,8 +1110,12 @@ SketchSolveStatus SketchObject::trim(int GeoId, const Base::Vector3d& point, boo
             changeConstraintAfterDeletingGeo(cons, deletedGeoId);
         }
     }
-    std::erase_if(newConstraints, [](const auto& constr) {
-        return constr->Type == ConstraintType::None;
+    std::erase_if(newConstraints, [](Constraint* constr) {
+        if (constr->Type != ConstraintType::None) {
+            return false;
+        }
+        delete constr;
+        return true;
     });
     delGeometries(geoIdsToBeDeleted.begin(), geoIdsToBeDeleted.end());
 
@@ -1506,7 +1510,12 @@ int SketchObject::addSymmetric(
     }
 
     {
+        // addGeometry() stores copies
         addGeometry(symgeos);
+        for (auto* geo : symgeos) {
+            delete geo;
+        }
+        symgeos.clear();
 
         for (auto* constr : constrvals) {
             // we look in the map, because we might have skipped internal alignment geometry

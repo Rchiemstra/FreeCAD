@@ -113,6 +113,12 @@ fc_target_copy_resource(PartScripts
     ${Part_tests}
 )
 
+# Part.so is loaded from Mod/Part. `import Part` and `from BOPTools import
+# BOPFeatures` resolve the Python package beside that extension. ALL only
+# schedules PartScripts for a full default build, so a targeted build of Part
+# or of a test that links Part must depend on it.
+add_dependencies(Part PartScripts)
+
 INSTALL(
     FILES
         ${Part_Scripts}

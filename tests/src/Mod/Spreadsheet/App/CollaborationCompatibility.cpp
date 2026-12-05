@@ -152,6 +152,12 @@ protected:
         if (_document) {
             App::GetApplication().closeDocument(_documentName.c_str());
         }
+        // The last Python error keeps its traceback for post-mortem debugging, and the traceback's
+        // frames keep the producer of a failed execute() alive. Replace it with an error that has none.
+        Base::PyGILStateLocker gil;
+        PyErr_SetString(PyExc_RuntimeError, "release the last traceback");
+        static_cast<void>(Base::PyException());
+        PySys_SetObject("last_traceback", nullptr);
     }
 
     App::DocumentCommitResult commitCell(const char* address, const char* value)
@@ -284,6 +290,12 @@ protected:
         if (!installed.get()) {
             PyErr_Print();
             throw std::runtime_error("could not install cell-clear producer proxy");
+        }
+        // The proxy's methods keep the globals alive, so a reference back to the producer would be a
+        // cycle that outlives the document.
+        if (PyDict_DelItemString(globals.get(), "producer") != 0) {
+            PyErr_Print();
+            throw std::runtime_error("could not release cell-clear producer");
         }
         if (captureDerived) {
             PyObjectRef proxy(PyObject_GetAttrString(object.get(), "Proxy"));

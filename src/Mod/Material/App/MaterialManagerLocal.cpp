@@ -81,15 +81,27 @@ void MaterialManagerLocal::cleanup()
 {
     QMutexLocker locker(&_mutex);
 
+    // This is needed to resolve cyclic dependencies. A library can hold cards that are not in the
+    // material map, because a saved copy with the same UUID replaces the earlier card there.
+    const auto releaseMaterials = [](const std::shared_ptr<MaterialLibrary>& library) {
+        if (auto local = std::dynamic_pointer_cast<MaterialLibraryLocal>(library)) {
+            local->releaseMaterials();
+        }
+    };
+
     if (_libraryList) {
+        for (const auto& library : *_libraryList) {
+            releaseMaterials(library);
+        }
         _libraryList->clear();
         _libraryList = nullptr;
     }
 
     if (_materialMap) {
         for (auto& it : *_materialMap) {
-            // This is needed to resolve cyclic dependencies
+            const auto library = it.second->getLibrary();
             it.second->setLibrary(nullptr);
+            releaseMaterials(library);
         }
         _materialMap->clear();
         _materialMap = nullptr;

@@ -1,0 +1,432 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Architecture and black-box regression tests for PR quality gates & parallel CI.
+
+Run with:
+    python3 -m unittest discover -s tests/architecture -p test_ci_quality_gates.py -v
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+WOODPECKER = ROOT / ".woodpecker"
+CI_SCRIPTS = ROOT / "ci/woodpecker"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class WorkflowQualityGateTests(unittest.TestCase):
+    def load_workflow(self, name: str) -> dict:
+        return yaml.safe_load((WOODPECKER / name).read_text(encoding="utf-8"))
+
+    def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
+        # ci.yml leaves the cez/* pull requests to its copy ci-dell.yml. These
+        # workflows have no such copy, so they run for every pull request.
+        not_cez = ' && !(CI_COMMIT_SOURCE_BRANCH startsWith "cez/")'
+        base_when = self.load_workflow("ci.yml")["when"]
+        for entry in base_when:
+            if "evaluate" in entry:
+                self.assertTrue(entry["evaluate"].endswith(not_cez), entry)
+                entry["evaluate"] = entry["evaluate"].removesuffix(not_cez)
+        # Pull requests run a part of Memcheck, so the complete set is scheduled.
+        weekly, suites = "valgrind-weekly", "valgrind-suites"
+        schedules = {
+            "ci-build-debug.yml": [weekly, suites],
+            "ci-valgrind-memcheck.yml": weekly,
+            "ci-valgrind-helgrind.yml": weekly,
+        }
+        self.assertEqual(
+            self.load_workflow("ci-valgrind-suites.yml")["when"], [{"event": "cron", "cron": suites}]
+        )
+        for wf_name in (
+            "ci-build-address.yml",
+            "ci-build-ubsan.yml",
+            "ci-build-tsan.yml",
+            "ci-build-debug.yml",
+            "ci-asan.yml",
+            "ci-ubsan.yml",
+            "ci-lsan.yml",
+            "ci-tsan.yml",
+            "ci-valgrind-memcheck.yml",
+            "ci-valgrind-helgrind.yml",
+        ):
+            with self.subTest(workflow=wf_name):
+                wf = self.load_workflow(wf_name)
+                cron = schedules.get(wf_name)
+                expected = base_when + [{"event": "cron", "cron": cron}] if cron else base_when
+                self.assertEqual(wf["when"], expected)
+                for entry in wf["when"]:
+                    self.assertNotIn("main", entry.get("branch", []))
+
+    def test_all_thirteen_quality_gates_are_wired(self):
+        ci_steps = {s["name"]: s for s in self.load_workflow("ci.yml")["steps"]}
+        asan_steps = {s["name"]: s for s in self.load_workflow("ci-asan.yml")["steps"]}
+        ubsan_steps = {s["name"]: s for s in self.load_workflow("ci-ubsan.yml")["steps"]}
+        lsan_steps = {s["name"]: s for s in self.load_workflow("ci-lsan.yml")["steps"]}
+        tsan_steps = {s["name"]: s for s in self.load_workflow("ci-tsan.yml")["steps"]}
+        memcheck_steps = {s["name"]: s for s in self.load_workflow("ci-valgrind-memcheck.yml")["steps"]}
+        helgrind_steps = {s["name"]: s for s in self.load_workflow("ci-valgrind-helgrind.yml")["steps"]}
+        all_steps = {
+            **ci_steps,
+            **asan_steps,
+            **ubsan_steps,
+            **lsan_steps,
+            **tsan_steps,
+            **memcheck_steps,
+            **helgrind_steps,
+        }
+
+        required_steps = (
+            "freecad-arch-tests",
+            "freecad-unit-tests",
+            "freecad-integration-tests",
+            "freecad-e2e",
+            "freecad-mcp-e2e",
+            "freecad-mcp-live-gui-1",
+            "freecad-mcp-live-gui-2",
+            "freecad-clang-production",
+            "freecad-sanitizer-probes",
+            "freecad-asan",
+            "freecad-ubsan",
+            "freecad-lsan",
+            "freecad-tsan-concurrency",
+            "freecad-concurrency-stress",
+            "freecad-perf-responsiveness",
+            "freecad-resource-leaks",
+            "freecad-backward-compat",
+            "freecad-diff-coverage",
+            "freecad-valgrind-memcheck",
+            "freecad-valgrind-helgrind",
+        )
+        for name in required_steps:
+            self.assertIn(name, all_steps, f"missing quality gate step {name}")
+
+    def test_no_step_is_report_only(self):
+        # A step with `failure: ignore` lets the pipeline pass when it fails.
+        ignored = {
+            step["name"]
+            for path in sorted(WOODPECKER.glob("*.yml"))
+            for step in (self.load_workflow(path.name) or {}).get("steps", [])
+            if step.get("failure") == "ignore"
+        }
+        self.assertEqual(ignored, set(), "quality gates must fail the pipeline")
+
+    def test_ci_dag_has_no_cycles_and_arch_does_not_stall_image_build(self):
+        steps = {s["name"]: s for s in self.load_workflow("ci.yml")["steps"]}
+        for step in steps.values():
+            for dep in step.get("depends_on", []):
+                self.assertIn(dep, steps, f"{step['name']} depends on unknown step {dep}")
+
+        def depth(name: str, visiting: set[str] | None = None) -> int:
+            visiting = visiting or set()
+            self.assertNotIn(name, visiting, f"cycle detected at {name}")
+            deps = steps[name].get("depends_on", [])
+            if not deps:
+                return 0
+            return 1 + max(depth(d, visiting | {name}) for d in deps)
+
+        self.assertGreater(
+            depth("freecad-arch-tests"),
+            depth("ci-images-build-deps"),
+            "freecad-arch-tests must not share a Woodpecker level with ci-images-build-deps",
+        )
+        # Level-8 quality gates must fan out directly from freecad-debug-build.
+        for gate in (
+            "freecad-concurrency-stress",
+            "freecad-perf-responsiveness",
+            "freecad-resource-leaks",
+            "freecad-backward-compat",
+            "freecad-diff-coverage",
+        ):
+            self.assertEqual(steps[gate]["depends_on"], ["freecad-debug-build"], gate)
+        # Live GUI shards must run side-by-side at the same level.
+        self.assertEqual(
+            steps["freecad-mcp-live-gui-1"]["depends_on"],
+            steps["freecad-mcp-live-gui-2"]["depends_on"],
+        )
+
+    def test_tests_depend_on_one_build_and_do_not_share_a_docker_volume(self):
+        self.assertFalse((WOODPECKER / "ci-sanitizers.yml").exists())
+        self.assertFalse((WOODPECKER / "ci-z-tsan.yml").exists())
+        pairs = {
+            "ci-asan.yml": "ci-build-address",
+            "ci-lsan.yml": "ci-build-address",
+            "ci-ubsan.yml": "ci-build-ubsan",
+            "ci-tsan.yml": "ci-build-tsan",
+            "ci-valgrind-memcheck.yml": "ci-build-debug",
+            "ci-valgrind-helgrind.yml": "ci-build-debug",
+            "ci-valgrind-suites.yml": "ci-build-debug",
+        }
+        for name, producer in pairs.items():
+            workflow = self.load_workflow(name)
+            self.assertEqual(workflow["depends_on"], [producer], name)
+            step = workflow["steps"][0]
+            self.assertEqual(step["depends_on"], [])
+            self.assertNotIn("freecad-ci-asan-build", json.dumps(step.get("volumes", [])))
+            self.assertEqual(
+                step["environment"]["FREECAD_ARTIFACT_ROOT"],
+                "/woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts",
+            )
+            self.assertEqual(step["environment"]["FREECAD_ARTIFACT_URL"], "http://192.168.2.20:8765")
+        # Producers move older artifacts to the HDD archive and consumers fetch
+        # from it, so both sides need the same path (agent.env mounts it).
+        for name in {*pairs, *pairs.values()}:
+            name = name if name.endswith(".yml") else name + ".yml"
+            step = self.load_workflow(name)["steps"][0]
+            self.assertEqual(
+                step["environment"]["FREECAD_ARTIFACT_ARCHIVE"], "/woodpecker/artifact-archive", name
+            )
+        self.assertEqual(self.load_workflow("ci-asan.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "test")
+        self.assertEqual(self.load_workflow("ci-lsan.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "test")
+        self.assertEqual(self.load_workflow("ci-build-address.yml")["steps"][0]["environment"]["SANITIZER_PHASE"], "build")
+        self.assertEqual(self.load_workflow("ci-build-address.yml")["steps"][0]["environment"]["SANITIZER_MODE"], "asan")
+        self.assertNotIn("depends_on", self.load_workflow("ci-build-address.yml"))
+        self.assertNotIn("cmake", (CI_SCRIPTS / "freecad-valgrind.sh").read_text(encoding="utf-8"))
+
+    def test_test_phase_does_not_compile_and_ubsan_build_uses_its_own_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stubs = root / "stubs"
+            stubs.mkdir()
+            cmake_log = root / "cmake.log"
+            (stubs / "cmake").write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CMAKE_LOG\"\nexit 99\n",
+                encoding="utf-8",
+            )
+            (stubs / "cmake").chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{stubs}{os.pathsep}{env['PATH']}"
+            env["CMAKE_LOG"] = str(cmake_log)
+            env["CI_COMMIT_SHA"] = "abc123"
+            env["FREECAD_CI_IMAGE"] = "example/image:1"
+            env["FREECAD_ARTIFACT_COMPILER"] = "g++ 13.2.0"
+            env["FREECAD_ARTIFACT_ROOT"] = str(root / "empty-store")
+            env["SANITIZER_PHASE"] = "test"
+            env["SANITIZER_MODE"] = "lsan"
+            env.pop("FREECAD_ARTIFACT_URL", None)
+            env.pop("CCACHE_DIR", None)
+            # The script runs in this checkout; never restore or wipe its build tree.
+            env.pop("FREECAD_CI_BUILD_CACHE", None)
+            tested = subprocess.run(
+                ["sh", str(CI_SCRIPTS / "freecad-sanitizer-build-test.sh")],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            combined = tested.stdout + tested.stderr
+            self.assertNotEqual(tested.returncode, 0)
+            self.assertIn("FATAL", combined)
+            self.assertFalse(cmake_log.exists(), combined)
+
+            env["SANITIZER_PHASE"] = "build"
+            env["SANITIZER_MODE"] = "ubsan"
+            built = subprocess.run(
+                ["sh", str(CI_SCRIPTS / "freecad-sanitizer-build-test.sh")],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cmake_text = cmake_log.read_text(encoding="utf-8")
+            self.assertIn("-DFREECAD_USE_SANITIZER_UBSAN=ON", cmake_text)
+            self.assertNotIn("FREECAD_USE_SANITIZER_ASAN", cmake_text)
+            self.assertNotEqual(built.returncode, 0)
+
+    def test_artifact_builds_include_the_freecad_executables(self):
+        # build_artifact.py publish requires bin/FreeCAD and bin/FreeCADCmd.
+        # Pipeline 1308 built only the test targets and failed after two hours.
+        for name in ("freecad-sanitizer-build-test.sh", "freecad-valgrind-debug-build.sh"):
+            text = (CI_SCRIPTS / name).read_text(encoding="utf-8")
+            builds = [line for line in text.splitlines() if "cmake --build" in line and "--target" in line]
+            self.assertTrue(builds, name)
+            for line in builds:
+                self.assertIn("FreeCADMain ", line + " ", name)
+                self.assertIn("FreeCADMainCmd", line, name)
+
+    def test_image_keys_check_covers_all_workflows(self):
+        result = subprocess.run(
+            ["sh", str(CI_SCRIPTS / "ci-images-key.sh"), "check"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_sanitizer_suppression_files_exist(self):
+        for fname in ("ubsan.supp", "lsan.supp", "tsan.supp"):
+            path = CI_SCRIPTS / "sanitizers" / fname
+            self.assertTrue(path.is_file(), f"missing suppression file: {path}")
+
+    def test_every_runner_starts_view_drop_docking_offscreen(self):
+        # The fixture models the offscreen backend's two-pixel window frame.
+        # Xvfb has no window manager and so no frame: 6 docking tests failed
+        # under ASan in pipeline 1331 when the sanitizer runner used Xvfb.
+        import re
+
+        for fname in (
+            "run-gtest.sh",
+            "freecad-sanitizer-build-test.sh",
+            "freecad-valgrind.sh",
+        ):
+            text = (CI_SCRIPTS / fname).read_text(encoding="utf-8")
+            self.assertNotRegex(
+                text,
+                r"\|\s*ViewDropDocking_tests_run\s*\)|ViewDropDocking_tests_run\s*\|",
+                f"{fname} groups ViewDropDocking with the Xvfb GUI targets",
+            )
+            arm = re.search(r"^\s*ViewDropDocking_tests_run\)(.*?);;", text, re.M | re.S)
+            self.assertIsNotNone(arm, f"{fname} has no ViewDropDocking launch")
+            launches = [arm.group(1)]
+            if "dock_launch" in arm.group(1):
+                # Resolve every assignment against the gui_launch set before it.
+                launches, gui_launch = [], ""
+                for line in text.splitlines():
+                    match = re.match(r"\s*(gui_launch|dock_launch)=(.*)$", line)
+                    if not match:
+                        continue
+                    value = match.group(2).replace("$gui_launch", gui_launch)
+                    if match.group(1) == "gui_launch":
+                        gui_launch = value
+                    else:
+                        launches.append(value)
+                self.assertTrue(launches, f"{fname} never sets dock_launch")
+            for launch in launches:
+                self.assertIn("offscreen", launch, fname)
+                self.assertNotIn("xvfb", launch, fname)
+
+
+class ParallelIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load_module("run_integration_parallel", CI_SCRIPTS / "run-integration-parallel.py")
+
+    def test_parse_console_units_fail_closed(self):
+        valid = "Banner\nRegistered test units:\n\nModA\nModB\nPlease choose one or use 0 for all\n"
+        self.assertEqual(self.mod.parse_console_units(valid), ["ModA", "ModB"])
+        with self.assertRaises(ValueError):
+            self.mod.parse_console_units("Banner without header\n")
+        with self.assertRaises(ValueError):
+            self.mod.parse_console_units("Registered test units:\n\nModA\n")
+        with self.assertRaises(ValueError):
+            self.mod.parse_console_units(
+                "Registered test units:\n\nPlease choose one or use 0 for all\n"
+            )
+
+    def test_parallel_runner_aggregates_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_fc = root / "FreeCADCmd"
+            fake_fc.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "if sys.argv[-1] == '-t':\n"
+                "    print('Registered test units:\\n\\nModA\\nModB\\nPlease choose one or use 0 for all')\n"
+                "elif sys.argv[-1] == 'ModA':\n"
+                "    print('test_a (ModA.Case.test_a) ... ok\\nRan 2 tests in 0.100s\\n\\nOK')\n"
+                "elif sys.argv[-1] == 'ModB':\n"
+                "    print('test_b (ModB.Case.test_b) ... ok\\nRan 3 tests in 0.200s\\n\\nOK (skipped=1)')\n",
+                encoding="utf-8",
+            )
+            fake_fc.chmod(0o755)
+            log_path = root / "int.log"
+            rc = self.mod.run_parallel_integration(
+                str(fake_fc), jobs=2, timeout=60.0, log_path=log_path
+            )
+            self.assertEqual(rc, 0)
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("Ran 5 tests in", text)
+            self.assertIn("OK (skipped=1)", text)
+
+            # Verify check-test-results.py accepts the aggregated parallel log.
+            check = subprocess.run(
+                [
+                    sys.executable,
+                    str(CI_SCRIPTS / "check-test-results.py"),
+                    "integration",
+                    "--exit-code",
+                    "0",
+                    str(log_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertIn("executed=4 skipped=1", check.stdout)
+
+
+class PerfLeakCompatEvaluatorTests(unittest.TestCase):
+    def test_perf_budgets_valid_and_detects_violations(self):
+        mod = _load_module("check_perf_responsiveness", CI_SCRIPTS / "check-perf-responsiveness.py")
+        budgets = mod.load_budgets(CI_SCRIPTS / "perf-budgets.json")
+        self.assertIn("startup_sec", budgets)
+        self.assertIn("chain_recompute_sec", budgets)
+        ok_metrics = {k: v * 0.5 for k, v in budgets.items()}
+        self.assertEqual(mod.evaluate_metrics(ok_metrics, budgets), [])
+        bad_metrics = dict(ok_metrics, startup_sec=budgets["startup_sec"] * 2.0)
+        violations = mod.evaluate_metrics(bad_metrics, budgets)
+        self.assertEqual(len(violations), 1)
+        self.assertIn("startup_sec", violations[0])
+        missing_violations = mod.evaluate_metrics({}, budgets)
+        self.assertEqual(len(missing_violations), len(budgets))
+
+    def test_resource_leak_evaluator_catches_fd_thread_doc_and_rss_leaks(self):
+        mod = _load_module("check_resource_leaks", CI_SCRIPTS / "check-resource-leaks.py")
+        clean = {
+            "ok": True,
+            "measured": 10,
+            "before": {"fd_count": 4, "threads": 5, "rss_kib": 100000, "open_docs": 0, "scratch_entries": 0},
+            "after": {"fd_count": 4, "threads": 5, "rss_kib": 105000, "open_docs": 0, "scratch_entries": 0},
+        }
+        self.assertEqual(mod.evaluate_leak_report(clean), [])
+        leaky = {
+            "ok": True,
+            "measured": 10,
+            "before": {"fd_count": 4, "threads": 5, "rss_kib": 100000, "open_docs": 0, "scratch_entries": 0},
+            "after": {"fd_count": 7, "threads": 8, "rss_kib": 150000, "open_docs": 1, "scratch_entries": 2},
+        }
+        violations = mod.evaluate_leak_report(leaky)
+        self.assertEqual(len(violations), 5)
+
+    def test_backward_compat_manifest_fixtures_all_exist(self):
+        mod = _load_module("check_backward_compat", CI_SCRIPTS / "check-backward-compat.py")
+        fixtures = mod.load_manifest(CI_SCRIPTS / "backward-compat-manifest.json")
+        self.assertGreaterEqual(len(fixtures), 10)
+        for entry in fixtures:
+            path = ROOT / entry["path"]
+            self.assertTrue(path.is_file(), f"missing backward-compat fixture: {path}")
+
+    def test_live_gui_shard_partition_is_disjoint_and_complete(self):
+        mod = _load_module("freecad_mcp_live_gui_shards", CI_SCRIPTS / "freecad-mcp-live-gui-shards.py")
+        mcp_root = ROOT / "tools/mcp/freecad-mcp"
+        if not (mcp_root / "tests/live_gui").is_dir():
+            self.skipTest("freecad-mcp submodule live_gui tests not present")
+        buckets = mod.partition_files(mcp_root, 2)
+        self.assertEqual(len(buckets), 2)
+        self.assertTrue(all(buckets))
+        self.assertEqual(set(buckets[0]) & set(buckets[1]), set())
+        all_files = set(mod.discover_live_gui_files(mcp_root))
+        self.assertEqual(set(buckets[0]) | set(buckets[1]), all_files)
+
+
+if __name__ == "__main__":
+    unittest.main()

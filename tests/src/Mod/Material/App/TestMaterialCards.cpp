@@ -194,4 +194,28 @@ TEST_F(TestMaterialCards, TestColumns)
     EXPECT_EQ(dynamic_cast<Materials::Array3D &>(*array3d).columns(), 2);
 }
 
+TEST_F(TestMaterialCards, TestReleaseMaterials)
+{
+    const auto path = QStringLiteral("Test.FCMat");
+    auto card = _library->addMaterial(_materialManager->getMaterial(_testMaterialUUID), path);
+    ASSERT_EQ(_library->getMaterialByPath(path), card);
+    ASSERT_EQ(card->getLibrary(), _library);
+
+    _library->releaseMaterials();
+
+    EXPECT_EQ(card->getLibrary(), nullptr);
+    EXPECT_THROW(_library->getMaterialByPath(path), Materials::MaterialNotFound);
+    // Only this test still refers to them: the card and the library no longer hold each other
+    EXPECT_EQ(card.use_count(), 1);
+    EXPECT_EQ(_library.use_count(), 1);
+}
+
+TEST_F(TestMaterialCards, TestReleaseMaterialsOfUnnamedLibrary)
+{
+    // A default constructed library has no list of cards
+    Materials::MaterialLibraryLocal library;
+
+    EXPECT_NO_THROW(library.releaseMaterials());
+}
+
 // clang-format on

@@ -44,9 +44,28 @@ class TestStepViewsGui(unittest.TestCase):
         ImportGui.insert(str(path), doc.Name, merge=False, useLinkGroup=True,
                          savedViews=True, semanticPMI=True)
         recompute_document(doc)
-        self.assertEqual(self.camera(view, depth=False), before, "import activated a camera")
+        self.assert_fitted_only(view, before)
         records = [o for o in doc.StepViews.Group if o.RecordType == "SavedView"]
         return doc, view, records
+
+    def assert_fitted_only(self, view, before):
+        """The import fits the view to the model, but must not activate a saved camera."""
+        after = self.camera(view, depth=False)
+        kind, values = after
+        self.assertEqual(kind, before[0], "import changed the camera type")
+        # Orientation, viewport mapping and aspect ratio: a fit leaves these alone.
+        self.assertEqual(values[1:4], before[1][1:4], "import activated a camera")
+        # A fit puts the model in the middle of the view. Distance and height also
+        # depend on the window size, which can still change after the import.
+        node = view.getCameraNode()
+        action = coin.SoGetBoundingBoxAction(coin.SbViewportRegion(100, 100))
+        action.apply(view.getSceneGraph())
+        self.assertFalse(action.getBoundingBox().isEmpty())
+        offset = action.getBoundingBox().getCenter() - node.position.getValue()
+        x, y, z = node.orientation.getValue().inverse().multVec(offset).getValue()
+        self.assertAlmostEqual(x, 0, places=4, msg="import did not fit the view")
+        self.assertAlmostEqual(y, 0, places=4, msg="import did not fit the view")
+        self.assertLess(z, 0, "the model is behind the camera")
 
     def vector(self, actual, expected):
         self.assertEqual(len(actual), len(expected))

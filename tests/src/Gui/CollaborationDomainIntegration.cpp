@@ -55,6 +55,7 @@ using namespace std::chrono_literals;
 #include <Gui/View3DInventorViewer.h>
 #include <Gui/ViewProviderDocumentObject.h>
 #include "CollaborationGuiTestHelpers.h"
+#include <src/TimeScale.h>
 #include <src/App/InitApplication.h>
 
 namespace App::Internal
@@ -163,7 +164,7 @@ class FailedSaveDialogProbe
 public:
     void inspectNextDialog()
     {
-        dialogWaitDeadline = std::chrono::steady_clock::now() + 30s;
+        dialogWaitDeadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
         QTimer::singleShot(0, &timerContext, [this] { waitForActiveDialog(); });
     }
 
@@ -589,7 +590,7 @@ TEST_F(CollaborationDomainIntegrationTest,
     });
 
     EXPECT_FALSE(Gui::Test::closeAllDocumentsWithoutBlockingGui(false));
-    pumpGuiUntil(std::chrono::steady_clock::now() + 30s, [&] {
+    pumpGuiUntil(std::chrono::steady_clock::now() + tests::scaledTimeout(30s), [&] {
         return failureDialogs.inspectedCloseSafetyDialog;
     });
     EXPECT_EQ(failureDialogs.saveErrorDialogCount, 2);

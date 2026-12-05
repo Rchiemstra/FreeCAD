@@ -39,6 +39,42 @@ def count_attribute(node, name, required=False):
     return int(value)
 
 
+def _skip_message(case):
+    skipped = case.find("skipped")
+    if skipped is not None:
+        return (skipped.get("message") or skipped.text or "").strip()
+    if case.get("result") == "skipped":
+        return (case.get("message") or "").strip()
+    return None
+
+
+def _unexplained_skip(message):
+    return message is not None and message in ("", "Skipped")
+
+
+def gtest_failure_snippets(path, limit=4, chars=700):
+    """Keep the assertion text when the invocation log has already rolled past it."""
+    try:
+        root = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return ""
+    lines = []
+    for case in root.iter("testcase"):
+        nodes = list(case.findall("failure")) + list(case.findall("error"))
+        if not nodes:
+            continue
+        name = f"{case.get('classname', '')}.{case.get('name', '')}".strip(".")
+        for node in nodes:
+            message = (node.get("message") or node.text or "").strip()
+            message = " ".join(message.split())
+            if len(message) > chars:
+                message = message[:chars] + "..."
+            lines.append(f"{name or 'unnamed test'}: {message or '(no message)'}")
+            if len(lines) >= limit:
+                return "\n".join(lines)
+    return "\n".join(lines)
+
+
 def xml_count(path):
     try:
         root = ET.parse(path).getroot()
@@ -55,6 +91,11 @@ def xml_count(path):
             cases = list(node.iter("testcase"))
             if count_attribute(node, "tests", required=True) != len(cases):
                 raise ValueError("invalid XML: test count disagrees with testcase records")
+    for case in root.iter("testcase"):
+        message = _skip_message(case)
+        if _unexplained_skip(message):
+            name = f"{case.get('classname', '')}.{case.get('name', '')}".strip(".")
+            raise ValueError(f"unexplained skip: {name or 'unnamed test'}")
     executed = sum(
         case.get("status") != "notrun"
         and case.get("result") != "skipped"
@@ -97,8 +138,10 @@ def gtest_result(args):
         # A crash before gtest's final report must retain its signal and the
         # last test, rather than replacing both with a missing-XML message.
         tail = "\n".join(args.log.read_text(errors="replace").splitlines()[-40:])
+        snippets = gtest_failure_snippets(args.path)
+        detail = f"\n-- gtest failure --\n{snippets}" if snippets else ""
         raise ValueError(
-            f"{args.binary}: process exit {args.exit_code}; {error}\n"
+            f"{args.binary}: process exit {args.exit_code}; {error}{detail}\n"
             f"-- invocation log tail --\n{tail}"
         ) from error
     if args.exit_code == 0:
@@ -123,6 +166,38 @@ def gtest_result(args):
                   f"{entry['failure_mode']}: {entry['reason']} ({entry['tracking']})")
             return
     raise ValueError(f"{args.binary}: process exit {args.exit_code} (executed={executed})")
+
+
+def disabled_test_ids(tests_root):
+    found = set()
+    for path in Path(tests_root).rglob("*.cpp"):
+        if "3rdParty" in path.parts:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        found.update(re.findall(r"\bDISABLED_[A-Za-z0-9_]+", text))
+    return found
+
+
+def check_disabled_manifest(tests_root, manifest_path):
+    found = disabled_test_ids(tests_root)
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    if not isinstance(manifest, list):
+        raise ValueError("disabled-test manifest must be a list")
+    listed = set()
+    for entry in manifest:
+        identifier = entry.get("id", "")
+        if (not identifier.startswith("DISABLED_") or not entry.get("reason")
+                or not entry.get("tracking")):
+            raise ValueError(f"disabled-test entry needs id, reason, and tracking: {entry}")
+        listed.add(identifier)
+    missing = sorted(found - listed)
+    stale = sorted(listed - found)
+    if missing or stale:
+        raise ValueError(
+            "disabled tests must be explained in the manifest\n"
+            f"missing: {missing}\nstale: {stale}"
+        )
+    print(f"disabled-tests: {len(found)} explained")
 
 
 def integration_result(path, exit_code):
