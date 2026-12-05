@@ -22,7 +22,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <list>
+#include <map>
+#include <memory>
 #include <string>
 
 #include <Inventor/nodes/SoEventCallback.h>
@@ -47,6 +50,9 @@ public:
 
     explicit View3DInventorPy(View3DInventor* vi);
     ~View3DInventorPy() override;
+
+    /// Cancel dragger registrations before the native view and its scene are destroyed.
+    void clearDraggerCallbacks();
 
     View3DInventor* getView3DInventorPtr();
     Py::Object repr() override;
@@ -158,8 +164,14 @@ private:
     /// Releases the function if this view holds it for this registration.
     void releaseCallback(const Callback& callback);
 
+    struct DraggerRegistration;
+    static std::map<std::uintptr_t, std::weak_ptr<DraggerRegistration>>& draggerRegistrations();
+    static void removeDraggerRegistration(const std::shared_ptr<DraggerRegistration>&);
+
     Gui::MDIViewPy base;
     std::list<Callback> callbacks;
+    std::list<std::shared_ptr<DraggerRegistration>> draggerCallbacks;
+    bool draggerCallbacksClosing {false};
 };
 
 }  // namespace Gui

@@ -2,14 +2,19 @@
 
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <QApplication>
 #include <QEvent>
+#include <QScopeGuard>
 
 #include <Inventor/errors/SoDebugError.h>
+#include <Inventor/draggers/SoDragger.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -20,8 +25,8 @@
 #include <Gui/View3DInventor.h>
 #include <src/App/InitApplication.h>
 
-// Coin keeps only the address of a Python callback, so the view that registered it holds a
-// reference. These tests count the references that the views hold.
+// Registered functions and draggers must remain valid until removal or native view close.
+// Exercise the real Coin callback lists as well as Python reference ownership.
 
 namespace
 {
@@ -69,14 +74,75 @@ Py::Object coin(const std::string& name)
 
 struct Callback
 {
-    Py::Object function {evaluate("lambda *args: None")};
+    explicit Callback(Py::Object method = evaluate("lambda *args: None"))
+        : function(std::move(method)), spare(function)
+    {}
+
+    Py::Object function;
     // With a second reference, one release too many gives a wrong count, not a crash.
-    Py::Object spare {function};
+    Py::Object spare;
 
     Py_ssize_t heldByViews() const
     {
         return Py_REFCNT(function.ptr()) - 2;
     }
+};
+
+SoDragger* draggerNode(const Py::Object& object)
+{
+    void* node = nullptr;
+    Base::Interpreter().convertSWIGPointerObj("pivy.coin", "SoDragger *", object.ptr(), &node, 0);
+    if (!node) {
+        throw std::runtime_error("test dragger conversion failed");
+    }
+    return static_cast<SoDragger*>(node);
+}
+
+Py::Object nativeCallback(std::function<void()> callback)
+{
+    auto owned = std::make_unique<std::function<void()>>(std::move(callback));
+    PyObject* capsule = PyCapsule_New(owned.get(), "View3DCallbackTest", [](PyObject* value) {
+        delete static_cast<std::function<void()>*>(PyCapsule_GetPointer(value, "View3DCallbackTest"));
+    });
+    if (!capsule) {
+        throw Py::Exception();
+    }
+    owned.release();
+    Py::Object holder(capsule, true);
+    static PyMethodDef definition {
+        "callback",
+        [](PyObject* self, PyObject*) -> PyObject* {
+            auto* function = static_cast<std::function<void()>*>(
+                PyCapsule_GetPointer(self, "View3DCallbackTest"));
+            if (!function) {
+                return nullptr;
+            }
+            try {
+                (*function)();
+            }
+            catch (const Py::Exception&) {
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_RuntimeError, "test callback failed");
+                }
+                return nullptr;
+            }
+            catch (const std::exception& error) {
+                PyErr_SetString(PyExc_RuntimeError, error.what());
+                return nullptr;
+            }
+            Py_RETURN_NONE;
+        },
+        METH_VARARGS,
+        nullptr,
+    };
+    return Py::Object(PyCFunction_New(&definition, holder.ptr()), true);
+}
+
+class CallbackView: public Gui::View3DInventor
+{
+public:
+    using Gui::View3DInventor::View3DInventor;
+    using Gui::MDIView::markDeleting;
 };
 
 class View3DCallbacksTest: public ::testing::Test
@@ -89,10 +155,23 @@ protected:
 
     void SetUp() override
     {
-        // Coin warns about each callback that it does not know. Some tests do that on purpose.
+        // Keep every diagnostic visible, including during view destruction.
+        // A Coin error must also fail the native test.
         coinHandler = SoDebugError::getHandlerCallback();
         coinHandlerData = SoDebugError::getHandlerData();
-        SoDebugError::setHandlerCallback([](const SoError*, void*) {}, nullptr);
+        SoDebugError::setHandlerCallback(
+            [](const SoError* error, void* data) {
+                auto* test = static_cast<View3DCallbacksTest*>(data);
+                const auto* debug = static_cast<const SoDebugError*>(error);
+                if (debug->getSeverity() == SoDebugError::ERROR) {
+                    ADD_FAILURE() << "Unexpected Coin error: " << error->getDebugString().getString();
+                }
+                if (test->coinHandler) {
+                    test->coinHandler(error, test->coinHandlerData);
+                }
+            },
+            this
+        );
 
         App::DocumentInitFlags flags;
         flags.createView = false;
@@ -102,12 +181,15 @@ protected:
         guiDocument = Gui::Application::Instance->getDocument(document);
         ASSERT_NE(guiDocument, nullptr);
 
-        first = std::make_unique<Gui::View3DInventor>(guiDocument, nullptr);
-        second = std::make_unique<Gui::View3DInventor>(guiDocument, nullptr);
+        first = std::make_unique<CallbackView>(guiDocument, nullptr);
+        second = std::make_unique<CallbackView>(guiDocument, nullptr);
     }
 
     void TearDown() override
     {
+        const auto restoreCoinHandler = qScopeGuard([this] {
+            SoDebugError::setHandlerCallback(coinHandler, coinHandlerData);
+        });
         // Deleting the last view closes its document in the background. Close the document
         // instead, which deletes the views that are left.
         static_cast<void>(first.release());
@@ -115,7 +197,6 @@ protected:
         App::GetApplication().closeDocument(documentName.c_str());
         QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QApplication::processEvents();
-        SoDebugError::setHandlerCallback(coinHandler, coinHandlerData);
     }
 
     template<typename... Args>
@@ -125,8 +206,8 @@ protected:
         python.callMemberFunction(method, Py::TupleN(args...));
     }
 
-    std::unique_ptr<Gui::View3DInventor> first;
-    std::unique_ptr<Gui::View3DInventor> second;
+    std::unique_ptr<CallbackView> first;
+    std::unique_ptr<CallbackView> second;
 
 private:
     std::string documentName;
@@ -255,10 +336,212 @@ TEST_F(View3DCallbacksTest, draggerCallbackRemovedThroughOtherViewIsReleasedOnce
     const Py::String finish("addFinishCallback");
     call(*first, "addDraggerCallback", dragger, finish, callback.function);
 
-    // The dragger belongs to no view, so Coin removes the callback. The view that
-    // registered it releases it when it is closed.
+    // Removal through another view releases the actual registration owner.
     call(*second, "removeDraggerCallback", dragger, finish, callback.function);
+    EXPECT_EQ(callback.heldByViews(), 0);
     first.reset();
 
     EXPECT_EQ(callback.heldByViews(), 0);
+}
+
+TEST_F(View3DCallbacksTest, allDraggerCallbackKindsHoldAndReleaseTheirFunction)
+{
+    Base::PyGILStateLocker lock;
+    Callback callback;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    for (const char* kind : {"addFinishCallback", "addStartCallback", "addMotionCallback",
+                             "addValueChangedCallback"}) {
+        SCOPED_TRACE(kind);
+        call(*first, "addDraggerCallback", dragger, Py::String(kind), callback.function);
+        EXPECT_EQ(callback.heldByViews(), 1);
+        call(*first, "removeDraggerCallback", dragger, Py::String(kind), callback.function);
+        EXPECT_EQ(callback.heldByViews(), 0);
+    }
+}
+
+TEST_F(View3DCallbacksTest, duplicateDraggerCallbacksRemoveLastRegistrationAcrossViews)
+{
+    Base::PyGILStateLocker lock;
+    Callback callback;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    const Py::String kind("addValueChangedCallback");
+    call(*first, "addDraggerCallback", dragger, kind, callback.function);
+    call(*second, "addDraggerCallback", dragger, kind, callback.function);
+    call(*first, "addDraggerCallback", dragger, kind, callback.function);
+    EXPECT_EQ(callback.heldByViews(), 3);
+    call(*second, "removeDraggerCallback", dragger, kind, callback.function);
+    EXPECT_EQ(callback.heldByViews(), 2);
+    first.reset();
+    EXPECT_EQ(callback.heldByViews(), 1) << "the most recent first-view registration was removed";
+    call(*second, "removeDraggerCallback", dragger, kind, callback.function);
+    EXPECT_EQ(callback.heldByViews(), 0);
+    call(*second, "removeDraggerCallback", dragger, kind, callback.function);
+    EXPECT_EQ(callback.heldByViews(), 0);
+}
+
+TEST_F(View3DCallbacksTest, nativeCloseUnregistersDraggerWithRetainedPythonView)
+{
+    Base::PyGILStateLocker lock;
+    int calls = 0;
+    Callback callback(nativeCallback([&] { ++calls; }));
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    Py::Object retained(first->getPyObject(), true);
+    call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), callback.function);
+    const auto close = qScopeGuard([&] { first.reset(); });
+    draggerNode(dragger)->valueChanged();
+    ASSERT_EQ(calls, 1);
+    first.reset();
+    EXPECT_EQ(callback.heldByViews(), 0);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(View3DCallbacksTest, retainedDraggerCannotInvokeReleasedFunctionAfterViewCloses)
+{
+    Base::PyGILStateLocker lock;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    Py::Object function = evaluate("lambda *args: None");
+    Py::Object weak(PyWeakref_NewRef(function.ptr(), nullptr), true);
+    call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), function);
+    function = Py::None();
+    EXPECT_NE(PyWeakref_GetObject(weak.ptr()), Py_None);
+    first.reset();
+    EXPECT_EQ(PyWeakref_GetObject(weak.ptr()), Py_None);
+    EXPECT_NO_THROW(draggerNode(dragger)->valueChanged());
+}
+
+TEST_F(View3DCallbacksTest, removalCancelsPendingSnapshotAndReplacementWaitsForNextInvocation)
+{
+    Base::PyGILStateLocker lock;
+    std::vector<char> events;
+    bool replace = true;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    const Py::String kind("addValueChangedCallback");
+    Callback removed(nativeCallback([&] { events.push_back('B'); }));
+    Callback replacement(nativeCallback([&] { events.push_back('C'); }));
+    Callback leading(nativeCallback([&] {
+        events.push_back('A');
+        if (replace) {
+            replace = false;
+            call(*first, "removeDraggerCallback", dragger, kind, removed.function);
+            call(*first, "addDraggerCallback", dragger, kind, replacement.function);
+        }
+    }));
+    const auto close = qScopeGuard([&] { first.reset(); second.reset(); });
+    call(*first, "addDraggerCallback", dragger, kind, leading.function);
+    call(*second, "addDraggerCallback", dragger, kind, removed.function);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(events, (std::vector<char> {'A'}));
+    EXPECT_EQ(removed.heldByViews(), 0);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(events, (std::vector<char> {'A', 'A', 'C'}));
+}
+
+TEST_F(View3DCallbacksTest, closingOwnerCancelsRemainingSnapshotAndKeepsCurrentCallbackAlive)
+{
+    Base::PyGILStateLocker lock;
+    std::vector<char> events;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    const Py::String kind("addValueChangedCallback");
+    Py::Object retained(first->getPyObject(), true);
+    Callback leading(nativeCallback([&] {
+        events.push_back('A');
+        first.reset();
+        events.push_back('a');
+    }));
+    Callback trailing(nativeCallback([&] { events.push_back('B'); }));
+    const auto close = qScopeGuard([&] { first.reset(); });
+    call(*first, "addDraggerCallback", dragger, kind, leading.function);
+    call(*first, "addDraggerCallback", dragger, kind, trailing.function);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(events, (std::vector<char> {'A', 'a'}));
+    EXPECT_EQ(leading.heldByViews(), 0);
+    EXPECT_EQ(trailing.heldByViews(), 0);
+    draggerNode(dragger)->valueChanged();
+    EXPECT_EQ(events, (std::vector<char> {'A', 'a'}));
+}
+
+TEST_F(View3DCallbacksTest, nativeCloseBreaksCallableCycleWithPythonView)
+{
+    Base::PyGILStateLocker lock;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    Py::Dict names;
+    names.setItem("view", Py::Object(first->getPyObject(), true));
+    PyObject* result = PyRun_String(
+        "import weakref\n"
+        "class Receiver:\n"
+        "    def __init__(self, view): self.view = view\n"
+        "    def __call__(self, *args): pass\n"
+        "callback = Receiver(view)\n"
+        "reference = weakref.ref(callback)\n", Py_file_input, names.ptr(), names.ptr());
+    ASSERT_NE(result, nullptr);
+    Py_DECREF(result);
+    Py::Object function = names.getItem("callback");
+    Py::Object weak = names.getItem("reference");
+    call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), function);
+    PyDict_Clear(names.ptr());
+    function = Py::None();
+    EXPECT_NE(PyWeakref_GetObject(weak.ptr()), Py_None);
+    first.reset();
+    PyGC_Collect();
+    EXPECT_EQ(PyWeakref_GetObject(weak.ptr()), Py_None);
+    EXPECT_NO_THROW(draggerNode(dragger)->valueChanged());
+}
+
+TEST_F(View3DCallbacksTest, registrationKeepsDraggerAliveAfterCallerReleasesIt)
+{
+    Base::PyGILStateLocker lock;
+    int calls = 0;
+    Callback callback(nativeCallback([&] { ++calls; }));
+    Py::Object dragger = coin("SoTranslate1Dragger()");
+    auto* node = draggerNode(dragger);
+    const auto close = qScopeGuard([&] { first.reset(); });
+    call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), callback.function);
+    dragger = Py::None();
+    node->valueChanged();
+    EXPECT_EQ(calls, 1);
+    first.reset();
+    EXPECT_EQ(callback.heldByViews(), 0);
+}
+
+TEST_F(View3DCallbacksTest, invalidRegistrationsDoNotHoldFunctionsOrTouchCoin)
+{
+    Base::PyGILStateLocker lock;
+    Callback callback;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    const Py::String kind("addValueChangedCallback");
+    for (const char* operation : {"addDraggerCallback", "removeDraggerCallback"}) {
+        Py::Object view(first->getPyObject(), true);
+        for (const auto& args : std::vector<Py::Tuple> {Py::Tuple(), Py::TupleN(Py::Long(1), kind, callback.function),
+                                 Py::TupleN(dragger, Py::String("invalid"), callback.function),
+                                 Py::TupleN(dragger, kind, Py::Long(1))}) {
+            try {
+                view.callMemberFunction(operation, args);
+                ADD_FAILURE() << operation << " accepted invalid arguments";
+            }
+            catch (const Py::Exception&) {
+                EXPECT_NE(PyErr_Occurred(), nullptr);
+                PyErr_Clear();
+            }
+        }
+    }
+    EXPECT_EQ(callback.heldByViews(), 0);
+}
+
+TEST_F(View3DCallbacksTest, deletingNativeViewRejectsRegistrationThroughFreshWrapper)
+{
+    Base::PyGILStateLocker lock;
+    Callback callback;
+    const Py::Object dragger = coin("SoTranslate1Dragger()");
+    first->markDeleting();
+    try {
+        call(*first, "addDraggerCallback", dragger, Py::String("addValueChangedCallback"), callback.function);
+        ADD_FAILURE() << "deleting view accepted a dragger callback";
+    }
+    catch (const Py::Exception&) {
+        EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_RuntimeError));
+        PyErr_Clear();
+    }
+    EXPECT_EQ(callback.heldByViews(), 0);
+    first.reset();
 }
