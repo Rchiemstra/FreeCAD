@@ -12,6 +12,20 @@ from typing import Any, Callable
 import FreeCAD
 
 
+def scaled_timeout(seconds: float) -> float:
+    """Stretch a deadline by FREECAD_TEST_TIME_SCALE, which is 1 when it is not set.
+
+    The Valgrind runner sets it, because the same code takes many times longer
+    there. Use it for deadlines that only a hang or a lost update should reach.
+    This is the Python counterpart of tests/src/TimeScale.h.
+    """
+    try:
+        scale = int(os.environ.get("FREECAD_TEST_TIME_SCALE", "1"))
+    except ValueError:
+        scale = 1
+    return seconds * min(max(scale, 1), 100)
+
+
 def _pump_gui_until(
     predicate,
     timeout_seconds: float,
@@ -19,7 +33,7 @@ def _pump_gui_until(
 ) -> None:
     from PySide import QtCore
 
-    deadline = time.monotonic() + timeout_seconds
+    deadline = time.monotonic() + scaled_timeout(timeout_seconds)
     while time.monotonic() < deadline:
         QtCore.QCoreApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
         if getattr(FreeCAD, "GuiUp", False):
@@ -266,7 +280,7 @@ def _retry_while_lane_busy(
     action: Callable[[], Any],
     timeout_seconds: float,
 ) -> Any:
-    deadline = time.monotonic() + timeout_seconds
+    deadline = time.monotonic() + scaled_timeout(timeout_seconds)
     last_error: BaseException | None = None
     while time.monotonic() < deadline:
         try:

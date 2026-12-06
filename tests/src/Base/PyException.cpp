@@ -117,3 +117,22 @@ TEST_F(PyExceptionTest, nonExceptionTypeMapsToRuntimError)  // NOLINT
         FAIL() << "expected Py::RuntimeError, got something else";
     }
 }
+
+TEST_F(PyExceptionTest, nativeRuntimeErrorReplacesPendingPythonErrorAndKeepsItsMessage)
+{
+    using ::testing::HasSubstr;
+    PyErr_SetString(PyExc_ValueError, "pending proxy conversion failure");
+    try {
+        Base::pyWrapCppExceptions([] {
+            throw Base::RuntimeError("native proxy conversion failed");
+        });
+        FAIL() << "expected a translated native exception";
+    }
+    catch (Py::BaseException& error) {
+        EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_RuntimeError));
+        const Py::Object value = error.errorValue();
+        error.clear();
+        EXPECT_EQ(PyErr_Occurred(), nullptr);
+        EXPECT_THAT(value.as_string(), HasSubstr("native proxy conversion failed"));
+    }
+}

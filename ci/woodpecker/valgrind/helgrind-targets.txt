@@ -1,0 +1,6 @@
+# binary<TAB>gtest filter<TAB>why it is a Helgrind target
+# Required scenario tokens checked by check-valgrind-results.py:
+#   DocumentExecutionLane DocumentRecomputeCoordinator DocumentCrossDocument
+#   cancellation Shutdown PropertyTouchPublication GuiShutdown
+App_tests_run	DocumentExecutionLane*:DocumentCollaborationConcurrency*:DocumentCrossDocumentSnapshot*:DocumentCommitCoordinator*:DocumentRecomputeCoordinator*:RecomputeHandle*:DocumentExecutionStall*:DocumentExecutionTelemetry*:DocumentMutationAuthority*:LaneTerminalFinalize*:PreparedEdit*:CollaborationRegistry*:CollaborativeSetProperty*:PropertyTouchPublication*:PropertyExpressionEngine*	document ownership, asynchronous recompute, cross-document operations, cancellation, shutdown, and Python property callbacks
+GuiShutdown_tests_run	*	application shutdown. Qt-only stacks are not suppressed; a FreeCAD frame on a Helgrind stack fails the gate

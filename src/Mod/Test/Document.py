@@ -1284,6 +1284,39 @@ class DocumentRecomputeCases(unittest.TestCase):
             return str(recompute["state"]).lower()
         return str(status.get("state", "")).lower()
 
+    def testRecomputeAsyncCompletionIncludesFinalization(self):
+        import threading
+
+        document_name = self.Doc.Name
+        ready = threading.Event()
+
+        class Observer:
+            handle = None
+
+            def __init__(self):
+                self.observations = []
+
+            def slotRecomputedDocument(self, doc):
+                if doc.Name == document_name:
+                    if not ready.wait(10.0) or self.handle is None:
+                        self.observations.append(None)
+                    else:
+                        self.observations.append(
+                            (self.handle.done(), self.handle.poll(), self.handle.status()["terminal"])
+                        )
+
+        observer = Observer()
+        FreeCAD.addDocumentObserver(observer)
+        try:
+            observer.handle = self.Doc.recomputeAsync([self.L1], True)
+            ready.set()
+            status = observer.handle.wait(10.0)
+            self.assertEqual(self._recomputeStatusState(status), "completed", status)
+            self.assertEqual(observer.observations, [(False, False, False)])
+        finally:
+            ready.set()
+            FreeCAD.removeDocumentObserver(observer)
+
     def testRecomputeAsyncForceCleanFeature(self):
         # Settle a counted feature so it is clean before testing recomputeAsync force forwarding.
         self.L1.Integer = self.L1.Integer + 1

@@ -407,6 +407,11 @@ Document& DocumentCollaborationService::document() const noexcept
     return _document;
 }
 
+std::unique_lock<std::recursive_mutex> DocumentCollaborationService::lockCommitMutex() const
+{
+    return std::unique_lock<std::recursive_mutex>(_document.collaborationCommitMutex());
+}
+
 bool DocumentCollaborationService::runOnOwnerThread(const std::function<bool()>& fn)
 {
     if (!fn) {
@@ -539,6 +544,50 @@ std::optional<EditSession> DocumentCollaborationService::findSession(const std::
         return std::nullopt;
     }
     return found->second;
+}
+
+std::size_t DocumentCollaborationService::activeEditSessionCount() const
+{
+    std::lock_guard lock(_sessionMutex);
+    return static_cast<std::size_t>(std::count_if(
+        _sessions.begin(),
+        _sessions.end(),
+        [](const auto& entry) {
+            return entry.second.status() == EditSessionStatus::Active;
+        }));
+}
+
+std::size_t DocumentCollaborationService::retainedEditSessionCount() const
+{
+    std::lock_guard lock(_sessionMutex);
+    return _sessions.size();
+}
+
+bool DocumentCollaborationService::discardUnadoptedEditSession(const std::string& sessionId)
+{
+    if (sessionId.empty()) {
+        return false;
+    }
+    // Pin the document for the erase. The session was never published, so
+    // this does not take collaborationCommitMutex and cannot invert the
+    // commit-mutex -> operation-mutex order used by submit().
+    auto lifecyclePin = pinDocumentAccess();
+    if (!lifecyclePin) {
+        return false;
+    }
+    {
+        // Same order as cancelAllForLifecycle: preparations, then sessions.
+        // The locks are not held together.
+        std::lock_guard preparations(_preparationMutex);
+        for (const auto& [executionId, pending] : _pendingDetachedPreparations) {
+            static_cast<void>(executionId);
+            if (pending.sessionId == sessionId) {
+                return false;
+            }
+        }
+    }
+    std::lock_guard sessions(_sessionMutex);
+    return _sessions.erase(sessionId) != 0;
 }
 
 bool DocumentCollaborationService::cancelEdit(const std::string& sessionId, std::string reason)

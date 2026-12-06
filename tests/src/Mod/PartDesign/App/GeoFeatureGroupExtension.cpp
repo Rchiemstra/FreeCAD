@@ -45,19 +45,19 @@ void createRectangle(Sketcher::SketchObject* sketch, double width, double height
 {
     auto line1 = std::make_unique<Part::GeomLineSegment>();
     line1->setPoints(Base::Vector3d(0, 0, 0), Base::Vector3d(width, 0, 0));
-    sketch->addGeometry(line1.release(), false);
+    sketch->addGeometry(std::move(line1), false);
 
     auto line2 = std::make_unique<Part::GeomLineSegment>();
     line2->setPoints(Base::Vector3d(width, 0, 0), Base::Vector3d(width, height, 0));
-    sketch->addGeometry(line2.release(), false);
+    sketch->addGeometry(std::move(line2), false);
 
     auto line3 = std::make_unique<Part::GeomLineSegment>();
     line3->setPoints(Base::Vector3d(width, height, 0), Base::Vector3d(0, height, 0));
-    sketch->addGeometry(line3.release(), false);
+    sketch->addGeometry(std::move(line3), false);
 
     auto line4 = std::make_unique<Part::GeomLineSegment>();
     line4->setPoints(Base::Vector3d(0, height, 0), Base::Vector3d(0, 0, 0));
-    sketch->addGeometry(line4.release(), false);
+    sketch->addGeometry(std::move(line4), false);
 
     auto createConstraint = [](Sketcher::ConstraintType type,
                                int geo1,
@@ -82,8 +82,7 @@ void createRectangle(Sketcher::SketchObject* sketch, double width, double height
                               Sketcher::PointPos::end,
                               1,
                               Sketcher::PointPos::start
-    )
-                              .release());
+    ));
 
     sketch->addConstraint(createConstraint(
                               Sketcher::ConstraintType::Coincident,
@@ -91,8 +90,7 @@ void createRectangle(Sketcher::SketchObject* sketch, double width, double height
                               Sketcher::PointPos::end,
                               2,
                               Sketcher::PointPos::start
-    )
-                              .release());
+    ));
 
     sketch->addConstraint(createConstraint(
                               Sketcher::ConstraintType::Coincident,
@@ -100,8 +98,7 @@ void createRectangle(Sketcher::SketchObject* sketch, double width, double height
                               Sketcher::PointPos::end,
                               3,
                               Sketcher::PointPos::start
-    )
-                              .release());
+    ));
 
     sketch->addConstraint(createConstraint(
                               Sketcher::ConstraintType::Coincident,
@@ -109,8 +106,7 @@ void createRectangle(Sketcher::SketchObject* sketch, double width, double height
                               Sketcher::PointPos::end,
                               0,
                               Sketcher::PointPos::start
-    )
-                              .release());
+    ));
 }
 
 TEST_F(GeoFeatureGroupTest, testDocumentObjectGroupAcceptsBoolean)

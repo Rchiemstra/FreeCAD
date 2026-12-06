@@ -4,9 +4,12 @@
 
 #include "Document.h"
 #include "DocumentCollaborationService.h"
+#include "DocumentCommandHandle.h"
 #include "DocumentExecutionLane.h"
 #include "DocumentObserver.h"
 #include "DocumentWouldBlock.h"
+
+#include <Base/Interpreter.h>
 
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -70,6 +73,12 @@ RecomputeHandle::RecomputeHandle(Document& document, const DocumentRecomputeId i
     , _id(id)
 {}
 
+RecomputeHandle::RecomputeHandle(Document& document, RecomputeCommandHandle command)
+    : RecomputeHandle(document, command.recomputeId())
+{
+    _command = std::make_unique<RecomputeCommandHandle>(std::move(command));
+}
+
 RecomputeHandle::~RecomputeHandle() = default;
 
 DocumentRecomputeId RecomputeHandle::id() const noexcept
@@ -123,6 +132,28 @@ DocumentRecomputeSnapshot RecomputeHandle::status()
         unavailable.diagnostic = "recompute result is unavailable";
         return unavailable;
     }
+    if (_command) {
+        const auto command = _command->status();
+        // An evicted command has a synthetic Failed status with no recompute
+        // observation. It must not replace a retained coordinator result.
+        if (command.recompute && command.recompute->id == _id) {
+            if (!command.terminal() && snapshot->terminal()) {
+                // Computation can finish before presentation callbacks and
+                // lane retirement. done()/poll() must include that work.
+                snapshot->state = command.state == DocumentCommandState::Cancelling
+                    ? DocumentRecomputeState::Cancelling
+                    : DocumentRecomputeState::Running;
+            }
+            else if (command.state == DocumentCommandState::Failed) {
+                snapshot->state = DocumentRecomputeState::PartialFailure;
+                snapshot->diagnostic = command.diagnostic;
+            }
+            else if (command.state == DocumentCommandState::Cancelled) {
+                snapshot->state = DocumentRecomputeState::Cancelled;
+                snapshot->diagnostic = command.diagnostic;
+            }
+        }
+    }
     return *snapshot;
 }
 
@@ -133,6 +164,9 @@ bool RecomputeHandle::poll()
 
 bool RecomputeHandle::cancel(std::string reason)
 {
+    if (_command) {
+        return _command->cancel(std::move(reason));
+    }
     const DocumentCollaborationService::LifecyclePin pin(_lifetimeGate);
     auto* owner = pin.document();
     if (!owner) {
@@ -142,8 +176,46 @@ bool RecomputeHandle::cancel(std::string reason)
     return owner->recomputeCoordinator().cancel(_id, std::move(reason));
 }
 
+DocumentRecomputeSnapshot RecomputeHandle::waitForCommand(
+    const std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, 0ms);
+    auto snapshot = status();
+    if (snapshot.terminal() || timeout <= 0ms) {
+        return snapshot;
+    }
+    {
+        const DocumentCollaborationService::LifecyclePin pin(_lifetimeGate);
+        if (auto* owner = pin.document(); owner && owner->isCollaborationOwnerThread()) {
+            throw DocumentWouldBlock("RecomputeHandle::wait() cannot wait on its command owner");
+        }
+    }
+    if (MainThreadSignalConfig::insideBlockingInvoke()) {
+        throw DocumentWouldBlock("RecomputeHandle::wait() cannot wait inside a blocking callback");
+    }
+    // The lane drives this recompute. Dispatching a wait onto its owner would
+    // prevent the owner from retiring the very command we are waiting for.
+    std::optional<Base::PyGILStateRelease> release;
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        release.emplace();
+    }
+    while (!snapshot.terminal() && std::chrono::steady_clock::now() < deadline) {
+        if (DocumentWouldBlock::isGuiThread()) {
+            MainThreadSignalConfig::serviceMarshalledTasks(2ms);
+        }
+        else {
+            std::this_thread::sleep_for(2ms);
+        }
+        snapshot = status();
+    }
+    return snapshot;
+}
+
 DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds timeout)
 {
+    if (_command) {
+        return waitForCommand(timeout);
+    }
     const auto boundedTimeout = std::max(timeout, 0ms);
     const auto deadline = std::chrono::steady_clock::now() + boundedTimeout;
 
@@ -156,6 +228,11 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
     // without running the Qt event loop (DocumentExecutionLane::dispatchToOwner());
     // without one, waitOnOwner() would pump Qt on the GUI thread.
     auto* lane = owner->executionLane();
+    // The lane pumps and finalizes an admitted command itself. Waiting from a
+    // dispatch on its owner thread would prevent the command from finishing.
+    if (lane && lane->waitForActiveRecompute(_id, deadline)) {
+        return status();
+    }
     if (!lane) {
         DocumentWouldBlock::throwIfGuiThread("RecomputeHandle::wait()", "RecomputeHandle::poll()");
     }

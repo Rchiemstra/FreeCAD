@@ -58,6 +58,7 @@
 #include <cctype>
 #include <limits>
 #include <Standard_Failure.hxx>
+#include <Standard_Version.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
@@ -2440,7 +2441,10 @@ bool nearestFaceToPenetrationPoint(
                 linearTolerance > 0.0 ? linearTolerance : Precision::Confusion()
             );
 #if OCC_VERSION_HEX >= 0x070600
-            distance.SetMultiThread(true);
+            // Same constraint as Part::classifyInterference: parallel
+            // DistanceMapMap races OCCT's memory manager under TBB. Sequential
+            // mode is the default and merges solutions in task order.
+            distance.SetMultiThread(false);
 #endif
             distance.LoadS1(cached.face);
             distance.LoadS2(marker);

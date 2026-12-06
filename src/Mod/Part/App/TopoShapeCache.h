@@ -33,6 +33,7 @@
 #include <TopExp_Explorer.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
+#include <mutex>
 #include <utility>
 
 #include <App/ElementMap.h>
@@ -141,6 +142,11 @@ public:
     std::array<Ancestry, TopAbs_SHAPE + 1> shapeAncestryCache;
 
     std::map<ShapeRelationKey, QVector<Data::MappedElement>> relations;
+
+private:
+    // TopoShape copies share this cache. Protect lazy topology-map construction;
+    // other mutable cache state still requires caller synchronization.
+    std::mutex initializationMutex;
 };
 
 }  // namespace Part

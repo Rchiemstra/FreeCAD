@@ -44,6 +44,7 @@
 #include <Base/Parameter.h>
 #include <Base/Reader.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 namespace App::Internal
@@ -1740,7 +1741,7 @@ TEST_F(DocumentCollaborationBoundaryTest,
 
     auto handle = document()->recomputeAsync({feature});
     ASSERT_NE(handle, nullptr);
-    const auto snapshot = handle->wait(std::chrono::seconds(30));
+    const auto snapshot = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
     ASSERT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
     EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::PartialFailure)
         << snapshot.diagnostic;
@@ -1848,7 +1849,9 @@ TEST_F(DocumentCollaborationBoundaryTest, pythonRecomputeStatusIngressPublishesE
     auto* object = document()->addObject("App::FeatureTest", "PythonStatusIngress");
     ASSERT_NE(object, nullptr);
     Base::PyGILStateLocker gil;
-    auto* pythonObject = static_cast<App::DocumentObjectPy*>(object->getPyObject());
+    // getPyObject() returns a new reference; the handle releases it.
+    Py::Object pythonHandle(object->getPyObject(), true);
+    auto* pythonObject = static_cast<App::DocumentObjectPy*>(pythonHandle.ptr());
     ASSERT_NE(pythonObject, nullptr);
 
     auto before = captureFor(object->getNameInDocument());

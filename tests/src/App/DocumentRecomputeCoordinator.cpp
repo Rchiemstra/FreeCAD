@@ -808,14 +808,23 @@ TEST_F(DocumentRecomputeCoordinatorTest,
         {feature("coalesced", {}, _scenarioToken, "First", "coalesced", {}, {}, true)},
         "same-active-plan");
     auto& coordinator = _document->recomputeCoordinator();
+    const auto sessionsBefore = _document->collaborationService().activeEditSessionCount();
+    const auto retainedBefore = _document->collaborationService().retainedEditSessionCount();
     const auto first = coordinator.submit(plan);
+    const auto afterFirst = _document->collaborationService().activeEditSessionCount();
+    EXPECT_EQ(afterFirst, sessionsBefore + 1);
+    EXPECT_EQ(_document->collaborationService().retainedEditSessionCount(), retainedBefore + 1);
     const auto identical = coordinator.submit(plan);
     EXPECT_EQ(first, identical);
+    EXPECT_EQ(_document->collaborationService().activeEditSessionCount(), afterFirst);
+    EXPECT_EQ(_document->collaborationService().retainedEditSessionCount(), retainedBefore + 1);
 
     auto mismatch = plan;
     mismatch.features.front().intent.arguments["value"] = "different";
     EXPECT_THROW(static_cast<void>(coordinator.submit(std::move(mismatch))),
                  std::invalid_argument);
+    EXPECT_EQ(_document->collaborationService().activeEditSessionCount(), afterFirst);
+    EXPECT_EQ(_document->collaborationService().retainedEditSessionCount(), retainedBefore + 1);
 
     auto differentFence = plan;
     differentFence.refreshRevisionFenceAfterEachCommit = true;
@@ -831,6 +840,8 @@ TEST_F(DocumentRecomputeCoordinatorTest,
        malformedDependencyPlansAreRejectedBeforeAnyWork)
 {
     auto& coordinator = _document->recomputeCoordinator();
+    const auto sessionsBefore = _document->collaborationService().activeEditSessionCount();
+    const auto retainedBefore = _document->collaborationService().retainedEditSessionCount();
 
     EXPECT_THROW(static_cast<void>(coordinator.submit(request(
                      {feature("a", {"b"}, _scenarioToken, "First", "a"),
@@ -862,6 +873,94 @@ TEST_F(DocumentRecomputeCoordinatorTest,
                  std::invalid_argument);
     EXPECT_EQ(_scenario->captureCount(), 0U);
     EXPECT_FALSE(coordinator.hasPendingWork());
+    EXPECT_EQ(_document->collaborationService().activeEditSessionCount(), sessionsBefore);
+    EXPECT_EQ(_document->collaborationService().retainedEditSessionCount(), retainedBefore);
+}
+
+TEST_F(DocumentRecomputeCoordinatorTest,
+       repeatedCoalescedAndRejectedSubmissionsDoNotRetainSessions)
+{
+    auto plan = request(
+        {feature("repeated", {}, _scenarioToken, "First", "repeated", {}, {}, true)},
+        "repeated-plan");
+    auto& coordinator = _document->recomputeCoordinator();
+    auto& service = _document->collaborationService();
+    const auto retainedBefore = service.retainedEditSessionCount();
+    const auto activeBefore = service.activeEditSessionCount();
+    const auto first = coordinator.submit(plan);
+
+    for (int attempt = 0; attempt < 24; ++attempt) {
+        EXPECT_EQ(coordinator.submit(plan), first);
+        auto mismatch = plan;
+        mismatch.features.front().intent.arguments["value"] = "rejected-" + std::to_string(attempt);
+        EXPECT_THROW(static_cast<void>(coordinator.submit(std::move(mismatch))),
+                     std::invalid_argument);
+    }
+
+    EXPECT_EQ(service.activeEditSessionCount(), activeBefore + 1);
+    EXPECT_EQ(service.retainedEditSessionCount(), retainedBefore + 1);
+
+    _scenario->release("repeated");
+    EXPECT_EQ(waitTerminal(coordinator, first).state, App::DocumentRecomputeState::Completed);
+    EXPECT_EQ(service.retainedEditSessionCount(), retainedBefore + 1);
+}
+
+TEST_F(DocumentRecomputeCoordinatorTest,
+       concurrentCoalescedSubmissionsRetainASingleSession)
+{
+    auto plan = request(
+        {feature("concurrent", {}, _scenarioToken, "First", "concurrent", {}, {}, true)},
+        "concurrent-plan");
+    auto& coordinator = _document->recomputeCoordinator();
+    auto& service = _document->collaborationService();
+    const auto retainedBefore = service.retainedEditSessionCount();
+    const auto activeBefore = service.activeEditSessionCount();
+
+    constexpr int threads = 8;
+    std::atomic<int> ready {0};
+    std::atomic<bool> go {false};
+    std::vector<std::future<App::DocumentRecomputeId>> submitted;
+    submitted.reserve(threads);
+    for (int index = 0; index < threads; ++index) {
+        submitted.push_back(std::async(std::launch::async, [&, plan]() mutable {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            return coordinator.submit(std::move(plan));
+        }));
+    }
+    while (ready.load(std::memory_order_acquire) < threads) {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+
+    std::set<App::DocumentRecomputeId> ids;
+    for (auto& submission : submitted) {
+        ids.insert(submission.get());
+    }
+    EXPECT_EQ(ids.size(), 1U);
+
+    std::vector<std::future<void>> rejected;
+    rejected.reserve(threads);
+    for (int index = 0; index < threads; ++index) {
+        rejected.push_back(std::async(std::launch::async, [&, plan, index]() mutable {
+            plan.features.front().intent.arguments["value"] =
+                "concurrent-reject-" + std::to_string(index);
+            EXPECT_THROW(static_cast<void>(coordinator.submit(std::move(plan))),
+                         std::invalid_argument);
+        }));
+    }
+    for (auto& rejection : rejected) {
+        rejection.get();
+    }
+    EXPECT_EQ(service.activeEditSessionCount(), activeBefore + 1);
+    EXPECT_EQ(service.retainedEditSessionCount(), retainedBefore + 1);
+
+    _scenario->release("concurrent");
+    EXPECT_EQ(waitTerminal(coordinator, *ids.begin()).state,
+              App::DocumentRecomputeState::Completed);
+    EXPECT_EQ(service.retainedEditSessionCount(), retainedBefore + 1);
 }
 
 TEST_F(DocumentRecomputeCoordinatorTest,
@@ -1059,8 +1158,14 @@ TEST_F(
             }
         };
 
+        // The poll counts prove overlap; the deadline only bounds a failure. The
+        // feature stays Preparing until release("root") and Committing while the
+        // refresh scope is open, so a slow run (Helgrind serializes threads: about
+        // 56 committing polls in 10 s in CI, the whole test 134 s on a quiet host)
+        // only takes longer to reach the counts.
+        constexpr auto pollDeadline = 300s;
         int blockedPreparing = 0;
-        const auto preparingDeadline = std::chrono::steady_clock::now() + 10s;
+        const auto preparingDeadline = std::chrono::steady_clock::now() + pollDeadline;
         while (preparingPolls.load(std::memory_order_acquire) < 50
                && std::chrono::steady_clock::now() < preparingDeadline) {
             probeDynamicProperty(blockedPreparing);
@@ -1075,7 +1180,7 @@ TEST_F(
         int blockedCommitting = 0;
         int attemptedProperties = 0;
         int failedDynamicProperties = 0;
-        const auto committingDeadline = std::chrono::steady_clock::now() + 10s;
+        const auto committingDeadline = std::chrono::steady_clock::now() + pollDeadline;
         while (committingPolls.load(std::memory_order_acquire) < 1
                && std::chrono::steady_clock::now() < committingDeadline) {
             std::this_thread::yield();
@@ -1286,7 +1391,7 @@ TEST_F(
         if (round == admissionCancelRound) {
             // There is deliberately no coordinator job for admissionId yet.
             // cancelCommand records the lane flag even when coordinator.cancel
-            // returns false; binding still creates the job before pump cancels.
+            // returns false; the cancelled admission must not create a job.
             EXPECT_TRUE(commandHandle->cancel("cancel admitted command only"));
             const auto unaffected = coordinator.status(state->id);
             ASSERT_TRUE(unaffected.has_value());
@@ -1305,19 +1410,21 @@ TEST_F(
         ASSERT_TRUE(terminalCommand.recompute.has_value());
         EXPECT_EQ(terminalCommand.recompute->id, admissionId);
 
-        // Prebinding cancellation does not bypass submission on this source
-        // base. Verify existence before inspecting the reserved job's features.
         const auto admittedJob = coordinator.status(admissionId);
-        ASSERT_TRUE(admittedJob.has_value());
-        EXPECT_EQ(admittedJob->id, admissionId);
-        ASSERT_EQ(admittedJob->features.size(), 1U);
-        EXPECT_EQ(admittedJob->features.front().featureId, "Second");
-        const auto expectedCommandState = round == admissionCancelRound
-            ? App::DocumentCommandState::Cancelled : App::DocumentCommandState::Completed;
-        const auto expectedJobState = round == admissionCancelRound
-            ? App::DocumentRecomputeState::Cancelled : App::DocumentRecomputeState::Completed;
-        EXPECT_EQ(terminalCommand.state, expectedCommandState) << terminalCommand.diagnostic;
-        EXPECT_EQ(admittedJob->state, expectedJobState);
+        if (round == admissionCancelRound) {
+            EXPECT_FALSE(admittedJob.has_value());
+            EXPECT_EQ(terminalCommand.state, App::DocumentCommandState::Cancelled);
+            EXPECT_EQ(terminalCommand.diagnostic, "cancel admitted command only");
+        }
+        else {
+            ASSERT_TRUE(admittedJob.has_value());
+            EXPECT_EQ(admittedJob->id, admissionId);
+            ASSERT_EQ(admittedJob->features.size(), 1U);
+            EXPECT_EQ(admittedJob->features.front().featureId, "Second");
+            EXPECT_EQ(terminalCommand.state, App::DocumentCommandState::Completed)
+                << terminalCommand.diagnostic;
+            EXPECT_EQ(admittedJob->state, App::DocumentRecomputeState::Completed);
+        }
 
         App::RecomputeHandle dispatchHandle(*_document, state->id);
         const auto heldDispatch = dispatchHandle.status();
@@ -1340,8 +1447,13 @@ TEST_F(
         EXPECT_EQ(lane->postToOwner([&] { return object("First").Label.getStrValue(); }).get(),
                   round == dispatchCancelRound ? beforeLabel : afterLabel);
         const auto unaffectedAdmission = coordinator.status(admissionId);
-        ASSERT_TRUE(unaffectedAdmission.has_value());
-        EXPECT_EQ(unaffectedAdmission->state, expectedJobState);
+        if (round == admissionCancelRound) {
+            EXPECT_FALSE(unaffectedAdmission.has_value());
+        }
+        else {
+            ASSERT_TRUE(unaffectedAdmission.has_value());
+            EXPECT_EQ(unaffectedAdmission->state, App::DocumentRecomputeState::Completed);
+        }
     }
 
     EXPECT_EQ(allocatedIds.size(), 9U);
@@ -1350,5 +1462,5 @@ TEST_F(
     EXPECT_TRUE(allocatedIds.insert(finalId).second);
     EXPECT_EQ(allocatedIds.size(), 10U);
     EXPECT_EQ(Access::defaultAllocations.load(std::memory_order_relaxed), 6U);
-    EXPECT_EQ(Access::reservedBindings.load(std::memory_order_relaxed), 4U);
+    EXPECT_EQ(Access::reservedBindings.load(std::memory_order_relaxed), 3U);
 }

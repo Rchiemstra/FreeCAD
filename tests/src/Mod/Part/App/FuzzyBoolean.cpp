@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include "Mod/Part/App/FuzzyHelper.h"
 #include "Mod/Part/App/FeaturePartImportBrep.h"
 #include <src/App/InitApplication.h>
@@ -148,7 +150,8 @@ TEST_F(FuzzyBooleanTest, testCompletelyFailsTooBigFuzzy)
     int failed = 0;
     Part::TopoShape ts;
     try {
-        _fuse->execute();
+        // The caller owns the error that a failed execute() returns
+        const std::unique_ptr<App::DocumentObjectExecReturn> error {_fuse->execute()};
         ts = _fuse->Shape.getValue();
         if (ts.isNull()) {
             failed = 1;
