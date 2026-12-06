@@ -22,11 +22,18 @@
 
 #pragma once
 
+#include <cstdint>
+#include <list>
+#include <map>
+#include <memory>
+#include <string>
+
+#include <Inventor/nodes/SoEventCallback.h>
+
 #include "MDIView.h"
 #include "MDIViewPy.h"
 
 
-class SoEventCallback;
 class SoDragger;
 class QImage;
 
@@ -43,6 +50,9 @@ public:
 
     explicit View3DInventorPy(View3DInventor* vi);
     ~View3DInventorPy() override;
+
+    /// Cancel dragger registrations before the native view and its scene are destroyed.
+    void clearDraggerCallbacks();
 
     View3DInventor* getView3DInventorPtr();
     Py::Object repr() override;
@@ -138,8 +148,29 @@ private:
     Py::Object getattribute(const char*);
 
 private:
+    /// A Python function registered in Coin. It is equal to another one only if
+    /// Coin, too, sees it as the same registration.
+    struct Callback
+    {
+        std::string event;           ///< Event type
+        SoEventCallbackCB* handler;  ///< C++ side of an event callback
+        PyObject* method;
+
+        bool operator==(const Callback&) const = default;
+    };
+    /// Keeps the function alive as long as Coin can call it.
+    void holdCallback(const Callback& callback);
+    /// Releases the function if this view holds it for this registration.
+    void releaseCallback(const Callback& callback);
+
+    struct DraggerRegistration;
+    static std::map<std::uintptr_t, std::weak_ptr<DraggerRegistration>>& draggerRegistrations();
+    static void removeDraggerRegistration(const std::shared_ptr<DraggerRegistration>&);
+
     Gui::MDIViewPy base;
-    std::list<PyObject*> callbacks;
+    std::list<Callback> callbacks;
+    std::list<std::shared_ptr<DraggerRegistration>> draggerCallbacks;
+    bool draggerCallbacksClosing {false};
 };
 
 }  // namespace Gui

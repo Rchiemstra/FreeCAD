@@ -16,6 +16,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+
+# Also support importlib-based gate tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from coin_errors import require_clean  # noqa: E402
 import tempfile
 import time
 
@@ -205,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=max(60.0, budgets.get("startup_sec", 15.0) * args.multiplier * 2),
             check=False,
         )
+        require_clean(start_proc.stdout)
         startup_sec = round(time.perf_counter() - t0, 4)
         if start_proc.returncode != 0 or "PERF_STARTUP_OK" not in start_proc.stdout:
             print(f"FATAL: FreeCADCmd startup probe failed (rc={start_proc.returncode})", file=sys.stderr)
@@ -226,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=180.0,
             check=False,
         )
+        require_clean(proc.stdout)
         if proc.returncode != 0 or not report_path.is_file():
             print(f"FATAL: perf benchmark process failed (rc={proc.returncode})", file=sys.stderr)
             print(proc.stdout[-1500:], file=sys.stderr)

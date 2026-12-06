@@ -63,6 +63,7 @@ add_executable(Gui_tests_run
         TreeDocumentRename.cpp
         NotificationAreaReentrancy.cpp
         NotificationClipboardTest.cpp
+        View3DCallbacks.cpp
         View3DInventorViewer.cpp
         SoDatumLabel.cpp
         WindowLayout.cpp

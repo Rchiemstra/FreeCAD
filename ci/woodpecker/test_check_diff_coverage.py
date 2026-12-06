@@ -1358,6 +1358,21 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "no successful final unittest summary"):
                     gate.run_suite(self.build, "TestDraftGui", True, {}, self.root / "home")
 
+    def test_merged_gui_output_rejects_coin_errors_after_success(self):
+        for diagnostic in ("", "Coin error in SoGroup::removeChild(): missing child",
+                           "Coin read error: invalid scene"):
+            with self.subTest(diagnostic=diagnostic):
+                output = f"Ran 1 test in 0.1s\n\nOK\n{diagnostic}\n"
+                result = subprocess.CompletedProcess([], 0, output, None)
+                with mock.patch.object(gate, "_run", return_value=result) as runner:
+                    if diagnostic:
+                        with self.assertRaisesRegex(ValueError, "Coin error is never allowed"):
+                            gate.run_suite(self.build, "TestDraftGui", True, {}, self.root / "home")
+                    else:
+                        self.assertEqual(gate.run_suite(
+                            self.build, "TestDraftGui", True, {}, self.root / "home"), 1)
+                    self.assertTrue(runner.call_args.kwargs["merge_output"])
+
     def test_suite_summary_preserves_stdout_stderr_order(self):
         for earlier, final, passes in (("OK", "FAILED (failures=1)", False),
                                        ("FAILED (failures=1)", "OK", True)):
@@ -1407,6 +1422,28 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
 
 
 class FasterPythonCoverageTests(unittest.TestCase):
+    def test_subprocess_coverage_survives_a_different_working_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tools = root / "tools"
+            tools.mkdir()
+            source = tools / "widget.py"
+            source.write_text(
+                "def choose(flag):\n    if flag:\n        return 1\n    return 0\n"
+                "choose(True)\nchoose(False)\n", encoding="utf-8",
+            )
+            (tools / "test_widget.py").write_text(
+                "import subprocess, sys, tempfile\n"
+                "def test_child():\n"
+                "    with tempfile.TemporaryDirectory() as elsewhere:\n"
+                f"        subprocess.run([sys.executable, {str(source)!r}], cwd=elsewhere, check=True)\n",
+                encoding="utf-8",
+            )
+            coverage = gate.run_python_coverage(root, {"tools/widget.py"}, root / "data/coverage.json", jobs=1)
+            self.assertEqual(coverage["tools/widget.py"][3].count, 1)
+            self.assertEqual(coverage["tools/widget.py"][4].count, 1)
+            self.assertEqual(coverage["tools/widget.py"][2].branches, [1, 1])
+
     """Parallel pytest files, the test-only path and the hand-off between steps."""
 
     def test_every_failing_file_is_reported_and_empty_files_are_skipped(self):

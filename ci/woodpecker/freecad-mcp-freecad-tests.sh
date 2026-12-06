@@ -42,6 +42,8 @@ cleanup() {
 }
 trap cleanup EXIT
 cp -a "$package_root/." "$shard_root/"
+# shellcheck source=ci/woodpecker/mcp-coin-gate.sh
+. "$CI_WORKSPACE/ci/woodpecker/mcp-coin-gate.sh"
 cd "$run_root"
 rm -f "ci_rc_${MARKER}.txt" "results_${MARKER}.xml"
 pip install --no-build-isolation --no-deps -e .
@@ -65,10 +67,22 @@ if [ -n "${CORE_SHARD:-}" ]; then
 fi
 
 export LD_LIBRARY_PATH="$CI_WORKSPACE/$build_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Keep native stdout/stderr visible to the outer Coin-error gate even when a
+# passing pytest test would otherwise capture and discard it.
+export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-s"
 
 set +e
-"$FC" ci/run_freecad_tests.py < /dev/null
+"$FC" ci/run_freecad_tests.py < /dev/null > "$run_root/freecad-native.log" 2>&1
 rc=$?
+cat "$run_root/freecad-native.log"
+if ! python3 "$CI_WORKSPACE/ci/woodpecker/coin_errors.py" \
+    "$run_root/freecad-native.log" "$FREECAD_CI_COIN_ERRORS"; then
+	[ "$rc" -ne 0 ] || rc=1
+fi
+if [ ! -f "$FREECAD_CI_COIN_ERRORS.active" ]; then
+	echo "FATAL: the MCP Coin-error pytest policy did not start" >&2
+	[ "$rc" -ne 0 ] || rc=1
+fi
 [ "$rc" -ne 0 ] && exit "$rc"
 if [ ! -f "$run_root/ci_rc_${MARKER}.txt" ]; then
 	echo "$run_root/ci_rc_${MARKER}.txt missing: FreeCADCmd exited 0 but never wrote a verdict (likely crashed mid-run); treating as failure" >&2

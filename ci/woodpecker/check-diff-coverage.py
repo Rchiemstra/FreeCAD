@@ -32,6 +32,7 @@ import time
 # The tests and "python3 -I" load this file without its folder on the path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cpp_statements  # noqa: E402
+from coin_errors import require_clean  # noqa: E402
 
 THRESHOLD_PERCENT = 85
 _CPP_SUFFIXES = (".c", ".cc", ".cpp", ".cxx")
@@ -1201,7 +1202,9 @@ def run_python_coverage(
         print(f"python tests: only test files changed; {len(tests)} file(s) run without coverage", flush=True)
         run_pytest_files(repo_root, tests, [sys.executable], None, jobs)
         return {}
-    sources = sorted({str(Path(name).parent) for name in scored})
+    # Child test runners can change directory; their coverage startup must
+    # still measure these same sources.
+    sources = sorted({str(repo_root / Path(name).parent) for name in scored})
     output.parent.mkdir(parents=True, exist_ok=True)
     data_file = output.with_suffix(".coverage")
     rc_path = output.with_suffix(".coveragerc")
@@ -1495,6 +1498,7 @@ def run_suite(
     program = tree / "bin" / ("FreeCAD" if gui else "FreeCADCmd")
     proc = _run([*command, str(program), "-t", name], cwd=tree, env=env, merge_output=True)
     output = proc.stdout + "\n" + (proc.stderr or "")
+    require_clean(output)
     summaries = list(re.finditer(r"^Ran \d+ tests? in [^\n]*s\s*$", output, re.MULTILINE))
     tail = output[summaries[-1].end():].lstrip().splitlines() if summaries else []
     if not tail or not re.fullmatch(r"OK(?: \([^\n]*\))?", tail[0]):
@@ -1678,6 +1682,7 @@ def run_cpp_coverage(
             cwd=Path("/tmp") if binary.name == "App_tests_run" else build_dir,
             env=private_home(env, private / "home" / binary.name),
         )
+        require_clean(proc.stdout + proc.stderr)
         return gtest_cases_ran(proc.stdout + proc.stderr)
 
     # gcov merges the counters of processes that share an object file under a
