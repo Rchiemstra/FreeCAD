@@ -40,7 +40,12 @@ void CleanupProcess::registerCleanup(const std::function<void()>& func)
 
 void CleanupProcess::callCleanup()
 {
-    for (const auto& func : cleanup_funcs) {
+    // Drop the list first. Application::destruct() calls this, and a later
+    // exit handler does too when the host never reaches destruct(). The second
+    // call must be empty.
+    const auto funcs = cleanup_funcs;
+    cleanup_funcs.clear();
+    for (const auto& func : funcs) {
         func();
     }
 }

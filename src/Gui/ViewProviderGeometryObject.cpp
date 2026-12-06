@@ -113,6 +113,9 @@ ViewProviderGeometryObject::~ViewProviderGeometryObject()
     if (pcBoundColor) {
         pcBoundColor->unref();
     }
+    if (pickStyle) {
+        pickStyle->unref();
+    }
     delete pcSwitchSensor;
 }
 

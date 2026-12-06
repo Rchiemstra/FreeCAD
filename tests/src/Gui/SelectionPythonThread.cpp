@@ -7,7 +7,6 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/MainThreadSignal.h>
-#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
@@ -15,6 +14,8 @@
 #include <Gui/Selection/Selection.h>
 #include <Gui/Selection/SelectionObjectPy.h>
 #include <src/App/InitApplication.h>
+
+#include "MainThreadHooks.h"
 
 #include <optional>
 #include <thread>
@@ -77,9 +78,7 @@ protected:
     void SetUp() override
     {
         selectionMainThread = std::this_thread::get_id();
-        hooks.emplace();
-        App::MainThreadSignalConfig::setHooks(
-            &isSelectionMainThread, &invokeSelectionMainThread);
+        hooks.emplace(&isSelectionMainThread, &invokeSelectionMainThread);
         App::DocumentInitFlags flags;
         flags.createView = false;
         doc = App::GetApplication().newDocument("SelectionPythonThread", "testUser", flags);
@@ -150,7 +149,7 @@ protected:
 
     App::Document* doc = nullptr;
     App::DocumentObject* object = nullptr;
-    std::optional<App::Test::ScopedMainThreadSignalHooks> hooks;
+    std::optional<tests::ScopedMainThreadHooks> hooks;
 };
 }
 

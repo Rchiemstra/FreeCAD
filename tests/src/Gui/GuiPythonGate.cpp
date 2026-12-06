@@ -7,10 +7,11 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
-#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
+
+#include "MainThreadHooks.h"
 
 #include <atomic>
 #include <chrono>
@@ -42,8 +43,7 @@ protected:
         // every thread look like the GUI thread, so owner-lane document signals
         // touch Qt widgets and later reuse a freed timer id.
         if (!App::MainThreadSignalConfig::hasHooks()) {
-            _hooks.emplace();
-            App::MainThreadSignalConfig::setHooks(&testIsMainThread, &testInvokeOnMain);
+            _hooks.emplace(&testIsMainThread, &testInvokeOnMain);
         }
         // A previous suite may have started Gui::Application without a main
         // window. The default view builds command menus that call
@@ -61,7 +61,7 @@ protected:
     }
 
     App::Document* _document {nullptr};
-    std::optional<App::Test::ScopedMainThreadSignalHooks> _hooks;
+    std::optional<tests::ScopedMainThreadHooks> _hooks;
 };
 
 // Holds the GIL on a worker thread until released. The constructor waits until

@@ -12,6 +12,7 @@
 #include <Mod/Part/App/FCBRepAlgoAPI_Cut.h>
 #include <Mod/Part/App/PartFeature.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
@@ -311,7 +312,7 @@ TEST_F(CollaborativeBooleanPreparationTest,
         }
     });
     const auto startDeadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        std::chrono::steady_clock::now() + tests::scaledTimeout(std::chrono::seconds(5));
     while ((!probe->buildEntered.load(std::memory_order_relaxed)
             || probe->progressCallbacks.load(std::memory_order_relaxed) == 0)
            && completion.wait_for(std::chrono::milliseconds(0))
@@ -322,7 +323,7 @@ TEST_F(CollaborativeBooleanPreparationTest,
     if (!probe->buildEntered.load(std::memory_order_relaxed)
         || probe->progressCallbacks.load(std::memory_order_relaxed) == 0) {
         static_cast<void>(cancellation.request_stop());
-        if (completion.wait_for(std::chrono::seconds(10))
+        if (completion.wait_for(tests::scaledTimeout(std::chrono::seconds(10)))
             == std::future_status::ready) {
             worker.join();
         }
@@ -339,7 +340,7 @@ TEST_F(CollaborativeBooleanPreparationTest,
     EXPECT_FALSE(probe->buildCompletedNaturally.load(std::memory_order_relaxed));
 
     EXPECT_TRUE(cancellation.request_stop());
-    if (completion.wait_for(std::chrono::seconds(10))
+    if (completion.wait_for(tests::scaledTimeout(std::chrono::seconds(10)))
         != std::future_status::ready) {
         worker.detach();
         FAIL() << "OCCT Boolean did not observe cancellation within the test bound";

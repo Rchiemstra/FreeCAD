@@ -5,7 +5,6 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/MainThreadSignal.h>
-#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Sequencer.h>
@@ -16,6 +15,8 @@
 #include <Gui/MainWindow.h>
 #include <Gui/ProgressBar.h>
 #include <src/App/InitApplication.h>
+
+#include "MainThreadHooks.h"
 
 #include <QApplication>
 #include <QTimer>
@@ -88,9 +89,7 @@ protected:
     void SetUp() override
     {
         guiTestMainThread = std::this_thread::get_id();
-        hooks.emplace();
-        App::MainThreadSignalConfig::setHooks(
-            &updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
+        hooks.emplace(&updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
         Base::Console().attachObserver(&errors);
     }
 
@@ -130,7 +129,7 @@ protected:
     }
 
     ErrorLogCapture errors;
-    std::optional<App::Test::ScopedMainThreadSignalHooks> hooks;
+    std::optional<tests::ScopedMainThreadHooks> hooks;
 };
 
 }  // namespace

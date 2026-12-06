@@ -26,6 +26,7 @@
 #include <TDataStd_Name.hxx>
 #include <TDF_ChildIterator.hxx>
 #include <TDF_Tool.hxx>
+#include <XCAFApp_Application.hxx>
 
 
 #include <boost/algorithm/string.hpp>
@@ -144,4 +145,12 @@ void Tools::dumpLabels(
     for (it.Initialize(label); it.More(); it.Next()) {
         dumpLabels(it.Value(), aShapeTool, aColorTool, depth + 1);
     }
+}
+
+void Tools::closeDocument(const Handle(TDocStd_Document) & hDoc)
+{
+    // Graph nodes of an assembly structure reference each other. Closing the document does not
+    // break these cycles, so without this the attributes would outlive the document.
+    hDoc->Main().ForgetAllAttributes(Standard_True);
+    XCAFApp_Application::GetApplication()->Close(hDoc);
 }

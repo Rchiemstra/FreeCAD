@@ -44,7 +44,9 @@ class ShellFixture(unittest.TestCase):
             dest = self.root / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text("FROM scratch\n" if name.endswith("Dockerfile.ci") else "fixture\n")
-        shutil.copytree(ROOT / "ci/woodpecker", self.root / "ci/woodpecker")
+        # Other tests atomically replace bytecode caches while this fixture copies tools.
+        shutil.copytree(ROOT / "ci/woodpecker", self.root / "ci/woodpecker",
+                        ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copyfile(ROOT / "ci/build-images.sh", self.root / "ci/build-images.sh")
         self.git("init", "-q")
         self.git("update-index", "--add", "--cacheinfo",
@@ -138,7 +140,7 @@ class KeyTests(ShellFixture):
                     self.assertIn("CI_SCRIPT", entry[-1])
                     self.assertNotIn("$", entry[-1])
 
-    def test_keyed_shards_preserve_failure_continuation(self):
+    def test_keyed_shards_run_in_parallel_and_preserve_failure_continuation(self):
         workflow = yaml.safe_load((ROOT / ".woodpecker/ci.yml").read_text())
         steps = {step["name"]: step for step in workflow["steps"]}
         def ancestors(name):
@@ -151,15 +153,17 @@ class KeyTests(ShellFixture):
             {"event": ["tag", "manual"], "status": ["success", "failure"]},
             {"event": ["pull_request", "pull_request_metadata"],
              "status": ["success", "failure"]}]
-        for shard, previous in (("sketch", "collab"), ("part", "sketch"),
-                                ("rest", "part")):
-            step = steps[f"freecad-mcp-core-{shard}"]
-            self.assertEqual(step["depends_on"], [f"freecad-mcp-core-{previous}"])
-            self.assertEqual(step["when"], continue_on_failure)
-        # One level after the FreeCAD test steps and live-gui; a failure there
-        # must not skip them.
-        for name in ("freecad-mcp-core-collab", "freecad-mcp-e2e"):
-            self.assertEqual(steps[name]["when"], continue_on_failure, name)
+        # Same prerequisites as preflight and live-gui, not preflight itself:
+        # waiting for it put the shards one level later.
+        prerequisites = ["freecad-debug-build", "freecad-mcp-unit-tests"]
+        for name in ("freecad-mcp-core-collab", "freecad-mcp-core-sketch", "freecad-mcp-core-part",
+                     "freecad-mcp-core-rest", "freecad-mcp-e2e"):
+            step = steps[name]
+            self.assertEqual(step["depends_on"], prerequisites, name)
+            # A failure in the level before (arch-tests, sidecar,
+            # diff-coverage-py) must not skip them.
+            self.assertEqual(step["when"], continue_on_failure, name)
+        self.assertEqual(steps["freecad-mcp-load-preflight"]["depends_on"], prerequisites)
         self.assertTrue(all(dep in steps for step in steps.values()
                             for dep in step.get("depends_on", [])))
 
