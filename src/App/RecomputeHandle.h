@@ -57,6 +57,8 @@ public:
      * features' execute() synchronously inside this call, and a single such
      * feature can exceed the timeout on its own. Check the snapshot before
      * relying on wait() for bounded latency.
+     * For a direct coordinator handle matching an active lane command, the
+     * owner thread returns its current snapshot so the command can continue.
      *
      * For a command-bound handle the lane drives execution. The timeout is
      * checked between waiting rounds, including servicing marshalled GUI tasks.
