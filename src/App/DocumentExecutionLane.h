@@ -202,6 +202,12 @@ public:
     }
 
     [[nodiscard]] DocumentCommandSnapshot commandStatus(DocumentCommandId id) const;
+    /** Wait for a matching active recompute to leave the lane, up to the deadline.
+     *  On the owner thread, return immediately. Return false if the ID was not active. */
+    [[nodiscard]] bool waitForActiveRecompute(
+        DocumentRecomputeId id,
+        std::chrono::steady_clock::time_point deadline
+    ) const;
     [[nodiscard]] std::optional<DocumentRecomputeSnapshot> recomputeStatus(
         DocumentRecomputeId id) const;
     [[nodiscard]] bool cancelCommand(DocumentCommandId id, std::string reason = {});
@@ -523,6 +529,7 @@ private:
     void executeActiveRecompute();
     [[nodiscard]] bool executeInstantCommand(ActiveCommand& command);
     void pumpActiveRecompute(ActiveCommand& command);
+    [[nodiscard]] bool activeRecomputeMatchesLocked(DocumentRecomputeId id) const;
     [[nodiscard]] DocumentRecomputeSnapshot recomputeSnapshotFromObservation(
         const DocumentCommandRecomputeObservation& observation) const;
     void completeActiveCommand(DocumentCommandState state, std::string diagnostic = {});
@@ -551,6 +558,7 @@ private:
     std::thread::id _ownerThreadId {};
     mutable std::mutex _mutex;
     mutable std::condition_variable _workAvailable;
+    mutable std::condition_variable _recomputeFinished;
     bool _threadReady {false};
     bool _shutdownRequested {false};
     std::string _shutdownReason;
