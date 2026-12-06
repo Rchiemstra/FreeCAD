@@ -250,7 +250,7 @@ class PausedObserverEmission
 public:
     explicit PausedObserverEmission(const Gui::Document& document)
         : _thread([this, &document] {
-            _current = this;
+            current() = this;
             Gui::DocumentObserverPythonTestAccess::setBeforeIdentityCopy(&pause);
             try {
                 Gui::Application::Instance->signalRelabelDocument(document);
@@ -260,7 +260,7 @@ public:
                 _failure = std::current_exception();
             }
             Gui::DocumentObserverPythonTestAccess::setBeforeIdentityCopy(nullptr);
-            _current = nullptr;
+            current() = nullptr;
             {
                 std::lock_guard lock(_mutex);
                 _finished = true;
@@ -314,9 +314,17 @@ public:
     }
 
 private:
+    static PausedObserverEmission*& current()
+    {
+        // A function-local pointer avoids GCC's coverage-invalid-line-number
+        // diagnostic for the wrapper of an out-of-line thread_local member.
+        static thread_local PausedObserverEmission* value = nullptr;
+        return value;
+    }
+
     static void pause()
     {
-        auto& state = *_current;
+        auto& state = *current();
         std::unique_lock lock(state._mutex);
         // Only the first copied invocation pauses. Other subscribers continue
         // normally after the registration has been retired.
@@ -328,7 +336,6 @@ private:
         state._changed.wait(lock, [&state] { return state._resume; });
     }
 
-    static thread_local PausedObserverEmission* _current;
     std::mutex _mutex;
     std::condition_variable _changed;
     bool _paused {false};
@@ -337,8 +344,6 @@ private:
     std::exception_ptr _failure;
     std::thread _thread;
 };
-
-thread_local PausedObserverEmission* PausedObserverEmission::_current = nullptr;
 
 class ScopedPythonGuiObserver
 {
