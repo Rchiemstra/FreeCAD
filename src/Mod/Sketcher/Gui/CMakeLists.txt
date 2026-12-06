@@ -1,5 +1,12 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+# Use the same nlohmann_json as Sketcher. Two copies with the same version number can still differ in
+# class layout, and their inline functions share one definition at run time.
+include_directories(
+    SYSTEM
+    ${nlohmann_json_INCLUDE_DIRS}
+)
+
 set(SketcherGui_LIBS
     Sketcher
     PartGui

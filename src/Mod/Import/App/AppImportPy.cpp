@@ -71,6 +71,7 @@
 #include "ReaderIges.h"
 #include "ReaderStep.h"
 #include "StepMetadataImport.h"
+#include "Tools.h"
 #include "WriterGltf.h"
 #include "WriterIges.h"
 #include "WriterStep.h"
@@ -271,7 +272,7 @@ private:
             metadata.finish(file, hDoc, pcDoc, ocaf.supportsPmiAssociation(),
                             ocaf.supportsAttributeAssociation());
 
-            hApp->Close(hDoc);
+            Import::Tools::closeDocument(hDoc);
 
             if (!ocaf.partColors.empty()) {
                 Py::List list;
@@ -428,7 +429,7 @@ private:
                 writer.write(hDoc);
             }
 
-            hApp->Close(hDoc);
+            Import::Tools::closeDocument(hDoc);
         }
         catch (Standard_Failure& e) {
             throw Py::Exception(Base::PyExc_FC_GeneralError, e.GetMessageString());

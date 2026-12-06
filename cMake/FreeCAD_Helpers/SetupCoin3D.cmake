@@ -126,6 +126,37 @@ macro(SetupBundledCoinPivy)
         )
     endif ()
 
+    # UBSan rejects the SoPath* to SoFullPath* downcast in SoCompactPathList
+    # when the path list holds a plain SoPath. The correction lives in the
+    # parent repo and is applied here, before Coin is compiled, so a developer
+    # configure and every CI build use the same sources. A fresh submodule
+    # checkout does not contain the fix; the patch is idempotent.
+    set(_freecad_coin_header "${CMAKE_SOURCE_DIR}/src/3rdParty/coin/include/Inventor/SoPath.h")
+    set(_freecad_coin_patch "${CMAKE_SOURCE_DIR}/cMake/patches/coin-so-compact-path-list.patch")
+    if (NOT EXISTS "${_freecad_coin_patch}")
+        message(FATAL_ERROR "Missing bundled Coin SoPath fix: ${_freecad_coin_patch}")
+    endif ()
+    file(READ "${_freecad_coin_header}" _freecad_coin_header_text)
+    if (NOT _freecad_coin_header_text MATCHES "friend class SoCompactPathList")
+        find_program(FREECAD_PATCH_EXECUTABLE patch)
+        if (NOT FREECAD_PATCH_EXECUTABLE)
+            message(FATAL_ERROR
+                "Bundled Coin still downcasts SoPath to SoFullPath, and patch(1) "
+                "was not found to apply ${_freecad_coin_patch}")
+        endif ()
+        execute_process(
+            COMMAND "${FREECAD_PATCH_EXECUTABLE}" -d "${CMAKE_SOURCE_DIR}/src/3rdParty/coin"
+                    -p1 --forward --input "${_freecad_coin_patch}"
+            RESULT_VARIABLE _freecad_coin_patch_rc
+        )
+        if (NOT _freecad_coin_patch_rc EQUAL 0)
+            message(FATAL_ERROR "Failed to apply bundled Coin SoPath fix")
+        endif ()
+        message(STATUS "Applied bundled Coin SoPath downcast fix")
+    else ()
+        message(STATUS "Bundled Coin SoPath downcast fix already present")
+    endif ()
+
     find_package(EXPAT QUIET)
     if (EXPAT_FOUND)
         if (DEFINED EXPAT_VERSION_STRING AND NOT EXPAT_VERSION_STRING STREQUAL "")

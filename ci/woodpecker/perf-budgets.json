@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "description": "Generous, non-flaky regression ceilings (seconds) for debug FreeCADCmd performance checks on loaded CI hosts.",
+  "budgets_sec": {
+    "startup_sec": 15.0,
+    "chain_recompute_sec": 15.0,
+    "part_primitives_recompute_sec": 25.0,
+    "save_reopen_roundtrip_sec": 20.0
+  }
+}

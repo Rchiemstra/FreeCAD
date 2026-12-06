@@ -31,7 +31,10 @@
 #include <QAbstractButton>
 #include <QMessageBox>
 
+#include <src/TimeScale.h>
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <stdexcept>
 #include <string>
@@ -65,7 +68,7 @@ void waitForExecutionLaneIdle(App::Document& document)
     if (!lane) {
         return;
     }
-    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
     while (std::chrono::steady_clock::now() < deadline) {
         QApplication::processEvents();
         if (lane->isIdle()) {
@@ -78,7 +81,7 @@ void waitForExecutionLaneIdle(App::Document& document)
 
 void waitForCompletedCommand(App::DocumentCommandHandle& commandHandle)
 {
-    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
     App::DocumentCommandSnapshot snapshot;
     while (std::chrono::steady_clock::now() < deadline) {
         QApplication::processEvents();
@@ -155,6 +158,22 @@ void submitAndWait(App::Document& document, App::DocumentCommand&& command)
 }
 
 }  // namespace
+
+void pumpGuiUntilWorkerFinished(const std::atomic<bool>& finished)
+{
+    const auto limit = tests::scaledTimeout(30s);
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    bool late = false;
+    while (!finished.load(std::memory_order_acquire)) {
+        if (!late && std::chrono::steady_clock::now() >= deadline) {
+            late = true;
+            ADD_FAILURE() << "owner-thread collaboration call did not finish within "
+                          << limit.count() << " ms";
+        }
+        QApplication::processEvents();
+        std::this_thread::sleep_for(1ms);
+    }
+}
 
 class AutoSaverRecoveryTestAccess
 {

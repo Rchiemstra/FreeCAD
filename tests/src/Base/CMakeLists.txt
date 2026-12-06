@@ -12,6 +12,7 @@ add_executable(Base_tests_run
         DualQuaternion.cpp
         Exception.cpp
         FileLock.cpp
+        Factory.cpp
         FileInfo.cpp
         InputSource.cpp
         Interpreter.cpp
