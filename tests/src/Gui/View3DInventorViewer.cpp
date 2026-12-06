@@ -6,8 +6,28 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <string>
+
+#include <QApplication>
+#include <QEvent>
+#include <QScopeGuard>
+
+#include <Inventor/SbRotation.h>
+#include <Inventor/SbVec3f.h>
+#include <Inventor/nodes/SoOrthographicCamera.h>
+#include <Inventor/nodes/SoPerspectiveCamera.h>
+#include <App/Application.h>
+#include <App/Document.h>
+#include <Gui/Action.h>
+#include <Gui/Application.h>
+#include <Gui/Command.h>
+#include <Gui/Document.h>
+#include <Gui/MainWindow.h>
+#include <Gui/View3DInventor.h>
+#include <Gui/View3DInventorViewer.h>
 
 #include <Gui/View3DInventorViewerInternal.h>
+#include <src/App/InitApplication.h>
 
 namespace
 {
@@ -176,3 +196,109 @@ TEST(DetachedNavigationRedraw, ignoresEventsThatAreNotDetachedCameraDrags)
 }
 
 }  // namespace
+
+namespace
+{
+
+class CameraCommandState: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+        }
+        if (!QApplication::instance()) {
+            static int argc = 1;
+            static char name[] = "CameraCommandState";
+            static char* argv[] = {name, nullptr};
+            new QApplication(argc, argv);
+        }
+        tests::initApplication();
+        if (!Gui::Application::Instance) {
+            Gui::Application::initApplication();
+            Gui::Application::initOpenInventor();
+            new Gui::Application(true);
+        }
+        if (!Gui::MainWindow::getInstance()) {
+            new Gui::MainWindow();
+        }
+    }
+
+    void SetUp() override
+    {
+        App::DocumentInitFlags flags;
+        flags.createView = false;
+        name = App::GetApplication().getUniqueDocumentName("CameraCommandState");
+        auto* document = App::GetApplication().newDocument(name.c_str(), "camera", flags);
+        auto* guiDocument = Gui::Application::Instance->getDocument(document);
+        ASSERT_NE(guiDocument, nullptr);
+        view = dynamic_cast<Gui::View3DInventor*>(
+            guiDocument->createView(Gui::View3DInventor::getClassTypeId()));
+        ASSERT_NE(view, nullptr);
+        Gui::getMainWindow()->setActiveWindow(view);
+        QApplication::processEvents();
+        ASSERT_EQ(Gui::getMainWindow()->activeWindow(), view);
+    }
+
+    void TearDown() override
+    {
+        EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QApplication::processEvents();
+    }
+
+    std::string name;
+    Gui::View3DInventor* view {nullptr};
+};
+
+}  // namespace
+
+TEST_F(CameraCommandState, refreshPreservesCameraAndExplicitTriggerStillChangesProjection)
+{
+    const auto perspective = SoPerspectiveCamera::getClassTypeId();
+    const auto orthographic = SoOrthographicCamera::getClassTypeId();
+    for (const bool usePerspective : {false, true}) {
+        const char* commandName = usePerspective ? "Std_PerspectiveCamera" : "Std_OrthographicCamera";
+        SCOPED_TRACE(commandName);
+        auto* command = Gui::Application::Instance->commandManager().getCommandByName(commandName);
+        ASSERT_NE(command, nullptr);
+        command->initAction();
+        auto* action = command->getAction();
+        ASSERT_NE(action, nullptr);
+        const auto type = usePerspective ? perspective : orthographic;
+        view->getViewer()->setCameraType(type);
+        // Force state synchronization while keeping the authored camera independent.
+        action->setBlockedChecked(false);
+        auto* camera = view->getViewer()->getCamera();
+        ASSERT_NE(camera, nullptr);
+        camera->position = SbVec3f(101.0F, 202.0F, 303.0F);
+        camera->orientation = SbRotation::identity();
+        camera->aspectRatio = 1.25F;
+        camera->viewportMapping = SoCamera::CROP_VIEWPORT_NO_FRAME;
+        camera->nearDistance = 1.0F;
+        camera->farDistance = 1000.0F;
+        camera->focalDistance = 32.0F;
+        if (usePerspective) {
+            static_cast<SoPerspectiveCamera*>(camera)->heightAngle = 0.5F;
+        }
+        else {
+            static_cast<SoOrthographicCamera*>(camera)->height = 42.0F;
+        }
+        const std::string before = view->getCamera();
+        int toggles = 0;
+        const auto connection = QObject::connect(action->action(), &QAction::toggled,
+                                                  [&] { ++toggles; });
+        const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+        command->testActive();
+        EXPECT_TRUE(action->isChecked());
+        EXPECT_EQ(view->getCamera(), before) << "refresh executed the projection command";
+        EXPECT_EQ(toggles, 0) << "refresh emitted an activation signal";
+
+        // The user-triggered path must still perform the projection change.
+        view->getViewer()->setCameraType(usePerspective ? orthographic : perspective);
+        action->setBlockedChecked(false);
+        action->action()->trigger();
+        EXPECT_EQ(view->getViewer()->getCamera()->getTypeId(), type);
+    }
+}

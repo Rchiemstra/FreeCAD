@@ -187,9 +187,9 @@ bool TopoShapeCache::isTouched(const TopoDS_Shape& tds) const
 
 TopoShapeCache::Ancestry& TopoShapeCache::getAncestry(TopAbs_ShapeEnum type)
 {
+    std::lock_guard lock(initializationMutex);
     auto& ancestry = shapeAncestryCache.at(type);
     if (!ancestry.owner) {
-        ancestry.owner = this;
         if (!shape.IsNull()) {
             if (type == TopAbs_SHAPE) {
                 for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
@@ -200,6 +200,7 @@ TopoShapeCache::Ancestry& TopoShapeCache::getAncestry(TopAbs_ShapeEnum type)
                 TopExp::MapShapes(shape, type, ancestry.shapes);
             }
         }
+        ancestry.owner = this;
     }
     return ancestry;
 }
@@ -242,11 +243,12 @@ TopoDS_Shape TopoShapeCache::findAncestor(
 
     auto& info = getAncestry(type);
 
+    std::lock_guard lock(initializationMutex);
     auto& ancestorInfo = info.ancestors.at(subShape.ShapeType());
     if (!ancestorInfo.initialized) {
-        ancestorInfo.initialized = true;
         // ancestorInfo.shapes is the output variable here, storing (and caching) the actual map
         TopExp::MapShapesAndAncestors(shape, subShape.ShapeType(), type, ancestorInfo.shapes);
+        ancestorInfo.initialized = true;
     }
     int index = parent.Location().IsIdentity()
         ? ancestorInfo.shapes.FindIndex(subShape)

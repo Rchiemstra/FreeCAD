@@ -1,0 +1,62 @@
+# What the Memcheck step runs: the native test programs and scenarios that start
+# FreeCAD.
+#
+# name, kind, tests, paths and reason, separated by tabs. A pull request runs a
+# row when one of its changed files matches one of the paths, where "*" also
+# matches "/". Every row runs weekly, for runs without a pull request, and when
+# the Valgrind scripts or a file that all programs share change
+# (GATE_PATHS and SHARED_PATHS in valgrind_scenarios.py).
+#
+# The paths of a native program are its own module, not the modules below it: the
+# sanitizer jobs run all programs before every merge (label full-ci) and nightly.
+# FreeCAD is 10 to 40 times slower under Memcheck, so a scenario is a small part
+# of a suite. The normal jobs run the complete suites on every pull request and
+# the valgrind-suites workflow runs them under Memcheck.
+#
+# The rows start in this order. The first three take 30 minutes to two hours
+# each, the others minutes, so the step does not wait for one of them at the end.
+#
+# kind native: gtest filter for a program of debug-test-binaries.txt
+# kind cmd: unittest names for FreeCADCmd
+# kind gui: unittest names for FreeCAD under Xvfb
+# kind mcp: pytest files below tools/mcp/freecad-mcp
+Part_tests_run	native	*	src/Mod/Part/App/* src/Mod/Part/Gui/* src/Mod/Part/PartGlobal.h src/Mod/Part/CMakeLists.txt tests/src/Mod/Part/*	shapes, topological naming and their view providers
+Sketcher_tests_run	native	*	src/Mod/Sketcher/App/* src/Mod/Sketcher/SketcherGlobal.h src/Mod/Sketcher/CMakeLists.txt tests/src/Mod/Sketcher/*	sketch objects, constraints and the solver
+App_tests_run	native	*	src/App/* src/Base/* src/Main/* tests/src/App/*	documents, recompute and collaboration
+# realCrashCapturesUsableFrames raises SIGSEGV on purpose so the crash reporter
+# can write .fcrash. Memcheck reports that access; it is not a product defect.
+Base_tests_run	native	-CrashReporterTests.realCrashCapturesUsableFrames	src/App/* src/Base/* tests/src/Base/*	units, geometry, files and threads
+Gui_tests_run	native	*	src/App/* src/Base/* src/Gui/* src/Main/* src/Mod/Part/Gui/* src/Mod/PartDesign/Gui/* tests/src/Gui/*	main window, views and presentation
+GuiShutdown_tests_run	native	*	src/Gui/* tests/src/Gui/*	end of the GUI
+ViewDropDocking_tests_run	native	*	src/Gui/OpenGLViewportResize* tests/src/Gui/*	drag and drop of views
+Zipios_tests_run	native	*	src/Base/* tests/src/zipios++/*	ZIP files
+Assembly_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	joints and the solver
+AssemblyGui_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	view providers
+AssemblyDragGui_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	dragging parts
+CAM_tests_run	native	*	src/Mod/CAM/* tests/src/Mod/CAM/*	toolpaths
+Material_tests_run	native	*	src/Mod/Material/* tests/src/Mod/Material/*	material models and libraries
+Measure_tests_run	native	*	src/Mod/Measure/* tests/src/Mod/Measure/*	measurements
+Mesh_tests_run	native	*	src/Mod/Mesh/* tests/src/Mod/Mesh/*	mesh kernel and import
+MeshPart_tests_run	native	*	src/Mod/MeshPart/* tests/src/Mod/MeshPart/*	meshes from shapes
+PartDesign_tests_run	native	*	src/Mod/PartDesign/* tests/src/Mod/PartDesign/*	bodies and features
+Points_tests_run	native	*	src/Mod/Points/* tests/src/Mod/Points/*	point clouds
+Spreadsheet_tests_run	native	*	src/Mod/Spreadsheet/* tests/src/Mod/Spreadsheet/*	cells and expressions
+Start_tests_run	native	*	src/Mod/Start/* tests/src/Mod/Start/*	recent files and thumbnails
+TechDraw_tests_run	native	*	src/Mod/TechDraw/* tests/src/Mod/TechDraw/*	drawing geometry
+smoke-cmd	cmd	FreeCADSmoke	*	FreeCADCmd: model, undo, save, reopen and STEP exchange
+smoke-gui	gui	FreeCADSmoke	*	the same work in FreeCAD with a 3D view
+document	cmd	Document.DocumentSaveRestoreCases Document.DocumentRecomputeCases Document.UndoRedoCases	src/App/* src/Base/* src/Main/* src/Mod/Test/Document.py	document storage, recompute and undo
+gui-tree	gui	TestTreeSelection TestSelectionVisual TestMDIView TestQuarterViewGui	src/Gui/* src/Main/* src/Mod/Test/*Gui* src/Mod/Test/TestTreeSelection.py src/Mod/Test/TestSelectionVisual.py src/Mod/Test/TestMDIView.py	tree view, selection and 3D views
+gui-link	gui	TestViewProviderLink	src/Gui/ViewProviderLink* src/Gui/ViewProviderDocumentObject* src/App/Link* src/Mod/Test/TestViewProviderLink.py	link view providers
+part	gui	TestPartGui	src/Mod/Part/*	Part commands and view providers
+partdesign	cmd	PartDesignTests.TestPad	src/Mod/PartDesign/*	PartDesign features
+sketcher	gui	SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_untouched_reset_edit SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_changed_close_button SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_cancel_restores_backup SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_geometry_recompute_request_during_edit_survives SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_solver_callback_persistent_edit SketcherTests.TestSketchEditCleanGui.TestSketchEditCleanGui.test_cross_document_body_tempovis	src/Mod/Sketcher/*	sketch edit mode
+assembly	gui	AssemblyTests.TestCommandInsertLink AssemblyTests.TestOverlayIconsAndOrigin	src/Mod/Assembly/*	assembly commands and overlays
+import	gui	TestImportGui.ExportImportTest TestStepPmiGui.StepPmiGuiTest.test_import_dialog_saves_and_restores_option TestStepPmiGui.StepPmiGuiTest.test_export_dialog_option_and_roundtrip TestStepPmiGui.StepPmiGuiTest.test_user_attribute_native_unit_editors	src/Mod/Import/*	STEP exchange with colours, dialogs and user attributes
+spreadsheet	gui	TestSpreadsheetWindowGui	src/Mod/Spreadsheet/*	spreadsheet window
+techdraw	cmd	TestTechDrawApp	src/Mod/TechDraw/*	drawing pages and views
+material	gui	TestMaterialsGui	src/Mod/Material/*	material editor
+mesh	cmd	MeshTestsApp.MeshTopoTestCases MeshTestsApp.MeshGeoTestCases MeshTestsApp.LoadMeshInThreadsCases	src/Mod/Mesh/* src/Mod/MeshPart/*	mesh topology and parallel loading
+cam	cmd	CAMTests.TestPathCore CAMTests.TestPathGeom	src/Mod/CAM/*	toolpath commands and geometry
+fem	cmd	femtest.app.test_object femtest.app.test_mesh	src/Mod/Fem/*	FEM objects and meshes
+mcp	mcp	tests/native/test_native_create_document.py tests/native/test_native_recompute_document.py tests/native/test_native_undo.py tests/native/test_native_export_step.py	tools/mcp/* ci/woodpecker/freecad-mcp-* src/App/DocumentCollaboration* src/App/DocumentRecompute* src/App/DocumentPyImp.cpp src/App/GeometryProcess* src/App/GenericIsolatedRecompute*	MCP commands against a native document

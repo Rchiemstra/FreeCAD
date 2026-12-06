@@ -8,10 +8,16 @@
 #include <gp_Quaternion.hxx>
 #include <TopoDS_TVertex.hxx>
 #include <BRep_TVertex.hxx>
+#include <BRep_Builder.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <TopoDS_Edge.hxx>
+
+#include <array>
+#include <barrier>
+#include <thread>
+#include <vector>
 
 // NOLINTBEGIN(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
 
@@ -287,6 +293,72 @@ TEST_F(TopoShapeCacheTest, FindAncestor)
 
     // Assert
     EXPECT_FALSE(ancestorResultCompound.IsNull());
+}
+
+TEST(TopoShapeCacheConcurrencyTest, SubshapeMapInitializationReturnsCompleteMaps)
+{
+    BRep_Builder builder;
+    TopoDS_Compound compound;
+    builder.MakeCompound(compound);
+    constexpr int boxCount = 128;
+    for (int i = 0; i < boxCount; ++i) {
+        builder.Add(compound, BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape());
+    }
+
+    constexpr int workers = 4;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        Part::TopoShapeCache cache(compound);
+        std::barrier start(workers);
+        std::array<int, workers> counts {};
+        std::vector<std::jthread> threads;
+        for (int worker = 0; worker < workers; ++worker) {
+            threads.emplace_back([&, worker] {
+                start.arrive_and_wait();
+                counts[worker] = cache.countShape(TopAbs_EDGE);
+            });
+        }
+        threads.clear();  // Join before inspecting results or destroying the cache.
+        for (const int count : counts) {
+            EXPECT_EQ(count, boxCount * 12);
+        }
+    }
+}
+
+TEST(TopoShapeCacheConcurrencyTest, AncestorMapInitializationFindsEveryAncestor)
+{
+    BRep_Builder builder;
+    TopoDS_Compound compound;
+    builder.MakeCompound(compound);
+    TopoDS_Shape edge;
+    for (int i = 0; i < 128; ++i) {
+        const auto box = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+        builder.Add(compound, box);
+        edge = TopExp_Explorer(box, TopAbs_EDGE).Current();
+    }
+
+    constexpr int workers = 4;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        Part::TopoShapeCache cache(compound);
+        // Isolate initialization of the edge-to-face map from the face map.
+        cache.getAncestry(TopAbs_FACE);
+        std::barrier start(workers);
+        std::array<std::vector<TopoDS_Shape>, workers> ancestors;
+        std::vector<std::jthread> threads;
+        for (int worker = 0; worker < workers; ++worker) {
+            threads.emplace_back([&, worker] {
+                start.arrive_and_wait();
+                cache.findAncestor(compound, edge, TopAbs_FACE, &ancestors[worker]);
+            });
+        }
+        threads.clear();
+        for (const auto& faces : ancestors) {
+            ASSERT_EQ(faces.size(), 2);
+            for (const auto& face : faces) {
+                EXPECT_EQ(face.ShapeType(), TopAbs_FACE);
+                EXPECT_GT(Part::TopoShapeCache(face).findShape(face, edge), 0);
+            }
+        }
+    }
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

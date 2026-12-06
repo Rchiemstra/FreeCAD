@@ -36,6 +36,7 @@
 #include <App/Expression.h>
 #include <App/ObjectIdentifier.h>
 #include <App/PropertyLinks.h>
+#include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
 #include <App/VarSet.h>
 
@@ -88,6 +89,348 @@ TEST_F(PropertyFloatTest, testWriteRead)
     App::PropertyFloat prop2;
     prop2.Restore(reader);
     EXPECT_DOUBLE_EQ(prop2.getValue(), value);
+}
+
+TEST(PropertyPythonObject, RestoreReleasesAllocatedInstance)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+    constexpr auto moduleName = "_freecad_test_issue816";
+    PyObject* module = PyImport_AddModule(moduleName);
+    ASSERT_NE(module, nullptr);
+    struct ModuleCleanup
+    {
+        const char* name;
+        ~ModuleCleanup()
+        {
+            PyDict_DelItemString(PyImport_GetModuleDict(), name);
+        }
+    } cleanup {moduleName};
+    PyObject* dict = PyModule_GetDict(module);
+    PyObject* result = PyRun_String(
+        "destroyed = 0\n"
+        "class Probe:\n"
+        "    def loads(self, state):\n"
+        "        self.answer = state['answer']\n"
+        "    def __del__(self):\n"
+        "        global destroyed\n"
+        "        destroyed += 1\n",
+        Py_file_input,
+        dict,
+        dict
+    );
+    ASSERT_NE(result, nullptr);
+    Py_DECREF(result);
+    App::PropertyPythonObject prop;
+    auto restore = [&prop](const char* value) {
+        std::stringstream data;
+        data << "<Property><Python module='_freecad_test_issue816' class='Probe' value='" << value
+             << "'/></Property>";
+        Base::XMLReader reader("Document.xml", data);
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    };
+    restore("");
+    EXPECT_TRUE(prop.getValue().isNone());
+    EXPECT_EQ(PyLong_AsLong(PyDict_GetItemString(dict, "destroyed")), 1);
+    restore("{&quot;answer&quot;:42}");
+    {
+        Py::Object value = prop.getValue();
+        EXPECT_EQ(PyObject_IsInstance(value.ptr(), PyDict_GetItemString(dict, "Probe")), 1);
+        PyObject* answer = PyObject_GetAttrString(value.ptr(), "answer");
+        ASSERT_NE(answer, nullptr);
+        EXPECT_EQ(PyLong_AsLong(answer), 42);
+        Py_DECREF(answer);
+    }
+    prop.setValue(Py::None());
+    EXPECT_EQ(PyLong_AsLong(PyDict_GetItemString(dict, "destroyed")), 2);
+}
+
+namespace
+{
+// PyType_GenericAlloc mallocs the instance before that instance increfs its
+// type, so the class refcount there is the references that still exist: the
+// one this test holds plus the one getAttr handed to Restore. The slot list
+// makes that malloc large; its size is measured, not assumed.
+//
+// The object allocator is process-wide. Counters are thread-local, and the
+// probe records the first matching allocation on this thread, then disarms.
+// loads() allocates another DynamicProbe of the same size after that, and a
+// later hit must not replace the sample or fail the one-allocation check.
+// The saved allocator stays process-wide so other threads still forward to it.
+thread_local PyObject* gHeldClass = nullptr;
+thread_local Py_ssize_t gRefAtHandoff = 0;
+thread_local Py_ssize_t gRefAtAlloc = -1;
+thread_local int gAllocHits = 0;
+thread_local int gArmed = 0;
+thread_local int gCalibrating = 0;
+thread_local int gCalibHits = 0;
+thread_local size_t gBasicSize = 0;
+thread_local size_t gInstanceAllocSize = 0;
+PyMemAllocatorEx gPreviousAllocator {};
+
+void* watchInstanceMalloc(void* ctx, size_t size)
+{
+    if (gCalibrating && size >= gBasicSize) {
+        ++gCalibHits;
+        gInstanceAllocSize = size;
+    }
+    else if (gArmed && gInstanceAllocSize != 0 && size == gInstanceAllocSize) {
+        gRefAtAlloc = Py_REFCNT(gHeldClass);
+        gAllocHits = 1;
+        gArmed = 0;
+    }
+    return gPreviousAllocator.malloc(ctx, size);
+}
+
+// Returns a new reference to the held class and records its refcount, which
+// includes the reference Restore is about to own.
+PyObject* holdAndReturnClass(PyObject* /*self*/, PyObject* /*args*/)
+{
+    if (!gHeldClass) {
+        PyErr_SetString(PyExc_RuntimeError, "DynamicProbe is not held");
+        return nullptr;
+    }
+    Py_INCREF(gHeldClass);
+    gRefAtHandoff = Py_REFCNT(gHeldClass);
+    gRefAtAlloc = -1;
+    gAllocHits = 0;
+    gArmed = 1;
+    return gHeldClass;
+}
+
+PyMethodDef gHoldClassMethod[] = {
+    {"hold_and_return_class", holdAndReturnClass, METH_NOARGS, nullptr},
+    {nullptr, nullptr, 0, nullptr},
+};
+}  // namespace
+
+TEST(PropertyPythonObject, RestoreKeepsClassAttributeAlive)
+{
+    gHeldClass = nullptr;
+    gRefAtHandoff = 0;
+    gRefAtAlloc = -1;
+    gAllocHits = 0;
+    gArmed = 0;
+    gCalibrating = 0;
+    gCalibHits = 0;
+    gBasicSize = 0;
+    gInstanceAllocSize = 0;
+
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+    constexpr auto moduleName = "_freecad_test_issue824";
+    PyObject* module = PyImport_AddModule(moduleName);
+    ASSERT_NE(module, nullptr);
+    struct ModuleCleanup
+    {
+        const char* name;
+        ~ModuleCleanup()
+        {
+            PyDict_DelItemString(PyImport_GetModuleDict(), name);
+            PyErr_Clear();
+        }
+    } cleanup {moduleName};
+    struct HeldClassGuard
+    {
+        ~HeldClassGuard()
+        {
+            Py_XDECREF(gHeldClass);
+            gHeldClass = nullptr;
+        }
+    } heldGuard;
+    struct GcStateGuard
+    {
+        PyObject* gc = nullptr;
+        int incoming = 0;
+        explicit GcStateGuard(PyObject* module)
+            : gc(module)
+        {
+            if (gc) {
+                incoming = isEnabled();
+            }
+        }
+        ~GcStateGuard()
+        {
+            if (gc) {
+                setEnabled(incoming);
+                Py_DECREF(gc);
+            }
+        }
+        int isEnabled() const
+        {
+            PyObject* value = PyObject_CallMethod(gc, "isenabled", nullptr);
+            const int enabled = value != nullptr && PyObject_IsTrue(value) == 1;
+            Py_XDECREF(value);
+            PyErr_Clear();
+            return enabled;
+        }
+        void setEnabled(int enabled) const
+        {
+            PyObject* value = PyObject_CallMethod(gc, enabled ? "enable" : "disable", nullptr);
+            Py_XDECREF(value);
+            PyErr_Clear();
+        }
+    } gcGuard(PyImport_ImportModule("gc"));
+    ASSERT_NE(gcGuard.gc, nullptr);
+
+    ASSERT_EQ(PyModule_AddFunctions(module, gHoldClassMethod), 0);
+    PyObject* dict = PyModule_GetDict(module);
+    PyObject* result = PyRun_String(
+        "pad = tuple(f'p{i}' for i in range(400))\n"
+        "class DynamicProbe:\n"
+        "    __slots__ = pad + ('answer',)\n"
+        "    def loads(self, state):\n"
+        "        self.answer = state['answer']\n"
+        "        type(self)()  # same-sized instance after Restore's allocation\n"
+        "def __getattr__(name):\n"
+        "    if name != 'DynamicProbe':\n"
+        "        raise AttributeError(name)\n"
+        "    return hold_and_return_class()\n",
+        Py_file_input,
+        dict,
+        dict
+    );
+    if (!result) {
+        PyErr_Print();
+    }
+    ASSERT_NE(result, nullptr);
+    Py_DECREF(result);
+
+    PyObject* cls = PyDict_GetItemString(dict, "DynamicProbe");
+    ASSERT_NE(cls, nullptr);
+    Py_INCREF(cls);
+    gHeldClass = cls;
+    ASSERT_EQ(PyDict_DelItemString(dict, "DynamicProbe"), 0);
+    // One owned reference must move the count. An immortal class would not, and
+    // the allocation check below would then pass even if Restore dropped its ref.
+    const Py_ssize_t owned = Py_REFCNT(gHeldClass);
+    Py_INCREF(gHeldClass);
+    ASSERT_EQ(Py_REFCNT(gHeldClass), owned + 1);
+    Py_DECREF(gHeldClass);
+    ASSERT_EQ(Py_REFCNT(gHeldClass), owned);
+
+    gBasicSize = static_cast<size_t>(reinterpret_cast<PyTypeObject*>(gHeldClass)->tp_basicsize);
+    ASSERT_GT(gBasicSize, static_cast<size_t>(2000));
+    struct AllocatorGuard
+    {
+        bool installed = false;
+        AllocatorGuard()
+        {
+            PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &gPreviousAllocator);
+            PyMemAllocatorEx hooked = gPreviousAllocator;
+            hooked.malloc = watchInstanceMalloc;
+            PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &hooked);
+            installed = true;
+        }
+        ~AllocatorGuard()
+        {
+            if (installed) {
+                gArmed = 0;
+                gCalibrating = 0;
+                PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &gPreviousAllocator);
+                installed = false;
+            }
+        }
+    } allocatorGuard;
+
+    gCalibrating = 1;
+    gCalibHits = 0;
+    gInstanceAllocSize = 0;
+    PyObject* sample = PyType_GenericAlloc(reinterpret_cast<PyTypeObject*>(gHeldClass), 0);
+    gCalibrating = 0;
+    ASSERT_NE(sample, nullptr);
+    ASSERT_EQ(gCalibHits, 1) << "allocation size " << gInstanceAllocSize;
+    Py_DECREF(sample);
+    ASSERT_EQ(Py_REFCNT(gHeldClass), owned);
+
+    App::PropertyPythonObject prop;
+    for (int enabled : {0, 1}) {
+        gcGuard.setEnabled(enabled);
+        ASSERT_EQ(gcGuard.isEnabled(), enabled);
+        {
+            std::stringstream data;
+            data << "<Property><Python module='_freecad_test_issue824' class='DynamicProbe' "
+                    "value='{&quot;answer&quot;:7}'/></Property>";
+            Base::XMLReader reader("Document.xml", data);
+            struct Disarm
+            {
+                ~Disarm()
+                {
+                    gArmed = 0;
+                }
+            } disarm;
+            Base::PyGILStateRelease release;
+            prop.Restore(reader);
+        }
+        EXPECT_EQ(gAllocHits, 1) << "allocation size " << gInstanceAllocSize;
+        EXPECT_EQ(gRefAtAlloc, gRefAtHandoff);
+        EXPECT_EQ(gcGuard.isEnabled(), enabled);
+        {
+            Py::Object value = prop.getValue();
+            EXPECT_FALSE(value.isNone());
+            PyObject* answer = PyObject_GetAttrString(value.ptr(), "answer");
+            if (!answer) {
+                PyErr_Print();
+            }
+            ASSERT_NE(answer, nullptr);
+            EXPECT_EQ(PyLong_AsLong(answer), 7);
+            Py_DECREF(answer);
+        }
+    }
+    prop.setValue(Py::None());
+    // Cleanup must put back a disabled collector. The old probe called gc.enable()
+    // unconditionally, so a caller that entered with GC off left with it on.
+    gcGuard.setEnabled(0);
+    {
+        GcStateGuard nested(PyImport_ImportModule("gc"));
+        ASSERT_NE(nested.gc, nullptr);
+        ASSERT_EQ(nested.incoming, 0);
+    }
+    EXPECT_EQ(gcGuard.isEnabled(), 0);
+    gcGuard.setEnabled(gcGuard.incoming);
+}
+
+TEST(PropertyPythonObject, RestoreTrailingBackslashUnencoded)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+    std::stringstream data;
+    data << R"(<Property><Python json='yes' value='{&quot;answer&quot;:\n42}\'/></Property>)";
+    Base::XMLReader reader("Document.xml", data);
+    App::PropertyPythonObject prop;
+    {
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    }
+    Py::Object value = prop.getValue();
+    ASSERT_TRUE(value.isDict());
+    PyObject* answer = PyDict_GetItemString(value.ptr(), "answer");
+    ASSERT_NE(answer, nullptr);
+    EXPECT_EQ(PyLong_AsLong(answer), 42);
+}
+
+TEST(PropertyPythonObject, RestoreUnencodedKeepsOnlyNewlineEscapes)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+    std::stringstream data;
+    data << R"(<Property><Python json='yes' value='{&quot;answer&quot;:\n4\t2}'/></Property>)";
+    Base::XMLReader reader("Document.xml", data);
+    App::PropertyPythonObject prop;
+    {
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    }
+    Py::Object value = prop.getValue();
+    ASSERT_TRUE(value.isDict());
+    PyObject* answer = PyDict_GetItemString(value.ptr(), "answer");
+    ASSERT_NE(answer, nullptr);
+    EXPECT_EQ(PyLong_AsLong(answer), 42);
 }
 
 App::Document* RenameProperty::doc {nullptr};

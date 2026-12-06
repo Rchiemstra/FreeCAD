@@ -16,6 +16,8 @@
 #include <Gui/ProgressBar.h>
 #include <src/App/InitApplication.h>
 
+#include "MainThreadHooks.h"
+
 #include <QApplication>
 #include <QTimer>
 #include <QtTest/QTest>
@@ -87,15 +89,14 @@ protected:
     void SetUp() override
     {
         guiTestMainThread = std::this_thread::get_id();
-        App::MainThreadSignalConfig::setHooks(
-            &updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
+        hooks.emplace(&updateGuiTestIsMainThread, &updateGuiTestInvokeOnMain);
         Base::Console().attachObserver(&errors);
     }
 
     void TearDown() override
     {
         Base::Console().detachObserver(&errors);
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        hooks.reset();
     }
 
     std::string callUpdateGui()
@@ -128,6 +129,7 @@ protected:
     }
 
     ErrorLogCapture errors;
+    std::optional<tests::ScopedMainThreadHooks> hooks;
 };
 
 }  // namespace

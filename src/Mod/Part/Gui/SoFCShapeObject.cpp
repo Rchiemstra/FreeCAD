@@ -48,6 +48,23 @@ SoFCShape::SoFCShape()
     , nodeset(new SoBrepPointSet)
 {
     SO_NODE_CONSTRUCTOR(SoFCShape);
+
+    // Derived nodes put only the parts they draw into the scene, so a part that is
+    // nobody's child must be kept and freed here.
+    coords->ref();
+    norm->ref();
+    faceset->ref();
+    lineset->ref();
+    nodeset->ref();
+}
+
+SoFCShape::~SoFCShape()
+{
+    coords->unref();
+    norm->unref();
+    faceset->unref();
+    lineset->unref();
+    nodeset->unref();
 }
 
 void SoFCShape::initClass()

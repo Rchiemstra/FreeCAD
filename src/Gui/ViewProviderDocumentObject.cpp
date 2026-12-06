@@ -622,8 +622,9 @@ void ViewProviderDocumentObject::update(const App::Property* prop)
 {
     // bypass view provider update to always allow changing visibility from
     // document object
-    if (prop == &getObject()->Visibility) {
-        if (!isRestoring() && Visibility.getValue() != getObject()->Visibility.getValue()) {
+    const App::DocumentObject* object = getObject();
+    if (object && prop == &object->Visibility) {
+        if (!isRestoring() && Visibility.getValue() != object->Visibility.getValue()) {
             // App Visibility is already the undo record. User1 marks this mirror
             // so onBeforeChange does not record a second ViewObject.Visibility.
             Base::ObjectStatusLocker<App::Property::Status, App::Property> guard(

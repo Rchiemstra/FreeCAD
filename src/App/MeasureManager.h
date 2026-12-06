@@ -28,6 +28,7 @@
 #include <vector>
 #include <tuple>
 #include <functional>
+#include <memory>
 #include <string>
 #include <Python.h>
 #include <App/DocumentObject.h>
@@ -108,6 +109,7 @@ public:
     static MeasureHandler getMeasureHandler(const char* module);
     static MeasureHandler getMeasureHandler(const App::MeasureSelectionItem& selectionItem);
     static MeasureElementType getMeasureElementType(const App::MeasureSelectionItem& selectionItem);
+    /// Takes ownership of \p measureType.
     static void addMeasureType(MeasureType* measureType);
     static void addMeasureType(std::string id,
                                std::string label,
@@ -127,7 +129,7 @@ public:
 
 private:
     static std::vector<MeasureHandler> _mMeasureHandlers;
-    static std::vector<MeasureType*> _mMeasureTypes;
+    static std::vector<std::unique_ptr<MeasureType>> _mMeasureTypes;
 };
 
 

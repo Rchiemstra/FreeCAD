@@ -30,7 +30,6 @@
 #include <boost/scope_exit.hpp>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -2182,7 +2181,6 @@ App::CollaborativeOperationPreparation prepareGenericRecompute(
     request.coalescingKey = document.collaborationObjectIdentity(*target);
     request.inputDigest = sectionDigest(input.sections);
     request.coalescing = App::GeometryJobCoalescing::LatestWins;
-    request.deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
 
     auto publicationEffectsTemplate = effects;
     auto operationExpectedOutputs = expectedOutputs;

@@ -1,0 +1,32 @@
+[
+  {
+    "id": "DISABLED_realCrashCapturesUsableFrames",
+    "reason": "The death-test child raises SIGSEGV. ASan intercepts that signal before the .fcrash handler, so the test cannot observe a usable crash report under the sanitizer build. It stays disabled in the default name and is only compiled in for an explicit non-ASan capture run.",
+    "tracking": "tests/src/Base/CrashReporter_tests.cpp FC_REAL_CAPTURE_TEST"
+  },
+  {
+    "id": "DISABLED_DeliberateSegfaultRoundTrip",
+    "reason": "Deliberate segfault round-trip aborts the gtest process. It is not a skipped assertion; it is an opt-in crash fixture.",
+    "tracking": "tests/src/Base/CrashReporter_tests.cpp"
+  },
+  {
+    "id": "DISABLED_expressionsParseAsPyObjectWrapper",
+    "reason": "Parser result is not yet a stable PyObject wrapper. Enabling it would fail the suite for a known incomplete binding, not for a regression of covered behavior.",
+    "tracking": "tests/src/App/ExpressionParser.cpp"
+  },
+  {
+    "id": "DISABLED_DocumentObserverTest",
+    "reason": "The whole fixture is disabled because sub-object normalization still disagrees with the live observer. The four cases below are the disabled body.",
+    "tracking": "tests/src/App/DocumentObserver.cpp"
+  },
+  {
+    "id": "DISABLED_TimestampWithInvalidFormatStringThrows",
+    "reason": "Backup timestamp formatting throws only for some libc implementations. The case is disabled until the expected exception is portable.",
+    "tracking": "tests/src/App/BackupPolicy.cpp"
+  },
+  {
+    "id": "DISABLED_TimestampWithAbsurdlyLongFormatStringThrows",
+    "reason": "Same portability limit as the invalid-format case: the throw is not stable across libcs.",
+    "tracking": "tests/src/App/BackupPolicy.cpp"
+  }
+]

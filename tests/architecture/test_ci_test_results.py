@@ -155,12 +155,23 @@ class ResultCheckerTests(unittest.TestCase):
                 self.check("xml", self.xml(content), message="invalid")
 
     def test_only_skipped_or_disabled_is_not_execution(self):
-        for case in ('<testcase><skipped/></testcase>',
-                     '<testcase status="notrun"/>',
-                     '<testcase status="run" result="skipped"/>'):
-            with self.subTest(case=case):
-                self.check("xml", self.xml(f'<testsuite tests="1">{case}</testsuite>'),
-                           message="zero executed")
+        self.check("xml", self.xml(
+            '<testsuite tests="1"><testcase name="bare"><skipped/></testcase></testsuite>'),
+                   message="unexplained")
+        self.check("xml", self.xml(
+            '<testsuite tests="1"><testcase status="notrun"/></testsuite>'),
+                   message="zero executed")
+        self.check("xml", self.xml(
+            '<testsuite tests="1"><testcase name="plain" result="skipped"/></testsuite>'),
+                   message="unexplained")
+
+    def test_explained_skip_does_not_hide_the_executed_tests(self):
+        self.check("xml", self.xml(
+            '<testsuite tests="2">'
+            '<testcase status="run" result="completed"/>'
+            '<testcase name="windowsOnly"><skipped message="file locking is a no-op on this platform"/></testcase>'
+            '</testsuite>'),
+                   success=True, message="executed=1")
 
     def test_green_xml(self):
         self.check("xml", self.xml(
@@ -193,6 +204,19 @@ class ResultCheckerTests(unittest.TestCase):
     def test_passed_then_crash_fails(self):
         self.process(message="process exit -11")
 
+    def test_one_coin_error_fails_despite_green_xml_or_quarantine(self):
+        for rc in (0, -11):
+            with self.subTest(rc=rc):
+                self.process(rc=rc, entries=[self.quarantine_entry()],
+                             log="[  PASSED  ] 1 test.\nCoin error: bad child\n",
+                             message="Coin error is never allowed")
+
+    def test_integration_green_summary_cannot_allow_one_coin_error(self):
+        log = self.directory / "integration.log"
+        log.write_text("Coin read error: corrupt scene\nRan 1 test in 0.1s\n\nOK\n")
+        self.check("integration", "--exit-code", "0", log,
+                   message="Coin error is never allowed")
+
     def test_quarantined_exact_case_passes(self):
         self.process(entries=[self.quarantine_entry()], success=True, message="QUARANTINE")
 
@@ -213,6 +237,20 @@ class ResultCheckerTests(unittest.TestCase):
         for log in ("", "[  PASSED  ] 2 tests.\n", "[  PASSED  ] 1 test.\n[  FAILED  ] late\n"):
             with self.subTest(log=log):
                 self.process(entries=[self.quarantine_entry()], log=log)
+
+    def test_failure_xml_keeps_the_assertion_text(self):
+        result = self.process(
+            rc=1,
+            content=(
+                '<testsuite tests="1" failures="1"><testcase classname="AssemblyObjectTest" '
+                'name="unsolvedStatusRefreshIsObservational">'
+                '<failure message="Unknown C++ exception thrown in the test body."/>'
+                '</testcase></testsuite>'
+            ),
+            log="[  FAILED  ] AssemblyObjectTest.unsolvedStatusRefreshIsObservational\n",
+            message="Unknown C++ exception",
+        )
+        self.assertIn("unsolvedStatusRefreshIsObservational", result.stderr)
 
     def test_successful_process_still_requires_results(self):
         self.process(rc=0, success=True)
@@ -288,6 +326,31 @@ class ResultCheckerTests(unittest.TestCase):
         self.summary("test_x ... ok\nRan 3 tests in 0.125s\n\n"
                      "OK (skipped=1)\nFreeCAD shutdown\n", success=True,
                      message="executed=2 skipped=1 duration=0.125s")
+
+
+class DisabledTestManifestTests(unittest.TestCase):
+    def load(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_test_results", CHECKER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_repository_disabled_tests_are_explained(self):
+        self.load().check_disabled_manifest(
+            ROOT / "tests", ROOT / "ci/woodpecker/disabled-tests.json"
+        )
+
+    def test_unlisted_disabled_test_fails(self):
+        module = self.load()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "New.cpp").write_text("TEST_F(Foo, DISABLED_NotExplained) {}\n", encoding="utf-8")
+            manifest = root / "manifest.json"
+            manifest.write_text("[]", encoding="utf-8")
+            with self.assertRaises(ValueError) as caught:
+                module.check_disabled_manifest(root, manifest)
+            self.assertIn("DISABLED_NotExplained", str(caught.exception))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,8 @@ using namespace App;
 namespace
 {
 
+// For a request that sets no deadline, counted from its submission and stretched by
+// geometryWorkerTimeScale().
 constexpr auto DefaultDeadline = std::chrono::minutes(5);
 constexpr std::size_t MaxOperationTypeLength = 128;
 constexpr std::size_t MaxCoalescingKeyLength = 256;
@@ -134,7 +136,7 @@ public:
         validateRequest(request);
         const auto now = std::chrono::steady_clock::now();
         if (request.deadline == std::chrono::steady_clock::time_point {}) {
-            request.deadline = now + DefaultDeadline;
+            request.deadline = now + DefaultDeadline * Internal::geometryWorkerTimeScale();
         }
 
         std::lock_guard lock(mutex);
