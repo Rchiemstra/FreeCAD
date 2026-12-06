@@ -260,39 +260,50 @@ void closeDocumentAllowingLaneWait(const char* docName)
 class GuiCloseDispatcher
 {
 public:
-    GuiCloseDispatcher()
+    explicit GuiCloseDispatcher(bool serviceWaits = false)
+        : _state(std::make_shared<State>())
+        , _serviceWaits(serviceWaits)
     {
-        Active = this;
+        {
+            std::lock_guard lock(ActiveMutex);
+            Active = _state;
+        }
         App::MainThreadSignalConfig::setHooks(&isMain, &invoke);
+        if (_serviceWaits) {
+            App::MainThreadSignalConfig::setServiceHook(&service);
+        }
     }
 
     ~GuiCloseDispatcher()
     {
+        if (_serviceWaits) {
+            App::MainThreadSignalConfig::setServiceHook(nullptr);
+        }
         App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
-        Active = nullptr;
+        {
+            std::lock_guard lock(ActiveMutex);
+            if (Active == _state) {
+                Active.reset();
+            }
+        }
+        std::deque<std::shared_ptr<Task>> pending;
+        {
+            std::lock_guard lock(_state->mutex);
+            _state->stopped = true;
+            pending.swap(_state->tasks);
+        }
+        _state->changed.notify_all();
+        for (const auto& task : pending) {
+            task->finish();
+        }
     }
+
+    GuiCloseDispatcher(const GuiCloseDispatcher&) = delete;
+    GuiCloseDispatcher& operator=(const GuiCloseDispatcher&) = delete;
 
     bool runOne(const std::chrono::milliseconds timeout)
     {
-        std::shared_ptr<Task> task;
-        {
-            std::unique_lock lock(_mutex);
-            if (!_changed.wait_for(lock, timeout, [&] { return !_tasks.empty(); })) {
-                return false;
-            }
-            task = std::move(_tasks.front());
-            _tasks.pop_front();
-        }
-        {
-            App::MainThreadSignalConfig::BlockingInvokeScope scope;
-            task->callback();
-        }
-        {
-            std::lock_guard lock(task->mutex);
-            task->done = true;
-        }
-        task->changed.notify_all();
-        return true;
+        return runOne(_state, timeout);
     }
 
 private:
@@ -302,26 +313,57 @@ private:
         std::mutex mutex;
         std::condition_variable changed;
         bool done {false};
+        bool blocking {false};
+
+        void finish()
+        {
+            {
+                std::lock_guard lock(mutex);
+                done = true;
+            }
+            changed.notify_all();
+        }
     };
+
+    struct State
+    {
+        const std::thread::id main {std::this_thread::get_id()};
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<std::shared_ptr<Task>> tasks;
+        bool stopped {false};
+    };
+
+    static std::shared_ptr<State> activeState()
+    {
+        std::lock_guard lock(ActiveMutex);
+        return Active;
+    }
 
     static bool isMain()
     {
-        return Active && std::this_thread::get_id() == Active->_main;
+        const auto state = activeState();
+        return state && std::this_thread::get_id() == state->main;
     }
 
     static void invoke(std::function<void()>&& callback, const bool blocking)
     {
-        if (!Active || isMain()) {
+        const auto state = activeState();
+        if (!state || std::this_thread::get_id() == state->main) {
             callback();
             return;
         }
         auto task = std::make_shared<Task>();
         task->callback = std::move(callback);
+        task->blocking = blocking;
         {
-            std::lock_guard lock(Active->_mutex);
-            Active->_tasks.push_back(task);
+            std::lock_guard lock(state->mutex);
+            if (state->stopped) {
+                return;
+            }
+            state->tasks.push_back(task);
         }
-        Active->_changed.notify_one();
+        state->changed.notify_one();
         if (!blocking) {
             return;
         }
@@ -329,11 +371,46 @@ private:
         task->changed.wait(lock, [&] { return task->done; });
     }
 
-    static inline GuiCloseDispatcher* Active {nullptr};
-    const std::thread::id _main {std::this_thread::get_id()};
-    std::mutex _mutex;
-    std::condition_variable _changed;
-    std::deque<std::shared_ptr<Task>> _tasks;
+    static void service(const std::chrono::milliseconds timeout)
+    {
+        if (const auto state = activeState()) {
+            static_cast<void>(runOne(state, timeout));
+        }
+    }
+
+    static bool runOne(const std::shared_ptr<State>& state, const std::chrono::milliseconds timeout)
+    {
+        std::shared_ptr<Task> task;
+        {
+            std::unique_lock lock(state->mutex);
+            if (!state->changed
+                     .wait_for(lock, timeout, [&] { return state->stopped || !state->tasks.empty(); })
+                || state->stopped) {
+                return false;
+            }
+            task = std::move(state->tasks.front());
+            state->tasks.pop_front();
+        }
+        struct Completion
+        {
+            std::shared_ptr<Task> task;
+            ~Completion()
+            {
+                task->finish();
+            }
+        } completion {task};
+        std::optional<App::MainThreadSignalConfig::BlockingInvokeScope> scope;
+        if (task->blocking) {
+            scope.emplace();
+        }
+        task->callback();
+        return true;
+    }
+
+    static inline std::mutex ActiveMutex;
+    static inline std::shared_ptr<State> Active;
+    const std::shared_ptr<State> _state;
+    const bool _serviceWaits;
 };
 
 class DocumentExecutionLaneTest : public ::testing::Test
@@ -384,6 +461,37 @@ protected:
     App::DocumentCommand makeLaneBlockingRecomputeCommand(int options = 0) const
     {
         return makeRecomputeCommand(std::string("lane-stall:") + _blockingToken, options);
+    }
+
+    struct RunningRecompute
+    {
+        App::DocumentCommandHandle command;
+        App::DocumentRecomputeId id;
+    };
+
+    RunningRecompute startBlockedRecompute()
+    {
+        _blocking->reset();
+        auto execution = doc()->executionHandle();
+        const auto outcome = execution.trySubmit(makeLaneBlockingRecomputeCommand());
+        if (outcome.result != App::DocumentCommandSubmitResult::Accepted) {
+            throw std::runtime_error("blocking lane recompute was not accepted: " + outcome.diagnostic);
+        }
+        if (!_blocking->waitUntilStarted(tests::scaledTimeout(5s))) {
+            throw std::runtime_error("blocking lane recompute did not start");
+        }
+        App::DocumentCommandHandle command(outcome.commandId, execution.identity());
+        // The blocking test adapter submits a coordinator ID of its own.
+        // Observe after the owner's first pump has published that stable ID.
+        auto observed = doc()->executionLane()->postToOwner([command] { return command.status(); });
+        if (observed.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) {
+            throw std::runtime_error("owner did not publish the blocking recompute");
+        }
+        const auto snapshot = observed.get();
+        if (!snapshot.recompute || snapshot.recompute->id == 0) {
+            throw std::runtime_error("blocking lane recompute has no admission id");
+        }
+        return {command, static_cast<App::DocumentRecomputeId>(snapshot.recompute->id)};
     }
 
     App::DocumentCommand makeKindCommand(App::DocumentCommandKind kind) const
@@ -1089,6 +1197,167 @@ TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitDoesNotDeadlockNonOwner)
     EXPECT_TRUE(waitReturned.load(std::memory_order_acquire));
 
     _blocking->release();
+}
+
+TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitRespectsIdsAndDeadlines)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    EXPECT_FALSE(lane->waitForActiveRecompute(0, std::chrono::steady_clock::now() + 1s));
+
+    auto [command, id] = startBlockedRecompute();
+    EXPECT_FALSE(lane->waitForActiveRecompute(0, std::chrono::steady_clock::now() + 1s));
+    App::RecomputeHandle recompute(*doc(), id);
+    EXPECT_FALSE(recompute.wait(-1ms).terminal());
+    // A non-GUI caller may wait even inside a blocking-invoke scope.
+    {
+        App::MainThreadSignalConfig::BlockingInvokeScope notification;
+        const auto started = std::chrono::steady_clock::now();
+        EXPECT_FALSE(recompute.wait(20ms).terminal());
+        EXPECT_GE(std::chrono::steady_clock::now() - started, 20ms);
+    }
+    EXPECT_FALSE(command.status().terminal());
+
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    EXPECT_FALSE(lane->waitForActiveRecompute(id, std::chrono::steady_clock::now() + 1s));
+    EXPECT_TRUE(recompute.wait(0ms).terminal());
+}
+
+TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitOnOwnerReturnsWithoutBlockingThePump)
+{
+    auto [command, id] = startBlockedRecompute();
+    auto observed = doc()->executionLane()->postToOwner([document = doc(), id] {
+        App::RecomputeHandle recompute(*document, id);
+        return recompute.wait(tests::scaledTimeout(5s));
+    });
+    ASSERT_EQ(observed.wait_for(tests::scaledTimeout(2s)), std::future_status::ready);
+    EXPECT_FALSE(observed.get().terminal());
+    EXPECT_FALSE(command.status().terminal());
+
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+}
+
+TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitReleasesAndRestoresTheGil)
+{
+    auto [command, id] = startBlockedRecompute();
+    App::RecomputeHandle recompute(*doc(), id);
+    App::DocumentRecomputeSnapshot completed;
+    std::jthread pythonWorker;
+    {
+        Base::PyGILStateLocker gil;
+        // The worker can release the operation only after wait() drops our GIL.
+        // Keep its join outside the GIL scope so a broken wait fails cleanly.
+        pythonWorker = std::jthread([blocking = _blocking] {
+            Base::PyGILStateLocker workerGil;
+            blocking->release();
+        });
+        completed = recompute.wait(tests::scaledTimeout(5s));
+        EXPECT_NE(PyGILState_Check(), 0);
+    }
+    pythonWorker.join();
+    EXPECT_EQ(completed.id, id);
+    EXPECT_EQ(completed.state, App::DocumentRecomputeState::Completed);
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+}
+
+TEST_F(DocumentExecutionLaneTest, GuiActiveRecomputeWaitHonoursItsDeadline)
+{
+    auto [command, id] = startBlockedRecompute();
+    {
+        GuiCloseDispatcher dispatcher(true);
+        App::RecomputeHandle recompute(*doc(), id);
+        const auto started = std::chrono::steady_clock::now();
+        EXPECT_FALSE(recompute.wait(20ms).terminal());
+        EXPECT_GE(std::chrono::steady_clock::now() - started, 20ms);
+        EXPECT_FALSE(command.status().terminal());
+    }
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+}
+
+TEST_F(DocumentExecutionLaneTest, GuiActiveRecomputeWaitServicesMarshalledTasksUntilCompletion)
+{
+    auto [command, id] = startBlockedRecompute();
+    GuiCloseDispatcher dispatcher(true);
+    bool serviced = false;
+    // Join after enqueueing, without waiting for the GUI callback. Only the
+    // main thread touches serviced, through the dispatcher's service hook.
+    std::jthread notifier([blocking = _blocking, &serviced] {
+        App::MainThreadSignalConfig::invoke(
+            [blocking, &serviced] {
+                serviced = true;
+                blocking->release();
+            },
+            false
+        );
+    });
+    notifier.join();
+
+    App::RecomputeHandle recompute(*doc(), id);
+    const auto completed = recompute.wait(tests::scaledTimeout(5s));
+    EXPECT_TRUE(serviced);
+    EXPECT_EQ(completed.state, App::DocumentRecomputeState::Completed);
+
+    // Drain queued notifications even if wait() regresses and times out.
+    _blocking->release();
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
+    while (!command.status().terminal() && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(dispatcher.runOne(2ms));
+    }
+    EXPECT_TRUE(command.status().terminal());
+}
+
+TEST_F(DocumentExecutionLaneTest, GuiActiveRecomputeWaitRefusesABlockingNotification)
+{
+    auto [command, id] = startBlockedRecompute();
+    App::RecomputeHandle recompute(*doc(), id);
+    {
+        GuiCloseDispatcher dispatcher;
+        App::MainThreadSignalConfig::BlockingInvokeScope notification;
+        EXPECT_THROW(static_cast<void>(recompute.wait(1s)), App::DocumentWouldBlock);
+        EXPECT_FALSE(command.status().terminal());
+    }
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+}
+
+TEST_F(DocumentExecutionLaneTest, CancellationDuringFinalizationKeepsCommandBoundRecomputeNonterminal)
+{
+    auto [command, id] = startBlockedRecompute();
+    auto observation = std::make_shared<std::promise<App::DocumentRecomputeSnapshot>>();
+    auto observed = observation->get_future();
+    ::fastsignals::scoped_connection connection = doc()->signalRecomputed.connect(
+        [document = doc(),
+         command,
+         id,
+         observation](const App::Document&, const std::vector<App::DocumentObject*>&) mutable {
+            const auto published = command.status();
+            EXPECT_FALSE(published.terminal());
+            EXPECT_TRUE(published.recompute);
+            if (published.recompute) {
+                EXPECT_EQ(published.recompute->state, App::DocumentCommandRecomputeState::Completed);
+            }
+            // Coordinator work has finished, but presentation still owns the
+            // lane. Cancellation must remain observable until this slot returns.
+            EXPECT_TRUE(command.cancel("cancel during presentation"));
+            App::RecomputeHandle coordinator(*document, id);
+            EXPECT_EQ(coordinator.status().state, App::DocumentRecomputeState::Completed);
+            App::RecomputeHandle recompute(*document, App::RecomputeCommandHandle(command, id));
+            observation->set_value(recompute.wait(0ms));
+        }
+    );
+
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    ASSERT_EQ(observed.wait_for(0ms), std::future_status::ready);
+    const auto duringFinalization = observed.get();
+    EXPECT_EQ(duringFinalization.state, App::DocumentRecomputeState::Cancelling);
+    EXPECT_FALSE(duringFinalization.terminal());
+    // A cancellation after coordinator completion cannot change its result.
+    App::RecomputeHandle recompute(*doc(), id);
+    EXPECT_EQ(recompute.wait(0ms).state, App::DocumentRecomputeState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, StalledStatePersistsWithoutProgress)
