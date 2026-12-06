@@ -117,6 +117,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "freecad-resource-leaks",
             "freecad-backward-compat",
             "freecad-diff-coverage",
+            "freecad-diff-coverage-py",
             "freecad-valgrind-memcheck",
             "freecad-valgrind-helgrind",
         )
@@ -158,9 +159,22 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "freecad-perf-responsiveness",
             "freecad-resource-leaks",
             "freecad-backward-compat",
-            "freecad-diff-coverage",
         ):
             self.assertEqual(steps[gate]["depends_on"], ["freecad-debug-build"], gate)
+        # The Python half of the coverage gate runs while FreeCAD compiles; the
+        # verdict waits for both and stays at the level of the other gates.
+        self.assertEqual(steps["freecad-diff-coverage-py"]["depends_on"], ["freecad-configure-debug"])
+        self.assertEqual(depth("freecad-diff-coverage-py"), depth("freecad-debug-build"))
+        self.assertEqual(
+            steps["freecad-diff-coverage"]["depends_on"],
+            ["freecad-debug-build", "freecad-diff-coverage-py"],
+        )
+        self.assertEqual(depth("freecad-diff-coverage"), depth("freecad-unit-tests"))
+        # The MCP suites run at the same level as the FreeCAD tests and the
+        # coverage gate instead of one level later, behind the slowest of them.
+        for name in ("freecad-mcp-core-collab", "freecad-mcp-core-sketch", "freecad-mcp-core-part",
+                     "freecad-mcp-core-rest", "freecad-mcp-e2e", "freecad-mcp-load-preflight"):
+            self.assertEqual(depth(name), depth("freecad-unit-tests"), name)
         # Live GUI shards must run side-by-side at the same level.
         self.assertEqual(
             steps["freecad-mcp-live-gui-1"]["depends_on"],

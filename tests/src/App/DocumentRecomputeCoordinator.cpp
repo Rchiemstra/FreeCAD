@@ -1391,7 +1391,7 @@ TEST_F(
         if (round == admissionCancelRound) {
             // There is deliberately no coordinator job for admissionId yet.
             // cancelCommand records the lane flag even when coordinator.cancel
-            // returns false; binding still creates the job before pump cancels.
+            // returns false; the cancelled admission must not create a job.
             EXPECT_TRUE(commandHandle->cancel("cancel admitted command only"));
             const auto unaffected = coordinator.status(state->id);
             ASSERT_TRUE(unaffected.has_value());
@@ -1410,19 +1410,21 @@ TEST_F(
         ASSERT_TRUE(terminalCommand.recompute.has_value());
         EXPECT_EQ(terminalCommand.recompute->id, admissionId);
 
-        // Prebinding cancellation does not bypass submission on this source
-        // base. Verify existence before inspecting the reserved job's features.
         const auto admittedJob = coordinator.status(admissionId);
-        ASSERT_TRUE(admittedJob.has_value());
-        EXPECT_EQ(admittedJob->id, admissionId);
-        ASSERT_EQ(admittedJob->features.size(), 1U);
-        EXPECT_EQ(admittedJob->features.front().featureId, "Second");
-        const auto expectedCommandState = round == admissionCancelRound
-            ? App::DocumentCommandState::Cancelled : App::DocumentCommandState::Completed;
-        const auto expectedJobState = round == admissionCancelRound
-            ? App::DocumentRecomputeState::Cancelled : App::DocumentRecomputeState::Completed;
-        EXPECT_EQ(terminalCommand.state, expectedCommandState) << terminalCommand.diagnostic;
-        EXPECT_EQ(admittedJob->state, expectedJobState);
+        if (round == admissionCancelRound) {
+            EXPECT_FALSE(admittedJob.has_value());
+            EXPECT_EQ(terminalCommand.state, App::DocumentCommandState::Cancelled);
+            EXPECT_EQ(terminalCommand.diagnostic, "cancel admitted command only");
+        }
+        else {
+            ASSERT_TRUE(admittedJob.has_value());
+            EXPECT_EQ(admittedJob->id, admissionId);
+            ASSERT_EQ(admittedJob->features.size(), 1U);
+            EXPECT_EQ(admittedJob->features.front().featureId, "Second");
+            EXPECT_EQ(terminalCommand.state, App::DocumentCommandState::Completed)
+                << terminalCommand.diagnostic;
+            EXPECT_EQ(admittedJob->state, App::DocumentRecomputeState::Completed);
+        }
 
         App::RecomputeHandle dispatchHandle(*_document, state->id);
         const auto heldDispatch = dispatchHandle.status();
@@ -1445,8 +1447,13 @@ TEST_F(
         EXPECT_EQ(lane->postToOwner([&] { return object("First").Label.getStrValue(); }).get(),
                   round == dispatchCancelRound ? beforeLabel : afterLabel);
         const auto unaffectedAdmission = coordinator.status(admissionId);
-        ASSERT_TRUE(unaffectedAdmission.has_value());
-        EXPECT_EQ(unaffectedAdmission->state, expectedJobState);
+        if (round == admissionCancelRound) {
+            EXPECT_FALSE(unaffectedAdmission.has_value());
+        }
+        else {
+            ASSERT_TRUE(unaffectedAdmission.has_value());
+            EXPECT_EQ(unaffectedAdmission->state, App::DocumentRecomputeState::Completed);
+        }
     }
 
     EXPECT_EQ(allocatedIds.size(), 9U);
@@ -1455,5 +1462,5 @@ TEST_F(
     EXPECT_TRUE(allocatedIds.insert(finalId).second);
     EXPECT_EQ(allocatedIds.size(), 10U);
     EXPECT_EQ(Access::defaultAllocations.load(std::memory_order_relaxed), 6U);
-    EXPECT_EQ(Access::reservedBindings.load(std::memory_order_relaxed), 4U);
+    EXPECT_EQ(Access::reservedBindings.load(std::memory_order_relaxed), 3U);
 }

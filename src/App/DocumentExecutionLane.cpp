@@ -735,6 +735,9 @@ std::optional<DocumentRecomputeSnapshot> DocumentExecutionLane::recomputeStatus(
 
 bool DocumentExecutionLane::cancelCommand(DocumentCommandId id, std::string reason)
 {
+    if (reason.empty()) {
+        reason = "command cancelled";
+    }
     std::optional<DocumentRecomputeId> recomputeId;
     bool ownerAlive = true;
     {
@@ -760,10 +763,7 @@ bool DocumentExecutionLane::cancelCommand(DocumentCommandId id, std::string reas
             pinnedOwnerAlive = _ownerDocumentAlive;
         }
         if (pinnedOwnerAlive) {
-            static_cast<void>(owner->recomputeCoordinator().cancel(
-                *recomputeId,
-                reason.empty() ? "command cancelled" : reason
-            ));
+            static_cast<void>(owner->recomputeCoordinator().cancel(*recomputeId, reason));
         }
     }
     if (const auto hook = _preCancelSnapshotMutationTestHook.load(std::memory_order_acquire)) {
@@ -776,9 +776,7 @@ bool DocumentExecutionLane::cancelCommand(DocumentCommandId id, std::string reas
         }
         _active->cancelRequested.store(true, std::memory_order_release);
         _active->snapshot.state = DocumentCommandState::Cancelling;
-        if (!reason.empty()) {
-            _active->snapshot.diagnostic = reason;
-        }
+        _active->snapshot.diagnostic = std::move(reason);
         publishActiveSnapshotLocked(_active->snapshot);
     }
     _workAvailable.notify_one();
@@ -1062,6 +1060,11 @@ void DocumentExecutionLane::executeActiveRecompute()
             }
             else {
                 submitNeeded = !_active->recomputeSubmitted;
+                if (submitNeeded && _active->cancelRequested.load(std::memory_order_acquire)) {
+                    cancelReason = _shutdownRequested
+                        ? (_shutdownReason.empty() ? "document closing" : _shutdownReason)
+                        : _active->snapshot.diagnostic;
+                }
             }
         }
         if (cancelReason) {

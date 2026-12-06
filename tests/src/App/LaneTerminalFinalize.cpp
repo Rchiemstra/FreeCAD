@@ -28,6 +28,7 @@
 #include <App/DocumentObject.h>
 #include <App/DocumentPresentationBoundary.h>
 #include <App/DocumentRecomputeCoordinator.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/FeatureTest.h>
 #include <App/RecomputeHandle.h>
 #include <Base/Parameter.h>
@@ -157,6 +158,7 @@ struct PresentationState
     std::atomic<int> calls {0};
     std::shared_ptr<std::vector<std::string>> trace;
     std::shared_ptr<std::atomic<int>> publishedCalls;
+    bool fail {false};
 };
 
 struct PresentationSlot
@@ -190,6 +192,9 @@ void presentationTrampoline(Document&)
     if (state->trace) {
         state->trace->emplace_back("presentation");
     }
+    if (state->fail) {
+        throw std::runtime_error("test presentation finalization failure");
+    }
 }
 
 void clearPresentationHook()
@@ -203,11 +208,13 @@ class PresentationProbe
 {
 public:
     explicit PresentationProbe(std::shared_ptr<std::vector<std::string>> trace,
-                               std::shared_ptr<std::atomic<int>> publishedCalls = nullptr)
+                               std::shared_ptr<std::atomic<int>> publishedCalls = nullptr,
+                               bool fail = false)
         : _state(std::make_shared<PresentationState>())
     {
         _state->trace = std::move(trace);
         _state->publishedCalls = std::move(publishedCalls);
+        _state->fail = fail;
         {
             std::lock_guard<std::mutex> lock(presentationSlot().mutex);
             presentationSlot().state = _state;
@@ -387,6 +394,8 @@ struct WitnessState
     std::atomic<int> recomputedCount {0};
     std::atomic<bool> commandTerminalDuringSignal {false};
     std::atomic<bool> recomputeTerminalDuringSignal {false};
+    std::atomic<bool> coordinatorTerminalDuringSignal {false};
+    std::atomic<bool> ownerWaitRefused {false};
     bool resubmit {false};
     bool resubmitAttempted {false};
     DocumentCommandSubmitResult resubmitRecompute {DocumentCommandSubmitResult::Closed};
@@ -422,6 +431,25 @@ struct WitnessState
     void onRecomputed(Document& document)
     {
         DocumentCommandHandle local = waitForCommand();
+        const auto snapshot = local.status();
+        if (snapshot.recompute) {
+            RecomputeHandle coordinator(document, snapshot.recompute->id);
+            coordinatorTerminalDuringSignal.store(
+                coordinator.status().terminal(), std::memory_order_release);
+            RecomputeHandle recompute(
+                document, RecomputeCommandHandle(local, snapshot.recompute->id));
+            const bool statusTerminal = recompute.status().terminal();
+            const bool pollTerminal = recompute.poll();
+            const bool waitTerminal = recompute.wait(std::chrono::milliseconds(0)).terminal();
+            recomputeTerminalDuringSignal.store(
+                statusTerminal || pollTerminal || waitTerminal, std::memory_order_release);
+            try {
+                static_cast<void>(recompute.wait(std::chrono::milliseconds(1)));
+            }
+            catch (const DocumentWouldBlock&) {
+                ownerWaitRefused.store(true, std::memory_order_release);
+            }
+        }
         if (resubmit && !resubmitAttempted) {
             resubmitAttempted = true;
             auto execution = document.executionHandle();
@@ -437,18 +465,8 @@ struct WitnessState
             closeCommand.document = execution.identity();
             resubmitClose = execution.trySubmit(std::move(closeCommand)).result;
         }
-        if (local.valid()) {
-            const auto snapshot = local.status();
-            if (snapshot.terminal()) {
-                commandTerminalDuringSignal.store(true, std::memory_order_release);
-            }
-            if (snapshot.recompute) {
-                RecomputeHandle handle(document, snapshot.recompute->id);
-                const bool polledTerminal = handle.poll();
-                if (handle.wait(kTimeout).terminal() || polledTerminal) {
-                    recomputeTerminalDuringSignal.store(true, std::memory_order_release);
-                }
-            }
+        if (local.valid() && local.status().terminal()) {
+            commandTerminalDuringSignal.store(true, std::memory_order_release);
         }
         recomputedCount.fetch_add(1, std::memory_order_release);
     }
@@ -567,7 +585,10 @@ void expectSynchronizedTerminal(const TerminalWitness& witness)
     EXPECT_FALSE(witness.commandTerminalDuringSignal.load(std::memory_order_acquire))
         << "command status was already terminal inside signalRecomputed";
     EXPECT_FALSE(witness.state->recomputeTerminalDuringSignal.load(std::memory_order_acquire))
-        << "recompute status was already terminal inside signalRecomputed";
+        << "recompute facade was already terminal inside signalRecomputed";
+    EXPECT_TRUE(witness.state->coordinatorTerminalDuringSignal.load(std::memory_order_acquire))
+        << "probe did not observe the computation-complete, command-active window";
+    EXPECT_TRUE(witness.state->ownerWaitRefused.load(std::memory_order_acquire));
     EXPECT_TRUE(witness.sawTerminal);
     EXPECT_EQ(witness.callsAtTerminal, 1);
     EXPECT_EQ(witness.recomputedAtTerminal, 1);
@@ -648,7 +669,18 @@ DocumentCommandSnapshot runLaneCancel(Document& document,
     if (!gate->timeout.empty()) {
         throw std::runtime_error(gate->timeout);
     }
-    if (!command.cancel("cancelled mid-way")) {
+    const auto admitted = command.status();
+    if (!admitted.recompute) {
+        throw std::runtime_error("lane cancel command has no recompute observation");
+    }
+    RecomputeHandle recompute(
+        document, RecomputeCommandHandle(command, admitted.recompute->id));
+    EXPECT_FALSE(recompute.wait(std::chrono::milliseconds(1)).terminal());
+    {
+        MainThreadSignalConfig::BlockingInvokeScope blocked;
+        EXPECT_THROW(static_cast<void>(recompute.wait(kTimeout)), DocumentWouldBlock);
+    }
+    if (!recompute.cancel("cancelled mid-way")) {
         throw std::runtime_error("lane cancel() returned false");
     }
     {
@@ -780,6 +812,9 @@ TEST_F(LaneTerminalFinalize, lanePartialFailureFinalizesCommittedSiblingsAndPres
     EXPECT_EQ(snapshot.state, DocumentCommandState::Failed) << snapshot.diagnostic;
     ASSERT_TRUE(snapshot.recompute);
     EXPECT_EQ(snapshot.recompute->state, DocumentCommandRecomputeState::PartialFailure);
+    RecomputeHandle recompute(
+        *document, RecomputeCommandHandle(command, snapshot.recompute->id));
+    EXPECT_EQ(recompute.wait(kTimeout).state, DocumentRecomputeState::PartialFailure);
     EXPECT_EQ(kept.ExecCount.getValue(), keptCount + 1);
     EXPECT_TRUE(bad.isError());
     const char* diagnostic = document->getErrorDescription(&bad);
@@ -845,10 +880,92 @@ TEST_F(LaneTerminalFinalize, laneCancelFinalizesCommittedPrefixAndPresentation)
     EXPECT_EQ(snapshot.state, DocumentCommandState::Cancelled) << snapshot.diagnostic;
     ASSERT_TRUE(snapshot.recompute);
     EXPECT_EQ(snapshot.recompute->state, DocumentCommandRecomputeState::Cancelled);
+    const auto command = witness.state->waitForCommand();
+    RecomputeHandle recompute(
+        *document, RecomputeCommandHandle(command, snapshot.recompute->id));
+    EXPECT_EQ(recompute.wait(kTimeout).state, DocumentRecomputeState::Cancelled);
     EXPECT_EQ(first.ExecCount.getValue(), firstCount + 1);
     EXPECT_EQ(second.ExecCount.getValue(), secondCount);
     EXPECT_TRUE(second.isTouched());
     expectCancelFinalization(trace, probe.calls());
+}
+
+TEST_F(LaneTerminalFinalize, boundRecomputeWaitCompletesBeforeImmediateClose)
+{
+    feature("Ready");
+    TerminalWitness witness;
+    witness.start();
+    Document* const observed = document;
+    ::fastsignals::scoped_connection recomputed = document->signalRecomputed.connect(
+        [state = witness.state, observed](const Document&, const std::vector<DocumentObject*>&) {
+            state->onRecomputed(*observed);
+        });
+    SignalTrace trace;
+    PresentationProbe probe(trace.storage, witness.state->presentationCallsShared);
+    auto command = submitLaneRecompute(*document, "bound-recompute-immediate-close");
+    CommandDrain drain {command};
+    witness.bind(command);
+    const auto admitted = command.status();
+    ASSERT_TRUE(admitted.recompute);
+    RecomputeHandle recompute(
+        *document, RecomputeCommandHandle(command, admitted.recompute->id));
+    EXPECT_EQ(recompute.wait(kTimeout).state, DocumentRecomputeState::Completed);
+    EXPECT_TRUE(command.status().terminal());
+    EXPECT_TRUE(recompute.poll());
+    EXPECT_TRUE(GetApplication().closeDocument(documentName.c_str()));
+    document = nullptr;
+    witness.join();
+    expectSynchronizedTerminal(witness);
+    EXPECT_EQ(recompute.status().state, DocumentRecomputeState::Cancelled);
+    static_cast<void>(recomputed);
+    static_cast<void>(drain);
+}
+
+TEST_F(LaneTerminalFinalize, boundRecomputeReportsPresentationFailure)
+{
+    feature("Ready");
+    SignalTrace trace;
+    PresentationProbe probe(trace.storage, nullptr, true);
+    auto command = submitLaneRecompute(*document, "bound-recompute-presentation-failure");
+    CommandDrain drain {command};
+    const auto admitted = command.status();
+    ASSERT_TRUE(admitted.recompute);
+    RecomputeHandle recompute(
+        *document, RecomputeCommandHandle(command, admitted.recompute->id));
+    const auto snapshot = recompute.wait(kTimeout);
+    EXPECT_EQ(snapshot.state, DocumentRecomputeState::PartialFailure);
+    EXPECT_NE(snapshot.diagnostic.find("test presentation finalization failure"), std::string::npos);
+    EXPECT_EQ(command.status().state, DocumentCommandState::Failed);
+    EXPECT_TRUE(recompute.poll());
+    static_cast<void>(drain);
+}
+
+TEST_F(LaneTerminalFinalize, boundRecomputeCancelsBeforeCoordinatorSubmission)
+{
+    for (const char* reason : {"", "cancel before coordinator submission"}) {
+        auto command = document->executionLane()->dispatchToOwner([&] {
+            auto admitted = submitLaneRecompute(*document, "bound-recompute-cancel-before-submit");
+            const auto snapshot = admitted.status();
+            if (!snapshot.recompute) {
+                throw std::runtime_error("admitted recompute has no observation");
+            }
+            RecomputeHandle recompute(
+                *document, RecomputeCommandHandle(admitted, snapshot.recompute->id));
+            EXPECT_TRUE(recompute.cancel(reason));
+            return admitted;
+        });
+        CommandDrain drain {command};
+        const auto admitted = command.status();
+        ASSERT_TRUE(admitted.recompute);
+        RecomputeHandle recompute(
+            *document, RecomputeCommandHandle(command, admitted.recompute->id));
+        const auto snapshot = recompute.wait(kTimeout);
+        EXPECT_EQ(snapshot.state, DocumentRecomputeState::Cancelled);
+        EXPECT_EQ(snapshot.diagnostic, *reason ? reason : "command cancelled");
+        EXPECT_TRUE(recompute.poll());
+        EXPECT_EQ(command.status().state, DocumentCommandState::Cancelled);
+        static_cast<void>(drain);
+    }
 }
 
 TEST_F(LaneTerminalFinalize, laneAndHandleWaitPublishPartialFailureOnce)

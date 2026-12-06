@@ -19,6 +19,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+
+# Also support importlib-based gate tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from coin_errors import require_clean  # noqa: E402
 import tempfile
 
 _LEAK_DRIVER = r"""
@@ -222,6 +226,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=240.0,
             check=False,
         )
+        require_clean(proc.stdout)
         if proc.returncode != 0 or not report_path.is_file():
             print(f"FATAL: leak probe exited {proc.returncode}", file=sys.stderr)
             print(proc.stdout[-1500:], file=sys.stderr)

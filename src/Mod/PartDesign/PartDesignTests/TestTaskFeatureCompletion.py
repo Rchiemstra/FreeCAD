@@ -290,13 +290,11 @@ class TestTaskFeatureCompletion(unittest.TestCase):
             Gui.Control.activeTaskDialog().accept()
             self.assertTrue(self.doc.HasPendingTransaction)
             release.set()
-            # Service the owner's marshalled GUI callbacks while keeping
-            # the deferred OK timer queued until after the document switch.
-            snapshot = handle.wait(5)
-            self.assertTrue(
-                handle.done() and _left_commit(self.doc),
-                f"owner did not release the document activation barrier: {snapshot!r}",
-            )
+            # Finish the owner's GUI notifications before activation, without
+            # delivering the queued OK timer until the user has switched.
+            status = handle.wait(5.0)
+            self.assertTrue(handle.done(), status)
+            self.assertTrue(_left_commit(self.doc), status)
             self.assertTrue(self.doc.HasPendingTransaction)
             App.setActiveDocument(other.Name)
             self.assertEqual(App.activeDocument(), other)

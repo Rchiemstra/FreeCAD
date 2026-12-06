@@ -44,9 +44,24 @@ if [ -n "$shard" ]; then
   report_name="results_live_gui_shard_${shard}of${total}.xml"
 fi
 
+if [ -z "$shard_root" ]; then
+  shard_root=$(mktemp -d "$CI_WORKSPACE/.mcp-live-gui.XXXXXX")
+  run_root=$shard_root
+fi
+log_root=$(mktemp -d "$CI_WORKSPACE/.mcp-gui-logs.XXXXXX")
+
 cleanup() {
   rc=$?
   trap - EXIT
+  if ! python3 "$CI_WORKSPACE/ci/woodpecker/coin_errors.py" \
+      --gui-logs "$log_root" "$FREECAD_CI_COIN_ERRORS"; then
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  if [ ! -f "$FREECAD_CI_COIN_ERRORS.active" ]; then
+    echo "FATAL: the MCP Coin-error pytest policy did not start" >&2
+    [ "$rc" -ne 0 ] || rc=1
+  fi
+  rm -rf "$log_root"
   if [ -n "$shard_root" ] && [ -d "$shard_root" ]; then
     [ ! -f "$shard_root/$report_name" ] || cp "$shard_root/$report_name" "$package_root/$report_name"
     rm -rf "$shard_root"
@@ -58,6 +73,8 @@ trap cleanup EXIT
 if [ -n "$shard_root" ]; then
   cp -a "$package_root/." "$shard_root/"
 fi
+# shellcheck source=ci/woodpecker/mcp-coin-gate.sh
+. "$CI_WORKSPACE/ci/woodpecker/mcp-coin-gate.sh"
 
 cd "$run_root"
 pip install --no-build-isolation --no-deps -e .
@@ -68,7 +85,7 @@ if [ -n "$shard" ]; then
   ignore_args=$(python3 "$shard_script" --root "$PWD" --shard "$shard" --total "$total" --ignore-args)
   echo "[freecad-mcp-live-gui] running shard $shard/$total"
   # shellcheck disable=SC2086  # intentional word-splitting of repo-relative --ignore paths
-  sh scripts/run_live_gui_tests.sh -rfE --tb=short $ignore_args
+  sh scripts/run_live_gui_tests.sh -rfE --tb=short --basetemp="$log_root" $ignore_args
 else
-  sh scripts/run_live_gui_tests.sh -rfE --tb=short
+  sh scripts/run_live_gui_tests.sh -rfE --tb=short --basetemp="$log_root"
 fi
