@@ -112,7 +112,8 @@ private:
                     }
                 }
             },
-            Qt::QueuedConnection);
+            Qt::QueuedConnection
+        );
         if (!queued) {
             // Qt has not retained fn, so failing admission cannot leave queued
             // references to the sender's stack behind.
