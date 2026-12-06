@@ -332,7 +332,7 @@ Application::Application(std::map<std::string,std::string> &mConfig)
     _geometryJobManager = std::make_unique<GeometryJobManager>();
     if (!Internal::geometryWorkerRequested()) {
         _geometryJobManager->startProcessBackend(
-            Internal::GeometryProcessBackendOptions {});
+            Internal::applicationGeometryProcessBackendOptions());
     }
     setupPythonTypes();
 }
@@ -2736,7 +2736,9 @@ void Application::initTypes()
     new Base::ExceptionProducer<Base::PropertyError>;
     // NOLINTEND
 
-    Base::registerServiceImplementation<CenterOfMassProvider>(new NullCenterOfMass);
+    // The service provider does not own its implementations.
+    static NullCenterOfMass nullCenterOfMass;
+    Base::registerServiceImplementation<CenterOfMassProvider>(&nullCenterOfMass);
 }
 
 namespace {

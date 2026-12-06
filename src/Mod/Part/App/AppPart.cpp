@@ -626,10 +626,15 @@ PyMOD_INIT_FUNC(Part)
 
     Part::FuzzyHelper::setBooleanFuzzy(hGrp->GetFloat("BooleanFuzzy",10.0));
 
-    Base::registerServiceImplementation<App::SubObjectPlacementProvider>(new AttacherSubObjectPlacement);
-    Base::registerServiceImplementation<App::CenterOfMassProvider>(new PartCenterOfMass);
-    Base::registerServiceImplementation<App::CustomAttributeProvider>(new ShapeAttributeProvider);
-    Base::registerServiceImplementation<App::PseudoShapeProvider>(new PartPseudoShapeProvider);
+    // The service provider does not own its implementations.
+    static AttacherSubObjectPlacement attacherSubObjectPlacement;
+    static PartCenterOfMass partCenterOfMass;
+    static ShapeAttributeProvider shapeAttributeProvider;
+    static PartPseudoShapeProvider partPseudoShapeProvider;
+    Base::registerServiceImplementation<App::SubObjectPlacementProvider>(&attacherSubObjectPlacement);
+    Base::registerServiceImplementation<App::CenterOfMassProvider>(&partCenterOfMass);
+    Base::registerServiceImplementation<App::CustomAttributeProvider>(&shapeAttributeProvider);
+    Base::registerServiceImplementation<App::PseudoShapeProvider>(&partPseudoShapeProvider);
 
     Handle(OCCTMessagePrinter) printer = new OCCTMessagePrinter();
     printer->SetTraceLevel(Message_Trace);

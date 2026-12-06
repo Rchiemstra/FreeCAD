@@ -642,32 +642,64 @@ DocumentCommandSnapshot DocumentExecutionLane::commandStatus(DocumentCommandId i
     return unavailable;
 }
 
+bool DocumentExecutionLane::activeRecomputeMatchesLocked(DocumentRecomputeId id) const
+{
+    return _active && _active->snapshot.recompute
+        && (_active->recomputeId == id || _active->snapshot.recompute->id == id);
+}
+
+bool DocumentExecutionLane::waitForActiveRecompute(
+    DocumentRecomputeId id,
+    std::chrono::steady_clock::time_point deadline
+) const
+{
+    std::optional<Base::PyGILStateRelease> release;
+    std::unique_lock lock(_mutex);
+    if (!activeRecomputeMatchesLocked(id)) {
+        return false;
+    }
+    if (isOwnerThread() || std::chrono::steady_clock::now() >= deadline) {
+        return true;
+    }
+
+    const bool onGui = DocumentWouldBlock::isGuiThread();
+    if (onGui && MainThreadSignalConfig::insideBlockingInvoke()) {
+        throw DocumentWouldBlock(
+            "cannot wait for recompute from inside a notification the document owner is blocked on"
+        );
+    }
+    lock.unlock();
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        release.emplace();
+    }
+    lock.lock();
+
+    if (onGui) {
+        DocumentExecutionLaneGuiDispatchPumpScope pumping;
+        while (activeRecomputeMatchesLocked(id) && std::chrono::steady_clock::now() < deadline) {
+            lock.unlock();
+            MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(2));
+            lock.lock();
+        }
+    }
+    else {
+        _recomputeFinished.wait_until(lock, deadline, [&] {
+            return !activeRecomputeMatchesLocked(id);
+        });
+    }
+    return true;
+}
+
 std::optional<DocumentRecomputeSnapshot> DocumentExecutionLane::recomputeStatus(
     DocumentRecomputeId id) const
 {
     {
         std::lock_guard lock(_mutex);
-        // Check by recomputeId (set at trySubmit under mutex, updated after submission).
-        // The coordinator observation can already be terminal while pumpActiveRecompute
-        // still keeps the command Running. status()/done() follow the command:
-        // presentation finalization has not finished, and close must keep waiting.
-        const auto visibleWhileCommandActive =
-            [&](const DocumentCommandSnapshot& commandSnapshot,
-                const DocumentCommandRecomputeObservation& observation) {
-                auto snapshot = recomputeSnapshotFromObservation(observation);
-                if (!commandSnapshot.terminal() && snapshot.terminal()) {
-                    snapshot.state = DocumentRecomputeState::Running;
-                }
-                return snapshot;
-            };
-        if (_active && _active->recomputeId == id && _active->snapshot.recompute) {
-            return visibleWhileCommandActive(_active->snapshot, *_active->snapshot.recompute);
-        }
-        // H5: also match by the admission id stored in the snapshot (covers the window
-        // between trySubmit and coordinator submission; with M3 they are always equal).
-        if (_active && _active->snapshot.recompute
-            && static_cast<DocumentRecomputeId>(_active->snapshot.recompute->id) == id) {
-            return visibleWhileCommandActive(_active->snapshot, *_active->snapshot.recompute);
+        if (activeRecomputeMatchesLocked(id)) {
+            // Direct coordinator handles expose computation status. The
+            // command-bound facade keeps done() false through presentation
+            // finalization and lane retirement, when close must still wait.
+            return recomputeSnapshotFromObservation(*_active->snapshot.recompute);
         }
         for (const auto& [commandId, snapshot] : _terminalSnapshots) {
             static_cast<void>(commandId);
@@ -697,6 +729,9 @@ std::optional<DocumentRecomputeSnapshot> DocumentExecutionLane::recomputeStatus(
 
 bool DocumentExecutionLane::cancelCommand(DocumentCommandId id, std::string reason)
 {
+    if (reason.empty()) {
+        reason = "command cancelled";
+    }
     std::optional<DocumentRecomputeId> recomputeId;
     bool ownerAlive = true;
     {
@@ -722,10 +757,7 @@ bool DocumentExecutionLane::cancelCommand(DocumentCommandId id, std::string reas
             pinnedOwnerAlive = _ownerDocumentAlive;
         }
         if (pinnedOwnerAlive) {
-            static_cast<void>(owner->recomputeCoordinator().cancel(
-                *recomputeId,
-                reason.empty() ? "command cancelled" : reason
-            ));
+            static_cast<void>(owner->recomputeCoordinator().cancel(*recomputeId, reason));
         }
     }
     if (const auto hook = _preCancelSnapshotMutationTestHook.load(std::memory_order_acquire)) {
@@ -738,9 +770,7 @@ bool DocumentExecutionLane::cancelCommand(DocumentCommandId id, std::string reas
         }
         _active->cancelRequested.store(true, std::memory_order_release);
         _active->snapshot.state = DocumentCommandState::Cancelling;
-        if (!reason.empty()) {
-            _active->snapshot.diagnostic = reason;
-        }
+        _active->snapshot.diagnostic = std::move(reason);
         publishActiveSnapshotLocked(_active->snapshot);
     }
     _workAvailable.notify_one();
@@ -1024,6 +1054,11 @@ void DocumentExecutionLane::executeActiveRecompute()
             }
             else {
                 submitNeeded = !_active->recomputeSubmitted;
+                if (submitNeeded && _active->cancelRequested.load(std::memory_order_acquire)) {
+                    cancelReason = _shutdownRequested
+                        ? (_shutdownReason.empty() ? "document closing" : _shutdownReason)
+                        : _active->snapshot.diagnostic;
+                }
             }
         }
         if (cancelReason) {
@@ -1503,6 +1538,7 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         completedCommandId = _active->id;
         rememberTerminalSnapshotLocked(_active->id, _active->snapshot);
         _active.reset();
+        _recomputeFinished.notify_all();
         _workAvailable.notify_all();
     }
     // M4/M9: publish to the process-level terminal archive so

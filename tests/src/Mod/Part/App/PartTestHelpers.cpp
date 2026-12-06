@@ -30,6 +30,13 @@ double getLength(const TopoDS_Shape& shape)
 }
 
 
+PartTestHelperClass::~PartTestHelperClass()
+{
+    if (!_docName.empty()) {
+        App::GetApplication().closeDocument(_docName.c_str());
+    }
+}
+
 void PartTestHelperClass::createTestDoc()
 {
     _docName = App::GetApplication().getUniqueDocumentName("test");

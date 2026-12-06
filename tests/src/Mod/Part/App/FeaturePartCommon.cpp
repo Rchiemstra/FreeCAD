@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include "Mod/Part/App/FeaturePartCommon.h"
 #include <src/App/InitApplication.h>
 
@@ -150,7 +152,8 @@ TEST_F(FeaturePartCommonTest, testMustExecute)
 TEST_F(FeaturePartCommonTest, testGetProviderName)
 {
     // Act
-    _common->execute();
+    // Without inputs this fails, and the caller owns the returned error
+    const std::unique_ptr<App::DocumentObjectExecReturn> error {_common->execute()};
     const char* name = _common->getViewProviderName();
     // Assert
     EXPECT_STREQ(name, "PartGui::ViewProviderBoolean");

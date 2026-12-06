@@ -294,11 +294,9 @@ class TestTaskFeatureCompletion(unittest.TestCase):
             # that finalization blocks in a marshalled GUI callback. Service
             # those callbacks only. A Qt pump would also deliver the deferred
             # OK timer, which must stay queued until after the document switch.
-            snapshot = handle.wait(5)
-            self.assertTrue(
-                handle.done() and _left_commit(self.doc),
-                f"owner did not release the document activation barrier: {snapshot!r}",
-            )
+            status = handle.wait(5.0)
+            self.assertTrue(handle.done(), status)
+            self.assertTrue(_left_commit(self.doc), status)
             self.assertTrue(self.doc.HasPendingTransaction)
             App.setActiveDocument(other.Name)
             self.assertEqual(App.activeDocument(), other)

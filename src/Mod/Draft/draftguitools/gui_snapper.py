@@ -1475,26 +1475,10 @@ class Snapper:
         self.pt = None
         self.holdPoints = []
         self.ui = Gui.draftToolBar
-        self.view = gui_utils.get_3d_view()
 
-        # remove any previous leftover callbacks
-        try:
-            if self.callbackClick:
-                self.view.removeEventCallbackPivy(
-                    coin.SoMouseButtonEvent.getClassTypeId(), self.callbackClick
-                )
-            if self.callbackMove:
-                self.view.removeEventCallbackPivy(
-                    coin.SoLocation2Event.getClassTypeId(), self.callbackMove
-                )
-            if self.callbackClick or self.callbackMove:
-                # Next line fixes https://github.com/FreeCAD/FreeCAD/issues/10469:
-                gui_utils.end_all_events()
-        except RuntimeError:
-            # the view has been deleted already
-            pass
-        self.callbackClick = None
-        self.callbackMove = None
+        # remove any previous leftover callbacks, before the view changes
+        self._remove_point_callbacks()
+        self.view = gui_utils.get_3d_view()
 
         def move(event_cb):
             if not self.ui.mouse:
@@ -1536,23 +1520,7 @@ class Snapper:
                 accept()
 
         def accept():
-            try:
-                if self.callbackClick:
-                    self.view.removeEventCallbackPivy(
-                        coin.SoMouseButtonEvent.getClassTypeId(), self.callbackClick
-                    )
-                if self.callbackMove:
-                    self.view.removeEventCallbackPivy(
-                        coin.SoLocation2Event.getClassTypeId(), self.callbackMove
-                    )
-                if self.callbackClick or self.callbackMove:
-                    # Next line fixes https://github.com/FreeCAD/FreeCAD/issues/10469:
-                    gui_utils.end_all_events()
-            except RuntimeError:
-                # the view has been deleted already
-                pass
-            self.callbackClick = None
-            self.callbackMove = None
+            self._remove_point_callbacks()
             Gui.Snapper.off()
             self.ui.offUi()
             if hints:
@@ -1568,23 +1536,7 @@ class Snapper:
             self.pt = None
 
         def cancel():
-            try:
-                if self.callbackClick:
-                    self.view.removeEventCallbackPivy(
-                        coin.SoMouseButtonEvent.getClassTypeId(), self.callbackClick
-                    )
-                if self.callbackMove:
-                    self.view.removeEventCallbackPivy(
-                        coin.SoLocation2Event.getClassTypeId(), self.callbackMove
-                    )
-                if self.callbackClick or self.callbackMove:
-                    # Next line fixes https://github.com/FreeCAD/FreeCAD/issues/10469:
-                    gui_utils.end_all_events()
-            except RuntimeError:
-                # the view has been deleted already
-                pass
-            self.callbackClick = None
-            self.callbackMove = None
+            self._remove_point_callbacks()
             Gui.Snapper.off()
             self.ui.offUi()
             if hints:
@@ -1616,6 +1568,26 @@ class Snapper:
                 coin.SoLocation2Event.getClassTypeId(), move
             )
             self._schedule_hints(hints)
+
+    def _remove_point_callbacks(self):
+        """Remove the callbacks of getPoint() from the view they were added to."""
+        try:
+            if self.callbackClick:
+                self.view.removeEventCallbackPivy(
+                    coin.SoMouseButtonEvent.getClassTypeId(), self.callbackClick
+                )
+            if self.callbackMove:
+                self.view.removeEventCallbackPivy(
+                    coin.SoLocation2Event.getClassTypeId(), self.callbackMove
+                )
+            if self.callbackClick or self.callbackMove:
+                # Next line fixes https://github.com/FreeCAD/FreeCAD/issues/10469:
+                gui_utils.end_all_events()
+        except RuntimeError:
+            # the view has been deleted already
+            pass
+        self.callbackClick = None
+        self.callbackMove = None
 
     def _schedule_hints(self, hints):
         """Show ``hints`` in the status bar after the task panel has opened."""

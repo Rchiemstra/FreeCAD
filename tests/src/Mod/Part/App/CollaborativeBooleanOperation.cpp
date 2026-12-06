@@ -14,6 +14,7 @@
 #include <Mod/Part/App/FeaturePartBox.h>
 #include <Mod/Part/App/PartFeature.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -117,7 +118,7 @@ protected:
         // A cold installed FreeCADCmd must load the Part module and OCC before
         // publishing its first result.  Keep the poll responsive but allow a
         // bounded startup window on slower native CI hosts.
-        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
         while (std::chrono::steady_clock::now() < deadline) {
             const auto status =
                 _document->collaborationService().preparedEditStatus(executionId);

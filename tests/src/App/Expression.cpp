@@ -315,20 +315,24 @@ TEST_F(Expression, toString)
 
 TEST_F(Expression, test_pi_rad)
 {
-    auto constant = std::make_unique<App::ConstantExpression>(nullptr, "pi");
-    auto unit = std::make_unique<App::UnitExpression>(nullptr, Base::Quantity{}, "rad");
-    auto op = std::make_unique<App::OperatorExpression>(nullptr, constant.get(), App::OperatorExpression::UNIT, unit.get());
+    // OperatorExpression owns and deletes both operands.
+    auto op = std::make_unique<App::OperatorExpression>(
+        nullptr,
+        new App::ConstantExpression(nullptr, "pi"),
+        App::OperatorExpression::UNIT,
+        new App::UnitExpression(nullptr, Base::Quantity {}, "rad"));
     EXPECT_EQ(op->toString(), "pi rad");
-    op.release();
 }
 
 TEST_F(Expression, test_e_rad)
 {
-    auto constant = std::make_unique<App::ConstantExpression>(nullptr, "e");
-    auto unit = std::make_unique<App::UnitExpression>(nullptr, Base::Quantity{}, "rad");
-    auto op = std::make_unique<App::OperatorExpression>(nullptr, constant.get(), App::OperatorExpression::UNIT, unit.get());
+    // OperatorExpression owns and deletes both operands.
+    auto op = std::make_unique<App::OperatorExpression>(
+        nullptr,
+        new App::ConstantExpression(nullptr, "e"),
+        App::OperatorExpression::UNIT,
+        new App::UnitExpression(nullptr, Base::Quantity {}, "rad"));
     EXPECT_EQ(op->toString(), "e rad");
-    op.release();
 }
 
 class Evaluate: public ::testing::Test

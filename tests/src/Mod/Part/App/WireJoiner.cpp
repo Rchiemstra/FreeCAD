@@ -236,6 +236,8 @@ TEST_F(WireJoinerTest, setOutline)
     // In a document where WireJoiner::Build() is executed with setOutline() set to true there
     // should be at least a DocumentObject with "removed" in its label
     EXPECT_TRUE(foundRemovedOutline);
+
+    App::GetApplication().closeDocument(_docNameOutline.c_str());
 }
 
 TEST_F(WireJoinerTest, setTightBound)

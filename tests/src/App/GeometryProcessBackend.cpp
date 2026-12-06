@@ -12,16 +12,19 @@
 
 #include <gtest/gtest.h>
 
+#include <App/Application.h>
 #include <App/GeometryArchive.h>
 #include <App/GeometryJobManager.h>
 #include <App/GeometryProcessBackend.h>
 #include <App/GeometryWorkerMain.h>
+#include <src/TimeScale.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -46,22 +49,67 @@ public:
     static void start(GeometryJobManager& manager,
                       const std::filesystem::path& executable,
                       const std::filesystem::path& root,
-                      const std::chrono::milliseconds startupHeartbeat = 5s,
+                      const std::chrono::milliseconds startupHeartbeat
+                      = GeometryProcessBackendOptions {}.startupHeartbeatTimeout,
                       const std::chrono::milliseconds heartbeat = 2s)
     {
         GeometryProcessBackendOptions options;
         options.executable = executable;
         options.workspaceRoot = root;
         options.pollInterval = 5ms;
-        options.startupHeartbeatTimeout = startupHeartbeat;
-        options.heartbeatTimeout = heartbeat;
-        options.terminationGrace = 250ms;
+        options.startupHeartbeatTimeout = tests::scaledTimeout(startupHeartbeat);
+        options.heartbeatTimeout = tests::scaledTimeout(heartbeat);
+        options.terminationGrace = tests::scaledTimeout(250ms);
         options.completedArtifactRetention = 1h;
         manager.startProcessBackend(std::move(options));
+    }
+
+    static void startWithPreparedHook(GeometryJobManager& manager,
+                                      const std::filesystem::path& executable,
+                                      const std::filesystem::path& root,
+                                      std::function<void(GeometryJobId)> workerPrepared)
+    {
+        GeometryProcessBackendOptions options;
+        options.executable = executable;
+        options.workspaceRoot = root;
+        options.pollInterval = 5ms;
+        options.workerPrepared = std::move(workerPrepared);
+        manager.startProcessBackend(std::move(options));
+    }
+
+    static void stop(GeometryJobManager& manager)
+    {
+        manager._processBackend.reset();
     }
 };
 
 }  // namespace App::Internal
+
+namespace
+{
+
+// gtest never calls Application::destruct(), so the backend that the
+// Application constructor starts would still be dispatching while exit() runs
+// the static destructors of Qt and FreeCAD. Stop it after the last test: its
+// dispatcher joins every job thread, and this thread joins the dispatcher.
+// Helgrind's App target relies on that ordering (see helgrind-targets.txt).
+class ApplicationGeometryBackendEnvironment: public ::testing::Environment
+{
+public:
+    void TearDown() override
+    {
+        if (App::Application::GetARGC() != 0) {
+            App::Internal::GeometryProcessBackendTestAccess::stop(
+                App::GetApplication().geometryJobManager()
+            );
+        }
+    }
+};
+
+[[maybe_unused]] ::testing::Environment* const applicationGeometryBackendEnvironment
+    = ::testing::AddGlobalTestEnvironment(new ApplicationGeometryBackendEnvironment);
+
+}  // namespace
 
 namespace
 {
@@ -131,17 +179,20 @@ private:
     std::optional<std::string> previous;
 };
 
-// Starting the installed worker executable can take more than 10 s on a loaded test machine.
+// A job's deadline counts from submit, and before each worker starts the backend
+// hashes the worker and libFreeCADApp (over 100 MB in a debug build).  On a loaded
+// test machine that can take more than 10 s.  Only tests about deadlines pass a
+// short lifetime; for every other job the deadline must not be what ends it.
 constexpr std::chrono::milliseconds installedWorkerLifetime = 120s;
 
 GeometryJobRequest request(const std::string& operation,
-                           const std::chrono::milliseconds lifetime = 10s)
+                           const std::chrono::milliseconds lifetime = installedWorkerLifetime)
 {
     GeometryJobRequest value;
     value.operationType = operation;
     value.coalescing = GeometryJobCoalescing::None;
     value.inputDigest.assign(64, 'a');
-    value.deadline = std::chrono::steady_clock::now() + lifetime;
+    value.deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(lifetime);
     return value;
 }
 
@@ -164,7 +215,7 @@ std::optional<GeometryJobStatus> waitForTerminal(GeometryJobManager& manager,
                                                  const GeometryJobId id,
                                                  const std::chrono::milliseconds timeout = 30s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto status = manager.status(id);
         if (status && terminal(status->state)) {
@@ -177,12 +228,13 @@ std::optional<GeometryJobStatus> waitForTerminal(GeometryJobManager& manager,
 
 bool waitForProgress(GeometryJobManager& manager,
                      const GeometryJobId id,
-                     const std::chrono::milliseconds timeout)
+                     const std::chrono::milliseconds timeout,
+                     const double above = 0.0)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto status = manager.status(id);
-        if (status && status->progress.fraction > 0.0) {
+        if (status && status->progress.fraction > above) {
             return true;
         }
         std::this_thread::sleep_for(2ms);
@@ -193,7 +245,7 @@ bool waitForProgress(GeometryJobManager& manager,
 bool waitForNoJobDirectories(const std::filesystem::path& root,
                              const std::chrono::milliseconds timeout = 5s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         bool found = false;
         std::error_code error;
@@ -217,7 +269,7 @@ bool waitForNoJobDirectories(const std::filesystem::path& root,
 std::optional<unsigned long> findChildPid(const std::filesystem::path& root,
                                           const std::chrono::milliseconds timeout = 5s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         std::error_code error;
         for (std::filesystem::recursive_directory_iterator iterator(root, error), end;
@@ -272,7 +324,7 @@ bool processIsAlive(const unsigned long processId)
 bool waitForDead(const unsigned long processId,
                  const std::chrono::milliseconds timeout = 5s)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
     while (std::chrono::steady_clock::now() < deadline) {
         if (!processIsAlive(processId)) {
             return true;
@@ -336,6 +388,45 @@ TEST(GeometryProcessBackendTest, installedFreeCADCmdRoundTripsAValidatedProbe)
     EXPECT_EQ(decoded.archive->sections.front().bytes,
               (std::vector<std::uint8_t> {1, 3, 3, 7}));
     EXPECT_TRUE(waitForNoJobDirectories(unicodeRoot));
+}
+
+TEST(GeometryProcessBackendTest, applicationHeartbeatLimitsFollowTheTimeScale)
+{
+    constexpr auto variable = "FREECAD_GEOMETRY_WORKER_TIME_SCALE";
+    const App::Internal::GeometryProcessBackendOptions defaults;
+    const auto expectScale = [&](const char* value, const int scale) {
+        const ScopedEnvironment environment(variable, value);
+        const auto options = App::Internal::applicationGeometryProcessBackendOptions();
+        EXPECT_EQ(options.startupHeartbeatTimeout, defaults.startupHeartbeatTimeout * scale) << value;
+        EXPECT_EQ(options.heartbeatTimeout, defaults.heartbeatTimeout * scale) << value;
+    };
+    expectScale("20", 20);
+    expectScale("0", 1);
+    expectScale("-5", 1);
+    expectScale("fast", 1);
+    expectScale("1000", 100);
+}
+
+TEST(GeometryProcessBackendTest, defaultJobDeadlineFollowsTheTimeScale)
+{
+    using namespace std::chrono_literals;
+
+    const auto expectDeadline = [](const char* scale, const std::chrono::minutes expected) {
+        const ScopedEnvironment environment("FREECAD_GEOMETRY_WORKER_TIME_SCALE", scale);
+        App::GeometryJobManager manager(1, 1);
+        App::GeometryJobRequest request;
+        request.operationType = "test.geometry";
+        request.coalescingKey = "default-deadline";
+        request.inputDigest = "digest";
+        const auto before = std::chrono::steady_clock::now();
+        const auto status = manager.status(manager.submit(std::move(request)));
+        const auto after = std::chrono::steady_clock::now();
+        ASSERT_TRUE(status.has_value());
+        EXPECT_GE(status->deadline, before + expected) << scale;
+        EXPECT_LE(status->deadline, after + expected) << scale;
+    };
+    expectDeadline("1", 5min);
+    expectDeadline("20", 100min);
 }
 
 TEST(GeometryProcessBackendTest, installedWorkerDoesNotLoadTheLiveGuiUserProfile)
@@ -447,7 +538,7 @@ TEST(GeometryProcessBackendTest, classifiesCrashOomTimeoutAndLostHeartbeat)
     EXPECT_EQ(state->state, GeometryJobState::DeadlineExceeded);
     ASSERT_TRUE(manager.takeResult(timeout).has_value());
 
-    const auto noHeartbeat = manager.submit(request("Test.NoHeartbeat", 5s), archive());
+    const auto noHeartbeat = manager.submit(request("Test.NoHeartbeat"), archive());
     state = waitForTerminal(manager, noHeartbeat);
     ASSERT_TRUE(state.has_value());
     EXPECT_EQ(state->state, GeometryJobState::WorkerCrashed);
@@ -482,12 +573,34 @@ TEST(GeometryProcessBackendTest, cancellationOffersABoundedCooperativeExitFirst)
     Internal::GeometryProcessBackendTestAccess::start(
         manager, GEOMETRY_PROCESS_TEST_WORKER_PATH, directory.path);
     const auto id = manager.submit(request("Test.CooperativeCancel"), archive());
-    ASSERT_TRUE(waitForProgress(manager, id, 1s));
+    // Only a running worker can exit cooperatively; its first heartbeat reports 0.1.
+    ASSERT_TRUE(waitForProgress(manager, id, 5s, 0.05));
     ASSERT_TRUE(manager.cancel(id));
     const auto status = waitForTerminal(manager, id);
     ASSERT_TRUE(status.has_value());
     EXPECT_EQ(status->state, GeometryJobState::Cancelled);
     EXPECT_NE(status->diagnostic.find("cooperatively"), std::string::npos);
+    ASSERT_TRUE(manager.takeResult(id).has_value());
+    EXPECT_TRUE(waitForNoJobDirectories(directory.path));
+}
+
+TEST(GeometryProcessBackendTest, cancellationDuringPreparationNeverStartsTheWorker)
+{
+    TemporaryDirectory directory;
+    std::atomic_bool cancelled {false};
+    GeometryJobManager manager(1, 2);
+    Internal::GeometryProcessBackendTestAccess::startWithPreparedHook(
+        manager,
+        GEOMETRY_PROCESS_TEST_WORKER_PATH,
+        directory.path,
+        [&](const GeometryJobId id) { cancelled = manager.cancel(id); });
+    const auto id = manager.submit(request("Test.CooperativeCancel"), archive());
+    const auto status = waitForTerminal(manager, id);
+    ASSERT_TRUE(status.has_value());
+    EXPECT_TRUE(cancelled);
+    EXPECT_EQ(status->state, GeometryJobState::Cancelled);
+    EXPECT_NE(status->diagnostic.find("before its worker started"), std::string::npos)
+        << status->diagnostic;
     ASSERT_TRUE(manager.takeResult(id).has_value());
     EXPECT_TRUE(waitForNoJobDirectories(directory.path));
 }
