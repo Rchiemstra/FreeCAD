@@ -1043,6 +1043,41 @@ TEST_F(DeferredDocumentObserverDeliveryTest, CreatedObjectObserverCannotCloseDoc
     _guiDocument = nullptr;
 }
 
+TEST_F(DeferredDocumentObserverDeliveryTest, NonClosableDocumentRefusesPythonCloseWithoutExclusion)
+{
+    ASSERT_TRUE(_document->isClosable());
+    ASSERT_FALSE(_document->isCloseExcluded());
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* name = PyUnicode_FromString(_documentName.c_str());
+        ASSERT_NE(name, nullptr);
+        ASSERT_EQ(PyDict_SetItemString(_globals, "target_document", name), 0);
+        Py_DECREF(name);
+    }
+    _document->setClosable(false);
+    const auto result = runPython(
+        _globals,
+        "import FreeCAD\n"
+        "try:\n"
+        "    FreeCAD.closeDocument(target_document)\n"
+        "except RuntimeError as error:\n"
+        "    non_closable_error = str(error)\n"
+        "else:\n"
+        "    non_closable_error = ''\n"
+    );
+    // Restore before assertions, including when a failed close removed the document.
+    auto* live = App::GetApplication().getDocument(_documentName.c_str());
+    if (live) {
+        live->setClosable(true);
+    }
+    ASSERT_TRUE(result);
+    ASSERT_EQ(live, _document);
+    Base::PyGILStateLocker gil;
+    const auto error = pythonGlobalString(_globals, "non_closable_error");
+    EXPECT_NE(error.find("not closable"), std::string::npos) << error;
+    EXPECT_NE(error.find(_documentName), std::string::npos) << error;
+}
+
 TEST_F(DeferredDocumentObserverDeliveryTest, OwnerThreadCloseExclusionRefusesGuiCloseUntilRelease)
 {
     // The owner thread acquires and releases the close guard while this GUI
