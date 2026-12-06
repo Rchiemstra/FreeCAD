@@ -25,6 +25,7 @@
 #include "App/private/MainThreadSignalTestHooks.h"
 #include "App/private/PreparedLabelReferenceUpdates.h"
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <algorithm>
 #include <atomic>
@@ -585,7 +586,7 @@ public:
     bool waitUntilEntered(std::chrono::milliseconds timeout = std::chrono::seconds(2))
     {
         std::unique_lock lock(_mutex);
-        return _changed.wait_for(lock, timeout, [&] { return _entered; });
+        return _changed.wait_for(lock, tests::scaledTimeout(timeout), [&] { return _entered; });
     }
 
     void release()
@@ -638,7 +639,9 @@ public:
     bool waitUntilExpected(std::chrono::milliseconds timeout = std::chrono::seconds(2))
     {
         std::unique_lock lock(_mutex);
-        return _changed.wait_for(lock, timeout, [&] { return _entered >= _expected; });
+        return _changed.wait_for(lock, tests::scaledTimeout(timeout), [&] {
+            return _entered >= _expected;
+        });
     }
 
     void release()
@@ -801,7 +804,9 @@ public:
         std::chrono::milliseconds timeout = std::chrono::seconds(5))
     {
         std::unique_lock lock(_mutex);
-        return _changed.wait_for(lock, timeout, [&] { return !_tasks.empty(); });
+        return _changed.wait_for(lock, tests::scaledTimeout(timeout), [&] {
+            return !_tasks.empty();
+        });
     }
 
 private:
@@ -1784,6 +1789,25 @@ TEST_F(DocumentCollaborationServiceTest, sessionsAreAdvisoryAndCancellable)
     EXPECT_EQ(cancelled->cancellationReason(), std::optional<std::string>("done"));
 }
 
+TEST_F(DocumentCollaborationServiceTest, onlyIdleSessionsAreDiscarded)
+{
+    auto& service = _document->collaborationService();
+    EXPECT_FALSE(service.discardUnadoptedEditSession({}));
+    EXPECT_FALSE(service.discardUnadoptedEditSession("no-such-session"));
+
+    const auto idle = service.beginEditSession("actor-b");
+    const auto executionId = service.prepareEditAsync(
+        _session.sessionId(), "pending", detachedIntent("After"), "native-detached-test");
+    ASSERT_TRUE(service.preparedEditStatus(executionId).has_value());
+
+    // A preparation still refers to the first session, so only the idle one goes.
+    EXPECT_FALSE(service.discardUnadoptedEditSession(_session.sessionId()));
+    EXPECT_TRUE(service.sessionStatus(_session.sessionId()).has_value());
+    EXPECT_TRUE(service.discardUnadoptedEditSession(idle.sessionId()));
+    EXPECT_FALSE(service.sessionStatus(idle.sessionId()).has_value());
+    EXPECT_FALSE(service.discardUnadoptedEditSession(idle.sessionId()));
+}
+
 TEST_F(DocumentCollaborationServiceTest, dirtyLiveDocumentKeepsStatusAndCancellationAvailable)
 {
     const auto executionId = _document->collaborationService().prepareEditAsync(
@@ -1958,7 +1982,7 @@ TEST_F(DocumentCollaborationServiceTest, PythonCloseReleasesGilWhileDrainingAdmi
         std::mutex watchdogMutex; std::condition_variable watchdogChanged; bool done = false;
         std::thread watchdog([&] {
             std::unique_lock lock(watchdogMutex);
-            if (!watchdogChanged.wait_for(lock, 20s, [&] { return done; })) std::_Exit(91);
+            if (!watchdogChanged.wait_for(lock, tests::scaledTimeout(20s), [&] { return done; })) std::_Exit(91);
         });
         if (!Py_IsInitialized() || MainThreadSignalConfig::hasHooks()) std::_Exit(92);
         // The existing self-pin rule still refuses rather than waiting on itself.
@@ -1987,7 +2011,7 @@ TEST_F(DocumentCollaborationServiceTest, PythonCloseReleasesGilWhileDrainingAdmi
         });
         std::optional<Base::PyGILStateRelease> mainGil;
         if (PyGILState_Check()) mainGil.emplace();
-        if (enteredFuture.wait_for(5s) != std::future_status::ready) std::_Exit(97);
+        if (enteredFuture.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) std::_Exit(97);
         const std::string script = "import FreeCAD\nFreeCAD.closeDocument('" + _documentName + "')\n";
         auto closing = std::async(std::launch::async, [&] {
             Base::PyGILStateLocker gil;
@@ -1997,7 +2021,7 @@ TEST_F(DocumentCollaborationServiceTest, PythonCloseReleasesGilWhileDrainingAdmi
         if (!markedClosing.waitUntilEntered(5s)) std::_Exit(98);
         requestPython.set_value();
         markedClosing.release();
-        if (closing.wait_for(5s) != std::future_status::ready || !closing.get()) std::_Exit(99);
+        if (closing.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready || !closing.get()) std::_Exit(99);
         pinOwner.join();
         Internal::DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(nullptr);
         mainGil.reset();
@@ -2116,22 +2140,31 @@ TEST_F(DocumentCollaborationServiceTest, callsStartedAfterSealRejectWithoutTouch
     auto cancellation = std::async(std::launch::async, [&] {
         return service->cancelEdit(_session.sessionId(), "sealed rejection");
     });
+    auto discard = std::async(std::launch::async, [&] {
+        return service->discardUnadoptedEditSession(_session.sessionId());
+    });
 
     const bool statusReady =
         status.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     const bool cancellationReady =
         cancellation.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool discardReady =
+        discard.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     afterDrain.release();
     Internal::DocumentCollaborationServiceTestAccess::setPostAccessDrainHook(nullptr);
 
     EXPECT_TRUE(drained);
     EXPECT_TRUE(statusReady);
     EXPECT_TRUE(cancellationReady);
+    EXPECT_TRUE(discardReady);
     if (statusReady) {
         EXPECT_FALSE(status.get().has_value());
     }
     if (cancellationReady) {
         EXPECT_FALSE(cancellation.get());
+    }
+    if (discardReady) {
+        EXPECT_FALSE(discard.get());
     }
     ASSERT_EQ(close.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     const bool closed = close.get();
@@ -2271,7 +2304,7 @@ class BoundedHookBarrier
 {
 public:
     explicit BoundedHookBarrier(std::chrono::milliseconds waitTimeout = std::chrono::seconds(5))
-        : _state(std::make_shared<State>(waitTimeout))
+        : _state(std::make_shared<State>(tests::scaledTimeout(waitTimeout)))
     {
         std::lock_guard lock(activeMutex());
         activeState() = _state;
@@ -2307,7 +2340,9 @@ public:
     [[nodiscard]] bool waitUntilEntered(std::chrono::milliseconds timeout = std::chrono::seconds(5)) const
     {
         std::unique_lock lock(_state->mutex);
-        return _state->changed.wait_for(lock, timeout, [&] { return _state->entered; });
+        return _state->changed.wait_for(lock, tests::scaledTimeout(timeout), [&] {
+            return _state->entered;
+        });
     }
 
     void release()
@@ -2612,10 +2647,13 @@ struct IsolatedSubprocessResult
 # endif
 }
 
+// With a startMarker the timeout begins when the child has printed it, so that a slow start of the
+// child on a loaded machine does not use up the time.
 [[nodiscard]] IsolatedSubprocessResult runIsolatedSubprocess(
     const std::string& testFilter,
     const std::string& modeValue,
-    const std::chrono::milliseconds timeout
+    const std::chrono::milliseconds timeout,
+    const std::string& startMarker = {}
 )
 {
     IsolatedSubprocessResult result;
@@ -2670,7 +2708,11 @@ struct IsolatedSubprocessResult
 
     std::string filterArg = "--gtest_filter=" + testFilter;
     std::string colorArg = "--gtest_color=no";
-    char* argv[] = {exePath.data(), filterArg.data(), colorArg.data(), nullptr};
+    // The child reads its mode from the environment. The argument only shows the mode in the
+    // command line, where freecad-valgrind.sh selects children by it.
+    std::string modeArg = "--isolated-mode=" + modeValue;
+    char* argv[]
+        = {exePath.data(), filterArg.data(), colorArg.data(), modeArg.data(), nullptr};
 
     const std::string modePrefix = std::string(kIsolatedTestModeEnv) + "=";
     std::vector<std::string> envStorage;
@@ -2719,7 +2761,9 @@ struct IsolatedSubprocessResult
         }
     };
 
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    bool waitingForStart = !startMarker.empty();
+    auto deadline = std::chrono::steady_clock::now()
+        + tests::scaledTimeout(waitingForStart ? std::chrono::seconds(60) : timeout);
     bool childReaped = false;
     bool pipeOpen = true;
     int status = 0;
@@ -2743,6 +2787,10 @@ struct IsolatedSubprocessResult
             const int prc = ::poll(&pfd, 1, pollMs);
             if (prc > 0) {
                 drainPipe(pipeOpen);
+            }
+            if (waitingForStart && result.output.find(startMarker) != std::string::npos) {
+                waitingForStart = false;
+                deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
             }
         }
         else {
@@ -2771,7 +2819,8 @@ struct IsolatedSubprocessResult
 [[nodiscard]] IsolatedSubprocessResult runIsolatedSubprocess(
     const std::string&,
     const std::string&,
-    const std::chrono::milliseconds
+    const std::chrono::milliseconds,
+    const std::string& = {}
 )
 {
     IsolatedSubprocessResult result;
@@ -2818,7 +2867,7 @@ template<typename Runner>
         return IsolatedDispatchOutcome::CompletedInParent;
     }
     EXPECT_FALSE(result.timedOut) << "isolated subprocess for " << filter << " timed out after "
-                                  << timeout.count() << " ms:\n"
+                                  << tests::scaledTimeout(timeout).count() << " ms:\n"
                                   << result.output;
     if (result.timedOut) {
         return IsolatedDispatchOutcome::CompletedInParent;
@@ -2846,7 +2895,9 @@ template<typename Runner>
         modeValue,
         timeout,
         kIsolatedSubprocessSupported,
-        &runIsolatedSubprocess,
+        [](const std::string& filter, const std::string& mode, const std::chrono::milliseconds limit) {
+            return runIsolatedSubprocess(filter, mode, limit);
+        },
         skipReason
     );
 }
@@ -2860,7 +2911,7 @@ template<typename Runner>
     auto closeFuture = std::async(std::launch::async, [docName] {
         return App::GetApplication().closeDocument(docName.c_str());
     });
-    if (closeFuture.wait_for(timeout) != std::future_status::ready) {
+    if (closeFuture.wait_for(tests::scaledTimeout(timeout)) != std::future_status::ready) {
         terminateIsolatedChildOnTimeout(
             std::string("[") + context + "] closeDocument timed out after "
             + std::to_string(timeout.count()) + " ms for " + docName
@@ -3858,7 +3909,7 @@ void runHarnessHookTimeoutPhase(
         });
 
         EXPECT_TRUE(afterDrain.waitUntilEntered(std::chrono::seconds(5)));
-        const auto closeStatus = close.wait_for(closeWaitTimeout);
+        const auto closeStatus = close.wait_for(tests::scaledTimeout(closeWaitTimeout));
         if (closeStatus != std::future_status::ready) {
             releaseGateBeforeFutureJoin.runNow();
             if (close.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
@@ -3923,7 +3974,8 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
     RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS(
         "boundedTestHarnessTimeoutReportsFailureAndCleansUp",
         "boundedTestHarnessTimeoutReportsFailureAndCleansUp",
-        std::chrono::seconds(30)
+        // More than the limits of the three children below together.
+        std::chrono::seconds(120)
     );
 
     // 1. BoundedHookBarrier timeout path: an unreleased hook wait expires within its bound,
@@ -3939,7 +3991,9 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
         const auto injected = runIsolatedSubprocess(
             "DocumentCollaborationServiceTest.boundedTestHarnessTimeoutReportsFailureAndCleansUp",
             "harness_injected_close_timeout",
-            std::chrono::seconds(3)
+            // Long enough to start the child on a loaded machine, and shorter than the 30 s
+            // the hook holds close when the cleanup does not release it.
+            std::chrono::seconds(10)
         );
         ASSERT_TRUE(injected.supported);
         ASSERT_TRUE(injected.started) << injected.startError;
@@ -3982,7 +4036,8 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
         const auto result = runIsolatedSubprocess(
             "DocumentCollaborationServiceTest.boundedTestHarnessTimeoutReportsFailureAndCleansUp",
             "harness_timeout_probe",
-            std::chrono::seconds(2)
+            std::chrono::seconds(2),
+            "entered harness_timeout_probe"
         );
         ASSERT_TRUE(result.supported);
         ASSERT_TRUE(result.started) << result.startError;
@@ -4010,7 +4065,7 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
         const auto skipped = runIsolatedSubprocess(
             "DocumentCollaborationServiceTest.boundedTestHarnessTimeoutReportsFailureAndCleansUp",
             "harness_unsupported_skip_probe",
-            std::chrono::seconds(5)
+            std::chrono::seconds(10)
         );
         ASSERT_TRUE(skipped.supported);
         ASSERT_TRUE(skipped.started) << skipped.startError;

@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "description": "Curated legacy and cross-version .FCStd fixtures opened, validated, and round-tripped by the backward-compatibility CI gate.",
+  "fixtures": [
+    {
+      "path": "data/tests/Crank.fcstd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "data/tests/PadTest.fcstd",
+      "min_objects": 1,
+      "recompute": false,
+      "roundtrip_save": true
+    },
+    {
+      "path": "data/tests/PocketTest.fcstd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "data/tests/ProjectTest.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "tests/src/Mod/PartDesign/App/TestModels/ModelFromV021.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "tests/src/Mod/PartDesign/App/TestModels/TwoLengthsPadWithExpression.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "src/Mod/Part/parttests/TestTangentMode3-0.21.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "src/Mod/PartDesign/PartDesignTests/Fixtures/InvoluteGear_v0-20.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "src/Mod/PartDesign/PartDesignTests/Fixtures/InternalInvoluteGear_v0-20.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "src/Mod/Sketcher/SketcherTests/TestSketchCarbonCopyReverseMapping.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "src/Mod/CAM/CAMTests/Fixtures/OpHelix_v0-21.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "src/Mod/BIM/bimtests/test_structure_column_flip_v1_0_v1_1.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "src/Mod/Fem/femtest/data/open/all_objects_de9b3fb438.FCStd",
+      "min_objects": 5,
+      "recompute": false,
+      "roundtrip_save": true
+    },
+    {
+      "path": "tools/freecad_git/tests/fixtures/basic.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    },
+    {
+      "path": "tools/freecad_git/tests/fixtures/spreadsheet.FCStd",
+      "min_objects": 1,
+      "recompute": true,
+      "roundtrip_save": true
+    }
+  ]
+}

@@ -27,8 +27,12 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from pivy import coin
+
+import Draft
 import FreeCAD as App
 from draftguitools import gui_lines
+from drafttests import test_base
 
 
 class DraftGuiLines(unittest.TestCase):
@@ -159,3 +163,34 @@ class DraftGuiLines(unittest.TestCase):
         draw_update.assert_called_once_with(first)
         undolast.assert_called_once_with()
         finish.assert_called_once_with(cont=None, closed=True)
+
+
+class DraftGuiWireArrows(test_base.DraftTestCaseDoc):
+    """Tests for the arrow symbols at the ends of a wire."""
+
+    def test_arrows_are_only_removed_from_a_shown_wire(self):
+        """Coin reports an error when a node is removed that is not a child."""
+        invalid = []
+        remove_child = coin.SoGroup.removeChild
+
+        def checked_remove_child(group, child):
+            if group.findChild(child) < 0:
+                invalid.append(child)
+            else:
+                remove_child(group, child)
+
+        with mock.patch.object(coin.SoGroup, "removeChild", checked_remove_child):
+            wire = Draft.make_wire([App.Vector(0, 0, 0), App.Vector(10, 0, 0)])
+            vobj = wire.ViewObject
+            for visible in (True, False, False, True):
+                vobj.Visibility = visible
+                for arrow in ("Dot", "Arrow"):
+                    with self.subTest(visible=visible, arrow=arrow):
+                        vobj.ArrowTypeStart = arrow
+                        vobj.ArrowTypeEnd = arrow
+                        vobj.ArrowSizeStart = 2 if arrow == "Dot" else 3
+                        children = list(vobj.RootNode.getChildren())
+                        self.assertEqual(children.count(vobj.Proxy.pt1), int(visible))
+                        self.assertEqual(children.count(vobj.Proxy.pt2), int(visible))
+
+        self.assertEqual(invalid, [], "removed an arrow that was not in the scene")

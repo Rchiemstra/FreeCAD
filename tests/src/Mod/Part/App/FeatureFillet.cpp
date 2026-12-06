@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include <src/App/InitApplication.h>
 
 #include "PartTestHelpers.h"
@@ -126,7 +128,8 @@ TEST_F(FeatureFilletTest, testMustExecute)
 TEST_F(FeatureFilletTest, testGetProviderName)
 {
     // Act
-    _fillet->execute();
+    // Without inputs this fails, and the caller owns the returned error
+    const std::unique_ptr<App::DocumentObjectExecReturn> error {_fillet->execute()};
     const char* name = _fillet->getViewProviderName();
     // Assert
     EXPECT_STREQ(name, "PartGui::ViewProviderFillet");

@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <future>
 #include <functional>
 #include <memory>
@@ -201,6 +202,12 @@ public:
     }
 
     [[nodiscard]] DocumentCommandSnapshot commandStatus(DocumentCommandId id) const;
+    /** Wait for a matching active recompute to leave the lane, up to the deadline.
+     *  On the owner thread, return immediately. Return false if the ID was not active. */
+    [[nodiscard]] bool waitForActiveRecompute(
+        DocumentRecomputeId id,
+        std::chrono::steady_clock::time_point deadline
+    ) const;
     [[nodiscard]] std::optional<DocumentRecomputeSnapshot> recomputeStatus(
         DocumentRecomputeId id) const;
     [[nodiscard]] bool cancelCommand(DocumentCommandId id, std::string reason = {});
@@ -416,6 +423,13 @@ private:
             || (_active && _active->command.kind == DocumentCommandKind::Close);
     }
 
+    static void rethrowFailure(const std::exception_ptr& failure)
+    {
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    }
+
     template<typename Fn>
     static auto makeDispatchTask(
         Fn&& fn
@@ -430,10 +444,14 @@ private:
         using Invocation = std::conditional_t<std::is_lvalue_reference_v<Fn>,
                                               QualifiedFn&, QualifiedFn&&>;
         auto sharedFn = std::make_shared<StoredFn>(std::forward<Fn>(fn));
-        auto promise = std::make_shared<std::promise<Result>>();
-        auto future = promise->get_future();
+        // Moving a result into the future can throw. std::promise lets that exception
+        // through std::call_once, which ThreadSanitizer then never sees finished, so the
+        // set_exception() that follows waits forever. std::packaged_task catches it first.
+        auto deliver = std::make_shared<std::packaged_task<Result(const std::function<Result()>&)>>(
+            [](const std::function<Result()>& take) -> Result { return take(); });
+        auto future = deliver->get_future();
         std::function<void(const std::function<void()>&)> task =
-            [promise, sharedFn](const std::function<void()>& finishDispatch) mutable {
+            [deliver, sharedFn](const std::function<void()>& finishDispatch) mutable {
                 std::exception_ptr failure;
                 if constexpr (std::is_void_v<Result>) {
                     try {
@@ -444,12 +462,7 @@ private:
                     }
                     sharedFn.reset();
                     finishDispatch();
-                    if (failure) {
-                        promise->set_exception(failure);
-                    }
-                    else {
-                        promise->set_value();
-                    }
+                    (*deliver)([&failure] { rethrowFailure(failure); });
                 }
                 else if constexpr (std::is_reference_v<Result>) {
                     std::remove_reference_t<Result>* resultPtr = nullptr;
@@ -461,12 +474,10 @@ private:
                     }
                     sharedFn.reset();
                     finishDispatch();
-                    if (failure) {
-                        promise->set_exception(failure);
-                    }
-                    else {
-                        promise->set_value(*resultPtr);
-                    }
+                    (*deliver)([&failure, resultPtr]() -> Result {
+                        rethrowFailure(failure);
+                        return *resultPtr;
+                    });
                 }
                 else {
                     std::optional<Result> result;
@@ -478,17 +489,20 @@ private:
                     }
                     sharedFn.reset();
                     finishDispatch();
-                    if (failure) {
-                        promise->set_exception(failure);
-                    }
-                    else {
-                        try {
-                            promise->set_value(std::move(*result));
-                        }
-                        catch (...) {
-                            promise->set_exception(std::current_exception());
-                        }
-                    }
+                    (*deliver)([&failure, &result]() -> Result {
+                        rethrowFailure(failure);
+                        // Destroy the lane's object on this owner thread before the future
+                        // wakes a waiter, also when moving it out throws.
+                        struct Release
+                        {
+                            std::optional<Result>& value;
+                            ~Release()
+                            {
+                                value.reset();
+                            }
+                        } release {result};
+                        return std::move(*result);
+                    });
                 }
             };
         return {std::move(future), std::move(task)};
@@ -553,6 +567,7 @@ private:
     void executeActiveRecompute();
     [[nodiscard]] bool executeInstantCommand(ActiveCommand& command);
     void pumpActiveRecompute(ActiveCommand& command);
+    [[nodiscard]] bool activeRecomputeMatchesLocked(DocumentRecomputeId id) const;
     [[nodiscard]] DocumentRecomputeSnapshot recomputeSnapshotFromObservation(
         const DocumentCommandRecomputeObservation& observation) const;
     void completeActiveCommand(DocumentCommandState state, std::string diagnostic = {});
@@ -581,6 +596,7 @@ private:
     std::thread::id _ownerThreadId {};
     mutable std::mutex _mutex;
     mutable std::condition_variable _workAvailable;
+    mutable std::condition_variable _recomputeFinished;
     bool _threadReady {false};
     bool _shutdownRequested {false};
     std::string _shutdownReason;

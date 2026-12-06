@@ -509,7 +509,15 @@ std::string findSoleFcrashIn(const std::string& path)
 // leaving the release build with nothing to crash on.
 static int* volatile deliberateNullTarget = nullptr;
 
-extern "C" FC_NOINLINE void crashReporterFaultSite()
+// The null store is the point of the test. UBSan would report it and exit before the hardware fault
+// reaches the crash handler under test, so only this function opts out of that check.
+#if defined(__GNUC__) || defined(__clang__)
+# define FC_NO_SANITIZE_NULL __attribute__((no_sanitize("null")))
+#else
+# define FC_NO_SANITIZE_NULL
+#endif
+
+extern "C" FC_NOINLINE FC_NO_SANITIZE_NULL void crashReporterFaultSite()
 {
     volatile int* p = deliberateNullTarget;
     *p = 13;

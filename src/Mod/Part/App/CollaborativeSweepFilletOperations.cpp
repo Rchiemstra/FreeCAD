@@ -30,7 +30,6 @@
 
 #include <algorithm>
 #include <charconv>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -682,7 +681,6 @@ App::CollaborativeOperationPreparation prepareSweep(
     request.operationType = std::string(Part::CollaborativeSweepOperationType);
     request.coalescingKey = resultReference.identity;
     request.inputDigest = sectionDigest(archive.sections);
-    request.deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
     App::CollaborativeOperationPreparation::IsolatedTask isolated {
         std::move(request),
         std::move(archive),
@@ -750,7 +748,6 @@ App::CollaborativeOperationPreparation prepareFillet(
     request.operationType = std::string(Part::CollaborativeFilletOperationType);
     request.coalescingKey = resultReference.identity;
     request.inputDigest = sectionDigest(archive.sections);
-    request.deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
     App::CollaborativeOperationPreparation::IsolatedTask isolated {
         std::move(request),
         std::move(archive),
