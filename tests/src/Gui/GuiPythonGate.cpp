@@ -13,6 +13,7 @@
 #include <App/MainThreadSignal.h>
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
+#include <Base/Translation.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
 
@@ -20,6 +21,7 @@
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -28,6 +30,7 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEventLoop>
+#include <QMetaObject>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QTimer>
@@ -513,6 +516,26 @@ void ensureQtApplication()
     new QApplication(argc, argv);
 }
 
+void invokeTranslationOnMain(std::function<void()>&& fn, bool blocking)
+{
+    EXPECT_TRUE(blocking);
+    const bool released = !PyGILState_Check();
+    EXPECT_TRUE(released) << "Translation must release the worker GIL before waiting on Qt";
+    QMetaObject::invokeMethod(
+        QCoreApplication::instance(),
+        [fn = std::move(fn), released] {
+            // Exercise Python on the GUI thread while the worker waits. Avoid
+            // deadlocking on a regression so the assertion can report it.
+            std::optional<Base::PyGILStateLocker> gil;
+            if (released) {
+                gil.emplace();
+            }
+            fn();
+        },
+        Qt::BlockingQueuedConnection
+    );
+}
+
 struct CallbackDrain
 {
     int ran = 0;
@@ -531,6 +554,44 @@ void onScheduledPump(std::size_t processed)
     sawFullBatch |= processed == 64;
 }
 }  // namespace
+
+TEST_F(GuiPythonGateTest, WorkerTranslationsReleaseGilWhileWaitingOnQt)
+{
+    ensureQtApplication();
+    ASSERT_NE(Base::Translation::getTranslator(), nullptr);
+    // Both the GUI marshal hooks and the Qt queue fallback must work for
+    // callers with and without a Python thread state.
+    for (const bool useHooks : {true, false}) {
+        tests::ScopedMainThreadHooks hooks(
+            useHooks ? &testIsMainThread : nullptr,
+            useHooks ? &invokeTranslationOnMain : nullptr,
+            nullptr
+        );
+        for (const bool holdGil : {true, false}) {
+            SCOPED_TRACE(::testing::Message() << "hooks=" << useHooks << " GIL=" << holdGil);
+            QEventLoop loop;
+            QTimer::singleShot(5s, &loop, &QEventLoop::quit);
+            bool finished = false;
+            std::thread worker([&] {
+                std::optional<Base::PyGILStateLocker> gil;
+                if (holdGil) {
+                    gil.emplace();
+                }
+                EXPECT_EQ(bool(PyGILState_Check()), holdGil);
+                EXPECT_FALSE(Base::Translation::installTranslator("missing-gui-gate-test.qm"));
+                EXPECT_TRUE(Base::Translation::removeTranslators({"missing-gui-gate-test.qm"}));
+                EXPECT_EQ(bool(PyGILState_Check()), holdGil);
+                QMetaObject::invokeMethod(&loop, [&] {
+                    finished = true;
+                    loop.quit();
+                }, Qt::QueuedConnection);
+            });
+            loop.exec();
+            EXPECT_TRUE(finished);
+            worker.join();
+        }
+    }
+}
 
 TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
 {
@@ -636,9 +697,12 @@ TEST(GuiPythonGateShutdownDeathTest, CleanupJoinsTimedOutProbe)
         EXPECT_TRUE(Py_IsInitialized());
         EXPECT_TRUE(PyGILState_Check());
         PyGILState_Release(state);
+        // Cleanup is also safe without the GIL, and repeated shutdown joins
+        // nothing. A normal exit records the subprocess's coverage counters.
+        Gui::GuiPythonGate::shutdownProbeService();
         EXPECT_EQ(admit(), Result::RejectedGilBusy);
         EXPECT_EQ(shutdownRequests, 1);
-        _Exit(::testing::Test::HasFailure() ? 1 : 0);
+        std::exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
 }
 
@@ -720,9 +784,41 @@ TEST(GuiPythonGateShutdownDeathTest, HostFinalizationJoinsTimedOutProbe)
             }
             EXPECT_EQ(Py_FinalizeEx(), 0);
             EXPECT_TRUE(hostShutdownChecked);
-            _Exit(::testing::Test::HasFailure() ? 1 : 0);
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
         },
         ::testing::ExitedWithCode(0),
         ""
     );
+}
+
+TEST(GuiPythonGateShutdownDeathTest, ExitRegistrationCanRetryAfterPythonErrors)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        // A host may call this before initializing Python. Registration must
+        // still be possible later, including after a failing Python hook.
+        EXPECT_FALSE(Py_IsInitialized());
+        Gui::GuiPythonGate::registerProbeShutdownAtExit();
+        Py_Initialize();
+        EXPECT_EQ(PyRun_SimpleString(
+            "import sys\n"
+            "sys.modules['atexit'] = None\n"), 0);
+        EXPECT_THROW(Gui::GuiPythonGate::registerProbeShutdownAtExit(), Base::PyException);
+        PyErr_Clear();
+        EXPECT_EQ(PyRun_SimpleString(
+            "del sys.modules['atexit']\n"
+            "import atexit\n"
+            "original_register = atexit.register\n"
+            "def failing_register(callback):\n"
+            "    raise RuntimeError('registration failure for test')\n"
+            "atexit.register = failing_register\n"), 0);
+        EXPECT_THROW(Gui::GuiPythonGate::registerProbeShutdownAtExit(), Base::PyException);
+        PyErr_Clear();
+        EXPECT_EQ(PyRun_SimpleString("atexit.register = original_register\n"), 0);
+        EXPECT_NO_THROW(Gui::GuiPythonGate::registerProbeShutdownAtExit());
+        EXPECT_NO_THROW(Gui::GuiPythonGate::registerProbeShutdownAtExit());
+        EXPECT_EQ(Py_FinalizeEx(), 0);
+        Gui::GuiPythonGate::shutdownProbeService();
+        std::exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
 }
