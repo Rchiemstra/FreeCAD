@@ -592,9 +592,12 @@ TEST_F(TopoShapeExpansionTest, makeElementWiresCombinesWires)
     std::vector<TopoShape> shapes2 {TopoShape(edge3, 4L), TopoShape(edge4, 4L)};
     //    std::vector<TopoShape> shapes {edge1, edge2};
     // Act
-    auto& wire1 = (new TopoShape {})->makeElementWires(shapes);
-    auto& wire2 = (new TopoShape {})->makeElementWires(shapes2);
-    auto& topoShape = (new TopoShape {})->makeElementWires({wire1, wire2});
+    TopoShape wire1;
+    wire1.makeElementWires(shapes);
+    TopoShape wire2;
+    wire2.makeElementWires(shapes2);
+    TopoShape topoShape;
+    topoShape.makeElementWires({wire1, wire2});
     auto elements = elementMap((topoShape));
     Base::BoundBox3d bb = topoShape.getBoundBox();
     // Assert shape is correct
@@ -1886,13 +1889,16 @@ TEST_F(TopoShapeExpansionTest, makeElementLoft)
                                     // resulting name.
     std::vector<TopoShape> shapes = {wire1ts, wire2ts};
     // Act
-    auto& topoShape = (new TopoShape())->makeElementLoft(shapes, IsSolid::notSolid, IsRuled::notRuled);
-    auto& topoShape2 = (new TopoShape())->makeElementLoft(shapes, IsSolid::solid, IsRuled::notRuled);
-    auto& topoShape3 = (new TopoShape())->makeElementLoft(shapes, IsSolid::notSolid, IsRuled::ruled);
-    auto& topoShape4 = (new TopoShape())->makeElementLoft(shapes, IsSolid::solid, IsRuled::ruled);
-    auto& topoShape5
-        = (new TopoShape())
-              ->makeElementLoft(shapes, IsSolid::notSolid, IsRuled::notRuled, IsClosed::closed);
+    TopoShape topoShape;
+    topoShape.makeElementLoft(shapes, IsSolid::notSolid, IsRuled::notRuled);
+    TopoShape topoShape2;
+    topoShape2.makeElementLoft(shapes, IsSolid::solid, IsRuled::notRuled);
+    TopoShape topoShape3;
+    topoShape3.makeElementLoft(shapes, IsSolid::notSolid, IsRuled::ruled);
+    TopoShape topoShape4;
+    topoShape4.makeElementLoft(shapes, IsSolid::solid, IsRuled::ruled);
+    TopoShape topoShape5;
+    topoShape5.makeElementLoft(shapes, IsSolid::notSolid, IsRuled::notRuled, IsClosed::closed);
     auto elements = elementMap((topoShape));
     // Assert that we haven't broken the basic Loft functionality
     EXPECT_EQ(topoShape.countSubElements("Wire"), 4);
@@ -1940,12 +1946,12 @@ TEST_F(TopoShapeExpansionTest, makeElementLoftAllowsDistinctProfilesWithSameCent
     std::vector<TopoShape> shapes = {smallerProfile, biggerProfile};
 
     // Act: the previous code raised Base::CADKernelError here because the centers of gravity match.
-    auto* loft = new TopoShape();
-    ASSERT_NO_THROW(loft->makeElementLoft(shapes, IsSolid::notSolid, IsRuled::ruled));  // NOLINT
+    TopoShape loft;
+    ASSERT_NO_THROW(loft.makeElementLoft(shapes, IsSolid::notSolid, IsRuled::ruled));  // NOLINT
 
     // Assert: the result is the flat frame between the 5x5 and the 10x10 square.
-    EXPECT_FALSE(loft->isNull());
-    EXPECT_NEAR(getArea(loft->getShape()), 10.0 * 10.0 - 5.0 * 5.0, 1e-6);
+    EXPECT_FALSE(loft.isNull());
+    EXPECT_NEAR(getArea(loft.getShape()), 10.0 * 10.0 - 5.0 * 5.0, 1e-6);
 }
 
 TEST_F(TopoShapeExpansionTest, makeElementLoftRejectsCoincidentProfiles)  // NOLINT
@@ -1962,8 +1968,9 @@ TEST_F(TopoShapeExpansionTest, makeElementLoftRejectsCoincidentProfiles)  // NOL
     std::vector<TopoShape> shapes = {firstProfile, secondProfile};
 
     // Act / Assert
+    TopoShape loft;
     EXPECT_THROW(  // NOLINT
-        (new TopoShape())->makeElementLoft(shapes, IsSolid::notSolid, IsRuled::notRuled),
+        loft.makeElementLoft(shapes, IsSolid::notSolid, IsRuled::notRuled),
         Base::CADKernelError
     );
 }
@@ -1980,7 +1987,8 @@ TEST_F(TopoShapeExpansionTest, makeElementPipeShell)
     TopoShape edge5ts {edge5, 2L};
     std::vector<TopoShape> shapes = {face1ts, edge5ts};
     // Act
-    auto& topoShape = (new TopoShape())->makeElementPipeShell(shapes, MakeSolid::noSolid, false);
+    TopoShape topoShape;
+    topoShape.makeElementPipeShell(shapes, MakeSolid::noSolid, false);
     auto elements = elementMap((topoShape));
     // Assert that we haven't broken the basic Loft functionality
     EXPECT_EQ(topoShape.countSubElements("Wire"), 4);

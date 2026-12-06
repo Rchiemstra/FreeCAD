@@ -28,6 +28,14 @@ public:
 			const vector< unsigned char > &_extra_field = 
 			vector< unsigned char >() ) 
     : gp_bitfield( 0 ),
+      compress_method( 0 ),
+      // ZipOutputStreambuf writes the local header once when an entry is
+      // opened, before these are known, and again when the entry is closed.
+      last_mod_ftime( 0 ),
+      last_mod_fdate( 0 ),
+      crc_32( 0 ),
+      compress_size( 0 ),
+      uncompress_size( 0 ),
       _valid( false ) { 
     setDefaultExtract() ;
     setName( _filename ) ;
@@ -112,7 +120,8 @@ public:
     : ZipLocalEntry   ( _filename, _extra_field ),
       disk_num_start  ( 0x0 ),
       intern_file_attr( 0x0 ),
-      extern_file_attr( 0x81B40000 ) 
+      extern_file_attr( 0x81B40000 ),
+      rel_offset_loc_head( 0 )
     // FIXME: I don't understand the external mapping, simply
     // copied value for a file with -rw-rw-r-- permissions
     // compressed with info-zip

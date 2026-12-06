@@ -141,6 +141,10 @@ bool samePlacementValues(const Base::Placement& left, const Base::Placement& rig
            ) == 0;
 }
 
+void logFailure(const char* step, const char* reason)
+{
+    FC_ERR(step << " failed: " << reason);
+}
 
 SolveResult validateSolvedJointRelations(
     AssemblyObject* assembly, const std::vector<App::DocumentObject*>* joints = nullptr
@@ -148,6 +152,9 @@ SolveResult validateSolvedJointRelations(
 {
     // execute() and other native callers need not hold the Python GIL.
     // Keep it until every Python reference (including exceptions) is released.
+    // PyCXX throws Py::Exception, which is not a std::exception. This call sits
+    // outside solve()'s solver try, and a throw here also skips unittest.mock's
+    // __exit__, so the replacement of UtilsAssembly stays in sys.modules.
     Base::PyGILStateLocker lock;
     const auto validationError = [] {
         Base::PyException exception;
@@ -155,42 +162,50 @@ SolveResult validateSolvedJointRelations(
         exception.reportException();
         return SolveResult::ValidationFailed;
     };
-
-    PyObject* imported = PyImport_ImportModule("UtilsAssembly");
-    if (!imported) {
-        return validationError();
-    }
-    Py::Object module(imported, true);
-    PyObject* validator = PyObject_GetAttrString(module.ptr(), "violatedJointLabels");
-    if (!validator) {
-        return validationError();
-    }
-    Py::Object function(validator, true);
-    Py::Object assemblyPy(assembly->getPyObject(), true);
-    if (!assemblyPy.ptr()) {
-        return validationError();
-    }
-    Py::List jointList;
-    if (joints) {
-        for (auto* joint : *joints) {
-            jointList.append(Py::Object(joint->getPyObject(), true));
+    try {
+        PyObject* imported = PyImport_ImportModule("UtilsAssembly");
+        if (!imported) {
+            return validationError();
         }
+        Py::Object module(imported, true);
+        PyObject* validator = PyObject_GetAttrString(module.ptr(), "violatedJointLabels");
+        if (!validator) {
+            return validationError();
+        }
+        Py::Object function(validator, true);
+        Py::Object assemblyPy(assembly->getPyObject(), true);
+        if (!assemblyPy.ptr()) {
+            return validationError();
+        }
+        Py::List jointList;
+        if (joints) {
+            for (auto* joint : *joints) {
+                jointList.append(Py::Object(joint->getPyObject(), true));
+            }
+        }
+        PyObject* checked = joints
+            ? PyObject_CallFunctionObjArgs(function.ptr(), assemblyPy.ptr(), jointList.ptr(), nullptr)
+            : PyObject_CallFunctionObjArgs(function.ptr(), assemblyPy.ptr(), nullptr);
+        if (!checked) {
+            return validationError();
+        }
+        Py::Object result(checked, true);
+        if (!PyList_Check(result.ptr())) {
+            logFailure("Assembly relation validation", "violatedJointLabels must return a list");
+            return SolveResult::ValidationFailed;
+        }
+        if (PyList_Size(result.ptr()) > 0) {
+            return SolveResult::RelationsViolated;
+        }
+        return SolveResult::Success;
     }
-    PyObject* checked = joints
-        ? PyObject_CallFunctionObjArgs(function.ptr(), assemblyPy.ptr(), jointList.ptr(), nullptr)
-        : PyObject_CallFunctionObjArgs(function.ptr(), assemblyPy.ptr(), nullptr);
-    if (!checked) {
-        return validationError();
-    }
-    Py::Object result(checked, true);
-    if (!PyList_Check(result.ptr())) {
-        FC_ERR("Assembly relation validation failed: violatedJointLabels must return a list");
+    catch (const Base::Exception& exception) {
+        logFailure("Assembly relation validation", exception.what());
         return SolveResult::ValidationFailed;
     }
-    if (PyList_Size(result.ptr()) > 0) {
-        return SolveResult::RelationsViolated;
+    catch (const Py::Exception&) {
+        return validationError();
     }
-    return SolveResult::Success;
 }
 
 const char* solveFailureMessage(SolveResult result)
@@ -968,23 +983,39 @@ SolveResult AssemblyObject::solve(bool enableRedo)
         }
 
         mbdAssembly->runPreDrag();
+
+        // Validation and redraw used to sit outside this try. Py::Exception does
+        // not inherit std::exception, so it escaped solve(), became a Python
+        // error, and skipped the caller's mock __exit__.
+        const SolveResult result = validateAndCommitPlacements(attempt, true);
+        if (result != SolveResult::Success) {
+            return finish(result);
+        }
+        redrawJointPlacements(joints);
+        return finish(result);
+    }
+    catch (const Base::Exception& e) {
+        logFailure("Solve", e.what());
+        return finish(SolveResult::SolverFailure);
     }
     catch (const std::exception& e) {
-        FC_ERR("Solve failed: " << e.what());
+        logFailure("Solve", e.what());
+        return finish(SolveResult::SolverFailure);
+    }
+    catch (const Py::Exception&) {
+        {
+            // Native callers need not hold the GIL, see validateSolvedJointRelations().
+            Base::PyGILStateLocker gil;
+            Base::PyException exception;
+            logFailure("Solve", exception.what());
+            exception.reportException();
+        }
         return finish(SolveResult::SolverFailure);
     }
     catch (...) {
         FC_ERR("Solve failed: unhandled exception");
         return finish(SolveResult::SolverFailure);
     }
-
-    const SolveResult result = validateAndCommitPlacements(attempt, true);
-    if (result != SolveResult::Success) {
-        return finish(result);
-    }
-    redrawJointPlacements(joints);
-
-    return finish(result);
 }
 
 void AssemblyObject::updateSolveStatus()

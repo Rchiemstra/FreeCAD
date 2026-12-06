@@ -15,7 +15,7 @@ public:
 
 	inline bool try_lock() noexcept
 	{
-		return !m_busy.test_and_set(std::memory_order_acquire);
+		return !m_busy.exchange(true, std::memory_order_acquire);
 	}
 
 	inline void lock() noexcept
@@ -28,11 +28,16 @@ public:
 
 	inline void unlock() noexcept
 	{
-		m_busy.clear(std::memory_order_release);
+		m_busy.store(false, std::memory_order_release);
 	}
 
 private:
-	std::atomic_flag m_busy = ATOMIC_FLAG_INIT;
+	// FreeCAD: std::atomic<bool> rather than std::atomic_flag. GCC inlines
+	// atomic_flag operations even with -fno-inline-atomics, so the Helgrind
+	// gate (ci/woodpecker/valgrind/hgatomic.c) could not see this lock and
+	// reported every signal connect and disconnect as a race. exchange and
+	// store compile to the same instructions in a normal build.
+	std::atomic<bool> m_busy{false};
 };
 
 } // namespace fastsignals::detail

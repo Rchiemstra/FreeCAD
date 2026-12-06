@@ -255,7 +255,7 @@ PyObject* submitRecomputeCommand(Document& document,
     const auto snapshot = commandHandle.status();
     if (snapshot.recompute && snapshot.recompute->id != 0) {
         return new RecomputeHandlePy(
-            new RecomputeHandle(document, static_cast<DocumentRecomputeId>(snapshot.recompute->id)));
+            new RecomputeHandle(document, RecomputeCommandHandle(commandHandle, snapshot.recompute->id)));
     }
     return makeDocumentCommandHandlePy(commandHandle);
 }

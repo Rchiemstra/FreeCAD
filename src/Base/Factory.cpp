@@ -52,7 +52,13 @@ void* Factory::Produce(const char* sClassName) const
 
 void Factory::AddProducer(const char* sClassName, AbstractProducer* pcProducer)
 {
-    _mpcProducers[sClassName] = pcProducer;
+    // The factory owns its producers (see ~Factory). Registering a class name
+    // again replaces the producer, so the one it replaces must be deleted here.
+    AbstractProducer*& slot = _mpcProducers[sClassName];
+    if (slot != pcProducer) {
+        delete slot;
+        slot = pcProducer;
+    }
 }
 
 bool Factory::CanProduce(const char* sClassName) const

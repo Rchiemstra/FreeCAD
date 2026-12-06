@@ -66,6 +66,7 @@
 #include <Mod/Import/App/ReaderIges.h>
 #include <Mod/Import/App/ReaderStep.h>
 #include <Mod/Import/App/StepMetadataImport.h>
+#include <Mod/Import/App/Tools.h>
 #include <Mod/Import/App/WriterGltf.h>
 #include <Mod/Import/App/WriterIges.h>
 #include <Mod/Import/App/WriterStep.h>
@@ -419,11 +420,14 @@ private:
             auto ret = ocaf.loadShapes();
             metadata.finish(file, hDoc, pcDoc, ocaf.supportsPmiAssociation(),
                             ocaf.supportsAttributeAssociation());
-            hApp->Close(hDoc);
+            Import::Tools::closeDocument(hDoc);
 
             if (ret) {
                 App::GetApplication().setActiveDocument(pcDoc);
                 if (auto gdoc = Gui::Application::Instance->getDocument(pcDoc)) {
+                    // The new shapes may still be waiting for their queued scene update,
+                    // and fitting an empty scene leaves the camera where it is.
+                    gdoc->applyQueuedLivePresentation();
                     gdoc->setActiveView();
                     Gui::Application::Instance->commandManager().runCommandByName("Std_ViewFitAll");
                 }
@@ -679,7 +683,7 @@ private:
                 writer.write(hDoc);
             }
 
-            hApp->Close(hDoc);
+            Import::Tools::closeDocument(hDoc);
         }
         catch (Standard_Failure& e) {
             throw Py::Exception(Base::PyExc_FC_GeneralError, e.GetMessageString());
@@ -722,7 +726,7 @@ private:
             }
 
             OCAFBrowser::showDialog(QString::fromStdString(file.fileName()), hDoc);
-            hApp->Close(hDoc);
+            Import::Tools::closeDocument(hDoc);
         }
         catch (Standard_Failure& e) {
             throw Py::Exception(Base::PyExc_FC_GeneralError, e.GetMessageString());

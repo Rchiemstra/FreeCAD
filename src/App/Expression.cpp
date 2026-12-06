@@ -1717,6 +1717,22 @@ FunctionExpression::FunctionExpression(const DocumentObject *_owner, Function _f
     , fname(std::move(name))
     , args(std::move(_args))
 {
+    // The destructor does not run when this constructor throws, but the parser
+    // has already handed over the argument expressions. "sqrt(1, 2)" leaked both.
+    struct ArgumentGuard
+    {
+        std::vector<Expression*>& owned;
+        bool armed = true;
+        ~ArgumentGuard()
+        {
+            if (armed) {
+                for (auto* arg : owned) {
+                    delete arg;
+                }
+            }
+        }
+    } guard {args};
+
     switch (f) {
     case ABS:
     case ACOS:
@@ -1828,6 +1844,7 @@ FunctionExpression::FunctionExpression(const DocumentObject *_owner, Function _f
         PARSER_THROW("Unknown function");
         break;
     }
+    guard.armed = false;
 }
 
 FunctionExpression::~FunctionExpression()

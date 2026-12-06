@@ -1621,7 +1621,8 @@ int Sketch::addBSpline(const Part::GeomBSplineCurve& bspline, bool fixed)
 
     for (const auto& knot : knots) {
         double* _knot = new double(knot);
-        // params.push_back(knot);
+        // Knots are no solver parameters. FixParameters only keeps them until clear() frees them.
+        FixParameters.push_back(_knot);
         sknots.push_back(_knot);
     }
 

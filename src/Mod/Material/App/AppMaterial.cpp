@@ -21,6 +21,8 @@
  *                                                                         *
  **************************************************************************/
 
+#include <cstdlib>
+
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/PyObjectBase.h>
@@ -75,12 +77,19 @@ PyObject* initModule()
 
 PyMOD_INIT_FUNC(Materials)
 {
-#ifdef FC_DEBUG
+    // Break material/model reference cycles before the static library maps
+    // are destroyed. Debug builds did this from Application::destruct(); gtest
+    // never calls destruct(), and a RelWithDebInfo sanitizer build does not
+    // define FC_DEBUG, so the maps leaked after Part::Box. Register the exit
+    // handler here, after this DSO's static constructors, so it runs before
+    // those static destructors (atexit is LIFO). callCleanup() is idempotent.
     App::CleanupProcess::registerCleanup([]() {
         Materials::MaterialManager::cleanup();
         Materials::ModelManager::cleanup();
     });
-#endif
+    std::atexit([]() {
+        App::CleanupProcess::callCleanup();
+    });
     PyObject* module = Materials::initModule();
 
     Base::Console().log("Loading Material module… done\n");

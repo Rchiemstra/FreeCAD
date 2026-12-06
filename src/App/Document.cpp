@@ -2886,18 +2886,29 @@ void Document::changePropertyOfObject(TransactionalObject* obj,
     if (!prop || !obj || !obj->isAttachedToDocument()) {
         return;
     }
-    if (!isPerformingTransaction() && !d->activeUndoTransaction) {
-        if (!testStatus(Restoring) || testStatus(Importing)) {
+    int bookedToOpen = NullTransaction;
+    if (!isPerformingTransaction() && (!testStatus(Restoring) || testStatus(Importing))) {
+        std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
+        if (!d->activeUndoTransaction) {
             if (d->bookedTransaction == NullTransaction) {
                 d->bookedTransaction = GetApplication().getGlobalTransaction();
-            } else {
-                static_cast<void>(collaborationService().openMutationTransaction(
-                    GetApplication().getTransactionName(d->bookedTransaction),
-                    d->bookedTransaction));
+            }
+            else {
+                bookedToOpen = d->bookedTransaction;
             }
         }
     }
-    if (d->activeUndoTransaction && !d->rollback) {
+    if (bookedToOpen != NullTransaction) {
+        static_cast<void>(collaborationService().openMutationTransaction(
+            GetApplication().getTransactionName(bookedToOpen),
+            bookedToOpen));
+    }
+    bool hasActiveTransaction = false;
+    {
+        std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
+        hasActiveTransaction = d->activeUndoTransaction != nullptr && !d->rollback;
+    }
+    if (hasActiveTransaction) {
         changeFunc();
     }
 }
@@ -7087,16 +7098,16 @@ bool Document::parkTransactionForNestedCommit()
     // transaction, or both. Set aside whichever exists: the booking so the
     // commit's own transaction cannot consume or clear it, and the live
     // transaction so its records survive to be folded back into.
-    if (!d->activeUndoTransaction && d->bookedTransaction == 0) {
-        return false;
-    }
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
+        if (!d->activeUndoTransaction && d->bookedTransaction == 0) {
+            return false;
+        }
         d->parkedNestedTransaction = d->activeUndoTransaction;
         d->activeUndoTransaction = nullptr;
+        d->parkedNestedBookedTransaction = d->bookedTransaction;
+        d->bookedTransaction = 0;
     }
-    d->parkedNestedBookedTransaction = d->bookedTransaction;
-    d->bookedTransaction = 0;
     // The nested commit's own _openTransaction() unconditionally resets
     // activeTransactionFileChanges, so the caller's before/after snapshot has
     // to be parked here or it is lost before the nested commit even runs. A
@@ -7124,9 +7135,9 @@ void Document::restoreParkedTransactionAfterNestedCommit() noexcept
         stray = d->activeUndoTransaction;
         d->activeUndoTransaction = d->parkedNestedTransaction;
         d->parkedNestedTransaction = nullptr;
+        d->bookedTransaction = d->parkedNestedBookedTransaction;
+        d->parkedNestedBookedTransaction = 0;
     }
-    d->bookedTransaction = d->parkedNestedBookedTransaction;
-    d->parkedNestedBookedTransaction = 0;
 
     if (stray) {
         // The commit's transaction is still open, so it neither folded nor

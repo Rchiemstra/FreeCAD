@@ -308,6 +308,20 @@ struct ApplicationP
     {
         delete macroMngr;
         delete prefPackManager;
+
+        // The service provider only has raw pointers, so take ours out before deleting them
+        Base::unregisterServiceImplementation(styleParameterManager);
+        delete styleParameterManager;
+        for (const auto& source : styleParameterSources) {
+            Base::unregisterServiceImplementation(source.get());
+        }
+    }
+
+    /// Registers a style parameter source as a service and keeps it until the application ends
+    void addStyleParameterSource(std::unique_ptr<StyleParameters::ParameterSource> source)
+    {
+        Base::registerServiceImplementation(source.get());
+        styleParameterSources.push_back(std::move(source));
     }
 
     /// list of all handled documents
@@ -329,6 +343,7 @@ struct ApplicationP
     MacroManager* macroMngr;
     PreferencePackManager* prefPackManager;
     StyleParameters::ParameterManager* styleParameterManager;
+    std::vector<std::unique_ptr<StyleParameters::ParameterSource>> styleParameterSources;
 
     /// List of all registered views
     std::list<Gui::BaseView*> passive;
@@ -625,11 +640,14 @@ void Application::initStyleParameterManager()
         return std::format("qss:parameters/{}.yaml", hMainWindowGrp->GetASCII("Theme", "Classic"));
     };
 
-    auto themeParametersSource = new StyleParameters::YamlParameterSource(
+    auto ownedThemeParametersSource = std::make_unique<StyleParameters::YamlParameterSource>(
         deduceParametersFilePath(),
-        {.name = QT_TR_NOOP("Theme Parameters"),
-         .options = StyleParameters::ParameterSourceOption::UserEditable}
+        StyleParameters::ParameterSource::Metadata {
+            .name = QT_TR_NOOP("Theme Parameters"),
+            .options = StyleParameters::ParameterSourceOption::UserEditable
+        }
     );
+    auto* themeParametersSource = ownedThemeParametersSource.get();
 
     auto reloadStylesheetHandler = handlers.addDelayedHandler(
         "BaseApp/Preferences/MainWindow",
@@ -652,30 +670,36 @@ void Application::initStyleParameterManager()
         reloadStylesheetHandler
     );
 
-    Base::registerServiceImplementation<StyleParameters::ParameterSource>(
-        new StyleParameters::BuiltInParameterSource({.name = QT_TR_NOOP("Built-in Parameters")})
-    );
-
-    // todo: left for compatibility with older theme versions, to be removed before release
-    Base::registerServiceImplementation<StyleParameters::ParameterSource>(
-        new StyleParameters::UserParameterSource(
-            App::GetApplication().GetParameterGroupByPath(
-                "User parameter:BaseApp/Preferences/Themes/UserTokens"
-            ),
-            {.name = QT_TR_NOOP("Theme Parameters - Fallback"),
-             .options = StyleParameters::ParameterSourceOption::ReadOnly}
+    d->addStyleParameterSource(
+        std::make_unique<StyleParameters::BuiltInParameterSource>(
+            StyleParameters::ParameterSource::Metadata {.name = QT_TR_NOOP("Built-in Parameters")}
         )
     );
 
-    Base::registerServiceImplementation<StyleParameters::ParameterSource>(themeParametersSource);
+    // todo: left for compatibility with older theme versions, to be removed before release
+    d->addStyleParameterSource(
+        std::make_unique<StyleParameters::UserParameterSource>(
+            App::GetApplication().GetParameterGroupByPath(
+                "User parameter:BaseApp/Preferences/Themes/UserTokens"
+            ),
+            StyleParameters::ParameterSource::Metadata {
+                .name = QT_TR_NOOP("Theme Parameters - Fallback"),
+                .options = StyleParameters::ParameterSourceOption::ReadOnly
+            }
+        )
+    );
 
-    Base::registerServiceImplementation<StyleParameters::ParameterSource>(
-        new StyleParameters::UserParameterSource(
+    d->addStyleParameterSource(std::move(ownedThemeParametersSource));
+
+    d->addStyleParameterSource(
+        std::make_unique<StyleParameters::UserParameterSource>(
             App::GetApplication().GetParameterGroupByPath(
                 "User parameter:BaseApp/Preferences/Themes/UserParameters"
             ),
-            {.name = QT_TR_NOOP("User Parameters"),
-             .options = StyleParameters::ParameterSource::UserEditable}
+            StyleParameters::ParameterSource::Metadata {
+                .name = QT_TR_NOOP("User Parameters"),
+                .options = StyleParameters::ParameterSource::UserEditable
+            }
         )
     );
 
