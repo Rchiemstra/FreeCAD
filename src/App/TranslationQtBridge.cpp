@@ -10,11 +10,13 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <App/MainThreadSignal.h>
+#include <Base/Interpreter.h>
 #include <Base/ServiceProvider.h>
 #include <Base/Translation.h>
 
@@ -65,6 +67,13 @@ public:
             return installTranslatorImpl(file);
         }
 
+        // Same guard as MainThreadSignal::emitImpl: drop the GIL before waiting
+        // on the GUI thread, or that thread cannot take it.
+        std::optional<Base::PyGILStateRelease> release;
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release.emplace();
+        }
+
         if (App::MainThreadSignalConfig::hasHooks()) {
             // Through the GUI marshal queue, so a GUI thread that waits
             // synchronously on this document owner still runs it.
@@ -99,6 +108,11 @@ public:
         QCoreApplication* app = QCoreApplication::instance();
         if (!app || QThread::currentThread() == app->thread()) {
             return removeTranslatorsImpl(filenames);
+        }
+
+        std::optional<Base::PyGILStateRelease> release;
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release.emplace();
         }
 
         if (App::MainThreadSignalConfig::hasHooks()) {
