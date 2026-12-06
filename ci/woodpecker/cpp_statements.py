@@ -21,7 +21,8 @@ CODE = "code"
 # enumerators, data with a constant initializer, "else", "try", "do".
 DECLARATION = "declaration"
 # No code of its own either, but only a measured neighbour in the same block
-# proves that the block was compiled: "int x;", "case 1:", "(void)x;".
+# proves that the block was compiled: "int x;", "case 1:", "(void)x;",
+# compile-time selection and unconditional loop heads.
 LOCAL = "local"
 
 _LITERAL = re.compile(
@@ -166,6 +167,14 @@ def _classify(tokens: list[str], scope: str, end: str) -> str:
     tokens = _without_prefix(tokens)
     if scope == "enum" or not tokens or tokens[0] in _NEVER_RUNS:
         return DECLARATION
+    # These heads evaluate no runtime condition. GCC emits counters for their
+    # bodies, not the head itself. Still require a measured neighbour, so an
+    # entirely uninstantiated template cannot masquerade as covered code.
+    if tokens[:2] == ["if", "constexpr"] or tokens in (
+        ["while", "(", "true", ")"],
+        ["for", "(", ";", ";", ")"],
+    ):
+        return LOCAL
     if tokens[0] in _RUNS:
         return CODE
     if end == "{":

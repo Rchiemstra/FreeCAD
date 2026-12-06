@@ -38,6 +38,31 @@ class KindTests(unittest.TestCase):
     def assert_kinds(self, source: str, *expected: str) -> None:
         self.assertEqual(kinds(source), list(expected))
 
+    def test_compile_time_heads_have_no_runtime_condition(self):
+        self.assert_kinds(
+            """
+            void run() {
+                if constexpr (enabled) {
+                    call();
+                }
+                while (true) {
+                    break;
+                }
+                for (;;) {
+                    break;
+                }
+                if (enabled) {
+                    call();
+                }
+                while (enabled) {
+                    break;
+                }
+            }
+            """,
+            CODE, LOCAL, CODE, "-", LOCAL, CODE, "-", LOCAL, CODE, "-",
+            CODE, CODE, "-", CODE, CODE, "-", "-",
+        )
+
     def test_text_without_a_statement(self):
         self.assert_kinds(
             """

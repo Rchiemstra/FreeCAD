@@ -199,6 +199,74 @@ class LoaderTests(unittest.TestCase):
 
 
 class EvaluateTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("g++") and shutil.which("gcov"), "requires GCC coverage tools")
+    def test_real_gcov_constant_controls_do_not_require_nonexistent_counters(self):
+        source = """#include <type_traits>
+template<class T> int select(T) {
+    int result = 0;
+    if constexpr (std::is_integral_v<T>) {
+        result = 1;
+    } else {
+        result = 2;
+    }
+    while (true) {
+        ++result;
+        break;
+    }
+    for (;;) {
+        --result;
+        break;
+    }
+    return result;
+}
+int main() { return select(1) == 1 && select(1.0) == 2 ? 0 : 1; }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            name = "Widget.cpp"
+            (root / name).write_text(source)
+            for command in (
+                ["g++", "--coverage", "-O0", "-std=c++20", "-c", name, "-o", "Widget.o"],
+                ["g++", "--coverage", "Widget.o", "-o", "probe"],
+                [str(root / "probe")],
+                ["gcov", "--json-format", "-b", "-p", "Widget.gcda"],
+            ):
+                subprocess.run(command, cwd=root, check=True, capture_output=True, timeout=30)
+            payload = gate.load_json_path(next(root.glob("*.gcov.json.gz")))
+            coverage = gate.load_gcov_json(payload, root, {name})
+            heads = {4, 9, 13}
+            self.assertTrue(heads - set(coverage[name]))
+            changed = {name: heads | {5, 7, 10, 11, 14, 15, 17}}
+            report = gate.evaluate(changed, coverage, {name: source.splitlines()})
+            self.assertTrue(report.ok, report.missing)
+
+    def test_compile_time_heads_need_a_compiled_neighbour_and_measured_bodies(self):
+        name = "src/App/Widget.cpp"
+        source = [
+            "template<class T> void run() {",
+            "    prepare();",
+            "    if constexpr (std::is_integral_v<T>) {",
+            "        use();",
+            "    }",
+            "    while (true) {",
+            "        break;",
+            "    }",
+            "    for (;;) {",
+            "        break;",
+            "    }",
+            "}",
+        ]
+        changed = {name: {3, 4, 6, 7, 9, 10}}
+        coverage = {name: {line: gate.LineCov(1) for line in (2, 4, 7, 10)}}
+        report = gate.evaluate(changed, coverage, {name: source})
+        self.assertTrue(report.ok, report.missing)
+        self.assertEqual((report.line_covered, report.line_total), (3, 3))
+        self.assertFalse(gate.evaluate(changed, {}, {name: source}).ok)
+        coverage[name][4] = gate.LineCov(0)
+        report = gate.evaluate(changed, coverage, {name: source})
+        self.assertFalse(report.ok)
+        self.assertIn(f"{name}:4 line uncovered", report.missing)
+
     def test_negative_control_missing_or_insufficient_coverage_fails(self):
         missing = gate.evaluate(
             {"src/App/New.cpp": {1}},
