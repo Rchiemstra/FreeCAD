@@ -13,7 +13,9 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -41,9 +43,11 @@
 #include <Base/Exception.h>
 #include <Base/Parameter.h>
 #include <QTemporaryDir>
+#include <QScopeGuard>
 #include <fastsignals/connection.h>
 
 #include <src/App/InitApplication.h>
+#include "DocumentCollaborationTestAccess.h"
 
 using namespace App;
 
@@ -1345,7 +1349,235 @@ private:
     std::vector<std::string> _documentNames;
 };
 
+namespace
+{
+using TeardownAccess = Internal::DocumentCollaborationConcurrencyTestAccess;
+
+FeatureTest* queueTeardownRemoval(Document& document, const char* name = "Pending")
+{
+    auto* object = document.addObject<FeatureTest>(name);
+    if (!object) throw std::runtime_error("failed to create pending-removal test object");
+    object->setStatus(ObjectStatus::PendingRecompute, true);
+    document.removeObject(object);
+    object->setStatus(ObjectStatus::PendingRecompute, false);
+    return object;
+}
+}  // namespace
+
+TEST_F(RecomputeTeardownLifetimeTest, depthOverflowAndNestedEntryRestoreLifetimeProtection)
+{
+    auto* caller = createDocument("TeardownDepthCaller");
+    auto* first = createDocument("TeardownDepthFirst");
+    auto* overflowing = createDocument("TeardownDepthOverflow");
+    ASSERT_NE(caller, nullptr);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(overflowing, nullptr);
+    auto& self = TeardownAccess::state(*caller);
+    auto& peer = TeardownAccess::state(*overflowing);
+    const auto reset = qScopeGuard([&] {
+        self.collaborationStableNotificationDepth.store(0);
+        self.collaborationRecomputeTeardownDepth.store(0);
+        peer.collaborationStableNotificationDepth.store(0);
+    });
+    constexpr auto maximum = std::numeric_limits<unsigned int>::max();
+    self.collaborationStableNotificationDepth.store(maximum);
+    EXPECT_THROW(TeardownAccess::finalizeTeardown(*caller), Base::RuntimeError);
+    EXPECT_EQ(self.collaborationStableNotificationDepth.load(), maximum);
+    EXPECT_EQ(self.collaborationRecomputeTeardownDepth.load(), 0);
+    self.collaborationStableNotificationDepth.store(0);
+    self.collaborationRecomputeTeardownDepth.store(1);
+    EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+    EXPECT_EQ(self.collaborationRecomputeTeardownDepth.load(), 1);
+    EXPECT_EQ(self.collaborationStableNotificationDepth.load(), 0);
+    self.collaborationRecomputeTeardownDepth.store(0);
+
+    queueTeardownRemoval(*first);
+    queueTeardownRemoval(*overflowing);
+    peer.collaborationStableNotificationDepth.store(maximum);
+    EXPECT_THROW(TeardownAccess::finalizeTeardown(*caller), Base::RuntimeError);
+    EXPECT_EQ(peer.collaborationStableNotificationDepth.load(), maximum);
+    EXPECT_EQ(TeardownAccess::state(*first).collaborationStableNotificationDepth.load(), 0);
+    EXPECT_FALSE(first->getMutationReadiness().recomputing);
+    EXPECT_TRUE(first->getMutationReadiness().pendingRemoval);
+    EXPECT_TRUE(caller->getMutationReadiness().ready);
+    peer.collaborationStableNotificationDepth.store(0);
+    EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+    EXPECT_EQ(first->getObject("Pending"), nullptr);
+    EXPECT_EQ(overflowing->getObject("Pending"), nullptr);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest, foreignGuardStatesRetainPendingRemovalUntilReleased)
+{
+    auto* caller = createDocument("TeardownGuardCaller");
+    auto* foreign = createDocument("TeardownGuardForeign");
+    ASSERT_NE(caller, nullptr);
+    ASSERT_NE(foreign, nullptr);
+    auto& state = TeardownAccess::state(*foreign);
+    const auto clear = [&] {
+        foreign->setStatus(Document::Recomputing, false);
+        foreign->setStatus(Document::Restoring, false);
+        state.collaborationReplayingNotifications = false;
+        state.collaborationLifecycleMutationBlockDepth.store(0);
+        state.collaborationRecomputeTeardownDepth.store(0);
+    };
+    const auto reset = qScopeGuard(clear);
+    for (int guard = 0; guard != 5; ++guard) {
+        SCOPED_TRACE(guard);
+        auto* pending = queueTeardownRemoval(*foreign);
+        if (guard == 0) foreign->setStatus(Document::Recomputing, true);
+        if (guard == 1) foreign->setStatus(Document::Restoring, true);
+        if (guard == 2) state.collaborationReplayingNotifications = true;
+        if (guard == 3) state.collaborationLifecycleMutationBlockDepth.store(1);
+        if (guard == 4) state.collaborationRecomputeTeardownDepth.store(1);
+        EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+        EXPECT_EQ(foreign->getObject("Pending"), pending);
+        clear();
+        EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+        EXPECT_EQ(foreign->getObject("Pending"), nullptr);
+        EXPECT_TRUE(foreign->getMutationReadiness().ready);
+    }
+}
+
+TEST_F(RecomputeTeardownLifetimeTest, stalePendingReferencesCannotDeleteAnotherDocumentsObject)
+{
+    auto* caller = createDocument("TeardownStaleCaller");
+    auto* foreign = createDocument("TeardownStaleForeign");
+    ASSERT_NE(caller, nullptr);
+    ASSERT_NE(foreign, nullptr);
+    auto* target = caller->addObject<FeatureTest>("Keep");
+    auto* removed = foreign->addObject<FeatureTest>("Gone");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(removed, nullptr);
+    DocumentObjectT stale(removed);
+    foreign->removeObject(removed);
+    auto& state = TeardownAccess::state(*foreign);
+    state.pendingRemove.emplace_back(target);
+    state.pendingRemove.push_back(stale);
+    state.pendingRemoveQueued.store(true);
+    EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+    EXPECT_EQ(caller->getObject("Keep"), target);
+    EXPECT_TRUE(state.pendingRemove.empty());
+    EXPECT_FALSE(state.pendingRemoveQueued.load());
+    EXPECT_TRUE(foreign->getMutationReadiness().ready);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest, laneLessPeerUsesSynchronousDeletionAndStableNotification)
+{
+    auto* caller = createDocument("TeardownLegacyCaller");
+    auto* foreign = createDocument("TeardownLegacyForeign");
+    ASSERT_NE(caller, nullptr);
+    ASSERT_NE(foreign, nullptr);
+    TeardownAccess::state(*foreign).executionLane.reset();
+    queueTeardownRemoval(*foreign);
+    int stable = 0;
+    const auto callingThread = std::this_thread::get_id();
+    fastsignals::scoped_connection observer = foreign->signalBecameStable.connect(
+        [&](const Document&) {
+            EXPECT_EQ(std::this_thread::get_id(), callingThread);
+            ++stable;
+        });
+    EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+    EXPECT_EQ(foreign->getObject("Pending"), nullptr);
+    EXPECT_EQ(stable, 1);
+    TeardownAccess::state(*caller).executionLane.reset();
+    auto* worker = createDocument("TeardownLegacyWorker");
+    ASSERT_NE(worker, nullptr);
+    queueTeardownRemoval(*worker);
+    EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+    EXPECT_EQ(worker->getObject("Pending"), nullptr);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest, shutdownBetweenAdmissionAndDispatchRemainsBestEffort)
+{
+    for (const bool duringStable : {false, true}) {
+        SCOPED_TRACE(duringStable);
+        auto* caller = createDocument("TeardownShutdownCaller");
+        auto* first = createDocument("TeardownShutdownFirst");
+        auto* second = createDocument("TeardownShutdownSecond");
+        ASSERT_NE(caller, nullptr);
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        auto* pending = queueTeardownRemoval(*second);
+        queueTeardownRemoval(*first);
+        int stable = 0;
+        fastsignals::scoped_connection deletion = first->signalDeletedObject.connect(
+            [&](const DocumentObject&) {
+                if (!duringStable) second->executionLane()->requestShutdown("admission race");
+            });
+        fastsignals::scoped_connection publication = first->signalBecameStable.connect(
+            [&](const Document&) {
+                if (duringStable) second->executionLane()->requestShutdown("publication race");
+            });
+        fastsignals::scoped_connection observed = second->signalBecameStable.connect(
+            [&](const Document&) { ++stable; });
+        EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+        EXPECT_EQ(second->getObject("Pending"), duringStable ? nullptr : pending);
+        EXPECT_FALSE(second->getMutationReadiness().recomputing);
+        EXPECT_EQ(stable, 0);
+    }
+}
+
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(RecomputeTeardownLifetimeTest, guiTeardownReleasesGilAndServicesForeignOwnerCallbacks)
+{
+    ScopedTeardownGuiDispatcher dispatcher;
+    auto* caller = createDocument("TeardownGuiWaitCaller");
+    auto* foreign = createDocument("TeardownGuiWaitForeign");
+    ASSERT_NE(caller, nullptr);
+    ASSERT_NE(foreign, nullptr);
+    queueTeardownRemoval(*foreign);
+    bool serviced = false;
+    fastsignals::scoped_connection observer = foreign->signalDeletedObject.connect(
+        [&](const DocumentObject&) {
+            {
+                Base::PyGILStateLocker gil;
+                EXPECT_TRUE(PyGILState_Check());
+            }
+            MainThreadSignalConfig::invoke([&] { serviced = true; }, true);
+        });
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+    }
+    EXPECT_TRUE(serviced);
+    EXPECT_FALSE(dispatcher.invokeTimedOut());
+    EXPECT_EQ(foreign->getObject("Pending"), nullptr);
+}
+
+TEST_F(RecomputeTeardownLifetimeTest, sealedOwnerAdmissionDoesNotUseAnUnpinnedDocument)
+{
+    for (const bool duringStable : {false, true}) {
+        SCOPED_TRACE(duringStable);
+        auto* caller = createDocument("TeardownSealCaller");
+        auto* first = createDocument("TeardownSealFirst");
+        auto* second = createDocument("TeardownSealSecond");
+        ASSERT_NE(caller, nullptr);
+        ASSERT_NE(first, nullptr);
+        ASSERT_NE(second, nullptr);
+        auto gate = Internal::documentConstructionGateForTesting(*second);
+        ASSERT_TRUE(gate);
+        const auto unseal = qScopeGuard([gate] {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = false;
+        });
+        const auto seal = [gate] {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = true;
+        };
+        queueTeardownRemoval(*first);
+        auto* pending = queueTeardownRemoval(*second);
+        fastsignals::scoped_connection deletion = first->signalDeletedObject.connect(
+            [&](const DocumentObject&) { if (!duringStable) seal(); });
+        fastsignals::scoped_connection publication = first->signalBecameStable.connect(
+            [&](const Document&) { if (duringStable) seal(); });
+        EXPECT_NO_THROW(TeardownAccess::finalizeTeardown(*caller));
+        EXPECT_EQ(second->getObject("Pending"), duringStable ? nullptr : pending);
+        EXPECT_FALSE(second->getMutationReadiness().recomputing);
+        std::lock_guard lock(gate->mutex);
+        EXPECT_EQ(gate->activeAccesses, 0);
+    }
+}
+
 TEST_F(RecomputeTeardownLifetimeTest,
        pausedTeardownAfterListCaptureSkipsGuiClosedForeignDocument)
 {
@@ -1548,6 +1780,83 @@ TEST_F(RecomputeTeardownLifetimeTest, pausedTeardownWithForeignPendingRemovalSki
     static_cast<void>(pendingStableConn);
 }
 #endif
+
+TEST_F(RecomputeTeardownLifetimeTest,
+       foreignRemovalObserverFailureRetainsObjectForRetry)
+{
+    for (int failure = 0; failure != 3; ++failure) {
+        SCOPED_TRACE(failure);
+        auto* caller = createDocument("TeardownRetryCaller");
+        auto* foreign = createDocument("TeardownRetryForeign");
+        ASSERT_NE(caller, nullptr);
+        ASSERT_NE(foreign, nullptr);
+        auto* pending = foreign->addObject<FeatureTest>("Pending");
+        ASSERT_NE(pending, nullptr);
+        pending->setStatus(ObjectStatus::PendingRecompute, true);
+        foreign->removeObject(pending);
+        pending->setStatus(ObjectStatus::PendingRecompute, false);
+
+        fastsignals::scoped_connection observer = foreign->signalDeletedObject.connect(
+            [failure](const DocumentObject&) {
+                if (failure == 0) throw Base::RuntimeError("retryable deletion observer");
+                if (failure == 1) throw std::runtime_error("retryable deletion observer");
+                throw 17;
+            });
+        EXPECT_NO_THROW(caller->recompute());
+        EXPECT_EQ(foreign->getObject("Pending"), pending);
+        EXPECT_FALSE(pending->testStatus(ObjectStatus::Remove));
+        EXPECT_TRUE(foreign->getMutationReadiness().pendingRemoval);
+        EXPECT_FALSE(foreign->getMutationReadiness().recomputing);
+
+        observer.disconnect();
+        EXPECT_NO_THROW(caller->recompute());
+        EXPECT_EQ(foreign->getObject("Pending"), nullptr);
+        EXPECT_FALSE(foreign->getMutationReadiness().pendingRemoval);
+        EXPECT_TRUE(foreign->getMutationReadiness().ready);
+    }
+}
+
+TEST_F(RecomputeTeardownLifetimeTest, externalOwnerWaitDrainsCallbacksAndRejectsOtherThreads)
+{
+    auto* document = createDocument("TeardownExternalWait");
+    ASSERT_NE(document, nullptr);
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    EXPECT_THROW(lane->waitForExternalWork([] { return true; }, {}), Base::RuntimeError);
+
+    lane->beginRecoverySnapshotOwnerWork();
+    EXPECT_TRUE(lane->hasActiveOwnerWork());
+    lane->endRecoverySnapshotOwnerWork();
+
+    for (const auto& wakeup : {std::shared_ptr<std::atomic<bool>> {},
+                              std::make_shared<std::atomic<bool>>(false)}) {
+        auto ready = std::make_shared<std::atomic<bool>>(false);
+        auto entered = std::make_shared<std::promise<void>>();
+        auto started = entered->get_future();
+        struct ReleaseWait
+        {
+            std::shared_ptr<std::atomic<bool>> ready;
+            DocumentExecutionLane& lane;
+            ~ReleaseWait()
+            {
+                ready->store(true, std::memory_order_release);
+                lane.notifyWorkAvailable();
+            }
+        } release {ready, *lane};
+        auto owner = lane->postToOwner([ready, entered, wakeup, lane] {
+            entered->set_value();
+            lane->waitForExternalWork(
+                [ready] { return ready->load(std::memory_order_acquire); }, wakeup);
+        });
+        ASSERT_EQ(started.wait_for(kTimeout), std::future_status::ready);
+        EXPECT_TRUE(lane->hasActiveOwnerWork());
+        auto callback = lane->postToOwner([ready] { ready->store(true, std::memory_order_release); });
+        ASSERT_EQ(callback.wait_for(kTimeout), std::future_status::ready);
+        EXPECT_NO_THROW(callback.get());
+        ASSERT_EQ(owner.wait_for(kTimeout), std::future_status::ready);
+        EXPECT_NO_THROW(owner.get());
+    }
+}
 
 TEST_F(RecomputeTeardownLifetimeTest,
        foreignPendingRemovalAndStableNotificationRunOnForeignOwnerThread)

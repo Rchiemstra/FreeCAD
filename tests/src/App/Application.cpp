@@ -9,6 +9,8 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/FeatureTest.h>
+#include <App/Link.h>
 #include <Base/PyObjectBase.h>
 #include <stdexcept>
 #include <Base/Exception.h>
@@ -18,6 +20,7 @@
 #include <QFile>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <fastsignals/connection.h>
 
 #include <algorithm>
 #include <initializer_list>
@@ -211,6 +214,132 @@ TEST_F(ApplicationTest, ConstructorFailureCleansOwnedResourcesAndAllowsRetry)
     EXPECT_TRUE(QFile::exists(healthy));
     app.closeDocument(name.c_str());
     EXPECT_FALSE(QFile::exists(healthy));
+}
+
+TEST_F(ApplicationTest, temporaryDocumentReusePreservesPermanentDocumentNames)
+{
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("TemporaryMapSnapshot");
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    flags.temporary = true;
+    auto* temporary = app.newDocument(name.c_str(), "temporary", flags);
+    ASSERT_NE(temporary, nullptr);
+    std::string permanentName;
+    const auto cleanup = qScopeGuard([&] {
+        if (!permanentName.empty()) app.closeDocument(permanentName.c_str());
+        app.closeDocument(name.c_str());
+    });
+
+    EXPECT_EQ(app.getUniqueDocumentName(name.c_str(), true), name);
+    EXPECT_EQ(app.newDocument(name.c_str(), "reused", flags), temporary);
+    auto* permanent = app.newDocument(name.c_str(), "permanent");
+    ASSERT_NE(permanent, nullptr);
+    permanentName = permanent->getName();
+    EXPECT_NE(permanentName, name);
+    EXPECT_NE(app.getUniqueDocumentName(permanentName.c_str(), true), permanentName);
+    EXPECT_EQ(app.getDocument(name.c_str()), temporary);
+    EXPECT_EQ(app.getDocument(permanentName.c_str()), permanent);
+}
+
+TEST_F(ApplicationTest, closeAllDocumentsReleasesMapLockBeforeDeletionObservers)
+{
+    auto& app = App::GetApplication();
+    ASSERT_TRUE(app.getDocuments().empty());
+    auto* first = app.newDocument("CloseSnapshotFirst");
+    auto* second = app.newDocument("CloseSnapshotSecond");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    int observed = 0;
+    fastsignals::scoped_connection observer = app.signalDeleteDocument.connect(
+        [&](const App::Document& document) {
+            const auto documents = app.getDocuments();
+            EXPECT_NE(std::find(documents.begin(), documents.end(), &document), documents.end());
+            EXPECT_EQ(app.getDocument(document.getName()), &document);
+            ++observed;
+        });
+
+    app.closeAllDocuments();
+    EXPECT_EQ(observed, 2);
+    EXPECT_TRUE(app.getDocuments().empty());
+    app.closeAllDocuments();
+    EXPECT_TRUE(app.getDocuments().empty());
+    auto* replacement = app.newDocument("CloseSnapshotFirst");
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(std::string(replacement->getName()), "CloseSnapshotFirst");
+    EXPECT_TRUE(app.closeDocument(replacement));
+}
+
+TEST_F(ApplicationTest, closeAllDocumentsCanResumeAfterTransactionLockIsReleased)
+{
+    auto& app = App::GetApplication();
+    ASSERT_TRUE(app.getDocuments().empty());
+    auto* document = app.newDocument("CloseLockedSnapshot");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    document->lockTransaction();
+    app.closeAllDocuments();
+    EXPECT_EQ(app.getDocument(name.c_str()), document);
+    document->unlockTransaction();
+    app.closeAllDocuments();
+    EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
+    EXPECT_TRUE(app.getDocuments().empty());
+}
+
+TEST_F(ApplicationTest, transactionRenameUsesDocumentSnapshotAndHonoursLocks)
+{
+    auto& app = App::GetApplication();
+    auto* document = app.newDocument("TransactionMapSnapshot");
+    auto* idle = app.newDocument("TransactionIdleSnapshot");
+    ASSERT_NE(document, nullptr);
+    ASSERT_NE(idle, nullptr);
+    const std::string name = document->getName();
+    const std::string idleName = idle->getName();
+    const auto cleanup = qScopeGuard([&] {
+        if (document->isTransactionLocked()) document->unlockTransaction();
+        document->abortTransaction();
+        app.closeDocument(idleName.c_str());
+        app.closeDocument(name.c_str());
+    });
+    auto* object = document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+    document->recompute();
+    document->setMaxUndoStackSize(20);
+    const int id = document->openTransaction(App::TransactionName {"provisional", true});
+    object->Label.setValue("edited");
+    app.setTransactionDescription(id, {document, {"renamed provisional", true}});
+    app.setTransactionName(id, {"final name", false});
+    EXPECT_EQ(app.getTransactionName(id), "final name");
+    document->lockTransaction();
+    EXPECT_FALSE(app.closeActiveTransaction(App::TransactionCloseMode::Commit, id));
+    EXPECT_TRUE(document->hasPendingTransaction());
+    document->unlockTransaction();
+    EXPECT_TRUE(app.closeActiveTransaction(App::TransactionCloseMode::Commit, id));
+    EXPECT_EQ(document->getAvailableUndoNames(), std::vector<std::string> {"final name"});
+}
+
+TEST_F(ApplicationTest, globalLinkQueryTraversesDocumentSnapshotAndHonoursLimit)
+{
+    auto& app = App::GetApplication();
+    auto* first = app.newDocument("LinkMapSnapshotFirst");
+    auto* second = app.newDocument("LinkMapSnapshotSecond");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const std::string firstName = first->getName();
+    const std::string secondName = second->getName();
+    const auto cleanup = qScopeGuard([&] {
+        app.closeDocument(secondName.c_str());
+        app.closeDocument(firstName.c_str());
+    });
+    for (auto* document : {first, second}) {
+        auto* target = document->addObject<App::FeatureTest>("Target");
+        auto* link = document->addObject<App::Link>("Link");
+        ASSERT_NE(target, nullptr);
+        ASSERT_NE(link, nullptr);
+        link->setLink(-1, target);
+    }
+    EXPECT_EQ(app.getLinksTo(nullptr, 0, 0).size(), 2);
+    EXPECT_EQ(app.getLinksTo(nullptr, 0, 1).size(), 1);
 }
 
 TEST_F(ApplicationTest, newDocumentObserversSeeInitializedLabel)

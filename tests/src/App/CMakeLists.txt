@@ -11,6 +11,7 @@ add_executable(App_tests_run
         CollaborativeSetPropertyIndependence.cpp
         CollaborativeSetPropertyOperation.cpp
         DocumentCollaborationConcurrency.cpp
+        DocumentCollaborationTestAccess.h
         DocumentCollaborationPython.cpp
         DocumentCollaborationPythonCompatibility.cpp
         DocumentCollaborationRecovery.cpp

@@ -11,6 +11,7 @@
 #include "App/FeatureTest.h"
 #include "App/private/CollaborativeOperationRegistryInternal.h"
 #include <src/App/InitApplication.h>
+#include "DocumentCollaborationTestAccess.h"
 
 #include <algorithm>
 #include <atomic>
@@ -31,20 +32,6 @@
 #include <utility>
 
 using namespace std::chrono_literals;
-
-namespace App::Internal
-{
-
-class DocumentCollaborationConcurrencyTestAccess
-{
-public:
-    static std::recursive_mutex& commitMutex(Document& document) noexcept
-    {
-        return document.collaborationCommitMutex();
-    }
-};
-
-}  // namespace App::Internal
 
 namespace
 {
