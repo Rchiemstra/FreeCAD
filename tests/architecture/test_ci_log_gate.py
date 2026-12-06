@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -278,12 +279,12 @@ class GateSemanticsTests(unittest.TestCase):
         )
 
     def test_pass_when_counts_equal_baseline(self):
-        sig = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
+        sig = "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x<ADDR> (Separator)"
         baseline = self.write_baseline({"TestDraftGui": {sig: 2}, "OtherUnseenMod": {sig: 5}})
         log = self.write_log(
             "Running GUI tests for module: TestDraftGui\n"
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x100 (Separator)\n"
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x200 (Separator)\n"
+            "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x100 (Separator)\n"
+            "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x200 (Separator)\n"
         )
         res = self.run_cli("--baseline", baseline, log)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -291,9 +292,9 @@ class GateSemanticsTests(unittest.TestCase):
         self.assertNotIn("NOTE:", res.stdout)
         self.assertEqual(res.stderr, "")
 
-    def test_pass_with_note_when_counts_below_baseline(self):
-        sig_sep = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
-        sig_sw = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Switch)"
+    def test_fail_when_counts_below_baseline(self):
+        sig_sep = "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x<ADDR> (Separator)"
+        sig_sw = "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x<ADDR> (Switch)"
         baseline = self.write_baseline(
             {
                 "TestDraftGui": {sig_sep: 3, sig_sw: 2},
@@ -303,22 +304,31 @@ class GateSemanticsTests(unittest.TestCase):
         # TestDraftGui has 1 Separator (< 3) and 0 Switch (< 2); UnseenModule didn't run.
         log = self.write_log(
             "Running GUI tests for module: TestDraftGui\n"
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x100 (Separator)\n"
+            "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x100 (Separator)\n"
         )
         res = self.run_cli("--baseline", baseline, log)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("log-gate: PASS", res.stdout)
-        self.assertIn("NOTE: [TestDraftGui] below baseline (actual=1, baseline=3):", res.stdout)
-        self.assertIn("NOTE: [TestDraftGui] below baseline (actual=0, baseline=2):", res.stdout)
-        self.assertNotIn("UnseenModule", res.stdout)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn("log-gate: FAIL", res.stderr)
+        self.assertIn("failures=2, below_baseline=2", res.stderr)
+        self.assertIn(
+            "FAIL: [TestDraftGui] count below baseline (actual=1, baseline=3), "
+            f"lower it to 1 in log-error-baseline.json: {sig_sep}",
+            res.stderr,
+        )
+        self.assertIn(
+            "FAIL: [TestDraftGui] count below baseline (actual=0, baseline=2), "
+            f"remove it from log-error-baseline.json: {sig_sw}",
+            res.stderr,
+        )
+        self.assertNotIn("UnseenModule", res.stdout + res.stderr)
 
     def test_fail_when_count_exceeds_baseline(self):
-        sig = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
+        sig = "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x<ADDR> (Separator)"
         baseline = self.write_baseline({"TestDraftGui": {sig: 1}})
         log = self.write_log(
             "Running GUI tests for module: TestDraftGui\n"
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x100 (Separator)\n"
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x200 (Separator)\n"
+            "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x100 (Separator)\n"
+            "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x200 (Separator)\n"
         )
         res = self.run_cli("--baseline", baseline, log)
         self.assertNotEqual(res.returncode, 0)
@@ -327,17 +337,17 @@ class GateSemanticsTests(unittest.TestCase):
         self.assertIn("log-gate: FAIL", res.stderr)
 
     def test_fail_when_new_signature_appears(self):
-        sig_old = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
+        sig_old = "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x<ADDR> (Separator)"
         baseline = self.write_baseline({"TestDraftGui": {sig_old: 1}})
         log = self.write_log(
             "Running GUI tests for module: TestDraftGui\n"
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x100 (Separator)\n"
-            "Coin read error: corrupt scene 0x999\n"
+            "Coin warning in Example::diagnostic(): tried to remove non-existent child 0x100 (Separator)\n"
+            "Coin warning: corrupt scene 0x999\n"
         )
         res = self.run_cli("--baseline", baseline, log)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("FAIL: [TestDraftGui] new error signature (actual=1, baseline=0):", res.stderr)
-        self.assertIn("Coin read error: corrupt scene 0x<ADDR>", res.stderr)
+        self.assertIn("Coin warning: corrupt scene 0x<ADDR>", res.stderr)
 
     def test_fail_closed_on_invalid_baseline_or_missing_log(self):
         bad_baseline = self.directory / "bad.json"
@@ -351,6 +361,61 @@ class GateSemanticsTests(unittest.TestCase):
         res_missing = self.run_cli("--baseline", good_baseline, self.directory / "missing.log")
         self.assertNotEqual(res_missing.returncode, 0)
         self.assertIn("FATAL:", res_missing.stderr)
+
+    def test_one_coin_error_fails_in_every_format_despite_any_baseline(self):
+        formats = {
+            "e2e": "Running GUI tests for module: TestDraftGui ",
+            "integration": "test_one (TestDraftGui.Case.test_one) ... ",
+            "pytest": "tests/test_gui.py ",
+            "flat": "",
+        }
+        for diagnostic in ("Coin error: bad child", "Coin read error: corrupt scene"):
+            for fmt, prefix in formats.items():
+                module = {"pytest": "tests/test_gui.py", "flat": "<unattributed>"}.get(fmt, "TestDraftGui")
+                for entry in (None, 0, 1, 100, {"max": 100}):
+                    with self.subTest(diagnostic=diagnostic, fmt=fmt, entry=entry):
+                        baseline = self.write_baseline(
+                            {} if entry is None else {module: {diagnostic: entry}}
+                        )
+                        log = self.write_log(prefix + diagnostic + "\n")
+                        res = self.run_cli("--format", fmt, "--baseline", baseline, log)
+                        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                        self.assertIn(f"FAIL: [{module}] Coin error is never allowed", res.stderr)
+                        self.assertIn("actual=1, allowed=0", res.stderr)
+                        self.assertNotIn("NOTE:", res.stdout)
+
+    def test_coin_error_cannot_hide_behind_another_diagnostic_or_tmp_path(self):
+        for prefix in ("Coin warning: preceding-output", "QObject::startTimer: /tmp/file"):
+            with self.subTest(prefix=prefix):
+                # Even a baseline generated by the old first-diagnostic scan
+                # must not authorize the Coin error later on this line.
+                baseline = self.write_baseline({"<unattributed>": {
+                    checker.normalize_message(prefix + "Coin error: bad child"): 100,
+                }})
+                log = self.write_log(prefix + "Coin error: bad child\n")
+                result = self.run_cli("--baseline", baseline, log)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Coin error is never allowed", result.stderr)
+                self.assertIn("Coin error: bad child", result.stderr)
+
+    def test_coin_errors_cannot_be_added_by_dump_baseline(self):
+        log = self.write_log(
+            "Running GUI tests for module: TestDraftGui\n"
+            "Coin error: bad child\nCoin read error: corrupt scene\n"
+            "Coin warning: known warning\n"
+        )
+        result = self.run_cli("--dump-baseline", log)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["modules"], {
+            "TestDraftGui": {"Coin warning: known warning": 1},
+        })
+
+    def test_clean_log_passes_even_with_stale_coin_error_baseline(self):
+        baseline = self.write_baseline({"TestDraftGui": {"Coin error: stale": 100}})
+        log = self.write_log("Running GUI tests for module: TestDraftGui\nOK\n")
+        res = self.run_cli("--baseline", baseline, log)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("NOTE:", res.stdout)
 
     def test_object_baseline_passes_at_max_and_no_note_between_one_and_max(self):
         sig = (
@@ -472,38 +537,25 @@ class GateSemanticsTests(unittest.TestCase):
 
     def test_checked_in_baseline_is_valid(self):
         loaded = checker.load_baseline(BASELINE_PATH)
-        self.assertIn("TestDraftGui", loaded)
         self.assertIn("TestArchGui", loaded)
         self.assertIn("femtest", loaded)
         self.assertNotIn("tests/live_gui/test_live_gui_review_group_branch.py", loaded)
-        sep_sig = (
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent "
-            "child 0x<ADDR> (Separator)"
-        )
-        sw_sig = (
-            "Coin error in SoGroup::removeChild(): tried to remove non-existent "
-            "child 0x<ADDR> (Switch)"
-        )
-        delay_sig = (
-            "Coin warning in SoDelayQueueSensor::unschedule(): "
-            "tried to unschedule a sensor which is not scheduled"
-        )
-        self.assertEqual(loaded["TestDraftGui"][sep_sig] + loaded["TestDraftGui"][sw_sig], 208)
-        self.assertEqual(loaded["TestArchGui"][sep_sig] + loaded["TestArchGui"][sw_sig], 166)
+        for entries in loaded.values():
+            for signature in entries:
+                self.assertNotIn("Coin error", signature)
+                self.assertNotIn("Coin read error", signature)
 
-        expected_objects = {
-            ("AssemblyTests.TestIsolateSelectionGui", delay_sig): 35,
-            ("TestAssemblyGui", delay_sig): 42,
-        }
+        # The causes of these messages are fixed, so no module may have a known count.
+        fixed_errors = (
+            "SoGroup::removeChild()",
+            "SoEventCallback::removeEventCallback()",
+            "SbRotation::setValue()",
+            "SoDelayQueueSensor::unschedule()",
+        )
         for module, entries in loaded.items():
             for sig, entry in entries.items():
-                key = (module, sig)
-                if key in expected_objects:
-                    self.assertIsInstance(entry, dict)
-                    self.assertEqual(entry["max"], expected_objects[key])
-                    self.assertIsInstance(entry.get("observed"), str)
-                    self.assertIsInstance(entry.get("reason"), str)
-                else:
+                with self.subTest(module=module, signature=sig):
+                    self.assertFalse(any(error in sig for error in fixed_errors))
                     self.assertIsInstance(entry, int)
                     self.assertNotIsInstance(entry, bool)
 
@@ -557,16 +609,17 @@ class ShellHookTests(unittest.TestCase):
         self.assertIn("Running GUI tests for module: TestPartGui", res.stdout)
         self.assertIn("log-gate: PASS", res.stdout)
 
-    def test_e2e_hook_fails_on_new_coin_error_even_when_runner_exits_zero(self):
+    def test_e2e_hook_fails_on_baselined_coin_error_even_when_runner_exits_zero(self):
         out = (
             "Running GUI tests for module: TestPartGui\n"
             "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0xdead (Separator)\n"
             "Ran 1 test in 0.1s\n\nOK\n"
         )
-        res = self.run_e2e_hook(out, runner_rc=0)
+        signature = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
+        res = self.run_e2e_hook(out, runner_rc=0, baseline={"TestPartGui": {signature: 100}})
         self.assertEqual(res.returncode, 1)
         self.assertIn("Running GUI tests for module: TestPartGui", res.stdout)
-        self.assertIn("FAIL: [TestPartGui] new error signature", res.stderr)
+        self.assertIn("FAIL: [TestPartGui] Coin error is never allowed", res.stderr)
 
     def test_e2e_hook_preserves_runner_exit_code_and_still_runs_log_gate(self):
         out = (
@@ -575,7 +628,7 @@ class ShellHookTests(unittest.TestCase):
         )
         res = self.run_e2e_hook(out, runner_rc=4)
         self.assertEqual(res.returncode, 4)
-        self.assertIn("FAIL: [TestPartGui] new error signature", res.stderr)
+        self.assertIn("FAIL: [TestPartGui] Coin error is never allowed", res.stderr)
 
         res_clean = self.run_e2e_hook("Running GUI tests for module: TestPartGui\n", runner_rc=124)
         self.assertEqual(res_clean.returncode, 124)
@@ -620,10 +673,11 @@ class ShellHookTests(unittest.TestCase):
             "ok\n"
             "Ran 1 test in 0.1s\n\nOK\n"
         )
-        res = self.run_integration_hook(out, rc=0)
+        signature = "Coin error in SoGroup::removeChild(): tried to remove non-existent child 0x<ADDR> (Separator)"
+        res = self.run_integration_hook(out, rc=0, baseline={"ModFoo": {signature: {"max": 100}}})
         self.assertEqual(res.returncode, 1)
-        self.assertIn("integration: executed=1", res.stdout)
-        self.assertIn("FAIL: [ModFoo] new error signature", res.stderr)
+        self.assertIn("Ran 1 test", res.stdout)
+        self.assertIn("FAIL: [ModFoo] Coin error is never allowed", res.stderr)
 
     def test_integration_hook_preserves_test_failure_and_reports_log_gate(self):
         out = (
@@ -648,7 +702,7 @@ class CiLogsCorpusTests(unittest.TestCase):
             check=False,
         )
 
-    def test_gated_ci_logs_pass_with_checked_in_baseline(self):
+    def test_archived_ci_logs_reject_all_coin_errors(self):
         e2e_logs = sorted(CI_LOGS_DIR.glob("*-freecad-e2e-success.log"))
         int_logs = sorted(CI_LOGS_DIR.glob("*-freecad-integration-tests-success.log"))
         self.assertGreater(len(e2e_logs), 0, f"no e2e logs found in {CI_LOGS_DIR}")
@@ -657,12 +711,19 @@ class CiLogsCorpusTests(unittest.TestCase):
             for log in logs:
                 with self.subTest(log=log.name, fmt=fmt):
                     res = self.run_cli("--format", fmt, "--baseline", BASELINE_PATH, log)
-                    self.assertEqual(
-                        res.returncode,
-                        0,
-                        f"{log.name} failed gate:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}",
-                    )
-                    self.assertIn("log-gate: PASS", res.stdout)
+                    _, _, observed = checker.scan_log(log, log_format=fmt)
+                    coin_errors = [
+                        sig for entries in observed.values() for sig in entries
+                        if "Coin error" in sig or "Coin read error" in sig
+                    ]
+                    if coin_errors:
+                        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    else:
+                        # The integer ratchet and removed warning allowances can
+                        # reject an archive even when it contains no Coin error.
+                        self.assertIn(res.returncode, (0, 1), res.stdout + res.stderr)
+                    for signature in coin_errors:
+                        self.assertIn(signature, res.stderr)
                     self.assertNotIn("NOTE:", res.stdout)
 
     def test_injected_coin_error_fails_on_real_e2e_log(self):
@@ -684,9 +745,9 @@ class CiLogsCorpusTests(unittest.TestCase):
             copy_path.write_text(injected, encoding="utf-8")
             res = self.run_cli("--format", "e2e", "--baseline", BASELINE_PATH, copy_path)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn(
-            "FAIL: [TestDraftGui] count above baseline (actual=75, baseline=74):",
+        self.assertRegex(
             res.stderr,
+            r"FAIL: \[TestDraftGui\] Coin error is never allowed \(actual=\d+, allowed=0\):",
         )
         self.assertIn(
             "Coin error in SoGroup::removeChild(): tried to remove non-existent "
@@ -752,14 +813,14 @@ class FemUnattributedDiagnosticsTests(unittest.TestCase):
                 self.assertIn("vtkCompositeDataPipeline", result.stderr)
         result = self.run_gate(records)
         self.assertIn("matched=13", result.stderr)
-        self.assertIn("actual=0, baseline=6", result.stdout)
+        self.assertIn("actual=0, baseline=6", result.stderr)
 
-    def test_existing_file_allowance_keeps_counts_and_ratchet_note(self):
+    def test_existing_file_allowance_must_match_the_count(self):
         lines = ["test_one (femtest.other.Test.test_one) ..."] + [self.file.replace("/private/", "/tmp/")] * 3 + ["ok"]
         result = self.run_gate(lines)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("matched=3", result.stdout)
-        self.assertIn("actual=3, baseline=6", result.stdout)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("matched=3", result.stderr)
+        self.assertIn("count below baseline (actual=3, baseline=6)", result.stderr)
 
     def test_diagnostic_outside_test_is_still_scanned(self):
         header = f"{self.names[0]} ({self.cls}{self.names[0]}) ..."
@@ -790,7 +851,9 @@ class FemUnattributedDiagnosticsTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("matched=15", result.stderr)
-        self.assertIn("failures=2", result.stderr)
+        self.assertEqual(
+            len(re.findall(r"new error signature|count above baseline", result.stderr)), 2
+        )
         self.assertIn("vtkCompositeDataPipeline", result.stderr)
         self.assertIn("Error opening file", result.stderr)
 

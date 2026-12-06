@@ -26,7 +26,9 @@
 
 #include <limits>
 
+#include <Mod/Import/ImportGlobal.h>
 #include <Quantity_ColorRGBA.hxx>
+#include <TDocStd_Document.hxx>
 #include <TopoDS_Shape.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
@@ -61,7 +63,7 @@ struct LabelHasher
     }
 };
 
-struct Tools
+struct ImportExport Tools
 {
     static Base::Color convertColor(const Quantity_ColorRGBA& rgba);
     static Quantity_ColorRGBA convertColor(const Base::Color& col);
@@ -79,6 +81,9 @@ struct Tools
         Handle(XCAFDoc_ColorTool) aColorTool,
         int depth = 0
     );
+
+    /// Empties and closes a document that was only used for one import or export.
+    static void closeDocument(const Handle(TDocStd_Document) & hDoc);
 };
 
 }  // namespace Import

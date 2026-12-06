@@ -88,16 +88,12 @@ namespace Fem
 {
 
 template<class TReader>
-vtkDataSet* readVTKFile(const char* fileName)
+vtkSmartPointer<vtkDataSet> readVTKFile(const char* fileName)
 {
     vtkSmartPointer<TReader> reader = vtkSmartPointer<TReader>::New();
     reader->SetFileName(fileName);
     reader->Update();
-    auto output = reader->GetOutput();
-    if (output) {
-        output->Register(reader);
-    }
-    return vtkDataSet::SafeDownCast(output);
+    return vtkDataSet::SafeDownCast(reader->GetOutput());
 }
 
 template<class TWriter>

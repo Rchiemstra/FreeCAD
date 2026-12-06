@@ -1215,7 +1215,12 @@ int LinkBaseExtension::getArrayIndex(const char* subname, const char** psubname)
         if (!isdigit(*c)) {
             return -1;
         }
-        idx = idx * 10 + *c - '0';
+        const int digit = *c - '0';
+        if (idx > (std::numeric_limits<int>::max() - digit) / 10) {
+            // No array can have an element with an index that does not fit an int
+            return -1;
+        }
+        idx = idx * 10 + digit;
     }
     if (psubname) {
         if (*dot) {

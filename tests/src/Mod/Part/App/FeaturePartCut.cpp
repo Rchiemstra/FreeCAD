@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include "Mod/Part/App/FeaturePartCut.h"
 #include <src/App/InitApplication.h>
 
@@ -167,7 +169,8 @@ TEST_F(FeaturePartCutTest, testMustExecute)
 TEST_F(FeaturePartCutTest, testGetProviderName)
 {
     // Act
-    _cut->execute();
+    // Without inputs this fails, and the caller owns the returned error
+    const std::unique_ptr<App::DocumentObjectExecReturn> error {_cut->execute()};
     const char* name = _cut->getViewProviderName();
     // Assert
     EXPECT_STREQ(name, "PartGui::ViewProviderBoolean");

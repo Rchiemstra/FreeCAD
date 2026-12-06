@@ -2438,7 +2438,9 @@ PyObject* TopoShapePy::distToShape(PyObject* args) const
     BRepExtrema_DistShapeShape extss;
     extss.SetDeflection(tol);
 #if OCC_VERSION_HEX >= 0x070600
-    extss.SetMultiThread(true);
+    // Parallel DistanceMapMap races Standard_MMgrRaw under TBB. Sequential
+    // mode is OCCT's default and returns the same distance and solutions.
+    extss.SetMultiThread(false);
 #endif
     extss.LoadS1(s1);
     extss.LoadS2(s2);
