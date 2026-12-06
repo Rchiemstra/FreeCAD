@@ -202,12 +202,14 @@ class EvaluateTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("g++") and shutil.which("gcov"), "requires GCC coverage tools")
     def test_real_gcov_constant_controls_do_not_require_nonexistent_counters(self):
         source = """#include <type_traits>
-template<class T> int select(T) {
+template<class T> int select(T value) {
     int result = 0;
-    if constexpr (std::is_integral_v<T>) {
-        result = 1;
-    } else {
-        result = 2;
+    if (value) {
+        if constexpr (std::is_integral_v<T>) {
+            result = 1;
+        } else {
+            result = 2;
+        }
     }
     while (true) {
         ++result;
@@ -219,7 +221,7 @@ template<class T> int select(T) {
     }
     return result;
 }
-int main() { return select(1) == 1 && select(1.0) == 2 ? 0 : 1; }
+int main() { return select(1) == 1 && select(1.0) == 2 && select(0) == 0 ? 0 : 1; }
 """
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -234,9 +236,9 @@ int main() { return select(1) == 1 && select(1.0) == 2 ? 0 : 1; }
                 subprocess.run(command, cwd=root, check=True, capture_output=True, timeout=30)
             payload = gate.load_json_path(next(root.glob("*.gcov.json.gz")))
             coverage = gate.load_gcov_json(payload, root, {name})
-            heads = {4, 9, 13}
+            heads = {5, 11, 15}
             self.assertTrue(heads - set(coverage[name]))
-            changed = {name: heads | {5, 7, 10, 11, 14, 15, 17}}
+            changed = {name: heads | {6, 8, 12, 13, 16, 17, 19}}
             report = gate.evaluate(changed, coverage, {name: source.splitlines()})
             self.assertTrue(report.ok, report.missing)
 
@@ -257,7 +259,7 @@ int main() { return select(1) == 1 && select(1.0) == 2 ? 0 : 1; }
             "}",
         ]
         changed = {name: {3, 4, 6, 7, 9, 10}}
-        coverage = {name: {line: gate.LineCov(1) for line in (2, 4, 7, 10)}}
+        coverage = {name: {line: gate.LineCov(1) for line in (4, 7, 10)}}
         report = gate.evaluate(changed, coverage, {name: source})
         self.assertTrue(report.ok, report.missing)
         self.assertEqual((report.line_covered, report.line_total), (3, 3))
@@ -266,6 +268,22 @@ int main() { return select(1) == 1 && select(1.0) == 2 ? 0 : 1; }
         report = gate.evaluate(changed, coverage, {name: source})
         self.assertFalse(report.ok)
         self.assertIn(f"{name}:4 line uncovered", report.missing)
+
+    def test_a_compiled_sibling_does_not_prove_template_instantiation(self):
+        name = "src/App/Widget.cpp"
+        source = [
+            "void live() { call(); }",
+            "template<class T> void unused() {",
+            "    if constexpr (std::is_integral_v<T>) {",
+            "        use();",
+            "    }",
+            "}",
+        ]
+        report = gate.evaluate(
+            {name: {3}}, {name: {1: gate.LineCov(1)}}, {name: source},
+        )
+        self.assertFalse(report.ok)
+        self.assertEqual(report.unmeasured, 1)
 
     def test_negative_control_missing_or_insufficient_coverage_fails(self):
         missing = gate.evaluate(

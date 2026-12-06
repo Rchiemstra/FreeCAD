@@ -409,9 +409,10 @@ class _CppLines:
         self.statements = cpp_statements.statements_by_line("\n".join(text))
         self.reported = reported
         self.compiled_blocks = {
-            statement.block
+            block
             for number in reported
             for statement in self.statements.get(number, ())
+            for block in statement.ancestors
         }
 
     def count(self, number: int) -> int | None:

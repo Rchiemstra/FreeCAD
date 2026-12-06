@@ -21,6 +21,7 @@ CODE = "code"
 # enumerators, data with a constant initializer, "else", "try", "do".
 DECLARATION = "declaration"
 # No code of its own either, but only a measured neighbour in the same block
+# or a descendant block
 # proves that the block was compiled: "int x;", "case 1:", "(void)x;",
 # compile-time selection and unconditional loop heads.
 LOCAL = "local"
@@ -54,6 +55,7 @@ class Statement:
     """One statement, or the head of one that has a body."""
 
     block: int
+    ancestors: tuple[int, ...] = ()
     kind: str = CODE
     lines: set[int] = field(default_factory=set)
     tokens: list[str] = field(default_factory=list)
@@ -243,6 +245,7 @@ class _Splitter:
             statement = self.current
             statement.kind = kind or _classify(statement.tokens, self.scopes[-1].kind, end)
             statement.lines = set(statement.token_lines)
+            statement.ancestors = tuple(scope.block for scope in self.scopes)
             self.statements.append(statement)
         self.current = Statement(self.scopes[-1].block)
 
