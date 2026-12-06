@@ -120,7 +120,8 @@ class ClangProductionEdgeTests(unittest.TestCase):
 
         empty = Path(tempfile.mkdtemp())
         init_repo(empty)
-        self.assertIsNone(self.mod._detect_git_base(empty))
+        with mock.patch.dict(os.environ, {"CI_COMMIT_TARGET_BRANCH": ""}):
+            self.assertIsNone(self.mod._detect_git_base(empty))
 
     def test_main_failure_paths_and_serial_multi_tu(self):
         self.assertEqual(self.mod.main(["--jobs", "0"]), 1)
