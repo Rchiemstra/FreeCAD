@@ -26,6 +26,7 @@
 #include "private/MainThreadSignalTestHooks.h"
 #endif
 
+#include <atomic>
 #include <thread>
 
 using namespace App;
@@ -36,21 +37,23 @@ namespace
 // and read by App, so a per-module copy would silently disconnect the two.
 // Function-local statics are equivalent only when they live in this TU; the
 // service hook and blocking-invoke depth live here with them.
-MainThreadSignalConfig::IsMainThreadFn gIsMainThread {nullptr};
-MainThreadSignalConfig::InvokeFn gInvoke {nullptr};
-MainThreadSignalConfig::ServiceFn gService {nullptr};
+// Atomics synchronize concurrent reads on document owner threads with hook
+// installation/teardown on the main thread.
+std::atomic<MainThreadSignalConfig::IsMainThreadFn> gIsMainThread {nullptr};
+std::atomic<MainThreadSignalConfig::InvokeFn> gInvoke {nullptr};
+std::atomic<MainThreadSignalConfig::ServiceFn> gService {nullptr};
 thread_local int gBlockingInvokeDepth {0};
 }  // namespace
 
 void MainThreadSignalConfig::setHooks(const IsMainThreadFn isMainThread, const InvokeFn invoke)
 {
-    gIsMainThread = isMainThread;
-    gInvoke = invoke;
+    gIsMainThread.store(isMainThread, std::memory_order_release);
+    gInvoke.store(invoke, std::memory_order_release);
 }
 
 void MainThreadSignalConfig::setServiceHook(const ServiceFn service)
 {
-    gService = service;
+    gService.store(service, std::memory_order_release);
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
@@ -67,11 +70,12 @@ App::Test::exchangeMainThreadSignalHooks(const MainThreadSignalHooks hooks) noex
 
 bool MainThreadSignalConfig::serviceMarshalledTasks(const std::chrono::milliseconds maxWait)
 {
-    if (gService == nullptr) {
+    const auto service = gService.load(std::memory_order_acquire);
+    if (service == nullptr) {
         std::this_thread::sleep_for(maxWait);
         return false;
     }
-    gService(maxWait);
+    service(maxWait);
     return true;
 }
 
@@ -92,18 +96,20 @@ MainThreadSignalConfig::BlockingInvokeScope::~BlockingInvokeScope()
 
 bool MainThreadSignalConfig::isMainThread()
 {
-    return gIsMainThread != nullptr ? gIsMainThread() : true;
+    const auto fn = gIsMainThread.load(std::memory_order_acquire);
+    return fn != nullptr ? fn() : true;
 }
 
 bool MainThreadSignalConfig::hasHooks()
 {
-    return gIsMainThread != nullptr && gInvoke != nullptr;
+    return gIsMainThread.load(std::memory_order_acquire) != nullptr
+        && gInvoke.load(std::memory_order_acquire) != nullptr;
 }
 
 void MainThreadSignalConfig::invoke(std::function<void()>&& fn, const bool blocking)
 {
-    if (gInvoke != nullptr) {
-        gInvoke(std::move(fn), blocking);
+    if (const auto invokeFn = gInvoke.load(std::memory_order_acquire); invokeFn != nullptr) {
+        invokeFn(std::move(fn), blocking);
         return;
     }
     fn();

@@ -14,9 +14,11 @@ either a plain non-negative integer (exact baseline) or a bounded object
 ``{"max": N, "observed": "...", "reason": "..."}`` for timing-dependent counts:
 
   * New signature not in the module's baseline (baseline = 0): FAIL (exit 1)
+  * Any Coin error or Coin read error, even if baselined:      FAIL (exit 1)
   * Signature count above baseline / max:                      FAIL (exit 1)
   * Plain integer count equal to baseline:                     PASS
-  * Plain integer count below baseline:                        PASS with NOTE
+  * Plain integer count below baseline:                        FAIL (exit 1)
+    (lower or remove the entry, or it would hide the message when it returns)
   * Bounded object count in 1..max:                            PASS (no NOTE)
   * Bounded object count equal to 0:                           PASS with NOTE
     (entry can be removed)
@@ -30,6 +32,10 @@ import json
 from pathlib import Path
 import re
 import sys
+
+# Also support importlib-based gate tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from coin_errors import COIN_ERROR_RE  # noqa: E402
 
 DEFAULT_BASELINE = Path(__file__).with_name("log-error-baseline.json")
 UNATTRIBUTED_MODULE = "<unattributed>"
@@ -119,7 +125,9 @@ def normalize_message(text: str) -> str:
 
 def extract_signature(line: str) -> str | None:
     """Return a normalized diagnostic signature if ``line`` matches, else None."""
-    match = DIAGNOSTIC_RE.search(line)
+    # Native streams can concatenate diagnostics. Find Coin errors before a
+    # preceding warning or path normalization can hide their severity.
+    match = COIN_ERROR_RE.search(line) or DIAGNOSTIC_RE.search(line)
     if not match:
         return None
     return normalize_message(match.group(0))
@@ -160,7 +168,6 @@ def scan_lines(
             if banner:
                 current_module = banner.group(1)
                 seen_modules.add(current_module)
-                continue
         elif resolved == "integration":
             test_hdr = UNITTEST_LINE_RE.match(line)
             if test_hdr:
@@ -303,13 +310,12 @@ def evaluate(
 ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     """Compare observed counts against baseline and return ``(failures, notes)``.
 
-    * Failures: any ``actual > limit`` (including ``limit == 0`` for new
-      signatures).
-    * Notes (for modules observed in the current log):
-      - Plain integer entry: any ``actual < baseline`` so baselines ratchet
-        down toward zero as bugs are fixed.
-      - Bounded object entry (``{"max": N, ...}``): only when ``actual == 0``
-        (the entry can be removed); counts ``1..max`` emit no note.
+    * Failures: every Coin error/read error, any ``actual > limit`` (including
+      ``limit == 0`` for new signatures), and, for observed modules, a plain
+      integer entry with ``actual < baseline``. Lower or remove stale entries.
+    * Notes: a bounded object entry (``{"max": N, ...}``) with ``actual == 0``.
+      Its count depends on timing, so one log does not prove that the entry can
+      be removed. Counts ``1..max`` emit no note.
     """
     failures: list[dict[str, object]] = []
     notes: list[dict[str, object]] = []
@@ -319,10 +325,11 @@ def evaluate(
         for signature, actual in sorted(observed[module].items()):
             raw_entry = base_mod.get(signature, 0)
             expected, is_bounded = _unpack_baseline_entry(raw_entry)
-            if actual > expected:
+            coin_error = COIN_ERROR_RE.search(signature) is not None
+            if actual > 0 and (coin_error or actual > expected):
                 failures.append(
                     {
-                        "kind": "new" if expected == 0 else "above",
+                        "kind": "coin" if coin_error else "new" if expected == 0 else "above",
                         "module": module,
                         "signature": signature,
                         "actual": actual,
@@ -337,6 +344,8 @@ def evaluate(
             continue
         obs_mod = observed.get(module, {})
         for signature, raw_entry in sorted(base_mod.items()):
+            if COIN_ERROR_RE.search(signature):
+                continue
             expected, is_bounded = _unpack_baseline_entry(raw_entry)
             if expected <= 0:
                 continue
@@ -353,7 +362,7 @@ def evaluate(
                         }
                     )
             elif actual < expected:
-                notes.append(
+                failures.append(
                     {
                         "kind": "below",
                         "module": module,
@@ -382,6 +391,8 @@ def build_baseline_payload(
         )
         for module, sig_counts in observed.items():
             for signature, count in sig_counts.items():
+                if COIN_ERROR_RE.search(signature):
+                    continue
                 prev = merged[module].get(signature, 0)
                 if count > prev:
                     merged[module][signature] = count
@@ -393,8 +404,9 @@ def build_baseline_payload(
         "schema_version": 1,
         "description": (
             "Per-module baseline counts of known CI log error/warning signatures. "
-            "New signatures or counts above baseline fail CI; counts below baseline "
-            "pass with a note so entries can ratchet down to zero as bugs are fixed."
+            "Coin errors and Coin read errors always fail CI and cannot be baselined. "
+            "New signatures and counts above or below baseline fail CI: lower or "
+            "remove the entry in the change that fixes the message."
         ),
         "modules": sorted_modules,
     }
@@ -417,22 +429,30 @@ def check_log_file(
     total_matched = sum(sum(sig_counts.values()) for sig_counts in observed.values())
 
     for note in notes:
-        if note.get("kind") == "removable":
-            print(
-                f"NOTE: [{note['module']}] below baseline "
-                f"(actual=0, max={note['baseline']}): entry can be removed: {note['signature']}"
-            )
-        else:
-            print(
-                f"NOTE: [{note['module']}] below baseline "
-                f"(actual={note['actual']}, baseline={note['baseline']}): {note['signature']}"
-            )
+        print(
+            f"NOTE: [{note['module']}] below baseline "
+            f"(actual=0, max={note['baseline']}): entry can be removed: {note['signature']}"
+        )
 
     for failure in failures:
-        if failure["kind"] == "new":
+        if failure["kind"] == "coin":
+            print(
+                f"FAIL: [{failure['module']}] Coin error is never allowed "
+                f"(actual={failure['actual']}, allowed=0): {failure['signature']}",
+                file=sys.stderr,
+            )
+        elif failure["kind"] == "new":
             print(
                 f"FAIL: [{failure['module']}] new error signature "
                 f"(actual={failure['actual']}, baseline=0): {failure['signature']}",
+                file=sys.stderr,
+            )
+        elif failure["kind"] == "below":
+            action = f"lower it to {failure['actual']} in" if failure["actual"] else "remove it from"
+            print(
+                f"FAIL: [{failure['module']}] count below baseline "
+                f"(actual={failure['actual']}, baseline={failure['baseline']}), "
+                f"{action} {DEFAULT_BASELINE.name}: {failure['signature']}",
                 file=sys.stderr,
             )
         elif failure.get("bounded"):
@@ -448,11 +468,12 @@ def check_log_file(
                 file=sys.stderr,
             )
 
+    below_baseline = len(notes) + sum(failure["kind"] == "below" for failure in failures)
     status = "PASS" if not failures else "FAIL"
     summary = (
         f"log-gate: {status} ({path.name}, format={resolved}, "
         f"modules={len(seen_modules)}, matched={total_matched}, "
-        f"failures={len(failures)}, below_baseline={len(notes)})"
+        f"failures={len(failures)}, below_baseline={below_baseline})"
     )
     print(summary, file=sys.stderr if failures else sys.stdout)
     return not failures

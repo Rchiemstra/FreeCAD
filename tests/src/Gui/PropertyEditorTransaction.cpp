@@ -19,6 +19,7 @@
 #include <src/App/InitApplication.h>
 
 #include "CollaborationGuiTestHelpers.h"
+#include <src/TimeScale.h>
 
 #include <chrono>
 #include <future>
@@ -30,7 +31,7 @@ template<typename Predicate>
 bool waitWhilePumpingGui(Predicate ready)
 {
     using namespace std::chrono_literals;
-    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
     while (!ready() && std::chrono::steady_clock::now() < deadline) {
         QApplication::processEvents();
         std::this_thread::sleep_for(1ms);

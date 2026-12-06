@@ -49,7 +49,7 @@ FemPostObject::FemPostObject()
     double data[16];
     auto matrix = Placement.getValue().toMatrix();
     matrix.getMatrix(data);
-    vtkTransform* transform = vtkTransform::New();
+    auto transform = vtkSmartPointer<vtkTransform>::New();
     transform->SetMatrix(data);
     m_transform_filter->SetTransform(transform);
 }
@@ -103,7 +103,7 @@ void FemPostObject::onChanged(const App::Property* prop)
         double data[16];
         auto matrix = Placement.getValue().toMatrix();
         matrix.getMatrix(data);
-        vtkTransform* transform = vtkTransform::New();
+        auto transform = vtkSmartPointer<vtkTransform>::New();
         transform->SetMatrix(data);
         m_transform_filter->SetTransform(transform);
         // note: no call to Update(), as we do not know the frame to use. has to happen

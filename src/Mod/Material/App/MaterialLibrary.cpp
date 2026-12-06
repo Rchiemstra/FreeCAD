@@ -353,6 +353,20 @@ std::shared_ptr<Material> MaterialLibraryLocal::getMaterialByPath(const QString&
     throw MaterialNotFound();
 }
 
+void MaterialLibraryLocal::releaseMaterials()
+{
+    if (!_materialPathMap) {
+        return;
+    }
+
+    // The cards may hold the last references to this library, so don't use it in the loop
+    auto materials = std::move(*_materialPathMap);
+    _materialPathMap->clear();
+    for (auto& it : materials) {
+        it.second->setLibrary(nullptr);
+    }
+}
+
 QString MaterialLibraryLocal::getUUIDFromPath(const QString& path) const
 {
     QString filePath = getRelativePath(path);

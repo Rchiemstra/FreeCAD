@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include <src/App/InitApplication.h>
 
 #include "PartTestHelpers.h"
@@ -134,7 +136,8 @@ TEST_F(FeatureChamferTest, testMustExecute)
 TEST_F(FeatureChamferTest, testGetProviderName)
 {
     // Act
-    _chamfer->execute();
+    // Without inputs this fails, and the caller owns the returned error
+    const std::unique_ptr<App::DocumentObjectExecReturn> error {_chamfer->execute()};
     const char* name = _chamfer->getViewProviderName();
     // Assert
     EXPECT_STREQ(name, "PartGui::ViewProviderChamfer");

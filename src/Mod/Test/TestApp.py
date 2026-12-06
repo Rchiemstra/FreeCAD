@@ -22,6 +22,7 @@
 # ***************************************************************************/
 
 import FreeCAD
+import gc
 import sys
 import unittest
 
@@ -105,6 +106,17 @@ def _drain_gui_after_tests() -> None:
         time.sleep(0.01)
 
 
+def _collect_garbage_after_tests() -> None:
+    """Run the last garbage collection of a test run.
+
+    A command line test run ends the process with sys.exit(), which FreeCAD turns
+    into exit(). Python does not shut down then, so the objects that are still in
+    a reference cycle would never run their destructors, and a memory checker
+    would report the C++ objects they own as leaked.
+    """
+    gc.collect()
+
+
 class _TextTestResult(unittest.TextTestResult):
     def stopTest(self, test):
         super().stopTest(test)
@@ -123,6 +135,7 @@ def TestText(s):
     r = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, resultclass=_TextTestResult)
     retval = r.run(s)
     _drain_gui_after_tests()
+    _collect_garbage_after_tests()
     # Flushing to make sure the stream is written to the console
     # before the wrapping process stops executing. Without this line
     # executing the tests from command line did not show stats
@@ -141,6 +154,7 @@ def RunConfiguredTextTest():
     r = unittest.TextTestRunner(stream=sys.stdout, verbosity=2, resultclass=_TextTestResult)
     result = r.run(suite)
     _drain_gui_after_tests()
+    _collect_garbage_after_tests()
     sys.stdout.flush()
     return result
 

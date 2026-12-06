@@ -6,8 +6,18 @@ set -e
 # without QT_QPA_PLATFORM ran ~4.5m then SIGSEGV (245). Do not force llvmpipe.
 export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
 export PYTHONUNBUFFERED=1
-# Per-module wall-clock budget; timeouts fail the gate after gdb diagnostics.
-export FREECAD_GUI_TEST_MODULE_TIMEOUT="${FREECAD_GUI_TEST_MODULE_TIMEOUT:-900}"
+# Both limits fail the gate after gdb diagnostics. A hung test is caught by the
+# time without output: unittest prints a line per test, and the longest silence
+# in green runs is 46 s. The module budget only has to stop a module that never
+# ends while it prints. It must hold the slowest module on a loaded agent:
+# TestSketcherGui needs about 500 s alone, and modules took up to 5.5 times as
+# long in pipeline 1331, next to the sanitizer and Valgrind steps.
+export FREECAD_GUI_TEST_STALL_TIMEOUT="${FREECAD_GUI_TEST_STALL_TIMEOUT:-600}"
+export FREECAD_GUI_TEST_MODULE_TIMEOUT="${FREECAD_GUI_TEST_MODULE_TIMEOUT:-3000}"
+# Run independent GUI modules concurrently (each worker gets its own Xvfb
+# display and isolated user home; module log blocks flush atomically so the
+# log-error gate preserves exact per-module attribution).
+export FREECAD_GUI_TEST_JOBS="${FREECAD_GUI_TEST_JOBS:-3}"
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
@@ -25,7 +35,7 @@ echo "== e2e log: $log =="
   set +e
   env QT_QPA_PLATFORM="$QT_QPA_PLATFORM" \
     xvfb-run -a -s "-screen 0 1024x768x24" \
-    python3 .github/scripts/run_gui_tests.py build/debug 2>&1
+    python3 .github/scripts/run_gui_tests.py "${FREECAD_BUILD_DIR:-build/debug}" 2>&1
   printf '%s\n' "$?" >"$rc_file"
 ) | tee "$log"
 

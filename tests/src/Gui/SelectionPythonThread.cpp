@@ -15,6 +15,9 @@
 #include <Gui/Selection/SelectionObjectPy.h>
 #include <src/App/InitApplication.h>
 
+#include "MainThreadHooks.h"
+
+#include <optional>
 #include <thread>
 
 namespace
@@ -75,8 +78,7 @@ protected:
     void SetUp() override
     {
         selectionMainThread = std::this_thread::get_id();
-        App::MainThreadSignalConfig::setHooks(
-            &isSelectionMainThread, &invokeSelectionMainThread);
+        hooks.emplace(&isSelectionMainThread, &invokeSelectionMainThread);
         App::DocumentInitFlags flags;
         flags.createView = false;
         doc = App::GetApplication().newDocument("SelectionPythonThread", "testUser", flags);
@@ -88,7 +90,7 @@ protected:
     {
         Gui::Selection().clearSelection();
         App::GetApplication().closeDocument(doc->getName());
-        App::MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        hooks.reset();
     }
 
     void expectWorkerRejection(PyCFunction function, const char* api, bool withObject)
@@ -147,6 +149,7 @@ protected:
 
     App::Document* doc = nullptr;
     App::DocumentObject* object = nullptr;
+    std::optional<tests::ScopedMainThreadHooks> hooks;
 };
 }
 

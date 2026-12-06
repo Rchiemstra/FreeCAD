@@ -176,6 +176,19 @@ TEST_F(LinkTest, getArrayIndexLargeNumber)
     EXPECT_EQ(LinkBaseExtension::getArrayIndex("99999"), 99999);
 }
 
+TEST_F(LinkTest, getArrayIndexLargestInt)
+{
+    EXPECT_EQ(LinkBaseExtension::getArrayIndex("2147483647"), 2147483647);
+}
+
+TEST_F(LinkTest, getArrayIndexReturnsMinusOneWhenTooLargeForInt)
+{
+    const char* rest = nullptr;
+    EXPECT_EQ(LinkBaseExtension::getArrayIndex("2147483648"), -1);
+    EXPECT_EQ(LinkBaseExtension::getArrayIndex("9999999999.Face1", &rest), -1);
+    EXPECT_EQ(rest, nullptr);
+}
+
 TEST_F(LinkTest, getArrayIndexReturnsMinusOneForNegative)
 {
     // Negative sign is not a digit
@@ -381,6 +394,9 @@ TEST_F(LinkTest, xlinkRegistryReaderDuringDocumentClose)
         while (!stop.load(std::memory_order_acquire)) {
             PropertyXLink::hasXLink(_doc);
             reads.fetch_add(1, std::memory_order_relaxed);
+            // Let the closing thread take the registry lock. Valgrind runs one
+            // thread at a time, and a reader that never yields kept 85% of it.
+            std::this_thread::yield();
         }
     });
     // Join even if document creation/linking throws.

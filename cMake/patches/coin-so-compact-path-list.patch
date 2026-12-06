@@ -1,0 +1,91 @@
+diff --git a/include/Inventor/SoPath.h b/include/Inventor/SoPath.h
+index ff126b7f0..1c261fdff 100644
+--- a/include/Inventor/SoPath.h
++++ b/include/Inventor/SoPath.h
+@@ -123,6 +123,10 @@ private:
+   friend class SoNodeKitPath;
+   friend class SoAction;
+   friend class SoTempPath;
++  // SoCompactPathList needs the full node count. SoPath::getLength() omits
++  // hidden nodekit nodes, and a cast to SoFullPath is undefined when the
++  // path list stores a plain SoPath.
++  friend class SoCompactPathList;
+ };
+ 
+ /// inlined methods, block start //////////////////////////////////////////
+diff --git a/src/misc/SoCompactPathList.cpp b/src/misc/SoCompactPathList.cpp
+index 40102d7e9..1360c4b17 100644
+--- a/src/misc/SoCompactPathList.cpp
++++ b/src/misc/SoCompactPathList.cpp
+@@ -54,7 +54,13 @@
+ 
+ */
+ 
+-#define FULL_PATH(list, i) ((SoFullPath *) list[i])
++// SoPathList::operator[] is typed as SoPath*. The objects in a render
++// path list are often plain SoPath, not SoFullPath. A C downcast trips
++// UBSan -fsanitize=vptr (pipeline 1293, SoBoxSelectionRenderAction).
++// SoCompactPathList is a friend so it can call private getFullLength(),
++// which is nodes.getLength(), the same value SoFullPath::getLength()
++// returns. getHead() and getIndex() are public SoPath methods.
++#define PATH_AT(list, i) (list[i])
+ 
+ /*!
+   Constructor.
+@@ -63,12 +69,12 @@ SoCompactPathList::SoCompactPathList(const SoPathList & list)
+   : stack(256)
+ {
+   assert(list.getLength());
+-  SoNode * head = FULL_PATH(list, 0)->getHead();
++  SoNode * head = PATH_AT(list, 0)->getHead();
+   int numnodes = 0;
+ 
+   for (int i = 0; i < list.getLength(); i++) {
+-    assert(FULL_PATH(list, i)->getHead() == head);
+-    numnodes += FULL_PATH(list, i)->getLength() - 1;
++    assert(PATH_AT(list, i)->getHead() == head);
++    numnodes += PATH_AT(list, i)->getFullLength() - 1;
+   }
+   // 3 entries for each node + one extra for the root. This is a
+   // worst-case size, but memory usage isn't an issue for this class
+@@ -159,7 +165,7 @@ SoCompactPathList::createLookupTable(int curidx, int depth,
+ {
+   // When we get to the tail, store a 0 for no children. The traversal
+   // will switch to BELOW_PATH when this happens.
+-  if (depth >= FULL_PATH(list, firstpath)->getLength()) {
++  if (depth >= PATH_AT(list, firstpath)->getFullLength()) {
+     this->lookuptable[curidx] = 0;
+     return curidx + 1;
+   }
+@@ -172,7 +178,7 @@ SoCompactPathList::createLookupTable(int curidx, int depth,
+   int prevchildidx = -1;
+ 
+   for (i = 0; i < numpaths; i++) {
+-    int childidx = FULL_PATH(list, firstpath + i)->getIndex(depth);
++    int childidx = PATH_AT(list, firstpath + i)->getIndex(depth);
+     if (childidx != prevchildidx) {
+       // fill in the IN_PATH table indices
+       this->lookuptable[curidx + 1 + numchildren] = childidx;
+@@ -194,11 +200,11 @@ SoCompactPathList::createLookupTable(int curidx, int depth,
+ 
+   while (i < numpaths) {
+     int startpath = i + firstpath;
+-    int childidx = FULL_PATH(list, firstpath + i)->getIndex(depth);
++    int childidx = PATH_AT(list, firstpath + i)->getIndex(depth);
+     int pathcounter = 1;
+     i++;
+     // find all paths that go through childidx
+-    while ((i < numpaths) && (FULL_PATH(list, firstpath + i)->getIndex(depth) == childidx)) {
++    while ((i < numpaths) && (PATH_AT(list, firstpath + i)->getIndex(depth) == childidx)) {
+       i++;
+       pathcounter++;
+     }
+@@ -212,7 +218,7 @@ SoCompactPathList::createLookupTable(int curidx, int depth,
+ }
+ 
+ 
+-#undef FULL_PATH
++#undef PATH_AT
+ 
+ /*!
+   Returns the number of IN_PATH children for the current node.

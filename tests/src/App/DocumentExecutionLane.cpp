@@ -21,6 +21,7 @@
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <array>
 #include <atomic>
@@ -43,6 +44,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -523,35 +525,146 @@ protected:
         return snapshot.terminal();
     }
 
+    void verifyPreSubmitShutdown(const std::string& reason)
+    {
+        auto* lane = doc()->executionLane();
+        ASSERT_NE(lane, nullptr);
+        auto command = lane->dispatchToOwner([&] {
+            auto execution = doc()->executionHandle();
+            const auto outcome = execution.trySubmit(makeRecomputeCommand("shutdown-before-submit"));
+            if (!outcome.accepted()) {
+                throw std::runtime_error(outcome.diagnostic);
+            }
+            App::DocumentCommandHandle handle(outcome.commandId, execution.identity());
+            lane->requestShutdown(reason);
+            return handle;
+        });
+        ASSERT_TRUE(waitForTerminal(command));
+        lane->joinThread();
+        const auto snapshot = command.status();
+        EXPECT_EQ(snapshot.state, App::DocumentCommandState::Cancelled);
+        EXPECT_EQ(snapshot.diagnostic, reason.empty() ? "document closing" : reason);
+        ASSERT_TRUE(snapshot.recompute);
+        EXPECT_FALSE(doc()->recomputeCoordinator().status(snapshot.recompute->id));
+    }
+
     std::string _docName;
     std::string _blockingToken;
     App::Document* _doc {};
     std::shared_ptr<LaneBlockingRecomputeState> _blocking;
 };
 
+TEST_F(DocumentExecutionLaneTest, ShutdownBeforeRecomputeSubmissionKeepsCallerReason)
+{
+    verifyPreSubmitShutdown("native pre-submit shutdown");
+}
+
+TEST_F(DocumentExecutionLaneTest, ShutdownBeforeRecomputeSubmissionUsesDefaultReason)
+{
+    verifyPreSubmitShutdown("");
+}
+
 TEST_F(DocumentExecutionLaneTest, ResultTransferExceptionReachesFutureAndLaneContinues)
 {
+    // libstdc++ move-constructs the promise value. MSVC default-constructs it
+    // and move-assigns. Both transfers throw on the second move. The instance
+    // with moves == 1 is the one held in the lane optional; only its destructor
+    // publishes destroyed. A moves == 0 temporary, including MSVC's stored
+    // default value, must not.
+    struct TransferProbe
+    {
+        std::atomic<bool> destroyed {false};
+        std::atomic<bool> futureReadyInDestructor {false};
+        std::function<bool()> isFutureReady;
+    };
     struct ThrowOnPromiseMove
     {
         int moves {0};
+        std::shared_ptr<TransferProbe> probe;
+
         ThrowOnPromiseMove() = default;
+        explicit ThrowOnPromiseMove(std::shared_ptr<TransferProbe> probeIn)
+            : probe(std::move(probeIn))
+        {}
         ThrowOnPromiseMove(const ThrowOnPromiseMove&) = delete;
+        ThrowOnPromiseMove& operator=(const ThrowOnPromiseMove&) = delete;
         ThrowOnPromiseMove(ThrowOnPromiseMove&& other)
             : moves(other.moves + 1)
+            , probe(other.probe)
         {
             if (moves == 2) {
                 throw std::runtime_error("move into promise");
             }
         }
+        ThrowOnPromiseMove& operator=(ThrowOnPromiseMove&& other)
+        {
+            if (this == &other) {
+                return *this;
+            }
+            // Throw before retaining probe. MSVC default-constructs the stored
+            // promise value and move-assigns into it; taking probe first would
+            // leave that value holding probe, and a shared_future captured by
+            // the probe would cycle with the promise.
+            if (other.moves + 1 == 2) {
+                throw std::runtime_error("move into promise");
+            }
+            moves = other.moves + 1;
+            probe = other.probe;
+            return *this;
+        }
+        ~ThrowOnPromiseMove()
+        {
+            if (moves != 1 || !probe) {
+                return;
+            }
+            // Drop the callback before calling it so its shared_future is not
+            // retained by the probe. wait_for(0s) only reads the shared state.
+            auto checkReady = std::exchange(probe->isFutureReady, {});
+            if (checkReady && checkReady()) {
+                probe->futureReadyInDestructor.store(true, std::memory_order_release);
+            }
+            probe->destroyed.store(true, std::memory_order_release);
+        }
     };
+    static_assert(std::is_move_assignable_v<ThrowOnPromiseMove>);
+
+    {
+        ThrowOnPromiseMove source {std::make_shared<TransferProbe>()};
+        ThrowOnPromiseMove onceMoved(std::move(source));
+        ASSERT_EQ(onceMoved.moves, 1);
+        ThrowOnPromiseMove assigned;
+        EXPECT_THROW(assigned = std::move(onceMoved), std::runtime_error);
+    }
+
+    auto probe = std::make_shared<TransferProbe>();
     auto* lane = doc()->executionLane();
     ASSERT_NE(lane, nullptr);
-    auto failed = lane->postToOwner([] { return ThrowOnPromiseMove {}; });
-    auto next = lane->postToOwner([] { return 42; });
-    ASSERT_EQ(failed.wait_for(5s), std::future_status::ready);
+    // Install the readiness callback before the owner constructs the result,
+    // and give the owner its own shared_future so the two threads never touch
+    // the same instance.
+    std::promise<void> startGate;
+    auto startFuture = startGate.get_future();
+    auto failed = lane->postToOwner([probe, start = std::move(startFuture)]() mutable {
+        start.wait();
+        return ThrowOnPromiseMove {probe};
+    }).share();
+    const auto observer = failed;
+    probe->isFutureReady = [observer] {
+        return observer.wait_for(0s) == std::future_status::ready;
+    };
+    startGate.set_value();
+
+    ASSERT_EQ(failed.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    EXPECT_TRUE(probe->destroyed.load(std::memory_order_acquire))
+        << "optional result was not destroyed before future became ready";
     EXPECT_THROW(static_cast<void>(failed.get()), std::runtime_error);
-    ASSERT_EQ(next.wait_for(5s), std::future_status::ready);
+
+    auto next = lane->postToOwner([] { return 42; });
+    ASSERT_EQ(next.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
     EXPECT_EQ(next.get(), 42);
+    EXPECT_TRUE(probe->destroyed.load(std::memory_order_acquire));
+    EXPECT_FALSE(probe->futureReadyInDestructor.load(std::memory_order_acquire))
+        << "future became ready before the optional result was destroyed";
 }
 
 TEST_F(DocumentExecutionLaneTest, DispatchPreservesCallableQualifiersOnOwnedCopy)
@@ -594,6 +707,58 @@ TEST_F(DocumentExecutionLaneTest, DispatchPreservesCallableQualifiersOnOwnedCopy
     EXPECT_EQ(results[1], 22);
     EXPECT_EQ(results[2], 33);
     EXPECT_EQ(results[3], 44);
+}
+
+TEST(MainThreadSignalConfigTest, anIncompleteSetOfHooksRunsCallbacksDirectly)
+{
+    using App::MainThreadSignalConfig;
+    static bool serviced;
+    serviced = false;
+
+    // Without a service hook waiting only sleeps.
+    EXPECT_FALSE(MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(1)));
+
+    MainThreadSignalConfig::setHooks([]() { return false; }, nullptr);
+    MainThreadSignalConfig::setServiceHook([](std::chrono::milliseconds) { serviced = true; });
+    const bool complete = MainThreadSignalConfig::hasHooks();
+    const bool isMain = MainThreadSignalConfig::isMainThread();
+    bool called = false;
+    MainThreadSignalConfig::invoke([&called]() { called = true; }, true);
+    const bool hadService =
+        MainThreadSignalConfig::serviceMarshalledTasks(std::chrono::milliseconds(1));
+    MainThreadSignalConfig::setServiceHook(nullptr);
+    MainThreadSignalConfig::setHooks(nullptr, nullptr);
+
+    EXPECT_FALSE(complete);
+    EXPECT_FALSE(isMain);
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(hadService);
+    EXPECT_TRUE(serviced);
+    EXPECT_TRUE(MainThreadSignalConfig::isMainThread());
+}
+
+TEST_F(DocumentExecutionLaneTest, DispatchDeliversReferencesAndExceptions)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    int target = 7;
+    const auto reference = [&target](const bool fail) -> int& {
+        if (fail) {
+            throw std::runtime_error("reference");
+        }
+        return target;
+    };
+    EXPECT_EQ(&lane->postToOwner([&]() -> int& { return reference(false); }).get(), &target);
+    EXPECT_EQ(&lane->dispatchToOwner([&]() -> int& { return reference(false); }), &target);
+    EXPECT_THROW(lane->dispatchToOwner([&]() -> int& { return reference(true); }),
+                 std::runtime_error);
+
+    EXPECT_THROW(lane->dispatchToOwner([] { throw std::invalid_argument("void"); }),
+                 std::invalid_argument);
+    EXPECT_THROW(lane->dispatchToOwner([]() -> std::string { throw std::out_of_range("value"); }),
+                 std::out_of_range);
+    // A failed dispatch leaves the lane usable.
+    EXPECT_EQ(lane->dispatchToOwner([] { return 3; }), 3);
 }
 
 TEST_F(DocumentExecutionLaneTest, OwnerThreadIsLaneThread)
@@ -1406,13 +1571,13 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
             tests::initApplication();
             std::promise<void> watchdog;
             std::thread([done = watchdog.get_future()] {
-                if (done.wait_for(3s) != std::future_status::ready) {
+                if (done.wait_for(tests::scaledTimeout(3s)) != std::future_status::ready) {
                     std::fputs("owner thread did not exit within the shutdown deadline\n", stderr);
                     std::_Exit(2);
                 }
             }).detach();
 
-            const auto checkShutdown = [] {
+            const auto checkShutdown = [](const std::string& reason) {
                 const auto name = App::GetApplication().getUniqueDocumentName("lane-shutdown");
                 auto* document = App::GetApplication().newDocument(name.c_str(), "testUser");
                 ASSERT_NE(document, nullptr);
@@ -1433,7 +1598,7 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                         entered->set_value();
                         release.wait();
                     });
-                ASSERT_EQ(ownerEntered.wait_for(3s), std::future_status::ready);
+                ASSERT_EQ(ownerEntered.wait_for(tests::scaledTimeout(3s)), std::future_status::ready);
 
                 auto counter = std::make_shared<std::atomic<int>>(0);
                 std::array<std::future<int>, 4> queued;
@@ -1451,7 +1616,19 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                     EXPECT_EQ(future.wait_for(0s), std::future_status::timeout);
                 }
 
-                lane->requestShutdown("test shutdown with outstanding dispatches");
+                auto execution = document->executionHandle();
+                App::DocumentCommand request;
+                request.kind = App::DocumentCommandKind::Recompute;
+                request.document = execution.identity();
+                request.recompute.emplace();
+                const auto outcome = execution.trySubmit(std::move(request));
+                ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+                App::DocumentCommandHandle command(outcome.commandId, execution.identity());
+                const auto admitted = command.status();
+                ASSERT_TRUE(admitted.recompute);
+                const auto recomputeId = admitted.recompute->id;
+
+                lane->requestShutdown(reason);
                 for (auto& future : queued) {
                     EXPECT_EQ(future.wait_for(0s), std::future_status::timeout);
                 }
@@ -1466,6 +1643,10 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                 // Returning from join proves actual thread exit. The child
                 // watchdog bounds this wait, including a broken shutdown loop.
                 lane->joinThread();
+                EXPECT_EQ(command.status().state, App::DocumentCommandState::Cancelled);
+                EXPECT_EQ(command.status().diagnostic,
+                          reason.empty() ? "document closing" : reason);
+                EXPECT_FALSE(document->recomputeCoordinator().status(recomputeId));
 
                 const auto blockerStatus = blocker.wait_for(0s);
                 EXPECT_EQ(blockerStatus, std::future_status::ready);
@@ -1490,7 +1671,8 @@ TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
                 }
                 EXPECT_EQ(counter->load(std::memory_order_relaxed), 4);
             };
-            checkShutdown();
+            checkShutdown("test shutdown with outstanding dispatches");
+            checkShutdown("");
             // Fatal assertions return from checkShutdown after releasing the
             // owner. Never enter child fixture teardown on a failing path.
             std::_Exit(::testing::Test::HasFailure() ? 1 : 0);

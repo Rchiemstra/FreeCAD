@@ -234,7 +234,12 @@ InterferenceResult classifyInterference(
         BRepExtrema_DistShapeShape distance;
         distance.SetDeflection(tolerance);
 #if OCC_VERSION_HEX >= 0x070600
-        distance.SetMultiThread(true);
+        // OCCT 7.9 DistanceMapMap calls OSD_Parallel::For(..., !myIsMultiThread).
+        // Parallel mode races Standard_MMgrRaw::Allocate against free on the
+        // calling thread (TBB worker vs main). The default is sequential, and
+        // the solution arrays are merged by task index, so the minimum and
+        // tie-break stay the same.
+        distance.SetMultiThread(false);
 #endif
         distance.LoadS1(first);
         distance.LoadS2(second);

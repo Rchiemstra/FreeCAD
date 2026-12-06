@@ -26,6 +26,7 @@
 #include <Mod/Part/Gui/DocumentRecomputeIngress.h>
 #endif
 #include "CollaborationGuiTestHelpers.h"
+#include <src/TimeScale.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <Gui/Application.h>
 #include <Gui/ApplicationPy.h>
@@ -52,6 +53,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -533,7 +535,7 @@ TEST_F(CollaborationResponsivenessTest, partRecomputeAttachedObjectPreservesSele
     ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
     ASSERT_NE(outcome.commandId, 0U);
     App::DocumentCommandHandle handle(outcome.commandId, _document->executionHandle().identity());
-    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
     auto snapshot = handle.status();
     while ((!snapshot.terminal() || !lane->isIdle())
            && std::chrono::steady_clock::now() < deadline) {
@@ -581,7 +583,7 @@ TEST_F(CollaborationResponsivenessTest, guiIngressRecomputesUntouchedFeatureOnly
         ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
         App::DocumentCommandHandle handle(
             outcome.commandId, _document->executionHandle().identity());
-        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
         auto snapshot = handle.status();
         while ((!snapshot.terminal() || !lane->isIdle())
                && std::chrono::steady_clock::now() < deadline) {
@@ -703,6 +705,52 @@ TEST_F(CollaborationResponsivenessTest, idleLiveCatchUpDoesNotProbePendingRecomp
     EXPECT_NO_THROW(_guiDocument->catchUpIdleLivePresentation());
     EXPECT_EQ(pending->probes, 0u);
     EXPECT_EQ(refreshCalls, 1);
+}
+
+TEST_F(CollaborationResponsivenessTest, queuedLiveCatchUpRunsOnRequestAndOnlyOnce)
+{
+    auto* provider = addLivePresentationProbe();
+    ASSERT_NE(provider, nullptr);
+    _guiDocument->catchUpIdleLivePresentation();
+    QApplication::processEvents();
+    ASSERT_FALSE(_guiDocument->deferLivePresentationUpdates());
+
+    int refreshCalls = 0;
+    const auto countNextRefresh = [&] {
+        provider->refresh = [&] { ++refreshCalls; };
+    };
+    countNextRefresh();
+    const auto clearProbe = qScopeGuard([&] { provider->refresh = {}; });
+
+    EXPECT_TRUE(_guiDocument->applyQueuedLivePresentation());
+    EXPECT_EQ(refreshCalls, 0) << "nothing was queued";
+
+    _guiDocument->scheduleLivePresentationCatchUp();
+    App::beginAtomicPresentationMutationTarget(*_document);
+    EXPECT_FALSE(_guiDocument->applyQueuedLivePresentation());
+    App::endAtomicPresentationMutationTarget(*_document);
+    {
+        // The same thread may nest refreshes; another thread's refresh refuses ours.
+        std::promise<bool> acquired;
+        std::promise<void> release;
+        std::thread other([&] {
+            App::LivePresentationRefreshScope refresh;
+            acquired.set_value(refresh.acquired());
+            release.get_future().wait();
+        });
+        EXPECT_TRUE(acquired.get_future().get());
+        EXPECT_FALSE(_guiDocument->applyQueuedLivePresentation());
+        release.set_value();
+        other.join();
+    }
+    EXPECT_EQ(refreshCalls, 0) << "a refused catch-up must not touch the live scene";
+
+    EXPECT_TRUE(_guiDocument->applyQueuedLivePresentation());
+    EXPECT_EQ(refreshCalls, 1) << "the refused catch-up must stay queued";
+
+    countNextRefresh();
+    QApplication::processEvents();
+    EXPECT_EQ(refreshCalls, 1) << "the event loop repeated a catch-up that was already applied";
 }
 
 TEST_F(CollaborationResponsivenessTest, unchangedCompatibilityReadDoesNotRefreshAllViewProviders)

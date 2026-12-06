@@ -32,6 +32,7 @@
 #include <Gui/DocumentRecoveryInternal.h>
 #include <Gui/MainWindow.h>
 #include "CollaborationGuiTestHelpers.h"
+#include <src/TimeScale.h>
 #include "DocumentExecutionWaitTestHelpers.h"
 #include <src/App/InitApplication.h>
 
@@ -150,7 +151,7 @@ std::string metadataXmlWithProvenance(std::string_view provenanceXml)
 
 bool processEventsUntil(const std::function<bool()>& predicate)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(std::chrono::seconds(30));
     while (std::chrono::steady_clock::now() < deadline) {
         QCoreApplication::sendPostedEvents(nullptr, 0);
         QCoreApplication::processEvents(QEventLoop::AllEvents);
@@ -1290,6 +1291,41 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerHonoursGlobalDispatchCap)
     EXPECT_TRUE(QFileInfo::exists(secondArchive));
 }
 
+TEST_F(AutoSaverRecoveryTest, RecoveryOwnerFinishedWriteFreesItsSlotBeforeCompletionPoll)
+{
+    using namespace std::chrono_literals;
+    Gui::RecoveryWriteExecutor owner(nullptr, 1);
+    App::DocumentInitFlags flags; flags.createView = false;
+    const auto name = App::GetApplication().getUniqueDocumentName("recoverySlotSecond");
+    auto* second = App::GetApplication().newDocument(name.c_str(), "second", flags);
+    second->addObject("App::FeatureTest", "Target");
+    Gui::Test::recomputeWithoutBlockingGui(*second);
+    const auto firstLane = document->executionLane()->shared_from_this();
+    const auto secondLane = second->executionLane()->shared_from_this();
+    bool firstDone = false, secondDone = false;
+    const auto cleanup = qScopeGuard([&] {
+        owner.cancelDocument(*document);
+        owner.cancelDocument(*second);
+        EXPECT_TRUE(processEventsUntil([&] { return firstLane->isIdle() && secondLane->isIdle(); }));
+        EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    });
+    // Service only marshalled work: without Qt timers nothing polls the owner.
+    const auto written = [](const std::shared_ptr<App::DocumentExecutionLane>& lane) {
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
+        while (!lane->isIdle() && std::chrono::steady_clock::now() < deadline) {
+            App::MainThreadSignalConfig::serviceMarshalledTasks(2ms);
+        }
+        return lane->isIdle();
+    };
+    ASSERT_TRUE(owner.schedule(*document, {}, [&](bool, std::exception_ptr) { firstDone = true; }));
+    ASSERT_TRUE(written(firstLane));
+    ASSERT_TRUE(owner.schedule(*second, {}, [&](bool, std::exception_ptr) { secondDone = true; }));
+    EXPECT_TRUE(written(secondLane)) << "the finished first write still holds the only slot";
+    EXPECT_FALSE(firstDone);
+    EXPECT_FALSE(secondDone);
+    EXPECT_TRUE(processEventsUntil([&] { return firstDone && secondDone; }));
+}
+
 TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPreservesArchiveAndMetadata)
 {
     Gui::RecoveryWriteExecutor owner;
@@ -1431,7 +1467,7 @@ void AutoSaverRecoveryTest::verifyCloseBeforeCompletionPoll(ClosePath path)
     else {
         const auto submitClose = [&] {
             Base::PyGILStateLocker gil;
-            Py::Object pythonDocument(document->getPyObject());
+            Py::Object pythonDocument(document->getPyObject(), true);
             Py::Object handle = pythonDocument.callMemberFunction("closeAsync");
             Py::Dict status(handle.callMemberFunction("status"));
             return App::DocumentCommandHandle(
@@ -1619,4 +1655,540 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerShutdownDuringSerializationDoesNotWai
     EXPECT_TRUE(QFileInfo::exists(archivePath()));
     QCoreApplication::processEvents();
     EXPECT_FALSE(called);
+}
+
+namespace
+{
+
+struct CompletionDestructorHook
+{
+    std::function<void()> onDestroy;
+    ~CompletionDestructorHook()
+    {
+        if (onDestroy) {
+            onDestroy();
+        }
+    }
+};
+
+}  // namespace
+
+TEST_F(AutoSaverRecoveryTest, RecoveryOwnerCancelUndispatchedDetachesBeforeCompletionDestructor)
+{
+    using namespace std::chrono_literals;
+
+    Gui::RecoveryWriteExecutor owner(nullptr, 1);
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto blockerName = App::GetApplication().getUniqueDocumentName("recoveryCancelBlocker");
+    const auto siblingName = App::GetApplication().getUniqueDocumentName("recoveryCancelSibling");
+    auto* blockerDoc = App::GetApplication().newDocument(blockerName.c_str(), "blocker", flags);
+    auto* siblingDoc = App::GetApplication().newDocument(siblingName.c_str(), "sibling", flags);
+    ASSERT_NE(blockerDoc, nullptr);
+    ASSERT_NE(siblingDoc, nullptr);
+    blockerDoc->addObject("App::FeatureTest", "Target");
+    siblingDoc->addObject("App::FeatureTest", "Target");
+    Gui::Test::recomputeWithoutBlockingGui(*blockerDoc);
+    Gui::Test::recomputeWithoutBlockingGui(*siblingDoc);
+
+    auto blockerLane = blockerDoc->executionLane()->shared_from_this();
+    std::promise<void> entered, release;
+    auto enteredFuture = entered.get_future();
+    auto released = release.get_future();
+    bool releasedOnce = false;
+    auto blockerTask = blockerLane->postToOwner([&] {
+        entered.set_value();
+        released.wait();
+    });
+    const auto cleanup = qScopeGuard([&] {
+        owner.shutdown(0ms);
+        if (!releasedOnce) {
+            release.set_value();
+            releasedOnce = true;
+        }
+        blockerTask.wait();
+        EXPECT_TRUE(processEventsUntil([&] { return blockerLane->isIdle(); }));
+        EXPECT_TRUE(processEventsUntil([&] { return siblingDoc->executionLane()->isIdle(); }));
+        EXPECT_TRUE(processEventsUntil([&] { return document->executionLane()->isIdle(); }));
+        App::GetApplication().closeDocument(siblingName.c_str());
+        App::GetApplication().closeDocument(blockerName.c_str());
+    });
+
+    ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(owner.schedule(*blockerDoc, {}, [](bool, std::exception_ptr) {}));
+
+    bool originalCalled = false;
+    bool siblingCalled = false;
+    bool replacementCompleted = false;
+    bool armed = false;
+    bool dtorRan = false;
+    bool dtorSawCloseAdmissionActive = true;
+    bool reentrantCancelSame = true;
+    bool reentrantCancelSibling = false;
+    bool reentrantScheduleSame = false;
+    bool siblingDtorRan = false;
+    bool siblingSawCloseAdmissionActive = true;
+
+    auto docHook = std::make_shared<CompletionDestructorHook>(CompletionDestructorHook {[&] {
+        if (!armed) {
+            return;
+        }
+        dtorRan = true;
+        dtorSawCloseAdmissionActive = document->collaborationService().closeAdmissionActive();
+        reentrantCancelSame = owner.cancelDocument(*document);
+        reentrantCancelSibling = owner.cancelDocument(*siblingDoc);
+        reentrantScheduleSame = owner.schedule(*document, {}, [&](bool, std::exception_ptr) {
+            replacementCompleted = true;
+        });
+    }});
+    std::weak_ptr<CompletionDestructorHook> docHookRef = docHook;
+    ASSERT_TRUE(owner.schedule(
+        *document,
+        {},
+        [hook = std::move(docHook), &originalCalled](bool, std::exception_ptr) {
+            originalCalled = true;
+        }));
+    ASSERT_EQ(docHookRef.use_count(), 1);
+
+    auto siblingHook = std::make_shared<CompletionDestructorHook>(CompletionDestructorHook {[&] {
+        if (!armed) {
+            return;
+        }
+        siblingDtorRan = true;
+        siblingSawCloseAdmissionActive = siblingDoc->collaborationService().closeAdmissionActive();
+    }});
+    std::weak_ptr<CompletionDestructorHook> siblingHookRef = siblingHook;
+    ASSERT_TRUE(owner.schedule(
+        *siblingDoc,
+        {},
+        [hook = std::move(siblingHook), &siblingCalled](bool, std::exception_ptr) {
+            siblingCalled = true;
+        }));
+    ASSERT_EQ(siblingHookRef.use_count(), 1);
+
+    // Confirm neither queued job was dispatched while the single slot is busy.
+    ASSERT_EQ(
+        document->executionLane()->postToOwner([] {}).wait_for(5s),
+        std::future_status::ready);
+    ASSERT_EQ(
+        siblingDoc->executionLane()->postToOwner([] {}).wait_for(5s),
+        std::future_status::ready);
+
+    armed = true;
+    EXPECT_TRUE(owner.cancelDocument(*document));
+    EXPECT_TRUE(dtorRan);
+    EXPECT_FALSE(dtorSawCloseAdmissionActive);
+    EXPECT_FALSE(reentrantCancelSame);
+    EXPECT_TRUE(reentrantCancelSibling);
+    EXPECT_TRUE(siblingDtorRan);
+    EXPECT_FALSE(siblingSawCloseAdmissionActive);
+    EXPECT_TRUE(reentrantScheduleSame);
+
+    release.set_value();
+    releasedOnce = true;
+    blockerTask.wait();
+    ASSERT_TRUE(processEventsUntil([&] { return replacementCompleted; }));
+    EXPECT_FALSE(originalCalled);
+    EXPECT_FALSE(siblingCalled);
+    EXPECT_TRUE(QFileInfo::exists(archivePath()));
+}
+
+TEST_F(AutoSaverRecoveryTest, RecoveryOwnerCancelRunningDetachesPinAndPreservesReservation)
+{
+    using namespace std::chrono_literals;
+
+    Gui::RecoveryWriteExecutor owner(nullptr, 1);
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto secondName = App::GetApplication().getUniqueDocumentName("recoveryCancelSecond");
+    auto* secondDoc = App::GetApplication().newDocument(secondName.c_str(), "second", flags);
+    ASSERT_NE(secondDoc, nullptr);
+    secondDoc->addObject("App::FeatureTest", "Target");
+    Gui::Test::recomputeWithoutBlockingGui(*secondDoc);
+    const auto secondArchive = QDir(QString::fromUtf8(secondDoc->TransientDir.getValue()))
+                                   .filePath(QStringLiteral("fc_recovery_file.fcstd"));
+
+    auto lane = document->executionLane()->shared_from_this();
+    std::promise<void> entered, release;
+    auto enteredFuture = entered.get_future();
+    auto released = release.get_future();
+    bool releasedOnce = false;
+    auto blocker = lane->postToOwner([&] {
+        entered.set_value();
+        released.wait();
+    });
+    const auto cleanup = qScopeGuard([&] {
+        owner.shutdown(0ms);
+        if (!releasedOnce) {
+            release.set_value();
+            releasedOnce = true;
+        }
+        blocker.wait();
+        EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
+        EXPECT_TRUE(processEventsUntil([&] { return secondDoc->executionLane()->isIdle(); }));
+        App::GetApplication().closeDocument(secondName.c_str());
+    });
+
+    ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
+
+    bool originalCalled = false;
+    bool secondCompleted = false;
+    bool armed = false;
+    bool dtorRan = false;
+    bool dtorSawCloseAdmissionActive = true;
+    bool dtorSawLaneIdle = false;
+    bool reentrantScheduleSame = true;
+    bool reentrantScheduleSecond = false;
+
+    auto hook = std::make_shared<CompletionDestructorHook>(CompletionDestructorHook {[&] {
+        if (!armed) {
+            return;
+        }
+        dtorRan = true;
+        dtorSawCloseAdmissionActive = document->collaborationService().closeAdmissionActive();
+        dtorSawLaneIdle = lane->isIdle();
+        reentrantScheduleSame = owner.schedule(*document, {}, [](bool, std::exception_ptr) {});
+        reentrantScheduleSecond = owner.schedule(*secondDoc, {}, [&](bool, std::exception_ptr) {
+            secondCompleted = true;
+        });
+    }});
+    std::weak_ptr<CompletionDestructorHook> hookRef = hook;
+    ASSERT_TRUE(owner.schedule(
+        *document,
+        {},
+        [hook = std::move(hook), &originalCalled](bool, std::exception_ptr) {
+            originalCalled = true;
+        }));
+    ASSERT_EQ(hookRef.use_count(), 1);
+
+    armed = true;
+    EXPECT_TRUE(owner.cancelDocument(*document));
+    EXPECT_TRUE(dtorRan);
+    EXPECT_FALSE(dtorSawCloseAdmissionActive);
+    EXPECT_TRUE(dtorSawLaneIdle);
+    EXPECT_FALSE(reentrantScheduleSame)
+        << "cancelling a dispatched write must preserve its running-job reservation";
+    EXPECT_TRUE(reentrantScheduleSecond);
+
+    // FIFO lane barrier on secondDoc proves the single concurrency slot stayed
+    // reserved by document's cancelled dispatched task until it retires.
+    ASSERT_EQ(
+        secondDoc->executionLane()->postToOwner([] {}).wait_for(5s),
+        std::future_status::ready);
+    EXPECT_FALSE(QFileInfo::exists(secondArchive));
+    EXPECT_FALSE(secondCompleted);
+
+    release.set_value();
+    releasedOnce = true;
+    blocker.wait();
+    ASSERT_TRUE(processEventsUntil([&] { return secondCompleted; }));
+    EXPECT_FALSE(originalCalled);
+    EXPECT_TRUE(QFileInfo::exists(secondArchive));
+}
+
+TEST_F(AutoSaverRecoveryTest, RecoveryOwnerCancelReentrantShutdownAndDestroyIsSafe)
+{
+    using namespace std::chrono_literals;
+
+    // Case 1: running job cancelled with completedOnly=false; destructor invokes
+    // shutdown(0ms) (verifying running-job reservation is still tracked) and destroys owner.
+    {
+        auto owner = std::make_unique<Gui::RecoveryWriteExecutor>();
+        auto lane = document->executionLane()->shared_from_this();
+        std::promise<void> entered, release;
+        auto enteredFuture = entered.get_future();
+        auto released = release.get_future();
+        bool releasedOnce = false;
+        auto blocker = lane->postToOwner([&] {
+            entered.set_value();
+            released.wait();
+        });
+        const auto cleanup = qScopeGuard([&] {
+            if (owner) {
+                owner->shutdown(0ms);
+            }
+            if (!releasedOnce) {
+                release.set_value();
+                releasedOnce = true;
+            }
+            blocker.wait();
+            EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
+        });
+        ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
+
+        bool armed = false;
+        bool dtorRan = false;
+        bool dtorSawCloseAdmissionActive = true;
+        bool reentrantShutdownDrained = true;
+        bool acceptingAfterShutdown = true;
+
+        auto hook = std::make_shared<CompletionDestructorHook>(CompletionDestructorHook {[&] {
+            if (!armed) {
+                return;
+            }
+            dtorRan = true;
+            dtorSawCloseAdmissionActive = document->collaborationService().closeAdmissionActive();
+            reentrantShutdownDrained = owner->shutdown(0ms);
+            acceptingAfterShutdown = owner->isAccepting();
+            owner.reset();
+        }});
+        std::weak_ptr<CompletionDestructorHook> hookRef = hook;
+        ASSERT_TRUE(owner->schedule(
+            *document,
+            {},
+            [hook = std::move(hook)](bool, std::exception_ptr) {}));
+        ASSERT_EQ(hookRef.use_count(), 1);
+
+        armed = true;
+        EXPECT_TRUE(owner->cancelDocument(*document));
+        EXPECT_TRUE(dtorRan);
+        EXPECT_FALSE(dtorSawCloseAdmissionActive);
+        EXPECT_FALSE(reentrantShutdownDrained);
+        EXPECT_FALSE(acceptingAfterShutdown);
+        EXPECT_EQ(owner, nullptr);
+    }
+
+    // Case 2: ready job cancelled with completedOnly=true; destructor sees pin
+    // detached before running and can safely shut down and destroy the owner.
+    {
+        auto owner = std::make_unique<Gui::RecoveryWriteExecutor>();
+        auto lane = document->executionLane()->shared_from_this();
+        bool armed = false;
+        bool dtorRan = false;
+        bool dtorSawCloseAdmissionActive = true;
+        bool reentrantShutdownDrained = false;
+
+        auto hook = std::make_shared<CompletionDestructorHook>(CompletionDestructorHook {[&] {
+            if (!armed) {
+                return;
+            }
+            dtorRan = true;
+            dtorSawCloseAdmissionActive = document->collaborationService().closeAdmissionActive();
+            reentrantShutdownDrained = owner->shutdown(0ms);
+            owner.reset();
+        }});
+        std::weak_ptr<CompletionDestructorHook> hookRef = hook;
+        ASSERT_TRUE(owner->schedule(
+            *document,
+            {},
+            [hook = std::move(hook)](bool, std::exception_ptr) {}));
+        ASSERT_EQ(hookRef.use_count(), 1);
+
+        auto barrier = lane->postToOwner([] {});
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while ((barrier.wait_for(0ms) != std::future_status::ready || !lane->isIdle())
+               && std::chrono::steady_clock::now() < deadline) {
+            App::MainThreadSignalConfig::serviceMarshalledTasks(2ms);
+        }
+        ASSERT_EQ(barrier.wait_for(0ms), std::future_status::ready);
+        ASSERT_TRUE(lane->isIdle());
+        ASSERT_TRUE(document->collaborationService().closeAdmissionActive());
+
+        armed = true;
+        EXPECT_TRUE(owner->cancelDocument(*document, /*completedOnly=*/true));
+        EXPECT_TRUE(dtorRan);
+        EXPECT_FALSE(dtorSawCloseAdmissionActive);
+        EXPECT_TRUE(reentrantShutdownDrained);
+        EXPECT_EQ(owner, nullptr);
+    }
+
+    // Case 3: undispatched job cancelled while another slot is busy; destructor
+    // can safely destroy the owner after state detachment.
+    {
+        auto owner = std::make_unique<Gui::RecoveryWriteExecutor>(nullptr, 1);
+        App::DocumentInitFlags flags;
+        flags.createView = false;
+        const auto blockerName =
+            App::GetApplication().getUniqueDocumentName("recoveryCancelDestroyBlocker");
+        auto* blockerDoc =
+            App::GetApplication().newDocument(blockerName.c_str(), "blocker", flags);
+        ASSERT_NE(blockerDoc, nullptr);
+        blockerDoc->addObject("App::FeatureTest", "Target");
+        Gui::Test::recomputeWithoutBlockingGui(*blockerDoc);
+
+        auto blockerLane = blockerDoc->executionLane()->shared_from_this();
+        std::promise<void> entered, release;
+        auto enteredFuture = entered.get_future();
+        auto released = release.get_future();
+        bool releasedOnce = false;
+        auto blockerTask = blockerLane->postToOwner([&] {
+            entered.set_value();
+            released.wait();
+        });
+        const auto cleanup = qScopeGuard([&] {
+            if (owner) {
+                owner->shutdown(0ms);
+            }
+            if (!releasedOnce) {
+                release.set_value();
+                releasedOnce = true;
+            }
+            blockerTask.wait();
+            EXPECT_TRUE(processEventsUntil([&] { return blockerLane->isIdle(); }));
+            App::GetApplication().closeDocument(blockerName.c_str());
+        });
+        ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
+        ASSERT_TRUE(owner->schedule(*blockerDoc, {}, [](bool, std::exception_ptr) {}));
+
+        bool armed = false;
+        bool dtorRan = false;
+        bool dtorSawCloseAdmissionActive = true;
+        auto hook = std::make_shared<CompletionDestructorHook>(CompletionDestructorHook {[&] {
+            if (!armed) {
+                return;
+            }
+            dtorRan = true;
+            dtorSawCloseAdmissionActive = document->collaborationService().closeAdmissionActive();
+            owner.reset();
+        }});
+        std::weak_ptr<CompletionDestructorHook> hookRef = hook;
+        ASSERT_TRUE(owner->schedule(
+            *document,
+            {},
+            [hook = std::move(hook)](bool, std::exception_ptr) {}));
+        ASSERT_EQ(hookRef.use_count(), 1);
+
+        ASSERT_EQ(
+            document->executionLane()->postToOwner([] {}).wait_for(5s),
+            std::future_status::ready);
+
+        armed = true;
+        EXPECT_TRUE(owner->cancelDocument(*document));
+        EXPECT_TRUE(dtorRan);
+        EXPECT_FALSE(dtorSawCloseAdmissionActive);
+        EXPECT_EQ(owner, nullptr);
+    }
+}
+
+TEST_F(AutoSaverRecoveryTest, RecoveryOwnerShutdownDetachesStateAndWaitsBeforeCompletionDestructors)
+{
+    using namespace std::chrono_literals;
+
+    auto owner = std::make_unique<Gui::RecoveryWriteExecutor>(nullptr, 1);
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto secondName = App::GetApplication().getUniqueDocumentName("recoveryShutdownSecond");
+    auto* secondDoc = App::GetApplication().newDocument(secondName.c_str(), "second", flags);
+    ASSERT_NE(secondDoc, nullptr);
+    secondDoc->addObject("App::FeatureTest", "Target");
+    Gui::Test::recomputeWithoutBlockingGui(*secondDoc);
+
+    auto lane = document->executionLane()->shared_from_this();
+    std::promise<void> entered, release;
+    auto enteredFuture = entered.get_future();
+    auto released = release.get_future();
+    bool releasedOnce = false;
+    auto blocker = lane->postToOwner([&] {
+        entered.set_value();
+        released.wait();
+    });
+    const auto cleanup = qScopeGuard([&] {
+        if (owner) {
+            owner->shutdown(0ms);
+        }
+        if (!releasedOnce) {
+            release.set_value();
+            releasedOnce = true;
+        }
+        blocker.wait();
+        EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
+        EXPECT_TRUE(processEventsUntil([&] { return secondDoc->executionLane()->isIdle(); }));
+        App::GetApplication().closeDocument(secondName.c_str());
+    });
+
+    ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
+
+    bool firstCalled = false;
+    bool secondCalled = false;
+    bool armed = false;
+    int dtorCount = 0;
+    std::chrono::steady_clock::time_point minDeadline {};
+    bool allDtorsAfterWait = true;
+    bool allDtorsSawNotAccepting = true;
+    bool allDtorsSawPinsDetached = true;
+    bool allDtorsSawJobsDetached = true;
+    bool allDtorsRejectedSchedule = true;
+    bool reentrantShutdownDrained = false;
+    std::chrono::milliseconds reentrantShutdownElapsed {1000};
+
+    auto inspectOnDestroy = [&] {
+        if (!armed) {
+            return;
+        }
+        ++dtorCount;
+        if (std::chrono::steady_clock::now() < minDeadline) {
+            allDtorsAfterWait = false;
+        }
+        if (owner->isAccepting()) {
+            allDtorsSawNotAccepting = false;
+        }
+        if (document->collaborationService().closeAdmissionActive()
+            || secondDoc->collaborationService().closeAdmissionActive()) {
+            allDtorsSawPinsDetached = false;
+        }
+        if (owner->cancelDocument(*document) || owner->cancelDocument(*secondDoc)) {
+            allDtorsSawJobsDetached = false;
+        }
+        if (owner->schedule(*secondDoc, {}, [](bool, std::exception_ptr) {})) {
+            allDtorsRejectedSchedule = false;
+        }
+        if (dtorCount == 1) {
+            const auto start = std::chrono::steady_clock::now();
+            reentrantShutdownDrained = owner->shutdown(500ms);
+            reentrantShutdownElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+        }
+        if (dtorCount == 2) {
+            owner.reset();
+        }
+    };
+
+    auto firstHook = std::make_shared<CompletionDestructorHook>(
+        CompletionDestructorHook {inspectOnDestroy});
+    std::weak_ptr<CompletionDestructorHook> firstHookRef = firstHook;
+    ASSERT_TRUE(owner->schedule(
+        *document,
+        {},
+        [hook = std::move(firstHook), &firstCalled](bool, std::exception_ptr) {
+            firstCalled = true;
+        }));
+    ASSERT_EQ(firstHookRef.use_count(), 1);
+
+    auto secondHook = std::make_shared<CompletionDestructorHook>(
+        CompletionDestructorHook {inspectOnDestroy});
+    std::weak_ptr<CompletionDestructorHook> secondHookRef = secondHook;
+    ASSERT_TRUE(owner->schedule(
+        *secondDoc,
+        {},
+        [hook = std::move(secondHook), &secondCalled](bool, std::exception_ptr) {
+            secondCalled = true;
+        }));
+    ASSERT_EQ(secondHookRef.use_count(), 1);
+
+    // Ensure secondDoc remained undispatched behind document's occupied slot.
+    ASSERT_EQ(
+        secondDoc->executionLane()->postToOwner([] {}).wait_for(5s),
+        std::future_status::ready);
+
+    armed = true;
+    constexpr auto kBudget = 30ms;
+    minDeadline = std::chrono::steady_clock::now() + kBudget;
+    EXPECT_FALSE(owner->shutdown(kBudget));
+    EXPECT_EQ(dtorCount, 2);
+    EXPECT_TRUE(allDtorsAfterWait);
+    EXPECT_TRUE(allDtorsSawNotAccepting);
+    EXPECT_TRUE(allDtorsSawPinsDetached);
+    EXPECT_TRUE(allDtorsSawJobsDetached);
+    EXPECT_TRUE(allDtorsRejectedSchedule);
+    EXPECT_TRUE(reentrantShutdownDrained);
+    EXPECT_LT(reentrantShutdownElapsed, 250ms);
+    EXPECT_EQ(owner, nullptr);
+
+    release.set_value();
+    releasedOnce = true;
+    blocker.wait();
+    ASSERT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
+    QCoreApplication::processEvents();
+    EXPECT_FALSE(firstCalled);
+    EXPECT_FALSE(secondCalled);
 }

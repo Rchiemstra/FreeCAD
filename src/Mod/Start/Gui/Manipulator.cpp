@@ -77,12 +77,20 @@ void StartGui::Manipulator::modifyMenuBar(Gui::MenuItem* menuBar)
         rcCmdMgr.addCommand(newCommand);  // Transfer ownership
     }
 
+    // Not every workbench has this entry: the help menu of the NoneWorkbench does not.
     Gui::MenuItem* helpMenu = menuBar->findItem("&Help");
+    if (!helpMenu) {
+        return;
+    }
+    Gui::MenuItem* firstItem = helpMenu->findItem("Std_FreeCADUserHub");
+    if (!firstItem) {
+        return;
+    }
+
     Gui::MenuItem* loadStart = new Gui::MenuItem();
     Gui::MenuItem* loadSeparator = new Gui::MenuItem();
     loadStart->setCommand("Start_Start");
     loadSeparator->setCommand("Separator");
-    Gui::MenuItem* firstItem = helpMenu->findItem("Std_FreeCADUserHub");
     helpMenu->insertItem(firstItem, loadStart);
     helpMenu->insertItem(firstItem, loadSeparator);
 }

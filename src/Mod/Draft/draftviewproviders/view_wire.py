@@ -160,8 +160,10 @@ class ViewProviderWire(ViewProviderDraft):
             and hasattr(self, "pt2")
         ):
             rn = vobj.RootNode
-            rn.removeChild(self.pt1)
-            rn.removeChild(self.pt2)
+            for arrow in (self.pt1, self.pt2):
+                # The arrows are not in the scene yet or the wire was hidden.
+                if rn.findChild(arrow) >= 0:
+                    rn.removeChild(arrow)
             if vobj.Visibility:
                 self.pt1.removeChild(self.startSymbol)
                 self.startSymbol = gui_utils.dim_symbol(

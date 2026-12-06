@@ -5,7 +5,7 @@ import unittest
 
 import FreeCAD as App
 import ImportGui
-from Test.GuiRecompute import close_document, recompute_document
+from Test.GuiRecompute import close_document, recompute_document, scaled_timeout
 
 
 class StepPmiGuiTest(unittest.TestCase):
@@ -86,7 +86,7 @@ class StepPmiGuiTest(unittest.TestCase):
                         return child
                 return QtCore.QModelIndex()
             supplier = find_property('SupplierName')
-            deadline = QtCore.QDeadlineTimer(2000)
+            deadline = QtCore.QDeadlineTimer(int(1000 * scaled_timeout(2)))
             while (not supplier.isValid() or supplier.data() != name) and not deadline.hasExpired():
                 QtCore.QCoreApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
                 Gui.updateGui()
@@ -105,7 +105,7 @@ class StepPmiGuiTest(unittest.TestCase):
             QtWidgets.QApplication.sendEvent(line, QtGui.QKeyEvent(
                 QtCore.QEvent.KeyPress, QtCore.Qt.Key_Return, QtCore.Qt.NoModifier))
             Gui.Selection.clearSelection()
-            deadline = QtCore.QDeadlineTimer(2000)
+            deadline = QtCore.QDeadlineTimer(int(1000 * scaled_timeout(2)))
             QtCore.QCoreApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
             while record.Value.Value != expected and not deadline.hasExpired():
                 QtCore.QCoreApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
