@@ -1,0 +1,48 @@
+# The complete Python integration, GUI and MCP suites under Valgrind Memcheck.
+# Every pull request runs the same suites without Valgrind.
+#
+# Two cron jobs in the Woodpecker repository settings (branch FreeCAD-start)
+# start the scheduled Valgrind runs. Nothing is scheduled until they exist.
+#   valgrind-weekly  all native test programs and scenarios under Memcheck, and
+#                    Helgrind: ci-valgrind-memcheck.yml, ci-valgrind-helgrind.yml.
+#   valgrind-suites  this workflow. It has its own job because it needs most of a
+#                    day, longer than the CI runner lets one pipeline run (8
+#                    hours). Split it before you schedule it on that runner.
+depends_on:
+  - ci-build-debug
+
+when:
+  - event: cron
+    cron: valgrind-suites
+
+labels:
+  backend: docker
+
+variables:
+  # The deps image plus the Python packages of the MCP tests.
+  - &freecad_ci_mcp_image 127.0.0.1:5001/freecad-ci-mcp:24.04-03c0058aadb7
+  - &freecad_artifact_env
+    FREECAD_CI_IMAGE: 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
+    FREECAD_ARTIFACT_ROOT: /woodpecker/src/github.com/Rchiemstra/FreeCAD/build/ci-artifacts
+    FREECAD_ARTIFACT_ARCHIVE: /woodpecker/artifact-archive
+    FREECAD_ARTIFACT_URL: http://192.168.2.20:8765
+
+clone:
+  - name: clone-all-submodules
+    image: woodpeckerci/plugin-git
+    settings:
+      recursive: true
+      tags: true
+      depth: 50
+
+steps:
+  - name: freecad-valgrind-suites
+    image: *freecad_ci_mcp_image
+    pull: true
+    depends_on: []
+    environment:
+      <<: *freecad_artifact_env
+      VALGRIND_TOOL: memcheck
+      VALGRIND_SCOPE: suites
+    commands:
+      - sh ci/woodpecker/freecad-valgrind.sh

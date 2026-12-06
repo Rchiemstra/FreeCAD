@@ -361,8 +361,12 @@ void ExportOCAF::getPartColors(
     std::size_t n = FreeLabels.size();
     for (std::size_t i = 0; i < n; i++) {
         std::vector<Base::Color> colors;
-        Part::Feature* part = static_cast<Part::Feature*>(hierarchical_part.at(part_id.at(i)));
-        findColors(part, colors);
+        // A free shape can also belong to a container like App::Part, which has no colors.
+        // It still gets an entry because Colors is indexed like FreeLabels.
+        auto* part = freecad_cast<Part::Feature*>(hierarchical_part.at(part_id.at(i)));
+        if (part) {
+            findColors(part, colors);
+        }
         Colors.push_back(colors);
     }
 }

@@ -44,6 +44,7 @@ add_executable(App_tests_run
         Link.cpp
         MappedElement.cpp
         MappedName.cpp
+        MeasureManager.cpp
         Metadata.cpp
         ProjectFile.cpp
         PreparedEdit.cpp
@@ -73,6 +74,11 @@ else()
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 endif()
 add_dependencies(App_tests_run GeometryProcessTestWorker FreeCADMainCmd)
+# getSubObjectList and MoveProperty.staticProperty load Part at runtime.
+# The extension and BOPTools exist in the build tree only after PartScripts.
+if(TARGET Part AND TARGET PartScripts)
+    add_dependencies(App_tests_run Part PartScripts)
+endif()
 target_compile_definitions(App_tests_run PRIVATE
     GEOMETRY_PROCESS_TEST_WORKER_PATH="$<TARGET_FILE:GeometryProcessTestWorker>"
     GEOMETRY_INSTALLED_WORKER_PATH="$<TARGET_FILE:FreeCADMainCmd>")

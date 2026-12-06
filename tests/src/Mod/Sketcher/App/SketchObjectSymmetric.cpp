@@ -2,7 +2,9 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <numbers>
+#include <utility>
 
 #include <FCConfig.h>
 
@@ -52,13 +54,13 @@ TEST_F(SketchObjectTest, testAddSymmetricPreservesCoincidentTopology)
     int geo1 = getObject()->addGeometry(&line1);
     int geo2 = getObject()->addGeometry(&line2);
 
-    auto* coincident = new Constraint();
+    auto coincident = std::make_unique<Constraint>();
     coincident->Type = Coincident;
     coincident->First = geo1;
     coincident->FirstPos = PointPos::end;
     coincident->Second = geo2;
     coincident->SecondPos = PointPos::start;
-    getObject()->addConstraint(coincident);
+    getObject()->addConstraint(std::move(coincident));
 
     int coincidentBefore = countConstraintsOfType(getObject(), Coincident);
 
@@ -84,13 +86,13 @@ TEST_F(SketchObjectTest, testAddSymmetricDowngradesTangentToCoincident)
     int geo2 = getObject()->addGeometry(&arc);
 
     // Connect line end to arc start with tangent (endpoint-to-endpoint)
-    auto* tang = new Constraint();
+    auto tang = std::make_unique<Constraint>();
     tang->Type = Tangent;
     tang->First = geo1;
     tang->FirstPos = PointPos::end;
     tang->Second = geo2;
     tang->SecondPos = PointPos::start;
-    getObject()->addConstraint(tang);
+    getObject()->addConstraint(std::move(tang));
 
     getObject()->addSymmetric({geo1, geo2}, VAxis, PointPos::none, true);
 
@@ -143,13 +145,13 @@ TEST_F(SketchObjectTest, testAddSymmetricSharedVertexNoDuplicateConstraints)
     int geo1 = getObject()->addGeometry(&line1);
     int geo2 = getObject()->addGeometry(&line2);
 
-    auto* coincident = new Constraint();
+    auto coincident = std::make_unique<Constraint>();
     coincident->Type = Coincident;
     coincident->First = geo1;
     coincident->FirstPos = PointPos::end;
     coincident->Second = geo2;
     coincident->SecondPos = PointPos::start;
-    getObject()->addConstraint(coincident);
+    getObject()->addConstraint(std::move(coincident));
 
     getObject()->addSymmetric({geo1, geo2}, VAxis, PointPos::none, true);
 

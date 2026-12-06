@@ -91,6 +91,10 @@ class TestPathRampEntryGenerator(PathTestUtils.PathTestBase):
         self.doc = FreeCAD.newDocument("TestPathToolController")
         FreeCAD.ConfigSet("SuppressRecomputeRequiredDialog", "True")
 
+    def tearDown(self):
+        FreeCAD.closeDocument(self.doc.Name)
+        FreeCAD.ConfigSet("SuppressRecomputeRequiredDialog", "")
+
     def test00(self):
         """Test Basic Return"""
         args = _resetArgs()

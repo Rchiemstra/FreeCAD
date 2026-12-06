@@ -55,7 +55,7 @@ FemPostFilter::FemPostFilter()
     // this is used to simplify the python filter handling,
     // as those do not have filter pipelines setup till later
     // in the document loading process.
-    auto filter = vtkPassThrough::New();
+    auto filter = vtkSmartPointer<vtkPassThrough>::New();
     auto pipeline = FemPostFilter::FilterPipeline();
     pipeline.algorithmStorage.push_back(filter);
     pipeline.source = filter;

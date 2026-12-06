@@ -153,6 +153,11 @@ TEST_F(DocumentObjectTest, getSubObjectList)
     EXPECT_EQ(sizesFlatten.size(), 2);
     EXPECT_EQ(sizesFlatten[0], 0);
     EXPECT_EQ(sizesFlatten[1], strlen(fuseName) + strlen(boxName) + 2);
+
+    // `bp` stays in __main__ and keeps the document's Python wrapper alive
+    // after closeDocument(). gtest never calls Application::destruct(), so
+    // LSan reports that DocumentPy allocation.
+    Base::Interpreter().runString("bp = None");
 }
 
 // NOLINTEND(readability-magic-numbers, cppcoreguidelines-avoid-magic-numbers)

@@ -659,6 +659,24 @@ private:
         process.setUnixProcessParameters(QProcess::UnixProcessFlag::CreateNewSession
                                          | QProcess::UnixProcessFlag::CloseFileDescriptors);
 #endif
+        // Fingerprinting can take long enough for the caller to lose interest.
+        // Do not start a complete FreeCADCmd only to kill it again.
+        if (options.workerPrepared) {
+            options.workerPrepared(dispatchPacket.id);
+        }
+        const auto preparedStatus = manager.status(dispatchPacket.id);
+        if (stopToken.stop_requested() || !preparedStatus
+            || isManagerTerminal(preparedStatus->state)) {
+            return;
+        }
+        if (preparedStatus->cancellationRequested) {
+            publishTerminal(GeometryJobResult {dispatchPacket.id,
+                                              GeometryJobState::Cancelled,
+                                              {},
+                                              {},
+                                              "geometry job cancelled before its worker started"});
+            return;
+        }
         publishProgress(dispatchPacket.id, {0.02, "worker-starting"});
         process.start(QIODeviceBase::ReadOnly);
         if (!process.waitForStarted(static_cast<int>(
@@ -850,6 +868,20 @@ private:
     std::jthread dispatcher;
     std::vector<std::unique_ptr<Task>> tasks;
 };
+
+int App::Internal::geometryWorkerTimeScale()
+{
+    return std::clamp(qEnvironmentVariableIntValue("FREECAD_GEOMETRY_WORKER_TIME_SCALE"), 1, 100);
+}
+
+GeometryProcessBackendOptions App::Internal::applicationGeometryProcessBackendOptions()
+{
+    GeometryProcessBackendOptions options;
+    const int scale = geometryWorkerTimeScale();
+    options.startupHeartbeatTimeout *= scale;
+    options.heartbeatTimeout *= scale;
+    return options;
+}
 
 GeometryJobProcessBackend::GeometryJobProcessBackend(
     GeometryJobManager& manager,

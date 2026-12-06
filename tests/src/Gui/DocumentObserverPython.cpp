@@ -4,15 +4,18 @@
 
 #include <QApplication>
 #include <QEvent>
-#include <QMetaObject>
 #include <QScopeGuard>
 #include <QThread>
+#include <QTimer>
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCommandHandle.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/MainThreadSignal.h>
 #include <App/private/MainThreadSignalTestHooks.h>
+#include <App/RecomputeHandle.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
@@ -28,7 +31,6 @@
 #include <condition_variable>
 #include <exception>
 #include <functional>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -131,7 +133,8 @@ private:
 };
 
 // Run for every fixture setup, before any document or Python observers exist.
-// This covers both production hooks and a fallback configuration.
+// The fixture uses the hooks of Gui::Application; a test before it must not have
+// cleared or replaced them.
 ::testing::AssertionResult verifyObserverTestDispatch()
 {
     if (QThread::currentThread() != qApp->thread()) {
@@ -351,7 +354,6 @@ protected:
 
     void SetUp() override
     {
-        _fallbackHooks.emplace();
         ASSERT_TRUE(verifyObserverTestDispatch());
         Gui::DocumentObserverPython::installValueEventHandler();
 
@@ -415,8 +417,6 @@ protected:
         }
         QApplication::processEvents();
         drainQueue();
-
-        _fallbackHooks.reset();
     }
 
     static void drainQueue()
@@ -487,8 +487,6 @@ protected:
         return ::testing::AssertionSuccess();
     }
 
-    // RAII also removes owned hooks if SetUp/TearDown throws or asserts fatally.
-    std::optional<ScopedObserverTestHooks> _fallbackHooks;
     std::string _docName;
     App::Document* _document {nullptr};
     Gui::Document* _guiDocument {nullptr};
@@ -517,6 +515,69 @@ TEST(MainThreadSignalHookIsolationTest, ObserverFallbackRestoresPartialHooks)
     EXPECT_EQ(restored.isMainThread, partial.isMainThread);
     EXPECT_EQ(restored.invoke, partial.invoke);
     EXPECT_EQ(restored.service, partial.service);
+}
+
+TEST_F(GuiDocumentObserverPythonTest, PythonRecomputeWaitDoesNotReenterQtTimers)
+{
+    bool timerRan = false;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, [&] { timerRan = true; });
+    Base::PyGILStateLocker gil;
+    _ns->setItem("doc", Py::Object(_document->getPyObject(), true));
+    timer.start(0);
+    ASSERT_TRUE(runScript(R"(
+handle = doc.recomputeAsync([doc.FirstObj], True)
+status = handle.wait(10.0)
+assert status['state'] == 'completed', status
+assert handle.done() and handle.poll(), status
+)"));
+    EXPECT_FALSE(timerRan) << "recompute wait reentered an unrelated Qt timer";
+    QApplication::processEvents();
+    EXPECT_TRUE(timerRan);
+}
+
+TEST_F(GuiDocumentObserverPythonTest, NativeRecomputeWaitReleasesGilForPythonExecution)
+{
+    std::optional<App::DocumentCommandHandle> command;
+    auto drain = qScopeGuard([&] {
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (command && !command->status().terminal()
+               && std::chrono::steady_clock::now() < deadline) {
+            App::MainThreadSignalConfig::serviceMarshalledTasks(2ms);
+        }
+        EXPECT_TRUE(!command || command->status().terminal());
+    });
+    Base::PyGILStateLocker gil;
+    _ns->setItem("doc", Py::Object(_document->getPyObject(), true));
+    ASSERT_TRUE(runScript(R"(
+calls = []
+class Probe:
+    def execute(self, obj):
+        calls.append(obj.Name)
+probe = doc.addObject('App::FeaturePython', 'PythonProbe')
+probe.Proxy = Probe()
+)"));
+    auto execution = _document->executionHandle();
+    App::DocumentCommand request;
+    request.kind = App::DocumentCommandKind::Recompute;
+    request.document = execution.identity();
+    request.recompute.emplace();
+    request.recompute->featureIds = {"PythonProbe"};
+    request.recompute->force = true;
+    const auto outcome = execution.trySubmit(std::move(request));
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    command.emplace(outcome.commandId, execution.identity());
+    const auto admitted = command->status();
+    ASSERT_TRUE(admitted.recompute);
+    App::RecomputeHandle handle(
+        *_document, App::RecomputeCommandHandle(*command, admitted.recompute->id));
+    // The feature needs this thread's GIL. The C++ facade must release it,
+    // even when its caller did not pass through RecomputeHandlePy::wait().
+    const auto snapshot = handle.wait(10s);
+    EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Completed) << snapshot.diagnostic;
+    EXPECT_TRUE(command->status().terminal());
+    ASSERT_TRUE(runScript("assert calls == ['PythonProbe'], calls\n"));
 }
 
 TEST_F(GuiDocumentObserverPythonTest, DeferredDeliveryHandlesRemoveOtherSelfRemoveAndAdd)

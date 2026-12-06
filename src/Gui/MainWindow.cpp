@@ -695,6 +695,8 @@ MainWindow::~MainWindow()
         disconnect(d->mdiArea, &QMdiArea::subWindowActivated, this, &MainWindow::onWindowActivated);
     }
     delete d->status;
+    // closeEvent() frees the assistant, but a window can be destroyed without it
+    delete d->assistant;
     delete d;
     instance = nullptr;
 }

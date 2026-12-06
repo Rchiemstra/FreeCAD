@@ -175,7 +175,7 @@ bool StdOrthographicCamera::isActive()
 
     const std::string& camera = view->getCamera();
     const bool mode = camera.find("OrthographicCamera") != std::string_view::npos;
-    _pcAction->setChecked(mode);
+    _pcAction->setBlockedChecked(mode);
 
     return true;
 }
@@ -222,7 +222,7 @@ bool StdPerspectiveCamera::isActive()
 
     const std::string& camera = view->getCamera();
     const bool mode = camera.find("PerspectiveCamera") != std::string_view::npos;
-    _pcAction->setChecked(mode);
+    _pcAction->setBlockedChecked(mode);
 
     return true;
 }

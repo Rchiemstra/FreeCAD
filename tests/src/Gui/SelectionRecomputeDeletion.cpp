@@ -21,6 +21,10 @@
 #include <Gui/Selection/SelectionView.h>
 #include <src/App/InitApplication.h>
 
+#include <src/TimeScale.h>
+
+#include "MainThreadHooks.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -140,9 +144,8 @@ protected:
     void SetUp() override
     {
         deletionMainThread = std::this_thread::get_id();
-        hooks.emplace();
-        App::MainThreadSignalConfig::setHooks(&isDeletionMainThread, &invokeDeletionMainThread);
-        App::MainThreadSignalConfig::setServiceHook(&serviceDeletionMainThread);
+        hooks.emplace(
+            &isDeletionMainThread, &invokeDeletionMainThread, &serviceDeletionMainThread);
         App::DocumentInitFlags flags;
         flags.createView = false;
         doc = App::GetApplication().newDocument("SelectionRecomputeDeletion", "testUser", flags);
@@ -161,7 +164,7 @@ protected:
 
     App::Document* doc = nullptr;
     RetirementProbe probe;
-    std::optional<App::Test::ScopedMainThreadSignalHooks> hooks;
+    std::optional<tests::ScopedMainThreadHooks> hooks;
 };
 }
 
@@ -199,6 +202,10 @@ void SelectionRecomputeDeletionTest::checkDeletionReplay(
         if (!result) {
             PyErr_Print();
         }
+        // RemoveSelected's methods keep these globals alive in a reference
+        // cycle; execute() gets the feature as obj, so drop the global wrapper
+        // or it outlives the document.
+        PyDict_DelItemString(globals, "remover");
         ASSERT_NE(result, nullptr);
         Py_DECREF(result);
         Py_DECREF(globals);
@@ -284,7 +291,8 @@ void SelectionRecomputeDeletionTest::checkDeletionReplay(
     else {
         recompute();
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    const auto deadline = std::chrono::steady_clock::now()
+        + tests::scaledTimeout(std::chrono::seconds(30));
     while (!done && std::chrono::steady_clock::now() < deadline) {
         QApplication::processEvents();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -293,7 +301,7 @@ void SelectionRecomputeDeletionTest::checkDeletionReplay(
         // A stalled worker still owns document pointers and may be waiting for
         // GUI replay. Fail this test process instead of hanging in join() or
         // tearing down its document under a live worker.
-        ADD_FAILURE() << "worker recompute exceeded 30 seconds";
+        ADD_FAILURE() << "worker recompute did not finish before the deadline";
         std::abort();
     }
     if (worker.joinable()) {

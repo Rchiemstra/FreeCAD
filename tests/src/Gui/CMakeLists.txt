@@ -28,6 +28,7 @@ add_executable(Gui_tests_run
         CollaborationViewIsolation.cpp
         PersonalViewContext.cpp
         PropertyEditorPaint.cpp
+        QtApplicationEnvironment.cpp
         PropertyEditorTransaction.cpp
         ExpressionDiagnosticsPresentation.cpp
         SharedPresentationCoordinator.cpp
@@ -64,6 +65,7 @@ add_executable(Gui_tests_run
         TreeDocumentRename.cpp
         NotificationAreaReentrancy.cpp
         NotificationClipboardTest.cpp
+        View3DCallbacks.cpp
         View3DInventorViewer.cpp
         SoDatumLabel.cpp
         WindowLayout.cpp

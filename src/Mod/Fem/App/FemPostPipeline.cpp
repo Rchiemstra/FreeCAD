@@ -249,7 +249,7 @@ void FemPostPipeline::read(
 
 
     // setup the time information for the multiblock
-    vtkStringArray* TimeInfo = vtkStringArray::New();
+    auto TimeInfo = vtkSmartPointer<vtkStringArray>::New();
     TimeInfo->SetName("TimeInfo");
     TimeInfo->InsertNextValue(frame_type);
     TimeInfo->InsertNextValue(unit.getString());
@@ -259,7 +259,7 @@ void FemPostPipeline::read(
 
 
         // add time information
-        vtkFloatArray* TimeValue = vtkFloatArray::New();
+        auto TimeValue = vtkSmartPointer<vtkFloatArray>::New();
         TimeValue->SetNumberOfComponents(1);
         TimeValue->SetName("TimeValue");
         TimeValue->InsertNextValue(values[i]);
@@ -651,7 +651,7 @@ void FemPostPipeline::load(
     }
 
     // setup the time information for the multiblock
-    vtkStringArray* TimeInfo = vtkStringArray::New();
+    auto TimeInfo = vtkSmartPointer<vtkStringArray>::New();
     TimeInfo->SetName("TimeInfo");
     TimeInfo->InsertNextValue(frame_type);
     TimeInfo->InsertNextValue(unit.getString());
@@ -672,7 +672,7 @@ void FemPostPipeline::load(
         FemVTKTools::exportFreeCADResult(res[i], grid);
 
         // add time information
-        vtkFloatArray* TimeValue = vtkFloatArray::New();
+        auto TimeValue = vtkSmartPointer<vtkFloatArray>::New();
         TimeValue->SetNumberOfComponents(1);
         TimeValue->SetName("TimeValue");
         TimeValue->InsertNextValue(values[i]);

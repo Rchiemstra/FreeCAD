@@ -390,7 +390,12 @@ std::string PropertyPythonObject::decodeValue(const std::string& str) const
     for (std::string::const_iterator it = str.begin(); it != str.end(); ++it) {
         if (*it == '\\') {
             ++it;
-            if (it != str.end() && *it == 'n') {
+            // A trailing backslash leaves the iterator at end(). The for-loop
+            // increment would then step past end(), which is undefined.
+            if (it == str.end()) {
+                break;
+            }
+            if (*it == 'n') {
                 tmp += '\n';
             }
         }
@@ -494,7 +499,6 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         bool load_json = false;
         bool load_failed = false;
         bool replace_object = false;
-        Py::Object restored_object;
         std::string buffer = reader.getAttribute<const char*>("value");
         if (reader.hasAttribute("encoded") && strcmp(reader.getAttribute<const char*>("encoded"), "yes") == 0) {
             buffer = Base::base64_decode(buffer);
@@ -504,6 +508,7 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         }
 
         Base::PyGILStateLocker lock;
+        Py::Object restored_object;
         try {
             if (reader.hasAttribute("module") && reader.hasAttribute("class")) {
                 std::string moduleName = reader.getAttribute<const char*>("module");
@@ -520,14 +525,22 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
                     throw Py::Exception();
                 }
                 std::string className = reader.getAttribute<const char*>("class");
-                PyObject* cls = mod.getAttr(className).ptr();
+                // Keep the looked-up object alive through the type check and allocation.
+                // getAttr() returns a new reference; taking .ptr() off the temporary
+                // drops it before PyType_Check when the attribute has no other owner.
+                Py::Object clsObj = mod.getAttr(className);
+                PyObject* cls = clsObj.ptr();
                 if (!cls) {
                     std::stringstream s;
                     s << "Module " << moduleName << " has no class " << className;
                     throw Py::AttributeError(s.str());
                 }
                 if (PyType_Check(cls)) {
-                    restored_object = PyType_GenericAlloc((PyTypeObject*)cls, 0);
+                    auto* instance = PyType_GenericAlloc((PyTypeObject*)cls, 0);
+                    if (!instance) {
+                        throw Py::Exception();
+                    }
+                    restored_object = Py::Object(instance, true);
                     replace_object = true;
                 }
                 else {
