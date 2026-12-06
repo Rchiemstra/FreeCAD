@@ -1,0 +1,658 @@
+# Possibly lost blocks that Memcheck reported when this file was written, as
+# program, blocks, and allocating call chain (innermost first), separated by
+# tabs. "*" holds what at least three programs have in common; a line with the
+# program's name goes before it. The memcheck step prints entries that are new
+# or have grown and does not fail on them: find out why, fix what is a leak, and
+# add only what is explained. To regenerate from the reports of one or more runs:
+#   check-valgrind-results.py possibly-lost --reports DIR... --output FILE
+*	2	App::Metadata::Metadata < construct < App::Metadata::parseContentNodeVersion1 < App::Metadata::parseVersion1
+*	1	App::Metadata::loadFromInputSource < App::Metadata::Metadata < App::MetadataPy::PyInit < Base::PyObjectBase::__PyInit
+*	1	App::Metadata::parseContentNodeVersion1 < App::Metadata::parseVersion1 < App::Metadata::loadFromInputSource < App::Metadata::Metadata
+*	6	App::Metadata::parseVersion1 < App::Metadata::loadFromInputSource < App::Metadata::Metadata < App::MetadataPy::PyInit
+*	1	App::MetadataPy::PyInit < Base::PyObjectBase::__PyInit < [libpython3.12.so] < _PyObject_MakeTpCall
+*	1	App::MetadataPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+*	1	Base::ParameterGrpPy::attach < Py::PythonExtension::method_varargs_call_handler < [libpython3.12.so] < _PyObject_MakeTpCall
+*	230	Base::QuantityPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+*	4	Base::QuantityPy::getCustomAttributes < Base::QuantityPy::_getattr < Base::PyObjectBase::__getattro < PyObject_GetAttr
+*	1	Base::SystemExitException::SystemExitException < Base::InterpreterSingleton::runString[abi:cxx11] < App::Application::runApplication < main
+*	102	Base::UnitPy::PyMake < [libpython3.12.so] < _PyObject_Call < _PyEval_EvalFrameDefault
+*	5	GetPyObject < App::ApplicationPy::sParamGet < [libpython3.12.so] < _PyObject_MakeTpCall
+*	2	Gui::DockWnd::ReportOutput::Data::Data < Gui::DockWnd::ReportOutput::ReportOutput < Gui::MainWindow::setupReportView < Gui::MainWindow::setupDockWindows
+*	1	Gui::MainWindowPy::extension_object_new < [libpython3.12.so] < _PyObject_Call < Py::Callable::apply
+*	1	Gui::PythonConsole::PythonConsole < Gui::MainWindow::setupPythonConsole < Gui::MainWindow::setupDockWindows < Gui::MainWindow::MainWindow
+*	99	QArrayData::allocate1 < QByteArray::QByteArray < Gui::ShortcutManager::ActionKey::ActionKey < Gui::ShortcutManager::ActionData::ActionData
+*	73	QKeySequence::QKeySequence < Gui::Action::setShortcut < Gui::Command::setShortcut < Gui::Command::initAction
+*	1	QKeySequence::QKeySequence < Gui::Action::setShortcut < StdCmdRedo::createAction < Gui::Command::initAction
+*	1	QKeySequence::QKeySequence < Gui::Action::setShortcut < StdCmdUndo::createAction < Gui::Command::initAction
+*	1	QKeySequence::QKeySequence < Gui::PythonConsole::PythonConsole < Gui::MainWindow::setupPythonConsole < Gui::MainWindow::setupDockWindows
+*	2	QKeySequence::QKeySequence < Gui::TreeWidget::TreeWidget < Gui::TreePanel::TreePanel < Gui::DockWnd::ComboView::ComboView
+*	9	QKeySequence::QKeySequence < Gui::WorkbenchGroup::refreshWorkbenchList < Gui::WorkbenchGroup::WorkbenchGroup < StdCmdWorkbench::createAction
+*	4	QKeySequence::QKeySequence < PartCmdSelectFilter::createAction < Gui::Command::initAction < Gui::Command::addTo
+*	7	QKeySequence::QKeySequence < StdCmdDrawStyle::createAction < Gui::Command::initAction < Gui::Command::addTo
+*	1	QKeySequence::QKeySequence < StdCmdFreezeViews::createAction < Gui::Command::initAction < Gui::Command::addTo
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdCmdDockOverlayMouseTransparent::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdCmdToggleBottomPanels::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdOrthographicCamera::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdPerspectiveCamera::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdTreePreSelection::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdTreeRecordSelection::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdTreeSyncPlacement::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdTreeSyncSelection::createAction
+*	1	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::Action::setCheckable < StdTreeSyncView::createAction
+*	9	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < Gui::WorkbenchGroup::refreshWorkbenchList < Gui::WorkbenchGroup::WorkbenchGroup
+*	7	QtSharedPointer::ExternalRefCountData::getAndRef < QAction::setCheckable < StdCmdDrawStyle::createAction < Gui::Command::initAction
+*	74	QtSharedPointer::ExternalRefCountData::getAndRef < QWeakPointer::QWeakPointer < QPointer::QPointer < Gui::ShortcutManager::ActionData::ActionData
+*	2	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
+*	3	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+*	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::resolveLazyClasses
+*	1	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+*	1	Shiboken::Conversions::createConverter < [QtNetwork.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+*	1	Shiboken::Conversions::createConverter < [QtWidgets.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+*	18	Standard_MMgrRaw::Allocate < TCollection_AsciiString::TCollection_AsciiString < [libTKXSBase.so] < MoniTool_TypedValue::AddEnum
+*	2	Standard_MMgrRaw::Allocate < [libTKXSBase.so] < MoniTool_TypedValue::AddEnum < Interface_Static::Init
+*	11	Standard_MMgrRaw::Reallocate < TCollection_AsciiString::Copy < MoniTool_TypedValue::AddEnum < Interface_Static::Init
+*	3	XMLTools::toStdString[abi:cxx11] < StrXUTF8::StrXUTF8 < App::Meta::Contact::Contact < construct
+*	1	XMLTools::toStdString[abi:cxx11] < StrXUTF8::StrXUTF8 < App::Meta::License::License < construct
+*	3	XMLTools::toStdString[abi:cxx11] < StrXUTF8::StrXUTF8 < App::Meta::Url::Url < construct
+*	2	XMLTools::toStdString[abi:cxx11] < StrXUTF8::StrXUTF8 < App::Metadata::parseVersion1 < App::Metadata::loadFromInputSource
+*	1	[QtCore.abi3.so] < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+*	1	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+*	1	[libpython3.12.so] < PyUnicode_New < [libpython3.12.so] < _PyEval_EvalFrameDefault
+*	75	[libpython3.12.so] < PyUnicode_New < _PyUnicode_FromASCII < _PyEval_EvalFrameDefault
+*	4	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+*	1	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < Py_InitializeFromConfig
+*	5	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+*	1	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyEval_EvalFrameDefault
+*	3	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+*	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtGui.abi3.so] < [libshiboken6.abi3.so]
+*	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtNetwork.abi3.so] < [libshiboken6.abi3.so]
+*	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtWidgets.abi3.so] < [libshiboken6.abi3.so]
+*	1	_PyObject_GC_Resize < _PyTuple_Resize < PySequence_Tuple < PyObject_Vectorcall
+*	2	_PyObject_GC_Resize < _PyTuple_Resize < PySequence_Tuple < _PyEval_EvalFrameDefault
+*	1	__cxa_allocate_exception < Base::InterpreterSingleton::runString[abi:cxx11] < App::Application::runApplication < main
+*	1	__cxa_allocate_exception < {anonymous}::tryRunEventLoop < {anonymous}::runEventLoop < Gui::Application::runApplication
+*	99	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::ordered_index_impl::insert_ < boost::multi_index::detail::hashed_index::insert_
+*	6	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+*	2	cc_dict_construct < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
+*	1	cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering < SoGLRenderActionP::render
+*	1	cc_memalloc_construct < cc_dict_construct < cc_glglue_instance < sogl_glue_instance
+*	2	create_memnode < alloc_from_memnode < cc_memalloc_allocate < cc_dict_put
+*	4	glglue_strdup < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
+*	1	ucnv_createConverterFromSharedData_74 < ucnv_createConverter_74 < xercesc_3_2::ICUTransService::makeNewLCPTranscoder < xercesc_3_2::XMLPlatformUtils::Initialize
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::ComplexTypeInfo::ComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo
+*	6	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DTDGrammar::DTDGrammar < xercesc_3_2::IGXMLScanner::scanReset
+*	21	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DatatypeValidatorFactory::createDatatypeValidator < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet
+*	55	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory
+*	13	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DatatypeValidatorFactory::initCanRepRegistory < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::FieldActivator::FieldActivator < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler
+*	48	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::GeneralAttributeCheck::initialize < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::GrammarResolver::putGrammar < xercesc_3_2::IGXMLScanner::scanReset
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::IGXMLScanner::buildAttList < xercesc_3_2::IGXMLScanner::scanStartTagNS
+*	8	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::IGXMLScanner::scanReset < xercesc_3_2::IGXMLScanner::scanDocument
+*	14	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::IGXMLScanner::scanStartTagNS < xercesc_3_2::IGXMLScanner::scanContent
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::OpFactory::createRangeOp < xercesc_3_2::RegularExpression::compile
+*	4	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::RangeTokenMap::initializeRegistry < xercesc_3_2::RangeTokenMap::RangeTokenMap
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::BlockRangeFactory::buildRanges
+*	3	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeStaticData
+*	6	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLInitializer::initializeDTDGrammar < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	47	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLTransService::initTransService < xercesc_3_2::XMLPlatformUtils::Initialize
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XPathMatcherStack::XPathMatcherStack < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler
+*	45	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XSValue::initializeRegistry < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::AbstractNumericFacetValidator::assignFacet < xercesc_3_2::AbstractNumericFacetValidator::init < xercesc_3_2::DecimalDatatypeValidator::DecimalDatatypeValidator
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::AbstractStringValidator::assignFacet < xercesc_3_2::AbstractStringValidator::init < xercesc_3_2::StringDatatypeValidator::StringDatatypeValidator
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMAttrImpl::setValue < ParameterGrp::CreateElement
+*	3	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl < xercesc_3_2::DOMTextImpl::DOMTextImpl
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::AbstractDOMParser::startDocument
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::DOMImplementationImpl::createDocument
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::XMLInitializer::initializeDOMDocumentTypeImpl
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::createElement < ParameterGrp::CreateElement
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::createElementNS < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::setDocumentURI < xercesc_3_2::AbstractDOMParser::startDocument
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::release < ParameterGrp::Clear::{lambda#1}::operator() < ParameterGrp::Clear
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMAttrImpl::setValue < ParameterGrp::RenameGrp
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMElementImpl::release < ParameterGrp::Clear::{lambda#1}::operator()
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::releaseBuffer < xercesc_3_2::DOMTextImpl::release < xercesc_3_2::DOMAttrImpl::setValue
+*	20	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DatatypeValidator::setTypeName < xercesc_3_2::DatatypeValidatorFactory::createDatatypeValidator < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet
+*	25	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DatatypeValidator::setTypeName < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory
+*	16	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DatatypeValidatorFactory::initCanRepRegistory < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory < xercesc_3_2::XMLInitializer::initializeStaticData
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::ElemStack::ElemStack < xercesc_3_2::XMLScanner::XMLScanner < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::ElemStack::expandMap < xercesc_3_2::ElemStack::addPrefix < xercesc_3_2::IGXMLScanner::updateNSMap
+*	792	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::EncodingValidator::initializeRegistry < xercesc_3_2::XMLInitializer::initializeEncodingValidator < xercesc_3_2::XMLInitializer::initializeStaticData
+*	3	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::GrammarResolver::GrammarResolver < xercesc_3_2::AbstractDOMParser::initialize < xercesc_3_2::AbstractDOMParser::AbstractDOMParser
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::IGXMLScanner::IGXMLScanner < xercesc_3_2::XMLScannerResolver::getDefaultScanner < xercesc_3_2::AbstractDOMParser::initialize
+*	5	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner < xercesc_3_2::XMLScannerResolver::getDefaultScanner
+*	3	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::IGXMLScanner::rawAttrScan < xercesc_3_2::IGXMLScanner::scanStartTagNS < xercesc_3_2::IGXMLScanner::scanContent
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::InMemMsgLoader::InMemMsgLoader < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeDOMImplementationImpl
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::InMemMsgLoader::InMemMsgLoader < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeDOMNormalizer
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::InMemMsgLoader::InMemMsgLoader < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXInclude
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::InMemMsgLoader::InMemMsgLoader < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXMLException
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::InMemMsgLoader::InMemMsgLoader < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXMLScanner
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::InMemMsgLoader::InMemMsgLoader < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXMLValidator
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::InMemMsgLoader::InMemMsgLoader < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXSDErrorReporter
+*	52	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::KVStringPair::KVStringPair < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::KVStringPair::KVStringPair < xercesc_3_2::IGXMLScanner::rawAttrScan < xercesc_3_2::IGXMLScanner::scanStartTagNS
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::OpFactory::OpFactory < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractNumericFacetValidator::assignFacet
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::OpFactory::OpFactory < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractStringValidator::assignFacet
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::PSVIAttributeList::PSVIAttributeList < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	18	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+*	18	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+*	11	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < [libxerces-c.so] < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	5	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < xercesc_3_2::ASCIIRangeFactory::buildRanges < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	93	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < xercesc_3_2::BlockRangeFactory::buildRanges < xercesc_3_2::XMLInitializer::initializeStaticData
+*	7	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < xercesc_3_2::RangeToken::complementRanges < [libxerces-c.so]
+*	5	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < xercesc_3_2::RangeToken::complementRanges < xercesc_3_2::ASCIIRangeFactory::buildRanges
+*	93	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < xercesc_3_2::RangeToken::complementRanges < xercesc_3_2::BlockRangeFactory::buildRanges
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < xercesc_3_2::RangeToken::complementRanges < xercesc_3_2::XMLRangeFactory::buildRanges
+*	6	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::addRange < xercesc_3_2::RegxParser::parseCharacterClass < xercesc_3_2::RegxParser::parseFactor
+*	83	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::doCreateMap < [libxerces-c.so] < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	10	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::doCreateMap < xercesc_3_2::ASCIIRangeFactory::buildRanges < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	186	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::doCreateMap < xercesc_3_2::BlockRangeFactory::buildRanges < xercesc_3_2::XMLInitializer::initializeStaticData
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::doCreateMap < xercesc_3_2::RangeToken::match < xercesc_3_2::RegularExpression::matchRange
+*	10	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::doCreateMap < xercesc_3_2::XMLRangeFactory::buildRanges < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	28	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::expand < xercesc_3_2::RangeToken::addRange < [libxerces-c.so]
+*	37	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::expand < xercesc_3_2::RangeToken::addRange < xercesc_3_2::RangeToken::complementRanges
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::expand < xercesc_3_2::RangeToken::addRange < xercesc_3_2::XMLRangeFactory::buildRanges
+*	4	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeToken::mergeRanges < [libxerces-c.so] < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeTokenMap::RangeTokenMap < xercesc_3_2::XMLInitializer::initializeRangeTokenMap < xercesc_3_2::XMLInitializer::initializeStaticData
+*	5	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::ASCIIRangeFactory::initializeKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry
+*	94	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry < xercesc_3_2::RangeTokenMap::RangeTokenMap
+*	43	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::UnicodeRangeFactory::initializeKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry
+*	5	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::XMLRangeFactory::initializeKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::ReaderMgr::pushReaderAdoptEntity < xercesc_3_2::IGXMLScanner::scanReset < xercesc_3_2::IGXMLScanner::scanDocument
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractNumericFacetValidator::assignFacet
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractStringValidator::assignFacet
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::XMLInitializer::initializeXSValue
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::SchemaAttDefList::SchemaAttDefList < xercesc_3_2::ComplexTypeInfo::ComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::SchemaValidator::SchemaValidator < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	4	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::TokenFactory::TokenFactory < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::UnionOp::UnionOp < xercesc_3_2::OpFactory::createUnionOp < xercesc_3_2::RegularExpression::compile
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::UnionToken::addChild < xercesc_3_2::ParserForXMLSchema::processQuestion < xercesc_3_2::RegxParser::parseTerm
+*	5	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::UnionToken::addChild < xercesc_3_2::RegxParser::parseTerm < xercesc_3_2::RegxParser::parseRegx
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::ValidationContextImpl::ValidationContextImpl < xercesc_3_2::XMLScanner::commonInit < xercesc_3_2::XMLScanner::XMLScanner
+*	4	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::ValueStoreCache::init < xercesc_3_2::ValueStoreCache::ValueStoreCache < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLAttr::setValue < xercesc_3_2::IGXMLScanner::buildAttList < xercesc_3_2::IGXMLScanner::scanStartTagNS
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLAttr::setValue < xercesc_3_2::XMLAttr::XMLAttr < xercesc_3_2::IGXMLScanner::buildAttList
+*	10	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLBigDecimal::XMLBigDecimal < xercesc_3_2::DecimalDatatypeValidator::setMaxInclusive < xercesc_3_2::AbstractNumericFacetValidator::assignFacet
+*	6	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLBigDecimal::XMLBigDecimal < xercesc_3_2::DecimalDatatypeValidator::setMinInclusive < xercesc_3_2::AbstractNumericFacetValidator::assignFacet
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLBufferMgr::XMLBufferMgr < xercesc_3_2::AbstractDOMParser::AbstractDOMParser < xercesc_3_2::XercesDOMParser::XercesDOMParser
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLBufferMgr::XMLBufferMgr < xercesc_3_2::XMLScanner::XMLScanner < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLBufferMgr::bidOnBuffer < xercesc_3_2::AbstractDOMParser::AbstractDOMParser < xercesc_3_2::XercesDOMParser::XercesDOMParser
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLBufferMgr::bidOnBuffer < xercesc_3_2::XMLScanner::scanProlog < xercesc_3_2::IGXMLScanner::scanDocument
+*	5	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLBufferMgr::bidOnBuffer < xercesc_3_2::XMLScanner::scanXMLDecl < xercesc_3_2::XMLScanner::scanProlog
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLDTDDescriptionImpl::XMLDTDDescriptionImpl < xercesc_3_2::DTDGrammar::DTDGrammar < xercesc_3_2::IGXMLScanner::scanReset
+*	10	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLEntityDecl::XMLEntityDecl < xercesc_3_2::XMLInitializer::initializeDTDGrammar < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLGrammarPoolImpl::XMLGrammarPoolImpl < xercesc_3_2::GrammarResolver::GrammarResolver < xercesc_3_2::AbstractDOMParser::initialize
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLInitializer::initializeDOMImplementationRegistry < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLInitializer::initializeTransService < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	4	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLRangeFactory::buildRanges < xercesc_3_2::RangeTokenMap::buildTokenRanges < xercesc_3_2::XMLInitializer::initializeStaticData
+*	7	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLScanner::XMLScanner < xercesc_3_2::IGXMLScanner::IGXMLScanner < xercesc_3_2::XMLScannerResolver::getDefaultScanner
+*	3	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLScanner::commonInit < xercesc_3_2::XMLScanner::XMLScanner < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::AbstractDOMParser::startDocument
+*	4	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::DOMImplementationImpl::createDocument
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::XMLInitializer::initializeDOMDocumentTypeImpl
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::ElemStack::ElemStack < xercesc_3_2::XMLScanner::XMLScanner
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::RangeTokenMap::RangeTokenMap < xercesc_3_2::XMLInitializer::initializeRangeTokenMap
+*	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::XMLGrammarPoolImpl::XMLGrammarPoolImpl < xercesc_3_2::GrammarResolver::GrammarResolver
+*	9	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::addNewEntry < xercesc_3_2::ElemStack::reset < xercesc_3_2::IGXMLScanner::scanReset
+*	3	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::addNewEntry < xercesc_3_2::IGXMLScanner::scanReset < xercesc_3_2::IGXMLScanner::scanDocument
+*	3	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::addNewEntry < xercesc_3_2::IGXMLScanner::updateNSMap < xercesc_3_2::IGXMLScanner::scanRawAttrListforNameSpaces
+*	12	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::addNewEntry < xercesc_3_2::RangeTokenMap::initializeRegistry < xercesc_3_2::RangeTokenMap::RangeTokenMap
+*	12	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLStringPool::addNewEntry < xercesc_3_2::XMLScanner::setURIStringPool < xercesc_3_2::AbstractDOMParser::initialize
+*	56	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLTransService::initTransService < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLTranscoder::XMLTranscoder < xercesc_3_2::XMLUTF8Transcoder::XMLUTF8Transcoder < [libxerces-c.so]
+*	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XPathMatcherStack::XPathMatcherStack < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler < xercesc_3_2::IGXMLScanner::commonInit
+*	1	xercesc_3_2::XMemory::operator new < [libxerces-c.so] < xercesc_3_2::XMLTransService::makeNewTranscoderFor < XMLTools::initialize
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::AbstractDOMParser::initialize < xercesc_3_2::AbstractDOMParser::AbstractDOMParser < xercesc_3_2::XercesDOMParser::XercesDOMParser
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::AbstractDOMParser::startDocument < xercesc_3_2::IGXMLScanner::scanDocument < xercesc_3_2::AbstractDOMParser::parse
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::AbstractNumericFacetValidator::assignFacet < xercesc_3_2::AbstractNumericFacetValidator::init < xercesc_3_2::DecimalDatatypeValidator::DecimalDatatypeValidator
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::AbstractStringValidator::assignFacet < xercesc_3_2::AbstractStringValidator::init < xercesc_3_2::StringDatatypeValidator::StringDatatypeValidator
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::ComplexTypeInfo::ComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::DOMDocumentImpl::release < ParameterGrp::Clear::{lambda#1}::operator() < ParameterGrp::Clear
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMAttrImpl::setValue < ParameterGrp::RenameGrp
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMElementImpl::release < ParameterGrp::Clear::{lambda#1}::operator()
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::DOMDocumentImpl::releaseBuffer < xercesc_3_2::DOMTextImpl::release < xercesc_3_2::DOMAttrImpl::setValue
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::DOMImplementationImpl::createDocument < ParameterManager::CreateDocument < ParameterManager::LoadOrCreateDocument
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::DTDGrammar::DTDGrammar < xercesc_3_2::IGXMLScanner::scanReset < xercesc_3_2::IGXMLScanner::scanDocument
+*	3	xercesc_3_2::XMemory::operator new < xercesc_3_2::DatatypeValidatorFactory::createDatatypeValidator < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory
+*	72	xercesc_3_2::XMemory::operator new < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory < xercesc_3_2::XMLInitializer::initializeStaticData
+*	15	xercesc_3_2::XMemory::operator new < xercesc_3_2::DatatypeValidatorFactory::initCanRepRegistory < xercesc_3_2::XMLInitializer::initializeDatatypeValidatorFactory < xercesc_3_2::XMLInitializer::initializeStaticData
+*	13	xercesc_3_2::XMemory::operator new < xercesc_3_2::DecimalDatatypeValidator::newInstance < xercesc_3_2::DatatypeValidatorFactory::createDatatypeValidator < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet
+*	10	xercesc_3_2::XMemory::operator new < xercesc_3_2::DecimalDatatypeValidator::setMaxInclusive < xercesc_3_2::AbstractNumericFacetValidator::assignFacet < xercesc_3_2::AbstractNumericFacetValidator::init
+*	6	xercesc_3_2::XMemory::operator new < xercesc_3_2::DecimalDatatypeValidator::setMinInclusive < xercesc_3_2::AbstractNumericFacetValidator::assignFacet < xercesc_3_2::AbstractNumericFacetValidator::init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::ElemStack::ElemStack < xercesc_3_2::XMLScanner::XMLScanner < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::ElemStack::addLevel < xercesc_3_2::IGXMLScanner::scanStartTagNS < xercesc_3_2::IGXMLScanner::scanContent
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::EncodingValidator::initializeRegistry < xercesc_3_2::XMLInitializer::initializeEncodingValidator < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::FieldActivator::FieldActivator < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler < xercesc_3_2::IGXMLScanner::commonInit
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::GeneralAttributeCheck::initialize < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::GrammarResolver::GrammarResolver < xercesc_3_2::AbstractDOMParser::initialize < xercesc_3_2::AbstractDOMParser::AbstractDOMParser
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::ICUTransService::makeNewLCPTranscoder < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::IGXMLScanner::buildAttList < xercesc_3_2::IGXMLScanner::scanStartTagNS < xercesc_3_2::IGXMLScanner::scanContent
+*	12	xercesc_3_2::XMemory::operator new < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner < xercesc_3_2::XMLScannerResolver::getDefaultScanner
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::IGXMLScanner::rawAttrScan < xercesc_3_2::IGXMLScanner::scanStartTagNS < xercesc_3_2::IGXMLScanner::scanContent
+*	3	xercesc_3_2::XMemory::operator new < xercesc_3_2::IGXMLScanner::scanReset < xercesc_3_2::IGXMLScanner::scanDocument < xercesc_3_2::AbstractDOMParser::parse
+*	14	xercesc_3_2::XMemory::operator new < xercesc_3_2::IGXMLScanner::scanStartTagNS < xercesc_3_2::IGXMLScanner::scanContent < xercesc_3_2::IGXMLScanner::scanDocument
+*	3	xercesc_3_2::XMemory::operator new < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::OpFactory < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractNumericFacetValidator::assignFacet
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::OpFactory < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractStringValidator::assignFacet
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::OpFactory < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::XMLInitializer::initializeXSValue
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::createCharOp < xercesc_3_2::RegularExpression::compile < xercesc_3_2::RegularExpression::prepare
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::createClosureOp < xercesc_3_2::RegularExpression::compile < xercesc_3_2::RegularExpression::prepare
+*	28	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::createQuestionOp < xercesc_3_2::RegularExpression::compile < xercesc_3_2::RegularExpression::prepare
+*	37	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::createRangeOp < xercesc_3_2::RegularExpression::compile < xercesc_3_2::RegularExpression::prepare
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::OpFactory::createUnionOp < xercesc_3_2::RegularExpression::compile < xercesc_3_2::RegularExpression::prepare
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::PSVIAttributeList::PSVIAttributeList < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::RangeTokenMap::RangeTokenMap < xercesc_3_2::XMLInitializer::initializeRangeTokenMap < xercesc_3_2::XMLInitializer::initializeStaticData
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::ASCIIRangeFactory::initializeKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry
+*	93	xercesc_3_2::XMemory::operator new < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry < xercesc_3_2::RangeTokenMap::RangeTokenMap
+*	43	xercesc_3_2::XMemory::operator new < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::UnicodeRangeFactory::initializeKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::RangeTokenMap::addKeywordMap < xercesc_3_2::XMLRangeFactory::initializeKeywordMap < xercesc_3_2::RangeTokenMap::initializeRegistry
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::RangeTokenMap::initializeRegistry < xercesc_3_2::RangeTokenMap::RangeTokenMap < xercesc_3_2::XMLInitializer::initializeRangeTokenMap
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::ReaderMgr::pushReaderAdoptEntity < xercesc_3_2::IGXMLScanner::scanReset < xercesc_3_2::IGXMLScanner::scanDocument
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractNumericFacetValidator::assignFacet
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::AbstractStringValidator::assignFacet
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression < xercesc_3_2::XMLInitializer::initializeXSValue
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::SchemaAttDef::SchemaAttDef < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::SchemaAttDefList::SchemaAttDefList < xercesc_3_2::ComplexTypeInfo::ComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::SchemaValidator::SchemaValidator < xercesc_3_2::IGXMLScanner::commonInit < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::StringDatatypeValidator::newInstance < xercesc_3_2::DatatypeValidatorFactory::createDatatypeValidator < xercesc_3_2::DatatypeValidatorFactory::expandRegistryToFullSchemaSet
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::TokenFactory < xercesc_3_2::RangeTokenMap::RangeTokenMap < xercesc_3_2::XMLInitializer::initializeRangeTokenMap
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::TokenFactory < xercesc_3_2::RegularExpression::setPattern < xercesc_3_2::RegularExpression::RegularExpression
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createChar < xercesc_3_2::RegxParser::parseAtom < xercesc_3_2::RegxParser::parseFactor
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createClosure < xercesc_3_2::ParserForXMLSchema::processPlus < xercesc_3_2::RegxParser::parseTerm
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createClosure < xercesc_3_2::RegxParser::parseFactor < xercesc_3_2::RegxParser::parseTerm
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createClosure < xercesc_3_2::RegxParser::parseTerm < xercesc_3_2::RegxParser::parseRegx
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createConcat < xercesc_3_2::RegxParser::parseTerm < xercesc_3_2::RegxParser::parseRegx
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createParenthesis < xercesc_3_2::ParserForXMLSchema::processParen < xercesc_3_2::RegxParser::parseFactor
+*	43	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < [libxerces-c.so] < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::ASCIIRangeFactory::buildRanges < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	93	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::BlockRangeFactory::buildRanges < xercesc_3_2::XMLInitializer::initializeStaticData
+*	40	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::RangeToken::complementRanges < [libxerces-c.so]
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::RangeToken::complementRanges < xercesc_3_2::ASCIIRangeFactory::buildRanges
+*	93	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::RangeToken::complementRanges < xercesc_3_2::BlockRangeFactory::buildRanges
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::RangeToken::complementRanges < xercesc_3_2::XMLRangeFactory::buildRanges
+*	6	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::RegxParser::parseCharacterClass < xercesc_3_2::RegxParser::parseFactor
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createRange < xercesc_3_2::XMLRangeFactory::buildRanges < xercesc_3_2::RangeTokenMap::buildTokenRanges
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createToken < xercesc_3_2::ParserForXMLSchema::processQuestion < xercesc_3_2::RegxParser::parseTerm
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createUnion < xercesc_3_2::ParserForXMLSchema::processQuestion < xercesc_3_2::RegxParser::parseTerm
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::TokenFactory::createUnion < xercesc_3_2::RegxParser::parseTerm < xercesc_3_2::RegxParser::parseRegx
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::UnionOp::UnionOp < xercesc_3_2::OpFactory::createUnionOp < xercesc_3_2::RegularExpression::compile
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::UnionToken::addChild < xercesc_3_2::ParserForXMLSchema::processQuestion < xercesc_3_2::RegxParser::parseTerm
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::UnionToken::addChild < xercesc_3_2::RegxParser::parseTerm < xercesc_3_2::RegxParser::parseRegx
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::ValidationContextImpl::ValidationContextImpl < xercesc_3_2::XMLScanner::commonInit < xercesc_3_2::XMLScanner::XMLScanner
+*	4	xercesc_3_2::XMemory::operator new < xercesc_3_2::ValueStoreCache::init < xercesc_3_2::ValueStoreCache::ValueStoreCache < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLAttr::XMLAttr < xercesc_3_2::IGXMLScanner::buildAttList < xercesc_3_2::IGXMLScanner::scanStartTagNS
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLBufferMgr::bidOnBuffer < xercesc_3_2::AbstractDOMParser::AbstractDOMParser < xercesc_3_2::XercesDOMParser::XercesDOMParser
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLBufferMgr::bidOnBuffer < xercesc_3_2::XMLScanner::scanProlog < xercesc_3_2::IGXMLScanner::scanDocument
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLBufferMgr::bidOnBuffer < xercesc_3_2::XMLScanner::scanXMLDecl < xercesc_3_2::XMLScanner::scanProlog
+*	14	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLElementDecl::setElementName < xercesc_3_2::DTDElementDecl::DTDElementDecl < xercesc_3_2::IGXMLScanner::scanStartTagNS
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLGrammarPoolImpl::XMLGrammarPoolImpl < xercesc_3_2::GrammarResolver::GrammarResolver < xercesc_3_2::AbstractDOMParser::initialize
+*	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDOMDocumentTypeImpl < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDOMImplementationImpl < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDOMImplementationRegistry < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	6	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDTDGrammar < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeRangeTokenMap < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeTransService < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeXMLScanner < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeXSValue < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+*	3	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init < ParameterManager::ParameterManager
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeDOMImplementationImpl < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeDOMNormalizer < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXInclude < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXMLException < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXMLScanner < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXMLValidator < xercesc_3_2::XMLInitializer::initializeStaticData
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::loadAMsgSet < xercesc_3_2::XMLInitializer::initializeXSDErrorReporter < xercesc_3_2::XMLInitializer::initializeStaticData
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeFileMgr < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutex < xercesc_3_2::XMLMutex::XMLMutex < xercesc_3_2::ICULCPTranscoder::ICULCPTranscoder
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutex < xercesc_3_2::XMLMutex::XMLMutex < xercesc_3_2::RangeTokenMap::RangeTokenMap
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutex < xercesc_3_2::XMLMutex::XMLMutex < xercesc_3_2::XMLInitializer::initializeDOMDocumentTypeImpl
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutex < xercesc_3_2::XMLMutex::XMLMutex < xercesc_3_2::XMLInitializer::initializeDOMImplementationRegistry
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutex < xercesc_3_2::XMLMutex::XMLMutex < xercesc_3_2::XMLInitializer::initializeXMLScanner
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutex < xercesc_3_2::XMLMutex::XMLMutex < xercesc_3_2::XMLPlatformUtils::Initialize
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutexMgr < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeNetAccessor < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeTransService < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLScanner::commonInit < xercesc_3_2::XMLScanner::XMLScanner < xercesc_3_2::IGXMLScanner::IGXMLScanner
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLScannerResolver::getDefaultScanner < xercesc_3_2::AbstractDOMParser::initialize < xercesc_3_2::AbstractDOMParser::AbstractDOMParser
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::AbstractDOMParser::startDocument
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::DOMImplementationImpl::createDocument
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::DOMDocumentImpl::DOMDocumentImpl < xercesc_3_2::XMLInitializer::initializeDOMDocumentTypeImpl
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::ElemStack::ElemStack < xercesc_3_2::XMLScanner::XMLScanner
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::RangeTokenMap::RangeTokenMap < xercesc_3_2::XMLInitializer::initializeRangeTokenMap
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLStringPool::XMLStringPool < xercesc_3_2::XMLGrammarPoolImpl::XMLGrammarPoolImpl < xercesc_3_2::GrammarResolver::GrammarResolver
+*	56	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLTransService::initTransService < xercesc_3_2::XMLPlatformUtils::Initialize < ParameterManager::Init
+*	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XPathMatcherStack::XPathMatcherStack < xercesc_3_2::IdentityConstraintHandler::IdentityConstraintHandler < xercesc_3_2::IGXMLScanner::commonInit
+*	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XSValue::initializeRegistry < xercesc_3_2::XMLInitializer::initializeStaticData < ParameterManager::Init
+App_tests_run	1	App::Document::Document < App::Application::newDocument < const::{lambda#2}::operator() < {anonymous}::DocumentExecutionLaneShutdownDeathTest_ShutdownDoesNotHang_Test::TestBody::{lambda#1}::operator()
+App_tests_run	1	App::Document::Document < App::Application::newDocument < {anonymous}::DocumentExecutionLaneTest::SetUp < testing::internal::HandleExceptionsInMethodIfSupported
+App_tests_run	1	App::FeaturePythonT::getPyObject < App::DocumentPy::addObject < App::DocumentPy::staticCallback_addObject < [libpython3.12.so]
+App_tests_run	1	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyObject_MakeTpCall
+App_tests_run	4	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::hashed_index::insert_ < boost::multi_index::detail::sequenced_index::insert_
+App_tests_run	64	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::multi_index_container::emplace_ < boost::multi_index::detail::index_base::final_emplace_ < boost::multi_index::detail::hashed_index::emplace_impl
+App_tests_run	7	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+App_tests_run	1	malloc < add_dependency < _dl_lookup_symbol_x < resolve_map
+App_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::createElement < ParameterGrp::CreateElement
+App_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::release < ParameterGrp::RemoveBool < {anonymous}::ScopedBoolPreference::~ScopedBoolPreference
+App_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMElementImpl::release < ParameterGrp::RemoveBool
+App_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::DOMDocumentImpl::release < ParameterGrp::RemoveBool < {anonymous}::ScopedBoolPreference::~ScopedBoolPreference
+App_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMElementImpl::release < ParameterGrp::RemoveBool
+AssemblyDragGui_tests_run	1	[libGLdispatch.so] < __glDispatchInit < [libOpenGL.so] < call_init.part.0
+AssemblyDragGui_tests_run	1	[libGLdispatch.so] < __glDispatchRegisterStubCallbacks < [libGL.so] < call_init.part.0
+AssemblyDragGui_tests_run	1	[libGLdispatch.so] < __glDispatchRegisterStubCallbacks < [libOpenGL.so] < call_init.part.0
+AssemblyDragGui_tests_run	1	[libQt6Core.so] < QObject::connect < QGuiApplicationPrivate::init < QApplicationPrivate::init
+AssemblyDragGui_tests_run	20	[libQt6Core.so] < QObject::connect < QMenu::actionEvent < QWidget::event
+AssemblyDragGui_tests_run	1	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QDBusConnectionInterface::QDBusConnectionInterface
+AssemblyDragGui_tests_run	12	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QObject::connect
+AssemblyDragGui_tests_run	4	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QTabWidget::setTabBar
+AssemblyDragGui_tests_run	20	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QToolButton::QToolButton
+AssemblyDragGui_tests_run	1	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < [libQt6DBus.so]
+AssemblyDragGui_tests_run	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+AssemblyDragGui_tests_run	2	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+AssemblyDragGui_tests_run	90	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::hashed_index::insert_ < boost::multi_index::detail::sequenced_index::insert_
+AssemblyDragGui_tests_run	81	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::multi_index_container::emplace_ < boost::multi_index::detail::index_base::final_emplace_ < boost::multi_index::detail::hashed_index::emplace_impl
+AssemblyDragGui_tests_run	12	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+AssemblyGui_tests_run	1	[libGLdispatch.so] < __glDispatchInit < [libOpenGL.so] < call_init.part.0
+AssemblyGui_tests_run	1	[libGLdispatch.so] < __glDispatchRegisterStubCallbacks < [libGL.so] < call_init.part.0
+AssemblyGui_tests_run	1	[libGLdispatch.so] < __glDispatchRegisterStubCallbacks < [libOpenGL.so] < call_init.part.0
+AssemblyGui_tests_run	1	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QDBusConnectionInterface::QDBusConnectionInterface
+AssemblyGui_tests_run	1	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < [libQt6DBus.so]
+AssemblyGui_tests_run	6	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+AssemblyGui_tests_run	3	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+AssemblyGui_tests_run	124	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::hashed_index::insert_ < boost::multi_index::detail::sequenced_index::insert_
+AssemblyGui_tests_run	105	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::multi_index_container::emplace_ < boost::multi_index::detail::index_base::final_emplace_ < boost::multi_index::detail::hashed_index::emplace_impl
+AssemblyGui_tests_run	25	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+Assembly_tests_run	6	App::FeaturePythonT::getPyObject < App::DocumentPy::addObject < App::DocumentPy::staticCallback_addObject < [libpython3.12.so]
+Assembly_tests_run	9	App::FeaturePythonT::getPyObject < App::GroupExtensionPy::newObject < App::GroupExtensionPy::staticCallback_newObject < [libpython3.12.so]
+Assembly_tests_run	6	Assembly::AssemblyObject::getPyObject < App::DocumentPy::getObject < App::DocumentPy::staticCallback_getObject < [libpython3.12.so]
+Assembly_tests_run	5	Part::Primitive::getPyObject < App::GroupExtensionPy::newObject < App::GroupExtensionPy::staticCallback_newObject < [libpython3.12.so]
+Assembly_tests_run	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+Assembly_tests_run	8	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+Assembly_tests_run	2	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+GuiShutdown_tests_run	8	QArrayData::allocate1 < QByteArray::QByteArray < Gui::ShortcutManager::ActionKey::ActionKey < Gui::ShortcutManager::ActionData::ActionData
+GuiShutdown_tests_run	5	QKeySequence::QKeySequence < Gui::Action::setShortcut < Gui::Command::setShortcut < Gui::Command::initAction
+GuiShutdown_tests_run	8	QtSharedPointer::ExternalRefCountData::getAndRef < QWeakPointer::QWeakPointer < QPointer::QPointer < Gui::ShortcutManager::ActionData::ActionData
+GuiShutdown_tests_run	8	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::ordered_index_impl::insert_ < boost::multi_index::detail::hashed_index::insert_
+GuiShutdown_tests_run	4	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+Gui_tests_run	1	App::Document::Document < App::Application::newDocument < {anonymous}::PartPresentationCaptureTest::SetUp < testing::internal::HandleExceptionsInMethodIfSupported
+Gui_tests_run	1	Base::ProgressIndicatorPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+Gui_tests_run	1	Gui::Document::Document < Gui::Application::slotNewDocument < fastsignals::detail::function_proxy_impl::operator() < fastsignals::detail::signal_impl::invoke
+Gui_tests_run	3	Gui::PythonConsole::PythonConsole < Gui::MainWindow::setupPythonConsole < Gui::MainWindow::setupDockWindows < Gui::MainWindow::MainWindow
+Gui_tests_run	2	Part::Feature::getPyObject < App::DocumentPy::addObject < App::DocumentPy::staticCallback_addObject < [libpython3.12.so]
+Gui_tests_run	1	PartDesign::Body::getPyObject < App::DocumentPy::addObject < App::DocumentPy::staticCallback_addObject < [libpython3.12.so]
+Gui_tests_run	27	QArrayData::allocate1 < QByteArray::QByteArray < Gui::ShortcutManager::ActionKey::ActionKey < Gui::ShortcutManager::ActionData::ActionData
+Gui_tests_run	2	QKeySequence::QKeySequence < Gui::TreeWidget::TreeWidget < CollaborationResponsivenessTest_treeStatusRefreshKeepsNewOwnerAdmissionOutUntilRefreshEnds_Test::TestBody < testing::internal::HandleExceptionsInMethodIfSupported
+Gui_tests_run	6	QKeySequence::QKeySequence < Gui::TreeWidget::TreeWidget < {anonymous}::CollaborationViewIsolationTest::SetUp < testing::internal::HandleExceptionsInMethodIfSupported
+Gui_tests_run	6	QKeySequence::QKeySequence < Gui::TreeWidget::TreeWidget < {anonymous}::TreeDocumentRenameTest::SetUp < testing::internal::HandleExceptionsInMethodIfSupported
+Gui_tests_run	14	QtSharedPointer::ExternalRefCountData::getAndRef < QWeakPointer::QWeakPointer < QPointer::QPointer < Gui::ShortcutManager::ActionData::ActionData
+Gui_tests_run	20	[libQt6Core.so] < QObject::connect < QMenu::actionEvent < QWidget::event
+Gui_tests_run	24	[libQt6Core.so] < QObject::connect < [libQt6Widgets.so] < QAbstractItemView::QAbstractItemView
+Gui_tests_run	60	[libQt6Core.so] < QObject::connect < [libQt6Widgets.so] < QScrollArea::QScrollArea
+Gui_tests_run	2	[libQt6Core.so] < QObject::connect < [libQt6Widgets.so] < QTextEdit::QTextEdit
+Gui_tests_run	8	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QAbstractItemView::setModel
+Gui_tests_run	1	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QDockWidget::QDockWidget
+Gui_tests_run	7	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QListWidget::QListWidget
+Gui_tests_run	27	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QObject::connect
+Gui_tests_run	4	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QTabWidget::setTabBar
+Gui_tests_run	33	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QToolButton::QToolButton
+Gui_tests_run	1	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QTreeView::setHeader
+Gui_tests_run	3	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < QTreeWidget::QTreeWidget
+Gui_tests_run	8	[libQt6Core.so] < QObjectPrivate::connectImpl < QObject::connectImpl < [libQt6Widgets.so]
+Gui_tests_run	4	[libgallium.so] < QOpenGLShader::QOpenGLShader < QOpenGLShaderProgram::link < QOpenGLEngineSharedShaders::QOpenGLEngineSharedShaders
+Gui_tests_run	183	[libgallium.so] < QOpenGLShader::compileSourceCode < QOpenGLShaderProgram::link < QOpenGLEngineSharedShaders::QOpenGLEngineSharedShaders
+Gui_tests_run	2	[libgallium.so] < QOpenGLShaderProgram::addShader < QOpenGLShaderProgram::link < QOpenGLEngineSharedShaders::QOpenGLEngineSharedShaders
+Gui_tests_run	14	[libgallium.so] < QOpenGLShaderProgram::init < QOpenGLShaderProgram::addCacheableShaderFromSourceCode < QOpenGLEngineSharedShaders::QOpenGLEngineSharedShaders
+Gui_tests_run	75	[libgallium.so] < QOpenGLShaderProgram::link < QOpenGLEngineSharedShaders::QOpenGLEngineSharedShaders < QOpenGLEngineSharedShaders::shadersForContext
+Gui_tests_run	4	[libgallium.so] < driBindContext < [libGLX_mesa.so] < [libGLX.so]
+Gui_tests_run	2421	[libgallium.so] < driCreateContextAttribs < [libGLX_mesa.so] < [libGLX.so]
+Gui_tests_run	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+Gui_tests_run	2	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+Gui_tests_run	27	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::ordered_index_impl::insert_ < boost::multi_index::detail::hashed_index::insert_
+Gui_tests_run	6	strdup < [libgallium.so] < QOpenGLShaderProgram::bindAttributeLocation < QOpenGLEngineSharedShaders::QOpenGLEngineSharedShaders
+Gui_tests_run	6	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+Material_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMDocumentImpl::createElement < ParameterGrp::CreateElement
+Part_tests_run	3	App::DocInfo::get < App::PropertyXLink::setValue < App::PropertyXLink::Restore < App::PropertyContainer::Restore
+Part_tests_run	3	App::DocInfo::get < App::PropertyXLink::setValue < FeatureCompoundTest_xlinkFromOpenDocumentKeepsMappedNameWhenTargetReopens_Test::TestBody < testing::internal::HandleExceptionsInMethodIfSupported
+Part_tests_run	1	App::DocInfo::getDocPath[abi:cxx11] < App::DocInfo::get < App::PropertyXLink::setValue < App::PropertyXLink::Restore
+Part_tests_run	1	App::DocInfo::getDocPath[abi:cxx11] < App::DocInfo::get < App::PropertyXLink::setValue < FeatureCompoundTest_xlinkFromOpenDocumentKeepsMappedNameWhenTargetReopens_Test::TestBody
+Part_tests_run	3	App::Document::Document < App::Application::newDocument < App::Application::openDocumentPrivate < App::Application::openDocuments
+Part_tests_run	1	App::Document::Document < App::Application::newDocument < FeatureCompoundTest_xlinkFromOpenDocumentKeepsMappedNameWhenTargetReopens_Test::TestBody < testing::internal::HandleExceptionsInMethodIfSupported
+Part_tests_run	1	App::GeoFeature::resolveElement < App::PropertyLinkBase::_updateElementReference < App::PropertyLinkBase::_registerElementReference < App::PropertyXLink::onContainerRestored
+Part_tests_run	1	App::GeoFeature::resolveElement < App::PropertyLinkBase::_updateElementReference < updateLinkReference < App::PropertyXLink::updateElementReference
+Part_tests_run	2	App::PropertyLinkBase::_updateElementReference < updateLinkReference < App::PropertyXLink::updateElementReference < App::PropertyXLink::restoreLink
+Part_tests_run	3	App::PropertyXLink::Restore < App::PropertyContainer::Restore < App::ExtensionContainer::Restore < App::Document::readObjects
+Part_tests_run	2	App::PropertyXLink::setValue < FeatureCompoundTest_xlinkFromOpenDocumentKeepsMappedNameWhenTargetReopens_Test::TestBody < testing::internal::HandleExceptionsInMethodIfSupported < testing::Test::Run
+Part_tests_run	1	App::PropertyXLinkSub::create < Base::Type::createInstance < App::DynamicProperty::addDynamicProperty < App::DynamicProperty::restore
+Part_tests_run	1	App::PropertyXLinkSub::create < Base::Type::createInstance < App::DynamicProperty::addDynamicProperty < App::PropertyContainer::addDynamicProperty
+Part_tests_run	8	Base::VectorPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+Part_tests_run	1	Materials::initModule < PyInit_Materials < [libpython3.12.so] < _PyEval_EvalFrameDefault
+Part_tests_run	1	Part::Feature::getPyObject < Part::Module::show < Py::ExtensionModule::invoke_method_varargs < Part::Module::invoke_method_varargs::{lambda#1}::operator()
+Part_tests_run	2	Part::Module::makePolygon < Py::ExtensionModule::invoke_method_varargs < Part::Module::invoke_method_varargs::{lambda#1}::operator() < Part::pyWrapCppExceptions
+Part_tests_run	1	Part::TopoShape::initCache < Part::TopoShape::setShape < Part::TopoShapeFacePy::PyInit < Base::PyObjectBase::__PyInit
+Part_tests_run	2	Part::TopoShapeFacePy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+Part_tests_run	1	Py::MethodTable::MethodTable < Py::ExtensionModuleBase::ExtensionModuleBase < Py::ExtensionModule::ExtensionModule < Materials::Module::Module
+Part_tests_run	1	Py::MethodTable::table < Py::ExtensionModuleBase::initialize < Py::ExtensionModule::initialize < Materials::Module::Module
+Part_tests_run	1	Standard_MMgrRaw::Allocate < BRepLib_FindSurface::Init < BRepLib_FindSurface::BRepLib_FindSurface < BRepLib_MakeFace::BRepLib_MakeFace
+Part_tests_run	4	Standard_MMgrRaw::Allocate < BRepLib_MakeEdge::BRepLib_MakeEdge < BRepLib_MakePolygon::Add < BRepBuilderAPI_MakePolygon::Add
+Part_tests_run	4	Standard_MMgrRaw::Allocate < BRepLib_MakePolygon::Add < BRepBuilderAPI_MakePolygon::Add < Part::Module::makePolygon
+Part_tests_run	1	Standard_MMgrRaw::Allocate < BRepSweep_Rotation::MakeEmptyFace < BRepSweep_NumLinearRegularSweep::Shape < BRepSweep_Revol::Shape
+Part_tests_run	2	Standard_MMgrRaw::Allocate < BRepSweep_Rotation::SetGeneratingPCurve < BRepSweep_NumLinearRegularSweep::Shape < BRepSweep_Revol::Shape
+Part_tests_run	4	Standard_MMgrRaw::Allocate < BRep_Builder::MakeEdge < [libTKTopAlgo.so] < BRepLib_MakeEdge::Init
+Part_tests_run	1	Standard_MMgrRaw::Allocate < BRep_Builder::MakeFace < BRepLib_MakeFace::BRepLib_MakeFace < BRepBuilderAPI_MakeFace::BRepBuilderAPI_MakeFace
+Part_tests_run	1	Standard_MMgrRaw::Allocate < BRep_Builder::UpdateEdge < [libTKPrim.so] < BRepSweep_Rotation::SetGeneratingPCurve
+Part_tests_run	6	Standard_MMgrRaw::Allocate < NCollection_BaseMap::BeginResize < [libTKBRep.so] < TopExp::MapShapes
+Part_tests_run	1	Standard_MMgrRaw::Allocate < TopLoc_Location::TopLoc_Location < Part::TopoShape::makeTransform < Part::TopoShape::_makeTransform
+Part_tests_run	1	Standard_MMgrRaw::Allocate < TopLoc_SListOfItemLocation::TopLoc_SListOfItemLocation < TopLoc_Location::Inverted < Part::TopoShapeCache::Ancestry::stripLocation
+Part_tests_run	1	Standard_MMgrRaw::Allocate < TopLoc_SListOfItemLocation::TopLoc_SListOfItemLocation < TopLoc_Location::Inverted < TopLoc_Location::Predivided
+Part_tests_run	1	Standard_MMgrRaw::Allocate < TopLoc_SListOfItemLocation::TopLoc_SListOfItemLocation < TopLoc_Location::TopLoc_Location < Part::TopoShape::makeTransform
+Part_tests_run	1	Standard_MMgrRaw::Allocate < [libTKBRep.so] < BRep_Builder::UpdateEdge < [libTKPrim.so]
+Part_tests_run	8	Standard_MMgrRaw::Allocate < [libTKBRep.so] < BRep_Builder::UpdateEdge < [libTKTopAlgo.so]
+Part_tests_run	9	Standard_MMgrRaw::Allocate < [libTKBRep.so] < TopExp::MapShapes < Part::TopoShapeCache::getAncestry
+Part_tests_run	8	Standard_MMgrRaw::Allocate < [libTKBRep.so] < TopoDS_Builder::Add < BRepLib_MakeEdge::Init
+Part_tests_run	1	Standard_MMgrRaw::Allocate < [libTKBRep.so] < TopoDS_Builder::Add < BRepLib_MakeFace::Add
+Part_tests_run	4	Standard_MMgrRaw::Allocate < [libTKBRep.so] < TopoDS_Builder::Add < BRepLib_MakePolygon::Add
+Part_tests_run	1	Standard_MMgrRaw::Allocate < [libTKTopAlgo.so] < BRepLib_MakePolygon::Add < BRepBuilderAPI_MakePolygon::Add
+Part_tests_run	4	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::ordered_index_impl::insert_ < boost::multi_index::multi_index_container::insert_
+Part_tests_run	2	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::multi_index_container::emplace_ < boost::multi_index::detail::index_base::final_emplace_ < boost::multi_index::detail::hashed_index::emplace_impl
+Part_tests_run	10	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+Part_tests_run	2	fastsignals::signal::signal < App::Property::Property < App::PropertyLinkBase::PropertyLinkBase < App::PropertyLink::PropertyLink
+Part_tests_run	2	fastsignals::signal::signal < App::PropertyLinkBase::PropertyLinkBase < App::PropertyLink::PropertyLink < App::PropertyLinkGlobal::PropertyLinkGlobal
+Part_tests_run	1	updateLinkReference < App::PropertyXLink::updateElementReference < App::PropertyXLink::setSubValuesNoNotify < App::PropertyXLink::setValue
+Sketcher_tests_run	1	App::Document::Document < App::Application::newDocument < SketchObjectTest::SetUp < testing::internal::HandleExceptionsInMethodIfSupported
+Sketcher_tests_run	1	Part::AttachExtension::getExtensionPyObject < App::ExtensionContainerPy::initialization < App::ExtensionContainerPy::ExtensionContainerPy < App::DocumentObjectPy::DocumentObjectPy
+Sketcher_tests_run	1	Sketcher::SketchObject::getPyObject < SketchObjectTest_attachExternalRejectsDocumentlessSketch_Test::TestBody < testing::internal::HandleExceptionsInMethodIfSupported < testing::Test::Run
+Sketcher_tests_run	47	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::multi_index_container::emplace_ < boost::multi_index::detail::index_base::final_emplace_ < boost::multi_index::detail::hashed_index::emplace_impl
+Sketcher_tests_run	7	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+Sketcher_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLInitializer::initializeDOMImplementationRegistry < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLInitializer::initializeTransService < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	56	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::XMLTransService::initTransService < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::GeneralAttributeCheck::initialize < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::ICUTransService::makeNewLCPTranscoder < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	5	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeComplexTypeInfo < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDOMDocumentTypeImpl < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDOMImplementationImpl < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDOMImplementationRegistry < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	6	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeDTDGrammar < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeRangeTokenMap < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	2	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeTransService < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeXMLScanner < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLInitializer::initializeXSValue < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+Sketcher_tests_run	3	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp < testing::internal::UnitTestImpl::RunAllTests
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeFileMgr < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeMutexMgr < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeNetAccessor < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLPlatformUtils::makeTransService < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	56	xercesc_3_2::XMemory::operator new < xercesc_3_2::XMLTransService::initTransService < xercesc_3_2::XMLPlatformUtils::Initialize < XercesEnvironment::SetUp
+Sketcher_tests_run	1	xercesc_3_2::XMemory::operator new < xercesc_3_2::XSValue::initializeRegistry < xercesc_3_2::XMLInitializer::initializeStaticData < XercesEnvironment::SetUp
+TechDraw_tests_run	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMElementImpl::DOMElementImpl < xercesc_3_2::DOMDocumentImpl::createElement
+ViewDropDocking_tests_run	8	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+assembly	1	[QtGui.abi3.so] < PyModule_ExecDef < [libpython3.12.so] < _PyEval_EvalFrameDefault
+assembly	1	[libpython3.12.so] < PyBytes_FromStringAndSize < [libpython3.12.so] < _PyEval_EvalFrameDefault
+assembly	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+assembly	22	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+assembly	7	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+assembly	1	[libpython3.12.so] < _PyObject_NewVar < _PyCode_New < [libpython3.12.so]
+assembly	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+assembly	1	_PyBytes_Resize < [libpython3.12.so] < _PyAST_Compile < Py_CompileStringObject
+assembly	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+assembly	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+assembly	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+cam	2	Base::PlacementPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+cam	232	Base::QuantityPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+cam	134	Base::VectorPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+cam	2	GetPyObject < App::ApplicationPy::sParamGet < [libpython3.12.so] < _PyObject_MakeTpCall
+cam	2	Part::Module::makeCircle < Py::ExtensionModule::invoke_method_varargs < Part::Module::invoke_method_varargs::{lambda#1}::operator() < Part::pyWrapCppExceptions
+cam	23	Path::CommandPy::PyInit < Base::PyObjectBase::__PyInit < [libpython3.12.so] < _PyObject_MakeTpCall
+cam	12	Path::CommandPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+cam	3	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+cam	2	Shiboken::Conversions::createConverter < [QtWidgets.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+cam	1	Standard_MMgrRaw::Allocate < BRep_Builder::MakeEdge < [libTKTopAlgo.so] < BRepLib_MakeEdge::Init
+cam	1	Standard_MMgrRaw::Allocate < Standard_Transient::operator new < Part::Module::makeCircle < Py::ExtensionModule::invoke_method_varargs
+cam	2	Standard_MMgrRaw::Allocate < [libTKBRep.so] < BRep_Builder::UpdateEdge < [libTKTopAlgo.so]
+cam	2	Standard_MMgrRaw::Allocate < [libTKBRep.so] < TopoDS_Builder::Add < BRepLib_MakeEdge::Init
+cam	1	Standard_MMgrRaw::Allocate < [libTKTopAlgo.so] < BRepLib_MakeEdge::Init < BRepLib_MakeEdge::BRepLib_MakeEdge
+cam	1	[libpython3.12.so] < PyBytes_FromStringAndSize < [libpython3.12.so] < _PyEval_EvalFrameDefault
+cam	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+cam	45	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+cam	22	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+cam	7	[libpython3.12.so] < _PyObject_NewVar < _PyCode_New < [libpython3.12.so]
+cam	4	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtGui.abi3.so] < [libshiboken6.abi3.so]
+cam	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtWidgets.abi3.so] < [libshiboken6.abi3.so]
+cam	4	_PyBytes_Resize < [libpython3.12.so] < _PyAST_Compile < Py_CompileStringObject
+cam	1	malloc < resize_scopes < dl_open_worker_begin < _dl_catch_exception
+document	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+document	1	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+fem	2	Base::UnitPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+fem	6	GetPyObject < App::ApplicationPy::sParamGet < [libpython3.12.so] < _PyObject_MakeTpCall
+fem	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+fem	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+fem	20	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+fem	17	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+fem	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+fem	21	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+gui-link	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
+gui-link	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+gui-link	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+gui-link	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+gui-link	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtNetwork.abi3.so] < [libshiboken6.abi3.so]
+gui-link	1	glglue_strdup < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
+gui-link	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+gui-link	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+gui-link	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+gui-tree	2	Base::PlacementPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+gui-tree	98	Base::VectorPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+gui-tree	7	GetPyObject < App::ApplicationPy::sParamGet < [libpython3.12.so] < _PyObject_MakeTpCall
+gui-tree	2	Shiboken::Conversions::createConverter < [QtWidgets.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+gui-tree	1	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < [libshiboken6.abi3.so]
+gui-tree	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+gui-tree	27	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+gui-tree	9	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+gui-tree	7	[libpython3.12.so] < _PyObject_NewVar < _PyCode_New < [libpython3.12.so]
+gui-tree	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtWidgets.abi3.so] < [libshiboken6.abi3.so]
+gui-tree	4	_PyBytes_Resize < [libpython3.12.so] < _PyAST_Compile < Py_CompileStringObject
+gui-tree	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+gui-tree	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::expandCapacity < xercesc_3_2::DOMCharacterDataImpl::setNodeValue
+gui-tree	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+gui-tree	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+import	2	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+import	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+import	19	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+import	7	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+import	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+import	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtGui.abi3.so] < [libshiboken6.abi3.so]
+import	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DOMElementImpl::release < ParameterGrp::RemoveInt
+import	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DOMParentNode::release < xercesc_3_2::DOMAttrImpl::release
+import	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMAttrImpl::setValue < ParameterGrp::_SetAttribute
+import	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+import	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMAttrImpl::setValue < ParameterGrp::RenameGrp
+import	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::releaseBuffer < xercesc_3_2::DOMTextImpl::release < xercesc_3_2::DOMParentNode::release
+import	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+import	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+material	1	Shiboken::Conversions::createConverter < PySide::SignalManager::init < PySide::init < [QtCore.abi3.so]
+material	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
+material	2	Shiboken::Conversions::createConverter < [QtGui.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+material	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+material	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+material	1	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+material	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtGui.abi3.so] < [libshiboken6.abi3.so]
+material	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+material	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+material	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+mcp	1	::new < ::get_or_try_init < ::add_class:: < rpds::rpds_py
+mcp	1	Materials::initModule < PyInit_Materials < [libpython3.12.so] < _PyEval_EvalFrameDefault
+mcp	1	Py::MethodTable::MethodTable < Py::ExtensionModuleBase::ExtensionModuleBase < Py::ExtensionModule::ExtensionModule < Materials::Module::Module
+mcp	1	Py::MethodTable::table < Py::ExtensionModuleBase::initialize < Py::ExtensionModule::initialize < Materials::Module::Module
+mcp	1	[_pydantic_core.cpython.so] < PyModule_ExecDef < [_pydantic_core.cpython.so] < PyModule_ExecDef
+mcp	1	[_pydantic_core.cpython.so] < PyModule_ExecDef < [libpython3.12.so] < _PyEval_EvalFrameDefault
+mcp	113	[_pydantic_core.cpython.so] < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+mcp	1	[libpython3.12.so] < PyUnicode_New < [libpython3.12.so] < Py_BuildValue
+mcp	1	malloc < _dl_map_object_deps < dl_open_worker_begin < _dl_catch_exception
+mcp	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+mcp	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+mesh	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+mesh	1	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+mesh	7	calloc < allocate_dtv < _dl_allocate_tls < allocate_stack
+part	1	App::Document::Document < App::Application::newDocument < App::ApplicationPy::sNewDocument < [libpython3.12.so]
+part	2	App::makeDocumentCommandHandlePy < {anonymous}::makeAcceptedCommandHandle < {anonymous}::submitSimpleCommand < App::DocumentPy::closeAsync
+part	1	Gui::Document::Document < Gui::Application::slotNewDocument < fastsignals::detail::function_proxy_impl::operator() < fastsignals::detail::signal_impl::invoke
+part	3	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
+part	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+part	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+part	4	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+part	1	_dbus_string_lengthen < _dbus_read < [libdbus.so] < [libQt6DBus.so]
+part	1	cc_dict_construct < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
+part	3	create_memnode < alloc_from_memnode < cc_memalloc_allocate < cc_dict_put
+part	1	glglue_strdup < cc_glglue_instance < sogl_glue_instance < SoGLRenderActionP::isDirectRendering
+part	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < ParameterGrp::~ParameterGrp < Base::Handled::unref
+part	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DOMElementImpl::release < ParameterGrp::~ParameterGrp
+part	1	xercesc_3_2::MemoryManagerImpl::allocate < [libxerces-c.so] < xercesc_3_2::DOMParentNode::release < xercesc_3_2::DOMAttrImpl::release
+part	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+part	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::expandCapacity < xercesc_3_2::DOMCharacterDataImpl::setNodeValue
+part	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::release < xercesc_3_2::DOMAttrImpl::setValue < ParameterGrp::RenameGrp
+part	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::releaseBuffer < xercesc_3_2::DOMTextImpl::release < xercesc_3_2::DOMParentNode::release
+part	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+part	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+partdesign	2	Base::VectorPy::PyMake < [libpython3.12.so] < _PyObject_MakeTpCall < _PyEval_EvalFrameDefault
+partdesign	2	Shiboken::Conversions::createConverter < [QtWidgets.abi3.so] < [libshiboken6.abi3.so] < Shiboken::Module::AddTypeCreationFunction
+partdesign	7	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+partdesign	4	[libpython3.12.so] < _PyObject_GC_NewVar < [libpython3.12.so] < _PyAST_Compile
+partdesign	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtGui.abi3.so] < [libshiboken6.abi3.so]
+partdesign	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtWidgets.abi3.so] < [libshiboken6.abi3.so]
+sketcher	1	PartDesign::Body::getPyObject < App::DocumentObserverPython::slotChangedObject < fastsignals::detail::function_proxy_impl::operator() < fastsignals::detail::signal_impl::invoke
+sketcher	189	QArrayData::allocate1 < QByteArray::QByteArray < Gui::ShortcutManager::ActionKey::ActionKey < Gui::ShortcutManager::ActionData::ActionData
+sketcher	1	QArrayData::allocate2 < QString::fromLatin1 < PySide::pyUnicodeToQString < [QtCore.abi3.so]
+sketcher	153	QKeySequence::QKeySequence < Gui::Action::setShortcut < Gui::Command::setShortcut < Gui::Command::initAction
+sketcher	10	QKeySequence::QKeySequence < Gui::Action::setShortcut < Gui::GroupCommand::setup < Gui::GroupCommand::createAction
+sketcher	164	QtSharedPointer::ExternalRefCountData::getAndRef < QWeakPointer::QWeakPointer < QPointer::QPointer < Gui::ShortcutManager::ActionData::ActionData
+sketcher	1	Sketcher::SketchObject::getPyObject < App::DocumentObserverPython::slotChangedObject < fastsignals::detail::function_proxy_impl::operator() < fastsignals::detail::signal_impl::invoke
+sketcher	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+sketcher	20	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+sketcher	2	[libshiboken6.abi3.so] < Shiboken::Conversions::addPythonToCppValueConversion < [QtCore.abi3.so] < [libshiboken6.abi3.so]
+sketcher	189	boost::multi_index::multi_index_container::allocate_node < boost::multi_index::detail::index_base::insert_ < boost::multi_index::detail::ordered_index_impl::insert_ < boost::multi_index::detail::hashed_index::insert_
+sketcher	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+sketcher	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+sketcher	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+smoke-cmd	2	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+smoke-cmd	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+smoke-gui	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+smoke-gui	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+smoke-gui	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+smoke-gui	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+smoke-gui	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+spreadsheet	1	Shiboken::Conversions::createConverter < [QtCore.abi3.so] < [libshiboken6.abi3.so] < PyObject_GetAttr
+spreadsheet	3	[libpython3.12.so] < PyType_GenericAlloc < [libpython3.12.so] < _PyObject_MakeTpCall
+spreadsheet	18	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]
+spreadsheet	1	create_memnode < alloc_from_memnode < cc_memalloc_allocate < cc_dict_put
+spreadsheet	1	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::DOMDocumentImpl::allocate < xercesc_3_2::DOMBuffer::DOMBuffer < xercesc_3_2::DOMCharacterDataImpl::DOMCharacterDataImpl
+spreadsheet	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNLocalPart < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+spreadsheet	2	xercesc_3_2::MemoryManagerImpl::allocate < xercesc_3_2::QName::setNPrefix < xercesc_3_2::QName::setName < xercesc_3_2::QName::QName
+techdraw	23	App::FeaturePythonT::getPyObject < App::DocumentPy::addObject < App::DocumentPy::staticCallback_addObject < [libpython3.12.so]
+techdraw	5	[libpython3.12.so] < _PyObject_GC_NewVar < PyTuple_New < [libpython3.12.so]

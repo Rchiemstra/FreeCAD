@@ -67,6 +67,19 @@ std::map<std::string, unsigned int, std::less<>> Type::typemap;
 std::vector<TypeData*> Type::typedata;
 std::set<std::string, std::less<>> Type::loadModuleSet;
 
+namespace
+{
+// Frees the types of a process that ends without App::Application::destruct(),
+// as the test programs do. Defined after the containers, so destroyed first.
+struct TypeRegistryCleanup
+{
+    ~TypeRegistryCleanup()
+    {
+        Type::destruct();
+    }
+} typeRegistryCleanup;
+}  // namespace
+
 const Type Type::BadType;
 
 Type::instantiationMethod Type::getInstantiationMethod() const

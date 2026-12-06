@@ -61,6 +61,9 @@ public:
     SoBrepFaceSet* faceset;
     SoBrepEdgeSet* lineset;
     SoBrepPointSet* nodeset;
+
+protected:
+    ~SoFCShape() override;
 };
 
 /**

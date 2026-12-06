@@ -10,6 +10,7 @@
 #include <Mod/Part/App/CollaborativeSweepFilletOperations.h>
 #include <Mod/Part/App/PartFeature.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
@@ -186,7 +187,7 @@ protected:
     {
         const auto executionId = _document->collaborationService().prepareEditAsync(
             _session.sessionId(), operationId, intent, "native-part-test");
-        const auto deadline = std::chrono::steady_clock::now() + 30s;
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
         while (std::chrono::steady_clock::now() < deadline) {
             const auto status =
                 _document->collaborationService().preparedEditStatus(executionId);

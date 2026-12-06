@@ -79,7 +79,9 @@ if (NOT FREECAD_USE_EXTERNAL_E57FORMAT)
     target_link_directories(Points PUBLIC ${CMAKE_BINARY_DIR}/src/3rdParty/libE57Format)
 endif()
 
-target_link_libraries(Points E57Format ${Points_LIBS})
+# E57Format is a static library that only Points itself uses. Linking it publicly puts a second copy
+# of its globals into everything that links Points, which ASan reports as an ODR violation.
+target_link_libraries(Points PRIVATE E57Format PUBLIC ${Points_LIBS})
 target_compile_warn_error(Points)
 
 

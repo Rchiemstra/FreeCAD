@@ -337,12 +337,14 @@ int SketchObject::delGeometriesExclusiveList(const std::vector<int>& GeoIds, Del
         }
     }
 
-    constraints.erase(std::remove_if(constraints.begin(),
-                                     constraints.end(),
-                                     [](const auto& constr) {
-                                         return constr->Type == ConstraintType::None;
-                                     }),
-                      constraints.end());
+    // The constraints are our own clones, so the ones that are dropped must be deleted here
+    std::erase_if(constraints, [](Constraint* constr) {
+        if (constr->Type != ConstraintType::None) {
+            return false;
+        }
+        delete constr;
+        return true;
+    });
 
     // Block acceptGeometry in OnChanged to avoid unnecessary checks and updates
     {

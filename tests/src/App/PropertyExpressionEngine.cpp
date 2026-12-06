@@ -26,6 +26,7 @@
 #include "App/PropertyLinks.h"
 
 #include "src/App/InitApplication.h"
+#include "src/TimeScale.h"
 
 // clang-format off
 
@@ -590,7 +591,7 @@ TEST_F(CrossDocumentExpressionRecomputeTest, hiddenSourceRemovalWaitsForInFlight
     }
     EXPECT_TRUE(refused);
     EXPECT_EQ(_source->getObject("Dims"), _sourceObject);
-    const auto completed = pending->wait(std::chrono::seconds(30));
+    const auto completed = pending->wait(tests::scaledTimeout(std::chrono::seconds(30)));
     EXPECT_EQ(completed.state, App::DocumentRecomputeState::Completed);
     ASSERT_FALSE(_driven->recomputeCoordinator().hasPendingWork());
     if (!refused) { _sourceObject = nullptr; return; }

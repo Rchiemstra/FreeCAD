@@ -16,6 +16,8 @@
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
 
+#include "MainThreadHooks.h"
+
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -80,9 +82,7 @@ protected:
     void SetUp() override
     {
         tests::initApplication();
-        _previousHooks = App::Test::exchangeMainThreadSignalHooks(
-            {&testIsMainThread, &testInvokeOnMain, nullptr}
-        );
+        _hooks.emplace(&testIsMainThread, &testInvokeOnMain);
         // Default createView opens a 3D view. After an observer suite has
         // constructed Gui::Application in this process, that path calls
         // MainWindow::activeWindow on a null main window.
@@ -95,14 +95,11 @@ protected:
     void TearDown() override
     {
         App::GetApplication().closeDocument("GuiPythonGate");
-        if (_previousHooks) {
-            static_cast<void>(App::Test::exchangeMainThreadSignalHooks(*_previousHooks));
-            _previousHooks.reset();
-        }
+        _hooks.reset();
     }
 
     App::Document* _document {nullptr};
-    std::optional<App::Test::MainThreadSignalHooks> _previousHooks;
+    std::optional<tests::ScopedMainThreadHooks> _hooks;
 };
 
 // Holds the GIL on a worker thread until released. The constructor waits until

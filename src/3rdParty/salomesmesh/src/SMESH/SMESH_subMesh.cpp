@@ -119,6 +119,15 @@ SMESH_subMesh::SMESH_subMesh(int                  Id,
 SMESH_subMesh::~SMESH_subMesh()
 {
   deleteOwnListeners();
+
+  // deleteOwnListeners() looks each sub-mesh up in its mesh and skips the ones already
+  // removed from there. The mesh removes this sub-mesh before deleting it, so the data
+  // of listeners that this sub-mesh set on itself is still here.
+  map< EventListener*, EventListenerData* >::iterator l_d = _eventListeners.begin();
+  for ( ; l_d != _eventListeners.end(); ++l_d )
+    if ( l_d->second && l_d->second->IsDeletable() )
+      delete l_d->second;
+  _eventListeners.clear();
 }
 
 //=============================================================================
