@@ -1227,6 +1227,26 @@ TEST_F(DeferredDocumentObserverDeliveryTest, OwnerThreadCloseExclusionRefusesGui
     EXPECT_EQ(closeAdmissions, 0);
     EXPECT_EQ(lifecycleAdmissions, 0);
 
+    ASSERT_TRUE(runPython(
+        _globals,
+        "import FreeCAD\n"
+        "try:\n"
+        "    FreeCAD.getDocument(target_document).closeAsync()\n"
+        "except RuntimeError as error:\n"
+        "    async_close_error = str(error)\n"
+        "else:\n"
+        "    async_close_error = ''\n"
+    ));
+    {
+        Base::PyGILStateLocker gil;
+        const auto error = pythonGlobalString(_globals, "async_close_error");
+        EXPECT_NE(error.find("not closable"), std::string::npos) << error;
+        EXPECT_NE(error.find(_documentName), std::string::npos) << error;
+    }
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+    EXPECT_EQ(closeAdmissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+
     {
         std::lock_guard lock(mutex);
         phase = Phase::GuiSawRefusal;

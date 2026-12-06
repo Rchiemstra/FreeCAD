@@ -137,6 +137,37 @@ class KindTests(unittest.TestCase):
             CODE, "-",
         )
 
+    def test_final_classes_without_bases_have_declarations_and_executable_methods(self):
+        self.assert_kinds(
+            """
+            class AppExport Guard final
+            {
+            public:
+                explicit Guard(Document& document);
+                ~Guard();
+                Guard(const Guard&) = delete;
+                Guard& operator=(const Guard&) = delete;
+                bool active() const { return true; }
+            private:
+                Document& document;
+            };
+            struct Value final { int value; };
+            """,
+            DECLARATION, "-", *[DECLARATION] * 5,
+            f"{CODE} {CODE}", DECLARATION, DECLARATION, "-",
+            f"{DECLARATION} {DECLARATION}",
+        )
+
+    def test_final_methods_with_elaborated_return_types_still_run(self):
+        self.assert_kinds(
+            """
+            class Factory {
+                class Result make() final { return {}; }
+            };
+            """,
+            DECLARATION, f"{CODE} {CODE}", "-",
+        )
+
     def test_statements_inside_a_function(self):
         self.assert_kinds(
             """

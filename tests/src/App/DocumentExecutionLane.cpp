@@ -17,6 +17,7 @@
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
+#include <App/private/DocumentP.h>
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
@@ -59,6 +60,11 @@ public:
     static bool isCollaborationOwnerThread(const Document& document) noexcept
     {
         return document.isCollaborationOwnerThread();
+    }
+
+    static void resetCloseExclusionDepth(Document& document)
+    {
+        document.d->closeExclusionDepth.store(0, std::memory_order_release);
     }
 
     [[nodiscard]] static bool tryLockMutex(const DocumentExecutionLane& lane)
@@ -764,6 +770,29 @@ TEST_F(DocumentExecutionLaneTest, OwnerThreadIsLaneThread)
             *doc()));
         EXPECT_EQ(std::this_thread::get_id(), lane->ownerThreadId());
     });
+}
+
+TEST_F(DocumentExecutionLaneTest, CloseExclusionRecoversFromCorruptDepth)
+{
+    // Fault injection: a lost depth must not wrap to UINT_MAX and permanently
+    // exclude close when a still-live guard unwinds. Repeat to prove recovery.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            App::Document::CloseExclusionScope guard(*doc());
+            ASSERT_TRUE(doc()->isCloseExcluded());
+            App::Internal::DocumentExecutionLaneTestAccess::resetCloseExclusionDepth(*doc());
+        }
+        EXPECT_FALSE(doc()->isCloseExcluded());
+    }
+    {
+        App::Document::CloseExclusionScope outer(*doc());
+        {
+            App::Document::CloseExclusionScope inner(*doc());
+            EXPECT_TRUE(doc()->isCloseExcluded());
+        }
+        EXPECT_TRUE(doc()->isCloseExcluded());
+    }
+    EXPECT_FALSE(doc()->isCloseExcluded());
 }
 
 TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)

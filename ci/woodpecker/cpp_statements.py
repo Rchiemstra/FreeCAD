@@ -202,6 +202,8 @@ def _opens(statement: Statement, scope: str) -> str | None:
     if "namespace" in tokens[:2] or (tokens[0] == "extern" and tokens[1:] and tokens[1].isdigit()):
         return "namespace"
     last, before = tokens[-1], tokens[-2] if len(tokens) > 1 else ""
+    if last == "final" and tokens[0] in {"class", "struct"} and ")" not in tokens:
+        return "class"
     if last in _AFTER_PARAMETERS or last in _BARE_HEADS:
         return "code"
     head = [token for token in tokens if token != "="]
