@@ -696,16 +696,9 @@ std::optional<DocumentRecomputeSnapshot> DocumentExecutionLane::recomputeStatus(
     {
         std::lock_guard lock(_mutex);
         if (activeRecomputeMatchesLocked(id)) {
-            auto snapshot = recomputeSnapshotFromObservation(*_active->snapshot.recompute);
-            // The coordinator can finish before the lane has finalized presentation
-            // and released the active command. Publish terminal status only after both.
-            if (snapshot.terminal()) {
-                const bool cancelling = snapshot.state == DocumentRecomputeState::Cancelled
-                    || _active->snapshot.state == DocumentCommandState::Cancelling;
-                snapshot.state = cancelling ? DocumentRecomputeState::Cancelling
-                                            : DocumentRecomputeState::Running;
-            }
-            return snapshot;
+            // Direct coordinator handles expose computation status. The
+            // command-bound facade includes presentation and lane retirement.
+            return recomputeSnapshotFromObservation(*_active->snapshot.recompute);
         }
         for (const auto& [commandId, snapshot] : _terminalSnapshots) {
             static_cast<void>(commandId);
