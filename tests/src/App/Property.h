@@ -26,10 +26,41 @@
 #include <gtest/gtest.h>
 
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/PropertyStandard.h>
 #include <App/VarSet.h>
 
 #include <src/App/InitApplication.h>
+
+inline void settleDocumentExecutionLane(App::Document& document)
+{
+    auto* lane = document.executionLane();
+    if (!lane) {
+        return;
+    }
+    try {
+        lane->dispatchToOwner([] {});
+    }
+    catch (const App::DocumentWouldBlock&) {
+        // A closing lane is retried by closeDocumentAfterSettling().
+    }
+}
+
+inline bool closeDocumentAfterSettling(App::Document* document)
+{
+    if (!document) {
+        return true;
+    }
+    const std::string name = document->getName();
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        settleDocumentExecutionLane(*document);
+        if (App::GetApplication().closeDocument(name.c_str())) {
+            return true;
+        }
+    }
+    return false;
+}
 
 class RenameProperty: public ::testing::Test
 {
@@ -57,7 +88,7 @@ protected:
 
     static void TearDownTestSuite()
     {
-        App::GetApplication().closeDocument(doc->getName());
+        EXPECT_TRUE(closeDocumentAfterSettling(doc)) << "RenameProperty doc close refused";
     }
 
     const long value = 123;
@@ -98,8 +129,8 @@ protected:
             doc1->removeObject(obj->getNameInDocument());
         }
         doc2->removeObject(varSetDoc2->getNameInDocument());
-        App::GetApplication().closeDocument(doc1->getName());
-        App::GetApplication().closeDocument(doc2->getName());
+        EXPECT_TRUE(closeDocumentAfterSettling(doc1)) << "MoveProperty doc1 close refused";
+        EXPECT_TRUE(closeDocumentAfterSettling(doc2)) << "MoveProperty doc2 close refused";
     }
 
     void assertMovedProperty(App::Property* property, App::DocumentObject* target);
