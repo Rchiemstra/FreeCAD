@@ -81,7 +81,7 @@ private:
  * active. Otherwise \p retry is queued and run once those blockers clear.
  * The retry must only repost work; it must not touch a document inline.
  */
-class AppExport CollaborationExternalTouchLease final
+class AppExport CollaborationExternalTouchLease
 {
 public:
     explicit CollaborationExternalTouchLease(std::function<void()> retry = {});

@@ -79,6 +79,11 @@ namespace Internal
 {
 class SpreadsheetDerivedCacheOperation;
 struct CollaborationServiceLifetimeGate;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+// Deterministic failure injection for deferred external recompute tests.
+inline std::atomic<int> failNextDeferredExternalEnqueue {0};
+inline std::atomic<bool> failNextDeferredExternalExecute {false};
+#endif
 }
 using HasherMap = boost::bimap<StringHasherRef, int>;
 class Document;
