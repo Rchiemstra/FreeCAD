@@ -20,15 +20,53 @@
 #include <QTimer>
 
 #include <App/Application.h>
+#include <App/CollaborationRegistry.h>
 #include <App/Document.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentObserver.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
 #include <Gui/Command.h>
 #include <Gui/Document.h>
+#include <Gui/DocumentSetSnapshot.h>
 #include <Gui/MainWindow.h>
 #include <Gui/MDIView.h>
 #include <src/App/InitApplication.h>
+
+namespace App::Internal
+{
+
+class CollaborationRegistryTestAccess
+{
+public:
+    static std::optional<App::DocumentIdentity> detachIdentity(
+        App::CollaborationRegistry& registry,
+        const App::Document& document
+    )
+    {
+        std::lock_guard lock(registry._mutex);
+        const auto found = registry._byDocument.find(&document);
+        if (found == registry._byDocument.end()) {
+            return std::nullopt;
+        }
+        const auto identity = found->second;
+        registry._byDocument.erase(found);
+        return identity;
+    }
+
+    static void restoreIdentity(
+        App::CollaborationRegistry& registry,
+        const App::Document& document,
+        const App::DocumentIdentity& identity
+    )
+    {
+        std::lock_guard lock(registry._mutex);
+        registry._byDocument.emplace(&document, identity);
+        registry._byInstance[identity.instanceId] = identity;
+    }
+};
+
+}  // namespace App::Internal
 
 namespace
 {
@@ -148,7 +186,7 @@ protected:
         }
     }
 
-    App::Document* createDocument(const char* prefix)
+    App::Document* createDocument(const char* prefix, bool withView = true)
     {
         const auto name = App::GetApplication().getUniqueDocumentName(prefix);
         names.push_back(name);
@@ -159,7 +197,7 @@ protected:
         if (doc) {
             auto* gui = Gui::Application::Instance->getDocument(doc);
             EXPECT_NE(gui, nullptr);
-            if (gui) {
+            if (gui && withView) {
                 // Use a real document window without requiring an OpenGL context.
                 auto* view = new Gui::MDIView(gui, nullptr);
                 window->addWindow(view);
@@ -222,7 +260,11 @@ protected:
         ASSERT_FALSE(Gui::Application::Instance->getDocument(doc)->isModified());
     }
 
-    void failedSynchronousSave(bool editDuringSave, bool editDuringDecision)
+    void failedSynchronousSave(
+        bool editDuringSave,
+        bool editDuringDecision,
+        bool cancelAtDecision = false
+    )
     {
         auto* doc = createSynchronousDocument("CloseAllFailedSave");
         ASSERT_NE(doc, nullptr);
@@ -260,7 +302,7 @@ protected:
                         doc->getObject("UnsavedFeature")
                             ->Label.setValue("edit during failed-save decision");
                     }
-                    discard->click();
+                    (cancelAtDecision ? box->button(QMessageBox::Cancel) : discard)->click();
                 }
                 else {
                     ADD_FAILURE() << "Unexpected save error dialog";
@@ -272,7 +314,11 @@ protected:
         EXPECT_EQ(prompt.prompts, 1);
         EXPECT_EQ(saveErrors, 1);
         EXPECT_EQ(failedSaveDecisions, 1);
-        if (editDuringSave || editDuringDecision) {
+        if (cancelAtDecision) {
+            EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), doc);
+            expectModified(name);
+        }
+        else if (editDuringSave || editDuringDecision) {
             expectModified(name);
         }
         else {
@@ -500,6 +546,81 @@ private:
     std::function<void()> callback;
 };
 
+class PassiveCloseDecision: public Gui::BaseView
+{
+public:
+    explicit PassiveCloseDecision(std::function<bool()> callback)
+        : Gui::BaseView(nullptr)
+        , callback(std::move(callback))
+    {}
+
+    bool onMsg(const char*) override
+    {
+        return false;
+    }
+
+    bool onHasMsg(const char*) const override
+    {
+        return false;
+    }
+
+    bool canClose() override
+    {
+        return callback ? callback() : true;
+    }
+
+private:
+    std::function<bool()> callback;
+};
+
+TEST_F(CloseAllDocumentsTest, quitRejectsPassiveViewDetachedBeforeItsTurn)
+{
+    PassiveCloseCallback* secondPtr = nullptr;
+    PassiveCloseCallback first([&] {
+        Gui::Application::Instance->detachView(secondPtr);
+    });
+    PassiveCloseCallback second([] {});
+    secondPtr = &second;
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_FALSE(event.isAccepted());
+}
+
+TEST_F(CloseAllDocumentsTest, quitRejectsPassiveViewThatCancelsClose)
+{
+    bool callbackRan = false;
+    PassiveCloseDecision cancelling([&] {
+        callbackRan = true;
+        return false;
+    });
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_TRUE(callbackRan);
+    EXPECT_FALSE(event.isAccepted());
+}
+
+TEST_F(CloseAllDocumentsTest, quitRejectsEditByPassiveViewCanClose)
+{
+    auto* doc = createDocument("CloseAllPassiveEdit");
+    ASSERT_NE(doc, nullptr);
+    Gui::Application::Instance->getDocument(doc)->setModified(false);
+    ASSERT_FALSE(Gui::Application::Instance->getDocument(doc)->isModified());
+    PassiveCloseDecision editing([&] {
+        modifyDocument(doc);
+        return true;
+    });
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_FALSE(event.isAccepted());
+    expectModified(doc->getName());
+}
+
 TEST_F(CloseAllDocumentsTest, quitRejectsDocumentCreatedByPassiveView)
 {
     auto* original = createDocument("CloseAllOriginal");
@@ -521,6 +642,46 @@ TEST_F(CloseAllDocumentsTest, quitRejectsDocumentCreatedByPassiveView)
     ASSERT_EQ(names.size(), 2u);
     EXPECT_NE(App::GetApplication().getDocument(names.front().c_str()), nullptr);
     expectModified(names.back());
+}
+
+TEST_F(CloseAllDocumentsTest, quitAcceptsStablePassiveViewSet)
+{
+    bool callbackRan = false;
+    PassiveCloseCallback stable([&] { callbackRan = true; });
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_TRUE(callbackRan);
+    EXPECT_TRUE(event.isAccepted());
+}
+
+TEST_F(CloseAllDocumentsTest, abortsWhenDocumentIsNotClosable)
+{
+    auto* doc = createDocument("CloseAllNotClosable");
+    ASSERT_NE(doc, nullptr);
+    doc->setClosable(false);
+    int warnings = 0;
+    SavePromptHandler prompt(
+        [](QMessageBox*) { ADD_FAILURE() << "Unexpected save prompt"; },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Expected the not-closable warning";
+                dialog->reject();
+                return;
+            }
+            ++warnings;
+            box->accept();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 0);
+    EXPECT_EQ(warnings, 1);
+    EXPECT_NE(App::GetApplication().getDocument(doc->getName()), nullptr);
+    doc->setClosable(true);
 }
 
 TEST_F(CloseAllDocumentsTest, closesStableDocumentSetAfterDiscard)
@@ -708,6 +869,66 @@ TEST_F(CloseAllDocumentsTest, closesAfterCleanSynchronousSaveAs)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, abortsForDocumentCreatedDuringSynchronousSaveAsDialog)
+{
+    auto* doc = createSynchronousDocument("CloseAllSaveAsCreated");
+    ASSERT_NE(doc, nullptr);
+    const auto path = directory.filePath("created-during-save-as.FCStd");
+    int saveAsDecisions = 0;
+    SavePromptHandler prompt(
+        [](QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            ++saveAsDecisions;
+            modifyDocument(createDocument("CloseAllDuringSaveAs", false));
+            file->selectFile(path);
+            dialog->accept();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(saveAsDecisions, 1);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    EXPECT_NE(App::GetApplication().getDocument(doc->getName()), nullptr);
+    expectModified(names.back());
+}
+
+TEST_F(CloseAllDocumentsTest, abortsForDocumentCreatedDuringSynchronousSaveWrite)
+{
+    auto* doc = createSynchronousDocument("CloseAllSyncWriteCreated");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    saveBaseline(doc);
+    doc->getObject("UnsavedFeature")->Label.setValue("edit saved by close");
+    int saved = 0;
+    fastsignals::scoped_connection observer = doc->signalFinishSave.connect([&](const App::Document&,
+                                                                                const std::string&) {
+        ++saved;
+        modifyDocument(createDocument("CloseAllDuringSaveWrite", false));
+    });
+    SavePromptHandler prompt([](QMessageBox* box) { box->button(QMessageBox::Save)->click(); });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(saved, 1);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    EXPECT_NE(App::GetApplication().getDocument(name.c_str()), nullptr);
+    expectModified(names.back());
+}
+
+TEST_F(CloseAllDocumentsTest, cancelFailedSaveDecisionKeepsDocument)
+{
+    failedSynchronousSave(false, false, true);
+}
+
 TEST_F(CloseAllDocumentsTest, permitsDiscardAfterFailureOverlayWithoutContentEdit)
 {
     failedSynchronousSave(false, false);
@@ -721,6 +942,163 @@ TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringSynchronousSaveFailure)
 TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringFailedSaveDecision)
 {
     failedSynchronousSave(false, true);
+}
+
+class ClosingDocumentSnapshotObserver: public App::DocumentObserver
+{
+public:
+    ClosingDocumentSnapshotObserver(
+        const App::Document* target,
+        const Gui::DocumentSetSnapshot* liveSnapshot
+    )
+        : target(target)
+        , liveSnapshot(liveSnapshot)
+    {}
+
+    bool entered {false};
+    bool liveSnapshotMatches {true};
+    bool incompleteSnapshotMatches {true};
+
+private:
+    void slotDeletedDocument(const App::Document& document) override
+    {
+        if (&document != target) {
+            return;
+        }
+        entered = true;
+        liveSnapshotMatches = liveSnapshot->matches();
+        Gui::DocumentSetSnapshot incomplete;
+        incompleteSnapshotMatches = incomplete.matches();
+    }
+
+    const App::Document* target;
+    const Gui::DocumentSetSnapshot* liveSnapshot;
+};
+
+class ClosingCloseAllObserver: public App::DocumentObserver
+{
+public:
+    explicit ClosingCloseAllObserver(const App::Document* target)
+        : target(target)
+    {}
+
+    bool entered {false};
+    bool closeResult {true};
+
+private:
+    void slotDeletedDocument(const App::Document& document) override
+    {
+        if (&document != target) {
+            return;
+        }
+        entered = true;
+        closeResult = Gui::MainWindow::getInstance()->closeAllDocuments(true);
+    }
+
+    const App::Document* target;
+};
+
+TEST_F(CloseAllDocumentsTest, closeAllRejectsDocumentSetWhileDocumentIsClosing)
+{
+    auto* doc = createDocument("CloseAllClosing");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    ClosingCloseAllObserver observer(doc);
+
+    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+
+    EXPECT_TRUE(observer.entered);
+    EXPECT_FALSE(observer.closeResult);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, documentSetSnapshotRejectsClosingAndIncompleteSets)
+{
+    auto* doc = createDocument("CloseAllSnapshotClosing");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    Gui::DocumentSetSnapshot liveSnapshot;
+    ASSERT_TRUE(liveSnapshot.matches());
+
+    ClosingDocumentSnapshotObserver observer(doc, &liveSnapshot);
+    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+
+    EXPECT_TRUE(observer.entered);
+    EXPECT_FALSE(observer.liveSnapshotMatches);
+    EXPECT_FALSE(observer.incompleteSnapshotMatches);
+    EXPECT_FALSE(liveSnapshot.matches());
+}
+
+TEST_F(CloseAllDocumentsTest, documentSetSnapshotRejectsDocumentWithoutIdentity)
+{
+    auto* doc = createSynchronousDocument("CloseAllSnapshotNoIdentity");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    auto& registry =
+        const_cast<App::CollaborationRegistry&>(App::GetApplication().collaborationRegistry());
+    Gui::DocumentSetSnapshot liveSnapshot;
+    ASSERT_TRUE(liveSnapshot.matches());
+
+    const auto identity =
+        App::Internal::CollaborationRegistryTestAccess::detachIdentity(registry, *doc);
+    ASSERT_TRUE(identity.has_value());
+    EXPECT_FALSE(liveSnapshot.matches());
+
+    Gui::DocumentSetSnapshot incomplete;
+    EXPECT_FALSE(incomplete.matches());
+
+    App::Internal::CollaborationRegistryTestAccess::restoreIdentity(registry, *doc, *identity);
+    EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+}
+
+TEST_F(CloseAllDocumentsTest, documentSetSnapshotTracksUnapprovedSignalChanges)
+{
+    auto* doc = createSynchronousDocument("CloseAllSnapshotSignals");
+    ASSERT_NE(doc, nullptr);
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+
+    snapshot.beginSynchronousSave(doc);
+    doc->signalFileChangeStateChanged()(*doc);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    doc->getObject("UnsavedFeature")->Label.setValue("changed after save");
+    EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+    snapshot.acceptChanges(doc);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    const std::string originalFile = doc->FileName.getStrValue();
+    doc->FileName.setValue("/tmp/close-all-snapshot-renamed.FCStd");
+    EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+    doc->FileName.setValue(originalFile);
+    snapshot.acceptChanges(doc);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    snapshot.endSynchronousSave(doc);
+    doc->signalFileChangeStateChanged()(*doc);
+    EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+}
+
+TEST_F(CloseAllDocumentsTest, documentSetSnapshotHelpersIgnoreUnknownDocuments)
+{
+    auto* doc = createDocument("CloseAllSnapshotKnown");
+    ASSERT_NE(doc, nullptr);
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+
+    snapshot.beginSynchronousSave(doc);
+    snapshot.endSynchronousSave(doc);
+    snapshot.acceptChanges(doc);
+    snapshot.beginSynchronousSave(nullptr);
+    snapshot.endSynchronousSave(nullptr);
+    snapshot.acceptChanges(nullptr);
+
+    auto* unknown = createDocument("CloseAllSnapshotUnknown");
+    ASSERT_NE(unknown, nullptr);
+    snapshot.beginSynchronousSave(unknown);
+    snapshot.endSynchronousSave(unknown);
+    snapshot.acceptChanges(unknown);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
 }
 
 class CloseAllDocumentsFixtureProbe: public CloseAllDocumentsTest
