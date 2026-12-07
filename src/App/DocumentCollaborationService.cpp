@@ -400,6 +400,12 @@ DocumentCollaborationService::~DocumentCollaborationService()
             static_cast<void>(GetApplication().preparedEditExecutor().abandon(executionId));
         }
     }
+
+    // The gate is registered by the constructor, so its lifetime must end with
+    // the service, not only when Application::closeDocument() runs. Documents
+    // destroyed directly (tests, construction failure cleanup) would otherwise
+    // leave a stale entry keyed by a pointer that a new service can reuse.
+    GetApplication().unregisterCollaborationServiceLifetime(this);
 }
 
 Document& DocumentCollaborationService::document() const noexcept
