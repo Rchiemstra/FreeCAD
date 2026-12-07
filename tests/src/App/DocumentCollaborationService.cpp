@@ -20,10 +20,13 @@
 #include "App/MutationClassification.h"
 #include "App/PropertyLinks.h"
 #include "App/PropertyUnits.h"
+#include "App/RecoveryAdmission.h"
 #include "App/RecomputeHandle.h"
 #include "App/private/CollaborativeOperationRegistryInternal.h"
+#include "App/private/DocumentP.h"
 #include "App/private/MainThreadSignalTestHooks.h"
 #include "App/private/PreparedLabelReferenceUpdates.h"
+#include "App/private/RecomputeBacklinkTarget.h"
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
@@ -31,6 +34,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
@@ -39,6 +43,7 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -249,9 +254,145 @@ public:
         });
     }
 
+    static void settleWithoutBarrier(Document& document, DocumentObject& object)
+    {
+        onOwner(document, [&] { document.settleRecomputedFeature(object); });
+    }
+
+    static void setLifecycleMutationBlockDepth(Document& document, unsigned int depth)
+    {
+        document.d->collaborationLifecycleMutationBlockDepth.store(
+            depth, std::memory_order_release);
+    }
+
     static bool commitCoordinatorTransaction(Document& document)
     {
         return document.commitCollaborationCommitTransaction(true);
+    }
+
+    static void poisonDeferredExternalRecomputeSource(
+        const CollaborationDeferredExternalRecompute& record)
+    {
+        Document::poisonDeferredExternalRecomputeSource(record);
+    }
+
+    static void executeDeferredExternalRecompute(
+        const CollaborationDeferredExternalRecompute& record)
+    {
+        Document::executeDeferredExternalRecompute(record);
+    }
+
+    static void enqueueDeferredExternalRecompute(
+        Document& document,
+        const CollaborationDeferredExternalRecompute& record)
+    {
+        document.enqueueDeferredExternalRecompute(record);
+    }
+
+    static std::weak_ptr<Internal::RecomputeBacklinkTarget> backlinkTarget(
+        DocumentObject& object)
+    {
+        return object._recomputeBacklinkTarget;
+    }
+
+    static void markPropertyTouched(DocumentObject& object, const char* property)
+    {
+        object.setTouched(property);
+    }
+
+    static void addRecomputeBacklink(
+        DocumentObject& object,
+        std::weak_ptr<Internal::RecomputeBacklinkTarget> token)
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        object._recomputeBacklinks.push_back(std::move(token));
+    }
+
+    static std::size_t recomputeBacklinkCount(DocumentObject& object)
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        return object._recomputeBacklinks.size();
+    }
+
+    static void truncateRecomputeBacklinks(DocumentObject& object, std::size_t count)
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        object._recomputeBacklinks.resize(count);
+    }
+
+    static void addPropertyBacklinkWithoutToken(DocumentObject& object)
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        object._inListProp.emplace_back(&object, "Float", &object, "Float");
+    }
+
+    static void addPropertyBacklink(
+        DocumentObject& object,
+        std::weak_ptr<Internal::RecomputeBacklinkTarget> token,
+        std::string fromProp,
+        std::string toProp)
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        object._inListProp.emplace_back(&object, std::move(fromProp), &object, std::move(toProp));
+        object._recomputePropertyBacklinks.push_back(std::move(token));
+    }
+
+    static std::pair<std::size_t, std::size_t> propertyBacklinkCounts(DocumentObject& object)
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        return {object._inListProp.size(), object._recomputePropertyBacklinks.size()};
+    }
+
+    static void removeBackLink(DocumentObject& object, DocumentObject* other)
+    {
+        object._removeBackLink(other);
+    }
+
+    static void addBackLink(DocumentObject& object, DocumentObject* other)
+    {
+        object._addBackLink(other);
+    }
+
+    static void addBackLinkProp(
+        DocumentObject& object,
+        const char* property,
+        DocumentObject* other,
+        const char* myProperty)
+    {
+        object._addBackLinkProp(property, other, myProperty);
+    }
+
+    static void removeBackLinkProp(
+        DocumentObject& object,
+        const char* property,
+        DocumentObject* other,
+        const char* myProperty)
+    {
+        object._removeBackLinkProp(property, other, myProperty);
+    }
+
+    static void destroyDocument(Document& document)
+    {
+        delete &document;
+    }
+
+    static Document* createDocument(const char* name, const char* label)
+    {
+        return new Document(name, label);
+    }
+
+    static void truncatePropertyBacklinks(
+        DocumentObject& object,
+        std::size_t listSize,
+        std::size_t tokenSize)
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        if (object._inListProp.size() > listSize) {
+            object._inListProp.erase(
+                object._inListProp.begin() + static_cast<std::ptrdiff_t>(listSize),
+                object._inListProp.end());
+        }
+        object._recomputePropertyBacklinks.resize(tokenSize);
     }
 
     static CollaborationRollbackResult failedStabilization(
@@ -5721,6 +5862,36 @@ TEST_F(LabelGroupRegressionTest, nativeErrorSnapshotsSurviveGroupedRollbackAndRe
 namespace
 {
 
+std::shared_ptr<Internal::CollaborationServiceLifetimeGate> documentLifetimeGate(Document& document)
+{
+    return Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        document.collaborationService());
+}
+
+CollaborationRegistry& mutableCollaborationRegistry()
+{
+    return const_cast<CollaborationRegistry&>(GetApplication().collaborationRegistry());
+}
+
+CollaborationDeferredExternalRecompute deferredExternalRecord(
+    Document& target,
+    Document& source,
+    DocumentObject& object,
+    std::weak_ptr<Internal::RecomputeBacklinkTarget> token = {})
+{
+    CollaborationDeferredExternalRecompute record;
+    record.document = target.collaborationIdentity();
+    record.lifetimeGate = documentLifetimeGate(target);
+    record.object = std::move(token);
+    record.objectId = object.getID();
+    if (const auto locked = record.object.lock()) {
+        record.attachmentId = locked->attachmentId;
+    }
+    record.sourceDocument = source.collaborationIdentity();
+    record.sourceLifetimeGate = documentLifetimeGate(source);
+    return record;
+}
+
 class DeferredExternalRecomputeTest: public ::testing::Test
 {
 protected:
@@ -6105,6 +6276,856 @@ TEST_F(DeferredExternalRecomputeTest, irrevocableCloseDropsQueuedExternalRecompu
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }
 
+TEST_F(DeferredExternalRecomputeTest, poisonWithoutSourceIdentityIsIgnored)
+{
+    CollaborationDeferredExternalRecompute record;
+    Internal::DocumentStructuralCompatibilityTestAccess::poisonDeferredExternalRecomputeSource(
+        record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, poisonWithoutSourceLaneIsIgnored)
+{
+    CollaborationDeferredExternalRecompute record;
+    record.sourceDocument.instanceId = 0x7ffffff0;
+    record.sourceLifetimeGate = documentLifetimeGate(*_source);
+    Internal::DocumentStructuralCompatibilityTestAccess::poisonDeferredExternalRecomputeSource(
+        record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, poisonWithExpiredSourceLifetimeIsIgnored)
+{
+    CollaborationDeferredExternalRecompute record;
+    record.sourceDocument = _source->collaborationIdentity();
+    Internal::DocumentStructuralCompatibilityTestAccess::poisonDeferredExternalRecomputeSource(
+        record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, poisonWithStaleSourceIdentityIsIgnored)
+{
+    CollaborationDeferredExternalRecompute record;
+    record.sourceDocument = _source->collaborationIdentity();
+    ++record.sourceDocument.lifecycleEpoch;
+    record.sourceLifetimeGate = documentLifetimeGate(*_source);
+    Internal::DocumentStructuralCompatibilityTestAccess::poisonDeferredExternalRecomputeSource(
+        record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, poisonDuringSourceLaneShutdownIsIgnored)
+{
+    const auto name = GetApplication().getUniqueDocumentName("ExtRecomputeClosing");
+    Document* closing = GetApplication().newDocument(name.c_str(), "Closing");
+    ASSERT_NE(closing, nullptr);
+    struct CloseGuard
+    {
+        std::string name;
+        ~CloseGuard()
+        {
+            if (GetApplication().getDocument(name.c_str())) {
+                static_cast<void>(GetApplication().closeDocument(name.c_str()));
+            }
+        }
+    } closeGuard {name};
+
+    CollaborationDeferredExternalRecompute record;
+    record.sourceDocument = closing->collaborationIdentity();
+    record.sourceLifetimeGate = documentLifetimeGate(*closing);
+    closing->executionLane()->requestShutdown("deferred external poison test");
+    Internal::DocumentStructuralCompatibilityTestAccess::poisonDeferredExternalRecomputeSource(
+        record);
+    EXPECT_FALSE(closing->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordOutsideTargetOwnerIsIgnored)
+{
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(record);
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithMissingObjectIsIgnored)
+{
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    record.objectId += 1000000;
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithExpiredBacklinkIsIgnored)
+{
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithReplacedBacklinkIsIgnored)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    record.object = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithWrongAttachmentIsIgnored)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    ++record.attachmentId;
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithWrongBacklinkObjectIsIgnored)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    const auto saved = token->objectId;
+    token->objectId = saved + 1;
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    token->objectId = saved;
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithWrongBacklinkDocumentIsIgnored)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    const auto saved = token->documentInstanceId;
+    ++token->documentInstanceId;
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    token->documentInstanceId = saved;
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithStaleTargetIdentityIsIgnored)
+{
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    ++record.document.lifecycleEpoch;
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleSkipsBacklinksWithoutLiveTargets)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    const auto backlinkCount =
+        Internal::DocumentStructuralCompatibilityTestAccess::recomputeBacklinkCount(*_sourceObject);
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
+        *_sourceObject, {});
+    auto unbound = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
+        *_sourceObject, unbound);
+    auto unreachable = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    unreachable->documentInstanceId = 0x7ffffff1;
+    unreachable->lifetimeGate = documentLifetimeGate(*_source);
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
+        *_sourceObject, unreachable);
+    auto missingDependent = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    missingDependent->documentInstanceId = _source->collaborationIdentity().instanceId;
+    missingDependent->objectId = 0x7ffffff2;
+    missingDependent->lifetimeGate = documentLifetimeGate(*_source);
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
+        *_sourceObject, missingDependent);
+    settleSource([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    Internal::DocumentStructuralCompatibilityTestAccess::truncateRecomputeBacklinks(
+        *_sourceObject, backlinkCount);
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleMergesRepeatedForeignBacklinks)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    const auto backlinkCount =
+        Internal::DocumentStructuralCompatibilityTestAccess::recomputeBacklinkCount(*_sourceObject);
+    auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    token->documentInstanceId = _driven->collaborationIdentity().instanceId;
+    token->lifetimeGate = documentLifetimeGate(*_driven);
+    token->objectId = _drivenObject->getID();
+    token->attachmentId = 0x1234;
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
+        *_sourceObject, token);
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
+        *_sourceObject, token);
+    settleSource([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+    Internal::DocumentStructuralCompatibilityTestAccess::truncateRecomputeBacklinks(
+        *_sourceObject, backlinkCount);
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleBreaksOnUnpairedPropertyBacklink)
+{
+    ScopedRecomputeMode mode;
+    mode.set(true);
+    const auto counts =
+        Internal::DocumentStructuralCompatibilityTestAccess::propertyBacklinkCounts(*_sourceObject);
+    Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklinkWithoutToken(
+        *_sourceObject);
+    settleSource([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    Internal::DocumentStructuralCompatibilityTestAccess::truncatePropertyBacklinks(
+        *_sourceObject, counts.first, counts.second);
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleFineGrainedEmptyTargetPropertyCapturesBacklink)
+{
+    ScopedRecomputeMode mode;
+    mode.set(true);
+    auto* local = _source->addObject<FeatureTest>("EmptyEdgeDependent");
+    ASSERT_NE(local, nullptr);
+    const auto counts =
+        Internal::DocumentStructuralCompatibilityTestAccess::propertyBacklinkCounts(*_sourceObject);
+    auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    token->documentInstanceId = _source->collaborationIdentity().instanceId;
+    token->objectId = local->getID();
+    token->lifetimeGate = documentLifetimeGate(*_source);
+    Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
+        *_sourceObject, token, "Float", "");
+    settleSource([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_TRUE(local->isTouched());
+    Internal::DocumentStructuralCompatibilityTestAccess::truncatePropertyBacklinks(
+        *_sourceObject, counts.first, counts.second);
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleOutsideBarrierEnqueuesImmediateBacklinks)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    int touches = 0;
+    fastsignals::scoped_connection connection =
+        _driven->signalTouchedObject.connect([&](const DocumentObject& object) {
+            if (&object == _drivenObject) {
+                ++touches;
+            }
+        });
+    Internal::DocumentStructuralCompatibilityTestAccess::settleWithoutBarrier(
+        *_source, *_sourceObject);
+    EXPECT_EQ(touches, 1);
+    EXPECT_TRUE(_drivenObject->isTouched());
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleCoarseGrainedMarksLocalDependent)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    auto* local = _source->addObject<FeatureTest>("LocalCoarseDependent");
+    ASSERT_NE(local, nullptr);
+    local->Source1.setValue(_sourceObject);
+    local->purgeTouched();
+    settleSource([] {});
+    EXPECT_TRUE(local->isTouched());
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleFineGrainedMergesRepeatedPropertyBacklinks)
+{
+    ScopedRecomputeMode mode;
+    mode.set(true);
+    const auto counts =
+        Internal::DocumentStructuralCompatibilityTestAccess::propertyBacklinkCounts(*_sourceObject);
+    auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    token->documentInstanceId = _driven->collaborationIdentity().instanceId;
+    token->objectId = _drivenObject->getID();
+    token->attachmentId = 0x1234;
+    token->lifetimeGate = documentLifetimeGate(*_driven);
+    Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
+        *_sourceObject, token, "A", "");
+    Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
+        *_sourceObject, token, "B", "");
+    Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
+        *_sourceObject, token, "A", "");
+    settleSource([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    Internal::DocumentStructuralCompatibilityTestAccess::truncatePropertyBacklinks(
+        *_sourceObject, counts.first, counts.second);
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleRawDocumentWithoutLaneOrIdentitySkipsBacklink)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    auto raw = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
+            "RawSettleDocument", "Raw"),
+        [](Document* document) {
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
+        });
+    auto* object = raw->addObject<FeatureTest>("RawSettleObject");
+    ASSERT_NE(object, nullptr);
+    auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    token->documentInstanceId = 0x123456;
+    token->lifetimeGate = documentLifetimeGate(*raw);
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(*object, token);
+    Internal::DocumentStructuralCompatibilityTestAccess::settleWithoutBarrier(*raw, *object);
+    EXPECT_FALSE(raw->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleSkipsBacklinkToClosingDocumentIdentity)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    auto raw = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
+            "RawClosingDocument", "RawClosing"),
+        [](Document* document) {
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
+        });
+    auto* object = raw->addObject<FeatureTest>("RawClosingObject");
+    ASSERT_NE(object, nullptr);
+    const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
+    ASSERT_TRUE(mutableCollaborationRegistry().markClosing(*raw).has_value());
+    auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    token->documentInstanceId = identity.instanceId;
+    token->lifetimeGate = documentLifetimeGate(*raw);
+    Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(*object, token);
+    Internal::DocumentStructuralCompatibilityTestAccess::settleWithoutBarrier(*raw, *object);
+    EXPECT_FALSE(raw->getMutationReadiness().poisoned);
+    static_cast<void>(mutableCollaborationRegistry().closeDocument(*raw));
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueWithoutTargetLaneIsIgnored)
+{
+    auto raw = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
+            "RawEnqueueDocument", "RawEnqueue"),
+        [](Document* document) {
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
+        });
+    const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
+    CollaborationDeferredExternalRecompute record;
+    record.document = identity;
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    static_cast<void>(mutableCollaborationRegistry().closeDocument(*raw));
+}
+
+TEST_F(DeferredExternalRecomputeTest, deferredRetrySkipsRemovedTargetLane)
+{
+    const auto name = GetApplication().getUniqueDocumentName("ExtRetryRemoved");
+    Document* closing = GetApplication().newDocument(name.c_str(), "Closing");
+    ASSERT_NE(closing, nullptr);
+    auto* object = closing->addObject<FeatureTest>("RetryRemovedObject");
+    ASSERT_NE(object, nullptr);
+    struct CloseGuard
+    {
+        std::string name;
+        ~CloseGuard()
+        {
+            if (GetApplication().getDocument(name.c_str())) {
+                static_cast<void>(GetApplication().closeDocument(name.c_str()));
+            }
+        }
+    } closeGuard {name};
+
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*object).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*closing, *_source, *object, token);
+    beginAtomicPresentationMutationTarget(*_source);
+    closing->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    closing->shutdownExecutionLane();
+    endAtomicPresentationMutationTarget(*_source);
+    EXPECT_FALSE(closing->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordStableReadOverflowPoisonsBoth)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    struct DepthGuard
+    {
+        Document& document;
+        ~DepthGuard()
+        {
+            Internal::DocumentStructuralCompatibilityTestAccess::setLifecycleMutationBlockDepth(
+                document, 0);
+        }
+    } depthGuard {*_driven};
+    Internal::DocumentStructuralCompatibilityTestAccess::setLifecycleMutationBlockDepth(
+        *_driven, std::numeric_limits<unsigned int>::max());
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_driven->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithoutLifetimeGateIsIgnored)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    record.lifetimeGate = {};
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(DeferredExternalRecomputeTest, enqueueFailurePoisonsSource)
+{
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    Internal::failNextDeferredExternalEnqueue.store(1);
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueUnknownFailurePoisonsSource)
+{
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    Internal::failNextDeferredExternalEnqueue.store(2);
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, executeFailureAfterPinPoisonsBoth)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    Internal::failNextDeferredExternalExecute.store(true);
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_driven->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+#endif
+
+TEST_F(DeferredExternalRecomputeTest, throwingTouchOnRawTargetWithClosingIdentitySkipsTargetPoison)
+{
+    auto raw = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
+            "RawSignalDocument", "RawSignal"),
+        [](Document* document) {
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
+        });
+    const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
+    raw->startExecutionLane({identity.instanceId, identity.lifecycleEpoch});
+    auto* object = raw->addObject<FeatureTest>("RawSignalObject");
+    ASSERT_NE(object, nullptr);
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*object).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*raw, *_source, *object, token);
+    fastsignals::scoped_connection connection =
+        raw->signalTouchedObject.connect([&](const DocumentObject& touched) {
+            if (&touched != object) {
+                return;
+            }
+            static_cast<void>(mutableCollaborationRegistry().markClosing(*raw));
+            throw Base::RuntimeError("raw target touch observer failed");
+        });
+    raw->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_FALSE(raw->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+    static_cast<void>(mutableCollaborationRegistry().closeDocument(*raw));
+}
+
+TEST_F(DeferredExternalRecomputeTest, mutationTargetRefusedWhileRecoveryQueued)
+{
+    std::optional<RecoveryAdmission> recovery(std::in_place);
+    EXPECT_THROW(
+        beginAtomicPresentationMutationTarget(*_source), Base::RuntimeError);
+    recovery.reset();
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueForDestroyedOwnerIsIgnored)
+{
+    const auto name = GetApplication().getUniqueDocumentName("ExtDestroyedOwner");
+    Document* closing = GetApplication().newDocument(name.c_str(), "Closing");
+    ASSERT_NE(closing, nullptr);
+    auto* object = closing->addObject<FeatureTest>("DestroyedOwnerObject");
+    ASSERT_NE(object, nullptr);
+    struct CloseGuard
+    {
+        std::string name;
+        ~CloseGuard()
+        {
+            if (GetApplication().getDocument(name.c_str())) {
+                static_cast<void>(GetApplication().closeDocument(name.c_str()));
+            }
+        }
+    } closeGuard {name};
+
+    auto record = deferredExternalRecord(*closing, *_source, *object);
+    closing->executionLane()->markOwnerDocumentDestroyed();
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    closing->shutdownExecutionLane();
+    EXPECT_FALSE(closing->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueAfterIrrevocableCloseIsIgnored)
+{
+    const auto name = GetApplication().getUniqueDocumentName("ExtIrrevocableClose");
+    Document* closing = GetApplication().newDocument(name.c_str(), "Closing");
+    ASSERT_NE(closing, nullptr);
+    auto* object = closing->addObject<FeatureTest>("IrrevocableCloseObject");
+    ASSERT_NE(object, nullptr);
+    struct CloseGuard
+    {
+        std::string name;
+        ~CloseGuard()
+        {
+            if (GetApplication().getDocument(name.c_str())) {
+                static_cast<void>(GetApplication().closeDocument(name.c_str()));
+            }
+        }
+    } closeGuard {name};
+
+    auto record = deferredExternalRecord(*closing, *_source, *object);
+    closing->executionLane()->commitApplicationClose();
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    CollaborationDeferredExternalRecompute poisonRecord;
+    poisonRecord.sourceDocument = closing->collaborationIdentity();
+    poisonRecord.sourceLifetimeGate = documentLifetimeGate(*closing);
+    Internal::DocumentStructuralCompatibilityTestAccess::poisonDeferredExternalRecomputeSource(
+        poisonRecord);
+    closing->shutdownExecutionLane();
+    EXPECT_FALSE(closing->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, ownerThreadCloseAdmissionIgnoresOwnDispatch)
+{
+    std::atomic<bool> permitted {false};
+    std::atomic<bool> began {false};
+    _driven->executionLane()->dispatchToOwner([&] {
+        permitted.store(_driven->executionLane()->permitsApplicationClose());
+        began.store(_driven->executionLane()->tryBeginApplicationClose());
+        _driven->executionLane()->cancelApplicationClose();
+    });
+    EXPECT_TRUE(permitted.load());
+    EXPECT_TRUE(began.load());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleKeepsTouchQueuedDuringReversibleCloseClaim)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    ASSERT_TRUE(_driven->executionLane()->tryBeginApplicationClose());
+    settleSource([] {});
+    _driven->executionLane()->cancelApplicationClose();
+    _driven->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_drivenObject->isTouched());
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, mutationTargetRefusedWhileRefreshActive)
+{
+    LivePresentationRefreshScope refresh;
+    ASSERT_TRUE(refresh.acquired());
+    EXPECT_THROW(beginAtomicPresentationMutationTarget(*_source), Base::RuntimeError);
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleQueuesBehindBusyTargetLane)
+{
+    ScopedRecomputeMode mode;
+    mode.set(false);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto enteredFuture = entered.get_future();
+    auto releaseFuture = release.get_future();
+    auto blocker = _driven->executionLane()->postToOwner([&] {
+        entered.set_value();
+        releaseFuture.wait();
+    });
+    struct ReleaseGuard
+    {
+        std::promise<void>& release;
+        std::future<void>& blocker;
+        ~ReleaseGuard()
+        {
+            try {
+                release.set_value();
+            }
+            catch (const std::future_error&) {
+            }
+            if (blocker.valid()) {
+                static_cast<void>(blocker.wait_for(std::chrono::seconds(15)));
+            }
+        }
+    } releaseGuard {release, blocker};
+    enteredFuture.wait();
+    EXPECT_FALSE(_driven->executionLane()->permitsApplicationClose());
+    EXPECT_FALSE(_driven->executionLane()->tryBeginApplicationClose());
+    _driven->executionLane()->beginMarshalledCloseAdmission();
+    EXPECT_TRUE(_driven->executionLane()->permitsApplicationClose());
+    EXPECT_TRUE(_driven->executionLane()->tryBeginApplicationClose());
+    _driven->executionLane()->cancelApplicationClose();
+    _driven->executionLane()->endMarshalledCloseAdmission();
+    auto queued = _driven->executionLane()->postToOwner([] {});
+    settleSource([] {});
+    release.set_value();
+    blocker.wait();
+    queued.wait();
+    _driven->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_drivenObject->isTouched());
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueWithoutSourceLaneDoesNotWait)
+{
+    auto raw = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
+            "RawSourceDocument", "RawSource"),
+        [](Document* document) {
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
+        });
+    const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    record.sourceDocument = identity;
+    record.sourceLifetimeGate = documentLifetimeGate(*raw);
+    _source->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+            *_source, record);
+    });
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+    static_cast<void>(mutableCollaborationRegistry().closeDocument(*raw));
+}
+
+TEST_F(DeferredExternalRecomputeTest, backlinkRemovalToleratesUnknownObjects)
+{
+    auto* stray = _source->addObject<FeatureTest>("StrayBacklinkLink");
+    ASSERT_NE(stray, nullptr);
+    Internal::DocumentStructuralCompatibilityTestAccess::removeBackLink(*_sourceObject, stray);
+    Internal::DocumentStructuralCompatibilityTestAccess::removeBackLinkProp(
+        *_sourceObject, "Float", stray, "Float");
+    Internal::DocumentStructuralCompatibilityTestAccess::addBackLink(*_sourceObject, nullptr);
+    Internal::DocumentStructuralCompatibilityTestAccess::addBackLinkProp(
+        *_sourceObject, "Float", nullptr, "Float");
+    Internal::DocumentStructuralCompatibilityTestAccess::removeBackLink(*_sourceObject, nullptr);
+    Internal::DocumentStructuralCompatibilityTestAccess::removeBackLinkProp(
+        *_sourceObject, "Float", nullptr, "Float");
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_FALSE(stray->isTouched());
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleFineGrainedRecomputesLocalDependent)
+{
+    ScopedRecomputeMode mode;
+    mode.set(true);
+    auto* local = _source->addObject<FeatureTest>("LocalDependent");
+    ASSERT_NE(local, nullptr);
+    local->Source1.setValue(_sourceObject);
+    ASSERT_EQ(local->Source1.getValue(), _sourceObject);
+    static_cast<void>(_source->recompute());
+    local->purgeTouched();
+    _sourceObject->Float.setValue(21.0);
+    settleSource([] {});
+    EXPECT_TRUE(local->isTouched());
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, settleFineGrainedTouchedPropertyCapturesBacklink)
+{
+    ScopedRecomputeMode mode;
+    mode.set(true);
+    auto* local = _source->addObject<FeatureTest>("TouchedDependent");
+    ASSERT_NE(local, nullptr);
+    const auto counts =
+        Internal::DocumentStructuralCompatibilityTestAccess::propertyBacklinkCounts(*_sourceObject);
+    auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
+    token->documentInstanceId = _source->collaborationIdentity().instanceId;
+    token->objectId = local->getID();
+    token->lifetimeGate = documentLifetimeGate(*_source);
+    Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
+        *_sourceObject, token, "Source1", "Float");
+    Internal::DocumentStructuralCompatibilityTestAccess::markPropertyTouched(
+        *_sourceObject, "Float");
+    settleSource([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_TRUE(local->isTouched());
+    Internal::DocumentStructuralCompatibilityTestAccess::truncatePropertyBacklinks(
+        *_sourceObject, counts.first, counts.second);
+    _drivenObject->purgeTouched();
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueWithoutLiveTargetIsIgnored)
+{
+    CollaborationDeferredExternalRecompute record;
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueWithStaleTargetIdentityIsIgnored)
+{
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    ++record.document.lifecycleEpoch;
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueOnTargetOwnerRunsInline)
+{
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+            *_driven, record);
+    });
+    EXPECT_FALSE(_drivenObject->isTouched());
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, enqueueForShuttingDownLaneIsIgnored)
+{
+    const auto name = GetApplication().getUniqueDocumentName("ExtEnqueueClosing");
+    Document* closing = GetApplication().newDocument(name.c_str(), "Closing");
+    ASSERT_NE(closing, nullptr);
+    struct CloseGuard
+    {
+        std::string name;
+        ~CloseGuard()
+        {
+            if (GetApplication().getDocument(name.c_str())) {
+                static_cast<void>(GetApplication().closeDocument(name.c_str()));
+            }
+        }
+    } closeGuard {name};
+
+    auto record = deferredExternalRecord(*closing, *_source, *_sourceObject);
+    closing->executionLane()->requestShutdown("deferred external enqueue test");
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    EXPECT_FALSE(closing->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, deferredRetrySkipsShuttingDownTargetLane)
+{
+    const auto name = GetApplication().getUniqueDocumentName("ExtRetryClosing");
+    Document* closing = GetApplication().newDocument(name.c_str(), "Closing");
+    ASSERT_NE(closing, nullptr);
+    auto* object = closing->addObject<FeatureTest>("RetryClosingObject");
+    ASSERT_NE(object, nullptr);
+    struct CloseGuard
+    {
+        std::string name;
+        ~CloseGuard()
+        {
+            if (GetApplication().getDocument(name.c_str())) {
+                static_cast<void>(GetApplication().closeDocument(name.c_str()));
+            }
+        }
+    } closeGuard {name};
+
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*object).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*closing, *_source, *object, token);
+    beginAtomicPresentationMutationTarget(*_source);
+    closing->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    closing->executionLane()->requestShutdown("deferred external retry test");
+    endAtomicPresentationMutationTarget(*_source);
+    EXPECT_FALSE(closing->getMutationReadiness().poisoned);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordPinFailurePoisonsSource)
+{
+    auto token =
+        Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
+    ASSERT_NE(token, nullptr);
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
+    Internal::DocumentCollaborationServiceTestAccess::failNextLifecycleOwnerInsert(true);
+    _driven->executionLane()->dispatchToOwner([&] {
+        Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
+            record);
+    });
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+#endif
+
 namespace
 {
 
@@ -6456,5 +7477,370 @@ TEST_F(DeferredExternalRecomputeTest, provisionalGuiSealDropsTouchWhenCloseCommi
     EXPECT_FALSE(gui.timedOut());
     EXPECT_TRUE(sealedDuringHook);
     EXPECT_EQ(touches, 0);
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+namespace
+{
+
+void throwFromCloseWakeHook()
+{
+    throw std::runtime_error("close wake hook failure");
+}
+
+bool hooksReportNotMainThread()
+{
+    return false;
+}
+
+void invokeHookInline(std::function<void()>&& callback, bool)
+{
+    callback();
+}
+
+void serviceHookNoop(std::chrono::milliseconds)
+{
+}
+
+}  // namespace
+
+TEST_F(DeferredExternalRecomputeTest, guiCloseRefusedWhileForeignLifecycleAccessIsHeld)
+{
+    ScopedDeferredRecomputeGui gui;
+    std::promise<void> pinned;
+    std::promise<void> release;
+    auto releaseFuture = release.get_future();
+    std::atomic<bool> pinAcquired {false};
+    std::thread holder([&] {
+        auto pin = Internal::DocumentCollaborationServiceTestAccess::pinDocumentAccess(
+            _driven->collaborationService());
+        pinAcquired.store(static_cast<bool>(pin));
+        pinned.set_value();
+        releaseFuture.wait();
+    });
+    struct JoinGuard
+    {
+        std::promise<void>& release;
+        std::thread& thread;
+        ~JoinGuard()
+        {
+            try {
+                release.set_value();
+            }
+            catch (const std::future_error&) {
+            }
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } joinGuard {release, holder};
+
+    pinned.get_future().wait();
+    ASSERT_TRUE(pinAcquired.load());
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    DocumentExecutionLane::setBeforeApplicationCloseWakeHookForTesting(
+        &throwFromCloseWakeHook);
+#endif
+    const bool closed = GetApplication().closeDocument(_drivenName.c_str());
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    DocumentExecutionLane::setBeforeApplicationCloseWakeHookForTesting(nullptr);
+#endif
+    EXPECT_FALSE(closed);
+    EXPECT_NE(GetApplication().getDocument(_drivenName.c_str()), nullptr);
+    EXPECT_FALSE(lifetimeGateSealed(*_driven));
+}
+
+TEST_F(DeferredExternalRecomputeTest, closeWithHooksFromNonMainThreadUsesHeadlessPath)
+{
+    auto previous = App::Test::exchangeMainThreadSignalHooks(
+        {&hooksReportNotMainThread, &invokeHookInline, &serviceHookNoop});
+    struct RestoreHooks
+    {
+        App::Test::MainThreadSignalHooks previous;
+        ~RestoreHooks()
+        {
+            static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previous));
+        }
+    } restore {previous};
+    ASSERT_TRUE(GetApplication().closeDocument(_drivenName.c_str()));
+    _driven = nullptr;
+    _drivenObject = nullptr;
+}
+
+TEST(ExternalTouchAdmissionTest, foreignLeaseDefersUntilTheOwnerReleases)
+{
+    std::atomic<int> retries {0};
+    auto lease = std::make_unique<CollaborationExternalTouchLease>([&] { ++retries; });
+    ASSERT_TRUE(lease->acquired());
+    std::thread other([&] {
+        CollaborationExternalTouchLease deferred([&] { ++retries; });
+        EXPECT_FALSE(deferred.acquired());
+    });
+    other.join();
+    EXPECT_EQ(retries.load(), 0);
+    lease.reset();
+    EXPECT_EQ(retries.load(), 1);
+}
+
+TEST(ExternalTouchAdmissionTest, deferredLeaseWithoutRetryIsDropped)
+{
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    std::thread other([] {
+        CollaborationExternalTouchLease deferred;
+        EXPECT_FALSE(deferred.acquired());
+    });
+    other.join();
+    EXPECT_NO_THROW(lease.reset());
+}
+
+TEST(ExternalTouchAdmissionTest, throwingRetryDoesNotEscapeRelease)
+{
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    std::thread other([] {
+        CollaborationExternalTouchLease deferred([] {
+            throw std::runtime_error("deferred external touch retry failed");
+        });
+        EXPECT_FALSE(deferred.acquired());
+    });
+    other.join();
+    EXPECT_NO_THROW(lease.reset());
+}
+
+TEST(ExternalTouchAdmissionTest, nestedLeaseHoldsDeferredRetryUntilLastRelease)
+{
+    std::atomic<int> retries {0};
+    auto outer = std::make_unique<CollaborationExternalTouchLease>();
+    auto inner = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(outer->acquired());
+    ASSERT_TRUE(inner->acquired());
+    std::thread other([&] {
+        CollaborationExternalTouchLease deferred([&] { ++retries; });
+        EXPECT_FALSE(deferred.acquired());
+    });
+    other.join();
+    outer.reset();
+    EXPECT_EQ(retries.load(), 0);
+    inner.reset();
+    EXPECT_EQ(retries.load(), 1);
+}
+
+TEST(ExternalTouchAdmissionTest, queuedRecoveryHoldsDeferredRetryUntilRelease)
+{
+    std::atomic<int> retries {0};
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    std::optional<RecoveryAdmission> recovery(std::in_place);
+    std::thread other([&] {
+        CollaborationExternalTouchLease deferred([&] { ++retries; });
+        EXPECT_FALSE(deferred.acquired());
+    });
+    other.join();
+    lease.reset();
+    EXPECT_EQ(retries.load(), 0);
+    recovery.reset();
+    EXPECT_EQ(retries.load(), 1);
+}
+
+TEST_F(DeferredExternalRecomputeTest, mutationTargetHoldsForeignLeaseRetryUntilItEnds)
+{
+    std::atomic<int> retries {0};
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    std::thread other([&] {
+        CollaborationExternalTouchLease deferred([&] { ++retries; });
+        EXPECT_FALSE(deferred.acquired());
+    });
+    other.join();
+    beginAtomicPresentationMutationTarget(*_source);
+    lease.reset();
+    EXPECT_EQ(retries.load(), 0);
+    endAtomicPresentationMutationTarget(*_source);
+    EXPECT_EQ(retries.load(), 1);
+}
+
+TEST_F(DeferredExternalRecomputeTest, mutationTargetOnOwningThreadRunsBesideLease)
+{
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    EXPECT_NO_THROW(beginAtomicPresentationMutationTarget(*_source));
+    endAtomicPresentationMutationTarget(*_source);
+    lease.reset();
+}
+
+TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitsForForeignExternalTouch)
+{
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    std::atomic<bool> attempted {false};
+    std::atomic<bool> began {false};
+    std::thread other([&] {
+        attempted.store(true);
+        beginAtomicPresentationMutationTarget(*_source);
+        began.store(true);
+        endAtomicPresentationMutationTarget(*_source);
+    });
+    struct JoinGuard
+    {
+        std::thread& thread;
+        ~JoinGuard()
+        {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } joinGuard {other};
+    while (!attempted.load()) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(began.load());
+    lease.reset();
+    other.join();
+    EXPECT_TRUE(began.load());
+}
+
+TEST_F(DeferredExternalRecomputeTest, recoveryAndRefreshYieldToForeignExternalTouch)
+{
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    RecoveryAdmission recovery;
+    EXPECT_FALSE(recovery.tryAcquire());
+    {
+        LivePresentationRefreshScope refresh;
+        EXPECT_FALSE(refresh.acquired());
+    }
+    lease.reset();
+    EXPECT_TRUE(recovery.tryAcquire());
+    EXPECT_TRUE(recovery.tryAcquire());
+}
+
+TEST(ExternalTouchAdmissionTest, recoveryWaitObservesForeignLeaseRelease)
+{
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    std::atomic<bool> acquired {false};
+    std::thread waiter([&] {
+        RecoveryAdmission recovery;
+        recovery.acquire();
+        acquired.store(true);
+    });
+    struct JoinGuard
+    {
+        std::thread& thread;
+        ~JoinGuard()
+        {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } joinGuard {waiter};
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(acquired.load());
+    lease.reset();
+    waiter.join();
+    EXPECT_TRUE(acquired.load());
+}
+
+TEST(ExternalTouchAdmissionTest, activeRefreshDefersLeaseUntilRelease)
+{
+    std::atomic<int> retries {0};
+    std::optional<LivePresentationRefreshScope> refresh(std::in_place);
+    ASSERT_TRUE(refresh->acquired());
+    CollaborationExternalTouchLease lease([&] { ++retries; });
+    EXPECT_FALSE(lease.acquired());
+    refresh.reset();
+    EXPECT_EQ(retries.load(), 1);
+}
+
+TEST(ExternalTouchAdmissionTest, queuedRecoveryDefersLeaseUntilRelease)
+{
+    std::atomic<int> retries {0};
+    std::optional<RecoveryAdmission> recovery(std::in_place);
+    CollaborationExternalTouchLease lease([&] { ++retries; });
+    EXPECT_FALSE(lease.acquired());
+    recovery.reset();
+    EXPECT_EQ(retries.load(), 1);
+}
+
+TEST(ExternalTouchAdmissionTest, recoveryServesQueuedReservationInOrder)
+{
+    std::optional<RecoveryAdmission> first(std::in_place);
+    auto second = std::make_unique<RecoveryAdmission>();
+    std::atomic<bool> secondAcquired {false};
+    std::thread waiter([&] {
+        second->acquire();
+        secondAcquired.store(true);
+        second.reset();
+    });
+    struct JoinGuard
+    {
+        std::thread& thread;
+        ~JoinGuard()
+        {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } joinGuard {waiter};
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(secondAcquired.load());
+    first.reset();
+    waiter.join();
+    EXPECT_TRUE(secondAcquired.load());
+}
+
+TEST_F(DeferredExternalRecomputeTest, recoveryWaitObservesMutationTargetRelease)
+{
+    beginAtomicPresentationMutationTarget(*_source);
+    std::atomic<bool> acquired {false};
+    std::thread waiter([&] {
+        RecoveryAdmission recovery;
+        recovery.acquire();
+        acquired.store(true);
+    });
+    struct JoinGuard
+    {
+        std::thread& thread;
+        ~JoinGuard()
+        {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } joinGuard {waiter};
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(acquired.load());
+    endAtomicPresentationMutationTarget(*_source);
+    waiter.join();
+    EXPECT_TRUE(acquired.load());
+}
+
+TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitReleasesGILForForeignLease)
+{
+    std::promise<void> held;
+    std::thread holder([&] {
+        CollaborationExternalTouchLease lease;
+        held.set_value();
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    });
+    struct JoinGuard
+    {
+        std::thread& thread;
+        ~JoinGuard()
+        {
+            if (thread.joinable()) {
+                thread.join();
+            }
+        }
+    } joinGuard {holder};
+    held.get_future().wait();
+    {
+        Base::PyGILStateLocker gil;
+        beginAtomicPresentationMutationTarget(*_source);
+        endAtomicPresentationMutationTarget(*_source);
+    }
+    holder.join();
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }

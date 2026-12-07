@@ -1813,15 +1813,11 @@ struct ExternalRecomputeCompletion
 
     ~ExternalRecomputeCompletion() noexcept
     {
-        try {
-            if (done) {
-                done->store(true, std::memory_order_release);
-            }
-            if (sourceLane) {
-                sourceLane->wakeExternalWaiters();
-            }
+        if (done) {
+            done->store(true, std::memory_order_release);
         }
-        catch (...) {
+        if (sourceLane) {
+            sourceLane->wakeExternalWaiters();
         }
     }
 };
@@ -1942,6 +1938,11 @@ void Document::executeDeferredExternalRecompute(const CollaborationDeferredExter
         if (!target || !target->isCollaborationOwnerThread()) {
             return;
         }
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        if (Internal::failNextDeferredExternalExecute.exchange(false)) {
+            throw std::runtime_error("deferred external execute failure test");
+        }
+#endif
         DocumentObject* live = nullptr;
         {
             std::lock_guard commitLock(target->collaborationCommitMutex());
@@ -2049,6 +2050,14 @@ void Document::enqueueDeferredExternalRecompute(
     const CollaborationDeferredExternalRecompute& record) noexcept
 {
     try {
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        if (const int failure = Internal::failNextDeferredExternalEnqueue.exchange(0)) {
+            if (failure == 1) {
+                throw std::runtime_error("deferred external enqueue failure test");
+            }
+            throw 42;
+        }
+#endif
         const auto live =
             GetApplication().collaborationRegistry().identity(record.document.instanceId);
         if (!live || *live != record.document) {

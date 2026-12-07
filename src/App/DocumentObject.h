@@ -57,6 +57,7 @@ class DocumentObjectPy;
 class Expression;
 namespace Internal
 {
+class DocumentStructuralCompatibilityTestAccess;
 class SpreadsheetCellClearOperation;
 class SpreadsheetCellRemovalPhysical;
 struct RecomputeBacklinkTarget;
@@ -1101,6 +1102,7 @@ public:
     friend class Document;
     friend class Transaction;
     friend class ObjectExecution;
+    friend class Internal::DocumentStructuralCompatibilityTestAccess;
 
     /**
      * @brief The standard return object for document object execution.
