@@ -53,4 +53,11 @@ TEST(MainWindowShutdown, notificationDockDoesNotReenterDestroyedMainWindow)
     // cleanup must not call removeDockWidget through that cleared singleton.
     delete mainWindow;
     EXPECT_EQ(Gui::MainWindow::getInstance(), nullptr);
+
+    // Message dispatch must remain safe while application teardown has already
+    // cleared the main window.
+    EXPECT_FALSE(Gui::Application::Instance->sendMsgToActiveView("ViewFit"));
+    EXPECT_FALSE(Gui::Application::Instance->sendHasMsgToActiveView("ViewFit"));
+    EXPECT_FALSE(Gui::Application::Instance->sendMsgToFocusView("ViewFit"));
+    EXPECT_FALSE(Gui::Application::Instance->sendHasMsgToFocusView("ViewFit"));
 }

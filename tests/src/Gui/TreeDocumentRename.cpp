@@ -147,6 +147,35 @@ TEST_F(TreeDocumentRenameTest, enterRenamesUnsavedDocumentInline)
     EXPECT_TRUE(other->FileName.getStrValue().empty());
 }
 
+TEST_F(TreeDocumentRenameTest, removingObjectWithSiblingsKeepsRemainingItem)
+{
+    ASSERT_NE(doc->addObject("App::FeatureTest", "FirstTreeFeature"), nullptr);
+    auto* second = doc->addObject("App::FeatureTest", "SecondTreeFeature");
+    ASSERT_NE(second, nullptr);
+    auto* item = tree->getDocumentItem(Gui::Application::Instance->getDocument(doc));
+    ASSERT_NE(item, nullptr);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return item->childCount() >= 2; }, 5000));
+
+    doc->removeObject("FirstTreeFeature");
+    QApplication::processEvents();
+
+    EXPECT_NE(doc->getObject("SecondTreeFeature"), nullptr);
+    EXPECT_EQ(item->childCount(), 1);
+}
+
+TEST_F(TreeDocumentRenameTest, destroyingPopulatedTreeWithSeveralObjects)
+{
+    ASSERT_NE(doc->addObject("App::FeatureTest", "FirstTreeFeature"), nullptr);
+    ASSERT_NE(doc->addObject("App::FeatureTest", "SecondTreeFeature"), nullptr);
+    ASSERT_NE(doc->addObject("App::FeatureTest", "ThirdTreeFeature"), nullptr);
+    auto* item = tree->getDocumentItem(Gui::Application::Instance->getDocument(doc));
+    ASSERT_NE(item, nullptr);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return item->childCount() >= 3; }, 5000));
+
+    tree.reset();
+    tree = std::make_unique<Gui::TreeWidget>("F2 test");
+}
+
 TEST_F(TreeDocumentRenameTest, savedDocumentInlineRenamePreservesFile)
 {
     QTemporaryDir folder;

@@ -20,12 +20,14 @@
 #include <QTimer>
 
 #include <App/Application.h>
+#include <App/CollaborationRegistry.h>
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
 #include <Gui/Command.h>
 #include <Gui/Document.h>
+#include <Gui/DocumentSetSnapshot.h>
 #include <Gui/MainWindow.h>
 #include <Gui/MDIView.h>
 #include <src/App/InitApplication.h>
@@ -480,12 +482,37 @@ TEST_F(CloseAllDocumentsTest, abortsForDocumentReplacedDuringSavePrompt)
     expectModified(name);
 }
 
+class ModalWarningHandler: public QObject
+{
+public:
+    ModalWarningHandler()
+    {
+        qApp->installEventFilter(this);
+    }
+
+    ~ModalWarningHandler() override
+    {
+        qApp->removeEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        auto* dialog = qobject_cast<QDialog*>(watched);
+        if (event->type() == QEvent::Show && dialog && dialog->isModal()) {
+            QTimer::singleShot(0, dialog, [dialog] { dialog->accept(); });
+        }
+        return QObject::eventFilter(watched, event);
+    }
+};
+
 class PassiveCloseCallback: public Gui::MDIView
 {
 public:
-    explicit PassiveCloseCallback(std::function<void()> callback)
+    explicit PassiveCloseCallback(std::function<void()> callback, bool accepted = true)
         : Gui::MDIView(nullptr, nullptr)
         , callback(std::move(callback))
+        , accepted(accepted)
     {}
 
     bool canClose() override
@@ -493,11 +520,12 @@ public:
         if (callback) {
             std::exchange(callback, {})();
         }
-        return true;
+        return accepted;
     }
 
 private:
     std::function<void()> callback;
+    bool accepted;
 };
 
 TEST_F(CloseAllDocumentsTest, quitRejectsDocumentCreatedByPassiveView)
@@ -521,6 +549,103 @@ TEST_F(CloseAllDocumentsTest, quitRejectsDocumentCreatedByPassiveView)
     ASSERT_EQ(names.size(), 2u);
     EXPECT_NE(App::GetApplication().getDocument(names.front().c_str()), nullptr);
     expectModified(names.back());
+}
+
+TEST_F(CloseAllDocumentsTest, quitRejectsPassiveViewThatDetachesDuringCanClose)
+{
+    auto* doc = createDocument("CloseAllPassiveDetach");
+    ASSERT_NE(doc, nullptr);
+    Gui::Application::Instance->getDocument(doc)->setModified(false);
+    PassiveCloseCallback passive([&] {
+        Gui::Application::Instance->detachView(&passive);
+    });
+    // A duplicate attachment leaves a second snapshot entry for the view that
+    // detaches itself; the preflight must reject it instead of using it again.
+    Gui::Application::Instance->attachView(&passive);
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_FALSE(event.isAccepted());
+    EXPECT_NE(App::GetApplication().getDocument(names.front().c_str()), nullptr);
+}
+
+TEST_F(CloseAllDocumentsTest, quitRejectsPassiveViewEditDuringCanClose)
+{
+    auto* doc = createDocument("CloseAllPassiveEdit");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    Gui::Application::Instance->getDocument(doc)->setModified(false);
+    bool callbackRan = false;
+    PassiveCloseCallback passive([&] {
+        callbackRan = true;
+        modifyDocument(doc);
+    });
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_TRUE(callbackRan);
+    EXPECT_FALSE(event.isAccepted());
+    expectModified(name);
+}
+
+TEST_F(CloseAllDocumentsTest, quitRejectsPassiveViewCancellation)
+{
+    auto* doc = createDocument("CloseAllPassiveCancel");
+    ASSERT_NE(doc, nullptr);
+    Gui::Application::Instance->getDocument(doc)->setModified(false);
+    PassiveCloseCallback passive({}, false);
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_FALSE(event.isAccepted());
+    EXPECT_NE(App::GetApplication().getDocument(names.front().c_str()), nullptr);
+}
+
+TEST_F(CloseAllDocumentsTest, quitClosesWithMultipleStablePassiveViews)
+{
+    auto* doc = createDocument("CloseAllPassiveStable");
+    ASSERT_NE(doc, nullptr);
+    Gui::Application::Instance->getDocument(doc)->setModified(false);
+    bool firstRan = false;
+    bool secondRan = false;
+    PassiveCloseCallback first([&] { firstRan = true; });
+    PassiveCloseCallback second([&] { secondRan = true; });
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_TRUE(firstRan);
+    EXPECT_TRUE(secondRan);
+    EXPECT_TRUE(event.isAccepted());
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+    names.clear();
+}
+
+TEST_F(CloseAllDocumentsTest, messageDispatchWithoutActiveView)
+{
+    auto* doc = createDocument("CloseAllMessageDispatch");
+    ASSERT_NE(doc, nullptr);
+
+    (void)Gui::Application::Instance->sendMsgToActiveView("ViewFit");
+    (void)Gui::Application::Instance->sendHasMsgToActiveView("ViewFit");
+    (void)Gui::Application::Instance->sendMsgToFocusView("ViewFit");
+    (void)Gui::Application::Instance->sendHasMsgToFocusView("ViewFit");
+}
+
+TEST_F(CloseAllDocumentsTest, closeAllDocumentsRejectsNonClosableDocument)
+{
+    auto* doc = createDocument("CloseAllNonClosable");
+    ASSERT_NE(doc, nullptr);
+    Gui::Application::Instance->getDocument(doc)->setModified(false);
+    doc->setClosable(false);
+    const auto restore = qScopeGuard([&] { doc->setClosable(true); });
+    ModalWarningHandler warning;
+
+    EXPECT_FALSE(window->closeAllDocuments(false));
+    EXPECT_NE(App::GetApplication().getDocument(names.front().c_str()), nullptr);
 }
 
 TEST_F(CloseAllDocumentsTest, closesStableDocumentSetAfterDiscard)
@@ -708,6 +833,105 @@ TEST_F(CloseAllDocumentsTest, closesAfterCleanSynchronousSaveAs)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, rejectsDocumentCreatedDuringSynchronousSaveAs)
+{
+    auto* doc = createSynchronousDocument("CloseAllSaveAsCreated");
+    ASSERT_NE(doc, nullptr);
+    const auto path = directory.filePath("save-as-created.FCStd");
+    bool created = false;
+    fastsignals::scoped_connection observer =
+        doc->signalFinishSave.connect([&](const App::Document&, const std::string&) {
+            if (!created) {
+                created = true;
+                createDocument("CloseAllCreatedDuringSaveAs");
+            }
+        });
+    SavePromptHandler prompt(
+        [](QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            file->selectFile(path);
+            dialog->accept();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_TRUE(created);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+}
+
+TEST_F(CloseAllDocumentsTest, rejectsDocumentCreatedDuringSynchronousSave)
+{
+    auto* doc = createSynchronousDocument("CloseAllSaveCreated");
+    ASSERT_NE(doc, nullptr);
+    saveBaseline(doc);
+    doc->getObject("UnsavedFeature")->Label.setValue("edit before close");
+    bool created = false;
+    fastsignals::scoped_connection observer =
+        doc->signalFinishSave.connect([&](const App::Document&, const std::string&) {
+            if (!created) {
+                created = true;
+                createDocument("CloseAllCreatedDuringSave");
+            }
+        });
+    SavePromptHandler prompt([](QMessageBox* box) { box->button(QMessageBox::Save)->click(); });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_TRUE(created);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+}
+
+TEST_F(CloseAllDocumentsTest, rejectsDocumentCreatedDuringFailedSaveOverlay)
+{
+    auto* doc = createSynchronousDocument("CloseAllFailedOverlay");
+    ASSERT_NE(doc, nullptr);
+    saveBaseline(doc);
+    doc->getObject("UnsavedFeature")->Label.setValue("edit before failed save");
+    fastsignals::scoped_connection failSerialization = doc->signalSaveDocument.connect(
+        [](Base::Writer&) { throw Base::FileException("injected synchronous save failure"); }
+    );
+    bool created = false;
+    SavePromptHandler prompt(
+        [](QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Expected a save dialog";
+                dialog->reject();
+                return;
+            }
+            if (auto* no = box->button(QMessageBox::No)) {
+                no->click();
+                return;
+            }
+            if (auto* discard = box->button(QMessageBox::Discard)) {
+                if (!created) {
+                    created = true;
+                    createDocument("CloseAllCreatedDuringFailedOverlay");
+                }
+                discard->click();
+                return;
+            }
+            dialog->reject();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_TRUE(created);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+}
+
 TEST_F(CloseAllDocumentsTest, permitsDiscardAfterFailureOverlayWithoutContentEdit)
 {
     failedSynchronousSave(false, false);
@@ -721,6 +945,215 @@ TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringSynchronousSaveFailure)
 TEST_F(CloseAllDocumentsTest, rejectsContentEditDuringFailedSaveDecision)
 {
     failedSynchronousSave(false, true);
+}
+
+TEST_F(CloseAllDocumentsTest, closeAllDocumentsAcceptsEmptyDocumentSet)
+{
+    ASSERT_TRUE(App::GetApplication().getDocuments().empty());
+    EXPECT_TRUE(window->closeAllDocuments(false));
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotRejectsDocumentWhoseIdentityDisappearsDuringClose)
+{
+    auto* doc = createDocument("CloseAllSnapshotLostIdentity");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    Gui::DocumentSetSnapshot beforeClose;
+    ASSERT_TRUE(beforeClose.matches());
+    auto& registry = const_cast<App::CollaborationRegistry&>(
+        App::GetApplication().collaborationRegistry()
+    );
+
+    bool notified = false;
+    bool beforeCloseMatched = true;
+    bool missingIdentityMatched = true;
+    fastsignals::scoped_connection notification =
+        App::GetApplication().signalDeleteDocument.connect([&](const App::Document& closing) {
+            notified = true;
+            EXPECT_TRUE(registry.closeDocument(closing).has_value());
+            beforeCloseMatched = beforeClose.matches();
+            Gui::DocumentSetSnapshot missingIdentity;
+            missingIdentityMatched = missingIdentity.matches();
+        });
+
+    EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    EXPECT_TRUE(notified);
+    EXPECT_FALSE(beforeCloseMatched);
+    EXPECT_FALSE(missingIdentityMatched);
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotObservesClosingIdentityDuringDeleteNotification)
+{
+    auto* doc = createDocument("CloseAllSnapshotDeleteSignal");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    Gui::DocumentSetSnapshot beforeClose;
+    ASSERT_TRUE(beforeClose.matches());
+
+    bool notified = false;
+    bool beforeCloseMatched = true;
+    bool closingSnapshotMatched = true;
+    fastsignals::scoped_connection notification =
+        App::GetApplication().signalDeleteDocument.connect([&](const App::Document&) {
+            notified = true;
+            beforeCloseMatched = beforeClose.matches();
+            Gui::DocumentSetSnapshot closing;
+            closingSnapshotMatched = closing.matches();
+        });
+
+    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    EXPECT_TRUE(notified);
+    EXPECT_FALSE(beforeCloseMatched);
+    EXPECT_FALSE(closingSnapshotMatched);
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotWithSeveralDocumentsMatchesWhileStable)
+{
+    auto* first = createDocument("CloseAllSnapshotMultiFirst");
+    auto* second = createDocument("CloseAllSnapshotMultiSecond");
+    auto* third = createDocument("CloseAllSnapshotMultiThird");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(third, nullptr);
+
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+    Gui::DocumentSetSnapshot secondSnapshot;
+    ASSERT_TRUE(secondSnapshot.matches());
+
+    snapshot.beginSynchronousSave(second);
+    snapshot.endSynchronousSave(second);
+    snapshot.acceptChanges(second);
+    EXPECT_TRUE(snapshot.matches());
+    EXPECT_TRUE(secondSnapshot.matches());
+}
+
+TEST_F(CloseAllDocumentsTest, closesDocumentWithMultipleObjects)
+{
+    auto* doc = createDocument("CloseAllMultipleObjects");
+    ASSERT_NE(doc, nullptr);
+    ASSERT_NE(doc->addObject("App::FeatureTest", "FirstFeature"), nullptr);
+    ASSERT_NE(doc->addObject("App::FeatureTest", "SecondFeature"), nullptr);
+    ASSERT_NE(doc->addObject("App::FeatureTest", "ThirdFeature"), nullptr);
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(doc)->isModified());
+    SavePromptHandler prompt([](QMessageBox* box) { box->button(QMessageBox::Discard)->click(); });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+    names.clear();
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotEmptyDocumentSetStaysAuthorizedOnlyWhileEmpty)
+{
+    ASSERT_TRUE(App::GetApplication().getDocuments().empty());
+    Gui::DocumentSetSnapshot snapshot;
+    EXPECT_TRUE(snapshot.matches());
+
+    ASSERT_NE(createDocument("CloseAllSnapshotFirst"), nullptr);
+    EXPECT_FALSE(snapshot.matches());
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotRejectsRemovedDocumentWithUnchangedCount)
+{
+    auto* doc = createDocument("CloseAllSnapshotRemoved");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+
+    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    ASSERT_NE(createDocument("CloseAllSnapshotReplacement"), nullptr);
+
+    EXPECT_FALSE(snapshot.matches());
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotRejectsRemovedDocumentAmongSeveral)
+{
+    auto* removed = createDocument("CloseAllSnapshotRemovedMulti");
+    auto* kept = createDocument("CloseAllSnapshotKeptMulti");
+    ASSERT_NE(removed, nullptr);
+    ASSERT_NE(kept, nullptr);
+    const std::string name = removed->getName();
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+
+    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    ASSERT_NE(createDocument("CloseAllSnapshotReplacementMulti"), nullptr);
+
+    EXPECT_FALSE(snapshot.matches());
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotAcceptsStableSaveBookkeeping)
+{
+    auto* doc = createDocument("CloseAllSnapshotStable");
+    ASSERT_NE(doc, nullptr);
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    snapshot.beginSynchronousSave(doc);
+    snapshot.acceptChanges(doc);
+    snapshot.endSynchronousSave(doc);
+
+    EXPECT_TRUE(snapshot.matches());
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotIgnoresDocumentsOutsideItsSnapshot)
+{
+    auto* original = createDocument("CloseAllSnapshotOriginal");
+    ASSERT_NE(original, nullptr);
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+
+    auto* later = createDocument("CloseAllSnapshotLater");
+    ASSERT_NE(later, nullptr);
+    snapshot.beginSynchronousSave(later);
+    snapshot.endSynchronousSave(later);
+    snapshot.acceptChanges(later);
+
+    EXPECT_FALSE(snapshot.matches());
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+}
+
+TEST_F(CloseAllDocumentsTest, snapshotTracksPersistentContentAndFileNameChanges)
+{
+    auto* doc = createDocument("CloseAllSnapshotChanges");
+    ASSERT_NE(doc, nullptr);
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+
+    // No save observation yet: every state notification is unapproved.
+    doc->signalFileChangeStateChanged()(*doc);
+    EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+    snapshot.acceptChanges(doc);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    // During our own save, a notification without content or name changes is ours.
+    snapshot.beginSynchronousSave(doc);
+    doc->signalFileChangeStateChanged()(*doc);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    const auto tokens = doc->getPersistentFileChangeTokens();
+    ASSERT_NE(doc->addObject("App::FeatureTest", "SnapshotTokenChange"), nullptr);
+    ASSERT_NE(doc->getPersistentFileChangeTokens(), tokens);
+    doc->signalFileChangeStateChanged()(*doc);
+    EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+    snapshot.acceptChanges(doc);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    // Same persistent tokens, different destination: still a content change.
+    snapshot.endSynchronousSave(doc);
+    snapshot.beginSynchronousSave(doc);
+    doc->FileName.setValue("/tmp/close-all-snapshot-renamed.FCStd");
+    doc->signalFileChangeStateChanged()(*doc);
+    EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+    snapshot.endSynchronousSave(doc);
 }
 
 class CloseAllDocumentsFixtureProbe: public CloseAllDocumentsTest
