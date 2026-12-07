@@ -5,6 +5,7 @@
 
 #include <App/CleanupProcess.h>
 #include <Gui/Application.h>
+#include <Gui/MainWindow.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -612,6 +613,25 @@ TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
     ensureQtApplication();
     ASSERT_NE(QCoreApplication::instance(), nullptr);
 
+    // MainWindow::_updateActions() also pumps queued callbacks, in batches of 8.
+    // Keep it from consuming part of this test's batch while its event loop runs.
+    auto* mainWindow = Gui::MainWindow::getInstance();
+    auto* activityTimer = mainWindow
+        ? mainWindow->findChild<QTimer*>(QStringLiteral("activityTimer"))
+        : nullptr;
+    const bool activityWasActive = activityTimer && activityTimer->isActive();
+    const int activityInterval = activityTimer ? activityTimer->interval() : 0;
+    if (activityTimer) {
+        activityTimer->stop();
+    }
+    const auto restoreActivity = qScopeGuard(
+        [activityTimer, activityWasActive, activityInterval] {
+            if (activityTimer && activityWasActive) {
+                activityTimer->start(activityInterval);
+            }
+        }
+    );
+
     auto drain = std::make_shared<CallbackDrain>();
     GilHolderThread holder;
     ASSERT_TRUE(holder.holding());
@@ -665,7 +685,7 @@ TEST_F(GuiPythonGateTest, ObserverPumpRetriesWhenGilProbeFails)
 {
     ensureQtApplication();
     Gui::GuiPythonGateTestAccess::setProbeHook(&slowProbe, 1ms);
-    const auto resetProbe = qScopeGuard([] { Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s); });
+    const auto resetProbe = qScopeGuard([] { Gui::GuiPythonGateTestAccess::setProbeHook(nullptr); });
     int delivered = 0;
     Gui::GuiPythonGate::setObserverValueEventHandler(
         [&delivered](const Gui::GuiPythonObserverValueEvent&) { ++delivered; });
@@ -686,7 +706,7 @@ TEST_F(GuiPythonGateTest, ObserverPumpRetriesWhenGilProbeFails)
 
     EXPECT_EQ(processed, 0U);
     EXPECT_EQ(delivered, 0);
-    Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s);
+    Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
     EXPECT_EQ(delivered, 1);
 
