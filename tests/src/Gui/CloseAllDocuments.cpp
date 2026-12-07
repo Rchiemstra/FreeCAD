@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <functional>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +25,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
 #include <Gui/Command.h>
@@ -1012,11 +1014,31 @@ TEST_F(CloseAllDocumentsTest, closeAllRejectsDocumentSetWhileDocumentIsClosing)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, documentSetSnapshotRejectsReplacementAtDifferentAddress)
+{
+    auto* original = createDocument("CloseAllSnapshotReplacement");
+    ASSERT_NE(original, nullptr);
+    const std::string name = original->getName();
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+
+    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    // Hold the just-freed document-sized block so the replacement cannot reuse
+    // the old address; the snapshot must notice the missing pointer itself.
+    void* placeholder = ::operator new(sizeof(App::Document));
+    auto* replacement = createDocument(name.c_str());
+    ASSERT_NE(replacement, original);
+    ::operator delete(placeholder);
+
+    EXPECT_FALSE(snapshot.matches());
+}
+
 TEST_F(CloseAllDocumentsTest, documentSetSnapshotRejectsClosingAndIncompleteSets)
 {
     auto* doc = createDocument("CloseAllSnapshotClosing");
     ASSERT_NE(doc, nullptr);
     const std::string name = doc->getName();
+    ASSERT_NE(createDocument("CloseAllSnapshotRemaining"), nullptr);
     Gui::DocumentSetSnapshot liveSnapshot;
     ASSERT_TRUE(liveSnapshot.matches());
 
@@ -1077,6 +1099,27 @@ TEST_F(CloseAllDocumentsTest, documentSetSnapshotTracksUnapprovedSignalChanges)
     snapshot.endSynchronousSave(doc);
     doc->signalFileChangeStateChanged()(*doc);
     EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+}
+
+TEST_F(CloseAllDocumentsTest, documentSetSnapshotTracksChangesWithoutMainThreadHooks)
+{
+    const auto previous = App::Test::exchangeMainThreadSignalHooks({});
+    const auto restore = qScopeGuard([&] {
+        (void)App::Test::exchangeMainThreadSignalHooks(previous);
+    });
+
+    auto* doc = createSynchronousDocument("CloseAllSnapshotNoHooks");
+    ASSERT_NE(doc, nullptr);
+    Gui::DocumentSetSnapshot snapshot;
+    ASSERT_TRUE(snapshot.matches());
+    snapshot.beginSynchronousSave(doc);
+    doc->signalFileChangeStateChanged()(*doc);
+    EXPECT_FALSE(snapshot.hasUnapprovedChanges());
+
+    doc->getObject("UnsavedFeature")->Label.setValue("changed without hooks");
+    EXPECT_TRUE(snapshot.hasUnapprovedChanges());
+    snapshot.acceptChanges(doc);
+    snapshot.endSynchronousSave(doc);
 }
 
 TEST_F(CloseAllDocumentsTest, documentSetSnapshotHelpersIgnoreUnknownDocuments)
