@@ -70,6 +70,13 @@ DocumentObjectExecReturn* DocumentObject::StdReturn = nullptr;
 // DocumentObject
 //===========================================================================
 
+namespace
+{
+std::atomic<Internal::InListExAdjacencyTestHook> inListExAdjacencyHook {nullptr};
+std::atomic<Internal::InListExPropAdjacencyTestHook> inListExPropAdjacencyHook {nullptr};
+std::atomic<Internal::DocumentObjectPointerTestHook> documentObjectGetDocumentHook {nullptr};
+}
+
 std::mutex& Internal::recomputeBacklinkMutex() noexcept
 {
     static auto* mutex = new std::mutex;
@@ -78,22 +85,19 @@ std::mutex& Internal::recomputeBacklinkMutex() noexcept
 
 std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
 {
-    static std::atomic<Internal::InListExAdjacencyTestHook> hook {nullptr};
-    return hook;
+    return inListExAdjacencyHook;
 }
 
 std::atomic<Internal::InListExPropAdjacencyTestHook>&
 Internal::inListExPropAdjacencyTestHook() noexcept
 {
-    static std::atomic<Internal::InListExPropAdjacencyTestHook> hook {nullptr};
-    return hook;
+    return inListExPropAdjacencyHook;
 }
 
 std::atomic<Internal::DocumentObjectPointerTestHook>&
 Internal::documentObjectGetDocumentTestHook() noexcept
 {
-    static std::atomic<Internal::DocumentObjectPointerTestHook> hook {nullptr};
-    return hook;
+    return documentObjectGetDocumentHook;
 }
 
 DocumentObject::DocumentObject()

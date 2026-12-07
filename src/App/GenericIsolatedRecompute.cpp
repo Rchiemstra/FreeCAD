@@ -2455,10 +2455,14 @@ std::map<std::string, std::size_t> stronglyConnectedComponents(
 
 }  // namespace
 
+namespace
+{
+std::atomic<void (*)()> recursiveInListPlanHook {nullptr};
+}
+
 std::atomic<void (*)()>& recursiveInListPlanTestHook() noexcept
 {
-    static std::atomic<void (*)()> hook {nullptr};
-    return hook;
+    return recursiveInListPlanHook;
 }
 
 DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(

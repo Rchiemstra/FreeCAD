@@ -25,8 +25,10 @@ namespace Internal
 /** Register both trusted sides of the generic isolated-feature protocol. */
 AppExport void ensureGenericIsolatedRecomputeRegistered();
 
+using RecursiveInListPlanTestHook = void (*)();
+
 /** Fires after getInListRecursive() and before those pointers are dereferenced. */
-AppExport std::atomic<void (*)()>& recursiveInListPlanTestHook() noexcept;
+AppExport std::atomic<RecursiveInListPlanTestHook>& recursiveInListPlanTestHook() noexcept;
 
 /** Build the immutable one-feature or downstream-recursive recompute plan. */
 [[nodiscard]] AppExport DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
