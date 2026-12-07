@@ -680,6 +680,12 @@ TEST_F(GuiPythonGateTest, ObserverPumpRetriesWhenGilProbeFails)
     Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s);
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
     EXPECT_EQ(delivered, 1);
+
+    // Drain the timer armed by the failed admission so no later test sees a
+    // scheduled pump with this test's state.
+    QEventLoop loop;
+    QTimer::singleShot(50ms, &loop, &QEventLoop::quit);
+    loop.exec();
 }
 
 TEST(GuiPythonGateNoQtDeathTest, QueuingWithoutQtApplicationIsSafe)
