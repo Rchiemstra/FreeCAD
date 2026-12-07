@@ -172,6 +172,18 @@ std::size_t pumpQueuedCallbacksWithinDeadline()
     return pumped;
 }
 
+// A queued callback arms a Qt timer even when the callback is pumped directly.
+// Let that timer run so the next test does not see a stale pump scheduled.
+void drainScheduledPump()
+{
+    if (!QCoreApplication::instance()) {
+        return;
+    }
+    QEventLoop loop;
+    QTimer::singleShot(20ms, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+
 }  // namespace
 
 TEST_F(GuiPythonGateTest, NonModelCallbackQueuesWhenGilIsHeldElsewhere)
@@ -189,6 +201,7 @@ TEST_F(GuiPythonGateTest, NonModelCallbackQueuesWhenGilIsHeldElsewhere)
 
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
     EXPECT_TRUE(*ran);
+    drainScheduledPump();
 }
 
 TEST_F(GuiPythonGateTest, ModelTouchingRejectsWhenGilIsBusy)
@@ -222,11 +235,7 @@ TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)
     event.payloadJson = "{\"name\":\"Box\"}";
     Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
-}
-
-TEST_F(GuiPythonGateTest, ZeroCallbackPumpIsNoOp)
-{
-    EXPECT_EQ(Gui::GuiPythonGate::pumpQueuedCallbacks(0), 0U);
+    drainScheduledPump();
 }
 
 namespace
@@ -734,6 +743,7 @@ TEST(GuiPythonGateShutdownDeathTest, CleanupJoinsTimedOutProbe)
         Gui::Application::initApplication();
         static_cast<void>(App::Test::exchangeMainThreadSignalHooks(
             {&testIsMainThread, &testInvokeOnMain, nullptr}));
+        EXPECT_EQ(Gui::GuiPythonGate::pumpQueuedCallbacks(0), 0U);
         Gui::GuiPythonGateTestAccess::setProbeHook(&onShutdownProbe);
         const auto admit = [] {
             return Gui::GuiPythonGate::tryAdmit(Gui::GuiPythonGateCallbackKind::ModelTouching, [] {}).result;
