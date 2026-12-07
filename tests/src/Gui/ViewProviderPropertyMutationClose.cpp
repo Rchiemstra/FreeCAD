@@ -6,6 +6,7 @@
 
 #include <sstream>
 #include <string>
+#include <thread>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -19,6 +20,7 @@
 #include <Base/Reader.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
+#include <Gui/DocumentExecutionIngress.h>
 #include <Gui/ViewProviderDocumentObject.h>
 #include <src/App/InitApplication.h>
 
@@ -366,6 +368,31 @@ TEST_F(ViewProviderPropertyMutationCloseGuard, PythonObjectRestoreHookCannotClos
           "assert vp.Payload.loaded is True\n";
     runPython(check);
     expectDocumentSurvivedThenClose();
+}
+
+TEST_F(ViewProviderPropertyMutationCloseGuard, DirectCloseIngressRespectsActiveMutationFrame)
+{
+    App::Document::PropertyMutationFrameGuard guard(*_document);
+
+    // GUI thread: the close command is offered to the lane and comes back Busy
+    // without cancelling the recovery write.
+    EXPECT_FALSE(Gui::submitDocumentClose(*_document, true));
+
+    // A foreign thread short-circuits the GUI-only path and still hits the
+    // document's active property frame check.
+    bool accepted = true;
+    std::thread worker([&] { accepted = Gui::submitDocumentClose(*_document, true); });
+    worker.join();
+    EXPECT_FALSE(accepted);
+    EXPECT_NE(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+}
+
+TEST_F(ViewProviderPropertyMutationCloseGuard, DetachedProviderGuardDocumentIsNull)
+{
+    Gui::ViewProviderDocumentObject detached;
+    EXPECT_EQ(detached.getObject(), nullptr);
+    EXPECT_EQ(detached.propertyMutationGuardDocument(), nullptr);
+    EXPECT_FALSE(detached.removeDynamicProperty("Missing"));
 }
 
 }  // namespace

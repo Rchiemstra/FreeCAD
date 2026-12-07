@@ -15,6 +15,7 @@
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
 #include <App/Property.h>
+#include <App/PropertyContainer.h>
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
 #include <Base/Reader.h>
@@ -921,6 +922,236 @@ TEST_F(PropertyMutationCloseGuardTest, PropertyPythonObjectRestoreHookCannotClos
         + _docName + "' not in FreeCAD.listDocuments()\n";
     EXPECT_NO_THROW(Base::Interpreter().runString(closeScript.c_str()));
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+}
+
+TEST_F(PropertyMutationCloseGuardTest, GuardDocumentAccessorsResolveOwningContainer)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("GuardAccessorTarget");
+    ASSERT_NE(object, nullptr);
+    App::PropertyContainer plainContainer;
+
+    EXPECT_EQ(_doc->propertyMutationGuardDocument(), _doc);
+    EXPECT_EQ(object->propertyMutationGuardDocument(), _doc);
+    EXPECT_EQ(plainContainer.propertyMutationGuardDocument(), nullptr);
+}
+
+TEST_F(PropertyMutationCloseGuardTest, NullDocumentGuardIsInert)
+{
+    {
+        App::Document::PropertyMutationFrameGuard nullGuard(nullptr);
+        EXPECT_FALSE(_doc->propertyMutationFrameActive());
+        EXPECT_FALSE(_doc->propertyMutationFrameActiveOnCurrentThread());
+    }
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+}
+
+TEST_F(PropertyMutationCloseGuardTest, OutOfOrderGuardDestructionUnlinksGuards)
+{
+    std::optional<App::Document::PropertyMutationFrameGuard> outer;
+    std::optional<App::Document::PropertyMutationFrameGuard> middle;
+    std::optional<App::Document::PropertyMutationFrameGuard> inner;
+    outer.emplace(*_doc);
+    middle.emplace(*_doc);
+    inner.emplace(*_doc);
+    EXPECT_TRUE(_doc->propertyMutationFrameActive());
+    EXPECT_TRUE(_doc->propertyMutationFrameActiveOnCurrentThread());
+
+    // Removing a guard that is neither the head nor linked directly from it
+    // walks the thread-local stack.
+    middle.reset();
+    EXPECT_TRUE(_doc->propertyMutationFrameActive());
+
+    outer.reset();
+    EXPECT_TRUE(_doc->propertyMutationFrameActive());
+    EXPECT_TRUE(_doc->propertyMutationFrameActiveOnCurrentThread());
+
+    inner.reset();
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+    EXPECT_FALSE(_doc->propertyMutationFrameActiveOnCurrentThread());
+}
+
+TEST_F(PropertyMutationCloseGuardTest, GuardForSiblingDocumentIsNotCurrentThreadFrame)
+{
+    const std::string siblingName = App::GetApplication().getUniqueDocumentName("PropMutationSibling");
+    App::Document* sibling = App::GetApplication().newDocument(
+        siblingName.c_str(),
+        "PropMutationCloseGuard"
+    );
+    ASSERT_NE(sibling, nullptr);
+    {
+        App::Document::PropertyMutationFrameGuard siblingGuard(*sibling);
+        EXPECT_TRUE(sibling->propertyMutationFrameActiveOnCurrentThread());
+        EXPECT_FALSE(_doc->propertyMutationFrameActiveOnCurrentThread());
+        EXPECT_FALSE(_doc->propertyMutationFrameActive());
+    }
+    EXPECT_TRUE(App::GetApplication().closeDocument(siblingName.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocument(siblingName.c_str()), nullptr);
+}
+
+TEST_F(PropertyMutationCloseGuardTest, StandalonePropertyMutationUsesNoDocumentGuard)
+{
+    struct ExposedInteger: App::PropertyInteger
+    {
+        using App::PropertyInteger::aboutToSetValue;
+        using App::PropertyInteger::hasSetValue;
+    };
+
+    ExposedInteger integer;
+    App::PropertyString text;
+
+    integer.touch();
+    integer.aboutToSetValue();
+    integer.hasSetValue();
+    integer.setStatusValue(0);
+    text.setValue("standalone");
+
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+    EXPECT_STREQ(text.getValue(), "standalone");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, StandalonePythonObjectMutationUsesNoDocumentGuard)
+{
+    Base::PyGILStateLocker gil;
+    App::PropertyPythonObject payload;
+    App::PropertyPythonObject source;
+
+    payload.setValue(Py::Long(7));
+    EXPECT_EQ(Py::Long(payload.getValue()).as_long(), 7);
+
+    payload.fromString("8");
+    EXPECT_EQ(Py::Long(payload.getValue()).as_long(), 8);
+
+    PyObject* raw = PyLong_FromLong(9);
+    ASSERT_NE(raw, nullptr);
+    payload.setPyObject(raw);
+    Py_DecRef(raw);
+    EXPECT_EQ(Py::Long(payload.getValue()).as_long(), 9);
+
+    source.setValue(Py::Long(11));
+    payload.Paste(source);
+    EXPECT_EQ(Py::Long(payload.getValue()).as_long(), 11);
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+}
+
+TEST_F(PropertyMutationCloseGuardTest, SetEditorModeRejectsMalformedArguments)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("EditorTarget");
+    ASSERT_NE(object, nullptr);
+
+    Base::PyGILStateLocker gil;
+    const std::string script = "import FreeCAD\n"
+                               "obj = FreeCAD.getDocument('"
+        + _docName
+        + "').getObject('EditorTarget')\n"
+          "def expect_type_error(fn):\n"
+          "    try:\n"
+          "        fn()\n"
+          "    except TypeError:\n"
+          "        return\n"
+          "    raise AssertionError('expected TypeError')\n"
+          "expect_type_error(lambda: obj.setEditorMode(1, 2))\n"
+          "expect_type_error(lambda: obj.setEditorMode('Integer', object()))\n"
+          "expect_type_error(lambda: obj.setEditorMode('Integer', 2 ** 40))\n";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+}
+
+TEST_F(PropertyMutationCloseGuardTest, SetEditorModeSequenceAndTuplePaths)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("EditorSequenceTarget");
+    ASSERT_NE(object, nullptr);
+
+    Base::PyGILStateLocker gil;
+    const std::string script = "import FreeCAD\n"
+                               "obj = FreeCAD.getDocument('"
+        + _docName
+        + "').getObject('EditorSequenceTarget')\n"
+          "def expect_attribute_error(fn):\n"
+          "    try:\n"
+          "        fn()\n"
+          "    except AttributeError:\n"
+          "        return\n"
+          "    raise AssertionError('expected AttributeError')\n"
+          "expect_attribute_error(lambda: obj.setEditorMode('Missing', ['Hidden']))\n"
+          "expect_attribute_error(lambda: obj.setEditorMode('Missing', ('Hidden',)))\n"
+          "obj.setEditorMode('Integer', ('Hidden',))\n"
+          "assert 'Hidden' in obj.getEditorMode('Integer')\n"
+          "obj.setEditorMode('Integer', ['ReadOnly', 'Hidden', 'Unknown'])\n"
+          "modes = obj.getEditorMode('Integer')\n"
+          "assert 'ReadOnly' in modes and 'Hidden' in modes\n"
+          "obj.setEditorMode('Integer', ['Unknown'])\n"
+          "modes = obj.getEditorMode('Integer')\n"
+          "assert 'ReadOnly' not in modes and 'Hidden' not in modes\n";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+}
+
+TEST_F(PropertyMutationCloseGuardTest, PythonObjectPasteUsesOwningDocumentGuard)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("PasteTarget");
+    ASSERT_NE(object, nullptr);
+    auto* source = dynamic_cast<App::PropertyPythonObject*>(
+        object->addDynamicProperty("App::PropertyPythonObject", "PayloadSource")
+    );
+    auto* target = dynamic_cast<App::PropertyPythonObject*>(
+        object->addDynamicProperty("App::PropertyPythonObject", "PayloadTarget")
+    );
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(target, nullptr);
+
+    Base::PyGILStateLocker gil;
+    source->setValue(Py::Long(13));
+    target->Paste(*source);
+    EXPECT_EQ(Py::Long(target->getValue()).as_long(), 13);
+    EXPECT_FALSE(_doc->propertyMutationFrameActive());
+}
+
+TEST_F(PropertyMutationCloseGuardTest, BlockingInvokeRefusesSynchronousClose)
+{
+    Base::PyGILStateLocker gil;
+    App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+    const std::string script = "import FreeCAD\n"
+                               "try:\n"
+                               "    FreeCAD.closeDocument('"
+        + _docName
+        + "')\n"
+          "except RuntimeError:\n"
+          "    pass\n"
+          "else:\n"
+          "    raise AssertionError('close allowed inside a blocking invoke')\n";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+}
+
+TEST_F(PropertyMutationCloseGuardTest, CloseAllDocumentsClosesDocsWithoutMutationFrames)
+{
+    App::GetApplication().closeAllDocuments();
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    _doc = nullptr;
+}
+
+TEST_F(PropertyMutationCloseGuardTest, ExecutionLaneCloseAdmissionRejectsActiveMutationFrame)
+{
+    auto* lane = _doc->executionLane();
+    ASSERT_NE(lane, nullptr);
+    {
+        App::Document::PropertyMutationFrameGuard guard(*_doc);
+        EXPECT_FALSE(lane->permitsApplicationClose());
+        EXPECT_FALSE(lane->tryBeginApplicationClose());
+    }
+
+    EXPECT_TRUE(lane->permitsApplicationClose());
+    ASSERT_TRUE(lane->tryBeginApplicationClose());
+    lane->cancelApplicationClose();
+    EXPECT_TRUE(lane->permitsApplicationClose());
+}
+
+TEST_F(PropertyMutationCloseGuardTest, ApplicationCloseRefusesActiveMutationFrame)
+{
+    App::Document::PropertyMutationFrameGuard guard(*_doc);
+    EXPECT_FALSE(App::GetApplication().closeDocument(_docName.c_str()));
+    App::GetApplication().closeAllDocuments();
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
 }
 
 }  // namespace

@@ -1181,7 +1181,7 @@ public:
      * Lock-free RAII guard pinning this document against lifecycle close while
      * a property mutation or inline property notification frame is executing.
      */
-    class AppExport PropertyMutationFrameGuard final
+    class AppExport PropertyMutationFrameGuard
     {
     public:
         explicit PropertyMutationFrameGuard(Document* document) noexcept;
