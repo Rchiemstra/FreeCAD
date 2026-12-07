@@ -2504,26 +2504,42 @@ TEST_F(RecomputeTeardownLifetimeTest,
               docSave);
 
     std::atomic<bool> stopReader {false};
-    std::atomic<int> lookupCount {0};
+    int lookupCount {0};
+    std::mutex readerMutex;
+    std::condition_variable readerChanged;
+    bool readerFinished {false};
     std::string readerError;
     std::thread reader([&] {
+        const auto recordError = [&](std::string message) {
+            std::lock_guard lock(readerMutex);
+            readerError = std::move(message);
+        };
         try {
             while (!stopReader.load(std::memory_order_acquire)) {
                 auto* found = GetApplication().getDocumentByPath(
                     savedPath.c_str(), Application::PathMatchMode::MatchAbsolute);
                 if (found != docSave) {
-                    readerError = "unexpected getDocumentByPath lookup result";
+                    recordError("unexpected getDocumentByPath lookup result");
                     break;
                 }
-                lookupCount.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(readerMutex);
+                    ++lookupCount;
+                }
+                readerChanged.notify_all();
             }
         }
         catch (const std::exception& error) {
-            readerError = error.what();
+            recordError(error.what());
         }
         catch (...) {
-            readerError = "unknown exception";
+            recordError("unknown exception");
         }
+        {
+            std::lock_guard lock(readerMutex);
+            readerFinished = true;
+        }
+        readerChanged.notify_all();
     });
     struct JoinReader
     {
@@ -2538,6 +2554,16 @@ TEST_F(RecomputeTeardownLifetimeTest,
         }
     } joinReader {stopReader, reader};
 
+    // A freshly created thread is not guaranteed to be scheduled before the
+    // short save loop finishes. Wait for its first completed lookup so the
+    // concurrency assertion below cannot fail vacuously on a loaded machine.
+    {
+        std::unique_lock lock(readerMutex);
+        ASSERT_TRUE(readerChanged.wait_for(lock, kTimeout, [&] {
+            return lookupCount > 0 || readerFinished;
+        })) << "reader thread did not complete an initial lookup";
+    }
+
     for (int i = 0; i < 10; ++i) {
         ASSERT_TRUE(docSave->save());
     }
@@ -2547,7 +2573,7 @@ TEST_F(RecomputeTeardownLifetimeTest,
     static_cast<void>(joinReader);
 
     EXPECT_TRUE(readerError.empty()) << readerError;
-    EXPECT_GT(lookupCount.load(std::memory_order_relaxed), 0);
+    EXPECT_GT(lookupCount, 0);
 
     // Populate DocFileMap and verify openDocumentPrivate updates it under _docMapMutex.
     ASSERT_EQ(GetApplication().getDocumentByPath(savedPath.c_str(),
