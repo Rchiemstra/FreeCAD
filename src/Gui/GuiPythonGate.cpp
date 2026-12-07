@@ -320,16 +320,16 @@ void GuiPythonGate::registerProbeShutdownAtExit()
     }
     PyObject* callback = PyCFunction_New(&methodDef, nullptr);
     if (!callback) {
-        Py_DECREF(atexit);
+        Py_DecRef(atexit);
         throw Base::PyException();
     }
     PyObject* registeredCallback = PyObject_CallMethod(atexit, "register", "O", callback);
-    Py_DECREF(callback);
-    Py_DECREF(atexit);
+    Py_DecRef(callback);
+    Py_DecRef(atexit);
     if (!registeredCallback) {
         throw Base::PyException();
     }
-    Py_DECREF(registeredCallback);
+    Py_DecRef(registeredCallback);
     registered = true;
 }
 
