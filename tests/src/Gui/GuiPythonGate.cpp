@@ -224,6 +224,11 @@ TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
 }
 
+TEST_F(GuiPythonGateTest, ZeroCallbackPumpIsNoOp)
+{
+    EXPECT_EQ(Gui::GuiPythonGate::pumpQueuedCallbacks(0), 0U);
+}
+
 namespace
 {
 std::mutex handoffMutex;
@@ -637,6 +642,55 @@ TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksDrainOnQtLoop)
     loop.exec();
     EXPECT_TRUE(sawFullBatch);
     EXPECT_EQ(drain->ran, 65);
+}
+
+namespace
+{
+void slowProbe(GilProbePhase)
+{
+    std::this_thread::sleep_for(50ms);
+}
+}  // namespace
+
+TEST_F(GuiPythonGateTest, ObserverPumpRetriesWhenGilProbeFails)
+{
+    ensureQtApplication();
+    Gui::GuiPythonGateTestAccess::setProbeHook(&slowProbe, 1ms);
+    const auto resetProbe = qScopeGuard([] { Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s); });
+    int delivered = 0;
+    Gui::GuiPythonGate::setObserverValueEventHandler(
+        [&delivered](const Gui::GuiPythonObserverValueEvent&) { ++delivered; });
+    const auto resetHandler = qScopeGuard([] { Gui::GuiPythonGate::setObserverValueEventHandler(nullptr); });
+
+    Gui::GuiPythonObserverValueEvent event;
+    event.document = *_document->collaborationRevisions().documentIdentity();
+    event.observerToken = "observer-gil-failure";
+    event.eventKind = "ObjectCreated";
+    event.payloadJson = "{\"name\":\"Box\"}";
+    Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
+
+    std::optional<Base::PyGILStateRelease> release;
+    if (PyGILState_Check()) {
+        release.emplace();
+    }
+    const auto processed = Gui::GuiPythonGate::pumpQueuedCallbacks(64);
+
+    EXPECT_EQ(processed, 0U);
+    EXPECT_EQ(delivered, 0);
+    Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s);
+    EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
+    EXPECT_EQ(delivered, 1);
+}
+
+TEST(GuiPythonGateNoQtDeathTest, QueuingWithoutQtApplicationIsSafe)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT({
+        EXPECT_EQ(QCoreApplication::instance(), nullptr);
+        Gui::GuiPythonObserverValueEvent event;
+        Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
+        std::exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
 }
 
 namespace
