@@ -221,6 +221,12 @@ public:
         DocumentCollaborationService::_failNextLifecycleOwnerInsertForTesting.store(fail);
     }
 
+    static void unregisterDocumentLifetime(Document& document)
+    {
+        GetApplication().unregisterCollaborationServiceLifetime(
+            &document.collaborationService());
+    }
+
     static std::shared_ptr<CollaborationServiceLifetimeGate> lifetimeGate(
         const DocumentCollaborationService& service)
     {
@@ -6602,6 +6608,7 @@ TEST_F(DeferredExternalRecomputeTest, settleRawDocumentWithoutLaneOrIdentitySkip
         Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
             "RawSettleDocument", "Raw"),
         [](Document* document) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*document);
             Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
         });
     auto* object = raw->addObject<FeatureTest>("RawSettleObject");
@@ -6622,6 +6629,7 @@ TEST_F(DeferredExternalRecomputeTest, settleSkipsBacklinkToClosingDocumentIdenti
         Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
             "RawClosingDocument", "RawClosing"),
         [](Document* document) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*document);
             Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
         });
     auto* object = raw->addObject<FeatureTest>("RawClosingObject");
@@ -6643,6 +6651,7 @@ TEST_F(DeferredExternalRecomputeTest, enqueueWithoutTargetLaneIsIgnored)
         Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
             "RawEnqueueDocument", "RawEnqueue"),
         [](Document* document) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*document);
             Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
         });
     const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
@@ -6772,6 +6781,7 @@ TEST_F(DeferredExternalRecomputeTest, throwingTouchOnRawTargetWithClosingIdentit
         Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
             "RawSignalDocument", "RawSignal"),
         [](Document* document) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*document);
             Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
         });
     const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
@@ -6952,6 +6962,7 @@ TEST_F(DeferredExternalRecomputeTest, enqueueWithoutSourceLaneDoesNotWait)
         Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
             "RawSourceDocument", "RawSource"),
         [](Document* document) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*document);
             Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
         });
     const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
@@ -6964,6 +6975,24 @@ TEST_F(DeferredExternalRecomputeTest, enqueueWithoutSourceLaneDoesNotWait)
     });
     EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
     static_cast<void>(mutableCollaborationRegistry().closeDocument(*raw));
+}
+
+TEST_F(DeferredExternalRecomputeTest, rawDocumentTeardownUnregistersCollaborationLifetime)
+{
+    const auto before = App::Internal::documentConstructionLifetimeCountForTesting();
+    {
+        auto raw = std::unique_ptr<Document, void (*)(Document*)>(
+            Internal::DocumentStructuralCompatibilityTestAccess::createDocument(
+                "RawLifetimeDocument", "RawLifetime"),
+            [](Document* document) {
+                Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(
+                    *document);
+                Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*document);
+            });
+        auto* object = raw->addObject<FeatureTest>("RawLifetimeObject");
+        ASSERT_NE(object, nullptr);
+    }
+    EXPECT_EQ(App::Internal::documentConstructionLifetimeCountForTesting(), before);
 }
 
 TEST_F(DeferredExternalRecomputeTest, backlinkRemovalToleratesUnknownObjects)
