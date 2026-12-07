@@ -3,7 +3,6 @@
 #include <gtest/gtest.h>
 
 #include <functional>
-#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1063,13 +1062,16 @@ TEST_F(CloseAllDocumentsTest, documentSetSnapshotRejectsReplacementAtDifferentAd
     Gui::DocumentSetSnapshot snapshot;
     ASSERT_TRUE(snapshot.matches());
 
-    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
-    // Hold the just-freed document-sized block so the replacement cannot reuse
-    // the old address; the snapshot must notice the missing pointer itself.
-    void* placeholder = ::operator new(sizeof(App::Document));
-    auto* replacement = createDocument(name.c_str());
+    // Create the replacement while the original is still alive, so the
+    // allocator cannot reuse its address. The remaining document keeps the
+    // snapshot's size but not its captured pointer.
+    auto* replacement = createDocument("CloseAllSnapshotReplacementLive");
+    ASSERT_NE(replacement, nullptr);
     ASSERT_NE(replacement, original);
-    ::operator delete(placeholder);
+    EXPECT_NE(replacement->getName(), name);
+    ASSERT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 1u);
+    EXPECT_EQ(App::GetApplication().getDocument(replacement->getName()), replacement);
 
     EXPECT_FALSE(snapshot.matches());
 }
