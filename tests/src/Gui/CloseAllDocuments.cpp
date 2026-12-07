@@ -843,6 +843,47 @@ TEST_F(CloseAllDocumentsTest, closesAfterCleanSynchronousSave)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, rejectsClearedFileNameAfterSynchronousSaveAs)
+{
+    auto* doc = createSynchronousDocument("CloseAllUnnamedAfterSave");
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    const auto path = directory.filePath("cleared-after-save-as.FCStd");
+    int saveAsDecisions = 0;
+    int failedSaveDecisions = 0;
+    fastsignals::scoped_connection observer = doc->signalFinishSave.connect(
+        [&](const App::Document&, const std::string&) {
+            doc->FileName.setValue("");
+        }
+    );
+    SavePromptHandler prompt(
+        [](QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            if (auto* file = qobject_cast<QFileDialog*>(dialog)) {
+                ++saveAsDecisions;
+                file->selectFile(path);
+                dialog->accept();
+                return;
+            }
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box
+                || box->standardButtons() != (QMessageBox::Discard | QMessageBox::Cancel)) {
+                ADD_FAILURE() << "Expected the aggregate failed-save decision";
+                dialog->reject();
+                return;
+            }
+            ++failedSaveDecisions;
+            box->button(QMessageBox::Discard)->click();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(saveAsDecisions, 1);
+    EXPECT_EQ(failedSaveDecisions, 1);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+}
+
 TEST_F(CloseAllDocumentsTest, closesAfterCleanSynchronousSaveAs)
 {
     auto* doc = createSynchronousDocument("CloseAllCleanSaveAs");
