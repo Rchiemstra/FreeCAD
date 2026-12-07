@@ -105,7 +105,8 @@ PyGILStateRelease::~PyGILStateRelease()
     // If that reservation begins during the restore, detach and wait again.
     using namespace std::chrono_literals;
     bool announced = false;
-    for (;;) {
+    bool retry = true;
+    while (retry) {
         while (GilGuiHandoff::yieldRequired()) {
             if (!announced) {
                 announced = true;
@@ -116,12 +117,12 @@ PyGILStateRelease::~PyGILStateRelease()
             std::this_thread::sleep_for(50us);
         }
         PyEval_RestoreThread(state);
-        if (!GilGuiHandoff::yieldRequired()) {
-            return;
+        retry = GilGuiHandoff::yieldRequired();
+        if (retry) {
+            // The reservation arrived during this blocking restore. Drop the GIL
+            // again and let the reserving thread take it before caller code runs.
+            state = PyEval_SaveThread();  // NOLINT
         }
-        // The reservation arrived during this blocking restore. Drop the GIL
-        // again and let the reserving thread take it before caller code runs.
-        state = PyEval_SaveThread();  // NOLINT
     }
 }
 

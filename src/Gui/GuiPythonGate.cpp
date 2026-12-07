@@ -33,7 +33,7 @@ namespace
 
 using detail::GilProbePhase;
 std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
-std::atomic<std::chrono::milliseconds> g_probeTimeout {std::chrono::milliseconds(2)};
+std::atomic<std::chrono::milliseconds::rep> g_probeTimeoutMs {2};
 std::atomic<void (*)(std::size_t)> g_scheduledPumpHook {nullptr};
 std::mutex g_queueMutex;
 bool g_pumpScheduled {false};
@@ -267,7 +267,7 @@ GilProbeService& gilProbeService()
 
 bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
-    return gilProbeService().tryAcquire(state, g_probeTimeout.load());
+    return gilProbeService().tryAcquire(state, std::chrono::milliseconds(g_probeTimeoutMs.load()));
 }
 
 }  // namespace
@@ -293,8 +293,6 @@ PyObject* callShutdownProbeAtExit(PyObject* /*self*/, PyObject* /*args*/)
     Py_RETURN_NONE;
 }
 
-PyMethodDef callShutdownProbeAtExitDef
-    = {"_gui_shutdown_probe_service", &callShutdownProbeAtExit, METH_NOARGS, nullptr};
 }  // namespace
 
 void GuiPythonGate::registerProbeShutdownAtExit()
@@ -305,16 +303,22 @@ void GuiPythonGate::registerProbeShutdownAtExit()
     // initApplication runs both with the GIL held (FreeCADGui import) and
     // after InterpreterSingleton::init has released it (MainGui).
     Base::PyGILStateLocker lock;
-    static bool registered = false;
+    static bool registered;
     if (registered) {
         return;
     }
+
+    // PyCFunction_New keeps this pointer, so the definition must outlive the call.
+    static PyMethodDef methodDef;
+    methodDef.ml_name = "_gui_shutdown_probe_service";
+    methodDef.ml_meth = callShutdownProbeAtExit;
+    methodDef.ml_flags = METH_NOARGS;
 
     PyObject* atexit = PyImport_ImportModule("atexit");
     if (!atexit) {
         throw Base::PyException();
     }
-    PyObject* callback = PyCFunction_New(&callShutdownProbeAtExitDef, nullptr);
+    PyObject* callback = PyCFunction_New(&methodDef, nullptr);
     if (!callback) {
         Py_DECREF(atexit);
         throw Base::PyException();
@@ -483,7 +487,7 @@ void scheduleQueuedCallbackPump(int delayMs)
 
 void GuiPythonGate::setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout)
 {
-    g_probeTimeout.store(timeout);
+    g_probeTimeoutMs.store(timeout.count());
     g_probeHook.store(hook);
 }
 
