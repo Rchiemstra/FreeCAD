@@ -305,25 +305,25 @@ public:
         std::weak_ptr<Internal::RecomputeBacklinkTarget> token)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        object._recomputeBacklinks.push_back(std::move(token));
+        object._recomputeBacklinkTarget->recomputeBacklinks.push_back(std::move(token));
     }
 
     static std::size_t recomputeBacklinkCount(DocumentObject& object)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        return object._recomputeBacklinks.size();
+        return object._recomputeBacklinkTarget->recomputeBacklinks.size();
     }
 
     static void truncateRecomputeBacklinks(DocumentObject& object, std::size_t count)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        object._recomputeBacklinks.resize(count);
+        object._recomputeBacklinkTarget->recomputeBacklinks.resize(count);
     }
 
     static void addPropertyBacklinkWithoutToken(DocumentObject& object)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        object._inListProp.emplace_back(&object, "Float", &object, "Float");
+        object._recomputeBacklinkTarget->inListProp.emplace_back(&object, "Float", &object, "Float");
     }
 
     static void addPropertyBacklink(
@@ -333,14 +333,14 @@ public:
         std::string toProp)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        object._inListProp.emplace_back(&object, std::move(fromProp), &object, std::move(toProp));
-        object._recomputePropertyBacklinks.push_back(std::move(token));
+        object._recomputeBacklinkTarget->inListProp.emplace_back(&object, std::move(fromProp), &object, std::move(toProp));
+        object._recomputeBacklinkTarget->recomputePropertyBacklinks.push_back(std::move(token));
     }
 
     static std::pair<std::size_t, std::size_t> propertyBacklinkCounts(DocumentObject& object)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        return {object._inListProp.size(), object._recomputePropertyBacklinks.size()};
+        return {object._recomputeBacklinkTarget->inListProp.size(), object._recomputeBacklinkTarget->recomputePropertyBacklinks.size()};
     }
 
     static void removeBackLink(DocumentObject& object, DocumentObject* other)
@@ -387,12 +387,12 @@ public:
         std::size_t tokenSize)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        if (object._inListProp.size() > listSize) {
-            object._inListProp.erase(
-                object._inListProp.begin() + static_cast<std::ptrdiff_t>(listSize),
-                object._inListProp.end());
+        if (object._recomputeBacklinkTarget->inListProp.size() > listSize) {
+            object._recomputeBacklinkTarget->inListProp.erase(
+                object._recomputeBacklinkTarget->inListProp.begin() + static_cast<std::ptrdiff_t>(listSize),
+                object._recomputeBacklinkTarget->inListProp.end());
         }
-        object._recomputePropertyBacklinks.resize(tokenSize);
+        object._recomputeBacklinkTarget->recomputePropertyBacklinks.resize(tokenSize);
     }
 
     static CollaborationRollbackResult failedStabilization(
@@ -5885,7 +5885,7 @@ CollaborationDeferredExternalRecompute deferredExternalRecord(
     record.object = std::move(token);
     record.objectId = object.getID();
     if (const auto locked = record.object.lock()) {
-        record.attachmentId = locked->attachmentId;
+        record.attachmentId = locked->binding.attachmentId;
     }
     record.sourceDocument = source.collaborationIdentity();
     record.sourceLifetimeGate = documentLifetimeGate(source);
@@ -6410,13 +6410,13 @@ TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithWrongBacklinkObje
         Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
     ASSERT_NE(token, nullptr);
     const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
-    const auto saved = token->objectId;
-    token->objectId = saved + 1;
+    const auto saved = token->binding.objectId;
+    token->binding.objectId = saved + 1;
     _driven->executionLane()->dispatchToOwner([&] {
         Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
             record);
     });
-    token->objectId = saved;
+    token->binding.objectId = saved;
     EXPECT_FALSE(_drivenObject->isTouched());
     EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
 }
@@ -6427,13 +6427,13 @@ TEST_F(DeferredExternalRecomputeTest, executeDeferredRecordWithWrongBacklinkDocu
         Internal::DocumentStructuralCompatibilityTestAccess::backlinkTarget(*_drivenObject).lock();
     ASSERT_NE(token, nullptr);
     const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject, token);
-    const auto saved = token->documentInstanceId;
-    ++token->documentInstanceId;
+    const auto saved = token->binding.documentInstanceId;
+    ++token->binding.documentInstanceId;
     _driven->executionLane()->dispatchToOwner([&] {
         Internal::DocumentStructuralCompatibilityTestAccess::executeDeferredExternalRecompute(
             record);
     });
-    token->documentInstanceId = saved;
+    token->binding.documentInstanceId = saved;
     EXPECT_FALSE(_drivenObject->isTouched());
     EXPECT_FALSE(_driven->getMutationReadiness().poisoned);
 }
@@ -6462,14 +6462,14 @@ TEST_F(DeferredExternalRecomputeTest, settleSkipsBacklinksWithoutLiveTargets)
     Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
         *_sourceObject, unbound);
     auto unreachable = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    unreachable->documentInstanceId = 0x7ffffff1;
-    unreachable->lifetimeGate = documentLifetimeGate(*_source);
+    unreachable->binding.documentInstanceId = 0x7ffffff1;
+    unreachable->binding.lifetimeGate = documentLifetimeGate(*_source);
     Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
         *_sourceObject, unreachable);
     auto missingDependent = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    missingDependent->documentInstanceId = _source->collaborationIdentity().instanceId;
-    missingDependent->objectId = 0x7ffffff2;
-    missingDependent->lifetimeGate = documentLifetimeGate(*_source);
+    missingDependent->binding.documentInstanceId = _source->collaborationIdentity().instanceId;
+    missingDependent->binding.objectId = 0x7ffffff2;
+    missingDependent->binding.lifetimeGate = documentLifetimeGate(*_source);
     Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
         *_sourceObject, missingDependent);
     settleSource([] {});
@@ -6486,10 +6486,10 @@ TEST_F(DeferredExternalRecomputeTest, settleMergesRepeatedForeignBacklinks)
     const auto backlinkCount =
         Internal::DocumentStructuralCompatibilityTestAccess::recomputeBacklinkCount(*_sourceObject);
     auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    token->documentInstanceId = _driven->collaborationIdentity().instanceId;
-    token->lifetimeGate = documentLifetimeGate(*_driven);
-    token->objectId = _drivenObject->getID();
-    token->attachmentId = 0x1234;
+    token->binding.documentInstanceId = _driven->collaborationIdentity().instanceId;
+    token->binding.lifetimeGate = documentLifetimeGate(*_driven);
+    token->binding.objectId = _drivenObject->getID();
+    token->binding.attachmentId = 0x1234;
     Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
         *_sourceObject, token);
     Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(
@@ -6526,9 +6526,9 @@ TEST_F(DeferredExternalRecomputeTest, settleFineGrainedEmptyTargetPropertyCaptur
     const auto counts =
         Internal::DocumentStructuralCompatibilityTestAccess::propertyBacklinkCounts(*_sourceObject);
     auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    token->documentInstanceId = _source->collaborationIdentity().instanceId;
-    token->objectId = local->getID();
-    token->lifetimeGate = documentLifetimeGate(*_source);
+    token->binding.documentInstanceId = _source->collaborationIdentity().instanceId;
+    token->binding.objectId = local->getID();
+    token->binding.lifetimeGate = documentLifetimeGate(*_source);
     Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
         *_sourceObject, token, "Float", "");
     settleSource([] {});
@@ -6577,10 +6577,10 @@ TEST_F(DeferredExternalRecomputeTest, settleFineGrainedMergesRepeatedPropertyBac
     const auto counts =
         Internal::DocumentStructuralCompatibilityTestAccess::propertyBacklinkCounts(*_sourceObject);
     auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    token->documentInstanceId = _driven->collaborationIdentity().instanceId;
-    token->objectId = _drivenObject->getID();
-    token->attachmentId = 0x1234;
-    token->lifetimeGate = documentLifetimeGate(*_driven);
+    token->binding.documentInstanceId = _driven->collaborationIdentity().instanceId;
+    token->binding.objectId = _drivenObject->getID();
+    token->binding.attachmentId = 0x1234;
+    token->binding.lifetimeGate = documentLifetimeGate(*_driven);
     Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
         *_sourceObject, token, "A", "");
     Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
@@ -6607,8 +6607,8 @@ TEST_F(DeferredExternalRecomputeTest, settleRawDocumentWithoutLaneOrIdentitySkip
     auto* object = raw->addObject<FeatureTest>("RawSettleObject");
     ASSERT_NE(object, nullptr);
     auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    token->documentInstanceId = 0x123456;
-    token->lifetimeGate = documentLifetimeGate(*raw);
+    token->binding.documentInstanceId = 0x123456;
+    token->binding.lifetimeGate = documentLifetimeGate(*raw);
     Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(*object, token);
     Internal::DocumentStructuralCompatibilityTestAccess::settleWithoutBarrier(*raw, *object);
     EXPECT_FALSE(raw->getMutationReadiness().poisoned);
@@ -6629,8 +6629,8 @@ TEST_F(DeferredExternalRecomputeTest, settleSkipsBacklinkToClosingDocumentIdenti
     const auto identity = mutableCollaborationRegistry().registerDocument(*raw);
     ASSERT_TRUE(mutableCollaborationRegistry().markClosing(*raw).has_value());
     auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    token->documentInstanceId = identity.instanceId;
-    token->lifetimeGate = documentLifetimeGate(*raw);
+    token->binding.documentInstanceId = identity.instanceId;
+    token->binding.lifetimeGate = documentLifetimeGate(*raw);
     Internal::DocumentStructuralCompatibilityTestAccess::addRecomputeBacklink(*object, token);
     Internal::DocumentStructuralCompatibilityTestAccess::settleWithoutBarrier(*raw, *object);
     EXPECT_FALSE(raw->getMutationReadiness().poisoned);
@@ -7008,9 +7008,9 @@ TEST_F(DeferredExternalRecomputeTest, settleFineGrainedTouchedPropertyCapturesBa
     const auto counts =
         Internal::DocumentStructuralCompatibilityTestAccess::propertyBacklinkCounts(*_sourceObject);
     auto token = std::make_shared<Internal::RecomputeBacklinkTarget>();
-    token->documentInstanceId = _source->collaborationIdentity().instanceId;
-    token->objectId = local->getID();
-    token->lifetimeGate = documentLifetimeGate(*_source);
+    token->binding.documentInstanceId = _source->collaborationIdentity().instanceId;
+    token->binding.objectId = local->getID();
+    token->binding.lifetimeGate = documentLifetimeGate(*_source);
     Internal::DocumentStructuralCompatibilityTestAccess::addPropertyBacklink(
         *_sourceObject, token, "Source1", "Float");
     Internal::DocumentStructuralCompatibilityTestAccess::markPropertyTouched(
