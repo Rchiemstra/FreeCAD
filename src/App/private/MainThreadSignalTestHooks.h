@@ -14,6 +14,8 @@ struct MainThreadSignalHooks
     MainThreadSignalConfig::ServiceFn service;
 };
 
+[[nodiscard]] AppExport MainThreadSignalHooks currentMainThreadSignalHooks() noexcept;
+
 // Install before test senders start; restore only after they have stopped.
 [[nodiscard]] AppExport MainThreadSignalHooks
 exchangeMainThreadSignalHooks(MainThreadSignalHooks hooks) noexcept;

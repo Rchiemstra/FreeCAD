@@ -5,6 +5,7 @@
 #include <QApplication>
 
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Gui/Application.h>
 
 namespace
@@ -25,25 +26,35 @@ public:
 ::testing::Environment* const qtApplicationEnvironment
     = ::testing::AddGlobalTestEnvironment(new QtApplicationEnvironment);
 
-// Without the hooks of Gui::Application, signals run on the document's worker
-// thread and change live widgets there. The damage shows up much later, as a
-// crash in an unrelated test, so blame the test that leaves them cleared.
+// Test fixtures replace the hooks of Gui::Application for their own work. If
+// one leaves a replacement (or a cleared pair) behind, later recomputes deliver
+// signals on the document's worker thread, change live widgets there and
+// corrupt Qt's timer list. The crash then appears much later, in an unrelated
+// test, so blame the test that changed the hooks and restore them before the
+// next one starts.
 class MainThreadHooksListener: public ::testing::EmptyTestEventListener
 {
 public:
+    void OnTestStart(const ::testing::TestInfo& /*test*/) override
+    {
+        previous = App::Test::currentMainThreadSignalHooks();
+    }
+
     void OnTestEnd(const ::testing::TestInfo& /*test*/) override
     {
-        const bool missing = Gui::Application::Instance && !App::MainThreadSignalConfig::hasHooks();
-        if (missing && !hooksMissing) {
-            ADD_FAILURE() << "The test cleared the main-thread hooks of Gui::Application. "
-                             "Use tests::ScopedMainThreadHooks to restore them.";
+        const auto current = App::Test::currentMainThreadSignalHooks();
+        if (current.isMainThread == previous.isMainThread && current.invoke == previous.invoke
+            && current.service == previous.service) {
+            return;
         }
-        hooksMissing = missing;
+        ADD_FAILURE() << "The test did not restore the main-thread hooks of Gui::Application. "
+                         "Use tests::ScopedMainThreadHooks to restore them.";
+        // A failing check must not expose later tests to unsafe GUI dispatch.
+        (void)App::Test::exchangeMainThreadSignalHooks(previous);
     }
 
 private:
-    // Only the first test is to blame, the ones after it start without hooks.
-    bool hooksMissing = false;
+    App::Test::MainThreadSignalHooks previous {};
 };
 
 [[maybe_unused]] const bool mainThreadHooksListener = [] {
