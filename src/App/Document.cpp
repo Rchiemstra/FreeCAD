@@ -8107,18 +8107,66 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
     // explicit object list is judged on that list alone: a partial recompute
     // deliberately leaves the dependents it touched for a later recompute, and
     // must not chase them here.
-    const auto stillTouched = [this, &objs]() {
-        const auto touched = [](const DocumentObject* object) {
-            return object && object->isAttachedToDocument() && object->isTouched();
+    //
+    // Finalization publishes signalRecomputed and drains pending removals
+    // before wait() returns, so a requested input may already be destroyed.
+    // Retain its document identity instead of the raw pointer, then resolve the
+    // survivors on the owner thread before the touched check and any second
+    // submission. An object re-created under the same name has a new id and is
+    // not the requested input.
+    struct InputIdentity
+    {
+        const Document* document;
+        long id;
+    };
+    std::vector<InputIdentity> inputIdentities;
+    inputIdentities.reserve(objs.size());
+    for (const auto* object : objs) {
+        inputIdentities.push_back(
+            {object ? object->getDocument() : nullptr, object ? object->getID() : 0});
+    }
+    const bool explicitInputs = !objs.empty();
+
+    struct PostPassInputs
+    {
+        std::vector<DocumentObject*> surviving;
+        bool stillTouched {false};
+    };
+    const auto resolvePostPassInputs = [this, explicitInputs, &inputIdentities]() {
+        const auto resolve = [this, explicitInputs, &inputIdentities]() {
+            PostPassInputs result;
+            const auto touched = [](const DocumentObject* object) {
+                return object && object->isAttachedToDocument() && object->isTouched();
+            };
+            if (!explicitInputs) {
+                result.stillTouched = std::ranges::any_of(d->objectArray, touched);
+                return result;
+            }
+            result.surviving.reserve(inputIdentities.size());
+            for (const auto& identity : inputIdentities) {
+                if (identity.document != this) {
+                    continue;
+                }
+                auto* object = getObjectByID(identity.id);
+                if (!object) {
+                    continue;
+                }
+                result.surviving.push_back(object);
+                result.stillTouched = result.stillTouched || touched(object);
+            }
+            return result;
         };
-        return objs.empty() ? std::ranges::any_of(d->objectArray, touched)
-                            : std::ranges::any_of(objs, touched);
+        if (d->executionLane && !isCollaborationOwnerThread()) {
+            return d->executionLane->dispatchToOwner(resolve);
+        }
+        return resolve();
     };
 
     int recomputed = 0;
     bool failed = false;
+    std::vector<DocumentObject*> inputs = objs;
     for (int pass = 0; pass < 2; ++pass) {
-        auto handle = recomputeAsync(objs, force, options);
+        auto handle = recomputeAsync(inputs, force, options);
         auto snapshot = handle->wait(std::chrono::minutes(6));
         if (!snapshot.terminal()) {
             static_cast<void>(
@@ -8137,9 +8185,14 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
                     || feature.state == DocumentRecomputeFeatureState::Failed;
                 return terminalFeature && feature.executed;
             }));
-        if (failed || !stillTouched()) {
+        if (failed || pass == 1) {
             break;
         }
+        auto postPass = resolvePostPassInputs();
+        if (!postPass.stillTouched) {
+            break;
+        }
+        inputs = std::move(postPass.surviving);
     }
     if (hasError) {
         *hasError = failed;
