@@ -76,20 +76,56 @@ def _repo_root() -> Path:
 
 
 def _pixi_env_dir() -> Path | None:
+    # Prefer this checkout's environment to an unrelated activated Conda env.
+    pixi = _repo_root() / ".pixi" / "envs" / "default"
+    if pixi.is_dir():
+        return pixi
+
     for env_var in ("PIXI_ENV", "CONDA_PREFIX"):
         value = os.environ.get(env_var, "").strip()
         if value:
             return Path(value)
 
-    pixi = _repo_root() / ".pixi" / "envs" / "default"
-    if pixi.is_dir():
-        return pixi
-
     return None
 
 
 def _pixi_exe() -> str | None:
-    return shutil.which("pixi") or shutil.which("pixi.exe")
+    executable = shutil.which("pixi") or shutil.which("pixi.exe")
+    if executable:
+        return executable
+    home = Path(os.environ.get("PIXI_HOME") or Path.home() / ".pixi")
+    candidate = home / "bin" / ("pixi.exe" if sys.platform == "win32" else "pixi")
+    return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
+
+def _is_native_build(freecad_exe: Path) -> bool:
+    # Native builds explicitly opted out of Pixi. Respect their cache when
+    # launching them too, so Pixi's Qt plugins cannot contaminate system Qt.
+    root = _repo_root().resolve()
+    for parent in freecad_exe.resolve().parents:
+        if parent == root or root not in parent.parents:
+            break
+        cache = parent / "CMakeCache.txt"
+        if cache.is_file():
+            lines = cache.read_text(encoding="utf-8", errors="replace").splitlines()
+            conda = next(
+                (line.split("=", 1)[1] for line in lines
+                 if line.startswith("BUILD_WITH_CONDA:") and "=" in line),
+                "OFF",
+            )
+            return conda.upper() not in ("ON", "TRUE", "1", "YES")
+    return False
+
+
+def _pixi_env_for_freecad(freecad_exe: Path) -> Path | None:
+    if _is_native_build(freecad_exe):
+        return None
+    environment = _pixi_env_dir()
+    if _is_relative_to(freecad_exe, _repo_root()) or (
+        environment is not None and _is_relative_to(freecad_exe, environment)
+    ):
+        return environment
+    return None
 
 
 def _is_relative_to(path: Path, parent: Path) -> bool:
@@ -151,7 +187,7 @@ def _link_or_copy_dir(source: Path, target: Path) -> None:
 
 def _ensure_pixi_external_mods(freecad_exe: Path) -> None:
     target_mod_dir = _build_resource_mod_dir(freecad_exe)
-    pixi_env = _pixi_env_dir()
+    pixi_env = _pixi_env_for_freecad(freecad_exe)
     if target_mod_dir is None or pixi_env is None:
         return
 
@@ -275,7 +311,7 @@ def _runtime_path_entries(freecad_exe: Path) -> list[str]:
                 if child.is_dir() and any(child.glob("*.pyd")):
                     add(child)
 
-    pixi = _pixi_env_dir()
+    pixi = _pixi_env_for_freecad(freecad_exe)
     if pixi is not None:
         add(pixi)
         add(pixi / "Library" / "bin")
@@ -305,9 +341,9 @@ def _launch_env(freecad_exe: Path) -> dict[str, str]:
         )
     env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
 
-    pixi = _pixi_env_dir()
+    pixi = _pixi_env_for_freecad(freecad_exe)
     if pixi is not None:
-        env.setdefault("CONDA_PREFIX", str(pixi))
+        env["CONDA_PREFIX"] = str(pixi)
         env.update(_qt_plugin_env(pixi))
 
     env.update(_wslg_display_env(env))
@@ -316,11 +352,16 @@ def _launch_env(freecad_exe: Path) -> dict[str, str]:
 
 
 def _qt_plugin_env(pixi_env: Path) -> dict[str, str]:
-    plugin_root = pixi_env / "Library" / "lib" / "qt6" / "plugins"
-    return {
-        "QT_PLUGIN_PATH": str(plugin_root),
-        "QT_QPA_PLATFORM_PLUGIN_PATH": str(plugin_root / "platforms"),
-    }
+    prefix = pixi_env / "Library" if sys.platform == "win32" else pixi_env
+    # Conda Qt installations use these layouts. Do not query a system qmake
+    # or inject a path that does not exist in the selected environment.
+    for plugin_root in (prefix / "lib" / "qt6" / "plugins", prefix / "plugins"):
+        if plugin_root.is_dir():
+            result = {"QT_PLUGIN_PATH": str(plugin_root)}
+            if (plugin_root / "platforms").is_dir():
+                result["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(plugin_root / "platforms")
+            return result
+    return {}
 
 
 def _wslg_display_env(
@@ -543,6 +584,9 @@ def _pixi_for_freecad(freecad_exe: Path) -> str | None:
     if not (root / "pixi.toml").is_file():
         return None
 
+    if _is_native_build(freecad_exe):
+        return None
+
     if _is_relative_to(freecad_exe, root / "build"):
         return pixi
 
@@ -557,6 +601,7 @@ def _launch_details(
     freecad_exe: Path,
     freecad_args: list[str],
 ) -> tuple[list[str], str, dict[str, str]]:
+    freecad_exe = freecad_exe.expanduser().resolve()
     pixi = _pixi_for_freecad(freecad_exe)
     if pixi is not None:
         cwd = _repo_root()
@@ -978,6 +1023,19 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--build-config", choices=("release", "debug"), default="release",
+        help="Configuration to build and launch with --build (default: release)",
+    )
+    parser.add_argument(
+        "--build-fresh", action="store_true",
+        help="Reset the selected build's incompatible CMake cache before building",
+    )
+    parser.add_argument("--build-jobs", type=int, metavar="N", help="Maximum parallel build jobs")
+    parser.add_argument(
+        "--build-skip-submodules", action="store_true",
+        help="Keep existing submodule checkouts when building",
+    )
+    parser.add_argument(
         "--diagnostics", "--gui-diagnostics",
         action="store_true",
         help=(
@@ -1027,17 +1085,53 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         nargs=argparse.REMAINDER,
         help="Arguments passed to FreeCAD (e.g. a .FCStd file)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.build and (
+        args.build_config != "release" or args.build_fresh
+        or args.build_jobs is not None or args.build_skip_submodules
+    ):
+        parser.error(
+            "--build-config, --build-fresh, --build-jobs and --build-skip-submodules require --build"
+        )
+    if args.build_jobs is not None and args.build_jobs < 1:
+        parser.error("--build-jobs must be greater than zero")
+    return args
 
 
-def _build_freecad() -> int:
+def _build_freecad(args: argparse.Namespace) -> int:
     build_script = _repo_root() / "build_freecad.py"
     if not build_script.is_file():
         print(f"ERROR: build script not found: {build_script}", file=sys.stderr)
         return 1
 
-    print("Updating Pixi and its environment, then building FreeCAD before launch.")
-    return subprocess.run([sys.executable, str(build_script)]).returncode
+    print("Updating Pixi and its environment, then building FreeCAD before launch.", flush=True)
+    with tempfile.TemporaryDirectory(prefix="freecad-build-result-") as directory:
+        result_file = Path(directory) / "result.json"
+        command = [
+            sys.executable, str(build_script), "--config", args.build_config,
+            "--result-file", str(result_file),
+        ]
+        if args.build_fresh:
+            command.append("--fresh")
+        if args.build_jobs is not None:
+            command.extend(["--jobs", str(args.build_jobs)])
+        if args.build_skip_submodules:
+            command.append("--skip-submodules")
+        code = subprocess.run(command).returncode
+        if code:
+            return code
+        try:
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+            executable = Path(result["executable"])
+            if not executable.is_absolute() or not executable.is_file():
+                raise ValueError(f"built executable does not exist: {executable}")
+            print(f"Built preset: {result['preset']}\nBuilt executable: {executable}", flush=True)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            print(f"ERROR: could not read build result: {error}", file=sys.stderr)
+            return 1
+        # Feed the exact build result to both legacy and authenticated launch.
+        args.freecad = args.freecad or str(executable)
+    return 0
 
 
 def _start_freecad(
@@ -1332,7 +1426,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.build:
-        build_result = _build_freecad()
+        build_result = _build_freecad(args)
         if build_result:
             return build_result
 
@@ -1355,6 +1449,7 @@ def main(argv: list[str] | None = None) -> int:
     if not freecad.is_file():
         print(f"ERROR: FreeCAD executable not found: {freecad}", file=sys.stderr)
         return 1
+    print(f"Selected FreeCAD executable: {freecad.resolve()}", flush=True)
 
     # Refuse an occupied endpoint before touching the profile or starting
     # anything. Starting a second instance would race for the port, and

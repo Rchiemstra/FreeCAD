@@ -84,6 +84,41 @@ for `.FCStd` files, and an MCP server. Measured against `main`: **175 commits,
 | `freecad-mcp` | MCP server submodule for driving FreeCAD from an agent — see its own [README](tools/mcp/freecad-mcp/README.md) | [tools/mcp/freecad-mcp](tools/mcp/freecad-mcp) |
 | Build and launch scripts | `build_freecad.py`, `start_freecad.py`, and Windows release launchers | [build_freecad.py](build_freecad.py), [start_freecad.py](start_freecad.py) |
 
+To build FreeCAD and start its MCP listener, run:
+
+```bash
+python3 start_freecad.py --build
+```
+
+Install [Pixi](https://pixi.sh) first. Both scripts find it on `PATH` or in
+`$PIXI_HOME/bin` (default `~/.pixi/bin`), so shell activation is unnecessary.
+The build automatically installs the locked project dependencies, configures
+the platform's `conda-<platform>-release` preset, and launches that build's
+executable. The preset and executable path are printed. Select Debug with
+`--build-config debug`, limit compilation with `--build-jobs 2`, or keep an
+explicit launch target with `--freecad PATH`. Without `--build`, executable
+discovery continues to work as before.
+
+Compatible build trees remain incremental. An incompatible generator, toolchain,
+or Pixi/system cache is refused with recovery instructions. Retry with
+`--build-fresh` to reset the selected tree's CMake cache; this requires rebuilding
+affected targets. Use `--build-skip-submodules` to preserve local submodule
+checkouts. For advanced build options, run `python3 build_freecad.py --help`.
+Native dependency management requires the explicit `build_freecad.py --no-pixi`
+option; the default workflow does not modify APT repositories or system Qt.
+
+The Linux smoke test builds, launches the GUI offscreen in a temporary profile,
+checks a Part solid and the MCP listener's process identity, and closes FreeCAD:
+
+```bash
+python3 tests/launcher/smoke_build_start.py --jobs 2
+```
+
+It uses Python 3 and Pixi as prerequisites and installs the project dependencies
+automatically through the launcher. Logs and a JSON result are saved under
+`build/launcher-smoke.*`. Run the regression suite with
+`python3 -m unittest discover -s tests/launcher -v`.
+
 To launch FreeCAD for Codex, with `uv` on `PATH`, run:
 
 ```bash

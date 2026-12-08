@@ -269,18 +269,21 @@ class MainRefusalTests(unittest.TestCase):
         calls = []
         original_run = launcher.subprocess.run
         try:
-            launcher.subprocess.run = lambda command: calls.append(command) or type(
-                "Result", (), {"returncode": 0}
-            )()
-            code = launcher._build_freecad()
+            def build(command):
+                calls.append(command)
+                Path(command[command.index("--result-file") + 1]).write_text(json.dumps({
+                    "executable": str(ENTRYPOINT), "preset": "conda-linux-release",
+                }))
+                return type("Result", (), {"returncode": 0})()
+            launcher.subprocess.run = build
+            args = launcher._parse_args(["--build"])
+            code = launcher._build_freecad(args)
         finally:
             launcher.subprocess.run = original_run
 
         self.assertEqual(code, 0)
-        self.assertEqual(
-            calls,
-            [[launcher.sys.executable, str(REPO / "build_freecad.py")]],
-        )
+        self.assertEqual(calls[0][:5], [launcher.sys.executable, str(REPO / "build_freecad.py"), "--config", "release", "--result-file"])
+        self.assertEqual(args.freecad, str(ENTRYPOINT))
 
     def test_build_failure_is_returned_before_launch(self):
         calls = []
@@ -289,7 +292,7 @@ class MainRefusalTests(unittest.TestCase):
             for name in ("_build_freecad", "_default_freecad", "_start_freecad")
         }
         try:
-            launcher._build_freecad = lambda: calls.append("build") or 7
+            launcher._build_freecad = lambda args: calls.append("build") or 7
             launcher._default_freecad = lambda: calls.append("discover")
             launcher._start_freecad = lambda *a, **k: calls.append("launch")
 
@@ -301,12 +304,16 @@ class MainRefusalTests(unittest.TestCase):
         self.assertEqual(code, 7)
         self.assertEqual(calls, ["build"])
 
-    def test_build_happens_before_default_executable_discovery(self):
+    def test_successful_build_does_not_rediscover_an_unrelated_executable(self):
         calls = []
         original_build = launcher._build_freecad
         original_default = launcher._default_freecad
         try:
-            launcher._build_freecad = lambda: calls.append("build") or 0
+            def build(args):
+                calls.append("build")
+                args.freecad = "/missing/built/FreeCAD"
+                return 0
+            launcher._build_freecad = build
             launcher._default_freecad = lambda: calls.append("discover")
 
             code = launcher.main(["--build"])
@@ -315,7 +322,7 @@ class MainRefusalTests(unittest.TestCase):
             launcher._default_freecad = original_default
 
         self.assertEqual(code, 1)
-        self.assertEqual(calls, ["build", "discover"])
+        self.assertEqual(calls, ["build"])
 
     def test_authenticated_isolated_flag_is_available(self):
         args = launcher._parse_args(["--authenticated-isolated"])
