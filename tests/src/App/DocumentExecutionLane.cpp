@@ -1336,6 +1336,7 @@ TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitInPreBindingWindowDoesNotBl
         std::condition_variable changed;
         bool holding {false};
         bool release {false};
+        bool timedOut {false};
     };
 
     auto hold = std::make_shared<SubmissionHold>();
@@ -1355,7 +1356,10 @@ TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitInPreBindingWindowDoesNotBl
         std::unique_lock<std::mutex> lock(state->mutex);
         state->holding = true;
         state->changed.notify_all();
-        state->changed.wait_for(lock, tests::scaledTimeout(5s), [&] { return state->release; });
+        if (!state->changed.wait_for(lock, tests::scaledTimeout(5s), [&] { return state->release; })) {
+            state->timedOut = true;
+            state->changed.notify_all();
+        }
     }));
     {
         std::unique_lock<std::mutex> lock(hold->mutex);
@@ -1374,33 +1378,103 @@ TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitInPreBindingWindowDoesNotBl
     ASSERT_TRUE(admission.recompute);
     ASSERT_NE(admission.recompute->id, 0U);
     const auto admittedId = static_cast<App::DocumentRecomputeId>(admission.recompute->id);
-    EXPECT_FALSE(doc()->recomputeCoordinator().status(admittedId).has_value());
 
-    // A non-owner wait in the pre-binding window is bounded by its deadline
-    // and reports the admitted lane snapshot, not a closed document.
-    App::RecomputeHandle recompute(*doc(), admittedId);
-    const auto observed = recompute.wait(tests::scaledTimeout(100ms));
-    EXPECT_EQ(observed.id, admittedId);
-    EXPECT_EQ(observed.state, App::DocumentRecomputeState::Running) << observed.diagnostic;
-    EXPECT_NE(observed.diagnostic, "recompute document is no longer live");
-    EXPECT_FALSE(command.status().terminal());
+    bool ownerTimedOut = false;
+    bool coordinatorBoundBeforeWait = true;
+    {
+        std::unique_lock<std::mutex> lock(hold->mutex);
+        ownerTimedOut = hold->timedOut;
+        if (!ownerTimedOut) {
+            coordinatorBoundBeforeWait = doc()->recomputeCoordinator().status(admittedId).has_value();
+        }
+    }
+    if (ownerTimedOut) {
+        App::FeatureTestAsyncBlocker::releaseBlocker();
+        ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+        ASSERT_FALSE(ownerTimedOut) << "owner released before the pre-binding wait";
+    }
+    EXPECT_FALSE(coordinatorBoundBeforeWait);
 
+    struct WaiterState
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered {false};
+        bool returned {false};
+        App::DocumentRecomputeSnapshot snapshot;
+    };
+    auto waiterState = std::make_shared<WaiterState>();
+    std::jthread waiter([document = doc(), admittedId, waiterState] {
+        {
+            std::lock_guard<std::mutex> lock(waiterState->mutex);
+            waiterState->entered = true;
+        }
+        waiterState->changed.notify_all();
+        auto snapshot = App::RecomputeHandle(*document, admittedId).wait(tests::scaledTimeout(5s));
+        {
+            std::lock_guard<std::mutex> lock(waiterState->mutex);
+            waiterState->snapshot = snapshot;
+            waiterState->returned = true;
+        }
+        waiterState->changed.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(waiterState->mutex);
+        ASSERT_TRUE(waiterState->changed.wait_for(lock, tests::scaledTimeout(5s), [&] {
+            return waiterState->entered;
+        }));
+    }
+
+    bool ownerTimedOutBeforeRelease = false;
     {
         std::lock_guard<std::mutex> lock(hold->mutex);
-        hold->release = true;
+        ownerTimedOutBeforeRelease = hold->timedOut;
+        if (!ownerTimedOutBeforeRelease) {
+            hold->release = true;
+        }
     }
     hold->changed.notify_all();
+    if (ownerTimedOutBeforeRelease) {
+        App::FeatureTestAsyncBlocker::releaseBlocker();
+        {
+            std::unique_lock<std::mutex> lock(waiterState->mutex);
+            static_cast<void>(waiterState->changed.wait_for(lock, tests::scaledTimeout(5s), [&] {
+                return waiterState->returned;
+            }));
+        }
+        ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+        ASSERT_FALSE(ownerTimedOutBeforeRelease)
+            << "owner released before the non-owner wait became pending";
+    }
     ASSERT_EQ(ownerHeld.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
 
+    // The owner is now free to bind the coordinator and start the controlled
+    // preparation. The non-owner wait must remain pending while that happens.
     ASSERT_TRUE(App::FeatureTestAsyncBlocker::waitUntilStarted(tests::scaledTimeout(5s)));
     EXPECT_TRUE(doc()->recomputeCoordinator().status(admittedId).has_value());
+    bool waiterReturnedEarly = false;
+    {
+        std::lock_guard<std::mutex> lock(waiterState->mutex);
+        waiterReturnedEarly = waiterState->returned;
+    }
+    EXPECT_FALSE(waiterReturnedEarly)
+        << "non-owner wait returned before the publisher completed preparation";
+    EXPECT_FALSE(command.status().terminal());
+
     App::FeatureTestAsyncBlocker::releaseBlocker();
     ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    {
+        std::unique_lock<std::mutex> lock(waiterState->mutex);
+        ASSERT_TRUE(waiterState->changed.wait_for(lock, tests::scaledTimeout(5s), [&] {
+            return waiterState->returned;
+        }));
+        const auto snapshot = waiterState->snapshot;
+        EXPECT_EQ(snapshot.id, admittedId);
+        EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Completed) << snapshot.diagnostic;
+    }
+    waiter.join();
     const auto completed = command.status();
     EXPECT_EQ(completed.state, App::DocumentCommandState::Completed) << completed.diagnostic;
-    const auto terminal = recompute.wait(0ms);
-    EXPECT_EQ(terminal.id, admittedId);
-    EXPECT_EQ(terminal.state, App::DocumentRecomputeState::Completed) << terminal.diagnostic;
 }
 
 TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitReleasesAndRestoresTheGil)
