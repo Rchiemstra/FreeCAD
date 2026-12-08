@@ -150,6 +150,16 @@ void invokePostDurableSaveCheckpoint(
         hook(checkpoint);
     }
 }
+
+std::atomic<App::Internal::DocumentRecomputeTeardownListCaptureHook>
+    recomputeTeardownListCaptureHook {nullptr};
+
+void invokeRecomputeTeardownListCapture(const App::Document& document)
+{
+    if (const auto hook = recomputeTeardownListCaptureHook.load(std::memory_order_acquire)) {
+        hook(document);
+    }
+}
 #endif
 
 bool transactionStateBlocksRecoveryWrite(const DocumentP& documentPrivate)
@@ -578,6 +588,12 @@ void Internal::setDocumentPostDurableSaveCheckpointHookForTesting(
     const DocumentPostDurableSaveCheckpointHook hook) noexcept
 {
     postDurableSaveCheckpointHook.store(hook, std::memory_order_release);
+}
+
+void Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(
+    const DocumentRecomputeTeardownListCaptureHook hook) noexcept
+{
+    recomputeTeardownListCaptureHook.store(hook, std::memory_order_release);
 }
 #endif
 
@@ -7947,7 +7963,33 @@ void Document::finalizeCollaborationRecomputeTeardown()
         return;
     }
 
-    const auto teardownDocuments = GetApplication().getDocuments();
+    // Pin every published document before dereferencing its private state.
+    // The same lifetime gate backs Application::closeDocument(), which seals
+    // and drains it, so a GUI close cannot destroy a captured document between
+    // this capture and the teardown that uses its pointer. This document is
+    // already protected by its own lane and is not looked up through the
+    // registry.
+    std::vector<std::unique_ptr<DocumentCollaborationService::LifecyclePin>> teardownPins;
+    std::vector<Document*> teardownDocuments {this};
+    for (const auto& gate : GetApplication().activeCollaborationServiceLifetimeGates()) {
+        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+        auto* teardownDocument = pin->document();
+        if (!teardownDocument || teardownDocument == this) {
+            continue;
+        }
+        teardownDocuments.push_back(teardownDocument);
+        teardownPins.push_back(std::move(pin));
+    }
+    // Match the name ordering of the former application map traversal so the
+    // pending-removal drain and stable notification order stay unchanged.
+    std::sort(teardownDocuments.begin(),
+              teardownDocuments.end(),
+              [](const Document* left, const Document* right) {
+                  return std::string(left->getName()) < std::string(right->getName());
+              });
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    invokeRecomputeTeardownListCapture(*this);
+#endif
     std::size_t protectedDocumentCount = 0;
     try {
         for (auto* teardownDocument : teardownDocuments) {
