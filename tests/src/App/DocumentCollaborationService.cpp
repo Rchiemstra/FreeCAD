@@ -6758,6 +6758,17 @@ TEST_F(DeferredExternalRecomputeTest, enqueueUnknownFailurePoisonsSource)
     EXPECT_TRUE(_source->getMutationReadiness().poisoned);
 }
 
+TEST_F(DeferredExternalRecomputeTest, enqueueFailureWithStaleSourceIdentityDoesNotPoison)
+{
+    auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    ++record.sourceDocument.lifecycleEpoch;
+    Internal::failNextDeferredExternalEnqueue.store(1);
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
 TEST_F(DeferredExternalRecomputeTest, enqueueAdmissionRefusalPoisonsSource)
 {
     const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
