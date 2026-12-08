@@ -6758,6 +6758,16 @@ TEST_F(DeferredExternalRecomputeTest, enqueueUnknownFailurePoisonsSource)
     EXPECT_TRUE(_source->getMutationReadiness().poisoned);
 }
 
+TEST_F(DeferredExternalRecomputeTest, enqueueAdmissionRefusalPoisonsSource)
+{
+    const auto record = deferredExternalRecord(*_driven, *_source, *_drivenObject);
+    Internal::failNextDeferredExternalEnqueue.store(3);
+    Internal::DocumentStructuralCompatibilityTestAccess::enqueueDeferredExternalRecompute(
+        *_source, record);
+    _source->executionLane()->dispatchToOwner([] {});
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
+}
+
 TEST_F(DeferredExternalRecomputeTest, executeFailureAfterPinPoisonsBoth)
 {
     auto token =
@@ -7104,7 +7114,7 @@ TEST_F(DeferredExternalRecomputeTest, enqueueForShuttingDownLaneIsIgnored)
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }
 
-TEST_F(DeferredExternalRecomputeTest, deferredRetrySkipsShuttingDownTargetLane)
+TEST_F(DeferredExternalRecomputeTest, deferredRetryOnShuttingDownTargetLanePoisonsSource)
 {
     const auto name = GetApplication().getUniqueDocumentName("ExtRetryClosing");
     Document* closing = GetApplication().newDocument(name.c_str(), "Closing");
@@ -7133,8 +7143,9 @@ TEST_F(DeferredExternalRecomputeTest, deferredRetrySkipsShuttingDownTargetLane)
     });
     closing->executionLane()->requestShutdown("deferred external retry test");
     endAtomicPresentationMutationTarget(*_source);
+    _source->executionLane()->dispatchToOwner([] {});
     EXPECT_FALSE(closing->getMutationReadiness().poisoned);
-    EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+    EXPECT_TRUE(_source->getMutationReadiness().poisoned);
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)

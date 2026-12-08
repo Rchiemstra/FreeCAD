@@ -1976,6 +1976,8 @@ void Document::executeDeferredExternalRecompute(const CollaborationDeferredExter
                     });
                 }
                 catch (const DocumentWouldBlock&) {
+                    FC_ERR("Deferred external recompute retry refused by target lane");
+                    Document::poisonDeferredExternalRecomputeSource(record);
                 }
                 catch (...) {
                     Document::poisonDeferredExternalRecomputeSource(record);
@@ -2055,6 +2057,9 @@ void Document::enqueueDeferredExternalRecompute(
             if (failure == 1) {
                 throw std::runtime_error("deferred external enqueue failure test");
             }
+            if (failure == 3) {
+                throw DocumentWouldBlock("deferred external enqueue admission refused");
+            }
             throw 42;
         }
 #endif
@@ -2110,6 +2115,8 @@ void Document::enqueueDeferredExternalRecompute(
         }
     }
     catch (const DocumentWouldBlock&) {
+        FC_ERR("Deferred external recompute admission refused by target lane");
+        poisonDeferredExternalRecomputeSource(record);
     }
     catch (const std::exception& exception) {
         FC_ERR("Failed to queue deferred external recompute: " << exception.what());
