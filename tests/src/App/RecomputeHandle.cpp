@@ -745,6 +745,33 @@ TEST_F(RecomputeHandleTest, partialRecomputeResolvesLiveInputsForTheSecondPass)
     EXPECT_FALSE(second->isTouched());
 }
 
+TEST_F(RecomputeHandleTest, partialRecomputeSkipsNullAndForeignInputs)
+{
+    const std::string foreignName =
+        App::GetApplication().getUniqueDocumentName("foreignRecomputeInput");
+    auto* foreignDocument =
+        App::GetApplication().newDocument(foreignName.c_str(), "Foreign recompute input");
+    ASSERT_NE(foreignDocument, nullptr);
+    auto* foreign = foreignDocument->addObject<App::FeatureTest>("ForeignInput");
+    ASSERT_NE(foreign, nullptr);
+    foreign->touch();
+
+    auto* local = _document->addObject<App::FeatureTest>("LocalInput");
+    ASSERT_NE(local, nullptr);
+    local->touch();
+
+    bool hasError = true;
+    const int recomputed = _document->recompute({nullptr, foreign, local}, false, &hasError);
+    const int foreignExecutions = foreign->ExecCount.getValue();
+    const bool closed = App::GetApplication().closeDocument(foreignName.c_str());
+
+    EXPECT_FALSE(hasError);
+    EXPECT_EQ(recomputed, 1);
+    EXPECT_EQ(local->ExecCount.getValue(), 1);
+    EXPECT_EQ(foreignExecutions, 0);
+    EXPECT_TRUE(closed);
+}
+
 TEST_F(RecomputeHandleTest, syncRecomputeInsideACallerTransactionUndoesItsDerivedOutput)
 {
     auto* feature = _document->addObject<App::FeatureTestColumn>("NestedRecomputeColumn");
