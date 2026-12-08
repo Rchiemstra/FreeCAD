@@ -78,6 +78,14 @@ class PixiBootstrapTests(unittest.TestCase):
             self.assertEqual(builder.command_prefix(False), [])
             find.assert_not_called()
 
+    def test_native_build_without_cmake_fails_before_running_tools(self):
+        with (mock.patch.object(builder.sys, "argv", [str(BUILD_SCRIPT), "--no-pixi"]),
+              mock.patch.object(builder.shutil, "which", return_value=None),
+              mock.patch.object(builder, "run") as run):
+            with self.assertRaisesRegex(SystemExit, "cmake was not found"):
+                builder.main()
+            run.assert_not_called()
+
     def test_outdated_pixi_is_updated_to_required_version(self):
         calls = []
         originals = (
@@ -150,6 +158,30 @@ class PixiBootstrapTests(unittest.TestCase):
 
 
 class ConfigureTests(unittest.TestCase):
+    def test_invalid_preset_inheritance_has_an_actionable_error(self):
+        for presets in (
+            [{"name": "release", "inherits": "missing"}],
+            [{"name": "release", "inherits": "parent"}, {"name": "parent", "inherits": "release"}],
+        ):
+            with self.subTest(presets=presets), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "CMakePresets.json").write_text(json.dumps({"configurePresets": presets}))
+                with self.assertRaisesRegex(SystemExit, "Invalid configure preset inheritance"):
+                    builder.resolved_preset(root, "release")
+
+    def test_platform_executable_layouts_select_the_requested_configuration(self):
+        for platform, relative in (
+            ("win32", "bin/Debug/FreeCAD.exe"),
+            ("darwin", "bin/FreeCAD.app/Contents/MacOS/FreeCAD"),
+        ):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                executable = root / relative
+                executable.parent.mkdir(parents=True)
+                executable.touch()
+                with mock.patch.object(builder.sys, "platform", platform):
+                    self.assertEqual(builder.build_executable(root, "debug"), executable)
+
     def test_pixi_build_uses_platform_specific_conda_preset(self):
         expected = f"conda-{builder.host_platform_name()}-release"
         self.assertEqual(builder.configure_preset("release", True), expected)
@@ -239,6 +271,57 @@ class BuildWorkflowTests(unittest.TestCase):
         self.assertEqual(commands[1], ["pixi", "run", "--locked", "--", "cmake", "--build", str(self.build), "--config", "Release"])
         self.assertEqual(len(commands), 2)
 
+    def test_initial_build_configures_without_an_existing_cache(self):
+        self.cache.unlink()
+        code, commands = self.invoke()
+        self.assertEqual(code, 0)
+        self.assertTrue(any("--preset" in command for command in commands))
+        self.assertTrue(self.stamp.is_file())
+
+    def test_no_configure_requires_an_existing_cache(self):
+        self.cache.unlink()
+        with self.assertRaisesRegex(SystemExit, "Run without --no-configure first"):
+            self.invoke("--no-configure")
+
+    def test_relative_preset_build_directory_resolves_against_source_root(self):
+        path = self.root / "CMakePresets.json"
+        settings = json.loads(path.read_text())
+        next(preset for preset in settings["configurePresets"] if preset["name"] == "release")["binaryDir"] = "build/release"
+        path.write_text(json.dumps(settings))
+        code, commands = self.invoke()
+        self.assertEqual(code, 0)
+        build = next(command for command in commands if "--build" in command)
+        self.assertEqual(build[build.index("--build") + 1], str(self.build))
+
+    def test_matching_explicit_compiler_and_toolchain_keep_the_cache_compatible(self):
+        toolchain = self.root / "custom.cmake"
+        self.write_cache({**self.compatible_cache, "CMAKE_C_COMPILER": "clang",
+                          "CMAKE_CXX_COMPILER": "clang++", "CMAKE_TOOLCHAIN_FILE": str(toolchain)})
+        code, commands = self.invoke(f"--cmake-arg=-DCMAKE_TOOLCHAIN_FILE:FILEPATH={toolchain}")
+        self.assertEqual(code, 0)
+        self.assertTrue(any("--preset" in command for command in commands))
+
+    def test_invalid_build_options_do_not_start_tools(self):
+        for arguments in (
+            ("--fresh", "--no-configure"),
+            ("--result-file", "result.json", "--dry-run"),
+            ("--result-file", "result.json", "--configure-only"),
+            ("--result-file", "result.json", "--target", "FreeCADMain"),
+            ("--cmake-arg=-Bother-build",),
+        ):
+            with self.subTest(arguments=arguments), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    self.invoke(*arguments, runner=lambda *a, **k: self.fail("invalid options started a tool"))
+                self.assertEqual(error.exception.code, 2)
+
+    def test_test_and_install_commands_use_the_selected_configuration(self):
+        code, commands = self.invoke("--no-configure", "--test", "--install", "--jobs", "2", "--test-filter", "Unit")
+        self.assertEqual(code, 0)
+        ctest = next(command for command in commands if "ctest" in command)
+        install = next(command for command in commands if "--install" in command)
+        self.assertEqual(ctest[ctest.index("--build-config") + 1], "Release")
+        self.assertEqual(install[install.index("--config") + 1], "Release")
+
     def test_incompatible_cache_fails_before_install_or_cmake_even_without_configure(self):
         for option in ([], ["--no-configure"]):
             for overrides, reason in (({"CMAKE_GENERATOR": "Unix Makefiles"}, "generator"),
@@ -267,9 +350,15 @@ class BuildWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "generator"):
             self.invoke("--cmake-arg=-GUnix Makefiles")
 
-    def test_stale_configuration_cannot_be_bypassed_with_no_configure(self):
-        with self.assertRaisesRegex(SystemExit, "inputs changed"):
-            self.invoke("--no-configure")
+    def test_no_configure_uses_a_compatible_cache_without_repeating_configure_options(self):
+        for fingerprint in (None, "configured-with-additional-options"):
+            with self.subTest(fingerprint=fingerprint):
+                if fingerprint is not None:
+                    builder.write_configure_fingerprint(self.stamp, fingerprint)
+                code, commands = self.invoke("--no-configure")
+                self.assertEqual(code, 0)
+                self.assertTrue(any("--build" in command for command in commands))
+                self.assertFalse(any("--preset" in command for command in commands))
 
     def test_failed_configure_does_not_leave_a_success_stamp(self):
         builder.write_configure_fingerprint(self.stamp, "old")

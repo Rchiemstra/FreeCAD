@@ -1374,23 +1374,27 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
                     self.assertTrue(runner.call_args.kwargs["merge_output"])
 
     def test_suite_summary_preserves_stdout_stderr_order(self):
+        # This fixture checks subprocess stream ordering, not a GUI. Use the
+        # CLI runner so it does not depend on a working virtual display.
+        program = self.program.with_name("FreeCADCmd")
         for earlier, final, passes in (("OK", "FAILED (failures=1)", False),
                                        ("FAILED (failures=1)", "OK", True)):
             with self.subTest(final=final):
                 first = f"Ran 1 test in 0.1s\n\n{earlier}\n".encode()
                 last = f"Ran 1 test in 0.1s\n\n{final}\n".encode()
-                self.program.write_text(
+                program.write_text(
                     f"#!{sys.executable}\nimport os\n"
                     f"os.write(2, {first!r})\nos.write(1, {last!r})\n",
                 )
+                program.chmod(0o755)
                 if passes:
-                    self.assertEqual(gate.run_suite(self.build, "TestDraftGui", True, {}, self.root / "home"), 1)
+                    self.assertEqual(gate.run_suite(self.build, "TestDraftGui", False, {}, self.root / "home"), 1)
                 else:
                     with self.assertRaisesRegex(RuntimeError, "no successful final unittest summary"):
-                        gate.run_suite(self.build, "TestDraftGui", True, {}, self.root / "home")
-        self.program.write_text(f"#!{sys.executable}\nprint('failure detail')\nraise SystemExit(3)\n")
+                        gate.run_suite(self.build, "TestDraftGui", False, {}, self.root / "home")
+        program.write_text(f"#!{sys.executable}\nprint('failure detail')\nraise SystemExit(3)\n")
         with self.assertRaisesRegex(RuntimeError, r"command failed \(3\)"):
-            gate.run_suite(self.build, "TestDraftGui", True, {}, self.root / "home")
+            gate.run_suite(self.build, "TestDraftGui", False, {}, self.root / "home")
 
     def test_verdict_collects_gui_coverage_even_with_saved_plain_python_data(self):
         changed = {self.name: {3, 4, 5}}
@@ -1518,6 +1522,26 @@ class FasterPythonCoverageTests(unittest.TestCase):
             self.assertEqual(
                 gate._python_test_files(root, {"tools/tests/test_changed.py", "lib/widget.py"}),
                 ["tools/tests/test_changed.py", "tools/tests/test_widget_use.py"],
+            )
+
+    def test_root_entrypoint_selects_its_callers_without_unrelated_or_generated_tests(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            (root / "build_freecad.py").write_text("VALUE = 1\n", encoding="utf-8")
+            for name, reference in (
+                ("tests/launcher/test_build.py", "build_freecad"),
+                ("tests/other/test_unrelated.py", "unrelated"),
+                ("tools/mcp/example/tests/test_protocol.py", "protocol"),
+                ("build/debug/tests/test_copy.py", "build_freecad"),
+                (".pixi/envs/default/tests/test_dependency.py", "build_freecad"),
+                (".venv/tests/test_dependency.py", "build_freecad"),
+            ):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"# {reference}\ndef test_value():\n    assert True\n", encoding="utf-8")
+            self.assertEqual(
+                gate._python_test_files(root, {"build_freecad.py"}),
+                ["tests/launcher/test_build.py"],
             )
 
     def test_the_saved_result_is_used_only_for_the_same_commit_and_diff(self):

@@ -64,6 +64,25 @@ class BuildProcessTests(unittest.TestCase):
         self.assertFalse(marker.exists())
 
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "requires CMake and Ninja")
+    def test_separate_native_configure_and_build_keeps_configure_options(self):
+        # CI's plain Debug preset has no generator; the configure step selects
+        # Ninja explicitly, while the subsequent build only says --no-configure.
+        preset_file = self.root / "CMakePresets.json"
+        presets = json.loads(preset_file.read_text())
+        del presets["configurePresets"][0]["generator"]
+        preset_file.write_text(json.dumps(presets))
+        configured = self.run_builder(
+            "--no-pixi", "--configure-only", "--cmake-arg=-GNinja",
+            "--cmake-arg=-DLAUNCHER_CI_OPTION=kept",
+        )
+        self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+        built = self.run_builder("--no-pixi", "--no-configure")
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        self.assertNotIn("--preset", built.stdout)
+        cache = (self.root / "build/release/CMakeCache.txt").read_text()
+        self.assertIn("LAUNCHER_CI_OPTION:UNINITIALIZED=kept", cache)
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "requires CMake and Ninja")
     def test_native_cache_is_rejected_then_fresh_configure_recovers_and_stays_incremental(self):
         report = self.root / "result.json"
         native = self.run_builder("--no-pixi", "--result-file", str(report))

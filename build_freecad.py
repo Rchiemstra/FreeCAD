@@ -380,7 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-configure",
         action="store_true",
-        help="Skip CMake configure. Requires a configured tree with current configuration inputs.",
+        help="Skip CMake configure. Requires a configured tree with a compatible cache.",
     )
     parser.add_argument(
         "--configure-only",
@@ -515,8 +515,9 @@ def main() -> int:
         use_pixi=bool(prefix),
     )
     stamp_file = build_dir / ".build_freecad_configure.json"
-    if args.no_configure and not configured_with_fingerprint(stamp_file, fingerprint):
-        raise SystemExit("Build configuration inputs changed; run without --no-configure first.")
+    # CI and other split workflows configure with extra options in an earlier
+    # invocation. --no-configure uses that compatible cache without requiring
+    # callers to repeat its configure arguments or a wrapper-owned stamp.
     needs_configure = not args.no_configure and (
         args.configure or args.fresh
         or not cache_file.exists()
