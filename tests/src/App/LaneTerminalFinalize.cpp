@@ -968,6 +968,46 @@ TEST_F(LaneTerminalFinalize, boundRecomputeCancelsBeforeCoordinatorSubmission)
     }
 }
 
+TEST_F(LaneTerminalFinalize, directHandleWaitBeforeCoordinatorBindingReportsRunning)
+{
+    DocumentRecomputeSnapshot observed;
+    DocumentRecomputeId admittedId {0};
+    bool coordinatorBoundBeforeWait = true;
+    std::chrono::steady_clock::duration waitDuration {};
+
+    // The owner runs this dispatch before executeActiveRecompute submits the
+    // admitted command, so the direct handle wait starts pre-binding.
+    auto command = document->executionLane()->dispatchToOwner([&] {
+        auto admitted = submitLaneRecompute(*document, "direct-handle-prebinding-wait");
+        const auto admission = admitted.status();
+        if (!admission.recompute || admission.recompute->id == 0) {
+            throw std::runtime_error("admitted recompute has no observation");
+        }
+        admittedId = static_cast<DocumentRecomputeId>(admission.recompute->id);
+        coordinatorBoundBeforeWait = document->recomputeCoordinator().status(admittedId).has_value();
+        RecomputeHandle recompute(*document, admittedId);
+        const auto started = std::chrono::steady_clock::now();
+        observed = recompute.wait(kTimeout);
+        waitDuration = std::chrono::steady_clock::now() - started;
+        return admitted;
+    });
+    CommandDrain drain {command};
+
+    EXPECT_FALSE(coordinatorBoundBeforeWait);
+    EXPECT_EQ(observed.id, admittedId);
+    EXPECT_EQ(observed.state, DocumentRecomputeState::Running) << observed.diagnostic;
+    EXPECT_EQ(observed.diagnostic, "admitted; awaiting owner-thread coordinator submit");
+    EXPECT_LT(waitDuration, std::chrono::seconds(5));
+
+    const auto completed = waitForLaneCommand(command);
+    EXPECT_EQ(completed.state, DocumentCommandState::Completed) << completed.diagnostic;
+    RecomputeHandle recompute(*document, admittedId);
+    const auto terminal = recompute.wait(std::chrono::milliseconds(0));
+    EXPECT_EQ(terminal.id, admittedId);
+    EXPECT_EQ(terminal.state, DocumentRecomputeState::Completed) << terminal.diagnostic;
+    static_cast<void>(drain);
+}
+
 TEST_F(LaneTerminalFinalize, laneAndHandleWaitPublishPartialFailureOnce)
 {
     auto& kept = feature("Keep");

@@ -1239,6 +1239,170 @@ TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitOnOwnerReturnsWithoutBlocki
     ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
 }
 
+TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitInPreBindingWindowReportsRunning)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    auto* blocker = dynamic_cast<App::FeatureTestAsyncBlocker*>(
+        doc()->addObject("App::FeatureTestAsyncBlocker", "PreBindingBlocker")
+    );
+    ASSERT_NE(blocker, nullptr);
+    App::FeatureTestAsyncBlocker::resetBlocker();
+    struct ReleaseBlocker
+    {
+        ~ReleaseBlocker()
+        {
+            App::FeatureTestAsyncBlocker::releaseBlocker();
+        }
+    } releaseBlocker;
+    blocker->touch();
+
+    App::DocumentRecomputeSnapshot observed;
+    App::DocumentRecomputeId admittedId {0};
+    bool coordinatorBoundBeforeWait = true;
+    std::chrono::steady_clock::duration waitDuration {};
+
+    // The dispatch runs before executeActiveRecompute submits the admitted
+    // command, so the direct handle wait below starts before coordinator
+    // binding.
+    auto command = lane->dispatchToOwner([&] {
+        auto execution = doc()->executionHandle();
+        auto recomputeCommand = makeRecomputeCommand("prebinding-wait");
+        recomputeCommand.recompute->featureIds = {"PreBindingBlocker"};
+        const auto outcome = execution.trySubmit(std::move(recomputeCommand));
+        if (outcome.result != App::DocumentCommandSubmitResult::Accepted) {
+            throw std::runtime_error("blocking recompute was not admitted: " + outcome.diagnostic);
+        }
+        App::DocumentCommandHandle admitted(outcome.commandId, execution.identity());
+        const auto admission = admitted.status();
+        if (!admission.recompute || admission.recompute->id == 0) {
+            throw std::runtime_error("blocking recompute has no admission id");
+        }
+        admittedId = static_cast<App::DocumentRecomputeId>(admission.recompute->id);
+        coordinatorBoundBeforeWait = doc()->recomputeCoordinator().status(admittedId).has_value();
+        App::RecomputeHandle recompute(*doc(), admittedId);
+        const auto started = std::chrono::steady_clock::now();
+        observed = recompute.wait(tests::scaledTimeout(5s));
+        waitDuration = std::chrono::steady_clock::now() - started;
+        return admitted;
+    });
+
+    EXPECT_FALSE(coordinatorBoundBeforeWait);
+    EXPECT_EQ(observed.id, admittedId);
+    EXPECT_EQ(observed.state, App::DocumentRecomputeState::Running) << observed.diagnostic;
+    EXPECT_EQ(observed.diagnostic, "admitted; awaiting owner-thread coordinator submit");
+    EXPECT_LT(waitDuration, tests::scaledTimeout(2s));
+
+    // Binding and the controlled recompute execution can only begin after the
+    // owner returned from the pre-binding wait.
+    ASSERT_TRUE(App::FeatureTestAsyncBlocker::waitUntilStarted(tests::scaledTimeout(5s)));
+    const auto bound = doc()->recomputeCoordinator().status(admittedId);
+    ASSERT_TRUE(bound.has_value());
+    EXPECT_FALSE(bound->terminal());
+    EXPECT_FALSE(command.status().terminal());
+
+    App::FeatureTestAsyncBlocker::releaseBlocker();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    const auto completed = command.status();
+    EXPECT_EQ(completed.state, App::DocumentCommandState::Completed) << completed.diagnostic;
+
+    App::RecomputeHandle recompute(*doc(), admittedId);
+    const auto terminal = recompute.wait(0ms);
+    EXPECT_EQ(terminal.id, admittedId);
+    EXPECT_EQ(terminal.state, App::DocumentRecomputeState::Completed) << terminal.diagnostic;
+}
+
+TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitInPreBindingWindowDoesNotBlockNonOwnerPublisher)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    auto* blocker = dynamic_cast<App::FeatureTestAsyncBlocker*>(
+        doc()->addObject("App::FeatureTestAsyncBlocker", "PreBindingNonOwnerBlocker")
+    );
+    ASSERT_NE(blocker, nullptr);
+    App::FeatureTestAsyncBlocker::resetBlocker();
+    struct ReleaseBlocker
+    {
+        ~ReleaseBlocker()
+        {
+            App::FeatureTestAsyncBlocker::releaseBlocker();
+        }
+    } releaseBlocker;
+    blocker->touch();
+
+    struct SubmissionHold
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool holding {false};
+        bool release {false};
+    };
+
+    auto hold = std::make_shared<SubmissionHold>();
+    struct ReleaseOnExit
+    {
+        std::shared_ptr<SubmissionHold> state;
+        ~ReleaseOnExit()
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->release = true;
+            state->changed.notify_all();
+        }
+    } releaseOnExit {hold};
+
+    std::future<void> ownerHeld;
+    ASSERT_NO_THROW(ownerHeld = lane->postToOwner([state = hold] {
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->holding = true;
+        state->changed.notify_all();
+        state->changed.wait_for(lock, tests::scaledTimeout(5s), [&] { return state->release; });
+    }));
+    {
+        std::unique_lock<std::mutex> lock(hold->mutex);
+        ASSERT_TRUE(hold->changed.wait_for(lock, tests::scaledTimeout(5s), [&] {
+            return hold->holding;
+        }));
+    }
+
+    auto execution = doc()->executionHandle();
+    auto recomputeCommand = makeRecomputeCommand("prebinding-non-owner-wait");
+    recomputeCommand.recompute->featureIds = {"PreBindingNonOwnerBlocker"};
+    const auto outcome = execution.trySubmit(std::move(recomputeCommand));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted);
+    App::DocumentCommandHandle command(outcome.commandId, execution.identity());
+    const auto admission = command.status();
+    ASSERT_TRUE(admission.recompute);
+    ASSERT_NE(admission.recompute->id, 0U);
+    const auto admittedId = static_cast<App::DocumentRecomputeId>(admission.recompute->id);
+    EXPECT_FALSE(doc()->recomputeCoordinator().status(admittedId).has_value());
+
+    // A non-owner wait in the pre-binding window is bounded by its deadline
+    // and reports the admitted lane snapshot, not a closed document.
+    App::RecomputeHandle recompute(*doc(), admittedId);
+    const auto observed = recompute.wait(tests::scaledTimeout(100ms));
+    EXPECT_EQ(observed.id, admittedId);
+    EXPECT_EQ(observed.state, App::DocumentRecomputeState::Running) << observed.diagnostic;
+    EXPECT_NE(observed.diagnostic, "recompute document is no longer live");
+    EXPECT_FALSE(command.status().terminal());
+
+    {
+        std::lock_guard<std::mutex> lock(hold->mutex);
+        hold->release = true;
+    }
+    hold->changed.notify_all();
+    ASSERT_EQ(ownerHeld.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+
+    ASSERT_TRUE(App::FeatureTestAsyncBlocker::waitUntilStarted(tests::scaledTimeout(5s)));
+    EXPECT_TRUE(doc()->recomputeCoordinator().status(admittedId).has_value());
+    App::FeatureTestAsyncBlocker::releaseBlocker();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    const auto completed = command.status();
+    EXPECT_EQ(completed.state, App::DocumentCommandState::Completed) << completed.diagnostic;
+    const auto terminal = recompute.wait(0ms);
+    EXPECT_EQ(terminal.id, admittedId);
+    EXPECT_EQ(terminal.state, App::DocumentRecomputeState::Completed) << terminal.diagnostic;
+}
+
 TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitReleasesAndRestoresTheGil)
 {
     auto [command, id] = startBlockedRecompute();
