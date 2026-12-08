@@ -2907,8 +2907,9 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
         std::stringstream ss;
         ss << ifs.rdbuf();
         // Split the file content
+        const std::string responseText = ss.str();
         boost::char_separator<char> sep(" \n\r");
-        boost::tokenizer<boost::char_separator<char> > tok(ss.str(), sep);
+        boost::tokenizer<boost::char_separator<char> > tok(responseText, sep);
         std::vector<std::string> args2;
         copy(tok.begin(), tok.end(), back_inserter(args2));
         // Parse the file and store the options
