@@ -1425,6 +1425,13 @@ TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitInPreBindingWindowDoesNotBl
         }));
     }
 
+    // No public API exposes a pending-waiter counter: hasPendingWork() counts
+    // coordinator scheduler work, not waiting callers. Give the started worker
+    // a short scheduling opportunity before releasing the owner. This is not
+    // deterministic proof that wait() has entered; the assertions below still
+    // require that it has not returned while publication progresses.
+    std::this_thread::sleep_for(tests::scaledTimeout(50ms));
+
     bool ownerTimedOutBeforeRelease = false;
     {
         std::lock_guard<std::mutex> lock(hold->mutex);
