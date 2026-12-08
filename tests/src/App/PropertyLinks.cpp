@@ -26,8 +26,7 @@ class GeoFeature: public App::GeoFeature
     TYPESYSTEM_HEADER_WITH_OVERRIDE();
 
 public:
-    App::ElementNamePair getElementName(const char* name,
-                                        App::GeoFeature::ElementNameType type) const override
+    App::ElementNamePair getElementName(const char* name, App::GeoFeature::ElementNameType type) const override
     {
         (void)type;
         if (!name || !name[0]) {
@@ -226,8 +225,8 @@ TEST_F(PropertyLinksReferenceRegistryTest, ConcurrentIndexMutationKeepsSnapshots
     writer.get();
 
     EXPECT_FALSE(missing.load(std::memory_order_relaxed));
-    EXPECT_TRUE(App::PropertyLinkBase::getElementReferences(_child).empty());
-    EXPECT_TRUE(App::PropertyLinkBase::updateLabelReferences(_child, "Renamed").empty());
+    EXPECT_EQ(App::PropertyLinkBase::getElementReferences(_child).size(), 2U);
+    EXPECT_EQ(App::PropertyLinkBase::updateLabelReferences(_child, "Renamed").size(), 2U);
 }
 
 }  // namespace
