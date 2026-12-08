@@ -82,6 +82,8 @@ endif()
 target_compile_definitions(App_tests_run PRIVATE
     GEOMETRY_PROCESS_TEST_WORKER_PATH="$<TARGET_FILE:GeometryProcessTestWorker>"
     GEOMETRY_INSTALLED_WORKER_PATH="$<TARGET_FILE:FreeCADMainCmd>")
+set_property(SOURCE Application.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    FREECAD_CMD_PATH="$<TARGET_FILE:FreeCADMainCmd>")
 
 # The production backend deliberately resolves only a trusted sibling
 # FreeCADCmd.  Unix test executables live in tests/ while FreeCADCmd lives in
