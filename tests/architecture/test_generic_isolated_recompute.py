@@ -247,7 +247,7 @@ def test_private_feature_execution_has_only_full_recompute_and_detached_friend_c
     generic_source = _read(GENERIC_SOURCE)
     friend = _compact(_body(generic_source, "execute"))
     authoritative_friend = _compact(_body(generic_source, "executeAuthoritative"))
-    assert "recomputeAsync(objs,force,options)" in full
+    assert "recomputeAsync(inputs,force,options)" in full
     assert "_recomputeFeature(" not in full
     assert "_recomputeFeature(" not in facade
     assert "recomputeCoordinator()" in facade
