@@ -86,6 +86,7 @@
 #include "Application.h"
 #include "AutoSaver.h"
 #include "DocumentPresentationCapture.h"
+#include "private/GuiMainThreadSignalTestHooks.h"
 #include "ApplicationPy.h"
 #include "AxisOriginPy.h"
 #include "BitmapFactory.h"
@@ -620,6 +621,14 @@ void qtInvokeOnMain(std::function<void()>&& fn, bool blocking)
         result.get();
     }
 }
+
+namespace Test
+{
+App::Test::MainThreadSignalHooks mainThreadSignalHooks() noexcept
+{
+    return {&qtIsMainThread, &qtInvokeOnMain, &qtServiceMarshalledTasks};
+}
+}  // namespace Test
 
 }  // namespace Gui
 

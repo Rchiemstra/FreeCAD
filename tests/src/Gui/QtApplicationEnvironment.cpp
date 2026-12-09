@@ -7,6 +7,7 @@
 #include <App/MainThreadSignal.h>
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <Gui/Application.h>
+#include <Gui/private/GuiMainThreadSignalTestHooks.h>
 
 namespace
 {
@@ -46,16 +47,24 @@ public:
         const auto current = App::Test::currentMainThreadSignalHooks();
         const bool applicationNow = Gui::Application::Instance != nullptr;
         const bool hooksPresent = App::MainThreadSignalConfig::hasHooks();
+        const auto guiHooks = Gui::Test::mainThreadSignalHooks();
+        const bool guiOwned = current.isMainThread == guiHooks.isMainThread
+            && current.invoke == guiHooks.invoke && current.service == guiHooks.service;
 
         // A test may legitimately create Gui::Application itself, for example
-        // CollaborationDomainIntegrationStandalone. The constructor installs
-        // the application's own hooks, so a transition from no application to
-        // an application with hooks hands ownership to the application. Adopt
-        // the new owner instead of restoring the stale no-application pair.
-        // This is gated on the application transition: a null-to-non-null hook
-        // change without a new application is still a leak.
-        if (!applicationPresent && applicationNow && hooksPresent) {
+        // CollaborationDomainIntegrationStandalone. Accept only the pair the
+        // application installed; adopt it instead of restoring the stale
+        // no-application pair. Anything else is an initialization-time leak:
+        // restore the genuine application owner, not the stale pair.
+        if (!applicationPresent && applicationNow) {
+            if (guiOwned) {
+                hooksMissing = false;
+                return;
+            }
+            ADD_FAILURE() << "The test replaced the main-thread hooks of the new Gui::Application. "
+                             "Use tests::ScopedMainThreadHooks to restore them.";
             hooksMissing = false;
+            (void)App::Test::exchangeMainThreadSignalHooks(guiHooks);
             return;
         }
 
