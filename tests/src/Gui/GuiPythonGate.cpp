@@ -244,6 +244,13 @@ void resetProbeShutdownState()
     probeReleased = false;
 }
 
+template<typename Predicate>
+void requireSignal(
+    std::condition_variable& condition,
+    std::unique_lock<std::mutex>& lock,
+    Predicate predicate,
+    const char* what);
+
 void onProbeShutdown(Gui::detail::GilProbeTestPhase phase)
 {
     std::unique_lock lock(probeShutdownMutex);
@@ -255,14 +262,16 @@ void onProbeShutdown(Gui::detail::GilProbeTestPhase phase)
             probeShutdownCv.notify_all();
             // The pass depends on this notification, not on a timeout. The
             // timeout only keeps a regression from hanging the test process.
-            probeShutdownCv.wait(lock, [] { return allowProbeEntry; });
+            requireSignal(probeShutdownCv, lock, [] { return allowProbeEntry; }, "probe entry");
             probeEntered = Py_IsInitialized();
             break;
         case Gui::detail::GilProbeTestPhase::Released:
             probeReleased = true;
             probeShutdownCv.notify_all();
             break;
+        case Gui::detail::GilProbeTestPhase::ProbeReady:
         case Gui::detail::GilProbeTestPhase::BeforeAdmit:
+        case Gui::detail::GilProbeTestPhase::ShutdownWaitEntered:
             break;
         case Gui::detail::GilProbeTestPhase::ShutdownStarted:
             probeShutdownStarted = true;
@@ -277,6 +286,19 @@ bool waitForProbeShutdown(Predicate predicate)
 {
     std::unique_lock lock(probeShutdownMutex);
     return probeShutdownCv.wait_for(lock, std::chrono::seconds(10), predicate);
+}
+
+template<typename Predicate>
+void requireSignal(
+    std::condition_variable& condition,
+    std::unique_lock<std::mutex>& lock,
+    Predicate predicate,
+    const char* what)
+{
+    if (!condition.wait_for(lock, std::chrono::seconds(10), predicate)) {
+        std::fprintf(stderr, "timed out waiting for %s\n", what);
+        std::_Exit(2);
+    }
 }
 
 void failIfShutdownHangs(std::atomic<bool>& finished)
@@ -385,16 +407,30 @@ namespace
 {
 std::mutex lateAdmitMutex;
 std::condition_variable lateAdmitCv;
+bool lateProbeRequested = false;
+bool lateProbeReady = false;
 bool probeAtAdmit = false;
 bool lateShutdownStarted = false;
 
 void onLateAdmitProbe(Gui::detail::GilProbeTestPhase phase)
 {
     std::unique_lock lock(lateAdmitMutex);
-    if (phase == Gui::detail::GilProbeTestPhase::BeforeAdmit) {
+    if (phase == Gui::detail::GilProbeTestPhase::Requested) {
+        lateProbeRequested = true;
+        lateAdmitCv.notify_all();
+        // Do not enter the production 2 ms wait until the helper has already
+        // published a successful result; the later shutdown is coordinated by
+        // BeforeAdmit, not by winning a scheduling race.
+        requireSignal(lateAdmitCv, lock, [] { return lateProbeReady; }, "late probe result");
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::ProbeReady) {
+        lateProbeReady = true;
+        lateAdmitCv.notify_all();
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::BeforeAdmit) {
         probeAtAdmit = true;
         lateAdmitCv.notify_all();
-        lateAdmitCv.wait(lock, [] { return lateShutdownStarted; });
+        requireSignal(lateAdmitCv, lock, [] { return lateShutdownStarted; }, "late shutdown");
     }
     else if (phase == Gui::detail::GilProbeTestPhase::ShutdownStarted) {
         lateShutdownStarted = true;
@@ -420,7 +456,7 @@ TEST(GuiPythonGateShutdownDeathTest, LateAdmissionAfterShutdownIsRefused)
 
             std::thread shutdownThread([] {
                 std::unique_lock lock(lateAdmitMutex);
-                lateAdmitCv.wait(lock, [] { return probeAtAdmit; });
+                requireSignal(lateAdmitCv, lock, [] { return probeAtAdmit; }, "late admission");
                 lock.unlock();
                 Gui::GuiPythonGate::shutdownProbeService();
             });
@@ -453,7 +489,12 @@ void onPendingProbeShutdown(Gui::detail::GilProbeTestPhase phase)
         pendingProbeRequested = true;
         pendingProbeCv.notify_all();
         // Let shutdown publish _shutdown before this admission enters its wait.
-        pendingProbeCv.wait(lock, [] { return pendingProbeShutdownStarted; });
+        requireSignal(
+            pendingProbeCv,
+            lock,
+            [] { return pendingProbeShutdownStarted; },
+            "pending-probe shutdown"
+        );
     }
     else if (phase == Gui::detail::GilProbeTestPhase::ShutdownStarted) {
         pendingProbeShutdownStarted = true;
@@ -479,7 +520,12 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWakesPendingProbe)
 
             std::thread shutdownThread([] {
                 std::unique_lock lock(pendingProbeMutex);
-                pendingProbeCv.wait(lock, [] { return pendingProbeRequested; });
+                requireSignal(
+                    pendingProbeCv,
+                    lock,
+                    [] { return pendingProbeRequested; },
+                    "pending probe request"
+                );
                 lock.unlock();
                 Gui::GuiPythonGate::shutdownProbeService();
             });
@@ -490,6 +536,117 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWakesPendingProbe)
             EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
             shutdownThread.join();
             EXPECT_TRUE(pendingProbeShutdownStarted);
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+namespace
+{
+std::mutex concurrentShutdownMutex;
+std::condition_variable concurrentShutdownCv;
+bool concurrentHelperParked = false;
+bool concurrentHelperRelease = false;
+bool concurrentShutdownStarted = false;
+bool concurrentWaitEntered = false;
+
+void onConcurrentShutdown(Gui::detail::GilProbeTestPhase phase)
+{
+    std::unique_lock lock(concurrentShutdownMutex);
+    if (phase == Gui::detail::GilProbeTestPhase::BeforeAcquire) {
+        concurrentHelperParked = true;
+        concurrentShutdownCv.notify_all();
+        // Longer than the orchestration wait so a missing barrier produces a
+        // clean assertion failure rather than a helper-release timeout.
+        if (!concurrentShutdownCv.wait_for(
+                lock,
+                std::chrono::seconds(30),
+                [] { return concurrentHelperRelease; }
+            )) {
+            std::fputs("timed out waiting for concurrent helper release\n", stderr);
+            std::_Exit(2);
+        }
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::ShutdownStarted) {
+        concurrentShutdownStarted = true;
+        concurrentShutdownCv.notify_all();
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::ShutdownWaitEntered) {
+        concurrentWaitEntered = true;
+        concurrentShutdownCv.notify_all();
+    }
+}
+
+template<typename Predicate>
+bool waitForConcurrentShutdown(Predicate predicate)
+{
+    std::unique_lock lock(concurrentShutdownMutex);
+    return concurrentShutdownCv.wait_for(lock, std::chrono::seconds(10), predicate);
+}
+}  // namespace
+
+TEST(GuiPythonGateShutdownDeathTest, ConcurrentShutdownWaitsForHelperJoin)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            tests::ScopedMainThreadHooks hooks(&testIsMainThread, &testInvokeOnMain);
+            Gui::Application::initApplication();
+            {
+                std::lock_guard lock(concurrentShutdownMutex);
+                concurrentHelperParked = false;
+                concurrentHelperRelease = false;
+                concurrentShutdownStarted = false;
+                concurrentWaitEntered = false;
+            }
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(&onConcurrentShutdown);
+
+            const auto timedOut = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::ModelTouching,
+                [] {}
+            );
+            EXPECT_EQ(timedOut.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            EXPECT_TRUE(waitForConcurrentShutdown([] { return concurrentHelperParked; }));
+
+            std::atomic<bool> firstDone {false};
+            std::atomic<bool> secondDone {false};
+            std::thread first([&firstDone] {
+                Gui::GuiPythonGate::shutdownProbeService();
+                firstDone.store(true, std::memory_order_release);
+            });
+            EXPECT_TRUE(waitForConcurrentShutdown([] { return concurrentShutdownStarted; }));
+
+            std::thread second([&secondDone] {
+                Gui::GuiPythonGate::shutdownProbeService();
+                secondDone.store(true, std::memory_order_release);
+            });
+            const bool sawWait = waitForConcurrentShutdown([] { return concurrentWaitEntered; });
+            EXPECT_TRUE(sawWait);
+            EXPECT_FALSE(secondDone.load(std::memory_order_acquire));
+
+            {
+                std::lock_guard lock(concurrentShutdownMutex);
+                concurrentHelperRelease = true;
+                concurrentShutdownCv.notify_all();
+            }
+            first.join();
+            second.join();
+            EXPECT_TRUE(firstDone.load(std::memory_order_acquire));
+            EXPECT_TRUE(secondDone.load(std::memory_order_acquire));
+            if (::testing::Test::HasFailure()) {
+                std::fprintf(
+                    stderr,
+                    "concurrent shutdown: started=%d waitEntered=%d firstDone=%d secondDone=%d\n",
+                    concurrentShutdownStarted,
+                    concurrentWaitEntered,
+                    firstDone.load(std::memory_order_acquire),
+                    secondDone.load(std::memory_order_acquire)
+                );
+            }
             Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
             std::exit(::testing::Test::HasFailure() ? 1 : 0);
         },

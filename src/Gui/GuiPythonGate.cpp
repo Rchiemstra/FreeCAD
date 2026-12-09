@@ -78,23 +78,46 @@ public:
     }
 
     /**
-     * Close admission permanently and join the helper. The join runs outside
-     * _mutex so the helper can observe _shutdown and leave its waits. A second
-     * call joins nothing.
+     * Close admission permanently and join the helper. Every caller returns
+     * only after the join is complete. The join itself runs outside _mutex so
+     * the helper can observe _shutdown and leave its waits; concurrent callers
+     * wait on a completion barrier instead of seeing the swapped-out _thread.
      */
     void shutdown()
     {
         std::thread worker;
+        bool waitForCompletion = false;
         {
-            std::lock_guard<std::mutex> lock(_mutex);
+            std::unique_lock<std::mutex> lock(_mutex);
+            if (_shutdownComplete) {
+                return;
+            }
             _shutdown = true;
-            worker.swap(_thread);
+            if (_shutdownInProgress) {
+                waitForCompletion = true;
+            }
+            else {
+                _shutdownInProgress = true;
+                worker.swap(_thread);
+            }
         }
+        if (waitForCompletion) {
+            notifyProbeTestHook(detail::GilProbeTestPhase::ShutdownWaitEntered);
+            std::unique_lock<std::mutex> lock(_mutex);
+            _shutdownCv.wait(lock, [this] { return _shutdownComplete; });
+            return;
+        }
+
         _cv.notify_all();
         if (worker.joinable()) {
             notifyProbeTestHook(detail::GilProbeTestPhase::ShutdownStarted);
             worker.join();
         }
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _shutdownComplete = true;
+        }
+        _shutdownCv.notify_all();
     }
 
     /**
@@ -199,6 +222,7 @@ private:
                 _probeReady = true;
             }
             _cv.notify_one();
+            notifyProbeTestHook(detail::GilProbeTestPhase::ProbeReady);
 
             // Wait briefly for the caller to acquire before accepting a new request.
             {
@@ -211,8 +235,11 @@ private:
 
     std::mutex _mutex;
     std::condition_variable _cv;
+    std::condition_variable _shutdownCv;
     bool _busy {false};
     bool _shutdown {false};
+    bool _shutdownInProgress {false};
+    bool _shutdownComplete {false};
     bool _probeReady {false};
     bool _probeResult {false};
     // Declared last so all state members are initialized before the constructor starts the thread.
