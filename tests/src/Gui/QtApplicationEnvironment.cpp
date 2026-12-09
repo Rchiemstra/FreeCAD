@@ -38,15 +38,31 @@ public:
     void OnTestStart(const ::testing::TestInfo& /*test*/) override
     {
         previous = App::Test::currentMainThreadSignalHooks();
+        applicationPresent = Gui::Application::Instance != nullptr;
     }
 
     void OnTestEnd(const ::testing::TestInfo& /*test*/) override
     {
         const auto current = App::Test::currentMainThreadSignalHooks();
+        const bool applicationNow = Gui::Application::Instance != nullptr;
+        const bool hooksPresent = App::MainThreadSignalConfig::hasHooks();
+
+        // A test may legitimately create Gui::Application itself, for example
+        // CollaborationDomainIntegrationStandalone. The constructor installs
+        // the application's own hooks, so a transition from no application to
+        // an application with hooks hands ownership to the application. Adopt
+        // the new owner instead of restoring the stale no-application pair.
+        // This is gated on the application transition: a null-to-non-null hook
+        // change without a new application is still a leak.
+        if (!applicationPresent && applicationNow && hooksPresent) {
+            hooksMissing = false;
+            return;
+        }
+
         // Keep the original missing-hooks check: an identical saved/current
         // pair is still unsafe when Gui::Application expects hooks and both
         // sides are null.
-        const bool missing = Gui::Application::Instance && !App::MainThreadSignalConfig::hasHooks();
+        const bool missing = applicationNow && !hooksPresent;
         const bool changed = current.isMainThread != previous.isMainThread
             || current.invoke != previous.invoke || current.service != previous.service;
         if (!missing && !changed) {
@@ -68,6 +84,7 @@ public:
 
 private:
     App::Test::MainThreadSignalHooks previous {};
+    bool applicationPresent = false;
     // Only the first test is to blame for an already-missing pair; the ones
     // after it start in the same state.
     bool hooksMissing = false;
