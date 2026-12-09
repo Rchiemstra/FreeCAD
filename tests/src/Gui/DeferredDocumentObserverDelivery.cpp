@@ -328,7 +328,10 @@ private:
         state._changed.wait(lock, [&state] { return state._resume; });
     }
 
-    static thread_local PausedObserverEmission* _current;
+    // Inline so GCC 13 --coverage does not emit its invalid-line-number
+    // wrapper for this thread_local static (the out-of-class definition below
+    // triggered -Werror=coverage-invalid-line-number on the lane toolchain).
+    inline static thread_local PausedObserverEmission* _current = nullptr;
     std::mutex _mutex;
     std::condition_variable _changed;
     bool _paused {false};
@@ -337,8 +340,6 @@ private:
     std::exception_ptr _failure;
     std::thread _thread;
 };
-
-thread_local PausedObserverEmission* PausedObserverEmission::_current = nullptr;
 
 class ScopedPythonGuiObserver
 {
