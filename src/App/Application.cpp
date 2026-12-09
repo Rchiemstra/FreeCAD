@@ -583,6 +583,7 @@ Document* Application::newDocument(const char * proposedName, const char * propo
     doc->startExecutionLane(
         {collaborationIdentity.instanceId, collaborationIdentity.lifecycleEpoch});
     doc->setCollaborationRevisionPublicationSuppressed(false);
+    activateCollaborationServiceLifetime(doc->collaborationService());
 
     //NOLINTBEGIN
     // clang-format off
@@ -1105,6 +1106,13 @@ void Application::registerCollaborationServiceLifetime(
     position->second->document = &service.document();
 }
 
+void Application::activateCollaborationServiceLifetime(DocumentCollaborationService& service)
+{
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
+    _activeCollaborationServiceLifetimeGates[&service] =
+        _collaborationServiceLifetimeGates.at(&service);
+}
+
 std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
 Application::collaborationServiceLifetimeGate(
     const DocumentCollaborationService& service)
@@ -1116,10 +1124,24 @@ Application::collaborationServiceLifetimeGate(
         : found->second;
 }
 
+std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
+Application::activeCollaborationServiceLifetimeGates()
+{
+    std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>> gates;
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
+    gates.reserve(_activeCollaborationServiceLifetimeGates.size());
+    for (const auto& [service, gate] : _activeCollaborationServiceLifetimeGates) {
+        static_cast<void>(service);
+        gates.push_back(gate);
+    }
+    return gates;
+}
+
 void Application::unregisterCollaborationServiceLifetime(
     const DocumentCollaborationService* service)
 {
     std::lock_guard lock(_collaborationServiceLifetimeMutex);
+    _activeCollaborationServiceLifetimeGates.erase(service);
     _collaborationServiceLifetimeGates.erase(service);
 }
 
