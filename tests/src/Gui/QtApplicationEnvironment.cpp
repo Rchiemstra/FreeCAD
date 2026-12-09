@@ -30,8 +30,8 @@ public:
 // one leaves a replacement (or a cleared pair) behind, later recomputes deliver
 // signals on the document's worker thread, change live widgets there and
 // corrupt Qt's timer list. The crash then appears much later, in an unrelated
-// test, so blame the test that changed the hooks and restore them before the
-// next one starts.
+// test, so blame the test that changed the hooks, or the first test that runs
+// with the pair already missing, and restore them before the next one starts.
 class MainThreadHooksListener: public ::testing::EmptyTestEventListener
 {
 public:
@@ -43,18 +43,34 @@ public:
     void OnTestEnd(const ::testing::TestInfo& /*test*/) override
     {
         const auto current = App::Test::currentMainThreadSignalHooks();
-        if (current.isMainThread == previous.isMainThread && current.invoke == previous.invoke
-            && current.service == previous.service) {
+        // Keep the original missing-hooks check: an identical saved/current
+        // pair is still unsafe when Gui::Application expects hooks and both
+        // sides are null.
+        const bool missing = Gui::Application::Instance && !App::MainThreadSignalConfig::hasHooks();
+        const bool changed = current.isMainThread != previous.isMainThread
+            || current.invoke != previous.invoke || current.service != previous.service;
+        if (!missing && !changed) {
+            hooksMissing = false;
             return;
         }
-        ADD_FAILURE() << "The test did not restore the main-thread hooks of Gui::Application. "
-                         "Use tests::ScopedMainThreadHooks to restore them.";
+        if (missing && !hooksMissing) {
+            ADD_FAILURE() << "The test cleared the main-thread hooks of Gui::Application. "
+                             "Use tests::ScopedMainThreadHooks to restore them.";
+        }
+        if (changed) {
+            ADD_FAILURE() << "The test did not restore the main-thread hooks of Gui::Application. "
+                             "Use tests::ScopedMainThreadHooks to restore them.";
+        }
+        hooksMissing = missing;
         // A failing check must not expose later tests to unsafe GUI dispatch.
         (void)App::Test::exchangeMainThreadSignalHooks(previous);
     }
 
 private:
     App::Test::MainThreadSignalHooks previous {};
+    // Only the first test is to blame for an already-missing pair; the ones
+    // after it start in the same state.
+    bool hooksMissing = false;
 };
 
 [[maybe_unused]] const bool mainThreadHooksListener = [] {
