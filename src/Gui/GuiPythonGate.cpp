@@ -70,10 +70,7 @@ bool anyDocumentExecutionLaneBusy() noexcept
 class GilProbeService
 {
 public:
-    GilProbeService()
-        : _timeout(std::chrono::milliseconds(2))
-        , _thread([this] { threadMain(); })
-    {}
+    GilProbeService() : _thread([this] { threadMain(); }) {}
 
     ~GilProbeService()
     {
@@ -98,16 +95,6 @@ public:
             notifyProbeTestHook(detail::GilProbeTestPhase::ShutdownStarted);
             worker.join();
         }
-    }
-
-    void setTimeout(std::chrono::milliseconds timeout) noexcept
-    {
-        _timeout = timeout;
-    }
-
-    [[nodiscard]] std::chrono::milliseconds timeout() const noexcept
-    {
-        return _timeout;
     }
 
     /**
@@ -140,6 +127,7 @@ public:
                 Base::GilGuiHandoff::release();
             }
         } releaseHandoff;
+        notifyProbeTestHook(detail::GilProbeTestPhase::Requested);
 
         bool signalled = false;
         bool probeSucceeded = false;
@@ -227,7 +215,6 @@ private:
     bool _shutdown {false};
     bool _probeReady {false};
     bool _probeResult {false};
-    std::chrono::milliseconds _timeout;
     // Declared last so all state members are initialized before the constructor starts the thread.
     std::thread _thread;
 };
@@ -240,8 +227,8 @@ GilProbeService& gilProbeService()
 
 bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
-    auto& service = gilProbeService();
-    return service.tryAcquire(state, service.timeout());
+    using namespace std::chrono_literals;
+    return gilProbeService().tryAcquire(state, 2ms);
 }
 
 }  // namespace
@@ -249,11 +236,6 @@ bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 void GuiPythonGate::setProbeTestHook(void (*hook)(detail::GilProbeTestPhase))
 {
     g_probeTestHook.store(hook, std::memory_order_release);
-}
-
-void GuiPythonGate::setProbeTestTimeout(std::chrono::milliseconds timeout)
-{
-    gilProbeService().setTimeout(timeout);
 }
 
 void GuiPythonGate::shutdownProbeService()

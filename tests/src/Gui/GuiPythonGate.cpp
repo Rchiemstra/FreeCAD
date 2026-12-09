@@ -248,6 +248,8 @@ void onProbeShutdown(Gui::detail::GilProbeTestPhase phase)
 {
     std::unique_lock lock(probeShutdownMutex);
     switch (phase) {
+        case Gui::detail::GilProbeTestPhase::Requested:
+            break;
         case Gui::detail::GilProbeTestPhase::BeforeAcquire:
             probeParked = true;
             probeShutdownCv.notify_all();
@@ -305,11 +307,6 @@ public:
     static PyObject* invokeProbeShutdownAtExit()
     {
         return GuiPythonGate::invokeProbeShutdownAtExitForTest();
-    }
-
-    static void setProbeTestTimeout(std::chrono::milliseconds timeout)
-    {
-        GuiPythonGate::setProbeTestTimeout(timeout);
     }
 };
 }  // namespace Gui
@@ -446,19 +443,20 @@ namespace
 {
 std::mutex pendingProbeMutex;
 std::condition_variable pendingProbeCv;
-bool pendingProbeParked = false;
-bool pendingProbeRelease = false;
+bool pendingProbeRequested = false;
+bool pendingProbeShutdownStarted = false;
 
 void onPendingProbeShutdown(Gui::detail::GilProbeTestPhase phase)
 {
     std::unique_lock lock(pendingProbeMutex);
-    if (phase == Gui::detail::GilProbeTestPhase::BeforeAcquire) {
-        pendingProbeParked = true;
+    if (phase == Gui::detail::GilProbeTestPhase::Requested) {
+        pendingProbeRequested = true;
         pendingProbeCv.notify_all();
-        pendingProbeCv.wait(lock, [] { return pendingProbeRelease; });
+        // Let shutdown publish _shutdown before this admission enters its wait.
+        pendingProbeCv.wait(lock, [] { return pendingProbeShutdownStarted; });
     }
     else if (phase == Gui::detail::GilProbeTestPhase::ShutdownStarted) {
-        pendingProbeRelease = true;
+        pendingProbeShutdownStarted = true;
         pendingProbeCv.notify_all();
     }
 }
@@ -474,17 +472,14 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWakesPendingProbe)
             Gui::Application::initApplication();
             {
                 std::lock_guard lock(pendingProbeMutex);
-                pendingProbeParked = false;
-                pendingProbeRelease = false;
+                pendingProbeRequested = false;
+                pendingProbeShutdownStarted = false;
             }
-            // A long test-only deadline keeps the wait deterministic while the
-            // helper is parked; shutdown, not the deadline, must wake it.
-            Gui::GuiPythonGateTestAccess::setProbeTestTimeout(std::chrono::seconds(5));
             Gui::GuiPythonGateTestAccess::setProbeTestHook(&onPendingProbeShutdown);
 
             std::thread shutdownThread([] {
                 std::unique_lock lock(pendingProbeMutex);
-                pendingProbeCv.wait(lock, [] { return pendingProbeParked; });
+                pendingProbeCv.wait(lock, [] { return pendingProbeRequested; });
                 lock.unlock();
                 Gui::GuiPythonGate::shutdownProbeService();
             });
@@ -494,7 +489,7 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWakesPendingProbe)
             );
             EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
             shutdownThread.join();
-            EXPECT_TRUE(pendingProbeRelease);
+            EXPECT_TRUE(pendingProbeShutdownStarted);
             Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
             std::exit(::testing::Test::HasFailure() ? 1 : 0);
         },

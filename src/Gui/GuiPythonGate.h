@@ -5,7 +5,6 @@
 
 #include <FCGlobal.h>
 
-#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <string>
@@ -28,6 +27,7 @@ namespace detail
 /** Test-only observation points for the GIL probe helper's shutdown path. */
 enum class GilProbeTestPhase
 {
+    Requested,
     BeforeAcquire,
     Released,
     BeforeAdmit,
@@ -140,7 +140,6 @@ public:
 private:
     friend class GuiPythonGateTestAccess;
     static void setProbeTestHook(void (*hook)(detail::GilProbeTestPhase));
-    static void setProbeTestTimeout(std::chrono::milliseconds timeout);
     static _object* invokeProbeShutdownAtExitForTest();
 };
 
