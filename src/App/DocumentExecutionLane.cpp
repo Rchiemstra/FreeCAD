@@ -390,6 +390,28 @@ void DocumentExecutionLane::endRecoverySnapshotOwnerWork() noexcept
     _workAvailable.notify_all();
 }
 
+bool DocumentExecutionLane::unpinnedOwnerDispatchBlocksForeignClose() const noexcept
+{
+    // Caller holds _mutex. Lock order is lane mutex, then the lifetime gate.
+    if (_activeDispatchCount == 0 || isOwnerThread()
+        || std::this_thread::get_id() == _marshalledCloseThread) {
+        return false;
+    }
+    // GUI close stays refused for the whole dispatch. Headless close may
+    // proceed while a pin is held: close waits for that pin, so the dispatch
+    // unwinds before the document is deleted. With no pin left, closing would
+    // destroy the document under the running dispatch.
+    if (DocumentWouldBlock::isGuiThread()) {
+        return true;
+    }
+    const auto gate = _lifetimeGate;
+    if (!gate) {
+        return true;
+    }
+    std::lock_guard gateLock(gate->mutex);
+    return gate->activeAccesses == 0;
+}
+
 bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 {
     std::lock_guard lock(_mutex);
@@ -402,7 +424,7 @@ bool DocumentExecutionLane::permitsApplicationClose() const noexcept
         }
         return false;
     }
-    if (_activeDispatchCount > 0 && DocumentWouldBlock::isGuiThread() && !isOwnerThread()) {
+    if (unpinnedOwnerDispatchBlocksForeignClose()) {
         return false;
     }
     if (_applicationClosing) {
@@ -423,7 +445,7 @@ bool DocumentExecutionLane::tryBeginApplicationClose() noexcept
         }
         return false;
     }
-    if (_activeDispatchCount > 0 && DocumentWouldBlock::isGuiThread() && !isOwnerThread()) {
+    if (unpinnedOwnerDispatchBlocksForeignClose()) {
         return false;
     }
     if (_applicationClosing) {
@@ -439,6 +461,15 @@ void DocumentExecutionLane::cancelApplicationClose() noexcept
         std::lock_guard lock(_mutex);
         _applicationClosing = false;
     }
+    // Refused GUI close unseals the lifetime gate before cancelling. Observe
+    // that here, still before the owner may drain a queued external touch.
+    if (const auto hook = _beforeApplicationCloseWakeTestHook.load(std::memory_order_acquire)) {
+        try {
+            hook();
+        }
+        catch (...) {
+        }
+    }
     _workAvailable.notify_all();
 }
 
@@ -447,6 +478,7 @@ void DocumentExecutionLane::commitApplicationClose() noexcept
     std::deque<std::function<void(const std::function<void()>&)>> dropped;
     {
         std::lock_guard lock(_mutex);
+        _closeIrrevocable = true;
         _applicationClosing = true;
         dropped.swap(_dispatchQueue);
     }
@@ -915,6 +947,20 @@ void DocumentExecutionLane::drainDispatchQueue()
             auto current = std::move(task);
             current(finishDispatch);
         }
+    }
+}
+
+void DocumentExecutionLane::drainDispatchQueueUntil(const std::atomic<bool>& done)
+{
+    while (!done.load(std::memory_order_acquire)) {
+        drainDispatchQueue();
+        if (done.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::unique_lock lock(_mutex);
+        _workAvailable.wait(lock, [&] {
+            return done.load(std::memory_order_acquire) || !_dispatchQueue.empty();
+        });
     }
 }
 

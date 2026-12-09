@@ -78,6 +78,12 @@ namespace App
 namespace Internal
 {
 class SpreadsheetDerivedCacheOperation;
+struct CollaborationServiceLifetimeGate;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+// Deterministic failure injection for deferred external recompute tests.
+inline std::atomic<int> failNextDeferredExternalEnqueue {0};
+inline std::atomic<bool> failNextDeferredExternalExecute {false};
+#endif
 }
 using HasherMap = boost::bimap<StringHasherRef, int>;
 class Document;
@@ -154,9 +160,14 @@ struct CollaborationDeferredNotification
 
 struct CollaborationDeferredExternalRecompute
 {
-    Document* document {nullptr};
-    DocumentObject* object {nullptr};
+    DocumentIdentity document;
+    std::weak_ptr<Internal::CollaborationServiceLifetimeGate> lifetimeGate;
+    std::weak_ptr<Internal::RecomputeBacklinkTarget> object;
+    long objectId {0};
+    std::uint64_t attachmentId {0};
     std::vector<std::string> propertyNames;
+    DocumentIdentity sourceDocument;
+    std::weak_ptr<Internal::CollaborationServiceLifetimeGate> sourceLifetimeGate;
 };
 
 // Pimpl class
@@ -276,6 +287,8 @@ struct DocumentP
     mutable std::shared_mutex documentGraphMutex;
     std::atomic<unsigned int> documentGraphWritePending {0};
     std::atomic<std::thread::id> documentGraphWriteOwner {};
+    // Nested write-guard depth. Only the thread that owns the write lock touches it.
+    unsigned int documentGraphWriteDepth {0};
     // Leaf mutex guarding activeUndoTransaction, mUndoTransactions, mRedoTransactions,
     // mUndoMap, mRedoMap, and Transaction::Name against concurrent GUI/readiness reads.
     // Never hold across Transaction::apply(), Transaction deletion, or signal emission.
