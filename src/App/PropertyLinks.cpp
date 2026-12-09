@@ -67,7 +67,15 @@ namespace sp = std::placeholders;
 
 TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyLinkBase, App::Property)
 
+// These process-wide indexes are shared by independent document lanes. The
+// mutex protects both containers and the per-property registration sets. It is
+// a leaf lock: no callback (virtual property method) may run while it is held.
+// Readers copy the affected entries and release the lock before invoking
+// callbacks, so a callback may re-enter registration or unregistration. A
+// returned snapshot is independent of later index mutation; every registered
+// property unregisters under the same mutex before it is destroyed.
 // clang-format off
+static std::mutex linkReferenceMutex;
 static std::unordered_map<std::string, std::set<PropertyLinkBase*>> _LabelMap;
 static std::unordered_map<App::DocumentObject*, std::unordered_set<PropertyLinkBase*>> _ElementRefMap;
 // clang-format on
@@ -131,6 +139,7 @@ bool PropertyLinkBase::isSame(const Property& other) const
 
 void PropertyLinkBase::unregisterElementReference()
 {
+    std::lock_guard lock(linkReferenceMutex);
     for (auto obj : _ElementRefs) {
         auto it = _ElementRefMap.find(obj);
         if (it != _ElementRefMap.end()) {
@@ -143,7 +152,7 @@ void PropertyLinkBase::unregisterElementReference()
     _ElementRefs.clear();
 }
 
-void PropertyLinkBase::unregisterLabelReferences()
+void PropertyLinkBase::unregisterLabelReferencesLocked()
 {
     for (auto& label : _LabelRefs) {
         auto it = _LabelMap.find(label);
@@ -155,6 +164,12 @@ void PropertyLinkBase::unregisterLabelReferences()
         }
     }
     _LabelRefs.clear();
+}
+
+void PropertyLinkBase::unregisterLabelReferences()
+{
+    std::lock_guard lock(linkReferenceMutex);
+    unregisterLabelReferencesLocked();
 }
 
 void PropertyLinkBase::getLabelReferences(std::vector<std::string>& subs, const char* subname)
@@ -172,8 +187,9 @@ void PropertyLinkBase::getLabelReferences(std::vector<std::string>& subs, const 
 
 void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels, bool reset)
 {
+    std::lock_guard lock(linkReferenceMutex);
     if (reset) {
-        unregisterLabelReferences();
+        unregisterLabelReferencesLocked();
     }
     for (auto& label : labels) {
         auto res = _LabelRefs.insert(std::move(label));
@@ -185,15 +201,11 @@ void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels
 
 void PropertyLinkBase::checkLabelReferences(const std::vector<std::string>& subs, bool reset)
 {
-    if (reset) {
-        unregisterLabelReferences();
-    }
     std::vector<std::string> labels;
     for (auto& sub : subs) {
-        labels.clear();
         getLabelReferences(labels, sub.c_str());
-        registerLabelReferences(std::move(labels), false);
     }
+    registerLabelReferences(std::move(labels), reset);
 }
 
 std::string PropertyLinkBase::updateLabelReference(const App::DocumentObject* parent,
@@ -230,16 +242,18 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
     if (!obj || !obj->isAttachedToDocument()) {
         return ret;
     }
-    auto it = _LabelMap.find(obj->Label.getStrValue());
-    if (it == _LabelMap.end()) {
-        return ret;
+    std::set<PropertyLinkBase*> props;
+    {
+        std::lock_guard lock(linkReferenceMutex);
+        auto it = _LabelMap.find(obj->Label.getStrValue());
+        if (it == _LabelMap.end()) {
+            return ret;
+        }
+        props = it->second;
     }
     std::string ref("$");
     ref += obj->Label.getValue();
     ref += '.';
-    std::vector<PropertyLinkBase*> props;
-    props.reserve(it->second.size());
-    props.insert(props.end(), it->second.begin(), it->second.end());
     for (auto prop : props) {
         if (!prop->getContainer()) {
             continue;
@@ -266,16 +280,14 @@ static std::string propertyName(const Property* prop)
     return prop->getFullName();
 }
 
-const std::unordered_set<PropertyLinkBase*>&
+std::unordered_set<PropertyLinkBase*>
 PropertyLinkBase::getElementReferences(DocumentObject* feature)
 {
-    static std::unordered_set<PropertyLinkBase*> none;
-
+    std::lock_guard lock(linkReferenceMutex);
     auto it = _ElementRefMap.find(feature);
     if (it == _ElementRefMap.end()) {
-        return none;
+        return {};
     }
-
     return it->second;
 }
 
@@ -284,13 +296,15 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
     if (!feature || !feature->getNameInDocument()) {
         return;
     }
-    auto it = _ElementRefMap.find(feature);
-    if (it == _ElementRefMap.end()) {
-        return;
+    std::unordered_set<PropertyLinkBase*> props;
+    {
+        std::lock_guard lock(linkReferenceMutex);
+        auto it = _ElementRefMap.find(feature);
+        if (it == _ElementRefMap.end()) {
+            return;
+        }
+        props = it->second;
     }
-    std::vector<PropertyLinkBase*> props;
-    props.reserve(it->second.size());
-    props.insert(props.end(), it->second.begin(), it->second.end());
     for (auto prop : props) {
         if (prop->getContainer()) {
             try {
@@ -317,7 +331,12 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
         }
     }
 
-    for (auto reference : _ElementRefMap) {
+    decltype(_ElementRefMap) references;
+    {
+        std::lock_guard lock(linkReferenceMutex);
+        references = _ElementRefMap;
+    }
+    for (const auto& reference : references) {
         const bool targetIsNew = newDocSet.contains(reference.first->getDocument());
         for (auto prop : reference.second) {
             if (prop->getContainer()) {
@@ -339,6 +358,13 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
             }
         }
     }
+}
+
+void PropertyLinkBase::registerElementReference(App::DocumentObject* feature)
+{
+    std::lock_guard lock(linkReferenceMutex);
+    _ElementRefs.insert(feature);
+    _ElementRefMap[feature].insert(this);
 }
 
 void PropertyLinkBase::_registerElementReference(App::DocumentObject* obj,
@@ -367,9 +393,7 @@ void PropertyLinkBase::_registerElementReference(App::DocumentObject* obj,
         return;
     }
 
-    if (_ElementRefs.insert(geo).second) {
-        _ElementRefMap[geo].insert(this);
-    }
+    registerElementReference(geo);
 }
 
 class StringGuard
@@ -490,9 +514,7 @@ bool PropertyLinkBase::_updateElementReference(DocumentObject* feature,
         return false;
     }
 
-    if (_ElementRefs.insert(geo).second) {
-        _ElementRefMap[geo].insert(this);
-    }
+    registerElementReference(geo);
 
     if (!reverse) {
         if (elementName.newName.empty()) {
