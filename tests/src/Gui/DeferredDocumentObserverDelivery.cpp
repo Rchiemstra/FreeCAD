@@ -1156,6 +1156,32 @@ TEST_F(DeferredDocumentObserverDeliveryTest, CloseExclusionAndBlockingCloseDiagn
     _guiDocument = nullptr;
 }
 
+TEST_F(DeferredDocumentObserverDeliveryTest, CloseAdmissionRechecksTransactionLock)
+{
+    // The first admission check refuses a document that is already locked.
+    _document->lockTransaction();
+    EXPECT_FALSE(App::GetApplication().closeDocument(_documentName.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+    _document->unlockTransaction();
+
+    // A lock taken during lifecycle admission must be caught by the serialized
+    // recheck, proving the second check is not dead code.
+    bool lockedDuringAdmission = false;
+    const fastsignals::scoped_connection admission
+        = App::GetApplication().signalBeforeCloseDocumentLifecycleAdmission.connect(
+            [&](App::Document& document) {
+                if (&document == _document && !lockedDuringAdmission) {
+                    _document->lockTransaction();
+                    lockedDuringAdmission = true;
+                }
+            }
+        );
+    EXPECT_FALSE(App::GetApplication().closeDocument(_documentName.c_str()));
+    EXPECT_TRUE(lockedDuringAdmission);
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+    _document->unlockTransaction();
+}
+
 TEST_F(DeferredDocumentObserverDeliveryTest,
        DeferredNativeCreationDeliversOncePerIntendedSubscriber)
 {
