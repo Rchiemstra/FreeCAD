@@ -70,7 +70,10 @@ bool anyDocumentExecutionLaneBusy() noexcept
 class GilProbeService
 {
 public:
-    GilProbeService() : _thread([this] { threadMain(); }) {}
+    GilProbeService()
+        : _timeout(std::chrono::milliseconds(2))
+        , _thread([this] { threadMain(); })
+    {}
 
     ~GilProbeService()
     {
@@ -95,6 +98,16 @@ public:
             notifyProbeTestHook(detail::GilProbeTestPhase::ShutdownStarted);
             worker.join();
         }
+    }
+
+    void setTimeout(std::chrono::milliseconds timeout) noexcept
+    {
+        _timeout = timeout;
+    }
+
+    [[nodiscard]] std::chrono::milliseconds timeout() const noexcept
+    {
+        return _timeout;
     }
 
     /**
@@ -143,6 +156,7 @@ public:
             return false;
         }
 
+        notifyProbeTestHook(detail::GilProbeTestPhase::BeforeAdmit);
         // Probe has acquired and released the GIL; call Ensure now on our thread.
         // Shutdown may have started after the wait, so refuse the entry while
         // the interpreter is still guaranteed to be alive.
@@ -213,6 +227,7 @@ private:
     bool _shutdown {false};
     bool _probeReady {false};
     bool _probeResult {false};
+    std::chrono::milliseconds _timeout;
     // Declared last so all state members are initialized before the constructor starts the thread.
     std::thread _thread;
 };
@@ -225,8 +240,8 @@ GilProbeService& gilProbeService()
 
 bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
-    using namespace std::chrono_literals;
-    return gilProbeService().tryAcquire(state, 2ms);
+    auto& service = gilProbeService();
+    return service.tryAcquire(state, service.timeout());
 }
 
 }  // namespace
@@ -234,6 +249,11 @@ bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 void GuiPythonGate::setProbeTestHook(void (*hook)(detail::GilProbeTestPhase))
 {
     g_probeTestHook.store(hook, std::memory_order_release);
+}
+
+void GuiPythonGate::setProbeTestTimeout(std::chrono::milliseconds timeout)
+{
+    gilProbeService().setTimeout(timeout);
 }
 
 void GuiPythonGate::shutdownProbeService()
@@ -255,12 +275,30 @@ namespace
 PyObject* callShutdownProbeAtExit(PyObject* /*self*/, PyObject* /*args*/)
 {
     GuiPythonGate::shutdownProbeService();
-    Py_RETURN_NONE;
+    return Py_NewRef(Py_None);
 }
 
-PyMethodDef callShutdownProbeAtExitDef
-    = {"_gui_shutdown_probe_service", &callShutdownProbeAtExit, METH_NOARGS, nullptr};
+PyMethodDef makeShutdownProbeAtExitDef()
+{
+    PyMethodDef definition {};
+    definition.ml_name = "_gui_shutdown_probe_service";
+    definition.ml_meth = &callShutdownProbeAtExit;
+    definition.ml_flags = METH_NOARGS;
+    definition.ml_doc = nullptr;
+    return definition;
+}
+
+PyMethodDef& callShutdownProbeAtExitDef()
+{
+    static PyMethodDef definition = makeShutdownProbeAtExitDef();
+    return definition;
+}
 }  // namespace
+
+PyObject* GuiPythonGate::invokeProbeShutdownAtExitForTest()
+{
+    return callShutdownProbeAtExit(nullptr, nullptr);
+}
 
 void GuiPythonGate::registerProbeShutdownAtExit()
 {
@@ -275,18 +313,18 @@ void GuiPythonGate::registerProbeShutdownAtExit()
     if (!atexit) {
         throw Base::PyException();
     }
-    PyObject* callback = PyCFunction_New(&callShutdownProbeAtExitDef, nullptr);
+    PyObject* callback = PyCFunction_New(&callShutdownProbeAtExitDef(), nullptr);
     if (!callback) {
-        Py_DECREF(atexit);
+        Py_DecRef(atexit);
         throw Base::PyException();
     }
     PyObject* registered = PyObject_CallMethod(atexit, "register", "O", callback);
-    Py_DECREF(callback);
-    Py_DECREF(atexit);
+    Py_DecRef(callback);
+    Py_DecRef(atexit);
     if (!registered) {
         throw Base::PyException();
     }
-    Py_DECREF(registered);
+    Py_DecRef(registered);
 }
 
 namespace

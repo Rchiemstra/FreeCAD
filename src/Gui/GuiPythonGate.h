@@ -5,9 +5,12 @@
 
 #include <FCGlobal.h>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <string>
+
+struct _object;
 
 namespace App
 {
@@ -27,6 +30,7 @@ enum class GilProbeTestPhase
 {
     BeforeAcquire,
     Released,
+    BeforeAdmit,
     ShutdownStarted
 };
 }  // namespace detail
@@ -136,6 +140,8 @@ public:
 private:
     friend class GuiPythonGateTestAccess;
     static void setProbeTestHook(void (*hook)(detail::GilProbeTestPhase));
+    static void setProbeTestTimeout(std::chrono::milliseconds timeout);
+    static _object* invokeProbeShutdownAtExitForTest();
 };
 
 }  // namespace Gui

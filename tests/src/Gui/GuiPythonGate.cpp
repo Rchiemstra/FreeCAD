@@ -9,6 +9,7 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
+#include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/GuiPythonGate.h>
@@ -175,6 +176,53 @@ TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
 }
 
+TEST_F(GuiPythonGateTest, ProbeShutdownAtExitRegistrationIsRepeatable)
+{
+    Gui::GuiPythonGate::registerProbeShutdownAtExit();
+    EXPECT_TRUE(Py_IsInitialized());
+}
+
+TEST_F(GuiPythonGateTest, ProbeShutdownRegistrationReportsImportFailure)
+{
+    Base::PyGILStateLocker lock;
+    ASSERT_EQ(PyRun_SimpleString("import sys; sys.modules['atexit'] = None"), 0);
+    bool threw = false;
+    try {
+        Gui::GuiPythonGate::registerProbeShutdownAtExit();
+    }
+    catch (const Base::PyException&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+    ASSERT_EQ(PyRun_SimpleString("import sys; del sys.modules['atexit']"), 0);
+    ASSERT_EQ(PyRun_SimpleString("import atexit"), 0);
+}
+
+TEST_F(GuiPythonGateTest, ProbeShutdownRegistrationReportsRegisterFailure)
+{
+    Base::PyGILStateLocker lock;
+    ASSERT_EQ(
+        PyRun_SimpleString(
+            "import atexit; atexit._cez_register = atexit.register; atexit.register = None"
+        ),
+        0
+    );
+    bool threw = false;
+    try {
+        Gui::GuiPythonGate::registerProbeShutdownAtExit();
+    }
+    catch (const Base::PyException&) {
+        threw = true;
+    }
+    EXPECT_TRUE(threw);
+    ASSERT_EQ(
+        PyRun_SimpleString(
+            "import atexit; atexit.register = atexit._cez_register; del atexit._cez_register"
+        ),
+        0
+    );
+}
+
 namespace
 {
 
@@ -211,6 +259,8 @@ void onProbeShutdown(Gui::detail::GilProbeTestPhase phase)
         case Gui::detail::GilProbeTestPhase::Released:
             probeReleased = true;
             probeShutdownCv.notify_all();
+            break;
+        case Gui::detail::GilProbeTestPhase::BeforeAdmit:
             break;
         case Gui::detail::GilProbeTestPhase::ShutdownStarted:
             probeShutdownStarted = true;
@@ -250,6 +300,16 @@ public:
     static void setProbeTestHook(void (*hook)(detail::GilProbeTestPhase))
     {
         GuiPythonGate::setProbeTestHook(hook);
+    }
+
+    static PyObject* invokeProbeShutdownAtExit()
+    {
+        return GuiPythonGate::invokeProbeShutdownAtExitForTest();
+    }
+
+    static void setProbeTestTimeout(std::chrono::milliseconds timeout)
+    {
+        GuiPythonGate::setProbeTestTimeout(timeout);
     }
 };
 }  // namespace Gui
@@ -308,7 +368,135 @@ TEST(GuiPythonGateShutdownDeathTest, CleanupJoinsParkedProbeWithGilHeld)
             EXPECT_EQ(late.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
             Gui::GuiPythonGate::shutdownProbeService();
             Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
-            _Exit(::testing::Test::HasFailure() ? 1 : 0);
+            {
+                PyGILState_STATE atExitState = PyGILState_Ensure();
+                PyObject* none = Gui::GuiPythonGateTestAccess::invokeProbeShutdownAtExit();
+                EXPECT_NE(none, nullptr);
+                Py_XDECREF(none);
+                PyGILState_Release(atExitState);
+            }
+            // Normal exit flushes the coverage counters for this process; this
+            // test only runs in its own child and never finalizes Python.
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+namespace
+{
+std::mutex lateAdmitMutex;
+std::condition_variable lateAdmitCv;
+bool probeAtAdmit = false;
+bool lateShutdownStarted = false;
+
+void onLateAdmitProbe(Gui::detail::GilProbeTestPhase phase)
+{
+    std::unique_lock lock(lateAdmitMutex);
+    if (phase == Gui::detail::GilProbeTestPhase::BeforeAdmit) {
+        probeAtAdmit = true;
+        lateAdmitCv.notify_all();
+        lateAdmitCv.wait(lock, [] { return lateShutdownStarted; });
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::ShutdownStarted) {
+        lateShutdownStarted = true;
+        lateAdmitCv.notify_all();
+    }
+}
+}  // namespace
+
+TEST(GuiPythonGateShutdownDeathTest, LateAdmissionAfterShutdownIsRefused)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            tests::ScopedMainThreadHooks hooks(&testIsMainThread, &testInvokeOnMain);
+            Gui::Application::initApplication();
+            {
+                std::lock_guard lock(lateAdmitMutex);
+                probeAtAdmit = false;
+                lateShutdownStarted = false;
+            }
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(&onLateAdmitProbe);
+
+            std::thread shutdownThread([] {
+                std::unique_lock lock(lateAdmitMutex);
+                lateAdmitCv.wait(lock, [] { return probeAtAdmit; });
+                lock.unlock();
+                Gui::GuiPythonGate::shutdownProbeService();
+            });
+            const auto outcome = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::ModelTouching,
+                [] {}
+            );
+            EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            shutdownThread.join();
+            EXPECT_TRUE(lateShutdownStarted);
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+namespace
+{
+std::mutex pendingProbeMutex;
+std::condition_variable pendingProbeCv;
+bool pendingProbeParked = false;
+bool pendingProbeRelease = false;
+
+void onPendingProbeShutdown(Gui::detail::GilProbeTestPhase phase)
+{
+    std::unique_lock lock(pendingProbeMutex);
+    if (phase == Gui::detail::GilProbeTestPhase::BeforeAcquire) {
+        pendingProbeParked = true;
+        pendingProbeCv.notify_all();
+        pendingProbeCv.wait(lock, [] { return pendingProbeRelease; });
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::ShutdownStarted) {
+        pendingProbeRelease = true;
+        pendingProbeCv.notify_all();
+    }
+}
+}  // namespace
+
+TEST(GuiPythonGateShutdownDeathTest, ShutdownWakesPendingProbe)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            tests::ScopedMainThreadHooks hooks(&testIsMainThread, &testInvokeOnMain);
+            Gui::Application::initApplication();
+            {
+                std::lock_guard lock(pendingProbeMutex);
+                pendingProbeParked = false;
+                pendingProbeRelease = false;
+            }
+            // A long test-only deadline keeps the wait deterministic while the
+            // helper is parked; shutdown, not the deadline, must wake it.
+            Gui::GuiPythonGateTestAccess::setProbeTestTimeout(std::chrono::seconds(5));
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(&onPendingProbeShutdown);
+
+            std::thread shutdownThread([] {
+                std::unique_lock lock(pendingProbeMutex);
+                pendingProbeCv.wait(lock, [] { return pendingProbeParked; });
+                lock.unlock();
+                Gui::GuiPythonGate::shutdownProbeService();
+            });
+            const auto outcome = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::ModelTouching,
+                [] {}
+            );
+            EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            shutdownThread.join();
+            EXPECT_TRUE(pendingProbeRelease);
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
         },
         ::testing::ExitedWithCode(0),
         ""
@@ -369,7 +557,7 @@ TEST(GuiPythonGateShutdownDeathTest, HostFinalizationJoinsParkedProbe)
             }
             Gui::GuiPythonGate::shutdownProbeService();
             Gui::GuiPythonGate::registerProbeShutdownAtExit();
-            _Exit(::testing::Test::HasFailure() ? 1 : 0);
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
         },
         ::testing::ExitedWithCode(0),
         ""
