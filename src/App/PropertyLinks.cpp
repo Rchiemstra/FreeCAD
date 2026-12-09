@@ -5106,7 +5106,23 @@ PropertyXLinkSubList::PropertyXLinkSubList()
     setSyncSubObject(true);
 }
 
-PropertyXLinkSubList::~PropertyXLinkSubList() = default;
+PropertyXLinkSubList::~PropertyXLinkSubList()
+{
+    // PropertyCleaner detaches a queued property from its container before
+    // deleting it, and the container may already have been freed by a
+    // deferred document teardown. The child links must not call through their
+    // stale container pointers from their own destructors.
+    if (!getContainer()) {
+        detachChildLinks();
+    }
+}
+
+void PropertyXLinkSubList::detachChildLinks()
+{
+    for (auto& link : _Links) {
+        link.setContainer(nullptr);
+    }
+}
 
 namespace
 {
@@ -6090,7 +6106,26 @@ PropertyXLinkContainer::PropertyXLinkContainer()
     _LinkRestored = false;
 }
 
-PropertyXLinkContainer::~PropertyXLinkContainer() = default;
+PropertyXLinkContainer::~PropertyXLinkContainer()
+{
+    // See PropertyXLinkSubList: a deferred cleaner drain can delete this
+    // property after its container is gone.
+    if (!getContainer()) {
+        detachChildLinks();
+    }
+}
+
+void PropertyXLinkContainer::detachChildLinks()
+{
+    for (auto& link : _XLinks) {
+        link.second->setContainer(nullptr);
+    }
+    if (_XLinkRestores) {
+        for (auto& info : *_XLinkRestores) {
+            info.xlink->setContainer(nullptr);
+        }
+    }
+}
 
 void PropertyXLinkContainer::afterRestore()
 {

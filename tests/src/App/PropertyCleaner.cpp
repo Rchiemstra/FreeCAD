@@ -26,19 +26,126 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <thread>
 #include <vector>
 
+#include <App/Application.h>
+#include <App/Document.h>
+#include <App/FeatureTest.h>
 #include <App/Property.h>
 #include <App/PropertyContainer.h>
+#include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
+#include <Base/Reader.h>
+
+#include <src/App/InitApplication.h>
 
 namespace
 {
 
 class CleanerTestContainer final: public App::PropertyContainer
 {
+};
+
+class XLinkListProbe final: public App::PropertyXLinkList
+{
+public:
+    using App::PropertyXLinkSubList::detachChildLinks;
+
+    bool childrenDetached() const
+    {
+        for (const auto& link : _Links) {
+            if (link.getContainer()) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+class XLinkContainerProbe final: public App::PropertyXLinkContainer
+{
+public:
+    using App::PropertyXLinkContainer::detachChildLinks;
+
+    App::Property* Copy() const override
+    {
+        return nullptr;
+    }
+
+    void Paste(const App::Property&) override
+    {}
+
+    void getLinksTo(
+        std::vector<App::ObjectIdentifier>&,
+        App::DocumentObject*,
+        const char* = nullptr,
+        bool = false
+    ) const override
+    {}
+
+    bool adjustLink(const std::set<App::DocumentObject*>&) override
+    {
+        return false;
+    }
+
+    App::Property* CopyOnLinkReplace(
+        const App::DocumentObject*,
+        App::DocumentObject*,
+        App::DocumentObject*
+    ) const override
+    {
+        return nullptr;
+    }
+
+    void addLink(App::DocumentObject* object)
+    {
+        auto* link = createXLink();
+        link->setValue(object);
+        _XLinks[object->getFullName()].reset(link);
+    }
+
+    void addPlaceholderLink()
+    {
+        _XLinks["placeholder"].reset(createXLink());
+    }
+
+    void restoreLinks(const std::string& objectName)
+    {
+        const std::string xml = "<XLinks count=\"1\"><XLink name=\"" + objectName + "\"/></XLinks>";
+        std::stringstream data(xml);
+        Base::XMLReader reader("XLinks.xml", data);
+        Restore(reader);
+    }
+
+    bool xlinksDetached() const
+    {
+        for (const auto& entry : _XLinks) {
+            if (entry.second && entry.second->getContainer()) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+class GuardedCallbackContainer final: public App::PropertyContainer
+{
+public:
+    std::function<void()> callback;
+
+    void onChanged(const App::Property*) override
+    {
+        if (callback) {
+            callback();
+        }
+    }
 };
 
 class ReusableBarrier
@@ -272,4 +379,154 @@ TEST(PropertyCleaner, ConcurrentDetachedRestorationDestroysOnOwningThread)
     }
     EXPECT_EQ(callbacks.load(), threadCount * iterations);
     EXPECT_EQ(earlyDestructions.load(), 0);
+}
+
+class PropertyCleanerXLinkTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+
+    void SetUp() override
+    {
+        _docName = App::GetApplication().getUniqueDocumentName("cleaner-xlink");
+        _doc = App::GetApplication().newDocument(_docName.c_str(), "testUser");
+        ASSERT_NE(_doc, nullptr);
+        _owner = _doc->addObject<App::FeatureTest>("Owner");
+        _linked = _doc->addObject<App::FeatureTest>("Linked");
+        ASSERT_NE(_owner, nullptr);
+        ASSERT_NE(_linked, nullptr);
+    }
+
+    void TearDown() override
+    {
+        App::GetApplication().closeDocument(_docName.c_str());
+    }
+
+    // Queue a property for removal and free its container while a cleaner
+    // guard is still active. The guard drains the queue after the container is
+    // gone, which is the post-close teardown order from the regression.
+    void retireAfterContainerDestruction(App::Property* property)
+    {
+        GuardedCallbackContainer callbackContainer;
+        bool removed = false;
+        callbackContainer.callback = [&] {
+            removed = true;
+            App::Property::destroy(property);
+            _doc->removeObject(_owner->getNameInDocument());
+            poisonFreedContainer();
+        };
+
+        App::PropertyInteger driver;
+        driver.setContainer(&callbackContainer);
+        driver.setValue(1);
+
+        EXPECT_TRUE(removed);
+        EXPECT_EQ(_doc->getObject("Owner"), nullptr);
+    }
+
+    void poisonFreedContainer()
+    {
+        for (int index = 0; index < 64; ++index) {
+            auto block = std::make_unique<unsigned char[]>(sizeof(App::FeatureTest));
+            std::memset(block.get(), 0xAB, sizeof(App::FeatureTest));
+            _poison.push_back(std::move(block));
+        }
+    }
+
+    std::string _docName;
+    App::Document* _doc {};
+    App::FeatureTest* _owner {};
+    App::FeatureTest* _linked {};
+    std::vector<std::unique_ptr<unsigned char[]>> _poison;
+};
+
+TEST_F(PropertyCleanerXLinkTest, postCloseDrainRetiresPropertyXLinkList)
+{
+    auto* property = new XLinkListProbe;
+    property->setContainer(_owner);
+    property->setValues({_linked});
+    ASSERT_FALSE(property->childrenDetached());
+
+    retireAfterContainerDestruction(property);
+
+    // Reaching here means the queued list property was deleted only after the
+    // owner was gone, and its child links did not dereference the freed
+    // container in their destructors.
+}
+
+TEST_F(PropertyCleanerXLinkTest, postCloseDrainRetiresPropertyXLinkContainerLinks)
+{
+    auto* property = new XLinkContainerProbe;
+    property->setContainer(_owner);
+    property->addLink(_linked);
+    ASSERT_FALSE(property->xlinksDetached());
+
+    retireAfterContainerDestruction(property);
+}
+
+TEST_F(PropertyCleanerXLinkTest, postCloseDrainRetiresPropertyXLinkContainerRestores)
+{
+    auto* property = new XLinkContainerProbe;
+    property->setContainer(_owner);
+    property->restoreLinks("Linked");
+
+    retireAfterContainerDestruction(property);
+}
+
+TEST_F(PropertyCleanerXLinkTest, detachedXLinkListChildLinksAreCleared)
+{
+    XLinkListProbe property;
+    property.setContainer(_owner);
+    property.append(nullptr);
+    ASSERT_FALSE(property.childrenDetached());
+
+    property.setContainer(nullptr);
+    property.detachChildLinks();
+    EXPECT_TRUE(property.childrenDetached());
+
+    _doc->removeObject(_owner->getNameInDocument());
+}
+
+TEST_F(PropertyCleanerXLinkTest, detachedXLinkContainerLinksAreCleared)
+{
+    XLinkContainerProbe property;
+    property.setContainer(_owner);
+    property.addPlaceholderLink();
+    ASSERT_FALSE(property.xlinksDetached());
+
+    property.setContainer(nullptr);
+    property.detachChildLinks();
+    EXPECT_TRUE(property.xlinksDetached());
+
+    _doc->removeObject(_owner->getNameInDocument());
+}
+
+TEST_F(PropertyCleanerXLinkTest, detachedXLinkContainerRestoresAreCleared)
+{
+    XLinkContainerProbe property;
+    property.setContainer(_owner);
+    property.restoreLinks("Linked");
+    property.detachChildLinks();
+    property.afterRestore();
+    EXPECT_TRUE(property.xlinksDetached());
+
+    property.breakLink(_linked, false);
+    property.setContainer(nullptr);
+    _doc->removeObject(_owner->getNameInDocument());
+}
+
+TEST_F(PropertyCleanerXLinkTest, liveContainerDestructionKeepsChildCleanup)
+{
+    auto* list = new XLinkListProbe;
+    list->setContainer(_owner);
+    list->setValues({_linked});
+    delete list;
+
+    auto* container = new XLinkContainerProbe;
+    container->setContainer(_owner);
+    container->addPlaceholderLink();
+    delete container;
 }
