@@ -20,6 +20,17 @@ namespace Gui
 
 class ViewProvider;
 
+namespace detail
+{
+/** Test-only observation points for the GIL probe helper's shutdown path. */
+enum class GilProbeTestPhase
+{
+    BeforeAcquire,
+    Released,
+    ShutdownStarted
+};
+}  // namespace detail
+
 /** Classification for GUI-side Python admission. */
 enum class GuiPythonGateCallbackKind
 {
@@ -106,6 +117,25 @@ public:
 
     /** Optional delivery sink for queued pointer-free observer value events. */
     static void setObserverValueEventHandler(GuiPythonObserverValueEventHandler handler);
+
+    /**
+     * Stop admitting GIL probes, join the helper thread and leave the service
+     * permanently closed. Must run before Python is finalized. If the caller
+     * holds the GIL it is released across the join, because a helper already
+     * inside PyGILState_Ensure needs it to make progress.
+     */
+    static void shutdownProbeService();
+
+    /**
+     * Register shutdownProbeService with Python's atexit module so a host that
+     * finalizes the interpreter without App::Application::destruct still joins
+     * the helper while Python can run its exit callbacks.
+     */
+    static void registerProbeShutdownAtExit();
+
+private:
+    friend class GuiPythonGateTestAccess;
+    static void setProbeTestHook(void (*hook)(detail::GilProbeTestPhase));
 };
 
 }  // namespace Gui

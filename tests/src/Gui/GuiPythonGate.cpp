@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include <Python.h>
 #include <gtest/gtest.h>
 
 #include <App/Application.h>
+#include <App/CleanupProcess.h>
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
 #include <Base/Interpreter.h>
+#include <Gui/Application.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
 
@@ -15,6 +18,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -166,4 +173,205 @@ TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)
     event.payloadJson = "{\"name\":\"Box\"}";
     Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
+}
+
+namespace
+{
+
+std::mutex probeShutdownMutex;
+std::condition_variable probeShutdownCv;
+bool probeParked = false;
+bool allowProbeEntry = false;
+bool probeShutdownStarted = false;
+bool probeEntered = false;
+bool probeReleased = false;
+
+void resetProbeShutdownState()
+{
+    std::lock_guard lock(probeShutdownMutex);
+    probeParked = false;
+    allowProbeEntry = false;
+    probeShutdownStarted = false;
+    probeEntered = false;
+    probeReleased = false;
+}
+
+void onProbeShutdown(Gui::detail::GilProbeTestPhase phase)
+{
+    std::unique_lock lock(probeShutdownMutex);
+    switch (phase) {
+        case Gui::detail::GilProbeTestPhase::BeforeAcquire:
+            probeParked = true;
+            probeShutdownCv.notify_all();
+            // The pass depends on this notification, not on a timeout. The
+            // timeout only keeps a regression from hanging the test process.
+            probeShutdownCv.wait(lock, [] { return allowProbeEntry; });
+            probeEntered = Py_IsInitialized();
+            break;
+        case Gui::detail::GilProbeTestPhase::Released:
+            probeReleased = true;
+            probeShutdownCv.notify_all();
+            break;
+        case Gui::detail::GilProbeTestPhase::ShutdownStarted:
+            probeShutdownStarted = true;
+            allowProbeEntry = true;
+            probeShutdownCv.notify_all();
+            break;
+    }
+}
+
+template<typename Predicate>
+bool waitForProbeShutdown(Predicate predicate)
+{
+    std::unique_lock lock(probeShutdownMutex);
+    return probeShutdownCv.wait_for(lock, std::chrono::seconds(10), predicate);
+}
+
+void failIfShutdownHangs(std::atomic<bool>& finished)
+{
+    std::unique_lock lock(probeShutdownMutex);
+    if (!probeShutdownCv.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&finished] { return finished.load(std::memory_order_acquire); }
+        )) {
+        std::fputs("probe shutdown did not complete within 30 seconds\n", stderr);
+        std::_Exit(2);
+    }
+}
+
+}  // namespace
+
+namespace Gui
+{
+class GuiPythonGateTestAccess
+{
+public:
+    static void setProbeTestHook(void (*hook)(detail::GilProbeTestPhase))
+    {
+        GuiPythonGate::setProbeTestHook(hook);
+    }
+};
+}  // namespace Gui
+
+TEST(GuiPythonGateShutdownDeathTest, CleanupJoinsParkedProbeWithGilHeld)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            tests::ScopedMainThreadHooks hooks(&testIsMainThread, &testInvokeOnMain);
+            Gui::Application::initApplication();
+            resetProbeShutdownState();
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(&onProbeShutdown);
+
+            const auto timedOut = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::ModelTouching,
+                [] {}
+            );
+            EXPECT_EQ(timedOut.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            EXPECT_TRUE(waitForProbeShutdown([] { return probeParked; }));
+
+            // Hold the GIL across the cleanup hook. Application::destruct
+            // reaches the same helper with the interpreter still alive.
+            PyGILState_STATE state = PyGILState_Ensure();
+            EXPECT_TRUE(PyGILState_Check());
+
+            std::atomic<bool> finished {false};
+            std::thread watchdog([&finished] { failIfShutdownHangs(finished); });
+            App::CleanupProcess::callCleanup();
+            finished.store(true, std::memory_order_release);
+            probeShutdownCv.notify_all();
+            watchdog.join();
+
+            EXPECT_TRUE(probeShutdownStarted);
+            EXPECT_TRUE(probeEntered);
+            EXPECT_TRUE(probeReleased);
+            EXPECT_TRUE(Py_IsInitialized());
+            EXPECT_TRUE(PyGILState_Check());
+            if (::testing::Test::HasFailure()) {
+                std::fprintf(
+                    stderr,
+                    "cleanup shutdown: started=%d entered=%d released=%d initialized=%d\n",
+                    probeShutdownStarted,
+                    probeEntered,
+                    probeReleased,
+                    Py_IsInitialized()
+                );
+            }
+            PyGILState_Release(state);
+
+            const auto late = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::ModelTouching,
+                [] {}
+            );
+            EXPECT_EQ(late.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            Gui::GuiPythonGate::shutdownProbeService();
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
+            _Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+TEST(GuiPythonGateShutdownDeathTest, HostFinalizationJoinsParkedProbe)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            Py_Initialize();
+            PyObject* moduleDir = PyUnicode_DecodeFSDefault(FREECAD_TEST_PY_MODULE_DIR);
+            if (!moduleDir || PyList_Insert(PySys_GetObject("path"), 0, moduleDir) < 0) {
+                PyErr_Print();
+                std::_Exit(3);
+            }
+            Py_DECREF(moduleDir);
+            PyObject* gui = PyImport_ImportModule("FreeCADGui");
+            if (!gui) {
+                PyErr_Print();
+                std::_Exit(3);
+            }
+            Py_DECREF(gui);
+            tests::ScopedMainThreadHooks hooks(&testIsMainThread, &testInvokeOnMain);
+            resetProbeShutdownState();
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(&onProbeShutdown);
+
+            PyThreadState* saved = PyEval_SaveThread();
+            const auto timedOut = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::ModelTouching,
+                [] {}
+            );
+            PyEval_RestoreThread(saved);
+            EXPECT_EQ(timedOut.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            EXPECT_TRUE(waitForProbeShutdown([] { return probeParked; }));
+
+            std::atomic<bool> finished {false};
+            std::thread watchdog([&finished] { failIfShutdownHangs(finished); });
+            EXPECT_EQ(Py_FinalizeEx(), 0);
+            finished.store(true, std::memory_order_release);
+            probeShutdownCv.notify_all();
+            watchdog.join();
+
+            EXPECT_TRUE(probeShutdownStarted);
+            EXPECT_TRUE(probeEntered);
+            EXPECT_TRUE(probeReleased);
+            EXPECT_FALSE(Py_IsInitialized());
+            if (::testing::Test::HasFailure()) {
+                std::fprintf(
+                    stderr,
+                    "finalize shutdown: started=%d entered=%d released=%d initialized=%d\n",
+                    probeShutdownStarted,
+                    probeEntered,
+                    probeReleased,
+                    Py_IsInitialized()
+                );
+            }
+            Gui::GuiPythonGate::shutdownProbeService();
+            Gui::GuiPythonGate::registerProbeShutdownAtExit();
+            _Exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
 }

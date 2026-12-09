@@ -28,10 +28,18 @@ namespace Gui
 namespace
 {
 
+std::atomic<void (*)(detail::GilProbeTestPhase)> g_probeTestHook {nullptr};
 std::mutex g_queueMutex;
 std::deque<GuiPythonGateCallback> g_deferredCallbacks;
 std::deque<GuiPythonObserverValueEvent> g_deferredObserverEvents;
 GuiPythonObserverValueEventHandler g_observerHandler;
+
+void notifyProbeTestHook(detail::GilProbeTestPhase phase)
+{
+    if (auto hook = g_probeTestHook.load(std::memory_order_acquire)) {
+        hook(phase);
+    }
+}
 
 bool anyDocumentExecutionLaneBusy() noexcept
 {
@@ -66,13 +74,26 @@ public:
 
     ~GilProbeService()
     {
+        shutdown();
+    }
+
+    /**
+     * Close admission permanently and join the helper. The join runs outside
+     * _mutex so the helper can observe _shutdown and leave its waits. A second
+     * call joins nothing.
+     */
+    void shutdown()
+    {
+        std::thread worker;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _shutdown = true;
+            worker.swap(_thread);
         }
-        _cv.notify_one();
-        if (_thread.joinable()) {
-            _thread.join();
+        _cv.notify_all();
+        if (worker.joinable()) {
+            notifyProbeTestHook(detail::GilProbeTestPhase::ShutdownStarted);
+            worker.join();
         }
     }
 
@@ -108,18 +129,31 @@ public:
         } releaseHandoff;
 
         bool signalled = false;
+        bool probeSucceeded = false;
         {
             std::unique_lock<std::mutex> lock(_mutex);
-            signalled = _cv.wait_for(lock, timeout, [this] { return _probeReady; });
+            signalled = _cv.wait_for(lock, timeout, [this] { return _probeReady || _shutdown; });
+            probeSucceeded = signalled && _probeReady && _probeResult && !_shutdown;
+            if (!probeSucceeded) {
+                _busy = false;
+            }
         }
-        if (!signalled || !_probeResult) {
-            std::lock_guard<std::mutex> lock(_mutex);
-            _busy = false;
+        if (!probeSucceeded) {
             _cv.notify_one();
             return false;
         }
 
         // Probe has acquired and released the GIL; call Ensure now on our thread.
+        // Shutdown may have started after the wait, so refuse the entry while
+        // the interpreter is still guaranteed to be alive.
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            if (_shutdown) {
+                _busy = false;
+                _cv.notify_one();
+                return false;
+            }
+        }
         *outState = PyGILState_Ensure();
 
         {
@@ -152,8 +186,10 @@ private:
                 continue;
             }
 
+            notifyProbeTestHook(detail::GilProbeTestPhase::BeforeAcquire);
             PyGILState_STATE probeState = PyGILState_Ensure();
             PyGILState_Release(probeState);
+            notifyProbeTestHook(detail::GilProbeTestPhase::Released);
 
             {
                 std::lock_guard<std::mutex> lock(_mutex);
@@ -192,6 +228,69 @@ bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
     using namespace std::chrono_literals;
     return gilProbeService().tryAcquire(state, 2ms);
 }
+
+}  // namespace
+
+void GuiPythonGate::setProbeTestHook(void (*hook)(detail::GilProbeTestPhase))
+{
+    g_probeTestHook.store(hook, std::memory_order_release);
+}
+
+void GuiPythonGate::shutdownProbeService()
+{
+    GilProbeService& service = gilProbeService();
+    // Finalization restores the main thread state directly. Join the helper
+    // only after this thread has dropped the GIL, then put that state back.
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        PyThreadState* saved = PyEval_SaveThread();
+        service.shutdown();
+        PyEval_RestoreThread(saved);
+        return;
+    }
+    service.shutdown();
+}
+
+namespace
+{
+PyObject* callShutdownProbeAtExit(PyObject* /*self*/, PyObject* /*args*/)
+{
+    GuiPythonGate::shutdownProbeService();
+    Py_RETURN_NONE;
+}
+
+PyMethodDef callShutdownProbeAtExitDef
+    = {"_gui_shutdown_probe_service", &callShutdownProbeAtExit, METH_NOARGS, nullptr};
+}  // namespace
+
+void GuiPythonGate::registerProbeShutdownAtExit()
+{
+    if (!Py_IsInitialized()) {
+        return;
+    }
+    // initApplication runs both with the GIL held (FreeCADGui import) and
+    // after InterpreterSingleton::init has released it (MainGui).
+    Base::PyGILStateLocker lock;
+
+    PyObject* atexit = PyImport_ImportModule("atexit");
+    if (!atexit) {
+        throw Base::PyException();
+    }
+    PyObject* callback = PyCFunction_New(&callShutdownProbeAtExitDef, nullptr);
+    if (!callback) {
+        Py_DECREF(atexit);
+        throw Base::PyException();
+    }
+    PyObject* registered = PyObject_CallMethod(atexit, "register", "O", callback);
+    Py_DECREF(callback);
+    Py_DECREF(atexit);
+    if (!registered) {
+        throw Base::PyException();
+    }
+    Py_DECREF(registered);
+}
+
+namespace
+{
 
 /**
  * Non-blocking GIL ownership for GUI admission.
