@@ -314,6 +314,55 @@ void failIfShutdownHangs(std::atomic<bool>& finished)
     }
 }
 
+// Bounds a join that follows an already-observed handshake. The watchdog has
+// its own condition variable and exits the process with a diagnostic if the
+// join does not complete; it never detaches the worker.
+class JoinWatchdog
+{
+public:
+    explicit JoinWatchdog(const char* what)
+        : _what(what)
+        , _thread([this] {
+            std::unique_lock lock(_mutex);
+            if (!_cv.wait_for(
+                    lock,
+                    std::chrono::seconds(10),
+                    [this] { return _done.load(std::memory_order_acquire); }
+                )) {
+                std::fprintf(stderr, "timed out joining %s\n", _what);
+                std::_Exit(2);
+            }
+        })
+    {}
+
+    ~JoinWatchdog()
+    {
+        complete();
+    }
+
+    void complete()
+    {
+        {
+            std::lock_guard lock(_mutex);
+            _done.store(true, std::memory_order_release);
+        }
+        _cv.notify_all();
+        if (_thread.joinable()) {
+            _thread.join();
+        }
+    }
+
+    JoinWatchdog(const JoinWatchdog&) = delete;
+    JoinWatchdog& operator=(const JoinWatchdog&) = delete;
+
+private:
+    const char* _what;
+    std::mutex _mutex;
+    std::condition_variable _cv;
+    std::atomic<bool> _done {false};
+    std::thread _thread;
+};
+
 }  // namespace
 
 namespace Gui
@@ -465,7 +514,9 @@ TEST(GuiPythonGateShutdownDeathTest, LateAdmissionAfterShutdownIsRefused)
                 [] {}
             );
             EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            JoinWatchdog joinWatchdog("late admission shutdown");
             shutdownThread.join();
+            joinWatchdog.complete();
             EXPECT_TRUE(lateShutdownStarted);
             Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
             std::exit(::testing::Test::HasFailure() ? 1 : 0);
@@ -534,7 +585,9 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWakesPendingProbe)
                 [] {}
             );
             EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::RejectedGilBusy);
+            JoinWatchdog joinWatchdog("pending-probe shutdown");
             shutdownThread.join();
+            joinWatchdog.complete();
             EXPECT_TRUE(pendingProbeShutdownStarted);
             Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
             std::exit(::testing::Test::HasFailure() ? 1 : 0);
@@ -633,8 +686,10 @@ TEST(GuiPythonGateShutdownDeathTest, ConcurrentShutdownWaitsForHelperJoin)
                 concurrentHelperRelease = true;
                 concurrentShutdownCv.notify_all();
             }
+            JoinWatchdog joinWatchdog("concurrent shutdown");
             first.join();
             second.join();
+            joinWatchdog.complete();
             EXPECT_TRUE(firstDone.load(std::memory_order_acquire));
             EXPECT_TRUE(secondDone.load(std::memory_order_acquire));
             if (::testing::Test::HasFailure()) {
