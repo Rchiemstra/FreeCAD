@@ -69,13 +69,17 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyLinkBase, App::Property)
 
 // These process-wide indexes are shared by independent document lanes. The
 // mutex protects both containers and the per-property registration sets. It is
-// a leaf lock: no callback (virtual property method) may run while it is held.
-// Readers copy the affected entries and release the lock before invoking
-// callbacks, so a callback may re-enter registration or unregistration. A
-// returned snapshot is independent of later index mutation; every registered
-// property unregisters under the same mutex before it is destroyed.
+// recursive because the property callbacks used below may register or
+// unregister references on the same thread. The update helpers copy the
+// affected entries and then keep this mutex for the whole traversal, including
+// the callbacks. Every registered property unregisters under the same mutex in
+// its destructor before its storage is released, so a PropertyLinkBase address
+// taken from either index stays allocated until the traversal that uses it has
+// finished. Do not retain such a pointer after the helper returns.
+// getElementReferences() is the explicit snapshot API: the returned set is
+// independent of later index mutation, but its addresses are only identities.
 // clang-format off
-static std::mutex linkReferenceMutex;
+static std::recursive_mutex linkReferenceMutex;
 static std::unordered_map<std::string, std::set<PropertyLinkBase*>> _LabelMap;
 static std::unordered_map<App::DocumentObject*, std::unordered_set<PropertyLinkBase*>> _ElementRefMap;
 // clang-format on
@@ -242,19 +246,18 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
     if (!obj || !obj->isAttachedToDocument()) {
         return ret;
     }
-    std::set<PropertyLinkBase*> props;
-    {
-        std::lock_guard lock(linkReferenceMutex);
-        auto it = _LabelMap.find(obj->Label.getStrValue());
-        if (it == _LabelMap.end()) {
-            return ret;
-        }
-        props = it->second;
+    // Hold the registry lock across the callbacks as well: a property may be
+    // destroyed by another lane, and its destructor unregisters under this same
+    // mutex before releasing the storage the callback is using.
+    std::lock_guard lock(linkReferenceMutex);
+    auto it = _LabelMap.find(obj->Label.getStrValue());
+    if (it == _LabelMap.end()) {
+        return ret;
     }
     std::string ref("$");
     ref += obj->Label.getValue();
     ref += '.';
-    for (auto prop : props) {
+    for (auto prop : it->second) {
         if (!prop->getContainer()) {
             continue;
         }
@@ -296,15 +299,15 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
     if (!feature || !feature->getNameInDocument()) {
         return;
     }
-    std::unordered_set<PropertyLinkBase*> props;
-    {
-        std::lock_guard lock(linkReferenceMutex);
-        auto it = _ElementRefMap.find(feature);
-        if (it == _ElementRefMap.end()) {
-            return;
-        }
-        props = it->second;
+    // Copy the members for iteration, but keep the registry lock while every
+    // copied address is used. The copy tolerates re-entrant registration that
+    // changes the live set; the lock keeps registered properties alive.
+    std::lock_guard lock(linkReferenceMutex);
+    auto it = _ElementRefMap.find(feature);
+    if (it == _ElementRefMap.end()) {
+        return;
     }
+    std::unordered_set<PropertyLinkBase*> props = it->second;
     for (auto prop : props) {
         if (prop->getContainer()) {
             try {
@@ -331,11 +334,10 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
         }
     }
 
-    decltype(_ElementRefMap) references;
-    {
-        std::lock_guard lock(linkReferenceMutex);
-        references = _ElementRefMap;
-    }
+    // The copy keeps iteration valid across re-entrant registration; the lock
+    // is held while the copied properties and feature addresses are used.
+    std::lock_guard lock(linkReferenceMutex);
+    decltype(_ElementRefMap) references = _ElementRefMap;
     for (const auto& reference : references) {
         const bool targetIsNew = newDocSet.contains(reference.first->getDocument());
         for (auto prop : reference.second) {
