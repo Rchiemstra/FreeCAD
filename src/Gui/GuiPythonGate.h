@@ -5,6 +5,7 @@
 
 #include <FCGlobal.h>
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <string>
@@ -19,6 +20,16 @@ namespace Gui
 {
 
 class ViewProvider;
+
+namespace detail
+{
+/** Observable points of the GUI-side GIL probe, used by the regression tests. */
+enum class GilProbePhase
+{
+    Released,
+    BeforeAcquire
+};
+}  // namespace detail
 
 /** Classification for GUI-side Python admission. */
 enum class GuiPythonGateCallbackKind
@@ -106,6 +117,10 @@ public:
 
     /** Optional delivery sink for queued pointer-free observer value events. */
     static void setObserverValueEventHandler(GuiPythonObserverValueEventHandler handler);
+
+private:
+    friend class GuiPythonGateTestAccess;
+    static void setProbeHook(void (*hook)(detail::GilProbePhase), std::chrono::milliseconds timeout);
 };
 
 }  // namespace Gui

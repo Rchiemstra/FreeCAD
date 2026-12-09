@@ -13,6 +13,28 @@
 
 using namespace std::chrono_literals;
 
+namespace Base
+{
+class PyGILStateReleaseTestAccess
+{
+public:
+    static void setYieldWaitHook(void (*hook)())
+    {
+        PyGILStateRelease::setYieldWaitHook(hook);
+    }
+};
+}  // namespace Base
+
+namespace
+{
+std::atomic<bool> releaseYieldWaitObserved {false};
+
+void onReleaseYieldWait()
+{
+    releaseYieldWaitObserved.store(true, std::memory_order_release);
+}
+}  // namespace
+
 /**
  * @brief Test fixture for PyGILStateLocker and the GUI GIL handoff (M6).
  *
@@ -116,4 +138,56 @@ TEST_F(PyGILStateLockerTest, threadWithoutTheGilWaitsForTheHandoff)  // NOLINT
     // Assert
     EXPECT_FALSE(lockedWhileReserved);
     EXPECT_TRUE(locked);
+}
+
+TEST_F(PyGILStateLockerTest, releaseWaitsForTheHandoffBeforeRestoring)  // NOLINT
+{
+    // Arrange: the worker acquires and then drops the interpreter. Only after
+    // that does a GUI thread reserve the handoff, as a probe start does.
+    releaseYieldWaitObserved.store(false, std::memory_order_release);
+    Base::PyGILStateReleaseTestAccess::setYieldWaitHook(&onReleaseYieldWait);
+    PyThreadState* testThreadState = PyEval_SaveThread();
+    std::atomic<bool> detached {false};
+    std::atomic<bool> go {false};
+    std::atomic<bool> restored {false};
+
+    std::thread worker([&detached, &go, &restored] {
+        Base::PyGILStateLocker locker;
+        {
+            Base::PyGILStateRelease release;
+            detached.store(true, std::memory_order_release);
+            while (!go.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        restored.store(true, std::memory_order_release);
+    });
+
+    const auto detachedDeadline = std::chrono::steady_clock::now() + 5s;
+    while (!detached.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < detachedDeadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+
+    // Act: reserve the handoff while the worker is about to restore.
+    HandoffReservation reservation;
+    go.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!releaseYieldWaitObserved.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    const bool waited = releaseYieldWaitObserved.load(std::memory_order_acquire);
+    const bool restoredWhileReserved = restored.load(std::memory_order_acquire);
+
+    Base::GilGuiHandoff::release();
+    worker.join();
+    PyEval_RestoreThread(testThreadState);
+    Base::PyGILStateReleaseTestAccess::setYieldWaitHook(nullptr);
+
+    // Assert
+    EXPECT_TRUE(detached.load(std::memory_order_acquire));
+    EXPECT_TRUE(waited);
+    EXPECT_FALSE(restoredWhileReserved);
+    EXPECT_TRUE(restored.load(std::memory_order_acquire));
 }

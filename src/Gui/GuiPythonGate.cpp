@@ -14,6 +14,8 @@
 
 #include <Python.h>
 
+#include <QCoreApplication>
+
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -28,10 +30,21 @@ namespace Gui
 namespace
 {
 
+using detail::GilProbePhase;
+std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
+std::atomic<std::chrono::milliseconds::rep> g_probeTimeoutMs {2};
 std::mutex g_queueMutex;
+bool g_pumpScheduled {false};
 std::deque<GuiPythonGateCallback> g_deferredCallbacks;
 std::deque<GuiPythonObserverValueEvent> g_deferredObserverEvents;
 GuiPythonObserverValueEventHandler g_observerHandler;
+
+void notifyProbeHook(GilProbePhase phase)
+{
+    if (auto hook = g_probeHook.load(std::memory_order_acquire)) {
+        hook(phase);
+    }
+}
 
 bool anyDocumentExecutionLaneBusy() noexcept
 {
@@ -90,15 +103,14 @@ public:
             if (_busy || _shutdown) {
                 return false;
             }
+            // Reserve before publishing the request. A worker that restores a
+            // saved thread state after the notification but before this
+            // reservation would hold the GIL and defeat the handoff.
+            Base::GilGuiHandoff::reserve();
             _busy = true;
             _probeReady = false;
             _probeResult = false;
         }
-        _cv.notify_one();
-
-        // Hold the handoff across the probe and the GUI Ensure so another
-        // PyGILStateLocker cannot take the GIL in the gap (M6).
-        Base::GilGuiHandoff::reserve();
         struct ReleaseHandoff
         {
             ~ReleaseHandoff()
@@ -106,6 +118,8 @@ public:
                 Base::GilGuiHandoff::release();
             }
         } releaseHandoff;
+
+        _cv.notify_one();
 
         bool signalled = false;
         {
@@ -120,6 +134,7 @@ public:
         }
 
         // Probe has acquired and released the GIL; call Ensure now on our thread.
+        notifyProbeHook(GilProbePhase::BeforeAcquire);
         *outState = PyGILState_Ensure();
 
         {
@@ -154,6 +169,7 @@ private:
 
             PyGILState_STATE probeState = PyGILState_Ensure();
             PyGILState_Release(probeState);
+            notifyProbeHook(GilProbePhase::Released);
 
             {
                 std::lock_guard<std::mutex> lock(_mutex);
@@ -189,8 +205,7 @@ GilProbeService& gilProbeService()
 
 bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
-    using namespace std::chrono_literals;
-    return gilProbeService().tryAcquire(state, 2ms);
+    return gilProbeService().tryAcquire(state, std::chrono::milliseconds(g_probeTimeoutMs.load()));
 }
 
 /**
@@ -291,10 +306,15 @@ void runWithGil(GuiPythonGateCallback& callback)
     callback();
 }
 
+void scheduleQueuedCallbackPump(int delayMs = 0);
+
 bool queueCallback(GuiPythonGateCallback callback)
 {
-    std::lock_guard lock(g_queueMutex);
-    g_deferredCallbacks.push_back(std::move(callback));
+    {
+        std::lock_guard lock(g_queueMutex);
+        g_deferredCallbacks.push_back(std::move(callback));
+    }
+    scheduleQueuedCallbackPump();
     return true;
 }
 
@@ -310,15 +330,39 @@ void deliverObserverEvent(const GuiPythonObserverValueEvent& event)
     }
 }
 
-void scheduleQueuedCallbackPump()
+void scheduleQueuedCallbackPump(int delayMs)
 {
     // Owner-thread admissions enqueue work that must run on the GUI thread.
-    // Kick a zero-delay pump so delivery is not stranded until an unrelated
-    // MainWindow activity tick.
-    scheduleGuiSingleShot(0, []() { static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(64)); });
+    // Keep one outstanding timer and kick it so delivery is not stranded until
+    // an unrelated MainWindow activity tick.
+    if (!QCoreApplication::instance()) {
+        return;
+    }
+    {
+        std::lock_guard lock(g_queueMutex);
+        if (g_pumpScheduled || (g_deferredCallbacks.empty() && g_deferredObserverEvents.empty())) {
+            return;
+        }
+        g_pumpScheduled = true;
+    }
+    scheduleGuiSingleShot(delayMs, []() {
+        {
+            std::lock_guard lock(g_queueMutex);
+            g_pumpScheduled = false;
+        }
+        static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(64));
+    });
 }
 
 }  // namespace
+
+void GuiPythonGate::setProbeHook(
+    void (*hook)(detail::GilProbePhase),
+    const std::chrono::milliseconds timeout)
+{
+    g_probeTimeoutMs.store(timeout.count(), std::memory_order_release);
+    g_probeHook.store(hook, std::memory_order_release);
+}
 
 bool GuiPythonGate::gilAvailableForNonBlockingAcquire() noexcept
 {
@@ -412,7 +456,6 @@ GuiPythonGateAdmissionOutcome GuiPythonGate::tryAdmit(
         }
         if (kind == GuiPythonGateCallbackKind::NonModel) {
             queueCallback(std::move(callback));
-            scheduleQueuedCallbackPump();
             return makeOutcome(
                 GuiPythonGateAdmissionResult::Queued,
                 "non-model Python callback deferred to the GUI thread");
@@ -473,52 +516,65 @@ std::size_t GuiPythonGate::pumpQueuedCallbacks(const std::size_t maxCallbacks)
     if (!App::DocumentWouldBlock::isGuiThread()) {
         return 0;
     }
-    if (!gilAvailableForNonBlockingAcquire()) {
-        return 0;
-    }
 
     std::size_t processed = 0;
-    while (processed < maxCallbacks) {
-        GuiPythonGateCallback callback;
-        {
-            std::lock_guard lock(g_queueMutex);
-            if (g_deferredCallbacks.empty()) {
+    if (gilAvailableForNonBlockingAcquire()) {
+        while (processed < maxCallbacks) {
+            GuiPythonGateCallback callback;
+            {
+                std::lock_guard lock(g_queueMutex);
+                if (g_deferredCallbacks.empty()) {
+                    break;
+                }
+                callback = std::move(g_deferredCallbacks.front());
+                g_deferredCallbacks.pop_front();
+            }
+            if (!callback) {
+                continue;
+            }
+            GilTryLock gilLock(true);
+            if (!gilLock.owns()) {
+                std::lock_guard lock(g_queueMutex);
+                g_deferredCallbacks.push_front(std::move(callback));
                 break;
             }
-            callback = std::move(g_deferredCallbacks.front());
-            g_deferredCallbacks.pop_front();
+            callback();
+            ++processed;
         }
-        if (!callback) {
-            continue;
+
+        while (processed < maxCallbacks) {
+            GuiPythonObserverValueEvent event;
+            {
+                std::lock_guard lock(g_queueMutex);
+                if (g_deferredObserverEvents.empty()) {
+                    break;
+                }
+                event = std::move(g_deferredObserverEvents.front());
+                g_deferredObserverEvents.pop_front();
+            }
+            GilTryLock gilLock(true);
+            if (!gilLock.owns()) {
+                std::lock_guard lock(g_queueMutex);
+                g_deferredObserverEvents.push_front(std::move(event));
+                break;
+            }
+            deliverObserverEvent(event);
+            ++processed;
         }
-        GilTryLock gilLock(true);
-        if (!gilLock.owns()) {
-            std::lock_guard lock(g_queueMutex);
-            g_deferredCallbacks.push_front(std::move(callback));
-            break;
-        }
-        callback();
-        ++processed;
     }
 
-    while (processed < maxCallbacks) {
-        GuiPythonObserverValueEvent event;
+    if (maxCallbacks > 0) {
+        bool pending = false;
         {
             std::lock_guard lock(g_queueMutex);
-            if (g_deferredObserverEvents.empty()) {
-                break;
-            }
-            event = std::move(g_deferredObserverEvents.front());
-            g_deferredObserverEvents.pop_front();
+            pending = !g_deferredCallbacks.empty() || !g_deferredObserverEvents.empty();
         }
-        GilTryLock gilLock(true);
-        if (!gilLock.owns()) {
-            std::lock_guard lock(g_queueMutex);
-            g_deferredObserverEvents.push_front(std::move(event));
-            break;
+        if (pending) {
+            // A full batch still has work, so run again immediately. A short
+            // pass or a failed admission waits briefly for the holder to drop
+            // the GIL.
+            scheduleQueuedCallbackPump(processed >= maxCallbacks ? 0 : 10);
         }
-        deliverObserverEvent(event);
-        ++processed;
     }
 
     return processed;

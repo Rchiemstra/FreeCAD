@@ -248,6 +248,10 @@ private:
  * must hold the GIL when instantiating an object of PyGILStateRelease.
  * As PyGILStateLocker it's best to create an instance of PyGILStateRelease on the
  * stack.
+ *
+ * The destructor restores the GIL through the same GilGuiHandoff reservation
+ * as PyGILStateLocker: it yields while a GUI thread is about to acquire the
+ * interpreter, and detaches again if that reservation arrives while restoring.
  */
 class BaseExport PyGILStateRelease
 {
@@ -257,11 +261,7 @@ public:
         // release the global interpreter lock
         state = PyEval_SaveThread();  // NOLINT
     }
-    ~PyGILStateRelease()
-    {
-        // grab the global interpreter lock again
-        PyEval_RestoreThread(state);
-    }
+    ~PyGILStateRelease();
 
     PyGILStateRelease(const PyGILStateRelease&) = delete;
     PyGILStateRelease(PyGILStateRelease&&) = delete;
@@ -269,6 +269,9 @@ public:
     PyGILStateRelease& operator=(PyGILStateRelease&&) = delete;
 
 private:
+    friend class PyGILStateReleaseTestAccess;
+    static void setYieldWaitHook(void (*hook)());
+
     PyThreadState* state;
 };
 
