@@ -3,8 +3,12 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <future>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "App/Application.h"
@@ -42,6 +46,47 @@ TYPESYSTEM_SOURCE(PropertyLinksReferenceRegistry::GeoFeature, App::GeoFeature)
 
 namespace
 {
+
+struct BlockingLabelReferenceState
+{
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::promise<void> destructionStarted;
+    std::promise<void> deletionFinished;
+    std::atomic<bool> callbackReturned {false};
+};
+
+/// A registered link property that pauses inside the label-update callback so
+/// the test can deterministically destroy it while the update is in flight.
+class BlockingLabelReferenceProperty: public App::PropertyLinkSub
+{
+public:
+    explicit BlockingLabelReferenceProperty(std::shared_ptr<BlockingLabelReferenceState> state)
+        : state(std::move(state))
+    {}
+
+    ~BlockingLabelReferenceProperty() override
+    {
+        state->destructionStarted.set_value();
+    }
+
+    App::Property*
+    CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
+        const override
+    {
+        (void)obj;
+        (void)ref;
+        (void)newLabel;
+        auto* shared = state.get();
+        shared->entered.set_value();
+        shared->release.get_future().wait();
+        shared->callbackReturned.store(true, std::memory_order_release);
+        return nullptr;
+    }
+
+private:
+    std::shared_ptr<BlockingLabelReferenceState> state;
+};
 
 class PropertyLinksReferenceRegistryTest: public ::testing::Test
 {
@@ -227,6 +272,40 @@ TEST_F(PropertyLinksReferenceRegistryTest, ConcurrentIndexMutationKeepsSnapshots
     EXPECT_FALSE(missing.load(std::memory_order_relaxed));
     EXPECT_EQ(App::PropertyLinkBase::getElementReferences(_child).size(), 2U);
     EXPECT_EQ(App::PropertyLinkBase::updateLabelReferences(_child, "Renamed").size(), 2U);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, DestructionWaitsForInFlightLabelReferenceUpdate)
+{
+    auto state = std::make_shared<BlockingLabelReferenceState>();
+    auto* property = new BlockingLabelReferenceProperty(state);
+    property->setContainer(_ownerC);
+    property->registerLabelReferences({_ownerC->Label.getStrValue()});
+
+    auto entered = state->entered.get_future();
+    auto destructionStarted = state->destructionStarted.get_future();
+    auto deletionFinished = state->deletionFinished.get_future();
+
+    std::thread updater([&] { App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed"); });
+    entered.wait();
+
+    std::thread destroyer([&] {
+        delete property;
+        state->deletionFinished.set_value();
+    });
+
+    // The derived destructor runs first and records that destruction started.
+    // The base destructor must then block in unregisterLabelReferences() on the
+    // registry lock held by the update. If it does not, the address used by the
+    // update is freed while the update is still in flight.
+    destructionStarted.wait();
+    EXPECT_EQ(deletionFinished.wait_for(std::chrono::seconds(2)), std::future_status::timeout);
+
+    state->release.set_value();
+    updater.join();
+    EXPECT_EQ(deletionFinished.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    destroyer.join();
+
+    EXPECT_TRUE(state->callbackReturned.load(std::memory_order_acquire));
 }
 
 }  // namespace
