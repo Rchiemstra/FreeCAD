@@ -256,6 +256,7 @@ class TestJointEditorSwitch(unittest.TestCase):
         Gui.updateGui()
         self.assertIsNotNone(JointObject.activeTask)
         self.assertEqual(JointObject.activeTask.joint, expected or joint)
+        return widget
 
     def assertUnchanged(self):
         for joint, references in zip(self.joints, self.references):
@@ -406,7 +407,15 @@ class TestJointEditorSwitch(unittest.TestCase):
         self.deleteReferences()
         self.assertEqual(len(JointObject.activeTask.refs), 1)
         self.assertIsNone(self.joints[0].Reference2)
-        self.openJoint(self.joints[1], tree, expected=self.joints[0])
+        treeWidget = self.openJoint(self.joints[1], tree, expected=self.joints[0])
+        if tree:
+            # A refused tree activation must not fall through to inline label
+            # editing: its rename transaction would commit A's pending edit.
+            self.assertNotEqual(
+                treeWidget.state(),
+                QtWidgets.QAbstractItemView.EditingState,
+                "A refused tree switch must not start inline label editing",
+            )
         # Failed validation must leave A's entire transaction available to Cancel.
         pendingUndoCount = self.doc.UndoCount
         if tree:
