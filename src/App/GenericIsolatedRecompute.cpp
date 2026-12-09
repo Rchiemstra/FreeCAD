@@ -2455,6 +2455,16 @@ std::map<std::string, std::size_t> stronglyConnectedComponents(
 
 }  // namespace
 
+namespace
+{
+std::atomic<void (*)()> recursiveInListPlanHook {nullptr};
+}
+
+std::atomic<void (*)()>& recursiveInListPlanTestHook() noexcept
+{
+    return recursiveInListPlanHook;
+}
+
 DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     Document& document,
     const std::vector<DocumentObject*>& features,
@@ -2464,9 +2474,19 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     const bool forceExecution,
     const bool ownerThreadExecution)
 {
+    // Pointer identity against the owning array. containsObject() and
+    // getDocument() both dereference, and a foreign dependent collected by
+    // getInListRecursive() may already have been destroyed.
+    const auto& liveObjects = document.getObjects();
+    const std::unordered_set<const DocumentObject*> liveMembers(
+        liveObjects.begin(), liveObjects.end());
     std::map<std::string, DocumentObject*> byName;
     for (auto* object : features) {
-        if (!object || object->getDocument() != &document || !object->isAttachedToDocument()
+        if (!object || !liveMembers.contains(object)) {
+            throw std::invalid_argument(
+                "generic recompute plan contains a detached or cross-document feature");
+        }
+        if (object->getDocument() != &document || !object->isAttachedToDocument()
             || !object->getNameInDocument()) {
             throw std::invalid_argument(
                 "generic recompute plan contains a detached or cross-document feature");
@@ -2603,6 +2623,9 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     std::vector<DocumentObject*> selected {&feature};
     if (recursive) {
         auto dependents = feature.getInListRecursive();
+        if (const auto hook = recursiveInListPlanTestHook().load(std::memory_order_acquire)) {
+            hook();
+        }
         selected.insert(selected.end(), dependents.begin(), dependents.end());
     }
     return makeGenericIsolatedRecomputeRequest(
