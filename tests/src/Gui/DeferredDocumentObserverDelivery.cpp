@@ -706,6 +706,16 @@ bool pythonIsTrueAttr(PyObject* object, const char* name)
     return truth == 1;
 }
 
+std::string pythonGlobalString(PyObject* globals, const char* name)
+{
+    PyObject* recorded = PyDict_GetItemString(globals, name);
+    if (!recorded || recorded == Py_None || !PyUnicode_Check(recorded)) {
+        return {};
+    }
+    const char* utf8 = PyUnicode_AsUTF8(recorded);
+    return utf8 ? std::string(utf8) : std::string();
+}
+
 class ScopedAppDocumentObserver
 {
 public:
@@ -1025,6 +1035,125 @@ TEST_F(DeferredDocumentObserverDeliveryTest, CloseExclusionIsVisibleAcrossDocume
     releaseDone = true;
     ASSERT_EQ(ownerTask.wait_for(5s), std::future_status::ready);
     EXPECT_FALSE(_document->isCloseExcluded());
+}
+
+TEST_F(DeferredDocumentObserverDeliveryTest, CloseExclusionAndBlockingCloseDiagnostics)
+{
+    ASSERT_FALSE(_document->isCloseExcluded());
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* name = PyUnicode_FromString(_documentName.c_str());
+        ASSERT_NE(name, nullptr);
+        ASSERT_EQ(PyDict_SetItemString(_globals, "target_document", name), 0);
+        Py_DECREF(name);
+    }
+
+    // Creation-style exclusion plus a blocking notification: closeAsync is
+    // unavailable too, so the diagnostic must send the caller to close later.
+    {
+        App::Document::CloseExclusionScope guard(*_document);
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        ASSERT_TRUE(runPython(
+            _globals,
+            "import FreeCAD\n"
+            "try:\n"
+            "    FreeCAD.closeDocument(target_document)\n"
+            "except RuntimeError as error:\n"
+            "    blocking_excluded_error = str(error)\n"
+            "else:\n"
+            "    blocking_excluded_error = ''\n"
+        ));
+    }
+    std::string blockingExcludedError;
+    {
+        Base::PyGILStateLocker gil;
+        blockingExcludedError = pythonGlobalString(_globals, "blocking_excluded_error");
+    }
+    EXPECT_NE(blockingExcludedError.find("close after the notification returns"), std::string::npos)
+        << blockingExcludedError;
+    EXPECT_EQ(blockingExcludedError.find("Document.closeAsync()"), std::string::npos)
+        << blockingExcludedError;
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+
+    // A blocking notification without creation exclusion keeps the async
+    // close advice for callbacks that may still complete their lane work.
+    {
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        ASSERT_TRUE(runPython(
+            _globals,
+            "import FreeCAD\n"
+            "try:\n"
+            "    FreeCAD.closeDocument(target_document)\n"
+            "except RuntimeError as error:\n"
+            "    blocking_error = str(error)\n"
+            "else:\n"
+            "    blocking_error = ''\n"
+        ));
+    }
+    std::string blockingError;
+    {
+        Base::PyGILStateLocker gil;
+        blockingError = pythonGlobalString(_globals, "blocking_error");
+    }
+    EXPECT_NE(
+        blockingError.find("use Document.closeAsync() or close after the notification returns"),
+        std::string::npos
+    ) << blockingError;
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+
+    // The asynchronous close path rejects creation-time close explicitly.
+    {
+        App::Document::CloseExclusionScope guard(*_document);
+        ASSERT_TRUE(runPython(
+            _globals,
+            "import FreeCAD\n"
+            "document = FreeCAD.getDocument(target_document)\n"
+            "try:\n"
+            "    document.closeAsync()\n"
+            "except RuntimeError as error:\n"
+            "    async_excluded_error = str(error)\n"
+            "else:\n"
+            "    async_excluded_error = ''\n"
+        ));
+    }
+    std::string asyncExcludedError;
+    {
+        Base::PyGILStateLocker gil;
+        asyncExcludedError = pythonGlobalString(_globals, "async_excluded_error");
+    }
+    EXPECT_NE(asyncExcludedError.find("not closable"), std::string::npos) << asyncExcludedError;
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+
+    // A plain closability refusal still uses the same diagnostic.
+    _document->setClosable(false);
+    ASSERT_TRUE(runPython(
+        _globals,
+        "import FreeCAD\n"
+        "try:\n"
+        "    FreeCAD.closeDocument(target_document)\n"
+        "except RuntimeError as error:\n"
+        "    not_closable_error = str(error)\n"
+        "else:\n"
+        "    not_closable_error = ''\n"
+    ));
+    std::string notClosableError;
+    {
+        Base::PyGILStateLocker gil;
+        notClosableError = pythonGlobalString(_globals, "not_closable_error");
+    }
+    EXPECT_NE(notClosableError.find("not closable"), std::string::npos) << notClosableError;
+    _document->setClosable(true);
+    EXPECT_EQ(App::GetApplication().getDocument(_documentName.c_str()), _document);
+
+    // None of the refusals cancelled the close path permanently.
+    ASSERT_TRUE(runPython(
+        _globals,
+        "import FreeCAD\n"
+        "FreeCAD.closeDocument(target_document)\n"
+    ));
+    ASSERT_EQ(App::GetApplication().getDocument(_documentName.c_str()), nullptr);
+    _document = nullptr;
+    _guiDocument = nullptr;
 }
 
 TEST_F(DeferredDocumentObserverDeliveryTest,

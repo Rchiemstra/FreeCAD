@@ -1762,7 +1762,7 @@ public:
     /// Refuses document close until destroyed, without locking undo transactions.
     /// The depth is atomic: the owner thread can enter or leave it while the
     /// GUI thread consults close admission.
-    class AppExport CloseExclusionScope final
+    class AppExport CloseExclusionScope
     {
     public:
         explicit CloseExclusionScope(Document& document);

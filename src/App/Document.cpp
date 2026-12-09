@@ -3211,8 +3211,9 @@ Document::CloseExclusionScope::~CloseExclusionScope()
 {
     const auto previous = _document.d->closeExclusionDepth.fetch_sub(1, std::memory_order_acq_rel);
     if (previous == 0) {
+        // A mismatch means a scope was destroyed twice. Restore the count
+        // instead of wrapping; no close can act on this error state.
         _document.d->closeExclusionDepth.fetch_add(1, std::memory_order_release);
-        FC_ERR("document close exclusion depth underflow");
     }
 }
 
