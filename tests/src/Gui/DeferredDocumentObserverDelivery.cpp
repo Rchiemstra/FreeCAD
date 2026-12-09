@@ -16,6 +16,7 @@
 #include <Gui/Document.h>
 #include <Gui/DocumentObserverPython.h>
 #include <Gui/GuiPythonGate.h>
+#include <Gui/MainWindow.h>
 #include <src/App/InitApplication.h>
 
 #include <CXX/Objects.hxx>
@@ -223,6 +224,12 @@ void initializeGuiForObserverTests()
         Gui::Application::initApplication();
         Gui::Application::initOpenInventor();
         new Gui::Application(true);
+    }
+    // A main document creates its default 3D view through the main window.
+    // Without one, the next test that creates such a document dereferences a
+    // null window (the crash after this suite in the reduced GUI run).
+    if (!Gui::MainWindow::getInstance()) {
+        new Gui::MainWindow();
     }
 }
 

@@ -4,6 +4,8 @@
 
 #include <FCGlobal.h>
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+
 #include <App/private/MainThreadSignalTestHooks.h>
 
 namespace Gui::Test
@@ -12,3 +14,5 @@ namespace Gui::Test
 /// the genuine GUI owner, independent of the hooks currently installed.
 [[nodiscard]] GuiExport App::Test::MainThreadSignalHooks mainThreadSignalHooks() noexcept;
 }  // namespace Gui::Test
+
+#endif

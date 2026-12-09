@@ -4,13 +4,21 @@
 
 #include <QApplication>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+#include <App/Application.h>
 #include <App/MainThreadSignal.h>
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <Gui/Application.h>
 #include <Gui/private/GuiMainThreadSignalTestHooks.h>
+#include <src/App/InitApplication.h>
 
 namespace
 {
+
+using namespace std::chrono_literals;
 
 // Whichever test runs first creates the QApplication, and all later ones share
 // it. Delete it after the last test, as FreeCAD does when it exits: Qt frees its
@@ -27,29 +35,87 @@ public:
 ::testing::Environment* const qtApplicationEnvironment
     = ::testing::AddGlobalTestEnvironment(new QtApplicationEnvironment);
 
+bool sameHooks(
+    const App::Test::MainThreadSignalHooks& lhs,
+    const App::Test::MainThreadSignalHooks& rhs
+)
+{
+    return lhs.isMainThread == rhs.isMainThread && lhs.invoke == rhs.invoke
+        && lhs.service == rhs.service;
+}
+
+bool hooksInstalled(const App::Test::MainThreadSignalHooks& hooks)
+{
+    return hooks.isMainThread != nullptr && hooks.invoke != nullptr;
+}
+
+// The outer environment tests may create Gui::Application themselves, so this
+// is the same initialization their fixtures use.
+void ensureGuiApplication()
+{
+    if (!QApplication::instance()) {
+        static int argc = 1;
+        static char executable[] = "Gui_tests_run";
+        static char* argv[] = {executable, nullptr};
+        new QApplication(argc, argv);
+    }
+    tests::initApplication();
+    if (!Gui::Application::Instance) {
+        Gui::Application::initApplication();
+        Gui::Application::initOpenInventor();
+        new Gui::Application(true);
+    }
+}
+
+// What one test's ownership transition means, separated from reporting so the
+// environment tests below can exercise every transition without failing.
+struct MainThreadHooksCheck
+{
+    bool acceptedNewApplication {false};
+    bool replacedNewApplication {false};
+    bool cleared {false};
+    bool notRestored {false};
+    bool repair {false};
+    App::Test::MainThreadSignalHooks repairHooks {};
+
+    [[nodiscard]] bool failed() const
+    {
+        return replacedNewApplication || cleared || notRestored;
+    }
+};
+
 // Test fixtures replace the hooks of Gui::Application for their own work. If
 // one leaves a replacement (or a cleared pair) behind, later recomputes deliver
 // signals on the document's worker thread, change live widgets there and
 // corrupt Qt's timer list. The crash then appears much later, in an unrelated
-// test, so blame the test that changed the hooks, or the first test that runs
-// with the pair already missing, and restore them before the next one starts.
+// test, so blame the test that changed the hooks and restore the genuine
+// application owner before the next one starts.
 class MainThreadHooksListener: public ::testing::EmptyTestEventListener
 {
 public:
     void OnTestStart(const ::testing::TestInfo& /*test*/) override
     {
-        previous = App::Test::currentMainThreadSignalHooks();
-        applicationPresent = Gui::Application::Instance != nullptr;
+        begin();
     }
 
     void OnTestEnd(const ::testing::TestInfo& /*test*/) override
     {
+        finish();
+    }
+
+    // The environment tests drive the same two transitions.
+    void begin()
+    {
+        previous = App::Test::currentMainThreadSignalHooks();
+        applicationPresent = Gui::Application::Instance != nullptr;
+    }
+
+    [[nodiscard]] MainThreadHooksCheck checkAtEnd() const
+    {
+        MainThreadHooksCheck check;
         const auto current = App::Test::currentMainThreadSignalHooks();
         const bool applicationNow = Gui::Application::Instance != nullptr;
-        const bool hooksPresent = App::MainThreadSignalConfig::hasHooks();
         const auto guiHooks = Gui::Test::mainThreadSignalHooks();
-        const bool guiOwned = current.isMainThread == guiHooks.isMainThread
-            && current.invoke == guiHooks.invoke && current.service == guiHooks.service;
 
         // A test may legitimately create Gui::Application itself, for example
         // CollaborationDomainIntegrationStandalone. Accept only the pair the
@@ -57,51 +123,178 @@ public:
         // no-application pair. Anything else is an initialization-time leak:
         // restore the genuine application owner, not the stale pair.
         if (!applicationPresent && applicationNow) {
-            if (guiOwned) {
-                hooksMissing = false;
-                return;
+            if (sameHooks(current, guiHooks)) {
+                check.acceptedNewApplication = true;
+                return check;
             }
-            ADD_FAILURE() << "The test replaced the main-thread hooks of the new Gui::Application. "
-                             "Use tests::ScopedMainThreadHooks to restore them.";
-            hooksMissing = false;
-            (void)App::Test::exchangeMainThreadSignalHooks(guiHooks);
-            return;
+            check.replacedNewApplication = true;
+            check.repair = true;
+            check.repairHooks = guiHooks;
+            return check;
         }
 
-        // Keep the original missing-hooks check: an identical saved/current
-        // pair is still unsafe when Gui::Application expects hooks and both
-        // sides are null.
-        const bool missing = applicationNow && !hooksPresent;
-        const bool changed = current.isMainThread != previous.isMainThread
-            || current.invoke != previous.invoke || current.service != previous.service;
+        const bool missing = applicationNow && !hooksInstalled(current);
+        const bool changed = !sameHooks(current, previous);
         if (!missing && !changed) {
-            hooksMissing = false;
-            return;
+            return check;
         }
-        if (missing && !hooksMissing) {
+
+        if (missing && hooksInstalled(previous)) {
+            check.cleared = true;
+        }
+        if (changed) {
+            check.notRestored = true;
+        }
+        check.repair = true;
+        if (hooksInstalled(previous)) {
+            check.repairHooks = previous;
+        }
+        else if (applicationNow) {
+            // The hooks were already missing when this test started, so this
+            // test did not clear them and cannot be blamed for it. Restore the
+            // genuine GUI owner, never the empty pre-test pair: later tests
+            // must still receive signals on the main thread.
+            check.repairHooks = guiHooks;
+        }
+        else {
+            check.repairHooks = previous;
+        }
+        return check;
+    }
+
+    MainThreadHooksCheck finish()
+    {
+        const auto check = checkAtEnd();
+        if (check.replacedNewApplication) {
+            ADD_FAILURE() << "The test replaced the main-thread hooks of the new Gui::Application. "
+                             "Use tests::ScopedMainThreadHooks to restore them.";
+        }
+        if (check.cleared) {
             ADD_FAILURE() << "The test cleared the main-thread hooks of Gui::Application. "
                              "Use tests::ScopedMainThreadHooks to restore them.";
         }
-        if (changed) {
+        if (check.notRestored) {
             ADD_FAILURE() << "The test did not restore the main-thread hooks of Gui::Application. "
                              "Use tests::ScopedMainThreadHooks to restore them.";
         }
-        hooksMissing = missing;
         // A failing check must not expose later tests to unsafe GUI dispatch.
-        (void)App::Test::exchangeMainThreadSignalHooks(previous);
+        if (check.repair) {
+            static_cast<void>(App::Test::exchangeMainThreadSignalHooks(check.repairHooks));
+        }
+        return check;
     }
 
 private:
     App::Test::MainThreadSignalHooks previous {};
     bool applicationPresent = false;
-    // Only the first test is to blame for an already-missing pair; the ones
-    // after it start in the same state.
-    bool hooksMissing = false;
 };
 
 [[maybe_unused]] const bool mainThreadHooksListener = [] {
     ::testing::UnitTest::GetInstance()->listeners().Append(new MainThreadHooksListener);
     return true;
 }();
+
+// The first test of this binary creates the shared Gui::Application. The
+// listener must accept exactly the hooks that application installs, not treat
+// the expected lazy initialization as a leak.
+TEST(MainThreadHooksEnvironmentTest, acceptsHooksInstalledByApplicationTheTestCreates)
+{
+    const bool applicationExisted = Gui::Application::Instance != nullptr;
+    MainThreadHooksListener listener;
+    listener.begin();
+    ensureGuiApplication();
+    ASSERT_NE(Gui::Application::Instance, nullptr);
+
+    const auto check = listener.checkAtEnd();
+    EXPECT_FALSE(check.failed());
+    if (!applicationExisted) {
+        EXPECT_TRUE(check.acceptedNewApplication);
+    }
+    EXPECT_TRUE(App::MainThreadSignalConfig::hasHooks());
+    EXPECT_TRUE(sameHooks(
+        App::Test::currentMainThreadSignalHooks(),
+        Gui::Test::mainThreadSignalHooks()
+    ));
+}
+
+// The following test must still dispatch through the real GUI hooks. A test
+// that only checked a stored pointer would miss a cleared or worker-thread
+// dispatcher; this invokes the installed hook from a worker and requires the
+// callback on the main thread.
+TEST(MainThreadHooksEnvironmentTest, followingTestRetainsWorkingGuiHooks)
+{
+    ASSERT_NE(Gui::Application::Instance, nullptr);
+    const auto guiHooks = Gui::Test::mainThreadSignalHooks();
+    ASSERT_TRUE(App::MainThreadSignalConfig::hasHooks());
+    ASSERT_TRUE(sameHooks(App::Test::currentMainThreadSignalHooks(), guiHooks));
+    ASSERT_TRUE(App::MainThreadSignalConfig::isMainThread());
+
+    std::atomic<bool> ran {false};
+    std::thread::id executedOn;
+    std::thread worker([&] {
+        App::MainThreadSignalConfig::invoke(
+            [&] {
+                executedOn = std::this_thread::get_id();
+                ran.store(true, std::memory_order_release);
+            },
+            false
+        );
+    });
+    worker.join();
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!ran.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(App::MainThreadSignalConfig::serviceMarshalledTasks(1ms));
+    }
+    EXPECT_TRUE(ran.load(std::memory_order_acquire));
+    EXPECT_EQ(executedOn, std::this_thread::get_id());
+}
+
+// A test can start with the hooks already missing, for example when an earlier
+// fixture leaked them outside this listener's view. Repairing that state with
+// the saved empty pair leaves every later test unsafe. The listener must put
+// the genuine GUI owner back instead.
+TEST(MainThreadHooksEnvironmentTest, missingHooksAtStartAreReplacedWithRealGuiHooks)
+{
+    ensureGuiApplication();
+    ASSERT_NE(Gui::Application::Instance, nullptr);
+    const auto guiHooks = Gui::Test::mainThreadSignalHooks();
+
+    static_cast<void>(App::Test::exchangeMainThreadSignalHooks({}));
+    MainThreadHooksListener listener;
+    listener.begin();
+    ASSERT_FALSE(App::MainThreadSignalConfig::hasHooks());
+
+    const auto check = listener.checkAtEnd();
+    EXPECT_FALSE(check.failed());
+    EXPECT_TRUE(check.repair);
+    EXPECT_TRUE(sameHooks(check.repairHooks, guiHooks));
+    static_cast<void>(App::Test::exchangeMainThreadSignalHooks(check.repairHooks));
+
+    EXPECT_TRUE(App::MainThreadSignalConfig::hasHooks());
+    EXPECT_TRUE(sameHooks(App::Test::currentMainThreadSignalHooks(), guiHooks));
+}
+
+// A test that replaces the hooks and does not restore them is still blamed and
+// the application's own pair comes back before the next test.
+TEST(MainThreadHooksEnvironmentTest, replacementWithoutRestoreIsRepairedWithApplicationHooks)
+{
+    ensureGuiApplication();
+    ASSERT_NE(Gui::Application::Instance, nullptr);
+    const auto guiHooks = Gui::Test::mainThreadSignalHooks();
+
+    MainThreadHooksListener listener;
+    listener.begin();
+    auto replacement = guiHooks;
+    replacement.service = nullptr;
+    static_cast<void>(App::Test::exchangeMainThreadSignalHooks(replacement));
+
+    const auto check = listener.checkAtEnd();
+    EXPECT_TRUE(check.notRestored);
+    EXPECT_TRUE(check.repair);
+    EXPECT_TRUE(sameHooks(check.repairHooks, guiHooks));
+    static_cast<void>(App::Test::exchangeMainThreadSignalHooks(check.repairHooks));
+    EXPECT_TRUE(sameHooks(App::Test::currentMainThreadSignalHooks(), guiHooks));
+}
 
 }  // namespace

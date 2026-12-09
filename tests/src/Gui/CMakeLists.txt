@@ -16,6 +16,7 @@ target_link_libraries(ViewDropDocking_tests_run PRIVATE
 
 # Standard C++ GTest tests
 add_executable(Gui_tests_run
+        QtApplicationEnvironment.cpp
         Assistant.cpp
         Camera.cpp
         BodyMaterial.cpp
@@ -28,7 +29,6 @@ add_executable(Gui_tests_run
         CollaborationViewIsolation.cpp
         PersonalViewContext.cpp
         PropertyEditorPaint.cpp
-        QtApplicationEnvironment.cpp
         PropertyEditorTransaction.cpp
         ExpressionDiagnosticsPresentation.cpp
         SharedPresentationCoordinator.cpp
@@ -107,6 +107,9 @@ if(TARGET PartDesignGui)
 endif()
 
 target_compile_definitions(Gui_tests_run PRIVATE TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# The environment reads Gui::Application's own hook identity through the same
+# private test accessor shape as the FreeCADApp tests.
+target_compile_definitions(Gui_tests_run PRIVATE FREECAD_DOCUMENTFILEWRITER_TEST_API)
 
 # Collaboration integration tests use the production isolated-recompute
 # backend, which resolves only a trusted sibling FreeCADCmd executable.
