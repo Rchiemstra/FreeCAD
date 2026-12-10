@@ -1182,6 +1182,9 @@ public:
     /// Check whether the document can be closed.
     bool isClosable() const;
 
+    /// True while a CloseExclusionScope is alive. Safe to call from any thread.
+    bool isCloseExcluded() const noexcept;
+
     /// Set the document to autoCreated, this is off by default.
     void setAutoCreated(bool);
 
@@ -1755,6 +1758,22 @@ public:
     friend class Internal::DocumentRecomputeTeardownTestAccess;
 #endif
     friend class ::Spreadsheet::Sheet;
+
+    /// Refuses document close until destroyed, without locking undo transactions.
+    /// The depth is atomic: the owner thread can enter or leave it while the
+    /// GUI thread consults close admission.
+    class AppExport CloseExclusionScope
+    {
+    public:
+        explicit CloseExclusionScope(Document& document);
+        ~CloseExclusionScope();
+
+        CloseExclusionScope(const CloseExclusionScope&) = delete;
+        CloseExclusionScope& operator=(const CloseExclusionScope&) = delete;
+
+    private:
+        Document& _document;
+    };
 
     ~Document() override;
 
