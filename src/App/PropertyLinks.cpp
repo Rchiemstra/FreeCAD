@@ -69,25 +69,31 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyLinkBase, App::Property)
 
 // These process-wide indexes are shared by independent document lanes. The
 // mutex protects both containers and the per-property registration sets. It is
-// recursive because the property callbacks used below may register or
-// unregister references on the same thread. The update helpers copy the
-// affected entries, then keep this mutex for the whole traversal, including
-// the callbacks, and re-check each copied property against the live bucket
-// before using it.
+// recursive because registration and unregistration may re-enter on the same
+// thread.
 //
-// Lifetime contract: every concrete link property in this file unregisters
-// both indexes at the start of its destructor, before destroying any derived
-// member that CopyOnLabelChange()/updateElementReference() may touch. A
-// subclass must do the same before it tears down state used by those
-// callbacks. Destruction therefore blocks on the registry mutex before derived
-// teardown while an update traversal is in flight, and a property still
-// present in a live bucket cannot have been destroyed.
+// The update helpers never call a property or observer callback while holding
+// this mutex. Under the mutex they collect the affected registrations and take
+// a collaboration stable-read capture on every owning/target document, then
+// release it. The capture rejects structural mutations on those documents, so
+// the properties and targets stay alive while the callbacks run, and a Python
+// observer may take the GIL without waiting on a mutex held by a GIL-holding
+// mutator. Before each callback the live bucket is re-checked; a property that
+// was unregistered or whose registration moved out of scope is skipped.
+//
+// Every concrete link property in this file unregisters both indexes at the
+// start of its destructor, before destroying any derived member that
+// CopyOnLabelChange()/updateElementReference() may touch. A subclass must do
+// the same before it tears down state used by those callbacks. A registration
+// still present in a live bucket therefore identifies a property whose storage
+// has not been torn down; structural removal on a captured document is the
+// path that could otherwise race with an in-flight callback.
 //
 // The document pointers stored in the registrations are opaque identity
-// tokens. They are compared only against the documents passed to
-// updateAllElementReferences() and are never dereferenced, so a foreign
-// document lane may destroy the target object without this registry reading
-// the freed key.
+// tokens. They are compared against the documents passed to
+// updateAllElementReferences() and are never dereferenced for filtering, so a
+// foreign document lane may destroy the target object without this registry
+// reading the freed key.
 // getElementReferences() is the explicit snapshot API: the returned set is
 // independent of later index mutation, but its addresses are only identities.
 // clang-format off
@@ -107,6 +113,56 @@ static std::recursive_mutex linkReferenceMutex;
 static std::unordered_map<std::string, std::map<PropertyLinkBase*, LabelReferenceRegistration>> _LabelMap;
 static std::unordered_map<App::DocumentObject*, std::map<PropertyLinkBase*, ElementReferenceRegistration>> _ElementRefMap;
 // clang-format on
+
+namespace
+{
+
+/// Keeps the documents that own the affected properties and targets in a
+/// stable-read capture while the callbacks run without the registry mutex.
+/// A structural mutation on a captured document is rejected with
+/// DocumentWouldBlock instead of destroying a property under the callback.
+class StableReferenceCaptures
+{
+public:
+    ~StableReferenceCaptures()
+    {
+        for (auto* document : _documents) {
+            PropertyLinkBase::finishStableReadCapture(*document);
+        }
+    }
+
+    StableReferenceCaptures(const StableReferenceCaptures&) = delete;
+    StableReferenceCaptures& operator=(const StableReferenceCaptures&) = delete;
+    StableReferenceCaptures() = default;
+
+    void add(const App::Document* document)
+    {
+        if (!document) {
+            return;
+        }
+        auto* mutableDocument = const_cast<App::Document*>(document);
+        if (std::find(_documents.begin(), _documents.end(), mutableDocument) != _documents.end()) {
+            return;
+        }
+        PropertyLinkBase::beginStableReadCapture(*mutableDocument);
+        _documents.push_back(mutableDocument);
+    }
+
+private:
+    std::vector<App::Document*> _documents;
+};
+
+}  // namespace
+
+void PropertyLinkBase::beginStableReadCapture(App::Document& document)
+{
+    document.beginCollaborationStableReadCapture();
+}
+
+void PropertyLinkBase::finishStableReadCapture(App::Document& document) noexcept
+{
+    document.finishCollaborationStableReadCapture();
+}
 
 PropertyLinkBase::PropertyLinkBase() = default;
 
@@ -287,18 +343,16 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
     if (!obj || !obj->isAttachedToDocument()) {
         return ret;
     }
-    // Hold the registry lock across the callbacks as well: a property may be
-    // destroyed by another lane, and its concrete destructor unregisters under
-    // this same mutex before destroying its callback-visible members.
-    std::lock_guard lock(linkReferenceMutex);
     const std::string label = obj->Label.getStrValue();
-    auto it = _LabelMap.find(label);
-    if (it == _LabelMap.end()) {
-        return ret;
-    }
     const auto* sourceDoc = obj->getDocument();
+    std::vector<std::pair<PropertyLinkBase*, LabelReferenceRegistration>> candidates;
+    StableReferenceCaptures captures;
     {
-        std::vector<std::pair<PropertyLinkBase*, LabelReferenceRegistration>> candidates;
+        std::lock_guard lock(linkReferenceMutex);
+        auto it = _LabelMap.find(label);
+        if (it == _LabelMap.end()) {
+            return ret;
+        }
         candidates.reserve(it->second.size());
         for (const auto& [prop, registration] : it->second) {
             // Opaque document identity only: never touch the property or its
@@ -307,25 +361,38 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
                 continue;
             }
             candidates.emplace_back(prop, registration);
+            captures.add(registration.ownerDoc);
         }
-        std::string ref("$");
-        ref += obj->Label.getValue();
-        ref += '.';
-        for (const auto& [prop, registration] : candidates) {
-            (void)registration;
-            // A callback may re-enter and empty the bucket. Re-check the live
-            // bucket under the still-held lock before touching the property.
+    }
+    std::string ref("$");
+    ref += obj->Label.getValue();
+    ref += '.';
+    for (const auto& [prop, registration] : candidates) {
+        (void)registration;
+        {
+            // Re-check under the registry mutex, but release it before the
+            // property callback. The stable-read capture keeps structural
+            // mutations from destroying the property under the callback.
+            std::lock_guard lock(linkReferenceMutex);
             auto live = _LabelMap.find(label);
-            if (live == _LabelMap.end() || live->second.find(prop) == live->second.end()) {
+            if (live == _LabelMap.end()) {
+                continue;
+            }
+            auto entry = live->second.find(prop);
+            if (entry == live->second.end()) {
+                continue;
+            }
+            if (!entry->second.mayLinkExternally
+                && entry->second.ownerDoc != sourceDoc) {
                 continue;
             }
             if (!prop->getContainer()) {
                 continue;
             }
-            std::unique_ptr<Property> copy(prop->CopyOnLabelChange(obj, ref, newLabel));
-            if (copy) {
-                ret.emplace_back(prop, std::move(copy));
-            }
+        }
+        std::unique_ptr<Property> copy(prop->CopyOnLabelChange(obj, ref, newLabel));
+        if (copy) {
+            ret.emplace_back(prop, std::move(copy));
         }
     }
     return ret;
@@ -385,29 +452,39 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
     if (!feature || !feature->getNameInDocument()) {
         return;
     }
-    // Copy the members for iteration, but keep the registry lock while every
-    // copied address is used. A re-entrant callback may change the live bucket;
-    // each copy is re-checked before use, and the lock keeps registered
-    // properties from being destroyed underneath the traversal.
-    std::lock_guard lock(linkReferenceMutex);
-    auto it = _ElementRefMap.find(feature);
-    if (it == _ElementRefMap.end()) {
-        return;
-    }
     std::vector<PropertyLinkBase*> props;
-    props.reserve(it->second.size());
-    for (const auto& [prop, registration] : it->second) {
-        (void)registration;
-        props.push_back(prop);
+    StableReferenceCaptures captures;
+    {
+        std::lock_guard lock(linkReferenceMutex);
+        auto it = _ElementRefMap.find(feature);
+        if (it == _ElementRefMap.end()) {
+            return;
+        }
+        props.reserve(it->second.size());
+        for (const auto& [prop, registration] : it->second) {
+            props.push_back(prop);
+            captures.add(registration.ownerDoc);
+        }
+        captures.add(feature->getDocument());
     }
     for (auto prop : props) {
-        auto live = _ElementRefMap.find(feature);
-        if (live == _ElementRefMap.end() || live->second.find(prop) == live->second.end()) {
-            continue;
+        {
+            // Re-check the live registration under the mutex, then release it
+            // before the property callback so a Python observer can take the
+            // GIL without an ABBA inversion against a GIL-holding mutator.
+            std::lock_guard lock(linkReferenceMutex);
+            auto live = _ElementRefMap.find(feature);
+            if (live == _ElementRefMap.end()) {
+                continue;
+            }
+            if (live->second.find(prop) == live->second.end()) {
+                continue;
+            }
+            if (!prop->getContainer()) {
+                continue;
+            }
         }
-        if (prop->getContainer()) {
-            updateElementReferenceNoThrow(prop, feature, reverse);
-        }
+        updateElementReferenceNoThrow(prop, feature, reverse);
     }
 }
 
@@ -420,12 +497,27 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
         }
     }
 
-    // The copy keeps iteration valid across re-entrant registration; the lock
-    // is held while the copied properties and feature addresses are used. The
-    // stored document identities decide whether an entry is relevant before
-    // either the target feature or the property is touched.
-    std::lock_guard lock(linkReferenceMutex);
-    decltype(_ElementRefMap) references = _ElementRefMap;
+    decltype(_ElementRefMap) references;
+    StableReferenceCaptures captures;
+    {
+        // Collect and pin under the registry mutex; never run callbacks with it
+        // held. The stored document identities decide relevance before either
+        // the target feature or the property is touched.
+        std::lock_guard lock(linkReferenceMutex);
+        references = _ElementRefMap;
+        for (const auto& [feature, bucket] : references) {
+            for (const auto& [prop, registration] : bucket) {
+                (void)prop;
+                const bool targetIsNew = newDocSet.contains(registration.targetDoc);
+                const bool ownerIsNew = newDocSet.contains(registration.ownerDoc);
+                if (!targetIsNew && !ownerIsNew) {
+                    continue;
+                }
+                captures.add(registration.targetDoc);
+                captures.add(registration.ownerDoc);
+            }
+        }
+    }
     for (const auto& [feature, bucket] : references) {
         for (const auto& [prop, registration] : bucket) {
             const bool targetIsNew = newDocSet.contains(registration.targetDoc);
@@ -433,18 +525,20 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
             if (!targetIsNew && !ownerIsNew) {
                 continue;
             }
-            // A callback may have unregistered this entry or changed its
-            // documents. Re-check the live registration before using it.
-            auto liveFeature = _ElementRefMap.find(feature);
-            if (liveFeature == _ElementRefMap.end()) {
-                continue;
-            }
-            auto liveProp = liveFeature->second.find(prop);
-            if (liveProp == liveFeature->second.end()) {
-                continue;
-            }
-            if (!prop->getContainer()) {
-                continue;
+            {
+                // Re-check the live registration, then call the property
+                // callback with no registry mutex held.
+                std::lock_guard lock(linkReferenceMutex);
+                auto liveFeature = _ElementRefMap.find(feature);
+                if (liveFeature == _ElementRefMap.end()) {
+                    continue;
+                }
+                if (liveFeature->second.find(prop) == liveFeature->second.end()) {
+                    continue;
+                }
+                if (!prop->getContainer()) {
+                    continue;
+                }
             }
             updateElementReferenceNoThrow(prop, feature, reverse);
         }

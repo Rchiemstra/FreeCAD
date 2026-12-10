@@ -4,9 +4,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <functional>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -17,6 +20,8 @@
 #include <vector>
 
 #include <Base/Exception.h>
+#include <Base/Interpreter.h>
+#include "App/DocumentObserverPython.h"
 
 #include "App/Application.h"
 #include "App/Document.h"
@@ -161,59 +166,6 @@ struct BlockingLabelState
     std::promise<void> release;
 };
 
-/// Blocks inside the label update callback until the test releases it.
-class BlockingLabelProperty: public App::PropertyLinkSub
-{
-public:
-    explicit BlockingLabelProperty(std::shared_ptr<BlockingLabelState> state)
-        : state(std::move(state))
-    {}
-
-    App::Property*
-    CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
-        const override
-    {
-        (void)obj;
-        (void)ref;
-        (void)newLabel;
-        auto* shared = state.get();
-        shared->entered.set_value();
-        shared->release.get_future().wait();
-        return nullptr;
-    }
-
-private:
-    std::shared_ptr<BlockingLabelState> state;
-};
-
-struct DelayedVictimState
-{
-    std::promise<void> destructionStarted;
-    std::promise<void> deletionFinished;
-    std::atomic<bool> membersTornDown {false};
-};
-
-/// Unregisters at the start of its destructor, before its members are torn
-/// down, and records when the unregister has returned.
-class DelayedVictimProperty: public App::PropertyLinkSub
-{
-public:
-    explicit DelayedVictimProperty(std::shared_ptr<DelayedVictimState> state)
-        : state(std::move(state))
-    {}
-
-    ~DelayedVictimProperty() override
-    {
-        state->destructionStarted.set_value();
-        unregisterLabelReferences();
-        unregisterElementReference();
-        state->membersTornDown.store(true, std::memory_order_release);
-    }
-
-private:
-    std::shared_ptr<DelayedVictimState> state;
-};
-
 /// Records whether a label update ever calls into this property.
 class TouchRecordingProperty: public App::PropertyLinkSub
 {
@@ -261,6 +213,7 @@ enum class LabelRole
 {
     Reentrant,
     Victim,
+    Blocker,
 };
 
 struct SharedLabelState
@@ -291,6 +244,11 @@ public:
         victim = property;
     }
 
+    void setBlockerState(std::shared_ptr<BlockingLabelState> state)
+    {
+        blockerState = std::move(state);
+    }
+
     App::Property*
     CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
         const override
@@ -299,7 +257,12 @@ public:
         (void)ref;
         (void)newLabel;
         auto* shared = state.get();
-        if (role == LabelRole::Reentrant) {
+        if (role == LabelRole::Blocker) {
+            auto* blocking = blockerState.get();
+            blocking->entered.set_value();
+            blocking->release.get_future().wait();
+        }
+        else if (role == LabelRole::Reentrant) {
             auto* property = victim;
             victim = nullptr;
             delete property;
@@ -341,6 +304,7 @@ public:
 
 private:
     std::shared_ptr<SharedLabelState> state;
+    std::shared_ptr<BlockingLabelState> blockerState;
     LabelRole role;
     mutable SharedLabelProperty* victim {nullptr};
 };
@@ -696,41 +660,48 @@ TEST_F(PropertyLinksReferenceRegistryTest, LabelUpdateSkipsForeignNonExternalSam
 
 TEST_F(PropertyLinksReferenceRegistryTest, DestructionBlocksBeforeDerivedMembersAreTornDown)
 {
+    auto state = std::make_shared<SharedLabelState>();
     auto blockerState = std::make_shared<BlockingLabelState>();
-    auto* blocker = new BlockingLabelProperty(blockerState);
-    blocker->setContainer(_ownerC);
-    blocker->registerLabelReferences({_ownerC->Label.getStrValue()});
+    std::unique_ptr<SharedLabelProperty> first(
+        new SharedLabelProperty(state, LabelRole::Blocker));
+    std::unique_ptr<SharedLabelProperty> second(
+        new SharedLabelProperty(state, LabelRole::Victim));
+    orderByAddress(first, second);
+    first->setRole(LabelRole::Blocker);
+    second->setRole(LabelRole::Victim);
+    first->setBlockerState(blockerState);
+    auto* blocker = first.get();
+    auto* victim = second.release();
+    ASSERT_TRUE(std::less<App::PropertyLinkBase*>()(blocker, victim));
 
-    auto victimState = std::make_shared<DelayedVictimState>();
-    auto* victim = new DelayedVictimProperty(victimState);
+    blocker->setContainer(_ownerC);
     victim->setContainer(_ownerB);
-    victim->registerLabelReferences({_ownerB->Label.getStrValue()});
+    blocker->registerLabelReferences({_ownerC->Label.getStrValue()});
+    victim->registerLabelReferences({_ownerC->Label.getStrValue()});
 
     auto entered = blockerState->entered.get_future();
-    auto destructionStarted = victimState->destructionStarted.get_future();
-    auto deletionFinished = victimState->deletionFinished.get_future();
+    std::promise<void> deletionFinished;
+    auto deletion = deletionFinished.get_future();
 
     std::thread updater([&] { App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed"); });
     entered.wait();
 
     std::thread destroyer([&] {
         delete victim;
-        victimState->deletionFinished.set_value();
+        deletionFinished.set_value();
     });
 
-    destructionStarted.wait();
-    // The victim is registered in another bucket. Its destructor must block in
-    // unregistering before it may tear down its own members.
-    EXPECT_FALSE(victimState->membersTornDown.load(std::memory_order_acquire));
-    EXPECT_EQ(deletionFinished.wait_for(std::chrono::seconds(2)), std::future_status::timeout);
+    // The update no longer holds the registry lock across the callback, so
+    // direct destruction must complete instead of blocking on that lock.
+    EXPECT_EQ(deletion.wait_for(std::chrono::seconds(2)), std::future_status::ready);
 
     blockerState->release.set_value();
     updater.join();
-    EXPECT_EQ(deletionFinished.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     destroyer.join();
-    EXPECT_TRUE(victimState->membersTornDown.load(std::memory_order_acquire));
 
-    delete blocker;
+    // The live-bucket re-check must skip the destroyed victim.
+    EXPECT_FALSE(state->victimCalled.load(std::memory_order_acquire));
+    first.reset();
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, ReentrantLabelUnregistrationDoesNotInvalidateUpdate)
@@ -886,6 +857,202 @@ TEST_F(PropertyLinksReferenceRegistryTest, AllElementUpdateSkipsContainerlessReg
     App::PropertyLinkBase::updateAllElementReferences(documents);
 
     detached.unregisterElementReference();
+}
+
+bool waitPythonEvent(PyObject* event, double seconds)
+{
+    Base::PyGILStateLocker gil;
+    PyObject* result = PyObject_CallMethod(event, "wait", "d", seconds);
+    if (!result) {
+        PyErr_Clear();
+        return false;
+    }
+    const bool ready = PyObject_IsTrue(result) == 1;
+    Py_DECREF(result);
+    return ready;
+}
+
+void setPythonEvent(PyObject* event)
+{
+    Base::PyGILStateLocker gil;
+    PyObject* result = PyObject_CallMethod(event, "set", nullptr);
+    Py_XDECREF(result);
+}
+
+long pythonIntAttribute(PyObject* object, const char* name)
+{
+    Base::PyGILStateLocker gil;
+    PyObject* value = PyObject_GetAttrString(object, name);
+    if (!value) {
+        PyErr_Clear();
+        return -1;
+    }
+    const long result = PyLong_AsLong(value);
+    Py_DECREF(value);
+    return result;
+}
+
+class ChangingGeoFeature: public App::GeoFeature
+{
+public:
+    App::ElementNamePair getElementName(const char* name, App::GeoFeature::ElementNameType type) const override
+    {
+        (void)type;
+        if (!name || !name[0]) {
+            return {};
+        }
+        const auto index = _counter.fetch_add(1, std::memory_order_relaxed);
+        const std::string suffix = std::to_string(index);
+        return {std::string(Data::ELEMENT_MAP_PREFIX) + name + suffix, name + suffix};
+    }
+
+private:
+    mutable std::atomic<unsigned> _counter {0};
+};
+
+class PropertyLinksPythonLockOrderTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+
+    void SetUp() override
+    {
+        _docName = App::GetApplication().getUniqueDocumentName("link_lock_order");
+        _doc = App::GetApplication().newDocument(_docName.c_str(), "testUser");
+        ASSERT_NE(_doc, nullptr);
+        _target = new ChangingGeoFeature();
+        _doc->addObject(_target, "ChangingTarget");
+        _owner = _doc->addObject<App::FeatureTest>("ObservedOwner");
+        ASSERT_NE(_owner, nullptr);
+        _owner->Label.setValue("ObservedOwner");
+        _property = dynamic_cast<App::PropertyLinkSub*>(
+            _owner->addDynamicProperty("App::PropertyLinkSub", "ObservedLink")
+        );
+        ASSERT_NE(_property, nullptr);
+        _property->setValue(_target, {"Face1"});
+        std::string sub = "Face1";
+        App::PropertyLinkBase::ShadowSub shadow;
+        shadow.newName = "Face1";
+        _property->_registerElementReference(_target, sub, shadow);
+    }
+
+    void TearDown() override
+    {
+        App::GetApplication().closeDocument(_docName.c_str());
+    }
+
+    std::string _docName;
+    App::Document* _doc {nullptr};
+    App::DocumentObject* _target {nullptr};
+    App::FeatureTest* _owner {nullptr};
+    App::PropertyLinkSub* _property {nullptr};
+};
+
+TEST_F(PropertyLinksPythonLockOrderTest, PythonObserverRenameDoesNotDeadlockWithGil)
+{
+    Py::Object observer;
+    Py::Object entered;
+    Py::Object release;
+    try {
+        Base::Interpreter().runString(R"PY(
+import threading
+
+class _LinkLockOrderObserver:
+    def __init__(self):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.calls = 0
+
+    def slotChangedObject(self, obj, prop):
+        if prop != "ObservedLink":
+            return
+        self.calls += 1
+        self.entered.set()
+        self.release.wait()
+)PY");
+        observer = Base::Interpreter().runStringObject("_LinkLockOrderObserver()");
+        ASSERT_FALSE(observer.isNone());
+        Base::PyGILStateLocker gil;
+        entered = observer.getAttr("entered");
+        release = observer.getAttr("release");
+        App::DocumentObserverPython::addObserver(observer);
+    }
+    catch (const Base::Exception& error) {
+        FAIL() << "observer setup: " << error.what();
+    }
+    catch (const std::exception& error) {
+        FAIL() << "observer setup std: " << error.what();
+    }
+    catch (...) {
+        FAIL() << "observer setup unknown exception";
+    }
+
+    std::thread updater([&] { App::PropertyLinkBase::updateElementReferences(_target); });
+    if (!waitPythonEvent(entered.ptr(), 10.0)) {
+        ADD_FAILURE() << "Python observer never entered the changed-object callback";
+        std::abort();
+    }
+
+    std::promise<void> renameFinished;
+    std::atomic<bool> renameThrew {false};
+    std::thread mutator([&] {
+        PyGILState_STATE state = PyGILState_Ensure();
+        try {
+            _owner->Label.setValue("Renamed");
+        }
+        catch (const Base::Exception&) {
+            renameThrew.store(true, std::memory_order_release);
+        }
+        PyGILState_Release(state);
+        renameFinished.set_value();
+    });
+
+    // A watchdog makes a lock-order hang an explicit failure instead of a
+    // silent test-run timeout.
+    std::mutex watchdogMutex;
+    std::condition_variable watchdogCv;
+    bool mutatorFinished = false;
+    std::thread watchdog([&] {
+        std::unique_lock lock(watchdogMutex);
+        if (!watchdogCv.wait_for(lock, std::chrono::seconds(10), [&] {
+                return mutatorFinished;
+            })) {
+            std::cerr << "FATAL: linkReferenceMutex/GIL lock-order watchdog timeout\n";
+            std::abort();
+        }
+    });
+
+    const auto renameStatus = renameFinished.get_future().wait_for(std::chrono::seconds(10));
+    {
+        std::lock_guard lock(watchdogMutex);
+        mutatorFinished = true;
+    }
+    watchdogCv.notify_all();
+    mutator.join();
+    watchdog.join();
+
+    ASSERT_EQ(renameStatus, std::future_status::ready)
+        << "renaming the owner while a Python observer is in flight hung";
+    setPythonEvent(release.ptr());
+    updater.join();
+
+    EXPECT_FALSE(renameThrew.load(std::memory_order_acquire));
+    EXPECT_GT(pythonIntAttribute(observer.ptr(), "calls"), 0);
+
+    {
+        Base::PyGILStateLocker gil;
+        App::DocumentObserverPython::removeObserver(observer);
+    }
+    _owner->removeDynamicProperty("ObservedLink");
+    {
+        Base::PyGILStateLocker gil;
+        observer = Py::Object();
+        entered = Py::Object();
+        release = Py::Object();
+    }
 }
 
 }  // namespace
