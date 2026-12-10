@@ -1618,23 +1618,9 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
     std::promise<void> release;
     auto released = release.get_future().share();
     const auto cleanup = qScopeGuard([&] {
-        // A failed assertion destroys the fixture completion's captures before
-        // this guard runs. Cancel that write before releasing blockers or pumping.
-        if (auto* target = App::GetApplication().getDocument(documentName.c_str())) {
-            owner.cancelDocument(*target);
-        }
-        for (auto* doc : blockers) {
-            owner.cancelDocument(*doc);
-        }
+        for (auto* doc : blockers) owner.cancelDocument(*doc);
         release.set_value();
-        for (auto& task : tasks) {
-            if (task.valid() && task.wait_for(5s) != std::future_status::ready) {
-                std::fputs(
-                    "python close test owner task did not drain during cleanup\n",
-                    stderr);
-                std::abort();
-            }
-        }
+        for (auto& task : tasks) task.wait();
         for (auto* doc : blockers) {
             auto lane = doc->executionLane()->shared_from_this();
             EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
@@ -1649,12 +1635,10 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
         Gui::Test::recomputeWithoutBlockingGui(*doc);
     }
     for (auto* doc : blockers) {
-        // The task owns the promise. A timed-out readiness check returns before
-        // this guard waits, and a stack promise would already be gone.
-        auto entered = std::make_shared<std::promise<void>>();
-        auto ready = entered->get_future();
-        tasks.push_back(doc->executionLane()->postToOwner([entered, released] {
-            entered->set_value();
+        std::promise<void> entered;
+        auto ready = entered.get_future();
+        tasks.push_back(doc->executionLane()->postToOwner([&entered, released] {
+            entered.set_value();
             released.wait();
         }));
         ASSERT_EQ(ready.wait_for(5s), std::future_status::ready);
