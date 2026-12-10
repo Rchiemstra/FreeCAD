@@ -15,10 +15,43 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <thread>
 
 using namespace std::chrono_literals;
+
+namespace Gui
+{
+class GuiPythonGateTestAccess
+{
+public:
+    static void setProbeHook(
+        void (*hook)(detail::GilProbePhase),
+        std::chrono::milliseconds timeout = 2ms)
+    {
+        GuiPythonGate::setProbeHook(hook, timeout);
+    }
+};
+}  // namespace Gui
+
+namespace Base
+{
+class PyGILStateReleaseTestAccess
+{
+public:
+    static void setYieldWaitHook(void (*hook)())
+    {
+        PyGILStateRelease::setYieldWaitHook(hook);
+    }
+
+    static void setBeforeRestoreHook(void (*hook)())
+    {
+        PyGILStateRelease::setBeforeRestoreHook(hook);
+    }
+};
+}  // namespace Base
 
 namespace
 {
@@ -167,3 +200,116 @@ TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)
     Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
 }
+
+namespace
+{
+std::mutex handoffMutex;
+std::condition_variable handoffCv;
+bool workerDetached = false;
+bool restoreRequested = false;
+bool yieldWaitObserved = false;
+bool workerRestored = false;
+bool releaseWorker = false;
+
+void onReleaseYieldWait()
+{
+    std::lock_guard lock(handoffMutex);
+    yieldWaitObserved = true;
+    handoffCv.notify_all();
+}
+
+void onHandoffProbe(Gui::detail::GilProbePhase phase)
+{
+    std::unique_lock lock(handoffMutex);
+    if (phase == Gui::detail::GilProbePhase::Released) {
+        // The probe has dropped the interpreter. Let the worker restore now:
+        // on a regression it takes the GIL before the GUI's own Ensure.
+        restoreRequested = true;
+        handoffCv.notify_all();
+        handoffCv.wait_for(lock, 5s, [] { return yieldWaitObserved || workerRestored; });
+    }
+    else if (phase == Gui::detail::GilProbePhase::BeforeAcquire && workerRestored) {
+        // A regression would block the GUI here. Release the worker so the
+        // test reports the promptness failure instead of hanging the suite.
+        releaseWorker = true;
+        handoffCv.notify_all();
+    }
+}
+}  // namespace
+
+TEST_F(GuiPythonGateTest, RestoringWorkerYieldsToGuiAfterProbe)
+{
+    {
+        std::lock_guard lock(handoffMutex);
+        workerDetached = false;
+        restoreRequested = false;
+        yieldWaitObserved = false;
+        workerRestored = false;
+        releaseWorker = false;
+    }
+    std::thread worker([] {
+        Base::PyGILStateLocker gil;
+        {
+            Base::PyGILStateRelease release;
+            std::unique_lock lock(handoffMutex);
+            workerDetached = true;
+            handoffCv.notify_all();
+            handoffCv.wait(lock, [] { return restoreRequested || releaseWorker; });
+        }
+        std::unique_lock lock(handoffMutex);
+        workerRestored = true;
+        handoffCv.notify_all();
+        handoffCv.wait(lock, [] { return releaseWorker; });
+    });
+    struct StopWorker
+    {
+        std::thread& worker;
+        ~StopWorker()
+        {
+            Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+            Base::PyGILStateReleaseTestAccess::setYieldWaitHook(nullptr);
+            {
+                std::lock_guard lock(handoffMutex);
+                restoreRequested = true;
+                releaseWorker = true;
+                handoffCv.notify_all();
+            }
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+    } stop {worker};
+
+    {
+        std::unique_lock lock(handoffMutex);
+        ASSERT_TRUE(handoffCv.wait_for(lock, 5s, [] { return workerDetached; }));
+    }
+
+    Base::PyGILStateReleaseTestAccess::setYieldWaitHook(&onReleaseYieldWait);
+    Gui::GuiPythonGateTestAccess::setProbeHook(&onHandoffProbe, 5s);
+
+    bool ranBeforeRestore = false;
+    const auto outcome = Gui::GuiPythonGate::tryAdmit(
+        Gui::GuiPythonGateCallbackKind::ModelTouching,
+        [&ranBeforeRestore] {
+            std::lock_guard lock(handoffMutex);
+            // Snapshot while this thread still owns the GIL. The worker can
+            // only restore after this admission releases the handoff.
+            ranBeforeRestore = yieldWaitObserved && !workerRestored;
+        },
+        _document
+    );
+
+    bool sawYield = false;
+    bool sawRestore = false;
+    {
+        std::lock_guard lock(handoffMutex);
+        sawYield = yieldWaitObserved;
+        sawRestore = workerRestored;
+        releaseWorker = true;
+        handoffCv.notify_all();
+    }
+    EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::Executed);
+    EXPECT_TRUE(ranBeforeRestore) << "yielded=" << sawYield << " restored=" << sawRestore;
+}
+
