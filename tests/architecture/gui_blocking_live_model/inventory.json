@@ -547,6 +547,14 @@
       "evidence": "qApp->processEvents();"
     },
     {
+      "path": "src/Gui/ApplicationPy.cpp",
+      "occurrence": 1,
+      "category": "thread-waits",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "_joinCompletedCv.wait(lock, [this] { return _joinCompleted; });"
+    },
+    {
       "path": "src/Gui/Assistant.cpp",
       "occurrence": 1,
       "category": "thread-waits",
