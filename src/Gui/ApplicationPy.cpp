@@ -45,6 +45,7 @@
 #include <boost/regex.hpp>
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <system_error>
@@ -329,7 +330,21 @@ public:
     {
         std::lock_guard<std::mutex> lock(_mutex);
         _thread = std::move(worker);
+        _threadId = _thread.get_id();
         _launched = true;
+        _finished = false;
+    }
+
+    /** Mark the worker complete and wake every shutdown caller. */
+    void finish()
+    {
+        notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::BeforeThreadFinish);
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _finished = true;
+        }
+        _finishedCv.notify_all();
+        notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadFinished);
     }
 
     [[nodiscard]] bool launched() const
@@ -359,10 +374,14 @@ public:
     void shutdown()
     {
         std::thread worker;
+        bool waitForFinish = false;
+        bool self = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _stopping = true;
+            self = _launched && std::this_thread::get_id() == _threadId;
             worker.swap(_thread);
+            waitForFinish = _launched && !_finished && !self;
             if (_application) {
                 // Queue the exit before the GUI thread can clear and destroy
                 // the application; a queued event is discarded with it.
@@ -377,16 +396,25 @@ public:
         notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownStarted);
 
         if (!worker.joinable()) {
+            if (waitForFinish) {
+                notifyThreadedGuiTestHook(
+                    Gui::detail::ThreadedGuiStartupPhase::ShutdownWaiting
+                );
+                std::unique_lock<std::mutex> lock(_mutex);
+                _finishedCv.wait(lock, [this] { return _finished; });
+            }
             return;
         }
 
-        if (std::this_thread::get_id() == worker.get_id()) {
+        if (self) {
             // Shutdown was requested on the GUI thread itself. Leave the
             // handle for a host-side shutdown to join after the loop returns.
             std::lock_guard<std::mutex> lock(_mutex);
             _thread = std::move(worker);
             return;
         }
+
+        notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownWaiting);
 
         // A thread that is still starting may need the GIL to finish Python
         // setup. Holding it across join would deadlock interpreter shutdown.
@@ -403,8 +431,11 @@ public:
 private:
     mutable std::mutex _mutex;
     std::thread _thread;
+    std::condition_variable _finishedCv;
+    std::thread::id _threadId;
     bool _launched {false};
     bool _stopping {false};
+    bool _finished {true};
     QtApplication* _application {nullptr};
 };
 
@@ -420,9 +451,46 @@ void shutdownThreadedGuiAtPythonExit()
     Gui::ApplicationPy::shutdownThreadedGui();
 }
 
-void registerThreadedGuiShutdown()
+PyObject* shutdownThreadedGuiAtExit(PyObject* /*self*/, PyObject* /*args*/)
 {
-    // RED experiment: intentionally no shutdown hook, matching the old detach.
+    Gui::ApplicationPy::shutdownThreadedGui();
+    Py_RETURN_NONE;
+}
+
+bool registerThreadedGuiShutdown()
+{
+    Base::PyGILStateLocker lock;
+
+    PyObject* atexitRaw = PyImport_ImportModule("atexit");
+    if (!atexitRaw) {
+        return false;
+    }
+    Py::Object atexit(atexitRaw, true);
+
+    // PyCFunction_New retains this pointer, so keep one small process-lifetime
+    // allocation instead of an unmeasured constant-initialized static. Python
+    // atexit runs before Py_FinalizeEx tears the interpreter down.
+    auto* method = new PyMethodDef {
+        "_gui_shutdown_threaded_gui",
+        &shutdownThreadedGuiAtExit,
+        METH_NOARGS,
+        nullptr
+    };
+    PyObject* callbackRaw = PyCFunction_New(method, nullptr);
+    if (!callbackRaw) {
+        return false;
+    }
+    Py::Object callback(callbackRaw, true);
+    PyObject* registeredRaw = PyObject_CallMethod(atexit.ptr(), "register", "O", callback.ptr());
+    if (!registeredRaw) {
+        return false;
+    }
+    Py::Object registered(registeredRaw, true);
+    (void)registered;
+
+    // Application::destruct reaches this callback before Interpreter::finalize.
+    App::CleanupProcess::registerCleanup([] { Gui::ApplicationPy::shutdownThreadedGui(); });
+    return true;
 }
 
 }  // namespace
@@ -477,11 +545,27 @@ PyObject* Gui::ApplicationPy::sShowMainWindow(PyObject* /*self*/, PyObject* args
     if (!qApp) {
         if (Base::asBoolean(inThread) && !threadedGui.launched()) {
             try {
-                registerThreadedGuiShutdown();
+                if (!registerThreadedGuiShutdown()) {
+                    if (!PyErr_Occurred()) {
+                        PyErr_SetString(
+                            PyExc_RuntimeError,
+                            "Cannot register the threaded GUI shutdown hook\n"
+                        );
+                    }
+                    return nullptr;
+                }
                 std::thread t([&threadedGui]() {
+                    struct FinishGuard
+                    {
+                        ThreadedGuiStartup& owner;
+                        ~FinishGuard()
+                        {
+                            owner.finish();
+                        }
+                    } finishGuard {threadedGui};
+
                     notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadEntered);
                     if (threadedGui.stopping()) {
-                        notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadFinished);
                         return;
                     }
 
@@ -498,9 +582,6 @@ PyObject* Gui::ApplicationPy::sShowMainWindow(PyObject* /*self*/, PyObject* args
                     );
                     if (threadedGui.stopping()) {
                         threadedGui.clear();
-                        notifyThreadedGuiTestHook(
-                            Gui::detail::ThreadedGuiStartupPhase::ThreadFinished
-                        );
                         return;
                     }
                     if (setupMainWindow() && !threadedGui.stopping()) {
@@ -510,11 +591,10 @@ PyObject* Gui::ApplicationPy::sShowMainWindow(PyObject* /*self*/, PyObject* args
                         app.exec();
                     }
                     threadedGui.clear();
-                    notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadFinished);
                 });
                 threadedGui.start(std::move(t));
             }
-            catch (const std::system_error& error) {
+            catch (const std::exception& error) {
                 PyErr_SetString(PyExc_RuntimeError, error.what());
                 return nullptr;
             }

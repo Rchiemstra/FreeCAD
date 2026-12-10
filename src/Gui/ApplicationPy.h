@@ -38,6 +38,8 @@ enum class ThreadedGuiStartupPhase
     SetupInProgress,
     EventLoopEntered,
     ShutdownStarted,
+    ShutdownWaiting,
+    BeforeThreadFinish,
     ThreadFinished
 };
 }  // namespace detail

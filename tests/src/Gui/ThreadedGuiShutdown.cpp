@@ -11,12 +11,14 @@
 #include <Gui/MainWindow.h>
 #include <src/App/InitApplication.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -47,7 +49,13 @@ bool g_setupInProgress = false;
 bool g_eventLoopEntered = false;
 bool g_shutdownStarted = false;
 bool g_threadFinished = false;
+bool g_pythonIntactAtShutdown = false;
+bool g_pythonIntactAtThreadFinish = false;
 bool g_shutdownFromBeforeSetupHook = false;
+bool g_parkBeforeThreadFinish = false;
+bool g_beforeThreadFinish = false;
+bool g_releaseFinish = false;
+int g_shutdownWaitingCount = 0;
 
 void resetState(Phase parkAt)
 {
@@ -61,7 +69,13 @@ void resetState(Phase parkAt)
     g_eventLoopEntered = false;
     g_shutdownStarted = false;
     g_threadFinished = false;
+    g_pythonIntactAtShutdown = false;
+    g_pythonIntactAtThreadFinish = false;
     g_shutdownFromBeforeSetupHook = false;
+    g_parkBeforeThreadFinish = false;
+    g_beforeThreadFinish = false;
+    g_releaseFinish = false;
+    g_shutdownWaitingCount = 0;
 }
 
 void onThreadedGuiPhase(Phase phase)
@@ -88,17 +102,30 @@ void onThreadedGuiPhase(Phase phase)
             break;
         case Phase::ShutdownStarted:
             g_shutdownStarted = true;
+            g_pythonIntactAtShutdown = Py_IsInitialized() != 0;
             g_released = true;
+            if (g_parkBeforeThreadFinish) {
+                g_parkAt = Phase::BeforeThreadFinish;
+            }
             g_stateCv.notify_all();
             return;
+        case Phase::ShutdownWaiting:
+            ++g_shutdownWaitingCount;
+            break;
+        case Phase::BeforeThreadFinish:
+            g_beforeThreadFinish = true;
+            break;
         case Phase::ThreadFinished:
             g_threadFinished = true;
+            g_pythonIntactAtThreadFinish = Py_IsInitialized() != 0;
             break;
     }
 
     if (g_park && g_parkAt == phase) {
         g_stateCv.notify_all();
-        g_stateCv.wait(lock, [] { return g_released; });
+        g_stateCv.wait(lock, [phase] {
+            return phase == Phase::BeforeThreadFinish ? g_releaseFinish : g_released;
+        });
     }
     g_stateCv.notify_all();
 }
@@ -181,12 +208,44 @@ public:
 }  // namespace Gui
 
 
+TEST(ThreadedGuiShutdownDeathTest, RegistrationFailureRejectsThreadedStart)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            Gui::Application::initApplication();
+
+            {
+                Base::PyGILStateLocker lock;
+                if (PyRun_SimpleString("import sys\nsys.modules['atexit'] = None\n") != 0) {
+                    PyErr_Print();
+                    finish(3);
+                }
+                PyObject* args = PyTuple_Pack(1, Py_True);
+                if (!args) {
+                    finish(3);
+                }
+                PyObject* result = Gui::ApplicationPy::sShowMainWindow(nullptr, args);
+                Py_DECREF(args);
+                EXPECT_EQ(result, nullptr);
+                EXPECT_TRUE(PyErr_Occurred());
+                PyErr_Clear();
+            }
+
+            EXPECT_EQ(Gui::Application::Instance, nullptr);
+            finish(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
 TEST(ThreadedGuiShutdownDeathTest, CleanupJoinsParkedStartupWithGilHeld)
 {
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
             tests::initApplication();
             Gui::Application::initApplication();
             resetState(Phase::ThreadEntered);
@@ -268,7 +327,6 @@ TEST(ThreadedGuiShutdownDeathTest, CleanupJoinsParkedStartupAfterQtApplication)
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
             tests::initApplication();
             Gui::Application::initApplication();
             resetState(Phase::BeforeSetupMainWindow);
@@ -310,7 +368,6 @@ TEST(ThreadedGuiShutdownDeathTest, ThreadedStartupEntersEventLoopBeforeShutdown)
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
             tests::initApplication();
             Gui::Application::initApplication();
             resetState(Phase::EventLoopEntered);
@@ -350,7 +407,6 @@ TEST(ThreadedGuiShutdownDeathTest, HostFinalizationJoinsParkedStartupBeforePytho
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
             Py_Initialize();
             PyObject* moduleDir = PyUnicode_DecodeFSDefault(FREECAD_TEST_PY_MODULE_DIR);
             if (!moduleDir || PyList_Insert(PySys_GetObject("path"), 0, moduleDir) < 0) {
@@ -391,6 +447,8 @@ TEST(ThreadedGuiShutdownDeathTest, HostFinalizationJoinsParkedStartupBeforePytho
             EXPECT_EQ(finalizeResult, 0);
             EXPECT_TRUE(shutdownDuringFinalize);
             EXPECT_TRUE(g_threadFinished);
+            EXPECT_TRUE(g_pythonIntactAtShutdown);
+            EXPECT_TRUE(g_pythonIntactAtThreadFinish);
             EXPECT_FALSE(g_beforeSetupMainWindow);
             EXPECT_FALSE(Py_IsInitialized());
 
@@ -407,7 +465,6 @@ TEST(ThreadedGuiShutdownDeathTest, ShutdownDuringSetupSkipsEventLoop)
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
             tests::initApplication();
             Gui::Application::initApplication();
             resetState(Phase::SetupInProgress);
@@ -448,7 +505,6 @@ TEST(ThreadedGuiShutdownDeathTest, CleanupWithoutGilJoinsParkedStartup)
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
             tests::initApplication();
             Gui::Application::initApplication();
             resetState(Phase::ThreadEntered);
@@ -486,7 +542,6 @@ TEST(ThreadedGuiShutdownDeathTest, ShutdownFromGuiThreadLeavesThreadForHostJoin)
     ::testing::FLAGS_gtest_death_test_style = "threadsafe";
     ASSERT_EXIT(
         {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
             tests::initApplication();
             Gui::Application::initApplication();
             resetState(Phase::ShutdownStarted);
@@ -519,9 +574,85 @@ TEST(ThreadedGuiShutdownDeathTest, ShutdownFromGuiThreadLeavesThreadForHostJoin)
     );
 }
 
+TEST(ThreadedGuiShutdownDeathTest, ConcurrentShutdownCallersWaitForThreadFinish)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            Gui::Application::initApplication();
+            resetState(Phase::ThreadEntered);
+            {
+                std::lock_guard lock(g_stateMutex);
+                g_parkBeforeThreadFinish = true;
+            }
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(&onThreadedGuiPhase);
+
+            {
+                Base::PyGILStateLocker lock;
+                startThreadedGuiFromPython();
+            }
+
+            if (!waitForState([] { return g_threadEntered; })) {
+                std::fputs("threaded GUI did not start\n", stderr);
+                finish(3);
+            }
+
+            FailureWatchdog watchdog(60s);
+            std::atomic<int> returned {0};
+            std::vector<std::thread> callers;
+            for (int index = 0; index < 3; ++index) {
+                callers.emplace_back([&returned] {
+                    Gui::ApplicationPy::shutdownThreadedGui();
+                    returned.fetch_add(1, std::memory_order_release);
+                });
+            }
+
+            const bool allWaiting = waitForState([] { return g_shutdownWaitingCount >= 3; }, 30s);
+            if (!allWaiting) {
+                {
+                    std::lock_guard lock(g_stateMutex);
+                    g_releaseFinish = true;
+                }
+                g_stateCv.notify_all();
+                for (auto& caller : callers) {
+                    if (caller.joinable()) {
+                        caller.join();
+                    }
+                }
+                std::fputs("concurrent shutdown callers did not all wait\n", stderr);
+                finish(3);
+            }
+
+            // Every caller must still be blocked while the GUI thread is
+            // parked before it records completion.
+            EXPECT_EQ(returned.load(std::memory_order_acquire), 0);
+            EXPECT_TRUE(waitForState([] { return g_beforeThreadFinish; }));
+
+            {
+                std::lock_guard lock(g_stateMutex);
+                g_releaseFinish = true;
+            }
+            g_stateCv.notify_all();
+            for (auto& caller : callers) {
+                caller.join();
+            }
+
+            EXPECT_TRUE(waitForState([] { return g_threadFinished; }));
+            EXPECT_EQ(returned.load(std::memory_order_acquire), 3);
+            EXPECT_TRUE(g_shutdownStarted);
+            watchdog.done();
+
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(nullptr);
+            finish(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
 TEST(ThreadedGuiShutdown, ParkedStartupAfterQtApplicationIsJoined)
 {
-    qputenv("QT_QPA_PLATFORM", "offscreen");
     tests::initApplication();
     Gui::Application::initApplication();
     resetState(Phase::BeforeSetupMainWindow);
