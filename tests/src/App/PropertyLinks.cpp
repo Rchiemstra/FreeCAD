@@ -1096,6 +1096,10 @@ class _LinkLockOrderObserver:
     });
 
     const auto mutationStatus = mutationFinished.get_future().wait_for(std::chrono::seconds(10));
+    if (mutationStatus != std::future_status::ready) {
+        std::cerr << "FATAL: linkReferenceMutex/GIL lock-order watchdog timeout\n";
+        std::abort();
+    }
     {
         std::lock_guard lock(watchdogMutex);
         mutatorFinished = true;
@@ -1103,9 +1107,6 @@ class _LinkLockOrderObserver:
     watchdogCv.notify_all();
     mutator.join();
     watchdog.join();
-
-    ASSERT_EQ(mutationStatus, std::future_status::ready)
-        << "renaming/adding/removing a link property while a Python observer is in flight hung";
     setPythonEvent(release.ptr());
     updater.join();
 
