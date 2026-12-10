@@ -291,7 +291,7 @@ class ModelDiffGuiTests(unittest.TestCase):
         (shim_dir / "Init.py").write_text("# Test-only startup observer\n")
         (shim_dir / "InitGui.py").write_text("import diff_cli_observer\n")
         (shim_dir / "diff_cli_observer.py").write_text(textwrap.dedent(f"""\
-            import json, os, sys, time
+            import json, os, sys
             import FreeCAD as App
             import FreeCADGui as Gui
             import modeldiff
@@ -316,53 +316,71 @@ class ModelDiffGuiTests(unittest.TestCase):
                                 write()
                                 widget.reject()
                     main_window = Gui.getMainWindow()
+                    mdi = main_window.findChild(QtWidgets.QMdiArea)
                     name = doc.Name
                     gui_doc = Gui.getDocument(name)
                     quit_mode = os.environ.get('MODELDIFF_TEST_CLOSE') == 'quit'
-                    deadline = time.monotonic() + 30
                     close_requested = False
                     timer = QtCore.QTimer(main_window)
                     timer.timeout.connect(watch)
                     timer.start(10)
+                    deadline = QtCore.QTimer(main_window)
+                    deadline.setSingleShot(True)
+                    deadline.setTimerType(QtCore.Qt.PreciseTimer)
+                    def timed_out():
+                        documents = App.listDocuments()
+                        phase = 'close' if close_requested else 'view activation'
+                        data['documents_after_close'] = len(documents)
+                        data['timeout'] = (
+                            f"ModelDiff CLI timed out waiting for {{name!r}} {{phase}}. "
+                            f"Open documents ({{len(documents)}}): {{sorted(documents)!r}}"
+                        )
+                        write()
+                        print(data['timeout'], file=sys.stderr, flush=True)
+                        QtCore.QCoreApplication.exit(1)
                     def at_quit():
+                        deadline.stop()
                         if 'documents_after_close' not in data:
                             data['documents_after_close'] = len(App.listDocuments())
                             write()
-                    def poll():
-                        nonlocal close_requested
+                    def finish_close():
                         documents = App.listDocuments()
-                        if time.monotonic() >= deadline:
-                            phase = 'close' if close_requested else 'view activation'
-                            data['documents_after_close'] = len(documents)
-                            data['timeout'] = (
-                                f"ModelDiff CLI timed out waiting for {{name!r}} {{phase}}. "
-                                f"Open documents ({{len(documents)}}): {{sorted(documents)!r}}"
-                            )
-                            write()
-                            print(data['timeout'], file=sys.stderr, flush=True)
-                            QtCore.QCoreApplication.exit(1)
+                        if documents or 'documents_after_close' in data:
                             return
-                        if close_requested:
-                            if not quit_mode and not documents:
-                                data['documents_after_close'] = len(documents)
-                                write()
-                                main_window.close()
-                                return
+                        deadline.stop()
+                        App.removeDocumentObserver(observer)
+                        data['documents_after_close'] = len(documents)
+                        write()
+                        main_window.close()
+                    class CloseObserver:
+                        def slotDeletedDocument(self, _document):
+                            # The GUI-thread notification precedes removal from
+                            # App.listDocuments(). Check after that call returns.
+                            QtCore.QTimer.singleShot(0, finish_close)
+                    observer = CloseObserver()
+                    def close_if_active(_window=None):
+                        nonlocal close_requested
+                        if close_requested or 'documents_after_close' in data:
+                            return
+                        active_view = main_window.getActiveWindow()
+                        if (
+                            name not in App.listDocuments()
+                            or active_view is None
+                            or active_view is not gui_doc.activeView()
+                        ):
+                            return
+                        close_requested = True
+                        mdi.subWindowActivated.disconnect(close_if_active)
+                        if quit_mode:
+                            QtWidgets.QApplication.instance().aboutToQuit.connect(at_quit)
+                            main_window.close()
                         else:
-                            active_view = main_window.getActiveWindow()
-                            if (
-                                name in documents
-                                and active_view is not None
-                                and active_view is gui_doc.activeView()
-                            ):
-                                close_requested = True
-                                if quit_mode:
-                                    QtWidgets.QApplication.instance().aboutToQuit.connect(at_quit)
-                                    main_window.close()
-                                else:
-                                    Gui.runCommand('Std_CloseActiveWindow', 0)
-                        QtCore.QTimer.singleShot(50, poll)
-                    QtCore.QTimer.singleShot(50, poll)
+                            App.addDocumentObserver(observer)
+                            Gui.runCommand('Std_CloseActiveWindow', 0)
+                    mdi.subWindowActivated.connect(close_if_active, QtCore.Qt.QueuedConnection)
+                    deadline.timeout.connect(timed_out)
+                    deadline.start(30_000)
+                    QtCore.QTimer.singleShot(0, close_if_active)
                 if hasattr(outcome, 'DiffReport'):
                     record(outcome)
                 else:
