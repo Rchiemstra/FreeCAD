@@ -1520,6 +1520,26 @@ class FasterPythonCoverageTests(unittest.TestCase):
                 ["tools/tests/test_changed.py", "tools/tests/test_widget_use.py"],
             )
 
+    def test_root_entrypoint_selects_its_callers_without_unrelated_or_generated_tests(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            (root / "build_freecad.py").write_text("VALUE = 1\n", encoding="utf-8")
+            for name, reference in (
+                ("tests/launcher/test_build.py", "build_freecad"),
+                ("tests/other/test_unrelated.py", "unrelated"),
+                ("tools/mcp/example/tests/test_protocol.py", "protocol"),
+                ("build/debug/tests/test_copy.py", "build_freecad"),
+                (".pixi/envs/default/tests/test_dependency.py", "build_freecad"),
+                (".venv/tests/test_dependency.py", "build_freecad"),
+            ):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"# {reference}\ndef test_value():\n    assert True\n", encoding="utf-8")
+            self.assertEqual(
+                gate._python_test_files(root, {"build_freecad.py"}),
+                ["tests/launcher/test_build.py"],
+            )
+
     def test_the_saved_result_is_used_only_for_the_same_commit_and_diff(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)

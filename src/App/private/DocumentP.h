@@ -286,6 +286,9 @@ struct DocumentP
     unsigned int UndoMemSize {0};
     unsigned int UndoMaxStackSize {20};
     unsigned int TransactionLock {0};
+    // Close admission reads this from the GUI thread while the owner thread
+    // acquires and releases it. It is independent of TransactionLock.
+    std::atomic<unsigned int> closeExclusionDepth {0};
     // Id and name that the next transaction will take
     // as soon as there is a change to the document
     int bookedTransaction {0};

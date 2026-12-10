@@ -1068,6 +1068,7 @@ def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
     python = {name for name in changed if Path(name).suffix.lower() in _PY_SUFFIXES}
     scored = _python_scored(changed)
     tests: set[str] = {name for name in python if Path(name).name.startswith("test_")}
+    root_words = {Path(name).stem for name in scored if Path(name).parent == Path(".")}
     roots: set[Path] = set()
     for name in scored:
         path = Path(name)
@@ -1080,10 +1081,20 @@ def _python_test_files(repo_root: Path, changed: set[str]) -> list[str]:
         directory = repo_root / root
         if not directory.is_dir():
             continue
-        for candidate in directory.rglob("test_*.py"):
-            if any(part in {".git", "__pycache__", "3rdParty"} for part in candidate.parts):
-                continue
-            tests.add(candidate.relative_to(repo_root).as_posix())
+        for parent, directories, filenames in os.walk(directory):
+            directories[:] = [name for name in directories if name not in {
+                ".git", ".pixi", ".venv", "build", "__pycache__", "3rdParty",
+            }]
+            for filename in filenames:
+                if not filename.startswith("test_") or not filename.endswith(".py"):
+                    continue
+                candidate = Path(parent) / filename
+                # A root-level entrypoint is not a package containing the
+                # whole checkout. Select its callers, rather than every test
+                # in submodules and unrelated application modules.
+                if root == Path(".") and not _mentions(candidate, root_words):
+                    continue
+                tests.add(candidate.relative_to(repo_root).as_posix())
     words = {Path(name).stem for name in scored} | {Path(name).stem.replace("-", "_") for name in scored}
     neighbours = {(repo_root / name).parent for name in python - scored} if words else set()
     for directory in sorted(neighbours):
