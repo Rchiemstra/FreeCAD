@@ -3,6 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QDir>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QTemporaryDir>
 
 #include <atomic>
 #include <chrono>
@@ -202,27 +206,63 @@ private:
     return true;
 }();
 
-// The first test of this binary creates the shared Gui::Application. The
-// listener must accept exactly the hooks that application installs, not treat
-// the expected lazy initialization as a leak.
+// The listener must accept exactly the hooks that a fresh
+// Gui::Application installs, not treat the expected lazy initialization as a
+// leak. Run that transition in a child process so the check does not depend on
+// test order, source order or filters: the child starts without Gui::Application.
 TEST(MainThreadHooksEnvironmentTest, acceptsHooksInstalledByApplicationTheTestCreates)
 {
-    const bool applicationExisted = Gui::Application::Instance != nullptr;
-    MainThreadHooksListener listener;
-    listener.begin();
-    ensureGuiApplication();
-    ASSERT_NE(Gui::Application::Instance, nullptr);
+    if (qEnvironmentVariableIsSet("FREECAD_HOOK_ACCEPTANCE_CHILD")) {
+        ASSERT_EQ(Gui::Application::Instance, nullptr);
+        MainThreadHooksListener listener;
+        listener.begin();
+        ensureGuiApplication();
+        ASSERT_NE(Gui::Application::Instance, nullptr);
 
-    const auto check = listener.checkAtEnd();
-    EXPECT_FALSE(check.failed());
-    if (!applicationExisted) {
+        const auto check = listener.checkAtEnd();
+        EXPECT_FALSE(check.failed());
         EXPECT_TRUE(check.acceptedNewApplication);
+        EXPECT_TRUE(App::MainThreadSignalConfig::hasHooks());
+        EXPECT_TRUE(sameHooks(
+            App::Test::currentMainThreadSignalHooks(),
+            Gui::Test::mainThreadSignalHooks()
+        ));
+        return;
     }
-    EXPECT_TRUE(App::MainThreadSignalConfig::hasHooks());
-    EXPECT_TRUE(sameHooks(
-        App::Test::currentMainThreadSignalHooks(),
-        Gui::Test::mainThreadSignalHooks()
-    ));
+
+    // The parent only needs a QCoreApplication to locate this executable; the
+    // acceptance transition itself runs in the fresh child below.
+    ensureGuiApplication();
+    QTemporaryDir childHome;
+    ASSERT_TRUE(childHome.isValid());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("FREECAD_HOOK_ACCEPTANCE_CHILD"), QStringLiteral("1"));
+    env.insert(QStringLiteral("FREECAD_USER_HOME"), childHome.path());
+    env.insert(QStringLiteral("HOME"), childHome.path());
+    env.insert(QStringLiteral("TMPDIR"), childHome.path());
+    env.insert(QStringLiteral("XDG_CONFIG_HOME"), childHome.filePath(QStringLiteral("config")));
+    env.insert(QStringLiteral("XDG_DATA_HOME"), childHome.filePath(QStringLiteral("data")));
+
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.setWorkingDirectory(QDir::currentPath());
+    child.start(
+        QCoreApplication::applicationFilePath(),
+        {QStringLiteral(
+            "--gtest_filter=MainThreadHooksEnvironmentTest."
+            "acceptsHooksInstalledByApplicationTheTestCreates"
+        )}
+    );
+    ASSERT_TRUE(child.waitForStarted(10000)) << child.errorString().toStdString();
+    if (!child.waitForFinished(60000)) {
+        child.kill();
+        child.waitForFinished(5000);
+        FAIL() << "the isolated hook-acceptance child did not finish";
+    }
+    const auto output = child.readAllStandardOutput() + child.readAllStandardError();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit) << output.toStdString();
+    EXPECT_EQ(child.exitCode(), 0) << output.toStdString();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.toStdString();
 }
 
 // The following test must still dispatch through the real GUI hooks. A test
@@ -231,6 +271,7 @@ TEST(MainThreadHooksEnvironmentTest, acceptsHooksInstalledByApplicationTheTestCr
 // callback on the main thread.
 TEST(MainThreadHooksEnvironmentTest, followingTestRetainsWorkingGuiHooks)
 {
+    ensureGuiApplication();
     ASSERT_NE(Gui::Application::Instance, nullptr);
     const auto guiHooks = Gui::Test::mainThreadSignalHooks();
     ASSERT_TRUE(App::MainThreadSignalConfig::hasHooks());
@@ -283,20 +324,9 @@ TEST(MainThreadHooksEnvironmentTest, followingTestRetainsWorkingGuiHooks)
     }
     worker.join();
 
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (!result->ran.load(std::memory_order_acquire)
-           && std::chrono::steady_clock::now() < deadline) {
-        static_cast<void>(App::MainThreadSignalConfig::serviceMarshalledTasks(1ms));
-    }
-    // A callback still queued after the deadline must not outlive this frame.
-    // Abort the process (an explicit failure) while the callback state is valid.
-    if (!result->ran.load(std::memory_order_acquire)) {
-        std::fputs(
-            "hook test callback did not run within 5s; aborting before test state expires\n",
-            stderr
-        );
-        std::abort();
-    }
+    // The worker has returned and the callback is queued. One drain runs all
+    // queued tasks on this thread; the result assertions below are unchanged.
+    static_cast<void>(App::MainThreadSignalConfig::serviceMarshalledTasks(0ms));
     EXPECT_TRUE(result->ran.load(std::memory_order_acquire));
     EXPECT_EQ(result->executedOn, std::this_thread::get_id());
 }
