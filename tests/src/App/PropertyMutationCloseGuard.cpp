@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+#include <gtest/gtest.h>
+
+#include <src/App/InitApplication.h>
+
+#include <App/Application.h>
+#include <App/Document.h>
+#include <App/DocumentObject.h>
+#include <App/DocumentWouldBlock.h>
+#include <App/FeatureTest.h>
+#include <App/MainThreadSignal.h>
+#include <App/Property.h>
+#include <App/private/MainThreadSignalTestHooks.h>
+#include <Base/Interpreter.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace
+{
+
+// The App test binary has no QApplication. These hooks make the current thread
+// look like the GUI/main thread and service marshalled lane work synchronously,
+// reproducing the GUI close path without a real event loop.
+class GuiThreadSignalHarness final
+{
+public:
+    GuiThreadSignalHarness()
+        : _mainThread(std::this_thread::get_id())
+    {
+        Active = this;
+        _previous = App::Test::exchangeMainThreadSignalHooks(
+            {&isMainThread, &invokeOnMain, &serviceMarshalledTasks}
+        );
+    }
+
+    ~GuiThreadSignalHarness()
+    {
+        drain(std::chrono::milliseconds::zero());
+        static_cast<void>(App::Test::exchangeMainThreadSignalHooks(_previous));
+        Active = nullptr;
+    }
+
+    GuiThreadSignalHarness(const GuiThreadSignalHarness&) = delete;
+    GuiThreadSignalHarness& operator=(const GuiThreadSignalHarness&) = delete;
+
+    void drain(const std::chrono::milliseconds maxWait)
+    {
+        std::deque<Task> batch;
+        {
+            std::unique_lock lock(_mutex);
+            if (_tasks.empty() && maxWait.count() > 0) {
+                _changed.wait_for(lock, maxWait, [&] { return !_tasks.empty(); });
+            }
+            batch.swap(_tasks);
+        }
+        while (!batch.empty()) {
+            Task task = std::move(batch.front());
+            batch.pop_front();
+            if (task.blockingResult) {
+                App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+                try {
+                    task.fn();
+                    task.blockingResult->set_value();
+                }
+                catch (...) {
+                    task.blockingResult->set_exception(std::current_exception());
+                }
+            }
+            else {
+                task.fn();
+            }
+        }
+    }
+
+private:
+    struct Task
+    {
+        std::function<void()> fn;
+        std::shared_ptr<std::promise<void>> blockingResult;
+    };
+
+    static bool isMainThread()
+    {
+        return Active != nullptr && std::this_thread::get_id() == Active->_mainThread;
+    }
+
+    static void invokeOnMain(std::function<void()>&& fn, const bool blocking)
+    {
+        if (!Active || isMainThread()) {
+            fn();
+            return;
+        }
+        Task task {std::move(fn), nullptr};
+        std::future<void> future;
+        if (blocking) {
+            task.blockingResult = std::make_shared<std::promise<void>>();
+            future = task.blockingResult->get_future();
+        }
+        {
+            std::lock_guard lock(Active->_mutex);
+            Active->_tasks.push_back(std::move(task));
+        }
+        Active->_changed.notify_one();
+        if (blocking) {
+            std::optional<Base::PyGILStateRelease> release;
+            if (Py_IsInitialized() && PyGILState_Check()) {
+                release.emplace();
+            }
+            future.get();
+        }
+    }
+
+    static void serviceMarshalledTasks(const std::chrono::milliseconds maxWait)
+    {
+        if (Active) {
+            Active->drain(maxWait);
+        }
+    }
+
+    static inline GuiThreadSignalHarness* Active {nullptr};
+    std::thread::id _mainThread;
+    App::Test::MainThreadSignalHooks _previous {};
+    std::mutex _mutex;
+    std::condition_variable _changed;
+    std::deque<Task> _tasks;
+};
+
+class PropertyMutationCloseGuardTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+
+    void SetUp() override
+    {
+        _docName = App::GetApplication().getUniqueDocumentName("PropMutationCloseGuard");
+        _doc = App::GetApplication().newDocument(_docName.c_str(), "PropMutationCloseGuard");
+        ASSERT_NE(_doc, nullptr);
+    }
+
+    void TearDown() override
+    {
+        if (_doc && App::GetApplication().getDocument(_docName.c_str()) == _doc) {
+            App::GetApplication().closeDocument(_docName.c_str());
+        }
+        _doc = nullptr;
+    }
+
+    void runPython(const std::string& script)
+    {
+        Base::PyGILStateLocker gil;
+        try {
+            Base::Interpreter().runString(script.c_str());
+        }
+        catch (const Base::Exception& exception) {
+            ADD_FAILURE() << "Python script failed: " << exception.what();
+        }
+        catch (const std::exception& exception) {
+            ADD_FAILURE() << "Python script failed: " << exception.what();
+        }
+    }
+
+    void expectSurvivedThenClose(const std::string& valueCheck)
+    {
+        ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+
+        const std::string script = "import FreeCAD\n"
+                                   "doc_name = '"
+            + _docName
+            + "'\n"
+              "doc = FreeCAD.getDocument(doc_name)\n"
+              "assert doc is not None\n"
+              "obj = doc.getObject('Target')\n"
+            + valueCheck
+            + "FreeCAD.closeDocument(doc_name)\n"
+              "assert doc_name not in FreeCAD.listDocuments()\n";
+        runPython(script);
+        EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+        _doc = nullptr;
+    }
+
+    std::string _docName;
+    App::Document* _doc {nullptr};
+};
+
+TEST_F(PropertyMutationCloseGuardTest, PythonBeforeChangeObserverCannotCloseDocument)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+    object->Integer.setValue(10);
+
+    int closeAdmissionCount = 0;
+    auto admissionConnection = App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+        [&](App::Document& document) {
+            if (&document == _doc) {
+                ++closeAdmissionCount;
+            }
+        }
+    );
+
+    GuiThreadSignalHarness gui;
+    ASSERT_TRUE(App::DocumentWouldBlock::isGuiThread());
+
+    runPython("import FreeCAD\n"
+              "doc_name = '" + _docName + "'\n"
+              "doc = FreeCAD.getDocument(doc_name)\n"
+              "obj = doc.getObject('Target')\n"
+              "state = {'before': [], 'changed': [], 'succeeded': False, 'errors': []}\n"
+              "class ReentrantObserver:\n"
+              "    def slotBeforeChangeObject(self, o, prop):\n"
+              "        if o.Document.Name != doc_name or prop != 'Integer':\n"
+              "            return\n"
+              "        state['before'].append(prop)\n"
+              "        try:\n"
+              "            FreeCAD.closeDocument(doc_name)\n"
+              "            state['succeeded'] = True\n"
+              "        except RuntimeError as exc:\n"
+              "            state['errors'].append(str(exc))\n"
+              "    def slotChangedObject(self, o, prop):\n"
+              "        if o.Document.Name != doc_name or prop != 'Integer':\n"
+              "            return\n"
+              "        state['changed'].append(prop)\n"
+              "obs = ReentrantObserver()\n"
+              "FreeCAD.addDocumentObserver(obs)\n"
+              "try:\n"
+              "    obj.Integer = 42\n"
+              "finally:\n"
+              "    FreeCAD.removeDocumentObserver(obs)\n"
+              "assert FreeCAD.getDocument(doc_name) is not None, 'document was destroyed'\n"
+              "assert state['before'] == ['Integer'], state\n"
+              "assert state['changed'] == ['Integer'], state\n"
+              "assert state['succeeded'] is False, state\n"
+              "assert len(state['errors']) == 1, state\n"
+              "assert obj.Integer == 42, obj.Integer\n");
+
+    admissionConnection.disconnect();
+    EXPECT_EQ(closeAdmissionCount, 0)
+        << "a refused reentrant close must not emit close admission";
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    EXPECT_EQ(object->Integer.getValue(), 42);
+
+    expectSurvivedThenClose("assert obj.Integer == 42, obj.Integer\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, PythonChangedObserverCannotCloseDocument)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+    object->Float.setValue(1.5);
+
+    GuiThreadSignalHarness gui;
+    ASSERT_TRUE(App::DocumentWouldBlock::isGuiThread());
+
+    runPython("import FreeCAD\n"
+              "doc_name = '" + _docName + "'\n"
+              "doc = FreeCAD.getDocument(doc_name)\n"
+              "obj = doc.getObject('Target')\n"
+              "state = {'changed': 0, 'succeeded': False, 'errors': []}\n"
+              "class ReentrantChangedObserver:\n"
+              "    def slotChangedObject(self, o, prop):\n"
+              "        if o.Document.Name != doc_name or prop != 'Float':\n"
+              "            return\n"
+              "        state['changed'] += 1\n"
+              "        try:\n"
+              "            FreeCAD.closeDocument(doc)\n"
+              "            state['succeeded'] = True\n"
+              "        except RuntimeError as exc:\n"
+              "            state['errors'].append(str(exc))\n"
+              "obs = ReentrantChangedObserver()\n"
+              "FreeCAD.addDocumentObserver(obs)\n"
+              "try:\n"
+              "    obj.Float = 3.25\n"
+              "finally:\n"
+              "    FreeCAD.removeDocumentObserver(obs)\n"
+              "assert state['changed'] == 1, state\n"
+              "assert state['succeeded'] is False, state\n"
+              "assert len(state['errors']) == 1, state\n"
+              "assert obj.Float == 3.25, obj.Float\n"
+              "assert FreeCAD.getDocument(doc_name) is not None\n");
+
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    EXPECT_DOUBLE_EQ(object->Float.getValue(), 3.25);
+
+    expectSurvivedThenClose("assert obj.Float == 3.25, obj.Float\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, PythonObserverCannotCloseAsyncDuringMutation)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+    object->Integer.setValue(2);
+
+    GuiThreadSignalHarness gui;
+    ASSERT_TRUE(App::DocumentWouldBlock::isGuiThread());
+
+    runPython("import FreeCAD\n"
+              "doc_name = '" + _docName + "'\n"
+              "doc = FreeCAD.getDocument(doc_name)\n"
+              "obj = doc.getObject('Target')\n"
+              "state = {'succeeded': False, 'errors': []}\n"
+              "class AsyncCloseObserver:\n"
+              "    def slotBeforeChangeObject(self, o, prop):\n"
+              "        if o.Document.Name != doc_name or prop != 'Integer':\n"
+              "            return\n"
+              "        try:\n"
+              "            o.Document.closeAsync()\n"
+              "            state['succeeded'] = True\n"
+              "        except RuntimeError as exc:\n"
+              "            state['errors'].append(str(exc))\n"
+              "obs = AsyncCloseObserver()\n"
+              "FreeCAD.addDocumentObserver(obs)\n"
+              "try:\n"
+              "    obj.Integer = 9\n"
+              "finally:\n"
+              "    FreeCAD.removeDocumentObserver(obs)\n"
+              "assert state['succeeded'] is False, state\n"
+              "assert len(state['errors']) == 1, state\n"
+              "assert obj.Integer == 9\n"
+              "assert FreeCAD.getDocument(doc_name) is not None\n");
+
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    EXPECT_EQ(object->Integer.getValue(), 9);
+
+    expectSurvivedThenClose("assert obj.Integer == 9, obj.Integer\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, SiblingDocumentStillClosesDuringMutation)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+    object->Integer.setValue(4);
+
+    const std::string siblingName =
+        App::GetApplication().getUniqueDocumentName("PropMutationCloseSibling");
+    App::Document* sibling =
+        App::GetApplication().newDocument(siblingName.c_str(), "Sibling");
+    ASSERT_NE(sibling, nullptr);
+
+    GuiThreadSignalHarness gui;
+
+    runPython("import FreeCAD\n"
+              "doc_name = '" + _docName + "'\n"
+              "sibling = '" + siblingName + "'\n"
+              "doc = FreeCAD.getDocument(doc_name)\n"
+              "obj = doc.getObject('Target')\n"
+              "state = {'closed_sibling': False}\n"
+              "class SiblingCloseObserver:\n"
+              "    def slotBeforeChangeObject(self, o, prop):\n"
+              "        if o.Document.Name != doc_name or prop != 'Integer':\n"
+              "            return\n"
+              "        FreeCAD.closeDocument(sibling)\n"
+              "        state['closed_sibling'] = sibling not in FreeCAD.listDocuments()\n"
+              "obs = SiblingCloseObserver()\n"
+              "FreeCAD.addDocumentObserver(obs)\n"
+              "try:\n"
+              "    obj.Integer = 7\n"
+              "finally:\n"
+              "    FreeCAD.removeDocumentObserver(obs)\n"
+              "assert state['closed_sibling'], 'sibling close was refused'\n"
+              "assert obj.Integer == 7\n"
+              "assert FreeCAD.getDocument(doc_name) is not None\n");
+
+    EXPECT_EQ(App::GetApplication().getDocument(siblingName.c_str()), nullptr);
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    EXPECT_EQ(object->Integer.getValue(), 7);
+
+    expectSurvivedThenClose("assert obj.Integer == 7, obj.Integer\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, DocumentPropertyObserverCannotCloseDocument)
+{
+    GuiThreadSignalHarness gui;
+    ASSERT_TRUE(App::DocumentWouldBlock::isGuiThread());
+
+    runPython("import FreeCAD\n"
+              "doc_name = '" + _docName + "'\n"
+              "state = {'before': [], 'changed': [], 'succeeded': False, 'errors': []}\n"
+              "class DocumentObserver:\n"
+              "    def slotBeforeChangeDocument(self, doc, prop):\n"
+              "        if doc.Name != doc_name or prop != 'Label':\n"
+              "            return\n"
+              "        state['before'].append(prop)\n"
+              "        try:\n"
+              "            FreeCAD.closeDocument(doc_name)\n"
+              "            state['succeeded'] = True\n"
+              "        except RuntimeError as exc:\n"
+              "            state['errors'].append(str(exc))\n"
+              "    def slotChangedDocument(self, doc, prop):\n"
+              "        if doc.Name != doc_name or prop != 'Label':\n"
+              "            return\n"
+              "        state['changed'].append(prop)\n"
+              "obs = DocumentObserver()\n"
+              "FreeCAD.addDocumentObserver(obs)\n"
+              "try:\n"
+              "    FreeCAD.getDocument(doc_name).Label = 'RenamedDuringSetter'\n"
+              "finally:\n"
+              "    FreeCAD.removeDocumentObserver(obs)\n"
+              "assert state['before'] == ['Label'], state\n"
+              "assert state['changed'] == ['Label'], state\n"
+              "assert state['succeeded'] is False, state\n"
+              "assert len(state['errors']) == 1, state\n"
+              "assert FreeCAD.getDocument(doc_name).Label == 'RenamedDuringSetter'\n");
+
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    EXPECT_EQ(_doc->Label.getStrValue(), "RenamedDuringSetter");
+
+    expectSurvivedThenClose("assert doc.Label == 'RenamedDuringSetter', doc.Label\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, PythonDestructorCannotCloseDuringSetter)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+    ASSERT_NE(object->addDynamicProperty("App::PropertyPythonObject", "Payload"), nullptr);
+
+    GuiThreadSignalHarness gui;
+
+    runPython("import FreeCAD\n"
+              "doc_name = '" + _docName + "'\n"
+              "doc = FreeCAD.getDocument(doc_name)\n"
+              "obj = doc.getObject('Target')\n"
+              "state = {'succeeded': False, 'errors': []}\n"
+              "class ClosingOnDel:\n"
+              "    def __del__(self):\n"
+              "        try:\n"
+              "            FreeCAD.closeDocument(doc_name)\n"
+              "            state['succeeded'] = True\n"
+              "        except RuntimeError as exc:\n"
+              "            state['errors'].append(str(exc))\n"
+              "obj.Payload = ClosingOnDel()\n"
+              "obj.Payload = None\n"
+              "assert state['succeeded'] is False, state\n"
+              "assert len(state['errors']) == 1, state\n"
+              "assert obj.Payload is None, obj.Payload\n"
+              "assert FreeCAD.getDocument(doc_name) is not None\n");
+
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    expectSurvivedThenClose("assert obj.Payload is None, obj.Payload\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, PythonStatusConversionCannotCloseDocument)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+
+    GuiThreadSignalHarness gui;
+
+    runPython("import FreeCAD\n"
+              "doc_name = '" + _docName + "'\n"
+              "doc = FreeCAD.getDocument(doc_name)\n"
+              "obj = doc.getObject('Target')\n"
+              "state = {'succeeded': False, 'errors': []}\n"
+              "class ClosingMode:\n"
+              "    def __index__(self):\n"
+              "        try:\n"
+              "            FreeCAD.closeDocument(doc_name)\n"
+              "            state['succeeded'] = True\n"
+              "        except RuntimeError as exc:\n"
+              "            state['errors'].append(str(exc))\n"
+              "        return 2\n"
+              "    def __int__(self):\n"
+              "        return self.__index__()\n"
+              "obj.setEditorMode('Integer', ClosingMode())\n"
+              "assert state['succeeded'] is False, state\n"
+              "assert len(state['errors']) == 1, state\n"
+              "assert 'Hidden' in obj.getEditorMode('Integer')\n"
+              "assert 'ReadOnly' not in obj.getEditorMode('Integer')\n"
+              "assert FreeCAD.getDocument(doc_name) is not None\n");
+
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    expectSurvivedThenClose(
+        "assert 'Hidden' in obj.getEditorMode('Integer')\n"
+        "assert 'ReadOnly' not in obj.getEditorMode('Integer')\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, ExceptionDuringSetterReleasesGuardAndLaterCloseSucceeds)
+{
+    auto* object = _doc->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(object, nullptr);
+
+    GuiThreadSignalHarness gui;
+
+    // An exception thrown while the changed observer runs must unwind through
+    // the guard so the explicit close below is admitted.
+    auto connection = object->Integer.signalChanged.connect(
+        [](const App::Property&) { throw std::runtime_error("changed observer failed"); }
+    );
+    EXPECT_THROW(object->Integer.setValue(5), std::runtime_error);
+    connection.disconnect();
+
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    runPython("import FreeCAD\n"
+              "FreeCAD.closeDocument('" + _docName + "')\n"
+              "assert '" + _docName + "' not in FreeCAD.listDocuments()\n");
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    _doc = nullptr;
+}
+
+}  // namespace

@@ -28,6 +28,8 @@ add_executable(Gui_tests_run
         CollaborationViewIsolation.cpp
         PersonalViewContext.cpp
         PropertyEditorPaint.cpp
+        PropertyMutationCloseGuard.cpp
+        PropertyMutationFrameState.cpp
         QtApplicationEnvironment.cpp
         PropertyEditorTransaction.cpp
         ExpressionDiagnosticsPresentation.cpp
