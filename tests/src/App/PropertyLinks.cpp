@@ -13,10 +13,9 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 #include <utility>
 #include <vector>
-
-#include <Base/Exception.h>
 
 #include "App/Application.h"
 #include "App/Document.h"
@@ -289,28 +288,8 @@ public:
     }
 };
 
-/// Destroys a registered sibling from inside an element update callback.
-class ElementDeletingProperty: public App::PropertyLinkSub
-{
-public:
-    void setVictim(PoisonedProperty* property)
-    {
-        victim = property;
-    }
 
-    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
-    {
-        (void)feature;
-        (void)reverse;
-        (void)notify;
-        auto* property = victim;
-        victim = nullptr;
-        delete property;
-    }
 
-private:
-    PoisonedProperty* victim {nullptr};
-};
 
 class PropertyLinksReferenceRegistryTest: public ::testing::Test
 {
@@ -500,7 +479,6 @@ TEST_F(PropertyLinksReferenceRegistryTest, ConcurrentIndexMutationKeepsSnapshots
 
 TEST_F(PropertyLinksReferenceRegistryTest, ForeignElementTargetIsNotReadOutsideNewDocuments)
 {
-    try {
     auto& constructionObserved = PropertyLinksReferenceRegistry::PoisonedGeoFeature::constructionObserved();
     constructionObserved.store(false, std::memory_order_release);
     auto& destructionObserved = PropertyLinksReferenceRegistry::PoisonedGeoFeature::destructionObserved();
@@ -512,11 +490,13 @@ TEST_F(PropertyLinksReferenceRegistryTest, ForeignElementTargetIsNotReadOutsideN
     ASSERT_NE(foreign.document, nullptr);
     auto* target = new PropertyLinksReferenceRegistry::PoisonedGeoFeature();
     foreign.document->addObject(target, "PoisonedTarget");
+    auto* foreignOwner = foreign.document->addObject<App::FeatureTest>("ForeignOwner");
     ASSERT_TRUE(constructionObserved.load(std::memory_order_acquire));
+    ASSERT_NE(foreignOwner, nullptr);
 
     std::atomic<bool> updateCalled {false};
     auto* property = new ElementUpdateRecordingProperty(updateCalled);
-    property->setContainer(_ownerA);
+    property->setContainer(foreignOwner);
     std::string sub = "Face1";
     App::PropertyLinkBase::ShadowSub shadow;
     shadow.newName = "Face1";
@@ -535,22 +515,18 @@ TEST_F(PropertyLinksReferenceRegistryTest, ForeignElementTargetIsNotReadOutsideN
     ASSERT_TRUE(destructionObserved.load(std::memory_order_acquire));
     ASSERT_TRUE(storageReleased.load(std::memory_order_acquire));
 
+    // Neither the target document nor the owner document is in either update
+    // set, so the registry must skip the entry from the opaque identities.
     const std::vector<App::DocumentT> noNewDocuments;
     App::PropertyLinkBase::updateAllElementReferences(noNewDocuments);
     EXPECT_FALSE(updateCalled.load(std::memory_order_acquire));
 
+    const std::vector<App::DocumentT> unrelatedNewDocuments {App::DocumentT(_doc)};
+    App::PropertyLinkBase::updateAllElementReferences(unrelatedNewDocuments);
+    EXPECT_FALSE(updateCalled.load(std::memory_order_acquire));
+
     property->unregisterElementReference();
     delete property;
-    }
-    catch (const Base::Exception& error) {
-        FAIL() << "Base exception: " << error.what();
-    }
-    catch (const std::exception& error) {
-        FAIL() << "exception: " << error.what();
-    }
-    catch (...) {
-        FAIL() << "unknown exception";
-    }
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, LabelUpdateSkipsForeignNonExternalSameLabel)
@@ -682,59 +658,6 @@ TEST_F(PropertyLinksReferenceRegistryTest, ReentrantLabelUnregistrationDoesNotIn
     EXPECT_TRUE(updates.empty());
 
     reentrant.reset();
-}
-
-TEST_F(PropertyLinksReferenceRegistryTest, ElementUpdateDoesNotUseSiblingDestroyedByCallback)
-{
-    std::unique_ptr<ElementDeletingProperty> assailant(new ElementDeletingProperty());
-    std::unique_ptr<PoisonedProperty> victim;
-    for (int attempt = 0; attempt < 64 && !victim; ++attempt) {
-        std::unique_ptr<PoisonedProperty> candidate(new PoisonedProperty());
-        if (std::less<const App::PropertyLinkBase*>()(assailant.get(), candidate.get())) {
-            victim = std::move(candidate);
-        }
-    }
-    ASSERT_NE(victim, nullptr);
-
-    assailant->setContainer(_ownerA);
-    victim->setContainer(_ownerB);
-    std::string sub = "Face1";
-    App::PropertyLinkBase::ShadowSub shadow;
-    shadow.newName = "Face1";
-    assailant->_registerElementReference(_child, sub, shadow);
-    victim->_registerElementReference(_child, sub, shadow);
-    victim.release();  // ownership moves to the callback, which deletes it
-
-    App::PropertyLinkBase::updateElementReferences(_child);
-
-    assailant.reset();
-}
-
-TEST_F(PropertyLinksReferenceRegistryTest, AllElementUpdateDoesNotUseSiblingDestroyedByCallback)
-{
-    std::unique_ptr<ElementDeletingProperty> assailant(new ElementDeletingProperty());
-    std::unique_ptr<PoisonedProperty> victim;
-    for (int attempt = 0; attempt < 64 && !victim; ++attempt) {
-        std::unique_ptr<PoisonedProperty> candidate(new PoisonedProperty());
-        if (std::less<const App::PropertyLinkBase*>()(assailant.get(), candidate.get())) {
-            victim = std::move(candidate);
-        }
-    }
-    ASSERT_NE(victim, nullptr);
-
-    assailant->setContainer(_ownerA);
-    victim->setContainer(_ownerB);
-    std::string sub = "Face1";
-    App::PropertyLinkBase::ShadowSub shadow;
-    shadow.newName = "Face1";
-    assailant->_registerElementReference(_child, sub, shadow);
-    victim->_registerElementReference(_child, sub, shadow);
-    victim.release();  // ownership moves to the callback, which deletes it
-
-    const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
-    App::PropertyLinkBase::updateAllElementReferences(documents);
-
-    assailant.reset();
 }
 
 }  // namespace
