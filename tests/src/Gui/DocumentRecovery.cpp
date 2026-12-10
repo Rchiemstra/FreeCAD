@@ -41,6 +41,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <limits>
@@ -1431,8 +1433,11 @@ TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
         }
         releaseBlockers();
         for (auto& task : tasks) {
-            if (task.valid()) {
-                task.wait();
+            if (task.valid() && task.wait_for(5s) != std::future_status::ready) {
+                std::fputs(
+                    "guarded close test owner task did not drain during cleanup\n",
+                    stderr);
+                std::abort();
             }
         }
         for (auto* doc : blockers) {
@@ -1622,7 +1627,14 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
             owner.cancelDocument(*doc);
         }
         release.set_value();
-        for (auto& task : tasks) task.wait();
+        for (auto& task : tasks) {
+            if (task.valid() && task.wait_for(5s) != std::future_status::ready) {
+                std::fputs(
+                    "python close test owner task did not drain during cleanup\n",
+                    stderr);
+                std::abort();
+            }
+        }
         for (auto* doc : blockers) {
             auto lane = doc->executionLane()->shared_from_this();
             EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));

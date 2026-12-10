@@ -1021,8 +1021,11 @@ TEST_F(DeferredDocumentObserverDeliveryTest, CloseExclusionIsVisibleAcrossDocume
                 release.set_value();
                 done = true;
             }
-            if (task.valid()) {
-                task.wait();
+            if (task.valid() && task.wait_for(5s) != std::future_status::ready) {
+                std::fputs(
+                    "close exclusion test owner task did not drain during cleanup\n",
+                    stderr);
+                std::abort();
             }
         }
     } releaseOwner {release, ownerTask, releaseDone};
