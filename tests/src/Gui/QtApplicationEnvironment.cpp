@@ -19,6 +19,7 @@
 #include <App/MainThreadSignal.h>
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <Gui/Application.h>
+#include <Gui/MainWindow.h>
 #include <Gui/private/GuiMainThreadSignalTestHooks.h>
 #include <src/App/InitApplication.h>
 
@@ -76,6 +77,9 @@ void ensureGuiApplication()
         Gui::Application::initApplication();
         Gui::Application::initOpenInventor();
         new Gui::Application(true);
+    }
+    if (!Gui::MainWindow::getInstance()) {
+        new Gui::MainWindow();
     }
 }
 

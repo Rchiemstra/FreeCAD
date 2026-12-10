@@ -16,7 +16,6 @@ target_link_libraries(ViewDropDocking_tests_run PRIVATE
 
 # Standard C++ GTest tests
 add_executable(Gui_tests_run
-        QtApplicationEnvironment.cpp
         Assistant.cpp
         Camera.cpp
         BodyMaterial.cpp
@@ -29,6 +28,7 @@ add_executable(Gui_tests_run
         CollaborationViewIsolation.cpp
         PersonalViewContext.cpp
         PropertyEditorPaint.cpp
+        QtApplicationEnvironment.cpp
         PropertyEditorTransaction.cpp
         ExpressionDiagnosticsPresentation.cpp
         SharedPresentationCoordinator.cpp
