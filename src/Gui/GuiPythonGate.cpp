@@ -28,10 +28,20 @@ namespace Gui
 namespace
 {
 
+using detail::GilProbePhase;
+std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
+std::atomic<std::chrono::milliseconds::rep> g_probeTimeoutMs {2};
 std::mutex g_queueMutex;
 std::deque<GuiPythonGateCallback> g_deferredCallbacks;
 std::deque<GuiPythonObserverValueEvent> g_deferredObserverEvents;
 GuiPythonObserverValueEventHandler g_observerHandler;
+
+void notifyProbeHook(GilProbePhase phase)
+{
+    if (auto hook = g_probeHook.load(std::memory_order_acquire)) {
+        hook(phase);
+    }
+}
 
 bool anyDocumentExecutionLaneBusy() noexcept
 {
@@ -90,15 +100,14 @@ public:
             if (_busy || _shutdown) {
                 return false;
             }
+            // Reserve before publishing the request. A worker that restores a
+            // saved thread state after the notification but before this
+            // reservation would hold the GIL and defeat the handoff.
+            Base::GilGuiHandoff::reserve();
             _busy = true;
             _probeReady = false;
             _probeResult = false;
         }
-        _cv.notify_one();
-
-        // Hold the handoff across the probe and the GUI Ensure so another
-        // PyGILStateLocker cannot take the GIL in the gap (M6).
-        Base::GilGuiHandoff::reserve();
         struct ReleaseHandoff
         {
             ~ReleaseHandoff()
@@ -106,6 +115,8 @@ public:
                 Base::GilGuiHandoff::release();
             }
         } releaseHandoff;
+
+        _cv.notify_one();
 
         bool signalled = false;
         {
@@ -120,6 +131,7 @@ public:
         }
 
         // Probe has acquired and released the GIL; call Ensure now on our thread.
+        notifyProbeHook(GilProbePhase::BeforeAcquire);
         *outState = PyGILState_Ensure();
 
         {
@@ -154,6 +166,7 @@ private:
 
             PyGILState_STATE probeState = PyGILState_Ensure();
             PyGILState_Release(probeState);
+            notifyProbeHook(GilProbePhase::Released);
 
             {
                 std::lock_guard<std::mutex> lock(_mutex);
@@ -189,8 +202,7 @@ GilProbeService& gilProbeService()
 
 bool tryAcquireGilWithoutBlocking(PyGILState_STATE* state) noexcept
 {
-    using namespace std::chrono_literals;
-    return gilProbeService().tryAcquire(state, 2ms);
+    return gilProbeService().tryAcquire(state, std::chrono::milliseconds(g_probeTimeoutMs.load()));
 }
 
 /**
@@ -319,6 +331,14 @@ void scheduleQueuedCallbackPump()
 }
 
 }  // namespace
+
+void GuiPythonGate::setProbeHook(
+    void (*hook)(detail::GilProbePhase),
+    const std::chrono::milliseconds timeout)
+{
+    g_probeTimeoutMs.store(timeout.count(), std::memory_order_release);
+    g_probeHook.store(hook, std::memory_order_release);
+}
 
 bool GuiPythonGate::gilAvailableForNonBlockingAcquire() noexcept
 {
