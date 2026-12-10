@@ -6,6 +6,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <future>
+#include <memory>
 #include <thread>
 
 #include <App/Application.h>
@@ -229,25 +232,68 @@ TEST(MainThreadHooksEnvironmentTest, followingTestRetainsWorkingGuiHooks)
     ASSERT_TRUE(sameHooks(App::Test::currentMainThreadSignalHooks(), guiHooks));
     ASSERT_TRUE(App::MainThreadSignalConfig::isMainThread());
 
-    std::atomic<bool> ran {false};
-    std::thread::id executedOn;
+    struct DispatchResult
+    {
+        std::atomic<bool> ran {false};
+        std::thread::id executedOn {};
+    };
+    // Keep the queued callback's state alive even if a late GUI pump runs it;
+    // the timeout paths below abort instead of letting the test return.
+    auto result = std::make_shared<DispatchResult>();
+
+    std::promise<void> workerReturned;
+    auto workerReturnedFuture = workerReturned.get_future();
     std::thread worker([&] {
-        App::MainThreadSignalConfig::invoke(
-            [&] {
-                executedOn = std::this_thread::get_id();
-                ran.store(true, std::memory_order_release);
-            },
-            false
-        );
+        try {
+            App::MainThreadSignalConfig::invoke(
+                [result] {
+                    result->executedOn = std::this_thread::get_id();
+                    result->ran.store(true, std::memory_order_release);
+                },
+                false
+            );
+            workerReturned.set_value();
+        }
+        catch (...) {
+            workerReturned.set_exception(std::current_exception());
+        }
     });
+
+    // The worker only queues the callback and must return promptly. Bound the
+    // join; abort before the test state can expire if it does not.
+    if (workerReturnedFuture.wait_for(5s) != std::future_status::ready) {
+        std::fputs(
+            "hook test worker did not return within 5s; aborting before test state expires\n",
+            stderr
+        );
+        std::abort();
+    }
+    try {
+        workerReturnedFuture.get();
+    }
+    catch (...) {
+        worker.join();
+        ADD_FAILURE() << "the installed GUI hook threw while queueing the callback";
+        std::abort();
+    }
     worker.join();
 
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (!ran.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+    while (!result->ran.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() < deadline) {
         static_cast<void>(App::MainThreadSignalConfig::serviceMarshalledTasks(1ms));
     }
-    EXPECT_TRUE(ran.load(std::memory_order_acquire));
-    EXPECT_EQ(executedOn, std::this_thread::get_id());
+    // A callback still queued after the deadline must not outlive this frame.
+    // Abort the process (an explicit failure) while the callback state is valid.
+    if (!result->ran.load(std::memory_order_acquire)) {
+        std::fputs(
+            "hook test callback did not run within 5s; aborting before test state expires\n",
+            stderr
+        );
+        std::abort();
+    }
+    EXPECT_TRUE(result->ran.load(std::memory_order_acquire));
+    EXPECT_EQ(result->executedOn, std::this_thread::get_id());
 }
 
 // A test can start with the hooks already missing, for example when an earlier
