@@ -43,9 +43,16 @@
 #include <xercesc/util/XMLString.hpp>
 
 #include <boost/regex.hpp>
+
+#include <atomic>
+#include <mutex>
+#include <optional>
+#include <system_error>
 #include <thread>
+#include <utility>
 
 #include <App/Application.h>
+#include <App/CleanupProcess.h>
 #include <App/DocumentObjectPy.h>
 #include <App/DocumentPy.h>
 #include <App/MutationClassification.h>
@@ -283,6 +290,154 @@ public:
     }
 };
 
+
+namespace
+{
+
+using ThreadedGuiTestHook = void (*)(Gui::detail::ThreadedGuiStartupPhase);
+
+std::atomic<ThreadedGuiTestHook> threadedGuiTestHook;
+
+void notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase phase)
+{
+    if (auto hook = threadedGuiTestHook.load(std::memory_order_acquire)) {
+        hook(phase);
+    }
+}
+
+/**
+ * Owns the native thread started by showMainWindow(True) when no QApplication
+ * exists. That thread can enter Python while it sets up Gui::Application, so
+ * it must be drained and joined while the interpreter is still alive. Shutdown
+ * refuses new startup first, then releases a published QApplication from any
+ * running or nested event loop and joins with the GIL released.
+ */
+class ThreadedGuiStartup
+{
+public:
+    ThreadedGuiStartup() = default;
+
+    ~ThreadedGuiStartup()
+    {
+        shutdown();
+    }
+
+    ThreadedGuiStartup(const ThreadedGuiStartup&) = delete;
+    ThreadedGuiStartup& operator=(const ThreadedGuiStartup&) = delete;
+
+    void start(std::thread&& worker)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _thread = std::move(worker);
+        _launched = true;
+    }
+
+    [[nodiscard]] bool launched() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _launched;
+    }
+
+    [[nodiscard]] bool stopping() const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _stopping;
+    }
+
+    void publish(QtApplication* application)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _application = application;
+    }
+
+    void clear()
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _application = nullptr;
+    }
+
+    void shutdown()
+    {
+        std::thread worker;
+        {
+            std::lock_guard<std::mutex> lock(_mutex);
+            _stopping = true;
+            worker.swap(_thread);
+            if (_application) {
+                // Queue the exit before the GUI thread can clear and destroy
+                // the application; a queued event is discarded with it.
+                QMetaObject::invokeMethod(
+                    _application,
+                    [] { QCoreApplication::exit(0); },
+                    Qt::QueuedConnection
+                );
+            }
+        }
+
+        notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownStarted);
+
+        if (!worker.joinable()) {
+            return;
+        }
+
+        if (std::this_thread::get_id() == worker.get_id()) {
+            // Shutdown was requested on the GUI thread itself. Leave the
+            // handle for a host-side shutdown to join after the loop returns.
+            std::lock_guard<std::mutex> lock(_mutex);
+            _thread = std::move(worker);
+            return;
+        }
+
+        // A thread that is still starting may need the GIL to finish Python
+        // setup. Holding it across join would deadlock interpreter shutdown.
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            PyThreadState* saved = PyEval_SaveThread();
+            worker.join();
+            PyEval_RestoreThread(saved);
+        }
+        else {
+            worker.join();
+        }
+    }
+
+private:
+    mutable std::mutex _mutex;
+    std::thread _thread;
+    bool _launched {false};
+    bool _stopping {false};
+    QtApplication* _application {nullptr};
+};
+
+ThreadedGuiStartup g_threadedGuiStartup;
+
+ThreadedGuiStartup& threadedGuiStartup()
+{
+    return g_threadedGuiStartup;
+}
+
+void shutdownThreadedGuiAtPythonExit()
+{
+    Gui::ApplicationPy::shutdownThreadedGui();
+}
+
+void registerThreadedGuiShutdown()
+{
+    // RED experiment: intentionally no shutdown hook, matching the old detach.
+}
+
+}  // namespace
+
+void Gui::ApplicationPy::shutdownThreadedGui()
+{
+    threadedGuiStartup().shutdown();
+}
+
+void Gui::ApplicationPy::setThreadedGuiStartupTestHook(
+    void (*hook)(Gui::detail::ThreadedGuiStartupPhase))
+{
+    threadedGuiTestHook.store(hook, std::memory_order_release);
+}
+
 #if defined(Q_OS_WIN)
 HHOOK hhook;
 
@@ -310,25 +465,61 @@ PyObject* Gui::ApplicationPy::sShowMainWindow(PyObject* /*self*/, PyObject* args
         return nullptr;
     }
 
-    static bool thr = false;
+    auto& threadedGui = threadedGuiStartup();
+    if (threadedGui.stopping()) {
+        PyErr_SetString(
+            PyExc_RuntimeError,
+            "Cannot start the GUI while it is shutting down\n"
+        );
+        return nullptr;
+    }
+
     if (!qApp) {
-        if (Base::asBoolean(inThread) && !thr) {
-            thr = true;
-            std::thread t([]() {
-                static int argc = 0;
-                static char** argv = {nullptr};
-                QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
-                // This only works well if the QApplication is the very first created instance
-                // of a QObject. Otherwise the application lives in a different thread than the
-                // main thread which will cause hazardous behaviour.
-                QtApplication app(argc, argv);
-                if (setupMainWindow()) {
-                    app.exec();
-                }
-            });
-            t.detach();
+        if (Base::asBoolean(inThread) && !threadedGui.launched()) {
+            try {
+                registerThreadedGuiShutdown();
+                std::thread t([&threadedGui]() {
+                    notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadEntered);
+                    if (threadedGui.stopping()) {
+                        notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadFinished);
+                        return;
+                    }
+
+                    int argc = 0;
+                    char** argv = {nullptr};
+                    QApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
+                    // This only works well if the QApplication is the very first created instance
+                    // of a QObject. Otherwise the application lives in a different thread than the
+                    // main thread which will cause hazardous behaviour.
+                    QtApplication app(argc, argv);
+                    threadedGui.publish(&app);
+                    notifyThreadedGuiTestHook(
+                        Gui::detail::ThreadedGuiStartupPhase::BeforeSetupMainWindow
+                    );
+                    if (threadedGui.stopping()) {
+                        threadedGui.clear();
+                        notifyThreadedGuiTestHook(
+                            Gui::detail::ThreadedGuiStartupPhase::ThreadFinished
+                        );
+                        return;
+                    }
+                    if (setupMainWindow() && !threadedGui.stopping()) {
+                        notifyThreadedGuiTestHook(
+                            Gui::detail::ThreadedGuiStartupPhase::EventLoopEntered
+                        );
+                        app.exec();
+                    }
+                    threadedGui.clear();
+                    notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadFinished);
+                });
+                threadedGui.start(std::move(t));
+            }
+            catch (const std::system_error& error) {
+                PyErr_SetString(PyExc_RuntimeError, error.what());
+                return nullptr;
+            }
         }
-        else {
+        else if (!threadedGui.launched()) {
             // In order to get Jupiter notebook integration working we must create a direct instance
             // of QApplication. Not even a sub-class can be used because otherwise PySide wraps it
             // with a QtCore.QCoreApplication which will raise an exception in ipykernel
@@ -353,7 +544,7 @@ PyObject* Gui::ApplicationPy::sShowMainWindow(PyObject* /*self*/, PyObject* args
         return nullptr;
     }
 
-    if (!thr) {
+    if (!threadedGui.launched()) {
         if (!setupMainWindow()) {
             PyErr_SetString(PyExc_RuntimeError, "Cannot create main window\n");
             return nullptr;
@@ -470,6 +661,8 @@ static QWidget* setupMainWindow()
         static Gui::Application* app = new Gui::Application(true);
         Q_UNUSED(app);
     }
+
+    notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::SetupInProgress);
 
     if (!Gui::MainWindow::getInstance()) {
         static bool hasMainWindow = false;

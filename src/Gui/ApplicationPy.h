@@ -28,6 +28,20 @@
 namespace Gui
 {
 
+namespace detail
+{
+/** Test-only observation points for the thread that showMainWindow(True) starts. */
+enum class ThreadedGuiStartupPhase
+{
+    ThreadEntered,
+    BeforeSetupMainWindow,
+    SetupInProgress,
+    EventLoopEntered,
+    ShutdownStarted,
+    ThreadFinished
+};
+}  // namespace detail
+
 /** The ApplicationPy class
  * This is the Python wrapper class of Application.
  * @author Jürgen Riegel, Werner Mayer
@@ -128,6 +142,16 @@ public:
     static PyObject* sSetupWithoutGUI          (PyObject *self, PyObject *args);
     static PyObject* sEmbedToWindow            (PyObject *self, PyObject *args);
     // clang-format on
+
+    /**
+     * Stop the native thread started by showMainWindow(True), join it while
+     * the interpreter can still make progress and refuse further starts.
+     */
+    static void shutdownThreadedGui();
+
+private:
+    friend class ApplicationPyTestAccess;
+    static void setThreadedGuiStartupTestHook(void (*hook)(detail::ThreadedGuiStartupPhase));
 };
 
 }  // namespace Gui
