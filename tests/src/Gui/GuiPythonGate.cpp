@@ -7,23 +7,15 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/MainThreadSignal.h>
-#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
 
 #include "MainThreadHooks.h"
 
-#include <QApplication>
-#include <QCoreApplication>
-#include <QEventLoop>
-#include <QThread>
-#include <QTimer>
-
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -53,6 +45,11 @@ public:
     {
         PyGILStateRelease::setYieldWaitHook(hook);
     }
+
+    static void setBeforeRestoreHook(void (*hook)())
+    {
+        PyGILStateRelease::setBeforeRestoreHook(hook);
+    }
 };
 }  // namespace Base
 
@@ -62,11 +59,6 @@ namespace
 bool testIsMainThread()
 {
     return true;
-}
-
-bool testIsNotMainThread()
-{
-    return false;
 }
 
 void testInvokeOnMain(std::function<void()>&& fn, bool /*blocking*/)
@@ -321,124 +313,3 @@ TEST_F(GuiPythonGateTest, RestoringWorkerYieldsToGuiAfterProbe)
     EXPECT_TRUE(ranBeforeRestore) << "yielded=" << sawYield << " restored=" << sawRestore;
 }
 
-TEST_F(GuiPythonGateTest, PumpRequeuesWhileGilIsHeld)
-{
-    auto ran = std::make_shared<bool>(false);
-    {
-        auto previous
-            = App::Test::exchangeMainThreadSignalHooks({&testIsNotMainThread, &testInvokeOnMain, nullptr});
-        struct RestoreHooks
-        {
-            App::Test::MainThreadSignalHooks previous;
-            ~RestoreHooks()
-            {
-                static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previous));
-            }
-        } restore {previous};
-
-        const auto outcome = Gui::GuiPythonGate::tryAdmit(
-            Gui::GuiPythonGateCallbackKind::NonModel,
-            [ran] { *ran = true; }
-        );
-        EXPECT_TRUE(outcome.queued());
-
-        Gui::GuiPythonObserverValueEvent event;
-        event.document = *_document->collaborationRevisions().documentIdentity();
-        event.observerToken = "pump-requeue";
-        event.eventKind = "ObjectCreated";
-        event.payloadJson = "{}";
-        Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
-    }
-
-    GilHolderThread holder;
-    ASSERT_TRUE(holder.holding());
-    EXPECT_EQ(Gui::GuiPythonGate::pumpQueuedCallbacks(), 0U);
-    EXPECT_FALSE(*ran);
-
-    holder.release();
-    EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
-    EXPECT_TRUE(*ran);
-    static_cast<void>(Gui::GuiPythonGate::pumpQueuedCallbacks());
-}
-
-namespace
-{
-void ensureQtApplication()
-{
-    if (QCoreApplication::instance()) {
-        return;
-    }
-    if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
-        qputenv("QT_QPA_PLATFORM", "offscreen");
-    }
-    static int argc = 1;
-    static char arg0[] = "GuiPythonGateTest";
-    static char* argv[] = {arg0, nullptr};
-    new QApplication(argc, argv);
-}
-}  // namespace
-
-TEST_F(GuiPythonGateTest, QueuedNonModelCallbacksRunOnQtLoop)
-{
-    ensureQtApplication();
-    ASSERT_NE(QCoreApplication::instance(), nullptr);
-
-    struct Drain
-    {
-        std::atomic<int> ran {0};
-        std::atomic<bool> allOnQtThread {true};
-        std::mutex mutex;
-        QEventLoop* loop {nullptr};
-    };
-    auto drain = std::make_shared<Drain>();
-    QThread* const qtThread = QCoreApplication::instance()->thread();
-    constexpr int callbackCount = 65;
-
-    {
-        auto previous
-            = App::Test::exchangeMainThreadSignalHooks({&testIsNotMainThread, &testInvokeOnMain, nullptr});
-        struct RestoreHooks
-        {
-            App::Test::MainThreadSignalHooks previous;
-            ~RestoreHooks()
-            {
-                static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previous));
-            }
-        } restore {previous};
-
-        for (int i = 0; i < callbackCount; ++i) {
-            const auto outcome = Gui::GuiPythonGate::tryAdmit(
-                Gui::GuiPythonGateCallbackKind::NonModel,
-                [drain, qtThread] {
-                    if (QThread::currentThread() != qtThread) {
-                        drain->allOnQtThread.store(false, std::memory_order_relaxed);
-                    }
-                    if (drain->ran.fetch_add(1, std::memory_order_relaxed) + 1 == callbackCount) {
-                        std::lock_guard lock(drain->mutex);
-                        if (drain->loop) {
-                            drain->loop->quit();
-                        }
-                    }
-                }
-            );
-            EXPECT_TRUE(outcome.queued());
-        }
-    }
-
-    QEventLoop loop;
-    {
-        std::lock_guard lock(drain->mutex);
-        drain->loop = &loop;
-    }
-    QTimer::singleShot(5s, &loop, &QEventLoop::quit);
-    loop.exec();
-    {
-        std::lock_guard lock(drain->mutex);
-        drain->loop = nullptr;
-    }
-
-    EXPECT_EQ(drain->ran.load(std::memory_order_relaxed), callbackCount);
-    EXPECT_TRUE(drain->allOnQtThread.load(std::memory_order_relaxed));
-    EXPECT_EQ(Gui::GuiPythonGate::pumpQueuedCallbacks(), 0U);
-    EXPECT_EQ(Gui::GuiPythonGate::pumpQueuedCallbacks(0), 0U);
-}

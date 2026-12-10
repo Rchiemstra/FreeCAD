@@ -14,8 +14,6 @@
 
 #include <Python.h>
 
-#include <QCoreApplication>
-
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -34,7 +32,6 @@ using detail::GilProbePhase;
 std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
 std::atomic<std::chrono::milliseconds::rep> g_probeTimeoutMs {2};
 std::mutex g_queueMutex;
-bool g_pumpScheduled {false};
 std::deque<GuiPythonGateCallback> g_deferredCallbacks;
 std::deque<GuiPythonObserverValueEvent> g_deferredObserverEvents;
 GuiPythonObserverValueEventHandler g_observerHandler;
@@ -306,15 +303,10 @@ void runWithGil(GuiPythonGateCallback& callback)
     callback();
 }
 
-void scheduleQueuedCallbackPump(int delayMs = 0);
-
 bool queueCallback(GuiPythonGateCallback callback)
 {
-    {
-        std::lock_guard lock(g_queueMutex);
-        g_deferredCallbacks.push_back(std::move(callback));
-    }
-    scheduleQueuedCallbackPump();
+    std::lock_guard lock(g_queueMutex);
+    g_deferredCallbacks.push_back(std::move(callback));
     return true;
 }
 
@@ -330,28 +322,12 @@ void deliverObserverEvent(const GuiPythonObserverValueEvent& event)
     }
 }
 
-void scheduleQueuedCallbackPump(int delayMs)
+void scheduleQueuedCallbackPump()
 {
     // Owner-thread admissions enqueue work that must run on the GUI thread.
-    // Keep one outstanding timer and kick it so delivery is not stranded until
-    // an unrelated MainWindow activity tick.
-    if (!QCoreApplication::instance()) {
-        return;
-    }
-    {
-        std::lock_guard lock(g_queueMutex);
-        if (g_pumpScheduled || (g_deferredCallbacks.empty() && g_deferredObserverEvents.empty())) {
-            return;
-        }
-        g_pumpScheduled = true;
-    }
-    scheduleGuiSingleShot(delayMs, []() {
-        {
-            std::lock_guard lock(g_queueMutex);
-            g_pumpScheduled = false;
-        }
-        static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(64));
-    });
+    // Kick a zero-delay pump so delivery is not stranded until an unrelated
+    // MainWindow activity tick.
+    scheduleGuiSingleShot(0, []() { static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(64)); });
 }
 
 }  // namespace
@@ -456,6 +432,7 @@ GuiPythonGateAdmissionOutcome GuiPythonGate::tryAdmit(
         }
         if (kind == GuiPythonGateCallbackKind::NonModel) {
             queueCallback(std::move(callback));
+            scheduleQueuedCallbackPump();
             return makeOutcome(
                 GuiPythonGateAdmissionResult::Queued,
                 "non-model Python callback deferred to the GUI thread");
@@ -516,65 +493,52 @@ std::size_t GuiPythonGate::pumpQueuedCallbacks(const std::size_t maxCallbacks)
     if (!App::DocumentWouldBlock::isGuiThread()) {
         return 0;
     }
-
-    std::size_t processed = 0;
-    if (gilAvailableForNonBlockingAcquire()) {
-        while (processed < maxCallbacks) {
-            GuiPythonGateCallback callback;
-            {
-                std::lock_guard lock(g_queueMutex);
-                if (g_deferredCallbacks.empty()) {
-                    break;
-                }
-                callback = std::move(g_deferredCallbacks.front());
-                g_deferredCallbacks.pop_front();
-            }
-            if (!callback) {
-                continue;
-            }
-            GilTryLock gilLock(true);
-            if (!gilLock.owns()) {
-                std::lock_guard lock(g_queueMutex);
-                g_deferredCallbacks.push_front(std::move(callback));
-                break;
-            }
-            callback();
-            ++processed;
-        }
-
-        while (processed < maxCallbacks) {
-            GuiPythonObserverValueEvent event;
-            {
-                std::lock_guard lock(g_queueMutex);
-                if (g_deferredObserverEvents.empty()) {
-                    break;
-                }
-                event = std::move(g_deferredObserverEvents.front());
-                g_deferredObserverEvents.pop_front();
-            }
-            GilTryLock gilLock(true);
-            if (!gilLock.owns()) {
-                std::lock_guard lock(g_queueMutex);
-                g_deferredObserverEvents.push_front(std::move(event));
-                break;
-            }
-            deliverObserverEvent(event);
-            ++processed;
-        }
+    if (!gilAvailableForNonBlockingAcquire()) {
+        return 0;
     }
 
-    if (maxCallbacks > 0) {
-        bool pending = false;
+    std::size_t processed = 0;
+    while (processed < maxCallbacks) {
+        GuiPythonGateCallback callback;
         {
             std::lock_guard lock(g_queueMutex);
-            pending = !g_deferredCallbacks.empty() || !g_deferredObserverEvents.empty();
+            if (g_deferredCallbacks.empty()) {
+                break;
+            }
+            callback = std::move(g_deferredCallbacks.front());
+            g_deferredCallbacks.pop_front();
         }
-        if (pending) {
-            // A full batch still has work, so run again immediately. A short
-            // pass or a failed admission waits briefly for the holder to drop
-            // the GIL.
-            scheduleQueuedCallbackPump(processed >= maxCallbacks ? 0 : 10);
+        if (!callback) {
+            continue;
         }
+        GilTryLock gilLock(true);
+        if (!gilLock.owns()) {
+            std::lock_guard lock(g_queueMutex);
+            g_deferredCallbacks.push_front(std::move(callback));
+            break;
+        }
+        callback();
+        ++processed;
+    }
+
+    while (processed < maxCallbacks) {
+        GuiPythonObserverValueEvent event;
+        {
+            std::lock_guard lock(g_queueMutex);
+            if (g_deferredObserverEvents.empty()) {
+                break;
+            }
+            event = std::move(g_deferredObserverEvents.front());
+            g_deferredObserverEvents.pop_front();
+        }
+        GilTryLock gilLock(true);
+        if (!gilLock.owns()) {
+            std::lock_guard lock(g_queueMutex);
+            g_deferredObserverEvents.push_front(std::move(event));
+            break;
+        }
+        deliverObserverEvent(event);
+        ++processed;
     }
 
     return processed;

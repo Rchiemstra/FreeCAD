@@ -271,6 +271,7 @@ public:
 private:
     friend class PyGILStateReleaseTestAccess;
     static void setYieldWaitHook(void (*hook)());
+    static void setBeforeRestoreHook(void (*hook)());
 
     PyThreadState* state;
 };
