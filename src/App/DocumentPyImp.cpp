@@ -2422,6 +2422,15 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
         if (!getDocumentPtr()->executionLane()) {
             DocumentWouldBlock::throwIfGuiThread("FreeCAD.closeDocument()", "Document.closeAsync()");
         }
+        // Object creation holds close exclusion until its notifications return.
+        // Reject before recovery cancellation or command submission.
+        if (getDocumentPtr()->isCloseExcluded()) {
+            PyErr_Format(
+                PyExc_RuntimeError,
+                "The document '%s' is not closable for the moment",
+                getDocumentPtr()->getName());
+            return nullptr;
+        }
         if (DocumentWouldBlock::isGuiThread()) {
             // Completed recovery IO can still retain its GUI lifecycle pin
             // until the executor polls completion. Cancel before Close is
