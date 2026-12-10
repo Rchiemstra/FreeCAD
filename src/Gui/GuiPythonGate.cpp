@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -114,7 +115,13 @@ public:
             worker.join();
         }
         {
-            std::lock_guard<std::mutex> lock(_mutex);
+            std::unique_lock<std::mutex> lock(_mutex);
+            if (_admittedCallers != 0) {
+                lock.unlock();
+                notifyProbeTestHook(detail::GilProbeTestPhase::ShutdownWaitsAdmitted);
+                lock.lock();
+                _admittedCv.wait(lock, [this] { return _admittedCallers == 0; });
+            }
             _shutdownComplete = true;
         }
         _shutdownCv.notify_all();
@@ -178,13 +185,17 @@ public:
                 _cv.notify_one();
                 return false;
             }
+            ++_admittedCallers;
         }
+        notifyProbeTestHook(detail::GilProbeTestPhase::BeforeEnsure);
         *outState = PyGILState_Ensure();
 
         {
             std::lock_guard<std::mutex> lock(_mutex);
+            --_admittedCallers;
             _busy = false;
         }
+        _admittedCv.notify_all();
         _cv.notify_one();
         return true;
     }
@@ -236,6 +247,8 @@ private:
     std::mutex _mutex;
     std::condition_variable _cv;
     std::condition_variable _shutdownCv;
+    std::condition_variable _admittedCv;
+    std::size_t _admittedCallers {0};
     bool _busy {false};
     bool _shutdown {false};
     bool _shutdownInProgress {false};

@@ -251,6 +251,14 @@ void requireSignal(
     Predicate predicate,
     const char* what);
 
+template<typename Predicate>
+void requireSignalFor(
+    std::condition_variable& condition,
+    std::unique_lock<std::mutex>& lock,
+    Predicate predicate,
+    const char* what,
+    std::chrono::seconds timeout);
+
 void onProbeShutdown(Gui::detail::GilProbeTestPhase phase)
 {
     std::unique_lock lock(probeShutdownMutex);
@@ -271,7 +279,9 @@ void onProbeShutdown(Gui::detail::GilProbeTestPhase phase)
             break;
         case Gui::detail::GilProbeTestPhase::ProbeReady:
         case Gui::detail::GilProbeTestPhase::BeforeAdmit:
+        case Gui::detail::GilProbeTestPhase::BeforeEnsure:
         case Gui::detail::GilProbeTestPhase::ShutdownWaitEntered:
+        case Gui::detail::GilProbeTestPhase::ShutdownWaitsAdmitted:
             break;
         case Gui::detail::GilProbeTestPhase::ShutdownStarted:
             probeShutdownStarted = true;
@@ -296,6 +306,20 @@ void requireSignal(
     const char* what)
 {
     if (!condition.wait_for(lock, std::chrono::seconds(10), predicate)) {
+        std::fprintf(stderr, "timed out waiting for %s\n", what);
+        std::_Exit(2);
+    }
+}
+
+template<typename Predicate>
+void requireSignalFor(
+    std::condition_variable& condition,
+    std::unique_lock<std::mutex>& lock,
+    Predicate predicate,
+    const char* what,
+    std::chrono::seconds timeout)
+{
+    if (!condition.wait_for(lock, timeout, predicate)) {
         std::fprintf(stderr, "timed out waiting for %s\n", what);
         std::_Exit(2);
     }
@@ -700,6 +724,125 @@ TEST(GuiPythonGateShutdownDeathTest, ConcurrentShutdownWaitsForHelperJoin)
                     concurrentWaitEntered,
                     firstDone.load(std::memory_order_acquire),
                     secondDone.load(std::memory_order_acquire)
+                );
+            }
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+namespace
+{
+std::mutex admittedMutex;
+std::condition_variable admittedCv;
+bool admittedPaused = false;
+bool releaseAdmitted = false;
+bool shutdownWaitsAdmitted = false;
+std::atomic<bool> admittedShutdownDone {false};
+std::atomic<bool> admittedDriverSawWait {false};
+std::atomic<bool> admittedShutdownDoneBeforeRelease {false};
+
+void onBeforeEnsureProbe(Gui::detail::GilProbeTestPhase phase)
+{
+    std::unique_lock lock(admittedMutex);
+    if (phase == Gui::detail::GilProbeTestPhase::BeforeEnsure) {
+        admittedPaused = true;
+        admittedCv.notify_all();
+        // Longer than the driver's observation window so old code fails on
+        // its assertions rather than on this release timeout.
+        requireSignalFor(
+            admittedCv,
+            lock,
+            [] { return releaseAdmitted; },
+            "admitted caller release",
+            std::chrono::seconds(30)
+        );
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::ShutdownWaitsAdmitted) {
+        shutdownWaitsAdmitted = true;
+        admittedCv.notify_all();
+    }
+}
+}  // namespace
+
+TEST(GuiPythonGateShutdownDeathTest, ShutdownWaitsForAdmittedCallerBeforeEnsure)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            tests::ScopedMainThreadHooks hooks(&testIsMainThread, &testInvokeOnMain);
+            Gui::Application::initApplication();
+            {
+                std::lock_guard lock(admittedMutex);
+                admittedPaused = false;
+                releaseAdmitted = false;
+                shutdownWaitsAdmitted = false;
+            }
+            admittedShutdownDone.store(false);
+            admittedDriverSawWait.store(false);
+            admittedShutdownDoneBeforeRelease.store(false);
+            Gui::GuiPythonGateTestAccess::setProbeTestHook(&onBeforeEnsureProbe);
+
+            std::thread driver([] {
+                {
+                    std::unique_lock lock(admittedMutex);
+                    requireSignal(
+                        admittedCv,
+                        lock,
+                        [] { return admittedPaused; },
+                        "admitted caller pause"
+                    );
+                }
+                std::thread shutdownThread([] {
+                    Gui::GuiPythonGate::shutdownProbeService();
+                    admittedShutdownDone.store(true, std::memory_order_release);
+                });
+                bool sawWait = false;
+                {
+                    std::unique_lock lock(admittedMutex);
+                    sawWait = admittedCv.wait_for(
+                        lock,
+                        std::chrono::seconds(10),
+                        [] { return shutdownWaitsAdmitted; }
+                    );
+                }
+                admittedDriverSawWait.store(sawWait, std::memory_order_release);
+                bool doneBeforeRelease = false;
+                {
+                    std::lock_guard lock(admittedMutex);
+                    doneBeforeRelease = admittedShutdownDone.load(std::memory_order_acquire);
+                    releaseAdmitted = true;
+                }
+                admittedCv.notify_all();
+                JoinWatchdog joinWatchdog("admitted-caller shutdown");
+                shutdownThread.join();
+                joinWatchdog.complete();
+                admittedShutdownDoneBeforeRelease.store(
+                    doneBeforeRelease,
+                    std::memory_order_release
+                );
+            });
+
+            const auto outcome = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::ModelTouching,
+                [] {}
+            );
+            EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::Executed);
+            driver.join();
+            EXPECT_TRUE(admittedDriverSawWait.load(std::memory_order_acquire));
+            EXPECT_FALSE(admittedShutdownDoneBeforeRelease.load(std::memory_order_acquire));
+            EXPECT_TRUE(admittedShutdownDone.load(std::memory_order_acquire));
+            if (::testing::Test::HasFailure()) {
+                std::fprintf(
+                    stderr,
+                    "admitted shutdown: sawWait=%d doneBeforeRelease=%d done=%d\n",
+                    admittedDriverSawWait.load(std::memory_order_acquire),
+                    admittedShutdownDoneBeforeRelease.load(std::memory_order_acquire),
+                    admittedShutdownDone.load(std::memory_order_acquire)
                 );
             }
             Gui::GuiPythonGateTestAccess::setProbeTestHook(nullptr);

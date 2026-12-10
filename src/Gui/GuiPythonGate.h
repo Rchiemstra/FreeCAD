@@ -32,8 +32,10 @@ enum class GilProbeTestPhase
     Released,
     ProbeReady,
     BeforeAdmit,
+    BeforeEnsure,
     ShutdownStarted,
-    ShutdownWaitEntered
+    ShutdownWaitEntered,
+    ShutdownWaitsAdmitted
 };
 }  // namespace detail
 
