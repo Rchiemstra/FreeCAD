@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -22,6 +23,7 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentCommand.h>
 #include <App/DocumentCommandHandle.h>
 #include <App/DocumentExecutionLane.h>
@@ -35,6 +37,8 @@
 #include <fastsignals/connection.h>
 
 #include <src/App/InitApplication.h>
+
+#include "DocumentRecomputeTeardownTestAccess.h"
 
 using namespace App;
 
@@ -696,6 +700,170 @@ DocumentCommandSnapshot runLaneCancel(Document& document,
     return snapshot;
 }
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+// Marks the test thread as the GUI/main thread so Application::closeDocument()
+// takes its GUI fast path instead of waiting for admitted lifetime accesses.
+class ScopedGuiMainThread
+{
+public:
+    ScopedGuiMainThread()
+    {
+        mainThread() = std::this_thread::get_id();
+        MainThreadSignalConfig::setHooks(&isMain, &invoke);
+        MainThreadSignalConfig::setServiceHook(&service);
+    }
+
+    ~ScopedGuiMainThread()
+    {
+        MainThreadSignalConfig::setServiceHook(nullptr);
+        MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        mainThread() = std::thread::id {};
+    }
+
+    ScopedGuiMainThread(const ScopedGuiMainThread&) = delete;
+    ScopedGuiMainThread& operator=(const ScopedGuiMainThread&) = delete;
+
+private:
+    static std::thread::id& mainThread()
+    {
+        static std::thread::id id;
+        return id;
+    }
+
+    static bool isMain()
+    {
+        return std::this_thread::get_id() == mainThread();
+    }
+
+    static void invoke(std::function<void()>&& callback, bool)
+    {
+        callback();
+    }
+
+    static void service(std::chrono::milliseconds)
+    {}
+};
+
+struct TeardownPauseState
+{
+    const Document* target {nullptr};
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool captured {false};
+    bool released {false};
+    bool timedOut {false};
+};
+
+struct TeardownPauseSlot
+{
+    std::mutex mutex;
+    std::shared_ptr<TeardownPauseState> state;
+};
+
+TeardownPauseSlot& teardownPauseSlot()
+{
+    static auto* slot = new TeardownPauseSlot();
+    return *slot;
+}
+
+void teardownPauseTrampoline(const Document& document)
+{
+    std::shared_ptr<TeardownPauseState> state;
+    {
+        std::lock_guard<std::mutex> lock(teardownPauseSlot().mutex);
+        state = teardownPauseSlot().state;
+    }
+    if (!state || state->target != &document) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (state->captured) {
+        return;
+    }
+    state->captured = true;
+    state->changed.notify_all();
+    if (!state->changed.wait_for(lock, kTimeout, [&] { return state->released; })) {
+        state->timedOut = true;
+    }
+}
+
+class ScopedTeardownCapturePause
+{
+public:
+    explicit ScopedTeardownCapturePause(const Document& target)
+        : _state(std::make_shared<TeardownPauseState>())
+    {
+        _state->target = &target;
+        {
+            std::lock_guard<std::mutex> lock(teardownPauseSlot().mutex);
+            teardownPauseSlot().state = _state;
+        }
+        Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(
+            &teardownPauseTrampoline);
+    }
+
+    ~ScopedTeardownCapturePause()
+    {
+        release();
+        Internal::setDocumentRecomputeTeardownListCaptureHookForTesting(nullptr);
+        std::lock_guard<std::mutex> lock(teardownPauseSlot().mutex);
+        if (teardownPauseSlot().state == _state) {
+            teardownPauseSlot().state.reset();
+        }
+    }
+
+    ScopedTeardownCapturePause(const ScopedTeardownCapturePause&) = delete;
+    ScopedTeardownCapturePause& operator=(const ScopedTeardownCapturePause&) = delete;
+
+    bool waitForCapture(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock<std::mutex> lock(_state->mutex);
+        return _state->changed.wait_for(lock, timeout, [&] { return _state->captured; });
+    }
+
+    bool timedOut() const
+    {
+        std::lock_guard<std::mutex> lock(_state->mutex);
+        return _state->timedOut;
+    }
+
+    void release()
+    {
+        {
+            std::lock_guard<std::mutex> lock(_state->mutex);
+            _state->released = true;
+        }
+        _state->changed.notify_all();
+    }
+
+private:
+    std::shared_ptr<TeardownPauseState> _state;
+};
+
+// Closes a test-created document at scope exit, including after an ASSERT
+// aborts a test body early.
+class ScopedDocumentCloser
+{
+public:
+    explicit ScopedDocumentCloser(std::string name)
+        : _name(std::move(name))
+    {}
+
+    ~ScopedDocumentCloser()
+    {
+        if (GetApplication().getDocument(_name.c_str())) {
+            GetApplication().closeDocument(_name.c_str());
+        }
+    }
+
+    ScopedDocumentCloser(const ScopedDocumentCloser&) = delete;
+    ScopedDocumentCloser& operator=(const ScopedDocumentCloser&) = delete;
+
+private:
+    std::string _name;
+};
+#endif
+
 }  // namespace
 
 class LaneTerminalFinalize: public ::testing::Test
@@ -968,6 +1136,46 @@ TEST_F(LaneTerminalFinalize, boundRecomputeCancelsBeforeCoordinatorSubmission)
     }
 }
 
+TEST_F(LaneTerminalFinalize, directHandleWaitBeforeCoordinatorBindingReportsRunning)
+{
+    DocumentRecomputeSnapshot observed;
+    DocumentRecomputeId admittedId {0};
+    bool coordinatorBoundBeforeWait = true;
+    std::chrono::steady_clock::duration waitDuration {};
+
+    // The owner runs this dispatch before executeActiveRecompute submits the
+    // admitted command, so the direct handle wait starts pre-binding.
+    auto command = document->executionLane()->dispatchToOwner([&] {
+        auto admitted = submitLaneRecompute(*document, "direct-handle-prebinding-wait");
+        const auto admission = admitted.status();
+        if (!admission.recompute || admission.recompute->id == 0) {
+            throw std::runtime_error("admitted recompute has no observation");
+        }
+        admittedId = static_cast<DocumentRecomputeId>(admission.recompute->id);
+        coordinatorBoundBeforeWait = document->recomputeCoordinator().status(admittedId).has_value();
+        RecomputeHandle recompute(*document, admittedId);
+        const auto started = std::chrono::steady_clock::now();
+        observed = recompute.wait(kTimeout);
+        waitDuration = std::chrono::steady_clock::now() - started;
+        return admitted;
+    });
+    CommandDrain drain {command};
+
+    EXPECT_FALSE(coordinatorBoundBeforeWait);
+    EXPECT_EQ(observed.id, admittedId);
+    EXPECT_EQ(observed.state, DocumentRecomputeState::Running) << observed.diagnostic;
+    EXPECT_EQ(observed.diagnostic, "admitted; awaiting owner-thread coordinator submit");
+    EXPECT_LT(waitDuration, std::chrono::seconds(5));
+
+    const auto completed = waitForLaneCommand(command);
+    EXPECT_EQ(completed.state, DocumentCommandState::Completed) << completed.diagnostic;
+    RecomputeHandle recompute(*document, admittedId);
+    const auto terminal = recompute.wait(std::chrono::milliseconds(0));
+    EXPECT_EQ(terminal.id, admittedId);
+    EXPECT_EQ(terminal.state, DocumentRecomputeState::Completed) << terminal.diagnostic;
+    static_cast<void>(drain);
+}
+
 TEST_F(LaneTerminalFinalize, laneAndHandleWaitPublishPartialFailureOnce)
 {
     auto& kept = feature("Keep");
@@ -1041,3 +1249,70 @@ TEST_F(LaneTerminalFinalize, lanePartialFailureObserverResubmitDoesNotRepublish)
     static_cast<void>(recomputed);
     static_cast<void>(drain);
 }
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(LaneTerminalFinalize, recomputeTeardownPinsForeignDocumentUntilItFinishes)
+{
+    ScopedGuiMainThread guiMainThread;
+
+    const auto foreignName =
+        GetApplication().getUniqueDocumentName("TeardownPinnedForeign");
+    auto* foreign = GetApplication().newDocument(foreignName.c_str(), "foreign");
+    ASSERT_NE(foreign, nullptr);
+    ScopedDocumentCloser foreignCloser(foreignName);
+
+    // A queued foreign removal makes the teardown touch the peer's private
+    // state after the document-list capture, not just its atomics.
+    auto* pending = foreign->addObject<FeatureTest>("Pending");
+    ASSERT_NE(pending, nullptr);
+    pending->setStatus(ObjectStatus::PendingRecompute, true);
+    foreign->removeObject(pending);
+    pending->setStatus(ObjectStatus::PendingRecompute, false);
+    ASSERT_TRUE(foreign->getMutationReadiness().pendingRemoval);
+
+    int stableCalls = 0;
+    auto stableConnection = foreign->signalBecameStable.connect(
+        [&stableCalls](const Document&) { ++stableCalls; });
+
+    ScopedTeardownCapturePause pause(*document);
+    std::thread teardown([&] {
+        Internal::DocumentRecomputeTeardownTestAccess::finalizeTeardown(*document);
+    });
+    // Release the pause before joining so an ASSERT failure above cannot leave
+    // the worker blocked in the capture hook.
+    struct TeardownJoin
+    {
+        ScopedTeardownCapturePause& pause;
+        std::thread& teardown;
+
+        ~TeardownJoin()
+        {
+            pause.release();
+            if (teardown.joinable()) {
+                teardown.join();
+            }
+        }
+    } join {pause, teardown};
+
+    ASSERT_TRUE(pause.waitForCapture(kTimeout)) << "teardown did not reach list capture";
+
+    // The teardown must own a lifetime admission on every document it captured
+    // before it dereferences that document. Without the pin this is false and
+    // the GUI close below destroys the foreign document under the teardown.
+    ASSERT_TRUE(foreign->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(GetApplication().closeDocument(foreignName.c_str()));
+    EXPECT_EQ(GetApplication().getDocument(foreignName.c_str()), foreign);
+
+    pause.release();
+    join.teardown.join();
+
+    EXPECT_FALSE(pause.timedOut());
+    EXPECT_EQ(stableCalls, 1);
+    EXPECT_EQ(foreign->getObject("Pending"), nullptr);
+    EXPECT_TRUE(foreign->getMutationReadiness().ready);
+
+    stableConnection.disconnect();
+    EXPECT_TRUE(GetApplication().closeDocument(foreignName.c_str()));
+    EXPECT_EQ(GetApplication().getDocument(foreignName.c_str()), nullptr);
+}
+#endif

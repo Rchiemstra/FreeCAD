@@ -16,6 +16,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 
@@ -76,6 +78,42 @@ TEST_F(ApplicationTest, fCustomSyntaxEmptyIn)
     Spr exp {"", ""};
     EXPECT_EQ(res, exp);
 };
+
+TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QFile response(directory.filePath(QStringLiteral("version.rsp")));
+    ASSERT_TRUE(response.open(QIODevice::WriteOnly));
+    // Force heap storage so a tokenizer backed by a temporary string fails.
+    const QByteArray contents = "--version" + QByteArray(512, ' ') + "\r\n";
+    ASSERT_EQ(response.write(contents), contents.size());
+    response.close();
+
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
+        environment.insert(QString::fromLatin1(name), directory.path());
+    }
+    for (const auto& arguments : {QStringList {QStringLiteral("--response-file"),
+                                             QStringLiteral("version.rsp")},
+                                  QStringList {QStringLiteral("@version.rsp")}}) {
+        SCOPED_TRACE(arguments.join(' ').toStdString());
+        QProcess process;
+        process.setWorkingDirectory(directory.path());
+        process.setProcessEnvironment(environment);
+        process.start(QString::fromUtf8(FREECAD_CMD_PATH), arguments);
+        ASSERT_TRUE(process.waitForStarted());
+        process.closeWriteChannel();
+        ASSERT_TRUE(process.waitForFinished(30000));
+        const auto output = process.readAllStandardOutput();
+        const auto errors = process.readAllStandardError();
+        EXPECT_EQ(process.exitStatus(), QProcess::NormalExit);
+        EXPECT_EQ(process.exitCode(), 0) << errors.toStdString();
+        EXPECT_TRUE(output.startsWith("FreeCAD ")) << output.toStdString();
+        EXPECT_TRUE(output.contains(" Revision: ")) << output.toStdString();
+        EXPECT_TRUE(errors.isEmpty()) << errors.toStdString();
+    }
+}
 
 // Exercise public creation with faults in the actual constructor, in one process.
 TEST_F(ApplicationTest, ConstructorFailureCleansOwnedResourcesAndAllowsRetry)

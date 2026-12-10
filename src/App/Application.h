@@ -1055,6 +1055,13 @@ private:
     std::unordered_map<const DocumentCollaborationService*,
                        std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
         _collaborationServiceLifetimeGates;
+    // Gates for documents that have a stable collaboration identity and are
+    // published to other lanes. Kept separate from registration: a service is
+    // registered while its Document is still under construction, but recompute
+    // teardown must only pin fully published documents.
+    std::unordered_map<const DocumentCollaborationService*,
+                       std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
+        _activeCollaborationServiceLifetimeGates;
     App::Document* _pActiveDoc{nullptr};
 
     std::deque<std::string> _pendingDocs;
@@ -1066,8 +1073,11 @@ private:
     std::map<std::string,std::set<std::string> > _docReloadAttempts;
 
     void registerCollaborationServiceLifetime(DocumentCollaborationService& service);
+    void activateCollaborationServiceLifetime(DocumentCollaborationService& service);
     [[nodiscard]] std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
     collaborationServiceLifetimeGate(const DocumentCollaborationService& service);
+    [[nodiscard]] std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
+    activeCollaborationServiceLifetimeGates();
     void unregisterCollaborationServiceLifetime(const DocumentCollaborationService* service);
 
     bool _isRestoring{false};

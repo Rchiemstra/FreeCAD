@@ -223,6 +223,9 @@ class GenericIsolatedRecomputeAccess;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
 class DocumentExecutionLaneTestAccess;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+class DocumentRecomputeTeardownTestAccess;
+#endif
 struct DocumentFileReplacementResult;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 enum class DocumentPostDurableSaveCheckpoint
@@ -236,6 +239,9 @@ using DocumentPostDurableSaveCheckpointHook =
     void (*)(DocumentPostDurableSaveCheckpoint);
 AppExport void setDocumentPostDurableSaveCheckpointHookForTesting(
     DocumentPostDurableSaveCheckpointHook hook) noexcept;
+using DocumentRecomputeTeardownListCaptureHook = void (*)(const Document&);
+AppExport void setDocumentRecomputeTeardownListCaptureHookForTesting(
+    DocumentRecomputeTeardownListCaptureHook hook) noexcept;
 #endif
 class AppExport CollaborationImportReplay
 {
@@ -1745,6 +1751,9 @@ public:
     friend class Internal::GenericIsolatedRecomputeAccess;
     friend class Internal::NestedCommitBookingTestAccess;
     friend class Internal::DocumentExecutionLaneTestAccess;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    friend class Internal::DocumentRecomputeTeardownTestAccess;
+#endif
     friend class ::Spreadsheet::Sheet;
 
     ~Document() override;

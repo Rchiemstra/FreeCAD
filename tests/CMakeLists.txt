@@ -138,6 +138,16 @@ if(WIN32)
     endforeach()
 endif()
 
+add_test(NAME FreeCADCmd.ResponseFile
+    COMMAND ${CMAKE_COMMAND}
+        "-DFREECAD_CMD=$<TARGET_FILE:FreeCADMainCmd>"
+        "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/response-file-test"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/FreeCADCmdResponseFile.cmake")
+if(WIN32)
+    set_tests_properties(FreeCADCmd.ResponseFile PROPERTIES
+        ENVIRONMENT_MODIFICATION "${_test_env_mod}")
+endif()
+
 add_subdirectory(src)
 add_subdirectory(filesystem)
 
