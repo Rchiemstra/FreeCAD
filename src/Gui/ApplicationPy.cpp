@@ -326,24 +326,35 @@ public:
     ThreadedGuiStartup(const ThreadedGuiStartup&) = delete;
     ThreadedGuiStartup& operator=(const ThreadedGuiStartup&) = delete;
 
-    void start(std::thread&& worker)
+    template<typename Starter>
+    bool start(Starter&& starter)
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        _thread = std::move(worker);
-        _threadId = _thread.get_id();
+        if (_launched || _stopping) {
+            return false;
+        }
+
+        // Publish the launched/join-pending state before the worker can see
+        // the unlocked mutex, so a shutdown racing with startup either joins
+        // this thread or sees a completed join. A worker that finishes before
+        // start() returns still leaves a joinable handle for the host.
         _launched = true;
-        _finished = false;
+        _joinCompleted = false;
+        try {
+            _thread = std::thread(std::forward<Starter>(starter));
+            _threadId = _thread.get_id();
+        }
+        catch (...) {
+            _launched = false;
+            _joinCompleted = true;
+            throw;
+        }
+        return true;
     }
 
-    /** Mark the worker complete and wake every shutdown caller. */
     void finish()
     {
         notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::BeforeThreadFinish);
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            _finished = true;
-        }
-        _finishedCv.notify_all();
         notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ThreadFinished);
     }
 
@@ -374,14 +385,14 @@ public:
     void shutdown()
     {
         std::thread worker;
-        bool waitForFinish = false;
         bool self = false;
+        bool waitForJoin = false;
         {
             std::lock_guard<std::mutex> lock(_mutex);
             _stopping = true;
             self = _launched && std::this_thread::get_id() == _threadId;
             worker.swap(_thread);
-            waitForFinish = _launched && !_finished && !self;
+            waitForJoin = _launched && !_joinCompleted && !self;
             if (_application) {
                 // Queue the exit before the GUI thread can clear and destroy
                 // the application; a queued event is discarded with it.
@@ -395,27 +406,42 @@ public:
 
         notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownStarted);
 
-        if (!worker.joinable()) {
-            if (waitForFinish) {
-                notifyThreadedGuiTestHook(
-                    Gui::detail::ThreadedGuiStartupPhase::ShutdownWaiting
-                );
-                std::unique_lock<std::mutex> lock(_mutex);
-                _finishedCv.wait(lock, [this] { return _finished; });
+        if (worker.joinable()) {
+            if (self) {
+                // The GUI thread cannot join itself. Leave the handle for a
+                // host-side shutdown to join after the loop returns.
+                std::lock_guard<std::mutex> lock(_mutex);
+                _thread = std::move(worker);
+                return;
             }
+
+            notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownWaiting);
+            joinWorker(worker);
+            {
+                std::lock_guard<std::mutex> lock(_mutex);
+                _joinCompleted = true;
+            }
+            _joinCompletedCv.notify_all();
             return;
         }
 
-        if (self) {
-            // Shutdown was requested on the GUI thread itself. Leave the
-            // handle for a host-side shutdown to join after the loop returns.
-            std::lock_guard<std::mutex> lock(_mutex);
-            _thread = std::move(worker);
-            return;
+        if (waitForJoin) {
+            notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownWaiting);
+
+            // A concurrent host caller owns the join. Release the GIL while we
+            // wait: the worker may need it to finish Python setup or exit.
+            std::optional<Base::PyGILStateRelease> releaseGil;
+            if (Py_IsInitialized() && PyGILState_Check()) {
+                releaseGil.emplace();
+            }
+            std::unique_lock<std::mutex> lock(_mutex);
+            _joinCompletedCv.wait(lock, [this] { return _joinCompleted; });
         }
+    }
 
-        notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownWaiting);
-
+private:
+    void joinWorker(std::thread& worker)
+    {
         // A thread that is still starting may need the GIL to finish Python
         // setup. Holding it across join would deadlock interpreter shutdown.
         if (Py_IsInitialized() && PyGILState_Check()) {
@@ -428,14 +454,13 @@ public:
         }
     }
 
-private:
     mutable std::mutex _mutex;
     std::thread _thread;
-    std::condition_variable _finishedCv;
+    std::condition_variable _joinCompletedCv;
     std::thread::id _threadId;
     bool _launched {false};
     bool _stopping {false};
-    bool _finished {true};
+    bool _joinCompleted {true};
     QtApplication* _application {nullptr};
 };
 
@@ -446,20 +471,25 @@ ThreadedGuiStartup& threadedGuiStartup()
     return g_threadedGuiStartup;
 }
 
-void shutdownThreadedGuiAtPythonExit()
-{
-    Gui::ApplicationPy::shutdownThreadedGui();
-}
-
 PyObject* shutdownThreadedGuiAtExit(PyObject* /*self*/, PyObject* /*args*/)
 {
     Gui::ApplicationPy::shutdownThreadedGui();
     Py_RETURN_NONE;
 }
 
+// PyCFunction_New retains this pointer for the callback's lifetime.
+PyMethodDef shutdownThreadedGuiAtExitDef;
+
 bool registerThreadedGuiShutdown()
 {
     Base::PyGILStateLocker lock;
+
+    shutdownThreadedGuiAtExitDef = {
+        "_gui_shutdown_threaded_gui",
+        &shutdownThreadedGuiAtExit,
+        METH_NOARGS,
+        nullptr
+    };
 
     PyObject* atexitRaw = PyImport_ImportModule("atexit");
     if (!atexitRaw) {
@@ -467,16 +497,7 @@ bool registerThreadedGuiShutdown()
     }
     Py::Object atexit(atexitRaw, true);
 
-    // PyCFunction_New retains this pointer, so keep one small process-lifetime
-    // allocation instead of an unmeasured constant-initialized static. Python
-    // atexit runs before Py_FinalizeEx tears the interpreter down.
-    auto* method = new PyMethodDef {
-        "_gui_shutdown_threaded_gui",
-        &shutdownThreadedGuiAtExit,
-        METH_NOARGS,
-        nullptr
-    };
-    PyObject* callbackRaw = PyCFunction_New(method, nullptr);
+    PyObject* callbackRaw = PyCFunction_New(&shutdownThreadedGuiAtExitDef, nullptr);
     if (!callbackRaw) {
         return false;
     }
@@ -554,7 +575,7 @@ PyObject* Gui::ApplicationPy::sShowMainWindow(PyObject* /*self*/, PyObject* args
                     }
                     return nullptr;
                 }
-                std::thread t([&threadedGui]() {
+                if (!threadedGui.start([&threadedGui]() {
                     struct FinishGuard
                     {
                         ThreadedGuiStartup& owner;
@@ -591,8 +612,15 @@ PyObject* Gui::ApplicationPy::sShowMainWindow(PyObject* /*self*/, PyObject* args
                         app.exec();
                     }
                     threadedGui.clear();
-                });
-                threadedGui.start(std::move(t));
+                })) {
+                    if (!PyErr_Occurred()) {
+                        PyErr_SetString(
+                            PyExc_RuntimeError,
+                            "Cannot start the threaded GUI\n"
+                        );
+                    }
+                    return nullptr;
+                }
             }
             catch (const std::exception& error) {
                 PyErr_SetString(PyExc_RuntimeError, error.what());

@@ -52,6 +52,7 @@ bool g_threadFinished = false;
 bool g_pythonIntactAtShutdown = false;
 bool g_pythonIntactAtThreadFinish = false;
 bool g_shutdownFromBeforeSetupHook = false;
+bool g_shutdownFromThreadEnteredHook = false;
 bool g_parkBeforeThreadFinish = false;
 bool g_beforeThreadFinish = false;
 bool g_releaseFinish = false;
@@ -72,6 +73,7 @@ void resetState(Phase parkAt)
     g_pythonIntactAtShutdown = false;
     g_pythonIntactAtThreadFinish = false;
     g_shutdownFromBeforeSetupHook = false;
+    g_shutdownFromThreadEnteredHook = false;
     g_parkBeforeThreadFinish = false;
     g_beforeThreadFinish = false;
     g_releaseFinish = false;
@@ -84,6 +86,12 @@ void onThreadedGuiPhase(Phase phase)
     switch (phase) {
         case Phase::ThreadEntered:
             g_threadEntered = true;
+            if (g_shutdownFromThreadEnteredHook) {
+                g_stateCv.notify_all();
+                lock.unlock();
+                Gui::ApplicationPy::shutdownThreadedGui();
+                lock.lock();
+            }
             break;
         case Phase::BeforeSetupMainWindow:
             g_beforeSetupMainWindow = true;
@@ -207,6 +215,141 @@ public:
 };
 }  // namespace Gui
 
+
+TEST(ThreadedGuiShutdownDeathTest, ShutdownBeforeLaunchRejectsThreadedStart)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            Gui::Application::initApplication();
+            Gui::ApplicationPy::shutdownThreadedGui();
+
+            {
+                Base::PyGILStateLocker lock;
+                PyObject* args = PyTuple_Pack(1, Py_True);
+                if (!args) {
+                    finish(3);
+                }
+                PyObject* result = Gui::ApplicationPy::sShowMainWindow(nullptr, args);
+                Py_DECREF(args);
+                EXPECT_EQ(result, nullptr);
+                EXPECT_TRUE(PyErr_Occurred());
+                PyErr_Clear();
+            }
+
+            EXPECT_EQ(Gui::Application::Instance, nullptr);
+            finish(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+TEST(ThreadedGuiShutdownDeathTest, ShutdownDuringThreadPublicationLeavesJoinableHandle)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            Gui::Application::initApplication();
+            resetState(Phase::ShutdownStarted);
+            {
+                std::lock_guard lock(g_stateMutex);
+                g_shutdownFromThreadEnteredHook = true;
+            }
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(&onThreadedGuiPhase);
+
+            {
+                Base::PyGILStateLocker lock;
+                startThreadedGuiFromPython();
+            }
+
+            if (!waitForState([] { return g_threadFinished; }, 30s)) {
+                std::fputs("thread did not finish after publication shutdown\n", stderr);
+                finish(3);
+            }
+
+            FailureWatchdog watchdog(30s);
+            Gui::ApplicationPy::shutdownThreadedGui();
+            watchdog.done();
+
+            EXPECT_TRUE(g_shutdownStarted);
+            EXPECT_EQ(Gui::Application::Instance, nullptr);
+
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(nullptr);
+            finish(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+TEST(ThreadedGuiShutdownDeathTest, GilHeldWaiterDoesNotBlockWorkerJoin)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            Gui::Application::initApplication();
+            resetState(Phase::SetupInProgress);
+            {
+                std::lock_guard lock(g_stateMutex);
+                g_parkBeforeThreadFinish = true;
+            }
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(&onThreadedGuiPhase);
+
+            {
+                Base::PyGILStateLocker lock;
+                startThreadedGuiFromPython();
+            }
+
+            if (!waitForState([] { return g_setupInProgress; }, 60s)) {
+                std::fputs("threaded GUI did not reach setup\n", stderr);
+                finish(3);
+            }
+
+            std::atomic<bool> ownerDone {false};
+            std::thread owner([&ownerDone] {
+                Gui::ApplicationPy::shutdownThreadedGui();
+                ownerDone.store(true, std::memory_order_release);
+            });
+
+            if (!waitForState([] { return g_shutdownWaitingCount >= 1; }, 30s)) {
+                owner.join();
+                std::fputs("owner shutdown did not start\n", stderr);
+                finish(3);
+            }
+
+            FailureWatchdog watchdog(60s);
+            std::thread releaseFinish([&watchdog] {
+                if (waitForState([] { return g_shutdownWaitingCount >= 2; }, 30s)) {
+                    {
+                        std::lock_guard lock(g_stateMutex);
+                        g_releaseFinish = true;
+                    }
+                    g_stateCv.notify_all();
+                }
+            });
+            PyGILState_STATE state = PyGILState_Ensure();
+            Gui::ApplicationPy::shutdownThreadedGui();
+            PyGILState_Release(state);
+            owner.join();
+            releaseFinish.join();
+            watchdog.done();
+
+            EXPECT_TRUE(ownerDone.load(std::memory_order_acquire));
+            EXPECT_TRUE(g_threadFinished);
+            EXPECT_TRUE(g_shutdownStarted);
+            EXPECT_NE(Gui::Application::Instance, nullptr);
+
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(nullptr);
+            finish(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
 
 TEST(ThreadedGuiShutdownDeathTest, RegistrationFailureRejectsThreadedStart)
 {
