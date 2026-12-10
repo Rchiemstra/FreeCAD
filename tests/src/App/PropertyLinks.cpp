@@ -13,7 +13,6 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -258,10 +257,61 @@ private:
     std::atomic<bool>& called;
 };
 
-/// A link property whose storage is unmapped as soon as it is destroyed.
-class PoisonedProperty: public App::PropertyLinkSub
+enum class LabelRole
+{
+    Reentrant,
+    Victim,
+};
+
+struct SharedLabelState
+{
+    std::atomic<bool> reentrantReturned {false};
+    std::atomic<bool> victimCalled {false};
+};
+
+/// Shared, mmap-backed label property. The reentrant role destroys a sibling
+/// and empties the bucket from inside CopyOnLabelChange; the victim role
+/// records being called. Both roles keep mmap/munmap backing so a deleted
+/// victim's storage is unmapped immediately.
+class SharedLabelProperty: public App::PropertyLinkSub
 {
 public:
+    SharedLabelProperty(std::shared_ptr<SharedLabelState> state, LabelRole role)
+        : state(std::move(state))
+        , role(role)
+    {}
+
+    void setRole(LabelRole value)
+    {
+        role = value;
+    }
+
+    void setVictim(SharedLabelProperty* property)
+    {
+        victim = property;
+    }
+
+    App::Property*
+    CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
+        const override
+    {
+        (void)obj;
+        (void)ref;
+        (void)newLabel;
+        auto* shared = state.get();
+        if (role == LabelRole::Reentrant) {
+            auto* property = victim;
+            victim = nullptr;
+            delete property;
+            const_cast<SharedLabelProperty*>(this)->unregisterLabelReferences();
+            shared->reentrantReturned.store(true, std::memory_order_release);
+        }
+        else {
+            shared->victimCalled.store(true, std::memory_order_release);
+        }
+        return nullptr;
+    }
+
     static void* operator new(std::size_t size)
     {
         constexpr std::size_t mappingSize = 1U << 20;
@@ -288,90 +338,76 @@ public:
             ::munmap(pointer, 1U << 20);
         }
     }
+
+private:
+    std::shared_ptr<SharedLabelState> state;
+    LabelRole role;
+    mutable SharedLabelProperty* victim {nullptr};
 };
 
-/// An mmap-backed element property, placed above heap allocations so the
-/// registry's pointer order visits a heap assailant first.
-class MmapElementProperty: public App::PropertyLinkSub
+enum class ElementRole
+{
+    Assailant,
+    Victim,
+};
+
+/// Shared element property. The assailant unregisters its configured victims
+/// (and optionally itself); the victim records that it was called.
+class SharedElementProperty: public App::PropertyLinkSub
 {
 public:
-    explicit MmapElementProperty(std::atomic<bool>* called = nullptr)
-        : called(called)
+    SharedElementProperty(ElementRole role, std::atomic<bool>* called)
+        : role(role)
+        , called(called)
     {}
+
+    void setRole(ElementRole value)
+    {
+        role = value;
+    }
+
+    void setVictims(std::vector<App::PropertyLinkBase*> properties)
+    {
+        victims = std::move(properties);
+    }
+
+    void setUnregisterSelf(bool value)
+    {
+        self = value;
+    }
 
     void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
     {
         (void)feature;
         (void)reverse;
         (void)notify;
-        if (called) {
+        if (role == ElementRole::Assailant) {
+            for (auto* property : victims) {
+                property->unregisterElementReference();
+            }
+            if (self) {
+                unregisterElementReference();
+            }
+        }
+        else if (called) {
             called->store(true, std::memory_order_release);
         }
     }
 
-    static void* operator new(std::size_t size)
-    {
-        constexpr std::size_t mappingSize = 1U << 20;
-        if (size > mappingSize) {
-            throw std::bad_alloc();
-        }
-        void* memory = ::mmap(
-            nullptr,
-            mappingSize,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0
-        );
-        if (memory == MAP_FAILED) {
-            throw std::bad_alloc();
-        }
-        return memory;
-    }
-
-    static void operator delete(void* pointer) noexcept
-    {
-        if (pointer) {
-            ::munmap(pointer, 1U << 20);
-        }
-    }
-
 private:
+    ElementRole role;
     std::atomic<bool>* called {nullptr};
-};
-
-/// Unregisters a set of registered sibling properties from its element
-/// callback, optionally removing its own registration as well.
-class ElementUnregisteringProperty: public App::PropertyLinkSub
-{
-public:
-    void addVictim(App::PropertyLinkBase* property)
-    {
-        victims.push_back(property);
-    }
-
-    void unregisterSelf()
-    {
-        self = true;
-    }
-
-    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
-    {
-        (void)feature;
-        (void)reverse;
-        (void)notify;
-        for (auto* property : victims) {
-            property->unregisterElementReference();
-        }
-        if (self) {
-            unregisterElementReference();
-        }
-    }
-
-private:
     std::vector<App::PropertyLinkBase*> victims;
     bool self {false};
 };
+
+template<typename T>
+inline void orderByAddress(std::unique_ptr<T>& first, std::unique_ptr<T>& second)
+{
+    if (std::less<App::PropertyLinkBase*>()(second.get(), first.get())) {
+        std::swap(first, second);
+    }
+}
 
 /// Throws from updateElementReference to exercise both catch paths.
 class ThrowingElementProperty: public App::PropertyLinkSub
@@ -697,75 +733,33 @@ TEST_F(PropertyLinksReferenceRegistryTest, DestructionBlocksBeforeDerivedMembers
     delete blocker;
 }
 
-struct ReentrantLabelState
-{
-    std::atomic<bool> callbackReturned {false};
-};
-
-/// Destroys a later sibling and empties its own bucket from inside the update
-/// callback. The victim's storage is unmapped, so a reader that still uses the
-/// copied address faults deterministically.
-class ReentrantLabelProperty: public App::PropertyLinkSub
-{
-public:
-    explicit ReentrantLabelProperty(std::shared_ptr<ReentrantLabelState> state)
-        : state(std::move(state))
-    {}
-
-    void setVictim(PoisonedProperty* property)
-    {
-        victim = property;
-    }
-
-    App::Property*
-    CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
-        const override
-    {
-        (void)obj;
-        (void)ref;
-        (void)newLabel;
-        auto* property = victim;
-        victim = nullptr;
-        delete property;
-        const_cast<ReentrantLabelProperty*>(this)->unregisterLabelReferences();
-        state->callbackReturned.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-private:
-    std::shared_ptr<ReentrantLabelState> state;
-    mutable PoisonedProperty* victim {nullptr};
-};
-
 TEST_F(PropertyLinksReferenceRegistryTest, ReentrantLabelUnregistrationDoesNotInvalidateUpdate)
 {
-    auto state = std::make_shared<ReentrantLabelState>();
-    std::unique_ptr<ReentrantLabelProperty> reentrant(new ReentrantLabelProperty(state));
-
-    // mmap-backed victims live above the heap; take the first whose address
-    // sorts after the reentrant property so a live iteration would visit it
-    // after the callback.
-    std::unique_ptr<PoisonedProperty> victim;
-    for (int attempt = 0; attempt < 64 && !victim; ++attempt) {
-        std::unique_ptr<PoisonedProperty> candidate(new PoisonedProperty());
-        if (std::less<const App::PropertyLinkBase*>()(reentrant.get(), candidate.get())) {
-            victim = std::move(candidate);
-        }
-    }
-    ASSERT_NE(victim, nullptr);
+    auto state = std::make_shared<SharedLabelState>();
+    std::unique_ptr<SharedLabelProperty> first(
+        new SharedLabelProperty(state, LabelRole::Reentrant));
+    std::unique_ptr<SharedLabelProperty> second(
+        new SharedLabelProperty(state, LabelRole::Victim));
+    orderByAddress(first, second);
+    first->setRole(LabelRole::Reentrant);
+    second->setRole(LabelRole::Victim);
+    auto* reentrant = first.get();
+    auto* victim = second.get();
+    ASSERT_TRUE(std::less<App::PropertyLinkBase*>()(reentrant, victim));
 
     reentrant->setContainer(_ownerC);
-    reentrant->setVictim(victim.get());
+    reentrant->setVictim(victim);
     reentrant->registerLabelReferences({_ownerC->Label.getStrValue()});
     victim->setContainer(_ownerB);
     victim->registerLabelReferences({_ownerC->Label.getStrValue()});
-    victim.release();  // ownership moves to the callback, which deletes it
+    second.release();  // ownership moves to the callback, which deletes it
 
     const auto updates = App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed");
-    EXPECT_TRUE(state->callbackReturned.load(std::memory_order_acquire));
+    EXPECT_TRUE(state->reentrantReturned.load(std::memory_order_acquire));
+    EXPECT_FALSE(state->victimCalled.load(std::memory_order_acquire));
     EXPECT_TRUE(updates.empty());
 
-    reentrant.reset();
+    first.reset();
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, SetAllowExternalUpdatesStoredRegistration)
@@ -791,39 +785,55 @@ TEST_F(PropertyLinksReferenceRegistryTest, SetAllowExternalUpdatesStoredRegistra
 TEST_F(PropertyLinksReferenceRegistryTest, ElementUpdateRechecksUnregisteredSibling)
 {
     std::atomic<bool> called {false};
-    std::unique_ptr<ElementUnregisteringProperty> assailant(new ElementUnregisteringProperty());
-    std::unique_ptr<MmapElementProperty> victim(new MmapElementProperty(&called));
+    std::unique_ptr<SharedElementProperty> first(
+        new SharedElementProperty(ElementRole::Assailant, &called));
+    std::unique_ptr<SharedElementProperty> second(
+        new SharedElementProperty(ElementRole::Victim, &called));
+    orderByAddress(first, second);
+    first->setRole(ElementRole::Assailant);
+    second->setRole(ElementRole::Victim);
+    auto* assailant = first.get();
+    auto* victim = second.get();
+    ASSERT_TRUE(std::less<App::PropertyLinkBase*>()(assailant, victim));
+
     assailant->setContainer(_ownerA);
     victim->setContainer(_ownerB);
-    assailant->addVictim(victim.get());
+    assailant->setVictims({victim});
     registerElement(*assailant);
     registerElement(*victim);
 
     App::PropertyLinkBase::updateElementReferences(_child);
 
     EXPECT_FALSE(called.load(std::memory_order_acquire));
-    assailant.reset();
-    victim.reset();
+    first.reset();
+    second.reset();
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, AllElementUpdateRechecksErasedBucket)
 {
-    std::unique_ptr<ElementUnregisteringProperty> assailant(new ElementUnregisteringProperty());
-    std::unique_ptr<MmapElementProperty> tail(new MmapElementProperty());
+    std::unique_ptr<SharedElementProperty> first(
+        new SharedElementProperty(ElementRole::Assailant, nullptr));
+    std::unique_ptr<SharedElementProperty> second(
+        new SharedElementProperty(ElementRole::Victim, nullptr));
+    orderByAddress(first, second);
+    first->setRole(ElementRole::Assailant);
+    second->setRole(ElementRole::Victim);
+    auto* assailant = first.get();
+    auto* tail = second.get();
+    ASSERT_TRUE(std::less<App::PropertyLinkBase*>()(assailant, tail));
+
     assailant->setContainer(_ownerA);
     tail->setContainer(_ownerB);
-    assailant->addVictim(tail.get());
-    assailant->addVictim(&_ownerA->LinkSub);
-    assailant->addVictim(&_ownerB->LinkSub);
-    assailant->unregisterSelf();
+    assailant->setVictims({tail, &_ownerA->LinkSub, &_ownerB->LinkSub});
+    assailant->setUnregisterSelf(true);
     registerElement(*assailant);
     registerElement(*tail);
 
     const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
     App::PropertyLinkBase::updateAllElementReferences(documents);
 
-    assailant.reset();
-    tail.reset();
+    first.reset();
+    second.reset();
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, ElementUpdateCatchesCallbackExceptions)
