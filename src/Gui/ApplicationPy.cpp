@@ -391,7 +391,12 @@ public:
             std::lock_guard<std::mutex> lock(_mutex);
             _stopping = true;
             self = _launched && std::this_thread::get_id() == _threadId;
-            worker.swap(_thread);
+            // Keep the self-shutdown handle discoverable in the service
+            // across ShutdownStarted/join-wait; a host caller may swap and
+            // join it while this GUI thread is still unwinding.
+            if (!self) {
+                worker.swap(_thread);
+            }
             waitForJoin = _launched && !_joinCompleted && !self;
             if (_application) {
                 // Queue the exit before the GUI thread can clear and destroy
@@ -406,15 +411,14 @@ public:
 
         notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownStarted);
 
-        if (worker.joinable()) {
-            if (self) {
-                // The GUI thread cannot join itself. Leave the handle for a
-                // host-side shutdown to join after the loop returns.
-                std::lock_guard<std::mutex> lock(_mutex);
-                _thread = std::move(worker);
-                return;
-            }
+        if (self) {
+            // The GUI thread cannot join itself. Its handle stays in the
+            // service, so a concurrent host sees it atomically and owns the
+            // join; the static destructor is the final fallback.
+            return;
+        }
 
+        if (worker.joinable()) {
             notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::ShutdownWaiting);
             joinWorker(worker);
             {

@@ -58,6 +58,10 @@ bool g_parkBeforeThreadFinish = false;
 bool g_beforeThreadFinish = false;
 bool g_releaseFinish = false;
 int g_shutdownWaitingCount = 0;
+std::thread::id g_guiThreadId;
+bool g_parkAtShutdownStarted = false;
+bool g_releaseShutdownStarted = false;
+bool g_parkedAtShutdownStarted = false;
 
 void resetState(Phase parkAt)
 {
@@ -80,6 +84,10 @@ void resetState(Phase parkAt)
     g_beforeThreadFinish = false;
     g_releaseFinish = false;
     g_shutdownWaitingCount = 0;
+    g_guiThreadId = std::thread::id();
+    g_parkAtShutdownStarted = false;
+    g_releaseShutdownStarted = false;
+    g_parkedAtShutdownStarted = false;
 }
 
 void onThreadedGuiPhase(Phase phase)
@@ -88,6 +96,7 @@ void onThreadedGuiPhase(Phase phase)
     switch (phase) {
         case Phase::ThreadEntered:
             g_threadEntered = true;
+            g_guiThreadId = std::this_thread::get_id();
             if (g_shutdownFromThreadEnteredHook) {
                 g_stateCv.notify_all();
                 lock.unlock();
@@ -118,6 +127,12 @@ void onThreadedGuiPhase(Phase phase)
                 g_parkAt = Phase::BeforeThreadFinish;
             }
             g_stateCv.notify_all();
+            if (g_parkAtShutdownStarted
+                && std::this_thread::get_id() == g_guiThreadId) {
+                g_parkedAtShutdownStarted = true;
+                g_stateCv.notify_all();
+                g_stateCv.wait(lock, [] { return g_releaseShutdownStarted; });
+            }
             return;
         case Phase::ShutdownWaiting:
             ++g_shutdownWaitingCount;
@@ -356,6 +371,73 @@ TEST(ThreadedGuiShutdownDeathTest, GilHeldWaiterDoesNotBlockWorkerJoin)
             EXPECT_TRUE(g_threadFinished);
             EXPECT_TRUE(g_shutdownStarted);
             EXPECT_NE(Gui::Application::Instance, nullptr);
+
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(nullptr);
+            finish(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        ""
+    );
+}
+
+TEST(ThreadedGuiShutdownDeathTest, SelfShutdownHostGapKeepsJoinOwnership)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            tests::initApplication();
+            Gui::Application::initApplication();
+            resetState(Phase::ShutdownStarted);
+            {
+                std::lock_guard lock(g_stateMutex);
+                g_shutdownFromThreadEnteredHook = true;
+                g_parkAtShutdownStarted = true;
+            }
+            Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(&onThreadedGuiPhase);
+
+            {
+                Base::PyGILStateLocker lock;
+                startThreadedGuiFromPython();
+            }
+
+            if (!waitForState([] { return g_parkedAtShutdownStarted; }, 10s)) {
+                std::fputs("GUI self-shutdown did not reach the swap/restore gap\n", stderr);
+                finish(3);
+            }
+
+            FailureWatchdog watchdog(30s);
+            std::atomic<bool> hostDone {false};
+            std::thread host([&hostDone] {
+                Gui::ApplicationPy::shutdownThreadedGui();
+                hostDone.store(true, std::memory_order_release);
+            });
+
+            if (!waitForState([] { return g_shutdownWaitingCount >= 1; }, 10s)) {
+                {
+                    std::lock_guard lock(g_stateMutex);
+                    g_releaseShutdownStarted = true;
+                }
+                g_stateCv.notify_all();
+                host.join();
+                std::fputs("host shutdown did not enter the wait\n", stderr);
+                finish(3);
+            }
+
+            {
+                std::lock_guard lock(g_stateMutex);
+                g_releaseShutdownStarted = true;
+            }
+            g_stateCv.notify_all();
+
+            // On the rejected head the GUI restores its local handle after the
+            // host has already decided to wait, so no caller ever joins. The
+            // watchdog bounds this and exits nonzero.
+            host.join();
+            watchdog.done();
+
+            EXPECT_TRUE(hostDone.load(std::memory_order_acquire));
+            EXPECT_TRUE(g_threadFinished);
+            EXPECT_TRUE(g_joinCompleted);
 
             Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(nullptr);
             finish(::testing::Test::HasFailure() ? 1 : 0);
