@@ -125,14 +125,7 @@ void PropertyLinkBase::setAllowExternal(bool allow)
     }
     const bool mayLinkExternally = allow || isDerivedFrom<PropertyXLinkContainer>();
     for (auto& label : _LabelRefs) {
-        auto it = _LabelMap.find(label);
-        if (it == _LabelMap.end()) {
-            continue;
-        }
-        auto entry = it->second.find(this);
-        if (entry != it->second.end()) {
-            entry->second.mayLinkExternally = mayLinkExternally;
-        }
+        _LabelMap[label][this].mayLinkExternally = mayLinkExternally;
     }
 }
 
@@ -352,6 +345,24 @@ static std::string propertyName(const Property* prop)
     return prop->getFullName();
 }
 
+static void updateElementReferenceNoThrow(
+    PropertyLinkBase* prop,
+    DocumentObject* feature,
+    bool reverse
+)
+{
+    try {
+        prop->updateElementReference(feature, reverse, true);
+    }
+    catch (Base::Exception& e) {
+        e.reportException();
+        FC_ERR("Failed to update element reference of " << propertyName(prop));
+    }
+    catch (std::exception& e) {
+        FC_ERR("Failed to update element reference of " << propertyName(prop) << ": " << e.what());
+    }
+}
+
 std::unordered_set<PropertyLinkBase*>
 PropertyLinkBase::getElementReferences(DocumentObject* feature)
 {
@@ -395,17 +406,7 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
             continue;
         }
         if (prop->getContainer()) {
-            try {
-                prop->updateElementReference(feature, reverse, true);
-            }
-            catch (Base::Exception& e) {
-                e.reportException();
-                FC_ERR("Failed to update element reference of " << propertyName(prop));
-            }
-            catch (std::exception& e) {
-                FC_ERR("Failed to update element reference of " << propertyName(prop) << ": "
-                                                                << e.what());
-            }
+            updateElementReferenceNoThrow(prop, feature, reverse);
         }
     }
 }
@@ -442,25 +443,10 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
             if (liveProp == liveFeature->second.end()) {
                 continue;
             }
-            const bool liveTargetIsNew = newDocSet.contains(liveProp->second.targetDoc);
-            const bool liveOwnerIsNew = newDocSet.contains(liveProp->second.ownerDoc);
-            if (!liveTargetIsNew && !liveOwnerIsNew) {
-                continue;
-            }
             if (!prop->getContainer()) {
                 continue;
             }
-            try {
-                prop->updateElementReference(feature, reverse, true);
-            }
-            catch (Base::Exception& e) {
-                e.reportException();
-                FC_ERR("Failed to update element reference of " << propertyName(prop));
-            }
-            catch (std::exception& e) {
-                FC_ERR("Failed to update element reference of " << propertyName(prop) << ": "
-                                                                << e.what());
-            }
+            updateElementReferenceNoThrow(prop, feature, reverse);
         }
     }
 }

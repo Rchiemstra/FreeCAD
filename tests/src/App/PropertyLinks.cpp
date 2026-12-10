@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include <Base/Exception.h>
+
 #include "App/Application.h"
 #include "App/Document.h"
 #include "App/DocumentObject.h"
@@ -286,6 +288,112 @@ public:
             ::munmap(pointer, 1U << 20);
         }
     }
+};
+
+/// An mmap-backed element property, placed above heap allocations so the
+/// registry's pointer order visits a heap assailant first.
+class MmapElementProperty: public App::PropertyLinkSub
+{
+public:
+    explicit MmapElementProperty(std::atomic<bool>* called = nullptr)
+        : called(called)
+    {}
+
+    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
+    {
+        (void)feature;
+        (void)reverse;
+        (void)notify;
+        if (called) {
+            called->store(true, std::memory_order_release);
+        }
+    }
+
+    static void* operator new(std::size_t size)
+    {
+        constexpr std::size_t mappingSize = 1U << 20;
+        if (size > mappingSize) {
+            throw std::bad_alloc();
+        }
+        void* memory = ::mmap(
+            nullptr,
+            mappingSize,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
+        if (memory == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        return memory;
+    }
+
+    static void operator delete(void* pointer) noexcept
+    {
+        if (pointer) {
+            ::munmap(pointer, 1U << 20);
+        }
+    }
+
+private:
+    std::atomic<bool>* called {nullptr};
+};
+
+/// Unregisters a set of registered sibling properties from its element
+/// callback, optionally removing its own registration as well.
+class ElementUnregisteringProperty: public App::PropertyLinkSub
+{
+public:
+    void addVictim(App::PropertyLinkBase* property)
+    {
+        victims.push_back(property);
+    }
+
+    void unregisterSelf()
+    {
+        self = true;
+    }
+
+    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
+    {
+        (void)feature;
+        (void)reverse;
+        (void)notify;
+        for (auto* property : victims) {
+            property->unregisterElementReference();
+        }
+        if (self) {
+            unregisterElementReference();
+        }
+    }
+
+private:
+    std::vector<App::PropertyLinkBase*> victims;
+    bool self {false};
+};
+
+/// Throws from updateElementReference to exercise both catch paths.
+class ThrowingElementProperty: public App::PropertyLinkSub
+{
+public:
+    explicit ThrowingElementProperty(bool base)
+        : base(base)
+    {}
+
+    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
+    {
+        (void)feature;
+        (void)reverse;
+        (void)notify;
+        if (base) {
+            throw Base::RuntimeError("base element update failure");
+        }
+        throw std::runtime_error("std element update failure");
+    }
+
+private:
+    bool base;
 };
 
 
@@ -658,6 +766,116 @@ TEST_F(PropertyLinksReferenceRegistryTest, ReentrantLabelUnregistrationDoesNotIn
     EXPECT_TRUE(updates.empty());
 
     reentrant.reset();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, SetAllowExternalUpdatesStoredRegistration)
+{
+    App::PropertyLinkSub empty;
+    empty.setAllowExternal(true);  // no registrations yet: early return
+
+    std::atomic<bool> touched {false};
+    auto* property = new TouchRecordingProperty(touched);
+    property->registerLabelReferences({"Child"});
+    property->setAllowExternal(true);
+    App::PropertyLinkBase::updateLabelReferences(_child, "Renamed");
+    EXPECT_FALSE(touched.load(std::memory_order_acquire));
+
+    property->setAllowExternal(false);
+    App::PropertyLinkBase::updateLabelReferences(_child, "Renamed");
+    EXPECT_FALSE(touched.load(std::memory_order_acquire));
+
+    property->unregisterLabelReferences();
+    delete property;
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ElementUpdateRechecksUnregisteredSibling)
+{
+    std::atomic<bool> called {false};
+    std::unique_ptr<ElementUnregisteringProperty> assailant(new ElementUnregisteringProperty());
+    std::unique_ptr<MmapElementProperty> victim(new MmapElementProperty(&called));
+    assailant->setContainer(_ownerA);
+    victim->setContainer(_ownerB);
+    assailant->addVictim(victim.get());
+    registerElement(*assailant);
+    registerElement(*victim);
+
+    App::PropertyLinkBase::updateElementReferences(_child);
+
+    EXPECT_FALSE(called.load(std::memory_order_acquire));
+    assailant.reset();
+    victim.reset();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, AllElementUpdateRechecksErasedBucket)
+{
+    std::unique_ptr<ElementUnregisteringProperty> assailant(new ElementUnregisteringProperty());
+    std::unique_ptr<MmapElementProperty> tail(new MmapElementProperty());
+    assailant->setContainer(_ownerA);
+    tail->setContainer(_ownerB);
+    assailant->addVictim(tail.get());
+    assailant->addVictim(&_ownerA->LinkSub);
+    assailant->addVictim(&_ownerB->LinkSub);
+    assailant->unregisterSelf();
+    registerElement(*assailant);
+    registerElement(*tail);
+
+    const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
+    App::PropertyLinkBase::updateAllElementReferences(documents);
+
+    assailant.reset();
+    tail.reset();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ElementUpdateCatchesCallbackExceptions)
+{
+    ThrowingElementProperty baseFailure(true);
+    ThrowingElementProperty stdFailure(false);
+    baseFailure.setContainer(_ownerA);
+    stdFailure.setContainer(_ownerB);
+    registerElement(baseFailure);
+    registerElement(stdFailure);
+
+    App::PropertyLinkBase::updateElementReferences(_child);
+
+    baseFailure.unregisterElementReference();
+    stdFailure.unregisterElementReference();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, AllElementUpdateProcessesOwnerInNewDocument)
+{
+    ForeignDocument foreign("property_links_live_target");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* target = new PropertyLinksReferenceRegistry::PoisonedGeoFeature();
+    foreign.document->addObject(target, "LiveTarget");
+
+    std::atomic<bool> called {false};
+    auto* property = new ElementUpdateRecordingProperty(called);
+    property->setContainer(_ownerA);
+    std::string sub = "Face1";
+    App::PropertyLinkBase::ShadowSub shadow;
+    shadow.newName = "Face1";
+    property->_registerElementReference(target, sub, shadow);
+
+    const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
+    App::PropertyLinkBase::updateAllElementReferences(documents);
+    EXPECT_TRUE(called.load(std::memory_order_acquire));
+
+    property->unregisterElementReference();
+    delete property;
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, AllElementUpdateSkipsContainerlessRegistration)
+{
+    App::PropertyLinkSub detached;
+    std::string sub = "Face1";
+    App::PropertyLinkBase::ShadowSub shadow;
+    shadow.newName = "Face1";
+    detached._registerElementReference(_child, sub, shadow);
+
+    const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
+    App::PropertyLinkBase::updateAllElementReferences(documents);
+
+    detached.unregisterElementReference();
 }
 
 }  // namespace
