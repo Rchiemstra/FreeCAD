@@ -93,6 +93,7 @@
 #include "DocumentWouldBlock.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/DocumentP.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "Application.h"
 #include "AutoTransaction.h"
 #include "BackupPolicy.h"
@@ -7865,16 +7866,23 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // has already omitted it.
     std::unordered_set<DocumentObject*> scheduled;
     scheduled.reserve(ordered.size());
+    const std::unordered_set<DocumentObject*> documentObjects(
+        d->objectArray.begin(), d->objectArray.end());
     for (auto* object : ordered) {
-        if (!object || !object->isAttachedToDocument()
+        if (!documentObjects.contains(object)) {
+            continue;
+        }
+        if (!object->isAttachedToDocument()
             || object->getDocument() != this
             || (!forceFeatureExecution && !object->isTouched() && object->mustRecompute() == 0)) {
             continue;
         }
         scheduled.insert(object);
         for (auto* dependent : object->getInListRecursive()) {
-            if (dependent && dependent->isAttachedToDocument()
-                && dependent->getDocument() == this) {
+            if (!documentObjects.contains(dependent)) {
+                continue;
+            }
+            if (dependent->isAttachedToDocument() && dependent->getDocument() == this) {
                 scheduled.insert(dependent);
             }
         }
@@ -7882,7 +7890,10 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     std::vector<DocumentObject*> selected;
     selected.reserve(ordered.size());
     for (auto* object : ordered) {
-        if (object && object->isAttachedToDocument() && object->getDocument() == this
+        if (!documentObjects.contains(object)) {
+            continue;
+        }
+        if (object->isAttachedToDocument() && object->getDocument() == this
             && scheduled.contains(object)) {
             // A partial recompute must retain diagnostics for native error
             // objects outside its plan, so unrelated compatibility repairs
@@ -8742,6 +8753,11 @@ void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
         // Cache the pointer to the name string in the Object (for performance of
         // DocumentObject::getNameInDocument()).
         pcObject->pcNameInDocument = &(d->objectMap.find(ObjectName)->first);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            pcObject->_recomputeBacklinkTarget->attached = true;
+            pcObject->_recomputeBacklinkTarget->ownerDocument = this;
+        }
         registerLabel(pcObject->Label.getStrValue());
 
         if (pcObject->_Id == 0) {
@@ -8996,6 +9012,11 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
 
         // remove from map
         pcObject->setStatus(ObjectStatus::Remove, false);  // Unset the bit to be on the safe side
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            pcObject->_recomputeBacklinkTarget->attached = false;
+            pcObject->_recomputeBacklinkTarget->ownerDocument = nullptr;
+        }
         d->objectIdMap.erase(pcObject->_Id);
         d->objectNameManager.removeExactName(pos->first);
         unregisterLabel(pcObject->Label.getStrValue());

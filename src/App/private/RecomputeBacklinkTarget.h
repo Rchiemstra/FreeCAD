@@ -3,17 +3,38 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
+#include <vector>
 
+#include <App/DepEdge.h>
 #include <FCGlobal.h>
 
 namespace App
 {
+class Document;
 class DocumentObject;
 }
 
 namespace App::Internal
 {
+
+// An object owns its token for its whole lifetime. Backlinks only hold weak
+// references, so a reader can decide whether a dependent is still attached
+// without dereferencing a foreign DocumentObject.
+//
+// The adjacency vectors and their parallel token vectors are the only storage
+// for in-list adjacency. They are protected by recomputeBacklinkMutex().
+struct RecomputeBacklinkTarget
+{
+    bool attached {false};
+    Document* ownerDocument {nullptr};
+    DocumentObject* object {nullptr};
+    std::vector<DocumentObject*> inList;
+    std::vector<DepEdge> inListProp;
+    std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputeBacklinks;
+    std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputePropertyBacklinks;
+};
 
 // Protects the backlink vectors, their parallel tokens, and `attached`.
 // Never dereference a document or run observers while holding this mutex.

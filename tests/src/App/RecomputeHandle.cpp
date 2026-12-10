@@ -1209,7 +1209,7 @@ TEST_F(RecomputeHandleTest, AsyncBacklinksDoNotCallForeignAttachment)
         EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
 
         links.source->touch();
-        handle = _document->recomputeAsync({links.source});
+        handle = _document->recomputeAsync({links.probe, links.source});
         EXPECT_NE(handle, nullptr);
         EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
     });
@@ -1228,6 +1228,17 @@ TEST_F(RecomputeHandleTest, InListExReaderHoldsMutexAtFirstAdjacencyRead)
     ASSERT_NE(source, nullptr);
     ASSERT_NE(dependent, nullptr);
     source->_addBackLink(dependent);
+    EXPECT_TRUE(source->isInInList(dependent));
+    EXPECT_FALSE(source->isInInList(nullptr));
+
+    std::set<App::DocumentObject*> shallowSet;
+    std::vector<App::DocumentObject*> shallowList;
+    source->getInListEx(shallowSet, false, &shallowList);
+    EXPECT_NE(std::ranges::find(shallowList, dependent), shallowList.end());
+    const auto repeated = source->getInListEx(true);
+    std::set<App::DocumentObject*> repeatedSet(repeated.begin(), repeated.end());
+    source->getInListEx(repeatedSet, true, nullptr);
+    EXPECT_EQ(repeatedSet.size(), repeated.size());
 
     const auto observation = pauseDuringAdjacencyRead(
         [&] {
@@ -1251,6 +1262,13 @@ TEST_F(RecomputeHandleTest, InListExPropReaderHoldsMutexAtFirstAdjacencyRead)
     ASSERT_NE(dependent, nullptr);
     source->_addBackLinkProp("From", dependent, "To");
     const App::DepEdge edge(dependent, "From", source, "To");
+
+    std::set<App::DepEdge> shallow;
+    source->getInListExProp(shallow, false);
+    EXPECT_TRUE(shallow.contains(edge));
+    std::set<App::DepEdge> repeated {edge};
+    source->getInListExProp(repeated, true);
+    EXPECT_EQ(repeated.size(), 1U);
 
     const auto observation = pauseDuringAdjacencyRead(
         [&] {
@@ -1406,4 +1424,38 @@ TEST_F(RecomputeHandleTest, RecursivePlanRejectsForeignDependentRemovedAfterTrav
     EXPECT_TRUE(removal.removed);
     EXPECT_EQ(hits.load(), removal.hitsAfterRemoval);
     EXPECT_EQ(std::ranges::find(foreign->getObjects(), probe), foreign->getObjects().end());
+}
+
+TEST_F(RecomputeHandleTest, RecursiveTraversalSkipsDetachedAndExpiredBacklinks)
+{
+    auto* source = _document->addObject<App::DocumentObject>("DetachSource");
+    auto* first = _document->addObject<App::DocumentObject>("DetachFirst");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(first, nullptr);
+    const std::string firstName = first->getNameInDocument();
+    source->_addBackLink(first);
+    source->_addBackLinkProp("From", first, "To");
+    const App::DepEdge firstEdge(first, "From", source, "To");
+
+    // The transaction keeps the removed dependent alive but detached; the
+    // traversal must read that state from the token, not call into the object.
+    _document->openTransaction("retain a detached dependent");
+    _document->removeObject(firstName.c_str());
+    EXPECT_EQ(_document->getObject(firstName.c_str()), nullptr);
+    const auto detached = source->getInListRecursive();
+    EXPECT_EQ(std::ranges::find(detached, first), detached.end());
+    EXPECT_FALSE(source->getInListExProp(true).contains(firstEdge));
+    _document->abortTransaction();
+    ASSERT_EQ(_document->getObject(firstName.c_str()), first);
+
+    // A dependent destroyed outside a transaction expires its weak token. The
+    // stale raw in-list entry must be skipped without dereferencing it.
+    _document->removeObject(firstName.c_str());
+    EXPECT_EQ(_document->getObject(firstName.c_str()), nullptr);
+    const auto expired = source->getInListRecursive();
+    EXPECT_EQ(std::ranges::find(expired, first), expired.end());
+    EXPECT_FALSE(source->getInListExProp(true).contains(firstEdge));
+
+    source->_removeBackLink(first);
+    source->_removeBackLinkProp("From", first, "To");
 }

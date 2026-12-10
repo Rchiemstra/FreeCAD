@@ -2470,9 +2470,19 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     const bool forceExecution,
     const bool ownerThreadExecution)
 {
+    // Pointer identity against the owning array. containsObject() and
+    // getDocument() both dereference, and a foreign dependent collected by
+    // getInListRecursive() may already have been destroyed.
+    const auto& liveObjects = document.getObjects();
+    const std::unordered_set<const DocumentObject*> liveMembers(
+        liveObjects.begin(), liveObjects.end());
     std::map<std::string, DocumentObject*> byName;
     for (auto* object : features) {
-        if (!object || object->getDocument() != &document || !object->isAttachedToDocument()
+        if (!liveMembers.contains(object)) {
+            throw std::invalid_argument(
+                "generic recompute plan contains a detached or cross-document feature");
+        }
+        if (object->getDocument() != &document || !object->isAttachedToDocument()
             || !object->getNameInDocument()) {
             throw std::invalid_argument(
                 "generic recompute plan contains a detached or cross-document feature");
