@@ -1202,6 +1202,7 @@ void DocumentObject::onBeforeChange(const Property* prop)
         return;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(_pDoc);
     // Store current name in oldLabel, to be able to easily retrieve old name of document object later
     // when renaming expressions.
     if (prop == &Label)
@@ -1233,6 +1234,7 @@ DocumentObject::onProposedLabelChange(std::string& newLabel)
         return {};
     }
     App::Document* doc = getDocument();
+    Document::PropertyMutationFrameGuard frameGuard(doc);
     if (doc->isPerformingTransaction()
         || (doc->testStatus(App::Document::Restoring)
             && !doc->testStatus(App::Document::Importing))) {
@@ -1306,6 +1308,7 @@ void DocumentObject::onEarlyChange(const Property* prop)
     }
 
     if (_pDoc) {
+        Document::PropertyMutationFrameGuard frameGuard(_pDoc);
         _pDoc->emitCollaborationObjectEarlyChanged(*this, *prop);
     }
     else {
@@ -1316,6 +1319,7 @@ void DocumentObject::onEarlyChange(const Property* prop)
 /// get called by the container when a Property was changed
 void DocumentObject::onChanged(const Property* prop)
 {
+    Document::PropertyMutationFrameGuard frameGuard(_pDoc);
     if (prop == &Label && _pDoc && _pDoc->containsObject(this) && oldLabel != Label.getStrValue()) {
         _pDoc->unregisterLabel(oldLabel);
         _pDoc->registerLabel(Label.getStrValue());
@@ -2064,6 +2068,7 @@ bool DocumentObject::redirectSubName(std::ostringstream&, DocumentObject*, Docum
 
 void DocumentObject::onPropertyStatusChanged(const Property& prop, unsigned long oldStatus)
 {
+    Document::PropertyMutationFrameGuard frameGuard(getDocument());
     if (!Document::isAnyRestoring() && isAttachedToDocument() && getDocument()) {
         constexpr unsigned long serializedStatusMask =
             (1UL << Property::ReadOnly) | (1UL << Property::Hidden)

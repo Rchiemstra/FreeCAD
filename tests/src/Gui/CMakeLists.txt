@@ -68,6 +68,7 @@ add_executable(Gui_tests_run
         SoDatumLabel.cpp
         WindowLayout.cpp
         ViewProviderDoubleClick.cpp
+        ViewProviderPropertyMutationClose.cpp
         NativeGesturePinchTest.cpp
         NavigationAnimator.cpp
         SoTransformDragger.cpp

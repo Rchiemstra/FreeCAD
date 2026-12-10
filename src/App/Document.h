@@ -40,6 +40,7 @@
 #include "TransactionDefs.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -1182,6 +1183,35 @@ public:
     /// Check whether the document can be closed.
     bool isClosable() const;
 
+    /**
+     * Lock-free RAII guard pinning this document against lifecycle close while
+     * a property mutation or inline property notification frame is executing.
+     */
+    class AppExport PropertyMutationFrameGuard
+    {
+    public:
+        explicit PropertyMutationFrameGuard(Document* document) noexcept;
+        explicit PropertyMutationFrameGuard(Document& document) noexcept;
+        ~PropertyMutationFrameGuard() noexcept;
+
+        PropertyMutationFrameGuard(const PropertyMutationFrameGuard&) = delete;
+        PropertyMutationFrameGuard& operator=(const PropertyMutationFrameGuard&) = delete;
+        PropertyMutationFrameGuard(PropertyMutationFrameGuard&&) = delete;
+        PropertyMutationFrameGuard& operator=(PropertyMutationFrameGuard&&) = delete;
+        static void* operator new(std::size_t) = delete;
+        static void* operator new[](std::size_t) = delete;
+
+    private:
+        Document* _document {nullptr};
+        PropertyMutationFrameGuard* _previous {nullptr};
+        friend class Document;
+    };
+
+    /// True while any thread holds a PropertyMutationFrameGuard on this document.
+    [[nodiscard]] bool propertyMutationFrameActive() const noexcept;
+    /// True while the current thread holds a PropertyMutationFrameGuard on this document.
+    [[nodiscard]] bool propertyMutationFrameActiveOnCurrentThread() const noexcept;
+
     /// Set the document to autoCreated, this is off by default.
     void setAutoCreated(bool);
 
@@ -1710,6 +1740,11 @@ public:
             });
 
     PyObject* getPyObject() override;
+
+    Document* propertyMutationGuardDocument() const noexcept override
+    {
+        return const_cast<Document*>(this);
+    }
 
     std::string getFullName() const override;
 
