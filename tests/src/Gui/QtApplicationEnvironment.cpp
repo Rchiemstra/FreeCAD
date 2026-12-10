@@ -56,6 +56,11 @@ bool hooksInstalled(const App::Test::MainThreadSignalHooks& hooks)
 // is the same initialization their fixtures use.
 void ensureGuiApplication()
 {
+    // The direct coverage runner executes Gui_tests_run without a display or a
+    // platform, unlike the unit/e2e wrapper which selects xcb under Xvfb.
+    if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
     if (!QApplication::instance()) {
         static int argc = 1;
         static char executable[] = "Gui_tests_run";
