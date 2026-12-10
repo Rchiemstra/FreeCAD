@@ -2200,7 +2200,23 @@
       "category": "thread-waits",
       "subsystem": "Gui",
       "disposition": "investigate",
+      "evidence": "_admittedCv.wait(lock, [this] { return _admittedCallers == 0; });"
+    },
+    {
+      "path": "src/Gui/GuiPythonGate.cpp",
+      "occurrence": 1,
+      "category": "thread-waits",
+      "subsystem": "Gui",
+      "disposition": "investigate",
       "evidence": "_cv.wait(lock, [this] { return _busy || _shutdown; });"
+    },
+    {
+      "path": "src/Gui/GuiPythonGate.cpp",
+      "occurrence": 1,
+      "category": "thread-waits",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "_shutdownCv.wait(lock, [this] { return _shutdownComplete; });"
     },
     {
       "path": "src/Gui/MDIView.cpp",
