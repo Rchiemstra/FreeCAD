@@ -578,6 +578,11 @@ void reportDocumentSaveAdmitted(App::Document& document)
 
 bool submitDocumentClose(App::Document& document, const bool allowApplicationClose)
 {
+    // Consult exclusion before cancelling recovery or falling through to native
+    // close. Cancellation drops a queued write and its completion callback.
+    if (document.isCloseExcluded()) {
+        return false;
+    }
     if (App::DocumentWouldBlock::isGuiThread()) {
         AutoSaver::instance()->cancelRecoveryWrite(document);
     }
