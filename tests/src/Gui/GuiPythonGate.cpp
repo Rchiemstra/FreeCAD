@@ -738,6 +738,8 @@ namespace
 {
 std::mutex admittedMutex;
 std::condition_variable admittedCv;
+bool admittedProbeRequested = false;
+bool admittedProbeReady = false;
 bool admittedPaused = false;
 bool releaseAdmitted = false;
 bool shutdownWaitsAdmitted = false;
@@ -748,7 +750,25 @@ std::atomic<bool> admittedShutdownDoneBeforeRelease {false};
 void onBeforeEnsureProbe(Gui::detail::GilProbeTestPhase phase)
 {
     std::unique_lock lock(admittedMutex);
-    if (phase == Gui::detail::GilProbeTestPhase::BeforeEnsure) {
+    if (phase == Gui::detail::GilProbeTestPhase::Requested) {
+        admittedProbeRequested = true;
+        admittedCv.notify_all();
+        // Do not enter the production 2 ms wait until the helper has already
+        // published a successful result. This mirrors onLateAdmitProbe and
+        // keeps the test on the shutdown barrier rather than a scheduling
+        // race.
+        requireSignal(
+            admittedCv,
+            lock,
+            [] { return admittedProbeReady; },
+            "admitted probe result"
+        );
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::ProbeReady) {
+        admittedProbeReady = true;
+        admittedCv.notify_all();
+    }
+    else if (phase == Gui::detail::GilProbeTestPhase::BeforeEnsure) {
         admittedPaused = true;
         admittedCv.notify_all();
         // Longer than the driver's observation window so old code fails on
@@ -778,6 +798,8 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWaitsForAdmittedCallerBeforeEnsure)
             Gui::Application::initApplication();
             {
                 std::lock_guard lock(admittedMutex);
+                admittedProbeRequested = false;
+                admittedProbeReady = false;
                 admittedPaused = false;
                 releaseAdmitted = false;
                 shutdownWaitsAdmitted = false;
@@ -790,6 +812,18 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWaitsForAdmittedCallerBeforeEnsure)
             std::thread driver([] {
                 {
                     std::unique_lock lock(admittedMutex);
+                    requireSignal(
+                        admittedCv,
+                        lock,
+                        [] { return admittedProbeRequested; },
+                        "admitted probe request"
+                    );
+                    requireSignal(
+                        admittedCv,
+                        lock,
+                        [] { return admittedProbeReady; },
+                        "admitted probe result"
+                    );
                     requireSignal(
                         admittedCv,
                         lock,
@@ -833,6 +867,15 @@ TEST(GuiPythonGateShutdownDeathTest, ShutdownWaitsForAdmittedCallerBeforeEnsure)
             );
             EXPECT_EQ(outcome.result, Gui::GuiPythonGateAdmissionResult::Executed);
             driver.join();
+            bool sawProbeRequested = false;
+            bool sawProbeReady = false;
+            {
+                std::lock_guard lock(admittedMutex);
+                sawProbeRequested = admittedProbeRequested;
+                sawProbeReady = admittedProbeReady;
+            }
+            EXPECT_TRUE(sawProbeRequested);
+            EXPECT_TRUE(sawProbeReady);
             EXPECT_TRUE(admittedDriverSawWait.load(std::memory_order_acquire));
             EXPECT_FALSE(admittedShutdownDoneBeforeRelease.load(std::memory_order_acquire));
             EXPECT_TRUE(admittedShutdownDone.load(std::memory_order_acquire));
