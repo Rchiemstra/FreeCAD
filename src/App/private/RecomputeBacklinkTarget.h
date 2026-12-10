@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+#pragma once
+
+#include <atomic>
+#include <mutex>
+
+#include <FCGlobal.h>
+
+namespace App
+{
+class DocumentObject;
+}
+
+namespace App::Internal
+{
+
+// Protects the backlink vectors, their parallel tokens, and `attached`.
+// Never dereference a document or run observers while holding this mutex.
+AppExport std::mutex& recomputeBacklinkMutex() noexcept;
+
+// Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
+// first adjacency read, so a writer can observe that it is excluded.
+using InListExAdjacencyTestHook = void (*)(const DocumentObject&);
+using InListExPropAdjacencyTestHook = void (*)();
+using DocumentObjectPointerTestHook = void (*)(const DocumentObject*);
+
+AppExport std::atomic<InListExAdjacencyTestHook>& inListExAdjacencyTestHook() noexcept;
+AppExport std::atomic<InListExPropAdjacencyTestHook>& inListExPropAdjacencyTestHook() noexcept;
+AppExport std::atomic<DocumentObjectPointerTestHook>& documentObjectGetDocumentTestHook() noexcept;
+
+}  // namespace App::Internal

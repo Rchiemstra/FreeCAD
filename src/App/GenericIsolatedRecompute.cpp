@@ -2455,6 +2455,12 @@ std::map<std::string, std::size_t> stronglyConnectedComponents(
 
 }  // namespace
 
+std::atomic<void (*)()>& recursiveInListPlanTestHook() noexcept
+{
+    static std::atomic<void (*)()> hook {nullptr};
+    return hook;
+}
+
 DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     Document& document,
     const std::vector<DocumentObject*>& features,
@@ -2603,6 +2609,9 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     std::vector<DocumentObject*> selected {&feature};
     if (recursive) {
         auto dependents = feature.getInListRecursive();
+        if (const auto hook = recursiveInListPlanTestHook().load(std::memory_order_acquire)) {
+            hook();
+        }
         selected.insert(selected.end(), dependents.begin(), dependents.end());
     }
     return makeGenericIsolatedRecomputeRequest(

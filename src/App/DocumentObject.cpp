@@ -23,6 +23,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <atomic>
 #include <stack>
 #include <memory>
 #include <map>
@@ -42,6 +43,7 @@
 #include "Document.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "DocumentObject.h"
 #include "NativeRecomputeErrors.h"
 #include "DocumentObjectPy.h"
@@ -67,6 +69,32 @@ DocumentObjectExecReturn* DocumentObject::StdReturn = nullptr;
 //===========================================================================
 // DocumentObject
 //===========================================================================
+
+std::mutex& Internal::recomputeBacklinkMutex() noexcept
+{
+    static auto* mutex = new std::mutex;
+    return *mutex;
+}
+
+std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
+{
+    static std::atomic<Internal::InListExAdjacencyTestHook> hook {nullptr};
+    return hook;
+}
+
+std::atomic<Internal::InListExPropAdjacencyTestHook>&
+Internal::inListExPropAdjacencyTestHook() noexcept
+{
+    static std::atomic<Internal::InListExPropAdjacencyTestHook> hook {nullptr};
+    return hook;
+}
+
+std::atomic<Internal::DocumentObjectPointerTestHook>&
+Internal::documentObjectGetDocumentTestHook() noexcept
+{
+    static std::atomic<Internal::DocumentObjectPointerTestHook> hook {nullptr};
+    return hook;
+}
 
 DocumentObject::DocumentObject()
     : ExpressionEngine()
@@ -675,6 +703,9 @@ void DocumentObject::getInListEx(std::set<App::DocumentObject*>& inSet,
                                  bool recursive,
                                  std::vector<App::DocumentObject*>* inList) const
 {
+    if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook(*this);
+    }
     if (!recursive) {
         inSet.insert(_inList.begin(), _inList.end());
         if (inList) {
@@ -706,6 +737,10 @@ void DocumentObject::getInListExProp(
     std::set<DepEdge>& inSet,
     bool recursive) const
 {
+    if (const auto hook =
+            Internal::inListExPropAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook();
+    }
     if (!recursive) {
         inSet.insert(_inListProp.begin(), _inListProp.end());
         return;
@@ -911,6 +946,11 @@ void DocumentObject::onLostLinkToObject(DocumentObject*)
 
 App::Document* DocumentObject::getDocument() const
 {
+    // Lets a test prove planning did not dereference a removed dependent.
+    if (const auto hook =
+            Internal::documentObjectGetDocumentTestHook().load(std::memory_order_acquire)) {
+        hook(this);
+    }
     return _pDoc;
 }
 
