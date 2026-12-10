@@ -41,6 +41,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <future>
 #include <limits>
@@ -1401,6 +1403,98 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerIngressCloseCancelsPendingWrite)
     document = nullptr; guiDocument = nullptr; object = nullptr;
     QCoreApplication::processEvents();
     EXPECT_FALSE(called);
+}
+
+TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
+{
+    using namespace std::chrono_literals;
+    auto& owner = Gui::AutoSaver::instance()->recoveryWrites();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    std::vector<App::Document*> blockers;
+    std::vector<std::future<void>> tasks;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    bool releasedOnce = false;
+    const auto releaseBlockers = [&] {
+        if (!releasedOnce) {
+            release.set_value();
+            releasedOnce = true;
+        }
+    };
+    const auto cleanup = qScopeGuard([&] {
+        // A failed assertion destroys the fixture completion's captures before
+        // this guard runs. Cancel that write before releasing blockers or pumping.
+        if (auto* target = App::GetApplication().getDocument(documentName.c_str())) {
+            owner.cancelDocument(*target);
+        }
+        for (auto* doc : blockers) {
+            owner.cancelDocument(*doc);
+        }
+        releaseBlockers();
+        for (auto& task : tasks) {
+            if (task.valid() && task.wait_for(5s) != std::future_status::ready) {
+                std::fputs(
+                    "guarded close test owner task did not drain during cleanup\n",
+                    stderr);
+                std::abort();
+            }
+        }
+        for (auto* doc : blockers) {
+            auto lane = doc->executionLane()->shared_from_this();
+            EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
+            App::GetApplication().closeDocument(doc->getName());
+        }
+    });
+    for (int i = 0; i < 2; ++i) {
+        const auto name = App::GetApplication().getUniqueDocumentName("recoveryCloseCap");
+        auto* doc = App::GetApplication().newDocument(name.c_str(), "cap blocker", flags);
+        blockers.push_back(doc);
+        doc->addObject("App::FeatureTest", "Target");
+        Gui::Test::recomputeWithoutBlockingGui(*doc);
+    }
+    for (auto* doc : blockers) {
+        // The task owns the promise. A timed-out readiness check returns before
+        // this guard waits, and a stack promise would already be gone.
+        auto entered = std::make_shared<std::promise<void>>();
+        auto ready = entered->get_future();
+        tasks.push_back(doc->executionLane()->postToOwner([entered, released] {
+            entered->set_value();
+            released.wait();
+        }));
+        ASSERT_EQ(ready.wait_for(5s), std::future_status::ready);
+        ASSERT_TRUE(owner.schedule(*doc, {}, [](bool, std::exception_ptr) {}));
+    }
+    // Both dispatch slots are occupied, so this write is queued with no lane task.
+    bool called = false;
+    bool written = false;
+    ASSERT_TRUE(owner.schedule(*document, {}, [&](bool result, std::exception_ptr) {
+        written = result;
+        called = true;
+    }));
+    ASSERT_FALSE(called);
+    ASSERT_TRUE(document->isClosable());
+    {
+        App::Document::CloseExclusionScope guard(*document);
+        ASSERT_TRUE(document->isCloseExcluded());
+        EXPECT_FALSE(Gui::submitDocumentClose(*document, /*allowApplicationClose=*/false));
+        EXPECT_EQ(App::GetApplication().getDocument(documentName.c_str()), document);
+        EXPECT_FALSE(called);
+        releaseBlockers();
+        ASSERT_TRUE(processEventsUntil([&] { return called; }));
+        EXPECT_TRUE(written);
+        EXPECT_EQ(App::GetApplication().getDocument(documentName.c_str()), document);
+        EXPECT_TRUE(document->isCloseExcluded());
+    }
+    ASSERT_FALSE(document->isCloseExcluded());
+    ASSERT_TRUE(document->executionLane()->isIdle());
+    ASSERT_TRUE(Gui::submitDocumentClose(*document, /*allowApplicationClose=*/false));
+    ASSERT_TRUE(processEventsUntil([&] {
+        return !App::GetApplication().getDocument(documentName.c_str());
+    }));
+    document = nullptr;
+    guiDocument = nullptr;
+    object = nullptr;
 }
 
 TEST_F(AutoSaverRecoveryTest, CleanupCancelsUnpolledCompletionBeforeLocalsExpire)
