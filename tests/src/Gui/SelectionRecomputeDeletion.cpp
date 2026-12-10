@@ -11,6 +11,7 @@
 #include <App/DocumentObjectGroup.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>

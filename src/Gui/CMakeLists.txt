@@ -1369,6 +1369,7 @@ SET(FreeCADGui_SRCS
     PersonalViewContext.h
     SharedPresentationCoordinator.h
     Document.h
+    DocumentSetSnapshot.h
     DocumentPresentationState.h
     DocumentPresentationCache.h
     DocumentPresentationCapture.h

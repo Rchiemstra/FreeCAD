@@ -14,7 +14,37 @@ struct MainThreadSignalHooks
     MainThreadSignalConfig::ServiceFn service;
 };
 
+[[nodiscard]] AppExport MainThreadSignalHooks currentMainThreadSignalHooks() noexcept;
+
 // Install before test senders start; restore only after they have stopped.
 [[nodiscard]] AppExport MainThreadSignalHooks
 exchangeMainThreadSignalHooks(MainThreadSignalHooks hooks) noexcept;
+
+class ScopedMainThreadSignalHooks
+{
+public:
+    ScopedMainThreadSignalHooks() noexcept
+        : previous(currentMainThreadSignalHooks())
+    {}
+
+    ~ScopedMainThreadSignalHooks()
+    {
+        restore();
+    }
+
+    ScopedMainThreadSignalHooks(const ScopedMainThreadSignalHooks&) = delete;
+    ScopedMainThreadSignalHooks& operator=(const ScopedMainThreadSignalHooks&) = delete;
+
+    void restore() noexcept
+    {
+        if (active) {
+            (void)exchangeMainThreadSignalHooks(previous);
+            active = false;
+        }
+    }
+
+private:
+    MainThreadSignalHooks previous;
+    bool active {true};
+};
 }  // namespace App::Test

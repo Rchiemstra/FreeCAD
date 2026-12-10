@@ -6493,6 +6493,11 @@ std::string Document::makeUniqueLabel(std::string_view modelLabel)
     return d->objectLabelManager.makeUniqueName(modelLabel, 3);
 }
 
+std::array<std::uint64_t, 6> Document::getPersistentFileChangeTokens() const
+{
+    return allFileChangeTokens(d->fileChangeTokens);
+}
+
 DocumentFileChanges Document::getPendingFileChanges() const
 {
     DocumentFileChanges changes;

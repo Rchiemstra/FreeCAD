@@ -40,6 +40,7 @@ add_executable(Gui_tests_run
         DocumentExecutionWaitTestHelpers.cpp
         DeferredDocumentObserverDelivery.cpp
         GuiPythonGate.cpp
+        MainThreadSignalHookIsolation.cpp
         DocumentObserverPython.cpp
         UpdateGuiThread.cpp
         ColorScaleOverlayTest.cpp
@@ -60,6 +61,7 @@ add_executable(Gui_tests_run
         StyleParameters/ColorShadingTest.cpp
         InputHintTest.cpp
         MainWindow.cpp
+        CloseAllDocuments.cpp
         TreeDocumentRename.cpp
         NotificationAreaReentrancy.cpp
         NotificationClipboardTest.cpp
@@ -107,6 +109,7 @@ if(TARGET PartDesignGui)
 endif()
 
 target_compile_definitions(Gui_tests_run PRIVATE TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_definitions(Gui_tests_run PRIVATE FREECAD_DOCUMENTFILEWRITER_TEST_API)
 
 # Collaboration integration tests use the production isolated-recompute
 # backend, which resolves only a trusted sibling FreeCADCmd executable.

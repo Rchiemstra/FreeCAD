@@ -7,6 +7,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>

@@ -14,6 +14,7 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <App/RecomputeHandle.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
@@ -52,6 +53,85 @@ public:
 
 namespace
 {
+
+// Own a fallback only when invocation hooks are absent. Preserve partial
+// configurations too, including the application-owned service hook.
+class ScopedObserverTestHooks
+{
+public:
+    ScopedObserverTestHooks()
+    {
+        if (!App::MainThreadSignalConfig::hasHooks()) {
+            _previous.emplace();
+            App::MainThreadSignalConfig::setHooks(&isMainThread, &invoke);
+        }
+    }
+
+    ScopedObserverTestHooks(const ScopedObserverTestHooks&) = delete;
+    ScopedObserverTestHooks& operator=(const ScopedObserverTestHooks&) = delete;
+
+private:
+    static bool isMainThread()
+    {
+        return QThread::currentThread() == qApp->thread();
+    }
+
+    static void invoke(std::function<void()>&& fn, bool blocking)
+    {
+        if (isMainThread()) {
+            fn();
+            return;
+        }
+
+        // Match the production dispatcher: queued Qt delivery, a promise for
+        // completion/exception propagation, and no GIL held while waiting.
+        auto completion = blocking ? std::make_shared<std::promise<void>>() : nullptr;
+        std::future<void> result;
+        if (completion) {
+            result = completion->get_future();
+        }
+        const bool queued = QMetaObject::invokeMethod(
+            qApp,
+            [fn = std::move(fn), completion]() mutable {
+                try {
+                    if (completion) {
+                        App::MainThreadSignalConfig::BlockingInvokeScope scope;
+                        fn();
+                        completion->set_value();
+                    }
+                    else {
+                        fn();
+                    }
+                }
+                catch (...) {
+                    if (completion) {
+                        completion->set_exception(std::current_exception());
+                    }
+                    else {
+                        ADD_FAILURE() << "Asynchronous observer fixture dispatch threw";
+                    }
+                }
+            },
+            Qt::QueuedConnection
+        );
+        if (!queued) {
+            // Qt has not retained fn, so failing admission cannot leave queued
+            // references to the sender's stack behind.
+            throw std::runtime_error("Cannot queue observer fixture dispatch");
+        }
+        if (blocking) {
+            std::optional<Base::PyGILStateRelease> unlocked;
+            if (Py_IsInitialized() && PyGILState_Check()) {
+                unlocked.emplace();
+            }
+            // MainThreadSignal captures self, reference arguments and a stack
+            // result. Never return on a timeout with those captures still queued.
+            result.get();
+        }
+    }
+
+    std::optional<App::Test::ScopedMainThreadSignalHooks> _previous;
+};
 
 // Run for every fixture setup, before any document or Python observers exist.
 // The fixture uses the hooks of Gui::Application; a test before it must not have
@@ -417,6 +497,26 @@ protected:
 };
 
 }  // namespace
+
+TEST(MainThreadSignalHookIsolationTest, ObserverFallbackRestoresPartialHooks)
+{
+    App::Test::ScopedMainThreadSignalHooks restore;
+    const App::Test::MainThreadSignalHooks partial {
+        +[] { return false; },
+        nullptr,
+        +[](std::chrono::milliseconds) {}
+    };
+    (void)App::Test::exchangeMainThreadSignalHooks(partial);
+    {
+        ScopedObserverTestHooks fallback;
+        EXPECT_TRUE(App::MainThreadSignalConfig::hasHooks());
+        EXPECT_EQ(App::Test::currentMainThreadSignalHooks().service, partial.service);
+    }
+    const auto restored = App::Test::currentMainThreadSignalHooks();
+    EXPECT_EQ(restored.isMainThread, partial.isMainThread);
+    EXPECT_EQ(restored.invoke, partial.invoke);
+    EXPECT_EQ(restored.service, partial.service);
+}
 
 TEST_F(GuiDocumentObserverPythonTest, PythonRecomputeWaitDoesNotReenterQtTimers)
 {
