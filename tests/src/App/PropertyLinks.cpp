@@ -637,6 +637,33 @@ TEST_F(PropertyLinksReferenceRegistryTest, ForeignElementTargetIsNotReadOutsideN
     delete property;
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, UpdateAllWithOwnerNewSkipsClosedForeignTarget)
+{
+    ForeignDocument foreign("link_closed_target");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* target = new PropertyLinksReferenceRegistry::PoisonedGeoFeature();
+    foreign.document->addObject(target, "ClosedTarget");
+
+    std::atomic<bool> called {false};
+    ElementUpdateRecordingProperty property(called);
+    property.setContainer(_ownerA);
+    std::string sub = "Face1";
+    App::PropertyLinkBase::ShadowSub shadow;
+    shadow.newName = "Face1";
+    property._registerElementReference(target, sub, shadow);
+
+    App::GetApplication().closeDocument(foreign.name.c_str());
+    foreign.document = nullptr;
+
+    // The owner is in the new-document set, but the target document is closed.
+    // The expired target gate must skip the entry without dereferencing it.
+    const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
+    App::PropertyLinkBase::updateAllElementReferences(documents);
+
+    EXPECT_FALSE(called.load(std::memory_order_acquire));
+    property.unregisterElementReference();
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, LabelUpdateSkipsForeignNonExternalSameLabel)
 {
     ForeignDocument foreign("property_links_foreign_label");
@@ -658,7 +685,43 @@ TEST_F(PropertyLinksReferenceRegistryTest, LabelUpdateSkipsForeignNonExternalSam
     delete property;
 }
 
-TEST_F(PropertyLinksReferenceRegistryTest, DestructionBlocksBeforeDerivedMembersAreTornDown)
+TEST_F(PropertyLinksReferenceRegistryTest, ActivePropertyDestructionWaitsForItsCallback)
+{
+    auto state = std::make_shared<SharedLabelState>();
+    auto blockerState = std::make_shared<BlockingLabelState>();
+    std::unique_ptr<SharedLabelProperty> property(
+        new SharedLabelProperty(state, LabelRole::Blocker));
+    property->setRole(LabelRole::Blocker);
+    property->setBlockerState(blockerState);
+    auto* target = property.release();
+    target->setContainer(_ownerC);
+    target->registerLabelReferences({_ownerC->Label.getStrValue()});
+
+    auto entered = blockerState->entered.get_future();
+    std::promise<void> deletionFinished;
+    auto deletion = deletionFinished.get_future();
+
+    std::thread updater([&] { App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed"); });
+    entered.wait();
+
+    std::thread destroyer([&] {
+        PyGILState_STATE gilState = PyGILState_Ensure();
+        delete target;
+        PyGILState_Release(gilState);
+        deletionFinished.set_value();
+    });
+
+    // The destructor must wait for the active callback, and it must release
+    // the GIL while waiting so the callback can complete.
+    EXPECT_EQ(deletion.wait_for(std::chrono::seconds(2)), std::future_status::timeout);
+
+    blockerState->release.set_value();
+    updater.join();
+    EXPECT_EQ(deletion.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    destroyer.join();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, SiblingDestructionDuringUpdateIsNonBlockingAndSafe)
 {
     auto state = std::make_shared<SharedLabelState>();
     auto blockerState = std::make_shared<BlockingLabelState>();
@@ -996,18 +1059,25 @@ class _LinkLockOrderObserver:
         std::abort();
     }
 
-    std::promise<void> renameFinished;
-    std::atomic<bool> renameThrew {false};
+    std::promise<void> mutationFinished;
+    std::atomic<bool> mutationFailed {false};
     std::thread mutator([&] {
         PyGILState_STATE state = PyGILState_Ensure();
         try {
             _owner->Label.setValue("Renamed");
+            auto* extra = _owner->addDynamicProperty("App::PropertyLinkSub", "ExtraLink");
+            if (!extra) {
+                mutationFailed.store(true, std::memory_order_release);
+            }
+            else if (!_owner->removeDynamicProperty("ExtraLink")) {
+                mutationFailed.store(true, std::memory_order_release);
+            }
         }
         catch (const Base::Exception&) {
-            renameThrew.store(true, std::memory_order_release);
+            mutationFailed.store(true, std::memory_order_release);
         }
         PyGILState_Release(state);
-        renameFinished.set_value();
+        mutationFinished.set_value();
     });
 
     // A watchdog makes a lock-order hang an explicit failure instead of a
@@ -1025,7 +1095,7 @@ class _LinkLockOrderObserver:
         }
     });
 
-    const auto renameStatus = renameFinished.get_future().wait_for(std::chrono::seconds(10));
+    const auto mutationStatus = mutationFinished.get_future().wait_for(std::chrono::seconds(10));
     {
         std::lock_guard lock(watchdogMutex);
         mutatorFinished = true;
@@ -1034,12 +1104,12 @@ class _LinkLockOrderObserver:
     mutator.join();
     watchdog.join();
 
-    ASSERT_EQ(renameStatus, std::future_status::ready)
-        << "renaming the owner while a Python observer is in flight hung";
+    ASSERT_EQ(mutationStatus, std::future_status::ready)
+        << "renaming/adding/removing a link property while a Python observer is in flight hung";
     setPythonEvent(release.ptr());
     updater.join();
 
-    EXPECT_FALSE(renameThrew.load(std::memory_order_acquire));
+    EXPECT_FALSE(mutationFailed.load(std::memory_order_acquire));
     EXPECT_GT(pythonIntAttribute(observer.ptr(), "calls"), 0);
 
     {

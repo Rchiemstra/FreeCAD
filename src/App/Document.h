@@ -1729,7 +1729,6 @@ public:
     std::string makeUniqueLabel(std::string_view modelLabel);
 
     friend class Application;
-    friend class PropertyLinkBase;
     friend AppExport bool writeRecoverySnapshotToTransientDir(
         const Document& document,
         const RecoverySnapshotSaveOptions& options);

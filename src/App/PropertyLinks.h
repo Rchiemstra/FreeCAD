@@ -403,11 +403,6 @@ public:
     /// later registration or removal, after this call returns.
     static std::unordered_set<PropertyLinkBase*> getElementReferences(DocumentObject*);
 
-    /// Begin/end a collaboration stable-read capture for an owning document
-    /// while reference callbacks run without the registry mutex.
-    static void beginStableReadCapture(App::Document& document);
-    static void finishStableReadCapture(App::Document& document) noexcept;
-
     /**
      * @brief Update individual element references.
      *

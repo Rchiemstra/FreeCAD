@@ -23,9 +23,11 @@
  ***************************************************************************/
 
 #include <algorithm>
+#include <condition_variable>
 #include <iterator>
 #include <mutex>
 #include <set>
+#include <thread>
 
 #include <QDir>
 #include <QFileInfo>
@@ -33,6 +35,7 @@
 
 #include <Base/Console.h>
 #include <Base/Exception.h>
+#include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Base/Writer.h>
 #include <Base/Tools.h>
@@ -44,6 +47,7 @@
 #include "MutationClassification.h"
 #include "Application.h"
 #include "Document.h"
+#include "DocumentCollaborationService.h"
 #include "DocumentObject.h"
 #include "DocumentObjectPy.h"
 #include "DocumentObserver.h"
@@ -60,6 +64,27 @@ using namespace Base;
 using namespace std;
 namespace sp = std::placeholders;
 
+namespace App
+{
+
+std::weak_ptr<Internal::CollaborationServiceLifetimeGate>
+propertyLinkLifetimeGate(const DocumentCollaborationService& service)
+{
+    return service.lifetimeGate();
+}
+
+std::shared_ptr<void>
+propertyLinkPinLifetimeGate(const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
+{
+    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(gate);
+    if (!*pin) {
+        return {};
+    }
+    return pin;
+}
+
+}  // namespace App
+
 //**************************************************************************
 //**************************************************************************
 // PropertyLinkBase
@@ -73,33 +98,31 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyLinkBase, App::Property)
 // thread.
 //
 // The update helpers never call a property or observer callback while holding
-// this mutex. Under the mutex they collect the affected registrations and take
-// a collaboration stable-read capture on every owning/target document, then
-// release it. The capture rejects structural mutations on those documents, so
-// the properties and targets stay alive while the callbacks run, and a Python
-// observer may take the GIL without waiting on a mutex held by a GIL-holding
-// mutator. Before each callback the live bucket is re-checked; a property that
-// was unregistered or whose registration moved out of scope is skipped.
+// this mutex. Under the mutex they collect the affected registrations, lock the
+// stored document lifetime gates and the per-property callback gate, then
+// release it. A LifecyclePin for the owning/target documents keeps them alive
+// while the callback runs; the callback gate keeps the property alive and lets
+// an unregister wait for an in-flight callback on another thread. A
+// GIL-holding destructor releases the GIL while it waits, so a Python observer
+// waiting for the GIL cannot deadlock against it.
 //
 // Every concrete link property in this file unregisters both indexes at the
 // start of its destructor, before destroying any derived member that
 // CopyOnLabelChange()/updateElementReference() may touch. A subclass must do
-// the same before it tears down state used by those callbacks. A registration
-// still present in a live bucket therefore identifies a property whose storage
-// has not been torn down; structural removal on a captured document is the
-// path that could otherwise race with an in-flight callback.
+// the same before it tears down state used by those callbacks.
 //
 // The document pointers stored in the registrations are opaque identity
 // tokens. They are compared against the documents passed to
-// updateAllElementReferences() and are never dereferenced for filtering, so a
-// foreign document lane may destroy the target object without this registry
-// reading the freed key.
+// updateAllElementReferences() and are never dereferenced. Their lifetime is
+// tracked separately with the weak lifetime gates captured at registration,
+// so a foreign document that has been closed is skipped instead of read.
 // getElementReferences() is the explicit snapshot API: the returned set is
 // independent of later index mutation, but its addresses are only identities.
 // clang-format off
 struct LabelReferenceRegistration
 {
     const App::Document* ownerDoc = nullptr;
+    std::weak_ptr<Internal::CollaborationServiceLifetimeGate> ownerGate;
     bool mayLinkExternally = false;
 };
 
@@ -107,62 +130,146 @@ struct ElementReferenceRegistration
 {
     const App::Document* targetDoc = nullptr;
     const App::Document* ownerDoc = nullptr;
+    std::weak_ptr<Internal::CollaborationServiceLifetimeGate> targetGate;
+    std::weak_ptr<Internal::CollaborationServiceLifetimeGate> ownerGate;
+};
+
+struct CallbackGate
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::thread::id> activeThreads;
 };
 
 static std::recursive_mutex linkReferenceMutex;
 static std::unordered_map<std::string, std::map<PropertyLinkBase*, LabelReferenceRegistration>> _LabelMap;
 static std::unordered_map<App::DocumentObject*, std::map<PropertyLinkBase*, ElementReferenceRegistration>> _ElementRefMap;
+static std::unordered_map<PropertyLinkBase*, std::shared_ptr<CallbackGate>> _CallbackGates;
 // clang-format on
 
 namespace
 {
 
-/// Keeps the documents that own the affected properties and targets in a
-/// stable-read capture while the callbacks run without the registry mutex.
-/// A structural mutation on a captured document is rejected with
-/// DocumentWouldBlock instead of destroying a property under the callback.
-class StableReferenceCaptures
+std::weak_ptr<Internal::CollaborationServiceLifetimeGate>
+documentLifetimeGate(const App::Document* document)
+{
+    if (!document) {
+        return {};
+    }
+    return App::propertyLinkLifetimeGate(
+        const_cast<App::Document*>(document)->collaborationService()
+    );
+}
+
+std::shared_ptr<CallbackGate> callbackGateLocked(PropertyLinkBase* property)
+{
+    auto& gate = _CallbackGates[property];
+    if (!gate) {
+        gate = std::make_shared<CallbackGate>();
+    }
+    return gate;
+}
+
+std::shared_ptr<CallbackGate> findCallbackGateLocked(PropertyLinkBase* property)
+{
+    auto it = _CallbackGates.find(property);
+    return it == _CallbackGates.end() ? std::shared_ptr<CallbackGate> {} : it->second;
+}
+
+std::shared_ptr<CallbackGate> eraseCallbackGateLocked(PropertyLinkBase* property)
+{
+    auto it = _CallbackGates.find(property);
+    if (it == _CallbackGates.end()) {
+        return {};
+    }
+    auto gate = it->second;
+    _CallbackGates.erase(it);
+    return gate;
+}
+
+bool hasOtherCallbackThread(const CallbackGate& gate, std::thread::id self)
+{
+    return std::any_of(
+        gate.activeThreads.begin(),
+        gate.activeThreads.end(),
+        [self](std::thread::id id) { return id != self; }
+    );
+}
+
+void waitForOtherCallbacks(const std::shared_ptr<CallbackGate>& gate)
+{
+    if (!gate) {
+        return;
+    }
+    const auto self = std::this_thread::get_id();
+    std::unique_lock lock(gate->mutex);
+    if (!hasOtherCallbackThread(*gate, self)) {
+        return;
+    }
+    std::unique_ptr<Base::PyGILStateRelease> release;
+    if (Py_IsInitialized() && PyGILState_Check()) {
+        release = std::make_unique<Base::PyGILStateRelease>();
+    }
+    gate->changed.wait(lock, [&] { return !hasOtherCallbackThread(*gate, self); });
+}
+
+class ActiveCallback
 {
 public:
-    ~StableReferenceCaptures()
+    explicit ActiveCallback(std::shared_ptr<CallbackGate> gate)
+        : _gate(std::move(gate))
+        , _thread(std::this_thread::get_id())
     {
-        for (auto* document : _documents) {
-            PropertyLinkBase::finishStableReadCapture(*document);
-        }
+        std::lock_guard lock(_gate->mutex);
+        _gate->activeThreads.push_back(_thread);
     }
-
-    StableReferenceCaptures(const StableReferenceCaptures&) = delete;
-    StableReferenceCaptures& operator=(const StableReferenceCaptures&) = delete;
-    StableReferenceCaptures() = default;
-
-    void add(const App::Document* document)
+    ~ActiveCallback()
     {
-        if (!document) {
-            return;
+        {
+            std::lock_guard lock(_gate->mutex);
+            auto position = std::find(_gate->activeThreads.begin(), _gate->activeThreads.end(), _thread);
+            if (position != _gate->activeThreads.end()) {
+                _gate->activeThreads.erase(position);
+            }
         }
-        auto* mutableDocument = const_cast<App::Document*>(document);
-        if (std::find(_documents.begin(), _documents.end(), mutableDocument) != _documents.end()) {
-            return;
-        }
-        PropertyLinkBase::beginStableReadCapture(*mutableDocument);
-        _documents.push_back(mutableDocument);
+        _gate->changed.notify_all();
     }
+    ActiveCallback(const ActiveCallback&) = delete;
+    ActiveCallback& operator=(const ActiveCallback&) = delete;
 
 private:
-    std::vector<App::Document*> _documents;
+    std::shared_ptr<CallbackGate> _gate;
+    std::thread::id _thread;
 };
 
+using LifetimeGate = App::Internal::CollaborationServiceLifetimeGate;
+
+bool isNullGate(const std::weak_ptr<LifetimeGate>& gate)
+{
+    std::weak_ptr<LifetimeGate> empty;
+    return !gate.owner_before(empty) && !empty.owner_before(gate);
+}
+
+std::shared_ptr<void>
+pinLifetimeGate(const std::weak_ptr<LifetimeGate>& weak, bool& skip)
+{
+    if (isNullGate(weak)) {
+        return {};
+    }
+    auto gate = weak.lock();
+    if (!gate) {
+        skip = true;
+        return {};
+    }
+    auto pin = App::propertyLinkPinLifetimeGate(gate);
+    if (!pin) {
+        skip = true;
+        return {};
+    }
+    return pin;
+}
+
 }  // namespace
-
-void PropertyLinkBase::beginStableReadCapture(App::Document& document)
-{
-    document.beginCollaborationStableReadCapture();
-}
-
-void PropertyLinkBase::finishStableReadCapture(App::Document& document) noexcept
-{
-    document.finishCollaborationStableReadCapture();
-}
 
 PropertyLinkBase::PropertyLinkBase() = default;
 
@@ -231,17 +338,27 @@ bool PropertyLinkBase::isSame(const Property& other) const
 
 void PropertyLinkBase::unregisterElementReference()
 {
-    std::lock_guard lock(linkReferenceMutex);
-    for (auto obj : _ElementRefs) {
-        auto it = _ElementRefMap.find(obj);
-        if (it != _ElementRefMap.end()) {
-            it->second.erase(this);
-            if (it->second.empty()) {
-                _ElementRefMap.erase(it);
+    std::shared_ptr<CallbackGate> gate;
+    {
+        std::lock_guard lock(linkReferenceMutex);
+        for (auto obj : _ElementRefs) {
+            auto it = _ElementRefMap.find(obj);
+            if (it != _ElementRefMap.end()) {
+                it->second.erase(this);
+                if (it->second.empty()) {
+                    _ElementRefMap.erase(it);
+                }
             }
         }
+        _ElementRefs.clear();
+        if (_LabelRefs.empty() && _ElementRefs.empty()) {
+            gate = eraseCallbackGateLocked(this);
+        }
+        else {
+            gate = findCallbackGateLocked(this);
+        }
     }
-    _ElementRefs.clear();
+    waitForOtherCallbacks(gate);
 }
 
 void PropertyLinkBase::unregisterLabelReferencesLocked()
@@ -260,8 +377,18 @@ void PropertyLinkBase::unregisterLabelReferencesLocked()
 
 void PropertyLinkBase::unregisterLabelReferences()
 {
-    std::lock_guard lock(linkReferenceMutex);
-    unregisterLabelReferencesLocked();
+    std::shared_ptr<CallbackGate> gate;
+    {
+        std::lock_guard lock(linkReferenceMutex);
+        unregisterLabelReferencesLocked();
+        if (_LabelRefs.empty() && _ElementRefs.empty()) {
+            gate = eraseCallbackGateLocked(this);
+        }
+        else {
+            gate = findCallbackGateLocked(this);
+        }
+    }
+    waitForOtherCallbacks(gate);
 }
 
 void PropertyLinkBase::getLabelReferences(std::vector<std::string>& subs, const char* subname)
@@ -279,22 +406,28 @@ void PropertyLinkBase::getLabelReferences(std::vector<std::string>& subs, const 
 
 void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels, bool reset)
 {
+    auto* ownerDoc = documentFromPropertyContainer(getContainer());
+    const auto ownerGate = documentLifetimeGate(ownerDoc);
+    const bool mayLinkExternally = testFlag(LinkAllowExternal)
+        || isDerivedFrom<PropertyXLinkContainer>();
     std::lock_guard lock(linkReferenceMutex);
     if (reset) {
         unregisterLabelReferencesLocked();
     }
-    const auto* ownerDoc = documentFromPropertyContainer(getContainer());
-    const bool mayLinkExternally = testFlag(LinkAllowExternal)
-        || isDerivedFrom<PropertyXLinkContainer>();
+    callbackGateLocked(this);
     for (auto& label : labels) {
         auto res = _LabelRefs.insert(std::move(label));
         auto& bucket = _LabelMap[*res.first];
         auto entry = bucket.find(this);
         if (entry == bucket.end()) {
-            bucket.emplace(this, LabelReferenceRegistration {ownerDoc, mayLinkExternally});
+            bucket.emplace(
+                this,
+                LabelReferenceRegistration {ownerDoc, ownerGate, mayLinkExternally}
+            );
         }
         else {
             entry->second.ownerDoc = ownerDoc;
+            entry->second.ownerGate = ownerGate;
             entry->second.mayLinkExternally = mayLinkExternally;
         }
     }
@@ -345,8 +478,12 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
     }
     const std::string label = obj->Label.getStrValue();
     const auto* sourceDoc = obj->getDocument();
-    std::vector<std::pair<PropertyLinkBase*, LabelReferenceRegistration>> candidates;
-    StableReferenceCaptures captures;
+    struct Candidate
+    {
+        PropertyLinkBase* prop;
+        LabelReferenceRegistration registration;
+    };
+    std::vector<Candidate> candidates;
     {
         std::lock_guard lock(linkReferenceMutex);
         auto it = _LabelMap.find(label);
@@ -360,25 +497,28 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
             if (!registration.mayLinkExternally && registration.ownerDoc != sourceDoc) {
                 continue;
             }
-            candidates.emplace_back(prop, registration);
-            captures.add(registration.ownerDoc);
+            candidates.push_back({prop, registration});
         }
     }
     std::string ref("$");
     ref += obj->Label.getValue();
     ref += '.';
-    for (const auto& [prop, registration] : candidates) {
-        (void)registration;
+    for (const auto& candidate : candidates) {
+        bool skip = false;
+        auto ownerPin = pinLifetimeGate(candidate.registration.ownerGate, skip);
+        if (skip) {
+            continue;
+        }
+        std::unique_ptr<ActiveCallback> active;
         {
-            // Re-check under the registry mutex, but release it before the
-            // property callback. The stable-read capture keeps structural
-            // mutations from destroying the property under the callback.
+            // Re-check under the registry mutex, register the callback thread,
+            // then release the mutex before the property callback.
             std::lock_guard lock(linkReferenceMutex);
             auto live = _LabelMap.find(label);
             if (live == _LabelMap.end()) {
                 continue;
             }
-            auto entry = live->second.find(prop);
+            auto entry = live->second.find(candidate.prop);
             if (entry == live->second.end()) {
                 continue;
             }
@@ -386,13 +526,17 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
                 && entry->second.ownerDoc != sourceDoc) {
                 continue;
             }
-            if (!prop->getContainer()) {
+            if (!candidate.prop->getContainer()) {
                 continue;
             }
+            active = std::make_unique<ActiveCallback>(callbackGateLocked(candidate.prop));
         }
-        std::unique_ptr<Property> copy(prop->CopyOnLabelChange(obj, ref, newLabel));
+        std::unique_ptr<Property> copy(
+            candidate.prop->CopyOnLabelChange(obj, ref, newLabel)
+        );
+        active.reset();
         if (copy) {
-            ret.emplace_back(prop, std::move(copy));
+            ret.emplace_back(candidate.prop, std::move(copy));
         }
     }
     return ret;
@@ -452,22 +596,34 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
     if (!feature || !feature->getNameInDocument()) {
         return;
     }
-    std::vector<PropertyLinkBase*> props;
-    StableReferenceCaptures captures;
+    struct Candidate
+    {
+        PropertyLinkBase* prop;
+        ElementReferenceRegistration registration;
+    };
+    std::vector<Candidate> candidates;
     {
         std::lock_guard lock(linkReferenceMutex);
         auto it = _ElementRefMap.find(feature);
         if (it == _ElementRefMap.end()) {
             return;
         }
-        props.reserve(it->second.size());
+        candidates.reserve(it->second.size());
         for (const auto& [prop, registration] : it->second) {
-            props.push_back(prop);
-            captures.add(registration.ownerDoc);
+            candidates.push_back({prop, registration});
         }
-        captures.add(feature->getDocument());
     }
-    for (auto prop : props) {
+    for (const auto& candidate : candidates) {
+        bool skip = false;
+        auto targetPin = pinLifetimeGate(candidate.registration.targetGate, skip);
+        if (skip) {
+            continue;
+        }
+        auto ownerPin = pinLifetimeGate(candidate.registration.ownerGate, skip);
+        if (skip) {
+            continue;
+        }
+        std::unique_ptr<ActiveCallback> active;
         {
             // Re-check the live registration under the mutex, then release it
             // before the property callback so a Python observer can take the
@@ -477,14 +633,16 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
             if (live == _ElementRefMap.end()) {
                 continue;
             }
-            if (live->second.find(prop) == live->second.end()) {
+            if (live->second.find(candidate.prop) == live->second.end()) {
                 continue;
             }
-            if (!prop->getContainer()) {
+            if (!candidate.prop->getContainer()) {
                 continue;
             }
+            active = std::make_unique<ActiveCallback>(callbackGateLocked(candidate.prop));
         }
-        updateElementReferenceNoThrow(prop, feature, reverse);
+        updateElementReferenceNoThrow(candidate.prop, feature, reverse);
+        active.reset();
     }
 }
 
@@ -497,68 +655,82 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
         }
     }
 
-    decltype(_ElementRefMap) references;
-    StableReferenceCaptures captures;
+    struct Candidate
     {
-        // Collect and pin under the registry mutex; never run callbacks with it
-        // held. The stored document identities decide relevance before either
-        // the target feature or the property is touched.
+        DocumentObject* feature;
+        PropertyLinkBase* prop;
+        ElementReferenceRegistration registration;
+    };
+    std::vector<Candidate> candidates;
+    {
+        // Collect under the registry mutex; the stored document identities
+        // decide relevance. The document pointers are never dereferenced.
         std::lock_guard lock(linkReferenceMutex);
-        references = _ElementRefMap;
-        for (const auto& [feature, bucket] : references) {
+        for (const auto& [feature, bucket] : _ElementRefMap) {
             for (const auto& [prop, registration] : bucket) {
-                (void)prop;
                 const bool targetIsNew = newDocSet.contains(registration.targetDoc);
                 const bool ownerIsNew = newDocSet.contains(registration.ownerDoc);
                 if (!targetIsNew && !ownerIsNew) {
                     continue;
                 }
-                captures.add(registration.targetDoc);
-                captures.add(registration.ownerDoc);
+                candidates.push_back({feature, prop, registration});
             }
         }
     }
-    for (const auto& [feature, bucket] : references) {
-        for (const auto& [prop, registration] : bucket) {
-            const bool targetIsNew = newDocSet.contains(registration.targetDoc);
-            const bool ownerIsNew = newDocSet.contains(registration.ownerDoc);
-            if (!targetIsNew && !ownerIsNew) {
+    for (const auto& candidate : candidates) {
+        bool skip = false;
+        auto targetPin = pinLifetimeGate(candidate.registration.targetGate, skip);
+        if (skip) {
+            continue;
+        }
+        auto ownerPin = pinLifetimeGate(candidate.registration.ownerGate, skip);
+        if (skip) {
+            continue;
+        }
+        std::unique_ptr<ActiveCallback> active;
+        {
+            // Re-check the live registration, then call the property callback
+            // with no registry mutex held.
+            std::lock_guard lock(linkReferenceMutex);
+            auto liveFeature = _ElementRefMap.find(candidate.feature);
+            if (liveFeature == _ElementRefMap.end()) {
                 continue;
             }
-            {
-                // Re-check the live registration, then call the property
-                // callback with no registry mutex held.
-                std::lock_guard lock(linkReferenceMutex);
-                auto liveFeature = _ElementRefMap.find(feature);
-                if (liveFeature == _ElementRefMap.end()) {
-                    continue;
-                }
-                if (liveFeature->second.find(prop) == liveFeature->second.end()) {
-                    continue;
-                }
-                if (!prop->getContainer()) {
-                    continue;
-                }
+            if (liveFeature->second.find(candidate.prop) == liveFeature->second.end()) {
+                continue;
             }
-            updateElementReferenceNoThrow(prop, feature, reverse);
+            if (!candidate.prop->getContainer()) {
+                continue;
+            }
+            active = std::make_unique<ActiveCallback>(callbackGateLocked(candidate.prop));
         }
+        updateElementReferenceNoThrow(candidate.prop, candidate.feature, reverse);
+        active.reset();
     }
 }
 
 void PropertyLinkBase::registerElementReference(App::DocumentObject* feature)
 {
+    auto* targetDoc = feature->getDocument();
+    auto* ownerDoc = documentFromPropertyContainer(getContainer());
+    const auto targetGate = documentLifetimeGate(targetDoc);
+    const auto ownerGate = documentLifetimeGate(ownerDoc);
     std::lock_guard lock(linkReferenceMutex);
-    const auto* targetDoc = feature->getDocument();
-    const auto* ownerDoc = documentFromPropertyContainer(getContainer());
+    callbackGateLocked(this);
     _ElementRefs.insert(feature);
     auto& bucket = _ElementRefMap[feature];
     auto entry = bucket.find(this);
     if (entry == bucket.end()) {
-        bucket.emplace(this, ElementReferenceRegistration {targetDoc, ownerDoc});
+        bucket.emplace(
+            this,
+            ElementReferenceRegistration {targetDoc, ownerDoc, targetGate, ownerGate}
+        );
     }
     else {
         entry->second.targetDoc = targetDoc;
         entry->second.ownerDoc = ownerDoc;
+        entry->second.targetGate = targetGate;
+        entry->second.ownerGate = ownerGate;
     }
 }
 
