@@ -29,6 +29,7 @@
 
 #include "PropertyContainer.h"
 #include "Property.h"
+#include "Document.h"
 #include "DocumentObject.h"
 #include <Base/PyWrapParseTupleAndKeywords.h>
 
@@ -237,6 +238,11 @@ PyObject* PropertyContainerPy::getTypeIdOfProperty(PyObject* args)
 
 PyObject* PropertyContainerPy::setEditorMode(PyObject* args)
 {
+    // "h" runs __index__/__int__, and the sequence branch runs __str__, before
+    // the property status setter starts its own frame. Pin the document first.
+    Document::PropertyMutationFrameGuard frameGuard(
+        getPropertyContainerPtr()->propertyMutationGuardDocument()
+    );
     char* name {};
     short type {};
     if (PyArg_ParseTuple(args, "sh", &name, &type)) {
@@ -319,6 +325,9 @@ PyObject* PropertyContainerPy::setPropertyStatus(PyObject* args)
         return nullptr;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(
+        getPropertyContainerPtr()->propertyMutationGuardDocument()
+    );
     App::Property* prop = getPropertyContainerPtr()->getPropertyByName(name);
     if (!prop) {
         PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", name);
@@ -688,6 +697,9 @@ PyObject* PropertyContainerPy::restorePropertyContent(PyObject* args)
         return nullptr;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(
+        getPropertyContainerPtr()->propertyMutationGuardDocument()
+    );
     Property* prop = getPropertyContainerPtr()->getPropertyByName(property);
     if (!prop) {
         PyErr_Format(PyExc_AttributeError, "Property container has no property '%s'", property);
@@ -768,6 +780,10 @@ int PropertyContainerPy::setCustomAttributes(const char* attr, PyObject* obj)
         }
 
         FC_TRACE("Set property " << prop->getFullName());
+        // Conversion hooks inside setPyObject() run before aboutToSetValue().
+        Document::PropertyMutationFrameGuard frameGuard(
+            getPropertyContainerPtr()->propertyMutationGuardDocument()
+        );
         prop->setPyObject(obj);
         return 1;
     }

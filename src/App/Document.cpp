@@ -1401,6 +1401,66 @@ Document::CollaborationStructuralMutationGrant::~CollaborationStructuralMutation
     _document.d->collaborationCompatibilityStructuralMutationGranted = false;
 }
 
+namespace
+{
+thread_local Document::PropertyMutationFrameGuard* activePropertyMutationFrameHead = nullptr;
+}
+
+Document::PropertyMutationFrameGuard::PropertyMutationFrameGuard(Document* document) noexcept
+    : _document(document)
+{
+    if (!_document) {
+        return;
+    }
+    _depth = _document->d->propertyMutationFrameDepth;
+    _depth->fetch_add(1, std::memory_order_acq_rel);
+    _previous = activePropertyMutationFrameHead;
+    activePropertyMutationFrameHead = this;
+}
+
+Document::PropertyMutationFrameGuard::PropertyMutationFrameGuard(Document& document) noexcept
+    : PropertyMutationFrameGuard(&document)
+{}
+
+Document::PropertyMutationFrameGuard::~PropertyMutationFrameGuard() noexcept
+{
+    if (!_depth) {
+        return;
+    }
+
+    if (activePropertyMutationFrameHead == this) {
+        activePropertyMutationFrameHead = _previous;
+    }
+    else {
+        for (auto** link = &activePropertyMutationFrameHead; *link != nullptr;
+             link = &(*link)->_previous) {
+            if (*link == this) {
+                *link = _previous;
+                break;
+            }
+        }
+    }
+    _previous = nullptr;
+    _document = nullptr;
+    _depth->fetch_sub(1, std::memory_order_release);
+}
+
+bool Document::propertyMutationFrameActive() const noexcept
+{
+    return d->propertyMutationFrameDepth->load(std::memory_order_acquire) != 0;
+}
+
+bool Document::propertyMutationFrameActiveOnCurrentThread() const noexcept
+{
+    for (const auto* node = activePropertyMutationFrameHead; node != nullptr;
+         node = node->_previous) {
+        if (node->_document == this) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool Document::collaborationStableNotificationActive() const noexcept
 {
     return d->collaborationStableNotificationDepth.load(std::memory_order_acquire) != 0;

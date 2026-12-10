@@ -146,6 +146,7 @@ void PropertyContainer::setPropertyStatus(unsigned char bit, bool value)
         return;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     Document* const document = documentFromPropertyContainer(this);
     if (document) {
         enforceAtomicPresentationMutationTarget(document);

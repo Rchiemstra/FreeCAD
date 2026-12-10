@@ -244,6 +244,18 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
                 "use Document.closeAsync() or close after the notification returns");
             return nullptr;
         }
+        // A property setter or notification on this thread cannot finish until
+        // this call returns.  Waiting for the lane would therefore wait on
+        // ourselves; refuse before cancelling recovery work or submitting a
+        // Close command.
+        if (doc->propertyMutationFrameActiveOnCurrentThread()) {
+            PyErr_Format(
+                PyExc_RuntimeError,
+                "FreeCAD.closeDocument() cannot close document '%s' while a property "
+                "mutation or notification is active; close after the mutation returns",
+                doc->getName());
+            return nullptr;
+        }
         // Refuse lifecycle changes before entering the asynchronous close path.
         // The guard must be translated at this Python boundary too.
         try {

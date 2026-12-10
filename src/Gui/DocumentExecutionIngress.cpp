@@ -578,6 +578,11 @@ void reportDocumentSaveAdmitted(App::Document& document)
 
 bool submitDocumentClose(App::Document& document, const bool allowApplicationClose)
 {
+    // A property frame makes Close admission fail. Do not cancel recovery work
+    // that the still-running mutation may have just accepted.
+    if (document.propertyMutationFrameActive()) {
+        return false;
+    }
     if (App::DocumentWouldBlock::isGuiThread()) {
         AutoSaver::instance()->cancelRecoveryWrite(document);
     }

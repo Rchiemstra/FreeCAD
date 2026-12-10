@@ -407,6 +407,9 @@ bool Property::isNotifyEnabled() const
 
 void Property::touch()
 {
+    Document::PropertyMutationFrameGuard frameGuard(
+        father ? father->propertyMutationGuardDocument() : nullptr
+    );
     PropertyCleaner guard(this);
     if (father) {
         if (Document* doc = documentFromPropertyContainer(father)) {
@@ -442,6 +445,9 @@ void Property::setReadOnly(bool readOnly)
 
 void Property::hasSetValue()
 {
+    Document::PropertyMutationFrameGuard frameGuard(
+        father ? father->propertyMutationGuardDocument() : nullptr
+    );
     PropertyCleaner guard(this);
     publishPropertyMutation(*this, PropertyPublication::Value);
     if (father) {
@@ -463,6 +469,9 @@ void Property::hasSetValue()
 
 void Property::aboutToSetValue()
 {
+    Document::PropertyMutationFrameGuard frameGuard(
+        father ? father->propertyMutationGuardDocument() : nullptr
+    );
     if (father) {
         if (Document* doc = documentFromPropertyContainer(father)) {
             enforceAtomicPresentationMutationTarget(doc);
@@ -515,6 +524,9 @@ void Property::setStatusValue(unsigned long status)
     status &= ~mask;
     status |= StatusBits.to_ulong() & mask;
     unsigned long oldStatus = StatusBits.to_ulong();
+    Document::PropertyMutationFrameGuard frameGuard(
+        father ? father->propertyMutationGuardDocument() : nullptr
+    );
     const bool onlyRuntimeLockerBits = ((status ^ oldStatus) & ~runtimeLockerMask) == 0;
     if (status != oldStatus && father && !onlyRuntimeLockerBits) {
         if (auto* document = documentFromPropertyContainer(father)) {

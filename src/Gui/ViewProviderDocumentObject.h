@@ -103,6 +103,11 @@ public:
     {
         return pcObject;
     }
+    /// App document kept alive while this view provider's properties mutate.
+    App::Document* propertyMutationGuardDocument() const noexcept override
+    {
+        return pcObject ? pcObject->getDocument() : nullptr;
+    }
     /// Get the object of this ViewProvider object as specified type
     template<class T>
     T* getObject() const
