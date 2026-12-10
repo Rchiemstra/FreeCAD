@@ -422,6 +422,7 @@ public:
                 _joinCompleted = true;
             }
             _joinCompletedCv.notify_all();
+            notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase::JoinCompleted);
             return;
         }
 

@@ -39,6 +39,7 @@ enum class ThreadedGuiStartupPhase
     EventLoopEntered,
     ShutdownStarted,
     ShutdownWaiting,
+    JoinCompleted,
     BeforeThreadFinish,
     ThreadFinished
 };

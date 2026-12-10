@@ -49,6 +49,7 @@ bool g_setupInProgress = false;
 bool g_eventLoopEntered = false;
 bool g_shutdownStarted = false;
 bool g_threadFinished = false;
+bool g_joinCompleted = false;
 bool g_pythonIntactAtShutdown = false;
 bool g_pythonIntactAtThreadFinish = false;
 bool g_shutdownFromBeforeSetupHook = false;
@@ -70,6 +71,7 @@ void resetState(Phase parkAt)
     g_eventLoopEntered = false;
     g_shutdownStarted = false;
     g_threadFinished = false;
+    g_joinCompleted = false;
     g_pythonIntactAtShutdown = false;
     g_pythonIntactAtThreadFinish = false;
     g_shutdownFromBeforeSetupHook = false;
@@ -120,6 +122,10 @@ void onThreadedGuiPhase(Phase phase)
         case Phase::ShutdownWaiting:
             ++g_shutdownWaitingCount;
             break;
+        case Phase::JoinCompleted:
+            g_joinCompleted = true;
+            g_stateCv.notify_all();
+            break;
         case Phase::BeforeThreadFinish:
             g_beforeThreadFinish = true;
             break;
@@ -157,7 +163,7 @@ public:
             std::unique_lock lock(_mutex);
             if (!_cv.wait_for(lock, timeout, [this] { return _done; })) {
                 std::fputs("threaded GUI shutdown did not complete in time\n", stderr);
-                finish(2);
+                std::_Exit(2);
             }
         })
     {}
@@ -265,13 +271,20 @@ TEST(ThreadedGuiShutdownDeathTest, ShutdownDuringThreadPublicationLeavesJoinable
                 startThreadedGuiFromPython();
             }
 
+            FailureWatchdog watchdog(30s);
             if (!waitForState([] { return g_threadFinished; }, 30s)) {
                 std::fputs("thread did not finish after publication shutdown\n", stderr);
                 finish(3);
             }
 
-            FailureWatchdog watchdog(30s);
             Gui::ApplicationPy::shutdownThreadedGui();
+            const bool joined = waitForState([] { return g_joinCompleted; }, 10s);
+            EXPECT_TRUE(joined);
+            if (joined) {
+                // A second host shutdown must not wait for a completion that
+                // was reset after the worker had already finished.
+                Gui::ApplicationPy::shutdownThreadedGui();
+            }
             watchdog.done();
 
             EXPECT_TRUE(g_shutdownStarted);
@@ -309,6 +322,7 @@ TEST(ThreadedGuiShutdownDeathTest, GilHeldWaiterDoesNotBlockWorkerJoin)
                 finish(3);
             }
 
+            FailureWatchdog watchdog(60s);
             std::atomic<bool> ownerDone {false};
             std::thread owner([&ownerDone] {
                 Gui::ApplicationPy::shutdownThreadedGui();
@@ -321,7 +335,6 @@ TEST(ThreadedGuiShutdownDeathTest, GilHeldWaiterDoesNotBlockWorkerJoin)
                 finish(3);
             }
 
-            FailureWatchdog watchdog(60s);
             std::thread releaseFinish([&watchdog] {
                 if (waitForState([] { return g_shutdownWaitingCount >= 2; }, 30s)) {
                     {
@@ -339,6 +352,7 @@ TEST(ThreadedGuiShutdownDeathTest, GilHeldWaiterDoesNotBlockWorkerJoin)
             watchdog.done();
 
             EXPECT_TRUE(ownerDone.load(std::memory_order_acquire));
+            EXPECT_TRUE(waitForState([] { return g_joinCompleted; }, 10s));
             EXPECT_TRUE(g_threadFinished);
             EXPECT_TRUE(g_shutdownStarted);
             EXPECT_NE(Gui::Application::Instance, nullptr);
@@ -782,6 +796,7 @@ TEST(ThreadedGuiShutdownDeathTest, ConcurrentShutdownCallersWaitForThreadFinish)
             }
 
             EXPECT_TRUE(waitForState([] { return g_threadFinished; }));
+            EXPECT_TRUE(waitForState([] { return g_joinCompleted; }, 10s));
             EXPECT_EQ(returned.load(std::memory_order_acquire), 3);
             EXPECT_TRUE(g_shutdownStarted);
             watchdog.done();
