@@ -4,12 +4,19 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/mman.h>
 #include <thread>
+#include <unistd.h>
+#include <utility>
 #include <vector>
+
+#include <Base/Exception.h>
 
 #include "App/Application.h"
 #include "App/Document.h"
@@ -44,31 +51,123 @@ public:
 
 TYPESYSTEM_SOURCE(PropertyLinksReferenceRegistry::GeoFeature, App::GeoFeature)
 
+namespace PropertyLinksReferenceRegistry
+{
+
+class PoisonedGeoFeature: public App::GeoFeature
+{
+public:
+    PoisonedGeoFeature()
+    {
+        constructionObserved().store(true, std::memory_order_release);
+    }
+
+    ~PoisonedGeoFeature() override
+    {
+        destructionObserved().store(true, std::memory_order_release);
+    }
+
+    static void* operator new(std::size_t size);
+    static void operator delete(void* pointer) noexcept;
+    static std::atomic<bool>& constructionObserved()
+    {
+        static std::atomic<bool> observed {false};
+        return observed;
+    }
+    static std::atomic<bool>& destructionObserved()
+    {
+        static std::atomic<bool> observed {false};
+        return observed;
+    }
+    static std::atomic<bool>& storageReleased()
+    {
+        static std::atomic<bool> released {false};
+        return released;
+    }
+
+    App::ElementNamePair getElementName(const char* name, App::GeoFeature::ElementNameType type) const override
+    {
+        (void)type;
+        if (!name || !name[0]) {
+            return {};
+        }
+        return {std::string(Data::ELEMENT_MAP_PREFIX) + name, name};
+    }
+};
+
+}  // namespace PropertyLinksReferenceRegistry
+
+namespace PropertyLinksReferenceRegistry
+{
+
+constexpr std::size_t poisonedMappingSize = 1U << 20;
+
+void* PoisonedGeoFeature::operator new(std::size_t size)
+{
+    if (size > poisonedMappingSize) {
+        throw std::bad_alloc();
+    }
+    void* memory = ::mmap(
+        nullptr,
+        poisonedMappingSize,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0
+    );
+    if (memory == MAP_FAILED) {
+        throw std::bad_alloc();
+    }
+    return memory;
+}
+
+void PoisonedGeoFeature::operator delete(void* pointer) noexcept
+{
+    if (pointer) {
+        storageReleased().store(true, std::memory_order_release);
+        ::munmap(pointer, poisonedMappingSize);
+    }
+}
+
+}  // namespace PropertyLinksReferenceRegistry
+
 namespace
 {
 
-struct BlockingLabelReferenceState
+/// Keeps a second document alive for the duration of one test.
+class ForeignDocument
+{
+public:
+    explicit ForeignDocument(const char* prefix)
+        : name(App::GetApplication().getUniqueDocumentName(prefix))
+        , document(App::GetApplication().newDocument(name.c_str(), "testUser"))
+    {}
+    ~ForeignDocument()
+    {
+        if (document) {
+            App::GetApplication().closeDocument(name.c_str());
+        }
+    }
+    ForeignDocument(const ForeignDocument&) = delete;
+    ForeignDocument& operator=(const ForeignDocument&) = delete;
+
+    std::string name;
+    App::Document* document {nullptr};
+};
+
+struct BlockingLabelState
 {
     std::promise<void> entered;
     std::promise<void> release;
-    std::promise<void> destructionStarted;
-    std::promise<void> deletionFinished;
-    std::atomic<bool> callbackReturned {false};
 };
 
-/// A registered link property that pauses inside the label-update callback so
-/// the test can deterministically destroy it while the update is in flight.
-class BlockingLabelReferenceProperty: public App::PropertyLinkSub
+/// Blocks inside the label update callback until the test releases it.
+class BlockingLabelProperty: public App::PropertyLinkSub
 {
 public:
-    explicit BlockingLabelReferenceProperty(std::shared_ptr<BlockingLabelReferenceState> state)
+    explicit BlockingLabelProperty(std::shared_ptr<BlockingLabelState> state)
         : state(std::move(state))
     {}
-
-    ~BlockingLabelReferenceProperty() override
-    {
-        state->destructionStarted.set_value();
-    }
 
     App::Property*
     CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
@@ -80,12 +179,137 @@ public:
         auto* shared = state.get();
         shared->entered.set_value();
         shared->release.get_future().wait();
-        shared->callbackReturned.store(true, std::memory_order_release);
         return nullptr;
     }
 
 private:
-    std::shared_ptr<BlockingLabelReferenceState> state;
+    std::shared_ptr<BlockingLabelState> state;
+};
+
+struct DelayedVictimState
+{
+    std::promise<void> destructionStarted;
+    std::promise<void> deletionFinished;
+    std::atomic<bool> membersTornDown {false};
+};
+
+/// Unregisters at the start of its destructor, before its members are torn
+/// down, and records when the unregister has returned.
+class DelayedVictimProperty: public App::PropertyLinkSub
+{
+public:
+    explicit DelayedVictimProperty(std::shared_ptr<DelayedVictimState> state)
+        : state(std::move(state))
+    {}
+
+    ~DelayedVictimProperty() override
+    {
+        state->destructionStarted.set_value();
+        unregisterLabelReferences();
+        unregisterElementReference();
+        state->membersTornDown.store(true, std::memory_order_release);
+    }
+
+private:
+    std::shared_ptr<DelayedVictimState> state;
+};
+
+/// Records whether a label update ever calls into this property.
+class TouchRecordingProperty: public App::PropertyLinkSub
+{
+public:
+    explicit TouchRecordingProperty(std::atomic<bool>& touched)
+        : touched(touched)
+    {}
+
+    App::Property*
+    CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
+        const override
+    {
+        (void)obj;
+        (void)ref;
+        (void)newLabel;
+        touched.store(true, std::memory_order_release);
+        return nullptr;
+    }
+
+private:
+    std::atomic<bool>& touched;
+};
+
+/// Records whether an element update calls into this property.
+class ElementUpdateRecordingProperty: public App::PropertyLinkSub
+{
+public:
+    explicit ElementUpdateRecordingProperty(std::atomic<bool>& called)
+        : called(called)
+    {}
+
+    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
+    {
+        (void)feature;
+        (void)reverse;
+        (void)notify;
+        called.store(true, std::memory_order_release);
+    }
+
+private:
+    std::atomic<bool>& called;
+};
+
+/// A link property whose storage is unmapped as soon as it is destroyed.
+class PoisonedProperty: public App::PropertyLinkSub
+{
+public:
+    static void* operator new(std::size_t size)
+    {
+        constexpr std::size_t mappingSize = 1U << 20;
+        if (size > mappingSize) {
+            throw std::bad_alloc();
+        }
+        void* memory = ::mmap(
+            nullptr,
+            mappingSize,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
+        if (memory == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        return memory;
+    }
+
+    static void operator delete(void* pointer) noexcept
+    {
+        if (pointer) {
+            ::munmap(pointer, 1U << 20);
+        }
+    }
+};
+
+/// Destroys a registered sibling from inside an element update callback.
+class ElementDeletingProperty: public App::PropertyLinkSub
+{
+public:
+    void setVictim(PoisonedProperty* property)
+    {
+        victim = property;
+    }
+
+    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
+    {
+        (void)feature;
+        (void)reverse;
+        (void)notify;
+        auto* property = victim;
+        victim = nullptr;
+        delete property;
+    }
+
+private:
+    PoisonedProperty* victim {nullptr};
 };
 
 class PropertyLinksReferenceRegistryTest: public ::testing::Test
@@ -274,38 +498,243 @@ TEST_F(PropertyLinksReferenceRegistryTest, ConcurrentIndexMutationKeepsSnapshots
     EXPECT_EQ(App::PropertyLinkBase::updateLabelReferences(_child, "Renamed").size(), 2U);
 }
 
-TEST_F(PropertyLinksReferenceRegistryTest, DestructionWaitsForInFlightLabelReferenceUpdate)
+TEST_F(PropertyLinksReferenceRegistryTest, ForeignElementTargetIsNotReadOutsideNewDocuments)
 {
-    auto state = std::make_shared<BlockingLabelReferenceState>();
-    auto* property = new BlockingLabelReferenceProperty(state);
-    property->setContainer(_ownerC);
-    property->registerLabelReferences({_ownerC->Label.getStrValue()});
+    try {
+    auto& constructionObserved = PropertyLinksReferenceRegistry::PoisonedGeoFeature::constructionObserved();
+    constructionObserved.store(false, std::memory_order_release);
+    auto& destructionObserved = PropertyLinksReferenceRegistry::PoisonedGeoFeature::destructionObserved();
+    destructionObserved.store(false, std::memory_order_release);
+    auto& storageReleased = PropertyLinksReferenceRegistry::PoisonedGeoFeature::storageReleased();
+    storageReleased.store(false, std::memory_order_release);
 
-    auto entered = state->entered.get_future();
-    auto destructionStarted = state->destructionStarted.get_future();
-    auto deletionFinished = state->deletionFinished.get_future();
+    ForeignDocument foreign("property_links_foreign_target");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* target = new PropertyLinksReferenceRegistry::PoisonedGeoFeature();
+    foreign.document->addObject(target, "PoisonedTarget");
+    ASSERT_TRUE(constructionObserved.load(std::memory_order_acquire));
+
+    std::atomic<bool> updateCalled {false};
+    auto* property = new ElementUpdateRecordingProperty(updateCalled);
+    property->setContainer(_ownerA);
+    std::string sub = "Face1";
+    App::PropertyLinkBase::ShadowSub shadow;
+    shadow.newName = "Face1";
+    property->_registerElementReference(target, sub, shadow);
+    ASSERT_EQ(App::PropertyLinkBase::getElementReferences(target).size(), 1U);
+
+    // Destroy the foreign target and unmap its storage. The registry still
+    // holds the key, but the update below must decide relevance from the
+    // stored document identity without reading the dead object.
+    foreign.document->removeObject("PoisonedTarget");
+    foreign.document->clearUndos();
+    EXPECT_EQ(foreign.document->getObject("PoisonedTarget"), nullptr);
+    if (!destructionObserved.load(std::memory_order_acquire)) {
+        delete target;
+    }
+    ASSERT_TRUE(destructionObserved.load(std::memory_order_acquire));
+    ASSERT_TRUE(storageReleased.load(std::memory_order_acquire));
+
+    const std::vector<App::DocumentT> noNewDocuments;
+    App::PropertyLinkBase::updateAllElementReferences(noNewDocuments);
+    EXPECT_FALSE(updateCalled.load(std::memory_order_acquire));
+
+    property->unregisterElementReference();
+    delete property;
+    }
+    catch (const Base::Exception& error) {
+        FAIL() << "Base exception: " << error.what();
+    }
+    catch (const std::exception& error) {
+        FAIL() << "exception: " << error.what();
+    }
+    catch (...) {
+        FAIL() << "unknown exception";
+    }
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, LabelUpdateSkipsForeignNonExternalSameLabel)
+{
+    ForeignDocument foreign("property_links_foreign_label");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* foreignObject = foreign.document->addObject<App::FeatureTest>("ForeignChild");
+    ASSERT_NE(foreignObject, nullptr);
+    foreignObject->Label.setValue("Child");  // same label text as _child
+
+    std::atomic<bool> touched {false};
+    auto* property = new TouchRecordingProperty(touched);
+    property->setContainer(foreignObject);
+    property->registerLabelReferences({"Child"});
+
+    const auto updates = App::PropertyLinkBase::updateLabelReferences(_child, "Renamed");
+    (void)updates;
+    EXPECT_FALSE(touched.load(std::memory_order_acquire));
+
+    property->unregisterLabelReferences();
+    delete property;
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, DestructionBlocksBeforeDerivedMembersAreTornDown)
+{
+    auto blockerState = std::make_shared<BlockingLabelState>();
+    auto* blocker = new BlockingLabelProperty(blockerState);
+    blocker->setContainer(_ownerC);
+    blocker->registerLabelReferences({_ownerC->Label.getStrValue()});
+
+    auto victimState = std::make_shared<DelayedVictimState>();
+    auto* victim = new DelayedVictimProperty(victimState);
+    victim->setContainer(_ownerB);
+    victim->registerLabelReferences({_ownerB->Label.getStrValue()});
+
+    auto entered = blockerState->entered.get_future();
+    auto destructionStarted = victimState->destructionStarted.get_future();
+    auto deletionFinished = victimState->deletionFinished.get_future();
 
     std::thread updater([&] { App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed"); });
     entered.wait();
 
     std::thread destroyer([&] {
-        delete property;
-        state->deletionFinished.set_value();
+        delete victim;
+        victimState->deletionFinished.set_value();
     });
 
-    // The derived destructor runs first and records that destruction started.
-    // The base destructor must then block in unregisterLabelReferences() on the
-    // registry lock held by the update. If it does not, the address used by the
-    // update is freed while the update is still in flight.
     destructionStarted.wait();
+    // The victim is registered in another bucket. Its destructor must block in
+    // unregistering before it may tear down its own members.
+    EXPECT_FALSE(victimState->membersTornDown.load(std::memory_order_acquire));
     EXPECT_EQ(deletionFinished.wait_for(std::chrono::seconds(2)), std::future_status::timeout);
 
-    state->release.set_value();
+    blockerState->release.set_value();
     updater.join();
     EXPECT_EQ(deletionFinished.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     destroyer.join();
+    EXPECT_TRUE(victimState->membersTornDown.load(std::memory_order_acquire));
 
+    delete blocker;
+}
+
+struct ReentrantLabelState
+{
+    std::atomic<bool> callbackReturned {false};
+};
+
+/// Destroys a later sibling and empties its own bucket from inside the update
+/// callback. The victim's storage is unmapped, so a reader that still uses the
+/// copied address faults deterministically.
+class ReentrantLabelProperty: public App::PropertyLinkSub
+{
+public:
+    explicit ReentrantLabelProperty(std::shared_ptr<ReentrantLabelState> state)
+        : state(std::move(state))
+    {}
+
+    void setVictim(PoisonedProperty* property)
+    {
+        victim = property;
+    }
+
+    App::Property*
+    CopyOnLabelChange(App::DocumentObject* obj, const std::string& ref, const char* newLabel)
+        const override
+    {
+        (void)obj;
+        (void)ref;
+        (void)newLabel;
+        auto* property = victim;
+        victim = nullptr;
+        delete property;
+        const_cast<ReentrantLabelProperty*>(this)->unregisterLabelReferences();
+        state->callbackReturned.store(true, std::memory_order_release);
+        return nullptr;
+    }
+
+private:
+    std::shared_ptr<ReentrantLabelState> state;
+    mutable PoisonedProperty* victim {nullptr};
+};
+
+TEST_F(PropertyLinksReferenceRegistryTest, ReentrantLabelUnregistrationDoesNotInvalidateUpdate)
+{
+    auto state = std::make_shared<ReentrantLabelState>();
+    std::unique_ptr<ReentrantLabelProperty> reentrant(new ReentrantLabelProperty(state));
+
+    // mmap-backed victims live above the heap; take the first whose address
+    // sorts after the reentrant property so a live iteration would visit it
+    // after the callback.
+    std::unique_ptr<PoisonedProperty> victim;
+    for (int attempt = 0; attempt < 64 && !victim; ++attempt) {
+        std::unique_ptr<PoisonedProperty> candidate(new PoisonedProperty());
+        if (std::less<const App::PropertyLinkBase*>()(reentrant.get(), candidate.get())) {
+            victim = std::move(candidate);
+        }
+    }
+    ASSERT_NE(victim, nullptr);
+
+    reentrant->setContainer(_ownerC);
+    reentrant->setVictim(victim.get());
+    reentrant->registerLabelReferences({_ownerC->Label.getStrValue()});
+    victim->setContainer(_ownerB);
+    victim->registerLabelReferences({_ownerC->Label.getStrValue()});
+    victim.release();  // ownership moves to the callback, which deletes it
+
+    const auto updates = App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed");
     EXPECT_TRUE(state->callbackReturned.load(std::memory_order_acquire));
+    EXPECT_TRUE(updates.empty());
+
+    reentrant.reset();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ElementUpdateDoesNotUseSiblingDestroyedByCallback)
+{
+    std::unique_ptr<ElementDeletingProperty> assailant(new ElementDeletingProperty());
+    std::unique_ptr<PoisonedProperty> victim;
+    for (int attempt = 0; attempt < 64 && !victim; ++attempt) {
+        std::unique_ptr<PoisonedProperty> candidate(new PoisonedProperty());
+        if (std::less<const App::PropertyLinkBase*>()(assailant.get(), candidate.get())) {
+            victim = std::move(candidate);
+        }
+    }
+    ASSERT_NE(victim, nullptr);
+
+    assailant->setContainer(_ownerA);
+    victim->setContainer(_ownerB);
+    std::string sub = "Face1";
+    App::PropertyLinkBase::ShadowSub shadow;
+    shadow.newName = "Face1";
+    assailant->_registerElementReference(_child, sub, shadow);
+    victim->_registerElementReference(_child, sub, shadow);
+    victim.release();  // ownership moves to the callback, which deletes it
+
+    App::PropertyLinkBase::updateElementReferences(_child);
+
+    assailant.reset();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, AllElementUpdateDoesNotUseSiblingDestroyedByCallback)
+{
+    std::unique_ptr<ElementDeletingProperty> assailant(new ElementDeletingProperty());
+    std::unique_ptr<PoisonedProperty> victim;
+    for (int attempt = 0; attempt < 64 && !victim; ++attempt) {
+        std::unique_ptr<PoisonedProperty> candidate(new PoisonedProperty());
+        if (std::less<const App::PropertyLinkBase*>()(assailant.get(), candidate.get())) {
+            victim = std::move(candidate);
+        }
+    }
+    ASSERT_NE(victim, nullptr);
+
+    assailant->setContainer(_ownerA);
+    victim->setContainer(_ownerB);
+    std::string sub = "Face1";
+    App::PropertyLinkBase::ShadowSub shadow;
+    shadow.newName = "Face1";
+    assailant->_registerElementReference(_child, sub, shadow);
+    victim->_registerElementReference(_child, sub, shadow);
+    victim.release();  // ownership moves to the callback, which deletes it
+
+    const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
+    App::PropertyLinkBase::updateAllElementReferences(documents);
+
+    assailant.reset();
 }
 
 }  // namespace

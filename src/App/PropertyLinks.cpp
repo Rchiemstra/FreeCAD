@@ -71,17 +71,41 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyLinkBase, App::Property)
 // mutex protects both containers and the per-property registration sets. It is
 // recursive because the property callbacks used below may register or
 // unregister references on the same thread. The update helpers copy the
-// affected entries and then keep this mutex for the whole traversal, including
-// the callbacks. Every registered property unregisters under the same mutex in
-// its destructor before its storage is released, so a PropertyLinkBase address
-// taken from either index stays allocated until the traversal that uses it has
-// finished. Do not retain such a pointer after the helper returns.
+// affected entries, then keep this mutex for the whole traversal, including
+// the callbacks, and re-check each copied property against the live bucket
+// before using it.
+//
+// Lifetime contract: every concrete link property in this file unregisters
+// both indexes at the start of its destructor, before destroying any derived
+// member that CopyOnLabelChange()/updateElementReference() may touch. A
+// subclass must do the same before it tears down state used by those
+// callbacks. Destruction therefore blocks on the registry mutex before derived
+// teardown while an update traversal is in flight, and a property still
+// present in a live bucket cannot have been destroyed.
+//
+// The document pointers stored in the registrations are opaque identity
+// tokens. They are compared only against the documents passed to
+// updateAllElementReferences() and are never dereferenced, so a foreign
+// document lane may destroy the target object without this registry reading
+// the freed key.
 // getElementReferences() is the explicit snapshot API: the returned set is
 // independent of later index mutation, but its addresses are only identities.
 // clang-format off
+struct LabelReferenceRegistration
+{
+    const App::Document* ownerDoc = nullptr;
+    bool mayLinkExternally = false;
+};
+
+struct ElementReferenceRegistration
+{
+    const App::Document* targetDoc = nullptr;
+    const App::Document* ownerDoc = nullptr;
+};
+
 static std::recursive_mutex linkReferenceMutex;
-static std::unordered_map<std::string, std::set<PropertyLinkBase*>> _LabelMap;
-static std::unordered_map<App::DocumentObject*, std::unordered_set<PropertyLinkBase*>> _ElementRefMap;
+static std::unordered_map<std::string, std::map<PropertyLinkBase*, LabelReferenceRegistration>> _LabelMap;
+static std::unordered_map<App::DocumentObject*, std::map<PropertyLinkBase*, ElementReferenceRegistration>> _ElementRefMap;
 // clang-format on
 
 PropertyLinkBase::PropertyLinkBase() = default;
@@ -95,6 +119,21 @@ PropertyLinkBase::~PropertyLinkBase()
 void PropertyLinkBase::setAllowExternal(bool allow)
 {
     setFlag(LinkAllowExternal, allow);
+    std::lock_guard lock(linkReferenceMutex);
+    if (_LabelRefs.empty()) {
+        return;
+    }
+    const bool mayLinkExternally = allow || isDerivedFrom<PropertyXLinkContainer>();
+    for (auto& label : _LabelRefs) {
+        auto it = _LabelMap.find(label);
+        if (it == _LabelMap.end()) {
+            continue;
+        }
+        auto entry = it->second.find(this);
+        if (entry != it->second.end()) {
+            entry->second.mayLinkExternally = mayLinkExternally;
+        }
+    }
 }
 
 void PropertyLinkBase::setSilentRestore(bool allow)
@@ -195,10 +234,19 @@ void PropertyLinkBase::registerLabelReferences(std::vector<std::string>&& labels
     if (reset) {
         unregisterLabelReferencesLocked();
     }
+    const auto* ownerDoc = documentFromPropertyContainer(getContainer());
+    const bool mayLinkExternally = testFlag(LinkAllowExternal)
+        || isDerivedFrom<PropertyXLinkContainer>();
     for (auto& label : labels) {
         auto res = _LabelRefs.insert(std::move(label));
-        if (res.second) {
-            _LabelMap[*res.first].insert(this);
+        auto& bucket = _LabelMap[*res.first];
+        auto entry = bucket.find(this);
+        if (entry == bucket.end()) {
+            bucket.emplace(this, LabelReferenceRegistration {ownerDoc, mayLinkExternally});
+        }
+        else {
+            entry->second.ownerDoc = ownerDoc;
+            entry->second.mayLinkExternally = mayLinkExternally;
         }
     }
 }
@@ -247,23 +295,44 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
         return ret;
     }
     // Hold the registry lock across the callbacks as well: a property may be
-    // destroyed by another lane, and its destructor unregisters under this same
-    // mutex before releasing the storage the callback is using.
+    // destroyed by another lane, and its concrete destructor unregisters under
+    // this same mutex before destroying its callback-visible members.
     std::lock_guard lock(linkReferenceMutex);
-    auto it = _LabelMap.find(obj->Label.getStrValue());
+    const std::string label = obj->Label.getStrValue();
+    auto it = _LabelMap.find(label);
     if (it == _LabelMap.end()) {
         return ret;
     }
-    std::string ref("$");
-    ref += obj->Label.getValue();
-    ref += '.';
-    for (auto prop : it->second) {
-        if (!prop->getContainer()) {
-            continue;
+    const auto* sourceDoc = obj->getDocument();
+    {
+        std::vector<std::pair<PropertyLinkBase*, LabelReferenceRegistration>> candidates;
+        candidates.reserve(it->second.size());
+        for (const auto& [prop, registration] : it->second) {
+            // Opaque document identity only: never touch the property or its
+            // container before this filter passes.
+            if (!registration.mayLinkExternally && registration.ownerDoc != sourceDoc) {
+                continue;
+            }
+            candidates.emplace_back(prop, registration);
         }
-        std::unique_ptr<Property> copy(prop->CopyOnLabelChange(obj, ref, newLabel));
-        if (copy) {
-            ret.emplace_back(prop, std::move(copy));
+        std::string ref("$");
+        ref += obj->Label.getValue();
+        ref += '.';
+        for (const auto& [prop, registration] : candidates) {
+            (void)registration;
+            // A callback may re-enter and empty the bucket. Re-check the live
+            // bucket under the still-held lock before touching the property.
+            auto live = _LabelMap.find(label);
+            if (live == _LabelMap.end() || live->second.find(prop) == live->second.end()) {
+                continue;
+            }
+            if (!prop->getContainer()) {
+                continue;
+            }
+            std::unique_ptr<Property> copy(prop->CopyOnLabelChange(obj, ref, newLabel));
+            if (copy) {
+                ret.emplace_back(prop, std::move(copy));
+            }
         }
     }
     return ret;
@@ -291,7 +360,13 @@ PropertyLinkBase::getElementReferences(DocumentObject* feature)
     if (it == _ElementRefMap.end()) {
         return {};
     }
-    return it->second;
+    std::unordered_set<PropertyLinkBase*> props;
+    props.reserve(it->second.size());
+    for (const auto& [prop, registration] : it->second) {
+        (void)registration;
+        props.insert(prop);
+    }
+    return props;
 }
 
 void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool reverse)
@@ -300,15 +375,25 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
         return;
     }
     // Copy the members for iteration, but keep the registry lock while every
-    // copied address is used. The copy tolerates re-entrant registration that
-    // changes the live set; the lock keeps registered properties alive.
+    // copied address is used. A re-entrant callback may change the live bucket;
+    // each copy is re-checked before use, and the lock keeps registered
+    // properties from being destroyed underneath the traversal.
     std::lock_guard lock(linkReferenceMutex);
     auto it = _ElementRefMap.find(feature);
     if (it == _ElementRefMap.end()) {
         return;
     }
-    std::unordered_set<PropertyLinkBase*> props = it->second;
+    std::vector<PropertyLinkBase*> props;
+    props.reserve(it->second.size());
+    for (const auto& [prop, registration] : it->second) {
+        (void)registration;
+        props.push_back(prop);
+    }
     for (auto prop : props) {
+        auto live = _ElementRefMap.find(feature);
+        if (live == _ElementRefMap.end() || live->second.find(prop) == live->second.end()) {
+            continue;
+        }
         if (prop->getContainer()) {
             try {
                 prop->updateElementReference(feature, reverse, true);
@@ -327,36 +412,54 @@ void PropertyLinkBase::updateElementReferences(DocumentObject* feature, bool rev
 
 void PropertyLinkBase::updateAllElementReferences(const std::vector<App::DocumentT>& newDocs, bool reverse)
 {
-    std::set<App::Document*> newDocSet;
+    std::set<const App::Document*> newDocSet;
     for (const auto& doc : newDocs) {
-        if (auto* d = doc.getDocument()) {
+        if (const auto* d = doc.getDocument()) {
             newDocSet.insert(d);
         }
     }
 
     // The copy keeps iteration valid across re-entrant registration; the lock
-    // is held while the copied properties and feature addresses are used.
+    // is held while the copied properties and feature addresses are used. The
+    // stored document identities decide whether an entry is relevant before
+    // either the target feature or the property is touched.
     std::lock_guard lock(linkReferenceMutex);
     decltype(_ElementRefMap) references = _ElementRefMap;
-    for (const auto& reference : references) {
-        const bool targetIsNew = newDocSet.contains(reference.first->getDocument());
-        for (auto prop : reference.second) {
-            if (prop->getContainer()) {
-                const auto docObj = freecad_cast<App::DocumentObject*>(prop->getContainer());
-                if (!docObj || (!targetIsNew && !newDocSet.contains(docObj->getDocument()))) {
-                    continue;
-                }
-                try {
-                    prop->updateElementReference(reference.first, reverse, true);
-                }
-                catch (Base::Exception& e) {
-                    e.reportException();
-                    FC_ERR("Failed to update element reference of " << propertyName(prop));
-                }
-                catch (std::exception& e) {
-                    FC_ERR("Failed to update element reference of " << propertyName(prop) << ": "
-                                                                    << e.what());
-                }
+    for (const auto& [feature, bucket] : references) {
+        for (const auto& [prop, registration] : bucket) {
+            const bool targetIsNew = newDocSet.contains(registration.targetDoc);
+            const bool ownerIsNew = newDocSet.contains(registration.ownerDoc);
+            if (!targetIsNew && !ownerIsNew) {
+                continue;
+            }
+            // A callback may have unregistered this entry or changed its
+            // documents. Re-check the live registration before using it.
+            auto liveFeature = _ElementRefMap.find(feature);
+            if (liveFeature == _ElementRefMap.end()) {
+                continue;
+            }
+            auto liveProp = liveFeature->second.find(prop);
+            if (liveProp == liveFeature->second.end()) {
+                continue;
+            }
+            const bool liveTargetIsNew = newDocSet.contains(liveProp->second.targetDoc);
+            const bool liveOwnerIsNew = newDocSet.contains(liveProp->second.ownerDoc);
+            if (!liveTargetIsNew && !liveOwnerIsNew) {
+                continue;
+            }
+            if (!prop->getContainer()) {
+                continue;
+            }
+            try {
+                prop->updateElementReference(feature, reverse, true);
+            }
+            catch (Base::Exception& e) {
+                e.reportException();
+                FC_ERR("Failed to update element reference of " << propertyName(prop));
+            }
+            catch (std::exception& e) {
+                FC_ERR("Failed to update element reference of " << propertyName(prop) << ": "
+                                                                << e.what());
             }
         }
     }
@@ -365,8 +468,18 @@ void PropertyLinkBase::updateAllElementReferences(const std::vector<App::Documen
 void PropertyLinkBase::registerElementReference(App::DocumentObject* feature)
 {
     std::lock_guard lock(linkReferenceMutex);
+    const auto* targetDoc = feature->getDocument();
+    const auto* ownerDoc = documentFromPropertyContainer(getContainer());
     _ElementRefs.insert(feature);
-    _ElementRefMap[feature].insert(this);
+    auto& bucket = _ElementRefMap[feature];
+    auto entry = bucket.find(this);
+    if (entry == bucket.end()) {
+        bucket.emplace(this, ElementReferenceRegistration {targetDoc, ownerDoc});
+    }
+    else {
+        entry->second.targetDoc = targetDoc;
+        entry->second.ownerDoc = ownerDoc;
+    }
 }
 
 void PropertyLinkBase::_registerElementReference(App::DocumentObject* obj,
@@ -769,6 +882,10 @@ PropertyLink::PropertyLink() = default;
 
 PropertyLink::~PropertyLink()
 {
+    // Unregister before the derived members (for example _pcLink) are torn
+    // down; an in-flight update must not observe a partially destroyed link.
+    unregisterLabelReferences();
+    unregisterElementReference();
     resetLinkNoNotify();
 }
 
@@ -991,6 +1108,10 @@ PropertyLinkList::PropertyLinkList() = default;
 
 PropertyLinkList::~PropertyLinkList()
 {
+    // Unregister before the derived member list is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+
     // in case this property gety dynamically removed
 
     // maintain the back link in the DocumentObject class
@@ -1462,6 +1583,10 @@ PropertyLinkSub::PropertyLinkSub() = default;
 
 PropertyLinkSub::~PropertyLinkSub()
 {
+    // Unregister before _pcLinkSub, _cSubList and _ShadowSubList are destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+
     // in case this property is dynamically removed
 
     if (_pcLinkSub && getContainer()
@@ -2350,6 +2475,10 @@ PropertyLinkSubList::PropertyLinkSubList() = default;
 
 PropertyLinkSubList::~PropertyLinkSubList()
 {
+    // Unregister before _lValueList and _lSubList are destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+
     // in case this property is dynamically removed
 
     // maintain backlinks
@@ -3993,6 +4122,9 @@ PropertyXLink::PropertyXLink(bool _allowPartial, PropertyLinkBase* parent)
 
 PropertyXLink::~PropertyXLink()
 {
+    // Unregister before the derived link state is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
     try {
         unlink();
     } catch (std::bad_weak_ptr &) {
@@ -5079,7 +5211,12 @@ PropertyXLinkSub::PropertyXLinkSub(bool allowPartial, PropertyLinkBase* parent)
     : PropertyXLink(allowPartial, parent)
 {}
 
-PropertyXLinkSub::~PropertyXLinkSub() = default;
+PropertyXLinkSub::~PropertyXLinkSub()
+{
+    // Unregister before the derived subname state is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+}
 
 bool PropertyXLinkSub::upgrade(Base::XMLReader& reader, const char* typeName)
 {
@@ -5130,7 +5267,12 @@ PropertyXLinkSubList::PropertyXLinkSubList()
     setSyncSubObject(true);
 }
 
-PropertyXLinkSubList::~PropertyXLinkSubList() = default;
+PropertyXLinkSubList::~PropertyXLinkSubList()
+{
+    // Unregister before the derived _Links state is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+}
 
 namespace
 {
@@ -6063,7 +6205,12 @@ TYPESYSTEM_SOURCE(App::PropertyXLinkList, App::PropertyXLinkSubList)
 
 PropertyXLinkList::PropertyXLinkList() = default;
 
-PropertyXLinkList::~PropertyXLinkList() = default;
+PropertyXLinkList::~PropertyXLinkList()
+{
+    // Unregister before the derived _Links state is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+}
 
 PyObject* PropertyXLinkList::getPyObject()
 {
@@ -6114,7 +6261,12 @@ PropertyXLinkContainer::PropertyXLinkContainer()
     _LinkRestored = false;
 }
 
-PropertyXLinkContainer::~PropertyXLinkContainer() = default;
+PropertyXLinkContainer::~PropertyXLinkContainer()
+{
+    // Unregister before the derived dependency state is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+}
 
 void PropertyXLinkContainer::afterRestore()
 {
