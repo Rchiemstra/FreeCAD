@@ -26,7 +26,9 @@ namespace Internal
 AppExport void ensureGenericIsolatedRecomputeRegistered();
 
 /** Fires after getInListRecursive() and before those pointers are dereferenced. */
-AppExport std::atomic<void (*)()>& recursiveInListPlanTestHook() noexcept;
+using RecursiveInListPlanTestHook = std::atomic<void (*)()>;
+
+AppExport RecursiveInListPlanTestHook& recursiveInListPlanTestHook() noexcept;
 
 /** Build the immutable one-feature or downstream-recursive recompute plan. */
 [[nodiscard]] AppExport DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
