@@ -202,15 +202,21 @@ void waitForOtherCallbacks(const std::shared_ptr<CallbackGate>& gate)
         return;
     }
     const auto self = std::this_thread::get_id();
-    std::unique_lock lock(gate->mutex);
-    if (!hasOtherCallbackThread(*gate, self)) {
-        return;
-    }
+    // Declare the GIL release before the lock so the lock (and its mutex) is
+    // destroyed first. Restoring the GIL while still owning gate->mutex can
+    // deadlock against a GIL-owning thread that starts an ActiveCallback for
+    // a remaining registration.
     std::unique_ptr<Base::PyGILStateRelease> release;
-    if (Py_IsInitialized() && PyGILState_Check()) {
-        release = std::make_unique<Base::PyGILStateRelease>();
+    {
+        std::unique_lock lock(gate->mutex);
+        if (!hasOtherCallbackThread(*gate, self)) {
+            return;
+        }
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release = std::make_unique<Base::PyGILStateRelease>();
+        }
+        gate->changed.wait(lock, [&] { return !hasOtherCallbackThread(*gate, self); });
     }
-    gate->changed.wait(lock, [&] { return !hasOtherCallbackThread(*gate, self); });
 }
 
 class ActiveCallback
