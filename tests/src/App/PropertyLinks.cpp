@@ -685,6 +685,47 @@ TEST_F(PropertyLinksReferenceRegistryTest, LabelUpdateSkipsForeignNonExternalSam
     delete property;
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, UpdatesSkipExpiredOwnerGateWithoutDereferencing)
+{
+    ForeignDocument foreign("link_expired_owner");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* foreignOwner = foreign.document->addObject<App::FeatureTest>("ForeignOwner");
+    ASSERT_NE(foreignOwner, nullptr);
+
+    std::atomic<bool> labelTouched {false};
+    TouchRecordingProperty labelProperty(labelTouched);
+    labelProperty.setAllowExternal(true);
+    labelProperty.setContainer(foreignOwner);
+    labelProperty.registerLabelReferences({_child->Label.getStrValue()});
+
+    std::atomic<bool> elementCalled {false};
+    ElementUpdateRecordingProperty elementProperty(elementCalled);
+    elementProperty.setContainer(foreignOwner);
+    std::string sub = "Face1";
+    App::PropertyLinkBase::ShadowSub shadow;
+    shadow.newName = "Face1";
+    elementProperty._registerElementReference(_child, sub, shadow);
+
+    App::GetApplication().closeDocument(foreign.name.c_str());
+    foreign.document = nullptr;
+
+    // The owner document is gone, so its lifetime gate is expired. All three
+    // update paths must skip the registrations without touching the stored
+    // (now dangling) owner pointer.
+    (void)App::PropertyLinkBase::updateLabelReferences(_child, "Renamed");
+    EXPECT_FALSE(labelTouched.load(std::memory_order_acquire));
+
+    App::PropertyLinkBase::updateElementReferences(_child);
+    EXPECT_FALSE(elementCalled.load(std::memory_order_acquire));
+
+    const std::vector<App::DocumentT> documents {App::DocumentT(_doc)};
+    App::PropertyLinkBase::updateAllElementReferences(documents);
+    EXPECT_FALSE(elementCalled.load(std::memory_order_acquire));
+
+    labelProperty.unregisterLabelReferences();
+    elementProperty.unregisterElementReference();
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, ActivePropertyDestructionWaitsForItsCallback)
 {
     auto state = std::make_shared<SharedLabelState>();
