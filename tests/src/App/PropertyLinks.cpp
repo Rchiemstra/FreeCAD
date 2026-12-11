@@ -136,6 +136,19 @@ void PoisonedGeoFeature::operator delete(void* pointer) noexcept
 
 }  // namespace PropertyLinksReferenceRegistry
 
+namespace Base
+{
+// Gives the App tests the same narrow before-restore hook as the Base tests.
+class PyGILStateReleaseTestAccess
+{
+public:
+    static void setBeforeRestoreHook(void (*hook)())
+    {
+        PyGILStateRelease::setBeforeRestoreHook(hook);
+    }
+};
+}  // namespace Base
+
 namespace
 {
 
@@ -164,6 +177,119 @@ struct BlockingLabelState
 {
     std::promise<void> entered;
     std::promise<void> release;
+};
+
+/// Coordinates the wait-completion/GIL-restore interleaving regression.
+///
+/// A label callback is kept active on one thread, a waiter unregisters the
+/// label registration (the element registration stays live), and at the
+/// waiter's PyGILStateRelease before-restore point a contender starts an
+/// element callback on the same property. If the waiter still owns the
+/// callback gate mutex at that point, the contender cannot enter.
+struct CallbackGateGilRestoreState
+{
+    std::promise<void> labelEnteredPromise;
+    std::promise<void> labelReleasePromise;
+    std::promise<void> startContenderPromise;
+    std::promise<void> contenderEnteredPromise;
+    std::promise<void> contenderFinishedPromise;
+    std::promise<void> waiterFinishedPromise;
+    std::promise<void> labelUpdaterFinishedPromise;
+    std::promise<void> waiterAcquiredGilPromise;
+
+    std::future<void> labelEntered = labelEnteredPromise.get_future();
+    std::future<void> labelRelease = labelReleasePromise.get_future();
+    std::shared_future<void> startContender = startContenderPromise.get_future().share();
+    std::future<void> contenderEntered = contenderEnteredPromise.get_future();
+    std::future<void> contenderFinished = contenderFinishedPromise.get_future();
+    std::future<void> waiterFinished = waiterFinishedPromise.get_future();
+    std::future<void> labelUpdaterFinished = labelUpdaterFinishedPromise.get_future();
+    std::future<void> waiterAcquiredGil = waiterAcquiredGilPromise.get_future();
+
+    std::atomic<bool> labelEnteredSet {false};
+    std::atomic<bool> startSignalled {false};
+    std::atomic<bool> contenderEnteredSet {false};
+    std::atomic<bool> atRestorePoint {false};
+    std::atomic<bool> contenderEnteredBeforeRestore {false};
+    std::atomic<bool> contenderSawGil {false};
+    std::atomic<bool> hookTimedOut {false};
+    std::atomic<bool> labelWaitTimedOut {false};
+    std::atomic<bool> contenderWaitTimedOut {false};
+
+    void signalLabelEntered()
+    {
+        if (!labelEnteredSet.exchange(true, std::memory_order_acq_rel)) {
+            labelEnteredPromise.set_value();
+        }
+    }
+
+    void signalContenderEntered()
+    {
+        if (!contenderEnteredSet.exchange(true, std::memory_order_acq_rel)) {
+            contenderEnteredPromise.set_value();
+        }
+    }
+};
+
+std::atomic<CallbackGateGilRestoreState*> callbackGateGilRestoreState {nullptr};
+
+/// Runs inside the waiter's PyGILStateRelease destructor, immediately before
+/// PyEval_RestoreThread. Starts the remaining-registration callback and waits
+/// with a deadline for it to take the callback gate mutex.
+void onBeforeCallbackGateGilRestore()
+{
+    auto* state = callbackGateGilRestoreState.load(std::memory_order_acquire);
+    if (!state) {
+        return;
+    }
+    state->atRestorePoint.store(true, std::memory_order_release);
+    if (!state->startSignalled.exchange(true, std::memory_order_acq_rel)) {
+        state->startContenderPromise.set_value();
+    }
+    if (state->contenderEntered.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        state->hookTimedOut.store(true, std::memory_order_release);
+        return;
+    }
+    state->contenderEnteredBeforeRestore.store(true, std::memory_order_release);
+}
+
+/// Label callback blocks until released; element callback takes the GIL.
+class CallbackGateGilRestoreProperty: public App::PropertyLinkSub
+{
+public:
+    explicit CallbackGateGilRestoreProperty(CallbackGateGilRestoreState& state)
+        : _state(state)
+    {}
+
+    App::Property* CopyOnLabelChange(
+        App::DocumentObject* obj,
+        const std::string& ref,
+        const char* newLabel
+    ) const override
+    {
+        (void)obj;
+        (void)ref;
+        (void)newLabel;
+        _state.signalLabelEntered();
+        if (_state.labelRelease.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+            _state.labelWaitTimedOut.store(true, std::memory_order_release);
+        }
+        return nullptr;
+    }
+
+    void updateElementReference(App::DocumentObject* feature, bool reverse, bool notify) override
+    {
+        (void)feature;
+        (void)reverse;
+        (void)notify;
+        PyGILState_STATE gil = PyGILState_Ensure();
+        _state.contenderSawGil.store(PyGILState_Check(), std::memory_order_release);
+        _state.signalContenderEntered();
+        PyGILState_Release(gil);
+    }
+
+private:
+    CallbackGateGilRestoreState& _state;
 };
 
 /// Records whether a label update ever calls into this property.
@@ -760,6 +886,170 @@ TEST_F(PropertyLinksReferenceRegistryTest, ActivePropertyDestructionWaitsForItsC
     updater.join();
     EXPECT_EQ(deletion.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     destroyer.join();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, WaitCompletionReleasesCallbackGateBeforeGilRestore)
+{
+    // The GTest thread may start out holding the GIL. Release it so the
+    // GIL-acquisition barrier below observes the waiter's own release inside
+    // waitForOtherCallbacks, not this thread's ownership.
+    struct MainGilRelease
+    {
+        PyThreadState* saved {nullptr};
+        MainGilRelease()
+        {
+            if (PyGILState_Check()) {
+                saved = PyEval_SaveThread();
+            }
+        }
+        ~MainGilRelease()
+        {
+            if (saved) {
+                PyEval_RestoreThread(saved);
+            }
+        }
+        MainGilRelease(const MainGilRelease&) = delete;
+        MainGilRelease& operator=(const MainGilRelease&) = delete;
+    } mainGilRelease;
+
+    CallbackGateGilRestoreState state;
+    std::unique_ptr<CallbackGateGilRestoreProperty> property(
+        new CallbackGateGilRestoreProperty(state));
+    property->setContainer(_ownerC);
+    property->registerLabelReferences({_ownerC->Label.getStrValue()});
+    registerElement(*property);
+
+    struct HookScope
+    {
+        HookScope()
+        {
+            Base::PyGILStateReleaseTestAccess::setBeforeRestoreHook(
+                &onBeforeCallbackGateGilRestore);
+        }
+        ~HookScope()
+        {
+            Base::PyGILStateReleaseTestAccess::setBeforeRestoreHook(nullptr);
+            callbackGateGilRestoreState.store(nullptr, std::memory_order_release);
+        }
+    } hookScope;
+    callbackGateGilRestoreState.store(&state, std::memory_order_release);
+
+    std::thread labelUpdater([&] {
+        App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed");
+        state.labelUpdaterFinishedPromise.set_value();
+    });
+    std::thread waiter;
+    std::thread contender;
+
+    struct ThreadScope
+    {
+        std::thread& labelUpdater;
+        std::thread& waiter;
+        std::thread& contender;
+        CallbackGateGilRestoreState& state;
+        ~ThreadScope()
+        {
+            try {
+                state.labelReleasePromise.set_value();
+            }
+            catch (const std::future_error&) {
+            }
+            try {
+                state.startContenderPromise.set_value();
+            }
+            catch (const std::future_error&) {
+            }
+            auto joinWhenReady = [](std::thread& thread, std::future<void>& finished) {
+                if (!thread.joinable()) {
+                    return;
+                }
+                if (finished.wait_for(std::chrono::seconds(10)) == std::future_status::ready) {
+                    thread.join();
+                }
+                else {
+                    thread.detach();
+                }
+            };
+            joinWhenReady(labelUpdater, state.labelUpdaterFinished);
+            joinWhenReady(waiter, state.waiterFinished);
+            joinWhenReady(contender, state.contenderFinished);
+        }
+    } threadScope {labelUpdater, waiter, contender, state};
+
+    ASSERT_EQ(
+        state.labelEntered.wait_for(std::chrono::seconds(10)),
+        std::future_status::ready
+    ) << "the label callback never became active";
+
+    // The waiter unregisters the label registration while the label callback
+    // is active. The element registration keeps the callback gate alive, so
+    // the waiter releases the GIL and waits for the label callback to finish.
+    {
+        // Hold the GIL until the waiter thread is blocked on it, then hand it
+        // over. This makes the acquisition below a real handshake instead of
+        // a race with thread startup.
+        PyGILState_STATE mainGil = PyGILState_Ensure();
+        waiter = std::thread([&] {
+            PyGILState_STATE gil = PyGILState_Ensure();
+            state.waiterAcquiredGilPromise.set_value();
+            property->unregisterLabelReferences();
+            PyGILState_Release(gil);
+            state.waiterFinishedPromise.set_value();
+        });
+        PyGILState_Release(mainGil);
+    }
+
+    EXPECT_EQ(
+        state.waiterAcquiredGil.wait_for(std::chrono::seconds(10)),
+        std::future_status::ready
+    ) << "the waiter never acquired the GIL";
+
+    // Acquiring the GIL now proves the waiter released it inside
+    // waitForOtherCallbacks after observing the active label callback.
+    {
+        PyGILState_STATE gil = PyGILState_Ensure();
+        PyGILState_Release(gil);
+    }
+
+    // The remaining element registration can start a callback at the waiter's
+    // before-restore point. In the fixed code it takes the callback gate
+    // before the waiter restores the GIL; in the buggy code the waiter still
+    // owns the gate mutex and the contender cannot enter.
+    contender = std::thread([&] {
+        if (state.startContender.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+            state.contenderWaitTimedOut.store(true, std::memory_order_release);
+            state.contenderFinishedPromise.set_value();
+            return;
+        }
+        App::PropertyLinkBase::updateElementReferences(_child);
+        state.contenderFinishedPromise.set_value();
+    });
+
+    state.labelReleasePromise.set_value();
+
+    EXPECT_EQ(
+        state.waiterFinished.wait_for(std::chrono::seconds(20)),
+        std::future_status::ready
+    ) << "the waiter did not finish; a callback gate/GIL lock-order hang";
+    EXPECT_EQ(
+        state.contenderFinished.wait_for(std::chrono::seconds(10)),
+        std::future_status::ready
+    ) << "the remaining-registration callback did not finish";
+    EXPECT_EQ(
+        state.labelUpdaterFinished.wait_for(std::chrono::seconds(10)),
+        std::future_status::ready
+    ) << "the label callback did not finish";
+
+    EXPECT_TRUE(state.atRestorePoint.load(std::memory_order_acquire))
+        << "the GIL restore hook never ran";
+    EXPECT_FALSE(state.hookTimedOut.load(std::memory_order_acquire))
+        << "the callback gate mutex was still held at the GIL restore point";
+    EXPECT_TRUE(state.contenderEnteredBeforeRestore.load(std::memory_order_acquire))
+        << "the remaining element callback could not enter before the GIL restore";
+    EXPECT_TRUE(state.contenderSawGil.load(std::memory_order_acquire))
+        << "the remaining element callback did not own the GIL when it ran";
+    EXPECT_FALSE(state.labelWaitTimedOut.load(std::memory_order_acquire));
+    EXPECT_FALSE(state.contenderWaitTimedOut.load(std::memory_order_acquire));
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, SiblingDestructionDuringUpdateIsNonBlockingAndSafe)
