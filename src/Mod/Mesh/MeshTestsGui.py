@@ -15,6 +15,7 @@ class PivyTestCases(unittest.TestCase):
         self.planarMesh = []
         FreeCAD.newDocument("MeshTest")
         self.doc = FreeCAD.ActiveDocument
+        self.doc_name = self.doc.Name
 
     def _mesh_points(self):
         self.planarMesh.append([-16.097176, -29.891157, 15.987688])
@@ -64,6 +65,17 @@ class PivyTestCases(unittest.TestCase):
         det = coin.cast(det, det.getTypeId().getName().getString())
         self.assertEqual(det.getFaceIndex(), 1)
 
+    def testCloseDocumentAfterMeshPropertyAccess(self):
+        # Closing a document destroys the mesh property, which owns the Python
+        # wrapper created by the property access below.
+        self._show_mesh(self._mesh_points())
+        feature = self.doc.ActiveObject
+        self.assertEqual(feature.Mesh.CountFacets, 2)
+        self.assertEqual(feature.Mesh.CountFacets, 2)
+        del feature
+        close_document(self.doc)
+        self.assertNotIn(self.doc_name, FreeCAD.listDocuments())
+
     def testPrimitiveCount(self):
         planarMeshObject = self._mesh_points()
 
@@ -78,5 +90,6 @@ class PivyTestCases(unittest.TestCase):
         self.assertEqual(mesh_tc, 2)
 
     def tearDown(self):
-        if self.doc.Name in FreeCAD.listDocuments():
-            close_document(self.doc)
+        # The document may already be closed by the test; its handle is invalid then.
+        if self.doc_name in FreeCAD.listDocuments():
+            close_document(FreeCAD.getDocument(self.doc_name))
