@@ -7855,8 +7855,20 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // recompute callers; the derived pass selects dirty work and downstream
     // dependents only.
     const bool forceFeatureExecution = force && !collaborationDerivedRecomputeGranted();
+    // Pointer identity against the owning array. containsObject() and getDocument()
+    // both dereference, so a foreign object named by the caller must be dropped
+    // before dependency collection, not after it.
+    const std::unordered_set<DocumentObject*> documentObjects(
+        d->objectArray.begin(), d->objectArray.end());
+    std::vector<DocumentObject*> requested;
+    requested.reserve(objs.size());
+    for (auto* object : objs) {
+        if (documentObjects.contains(object)) {
+            requested.push_back(object);
+        }
+    }
     const auto ordered = getDependencyList(
-        objs.empty() ? d->objectArray : objs,
+        objs.empty() ? d->objectArray : requested,
         DepSort | options);
     // Legacy recompute decides whether each downstream object must execute
     // only after its upstream dependencies have committed.  A detached plan
@@ -7866,8 +7878,6 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // has already omitted it.
     std::unordered_set<DocumentObject*> scheduled;
     scheduled.reserve(ordered.size());
-    const std::unordered_set<DocumentObject*> documentObjects(
-        d->objectArray.begin(), d->objectArray.end());
     for (auto* object : ordered) {
         if (!documentObjects.contains(object)) {
             continue;
