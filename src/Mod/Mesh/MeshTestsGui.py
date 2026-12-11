@@ -48,6 +48,11 @@ class PivyTestCases(unittest.TestCase):
             "visible": feature.ViewObject.Visibility if feature else None,
         }
 
+    def _close_foreign_document(self, name):
+        if name in FreeCAD.listDocuments():
+            close_document(FreeCAD.getDocument(name))
+        FreeCAD.setActiveDocument(self.doc_name)
+
     def testRayPick(self):
         planarMeshObject = self._mesh_points()
         self._show_mesh(planarMeshObject)
@@ -103,9 +108,20 @@ class PivyTestCases(unittest.TestCase):
             pc.apply(fixture_view.getSceneGraph())
             self.assertEqual(pc.getTriangleCount() - before, 2)
         finally:
-            if other_name in FreeCAD.listDocuments():
-                close_document(FreeCAD.getDocument(other_name))
-            FreeCAD.setActiveDocument(self.doc_name)
+            self._close_foreign_document(other_name)
+
+    def testForeignDocumentCleanupAfterClose(self):
+        other = FreeCAD.newDocument("MeshForeign")
+        other_name = other.Name
+        try:
+            self.assertEqual(FreeCAD.activeDocument().Name, other_name)
+            close_document(other)
+            self.assertNotIn(other_name, FreeCAD.listDocuments())
+            self._close_foreign_document(other_name)
+            self.assertNotIn(other_name, FreeCAD.listDocuments())
+            self.assertEqual(FreeCAD.activeDocument().Name, self.doc_name)
+        finally:
+            self._close_foreign_document(other_name)
 
     def testPrimitiveCount(self):
         planarMeshObject = self._mesh_points()
