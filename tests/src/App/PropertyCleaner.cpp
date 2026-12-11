@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <functional>
@@ -148,33 +149,99 @@ public:
     }
 };
 
+// Releases worker threads from their start wait without polling. A missed
+// deadline marks the gate expired and wakes every waiter so the test can join.
+class StartGate
+{
+public:
+    explicit StartGate(std::chrono::milliseconds timeout)
+        : timeout(timeout)
+    {}
+
+    bool wait()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!condition.wait_until(lock, std::chrono::steady_clock::now() + timeout, [this] {
+                return opened || expired;
+            })) {
+            expired = true;
+            condition.notify_all();
+            return false;
+        }
+        return opened && !expired;
+    }
+
+    void open()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            opened = true;
+        }
+        condition.notify_all();
+    }
+
+    bool timedOut() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return expired;
+    }
+
+private:
+    const std::chrono::milliseconds timeout;
+    mutable std::mutex mutex;
+    std::condition_variable condition;
+    bool opened {false};
+    bool expired {false};
+};
+
 class ReusableBarrier
 {
 public:
-    explicit ReusableBarrier(int count)
+    ReusableBarrier(int count, std::chrono::milliseconds timeout)
         : count(count)
+        , timeout(timeout)
     {}
 
-    void wait()
+    // Returns false if the deadline expired before all participants arrived.
+    // The failing waiter aborts the barrier and wakes the others so no thread
+    // stays blocked and the test join cannot hang.
+    bool wait()
     {
         std::unique_lock<std::mutex> lock(mutex);
+        if (aborted) {
+            return false;
+        }
         const int current = generation;
         if (++waiting == count) {
             waiting = 0;
             ++generation;
             condition.notify_all();
+            return true;
         }
-        else {
-            condition.wait(lock, [this, current] { return generation != current; });
+        if (!condition.wait_until(lock, std::chrono::steady_clock::now() + timeout, [this, current] {
+                return generation != current || aborted;
+            })) {
+            aborted = true;
+            condition.notify_all();
+            return false;
         }
+        return !aborted;
+    }
+
+    bool timedOut() const
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return aborted;
     }
 
 private:
     const int count;
+    const std::chrono::milliseconds timeout;
     int waiting {0};
     int generation {0};
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::condition_variable condition;
+    bool aborted {false};
 };
 
 struct DestructionRecord
@@ -239,6 +306,7 @@ public:
     ReusableBarrier* firstCallbackBarrier {nullptr};
     std::atomic<int>* callbacks {nullptr};
     std::atomic<int>* earlyDestructions {nullptr};
+    std::atomic<int>* syncFailures {nullptr};
 
     void onChanged(const App::Property* property) override
     {
@@ -252,7 +320,9 @@ public:
         if (firstCallbackBarrier) {
             auto* barrier = firstCallbackBarrier;
             firstCallbackBarrier = nullptr;
-            barrier->wait();
+            if (!barrier->wait() && syncFailures) {
+                syncFailures->fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
 };
@@ -329,12 +399,14 @@ TEST(PropertyCleaner, ConcurrentDetachedRestorationDestroysOnOwningThread)
 {
     constexpr int threadCount = 4;
     constexpr int iterations = 50;
+    constexpr auto syncTimeout = std::chrono::seconds(15);
 
     std::vector<DestructionRecord> records(threadCount);
     std::atomic<int> callbacks {0};
     std::atomic<int> earlyDestructions {0};
-    ReusableBarrier firstCallbackBarrier(threadCount);
-    std::atomic<bool> start {false};
+    std::atomic<int> syncFailures {0};
+    StartGate startGate(syncTimeout);
+    ReusableBarrier firstCallbackBarrier(threadCount, syncTimeout);
 
     auto worker = [&](int index) {
         records[index].owner = std::this_thread::get_id();
@@ -342,10 +414,12 @@ TEST(PropertyCleaner, ConcurrentDetachedRestorationDestroysOnOwningThread)
         container.record = &records[index];
         container.callbacks = &callbacks;
         container.earlyDestructions = &earlyDestructions;
+        container.syncFailures = &syncFailures;
         container.firstCallbackBarrier = &firstCallbackBarrier;
 
-        while (!start.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
+        if (!startGate.wait()) {
+            syncFailures.fetch_add(1, std::memory_order_relaxed);
+            return;
         }
 
         for (int iteration = 0; iteration < iterations; ++iteration) {
@@ -367,10 +441,15 @@ TEST(PropertyCleaner, ConcurrentDetachedRestorationDestroysOnOwningThread)
     for (int index = 0; index < threadCount; ++index) {
         workers.emplace_back(worker, index);
     }
-    start.store(true, std::memory_order_release);
+    startGate.open();
     for (auto& workerThread : workers) {
         workerThread.join();
     }
+
+    EXPECT_FALSE(startGate.timedOut()) << "workers timed out waiting for the start signal";
+    EXPECT_FALSE(firstCallbackBarrier.timedOut())
+        << "workers timed out at the first-callback barrier";
+    EXPECT_EQ(syncFailures.load(), 0) << "a synchronization deadline expired";
 
     for (const auto& record : records) {
         EXPECT_EQ(record.constructed.load(), 2 * iterations);
