@@ -1409,7 +1409,12 @@ class ViewProviderJoint:
         return None
 
     def doubleClicked(self, vobj):
-        return self.editJoint(vobj)
+        # The joint editor owns the activation even when it refuses to switch
+        # away from an invalid pending edit. Returning False would fall through
+        # to QTreeWidget's inline label editing, whose rename transaction
+        # commits that pending edit before the user can Cancel it.
+        self.editJoint(vobj)
+        return True
 
     def editJoint(self, vobj):
         if activeTask is not None:

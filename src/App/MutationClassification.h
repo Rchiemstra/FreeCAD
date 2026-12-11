@@ -7,6 +7,7 @@
 #include <FCGlobal.h>
 #include <Base/Exception.h>
 
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -63,6 +64,30 @@ public:
     LivePresentationRefreshScope(const LivePresentationRefreshScope&) = delete;
     LivePresentationRefreshScope& operator=(const LivePresentationRefreshScope&) = delete;
     ~LivePresentationRefreshScope() noexcept;
+
+    [[nodiscard]] bool acquired() const noexcept
+    {
+        return _acquired;
+    }
+
+private:
+    bool _acquired {false};
+};
+
+/**
+ * Nonblocking lease for a foreign recompute touch.
+ *
+ * Acquired only while no mutation target, refresh, or recovery admission is
+ * active. Otherwise \p retry is queued and run once those blockers clear.
+ * The retry must only repost work; it must not touch a document inline.
+ */
+class AppExport CollaborationExternalTouchLease
+{
+public:
+    explicit CollaborationExternalTouchLease(std::function<void()> retry = {});
+    CollaborationExternalTouchLease(const CollaborationExternalTouchLease&) = delete;
+    CollaborationExternalTouchLease& operator=(const CollaborationExternalTouchLease&) = delete;
+    ~CollaborationExternalTouchLease() noexcept;
 
     [[nodiscard]] bool acquired() const noexcept
     {

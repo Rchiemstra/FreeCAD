@@ -685,13 +685,6 @@ bool Application::closeDocument(const char* name)
             std::this_thread::get_id());
     };
     bool collaborationAccessGateSealed = false;
-    BOOST_SCOPE_EXIT_ALL(&) {
-        if (collaborationAccessGateSealed) {
-            std::lock_guard lock(collaborationLifetimeGate->mutex);
-            collaborationLifetimeGate->sealed = false;
-            collaborationLifetimeGate->changed.notify_all();
-        }
-    };
 
     // A close requested recursively from a collaboration service call cannot
     // drain its own lifetime admission. Reject before sealing either gate.
@@ -699,19 +692,6 @@ bool Application::closeDocument(const char* name)
         return false;
     }
 
-    // A GUI owner thread cannot pump its dispatcher while waiting in close.
-    // Atomically reject close if any service call is active, otherwise seal
-    // before proceeding. Headless/non-owner close uses the two-phase
-    // Closing-then-seal path below so already-begun calls can observe Closing.
-    if (MainThreadSignalConfig::hasHooks()
-        && MainThreadSignalConfig::isMainThread()) {
-        std::lock_guard lock(collaborationLifetimeGate->mutex);
-        if (collaborationLifetimeGate->activeAccesses != 0) {
-            return false;
-        }
-        collaborationLifetimeGate->sealed = true;
-        collaborationAccessGateSealed = true;
-    }
 
     // Serialize final lifecycle admission with commit and capture admission.
     // The identity is marked closing before this lock is released, so no new
@@ -745,11 +725,36 @@ bool Application::closeDocument(const char* name)
         }
     };
 
+    // Declared after the cancel scope so a refused close unseals the gate
+    // before cancelApplicationClose() wakes the owner thread.
+    BOOST_SCOPE_EXIT_ALL(&) {
+        if (collaborationAccessGateSealed) {
+            std::lock_guard lock(collaborationLifetimeGate->mutex);
+            collaborationLifetimeGate->sealed = false;
+            collaborationLifetimeGate->changed.notify_all();
+        }
+    };
+
+    // GUI close seals after the lane claim. Headless close still seals only
+    // once Closing has been published, below.
+    if (MainThreadSignalConfig::hasHooks()
+        && MainThreadSignalConfig::isMainThread()) {
+        std::lock_guard lock(collaborationLifetimeGate->mutex);
+        if (collaborationLifetimeGate->activeAccesses != 0) {
+            return false;
+        }
+        collaborationLifetimeGate->sealed = true;
+        collaborationAccessGateSealed = true;
+    }
+
     if (atomicPresentationMutationAdmissionHeldFor(*pos->second)) {
         return false;
     }
 
     enforceAtomicPresentationMutationTarget(pos->second);
+    if (const auto hook = _preCollaborationClosingTestHook.load(std::memory_order_acquire)) {
+        hook();
+    }
     const auto preparedClose = _collaborationRegistry->prepareDocumentClose(*pos->second);
     if (!preparedClose) {
         throw Base::RuntimeError("Document collaboration identity is missing during close");
