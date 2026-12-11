@@ -27,7 +27,8 @@ class PivyTestCases(unittest.TestCase):
         return Mesh.Mesh(self.planarMesh)
 
     def _show_mesh(self, mesh_object):
-        Mesh.show(mesh_object)
+        feature = self.doc.addObject("Mesh::Feature", "Mesh")
+        feature.Mesh = mesh_object
         recompute_document(self.doc)
         FreeCADGui.updateGui()
 
@@ -47,54 +48,10 @@ class PivyTestCases(unittest.TestCase):
             "visible": feature.ViewObject.Visibility if feature else None,
         }
 
-    def _primitive_view_state(self, view):
-        # Read identities without pumping events or requesting presentation admission.
-        try:
-            app_doc = FreeCAD.activeDocument()
-            gui_doc = FreeCADGui.ActiveDocument
-            fixture_gui = FreeCADGui.getDocument(self.doc_name)
-            return {
-                "fixture_document": self.doc_name,
-                "active_app_document": app_doc.Name if app_doc else None,
-                "active_gui_document": gui_doc.Document.Name if gui_doc else None,
-                "fixture_gui_document": fixture_gui.Document.Name if fixture_gui else None,
-                "captured_view": repr(view),
-                "captured_is_active_view": bool(gui_doc and view is gui_doc.ActiveView),
-                "captured_is_fixture_view": bool(fixture_gui and view is fixture_gui.ActiveView),
-            }
-        except Exception as exc:
-            return {"view_diagnostic_error": repr(exc)}
-
-    def _primitive_failure_state(self, view):
-        state = self._primitive_view_state(view)
-        try:
-            state["must_execute"] = self.doc.mustExecute()
-            state["mutation_readiness"] = self.doc.getMutationReadiness()
-            feature = self.doc.ActiveObject
-            state["feature"] = feature.Name if feature else None
-            state["feature_state"] = list(feature.State) if feature else None
-            state["facets"] = feature.Mesh.CountFacets if feature else None
-            provider = feature.ViewObject if feature else None
-            state["visible"] = provider.Visibility if provider else None
-            if provider:
-                # The provider's node may exist before it is attached to this view.
-                search = coin.SoSearchAction()
-                search.setNode(provider.RootNode)
-                search.setInterest(coin.SoSearchAction.FIRST)
-                search.setSearchingAll(True)
-                search.apply(view.getSceneGraph())
-                state["provider_in_captured_scene"] = search.getPath() is not None
-                count = coin.SoGetPrimitiveCountAction()
-                count.apply(provider.RootNode)
-                state["provider_triangles"] = count.getTriangleCount()
-        except Exception as exc:
-            state["scene_diagnostic_error"] = repr(exc)
-        return state
-
     def testRayPick(self):
         planarMeshObject = self._mesh_points()
         self._show_mesh(planarMeshObject)
-        view = FreeCADGui.ActiveDocument.ActiveView.getViewer()
+        view = FreeCADGui.getDocument(self.doc_name).ActiveView.getViewer()
         # Live Coin catches up with a committed recompute on a later event
         # loop pass, so give the scene a few passes before picking fails.
         deadline = time.monotonic() + 5.0
@@ -120,28 +77,48 @@ class PivyTestCases(unittest.TestCase):
         close_document(self.doc)
         self.assertNotIn(self.doc_name, FreeCAD.listDocuments())
 
+    def testMeshUsesFixtureDocumentWithForeignActiveDocument(self):
+        fixture_view = FreeCADGui.getDocument(self.doc_name).ActiveView
+        pc = coin.SoGetPrimitiveCountAction()
+        pc.apply(fixture_view.getSceneGraph())
+        before = pc.getTriangleCount()
+        other = FreeCAD.newDocument("MeshForeign")
+        other_name = other.Name
+        try:
+            self.assertEqual(other.Objects, [])
+            self.assertEqual(FreeCAD.activeDocument().Name, other_name)
+            self.assertIsNot(FreeCADGui.ActiveDocument.ActiveView, fixture_view)
+            self.assertIs(FreeCADGui.getDocument(self.doc_name).ActiveView, fixture_view)
+
+            self._show_mesh(self._mesh_points())
+            self.assertEqual(
+                [(obj.Name, obj.Document.Name) for obj in other.Objects],
+                [],
+                "the mesh must not be inserted into the foreign document",
+            )
+            feature = self.doc.ActiveObject
+            self.assertIsNotNone(feature)
+            self.assertIs(feature.Document, self.doc)
+            self.assertEqual(feature.Mesh.CountFacets, 2)
+            pc.apply(fixture_view.getSceneGraph())
+            self.assertEqual(pc.getTriangleCount() - before, 2)
+        finally:
+            if other_name in FreeCAD.listDocuments():
+                close_document(FreeCAD.getDocument(other_name))
+            FreeCAD.setActiveDocument(self.doc_name)
+
     def testPrimitiveCount(self):
         planarMeshObject = self._mesh_points()
 
-        view = FreeCADGui.ActiveDocument.ActiveView
+        view = FreeCADGui.getDocument(self.doc_name).ActiveView
         view.setAxisCross(False)
         pc = coin.SoGetPrimitiveCountAction()
         pc.apply(view.getSceneGraph())
         pre_mesh_tc = pc.getTriangleCount()
-        before = self._primitive_view_state(view)
         self._show_mesh(planarMeshObject)
         pc.apply(view.getSceneGraph())
-        post_mesh_tc = pc.getTriangleCount()
-        mesh_tc = post_mesh_tc - pre_mesh_tc
-        diagnostics = None
-        if mesh_tc != 2:
-            diagnostics = {
-                "before_show": before,
-                "after_show": self._primitive_failure_state(view),
-                "pre_mesh_triangles": pre_mesh_tc,
-                "post_mesh_triangles": post_mesh_tc,
-            }
-        self.assertEqual(mesh_tc, 2, diagnostics)
+        mesh_tc = pc.getTriangleCount() - pre_mesh_tc
+        self.assertEqual(mesh_tc, 2)
 
     def tearDown(self):
         # The document may already be closed by the test; its handle is invalid then.
