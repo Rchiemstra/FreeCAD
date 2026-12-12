@@ -16,6 +16,7 @@
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/DocumentP.h>
 #include <App/private/RecomputeBacklinkTarget.h>
+#include <fastsignals/connection.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
@@ -669,6 +670,111 @@ TEST_F(RecomputeHandleTest, documentCloseLeavesAStablePointerFreeTerminalSnapsho
     EXPECT_EQ(afterClose.diagnostic, "recompute document is no longer live");
     EXPECT_TRUE(handle->poll());
     EXPECT_FALSE(handle->cancel("closed document"));
+}
+
+TEST_F(RecomputeHandleTest, partialRecomputeDropsAnInputDeletedDuringFinalization)
+{
+    auto* input = _document->addObject<App::FeatureTest>("RemovedInput");
+    ASSERT_NE(input, nullptr);
+    input->touch();
+
+    int finalizations = 0;
+    bool replaced = false;
+    fastsignals::scoped_connection connection = _document->signalRecomputed.connect(
+        [this, &finalizations, &replaced](const App::Document&,
+                                          const std::vector<App::DocumentObject*>&) {
+            ++finalizations;
+            if (replaced) {
+                return;
+            }
+            replaced = true;
+            // The compatibility facade must not keep using the caller's raw
+            // pointer after this removal. The replacement has its own
+            // identity and must not be mistaken for the requested input.
+            _document->removeObject("RemovedInput");
+            auto* replacement = _document->addObject<App::FeatureTest>("ReplacementInput");
+            ASSERT_NE(replacement, nullptr);
+            replacement->touch();
+        });
+
+    bool hasError = true;
+    const int recomputed = _document->recompute({input}, false, &hasError);
+
+    EXPECT_FALSE(hasError);
+    EXPECT_EQ(recomputed, 1);
+    EXPECT_EQ(finalizations, 1) << "a deleted input must not drive a second pass";
+    EXPECT_EQ(_document->getObject("RemovedInput"), nullptr);
+    auto* replacement = dynamic_cast<App::FeatureTest*>(
+        _document->getObject("ReplacementInput"));
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(replacement->ExecCount.getValue(), 0)
+        << "a replacement object is not the requested input";
+}
+
+TEST_F(RecomputeHandleTest, partialRecomputeResolvesLiveInputsForTheSecondPass)
+{
+    auto* first = _document->addObject<App::FeatureTest>("LiveFirst");
+    auto* second = _document->addObject<App::FeatureTest>("LiveSecond");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    first->touch();
+    second->touch();
+
+    bool touchedForSecondPass = false;
+    std::string retouched;
+    fastsignals::scoped_connection connection = _document->signalRecomputedObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (touchedForSecondPass) {
+                return;
+            }
+            touchedForSecondPass = true;
+            // Re-touch the other requested input after the plan committed so
+            // the facade has to run its second pass over the surviving inputs.
+            const bool objectIsFirst =
+                object.getNameInDocument() == std::string("LiveFirst");
+            auto* other = objectIsFirst ? second : first;
+            retouched = other->getNameInDocument();
+            other->touch();
+        });
+
+    bool hasError = true;
+    const int recomputed = _document->recompute({first, second}, false, &hasError);
+
+    ASSERT_FALSE(retouched.empty());
+    const bool firstRetouched = retouched == "LiveFirst";
+    EXPECT_FALSE(hasError);
+    EXPECT_EQ(first->ExecCount.getValue(), firstRetouched ? 2 : 1);
+    EXPECT_EQ(second->ExecCount.getValue(), firstRetouched ? 1 : 2);
+    EXPECT_EQ(recomputed, 3);
+    EXPECT_FALSE(first->isTouched());
+    EXPECT_FALSE(second->isTouched());
+}
+
+TEST_F(RecomputeHandleTest, partialRecomputeSkipsNullAndForeignInputs)
+{
+    const std::string foreignName =
+        App::GetApplication().getUniqueDocumentName("foreignRecomputeInput");
+    auto* foreignDocument =
+        App::GetApplication().newDocument(foreignName.c_str(), "Foreign recompute input");
+    ASSERT_NE(foreignDocument, nullptr);
+    auto* foreign = foreignDocument->addObject<App::FeatureTest>("ForeignInput");
+    ASSERT_NE(foreign, nullptr);
+    foreign->touch();
+
+    auto* local = _document->addObject<App::FeatureTest>("LocalInput");
+    ASSERT_NE(local, nullptr);
+    local->touch();
+
+    bool hasError = true;
+    const int recomputed = _document->recompute({nullptr, foreign, local}, false, &hasError);
+    const int foreignExecutions = foreign->ExecCount.getValue();
+    const bool closed = App::GetApplication().closeDocument(foreignName.c_str());
+
+    EXPECT_FALSE(hasError);
+    EXPECT_EQ(recomputed, 1);
+    EXPECT_EQ(local->ExecCount.getValue(), 1);
+    EXPECT_EQ(foreignExecutions, 0);
+    EXPECT_TRUE(closed);
 }
 
 TEST_F(RecomputeHandleTest, syncRecomputeInsideACallerTransactionUndoesItsDerivedOutput)
