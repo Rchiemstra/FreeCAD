@@ -6,6 +6,7 @@
 
 #include <FCGlobal.h>
 
+#include <atomic>
 #include <string_view>
 #include <vector>
 
@@ -23,6 +24,11 @@ namespace Internal
 
 /** Register both trusted sides of the generic isolated-feature protocol. */
 AppExport void ensureGenericIsolatedRecomputeRegistered();
+
+/** Fires after getInListRecursive() and before those pointers are dereferenced. */
+using RecursiveInListPlanTestHook = std::atomic<void (*)()>;
+
+AppExport RecursiveInListPlanTestHook& recursiveInListPlanTestHook() noexcept;
 
 /** Build the immutable one-feature or downstream-recursive recompute plan. */
 [[nodiscard]] AppExport DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(

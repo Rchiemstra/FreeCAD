@@ -5,19 +5,23 @@
 #include <App/Application.h>
 #include <App/CollaborativeOperation.h>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/FeatureTest.h>
+#include <App/GenericIsolatedRecompute.h>
 #include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
 #include <App/Transactions.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/DocumentP.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <fastsignals/connection.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -29,6 +33,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1007,4 +1012,556 @@ TEST_F(RecomputeHandleTest, nativeErrorSnapshotSurvivesNestedRecomputeAndReplay)
         EXPECT_STREQ(_document->getErrorDescription(error), diagnostic.c_str());
         EXPECT_EQ(error->getStatus(), status);
     }
+}
+
+// Counts isAttachedToDocument() only when the source document's owner calls it.
+// Traversal must not enter a foreign object, so a correct walk leaves this at zero.
+class SourceLaneAttachmentProbe: public App::DocumentObject
+{
+public:
+    explicit SourceLaneAttachmentProbe(const std::thread::id sourceLane)
+        : _sourceLane(sourceLane)
+    {}
+
+    bool isAttachedToDocument() const override
+    {
+        if (std::this_thread::get_id() == _sourceLane) {
+            _sourceLaneCalls.fetch_add(1, std::memory_order_relaxed);
+        }
+        return App::DocumentObject::isAttachedToDocument();
+    }
+
+    int sourceLaneCalls() const
+    {
+        return _sourceLaneCalls.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::thread::id _sourceLane;
+    mutable std::atomic<int> _sourceLaneCalls {0};
+};
+
+class SyntheticForeignBacklinks
+{
+public:
+    App::DocumentObject* source {nullptr};
+    SourceLaneAttachmentProbe* probe {nullptr};
+    App::DocumentObject* downstream {nullptr};
+    App::Document* foreign {nullptr};
+    std::string foreignName;
+    const char* fromProp {"Probe"};
+    const char* toProp {"Source"};
+
+    ~SyntheticForeignBacklinks()
+    {
+        if (foreign && foreign->executionLane()) {
+            try {
+                foreign->executionLane()->dispatchToOwner([] {});
+            }
+            catch (...) {
+            }
+        }
+        if (source && probe) {
+            source->_removeBackLink(probe);
+            source->_removeBackLinkProp(fromProp, probe, toProp);
+        }
+        if (probe && downstream) {
+            probe->_removeBackLink(downstream);
+        }
+        if (foreign && App::GetApplication().getDocument(foreignName.c_str()) == foreign) {
+            App::GetApplication().closeDocument(foreignName.c_str());
+        }
+    }
+};
+
+namespace {
+
+struct BacklinkPause {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered {false};
+    bool release {false};
+    bool excluded {false};
+    bool snapshotContainsWriter {false};
+    bool mutateIfUnlocked {false};
+    App::DocumentObject* writer {nullptr};
+    App::DocumentObject* snapped {nullptr};
+    std::vector<App::DocumentObject*> seen;
+};
+
+BacklinkPause* activeBacklinkPause = nullptr;
+const App::DocumentObject* trappedGetDocumentObject = nullptr;
+std::atomic<int>* trappedGetDocumentHits = nullptr;
+
+struct ForeignPlanRemoval {
+    App::Document* foreign {nullptr};
+    std::string probeName;
+    App::DocumentObject* probe {nullptr};
+    std::atomic<int>* hits {nullptr};
+    int hitsAfterRemoval {0};
+    bool removed {false};
+};
+
+ForeignPlanRemoval* activeForeignPlanRemoval = nullptr;
+
+struct PauseObservation {
+    bool entered {false};
+    bool excluded {false};
+    bool snapshotContainsWriter {false};
+    std::vector<App::DocumentObject*> seen;
+};
+
+void noteInListAdjacency(const App::DocumentObject& object)
+{
+    auto* state = activeBacklinkPause;
+    if (!state) {
+        return;
+    }
+    std::unique_lock lock(state->mutex);
+    state->seen.push_back(const_cast<App::DocumentObject*>(&object));
+    if (state->entered) {
+        return;
+    }
+    state->entered = true;
+    state->snapped = state->seen.back();
+    state->cv.notify_all();
+    // The writer signals on both the probe and its own timeout. A timed wait
+    // returns while that thread is still storing `excluded`.
+    state->cv.wait(lock, [&] { return state->release; });
+    if (state->writer) {
+        const auto& links = object.getInList();
+        state->snapshotContainsWriter =
+            std::ranges::find(links, state->writer) != links.end();
+    }
+}
+
+void notePropAdjacency()
+{
+    auto* state = activeBacklinkPause;
+    if (!state) {
+        return;
+    }
+    std::unique_lock lock(state->mutex);
+    if (state->entered) {
+        return;
+    }
+    state->entered = true;
+    state->cv.notify_all();
+    // Same as noteInListAdjacency: stay paused until the writer signals.
+    state->cv.wait(lock, [&] { return state->release; });
+}
+
+void probeBacklinkMutex(BacklinkPause& state)
+{
+    std::unique_lock lock(state.mutex);
+    if (!state.cv.wait_for(lock, 3s, [&] { return state.entered; })) {
+        state.release = true;
+        state.cv.notify_all();
+        return;
+    }
+    auto* snapped = state.snapped;
+    auto* writer = state.writer;
+    const bool mutate = state.mutateIfUnlocked;
+    lock.unlock();
+
+    bool excluded = true;
+    if (App::Internal::recomputeBacklinkMutex().try_lock()) {
+        App::Internal::recomputeBacklinkMutex().unlock();
+        if (mutate && snapped && writer) {
+            snapped->_addBackLink(writer);
+        }
+        excluded = false;
+    }
+
+    lock.lock();
+    state.excluded = excluded;
+    state.release = true;
+    state.cv.notify_all();
+}
+
+template<typename Operation>
+PauseObservation pauseDuringAdjacencyRead(Operation&& operation,
+                                          const bool mutateIfUnlocked,
+                                          App::DocumentObject* writer,
+                                          const bool propertyReader)
+{
+    BacklinkPause state;
+    state.mutateIfUnlocked = mutateIfUnlocked;
+    state.writer = writer;
+    activeBacklinkPause = &state;
+    if (propertyReader) {
+        App::Internal::inListExPropAdjacencyTestHook().store(&notePropAdjacency);
+    }
+    else {
+        App::Internal::inListExAdjacencyTestHook().store(&noteInListAdjacency);
+    }
+    std::thread writerThread(probeBacklinkMutex, std::ref(state));
+    struct Guard {
+        std::thread& writerThread;
+        bool propertyReader;
+        bool joined {false};
+
+        void joinWriter()
+        {
+            if (joined) {
+                return;
+            }
+            if (writerThread.joinable()) {
+                writerThread.join();
+            }
+            joined = true;
+        }
+
+        ~Guard()
+        {
+            if (propertyReader) {
+                App::Internal::inListExPropAdjacencyTestHook().store(nullptr);
+            }
+            else {
+                App::Internal::inListExAdjacencyTestHook().store(nullptr);
+            }
+            if (activeBacklinkPause) {
+                std::lock_guard lock(activeBacklinkPause->mutex);
+                activeBacklinkPause->release = true;
+                activeBacklinkPause->cv.notify_all();
+            }
+            joinWriter();
+            activeBacklinkPause = nullptr;
+        }
+    } guard {writerThread, propertyReader};
+
+    std::forward<Operation>(operation)();
+    // The writer's store of `excluded` happens-before this join. Copying the
+    // observation first raced that store when the writer was still delayed.
+    guard.joinWriter();
+    PauseObservation observation;
+    observation.entered = state.entered;
+    observation.excluded = state.excluded;
+    observation.snapshotContainsWriter = state.snapshotContainsWriter;
+    observation.seen = state.seen;
+    return observation;
+}
+
+void countTrappedGetDocument(const App::DocumentObject* object)
+{
+    if (trappedGetDocumentHits && object == trappedGetDocumentObject) {
+        trappedGetDocumentHits->fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void removeForeignDependentAfterTraversal()
+{
+    auto* context = activeForeignPlanRemoval;
+    if (!context || !context->foreign || !context->foreign->executionLane()) {
+        return;
+    }
+    context->foreign->executionLane()->dispatchToOwner([context] {
+        context->foreign->removeObject(context->probeName.c_str());
+    });
+    const auto& live = context->foreign->getObjects();
+    context->removed = std::ranges::find(live, context->probe) == live.end();
+    if (context->hits) {
+        context->hitsAfterRemoval = context->hits->load(std::memory_order_relaxed);
+    }
+}
+
+App::PropertyLink* addLink(App::DocumentObject* host, const char* name)
+{
+    return dynamic_cast<App::PropertyLink*>(host->addDynamicProperty("App::PropertyLink", name));
+}
+
+}  // namespace
+
+TEST_F(RecomputeHandleTest, AsyncBacklinksDoNotCallForeignAttachment)
+{
+    ASSERT_NE(_document->executionLane(), nullptr);
+    const auto sourceLane = _document->executionLane()->ownerThreadId();
+    ASSERT_NE(sourceLane, std::this_thread::get_id());
+
+    SyntheticForeignBacklinks links;
+    links.foreignName = App::GetApplication().getUniqueDocumentName("asyncBacklinkForeign");
+    links.foreign = App::GetApplication().newDocument(links.foreignName.c_str(), "Foreign");
+    ASSERT_NE(links.foreign, nullptr);
+    ASSERT_NE(links.foreign->executionLane(), nullptr);
+    ASSERT_NE(links.foreign->executionLane()->ownerThreadId(), sourceLane);
+
+    links.source = _document->addObject<App::FeatureTest>("BacklinkSource");
+    links.downstream = _document->addObject<App::FeatureTest>("BacklinkDownstream");
+    ASSERT_NE(links.source, nullptr);
+    ASSERT_NE(links.downstream, nullptr);
+
+    auto probeOwner = std::make_unique<SourceLaneAttachmentProbe>(sourceLane);
+    links.probe = probeOwner.get();
+    links.foreign->addObject(links.probe, "ForeignProbe");
+    probeOwner.release();
+    ASSERT_TRUE(links.probe->isAttachedToDocument());
+    ASSERT_EQ(links.probe->getDocument(), links.foreign);
+    ASSERT_EQ(links.probe->sourceLaneCalls(), 0);
+
+    links.source->_addBackLink(links.probe);
+    links.source->_addBackLinkProp(links.fromProp, links.probe, links.toProp);
+    links.probe->_addBackLink(links.downstream);
+
+    const App::DepEdge foreignEdge(links.probe, links.fromProp, links.source, links.toProp);
+    std::unique_ptr<App::RecomputeHandle> handle;
+    _document->executionLane()->dispatchToOwner([&] {
+        const auto reached = links.source->getInListRecursive();
+        EXPECT_NE(std::ranges::find(reached, links.probe), reached.end());
+        EXPECT_NE(std::ranges::find(reached, links.downstream), reached.end());
+        EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
+
+        const auto edges = links.source->getInListExProp(true);
+        EXPECT_TRUE(edges.contains(foreignEdge));
+        EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
+
+        links.source->touch();
+        handle = _document->recomputeAsync({links.probe, links.source});
+        EXPECT_NE(handle, nullptr);
+        EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
+    });
+
+    ASSERT_NE(handle, nullptr);
+    ASSERT_TRUE(handle->cancel("foreign attachment probe"));
+    const auto snapshot = handle->wait(30s);
+    EXPECT_TRUE(snapshot.terminal()) << snapshot.diagnostic;
+    EXPECT_EQ(links.probe->sourceLaneCalls(), 0);
+}
+
+TEST_F(RecomputeHandleTest, InListExReaderHoldsMutexAtFirstAdjacencyRead)
+{
+    auto* source = _document->addObject<App::DocumentObject>("InListSource");
+    auto* dependent = _document->addObject<App::DocumentObject>("InListDependent");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(dependent, nullptr);
+    source->_addBackLink(dependent);
+    EXPECT_TRUE(source->isInInList(dependent));
+    EXPECT_FALSE(source->isInInList(nullptr));
+
+    std::set<App::DocumentObject*> shallowSet;
+    std::vector<App::DocumentObject*> shallowList;
+    source->getInListEx(shallowSet, false, &shallowList);
+    EXPECT_NE(std::ranges::find(shallowList, dependent), shallowList.end());
+    const auto repeated = source->getInListEx(true);
+    std::set<App::DocumentObject*> repeatedSet(repeated.begin(), repeated.end());
+    source->getInListEx(repeatedSet, true, nullptr);
+    EXPECT_EQ(repeatedSet.size(), repeated.size());
+
+    const auto observation = pauseDuringAdjacencyRead(
+        [&] {
+            const auto reached = source->getInListRecursive();
+            EXPECT_NE(std::ranges::find(reached, dependent), reached.end());
+        },
+        false,
+        nullptr,
+        false);
+    EXPECT_TRUE(observation.entered);
+    EXPECT_TRUE(observation.excluded);
+    EXPECT_FALSE(observation.seen.empty());
+    source->_removeBackLink(dependent);
+}
+
+TEST_F(RecomputeHandleTest, InListExPropReaderHoldsMutexAtFirstAdjacencyRead)
+{
+    auto* source = _document->addObject<App::DocumentObject>("PropSource");
+    auto* dependent = _document->addObject<App::DocumentObject>("PropDependent");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(dependent, nullptr);
+    source->_addBackLinkProp("From", dependent, "To");
+    const App::DepEdge edge(dependent, "From", source, "To");
+
+    std::set<App::DepEdge> shallow;
+    source->getInListExProp(shallow, false);
+    EXPECT_TRUE(shallow.contains(edge));
+    std::set<App::DepEdge> repeated {edge};
+    source->getInListExProp(repeated, true);
+    EXPECT_EQ(repeated.size(), 1U);
+
+    const auto observation = pauseDuringAdjacencyRead(
+        [&] {
+            const auto edges = source->getInListExProp(true);
+            EXPECT_TRUE(edges.contains(edge));
+        },
+        false,
+        nullptr,
+        true);
+    EXPECT_TRUE(observation.entered);
+    EXPECT_TRUE(observation.excluded);
+    source->_removeBackLinkProp("From", dependent, "To");
+}
+
+TEST_F(RecomputeHandleTest, CyclicPlanSnapshotExcludesForeignBacklinkWriter)
+{
+    auto* first = _document->addObject<App::DocumentObject>("CycleFirst");
+    auto* second = _document->addObject<App::DocumentObject>("CycleSecond");
+    auto* sink = _document->addObject<App::DocumentObject>("CycleSink");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(sink, nullptr);
+    auto* firstToSecond = addLink(first, "LinkSecond");
+    auto* firstToSink = addLink(first, "LinkSink");
+    auto* secondToFirst = addLink(second, "LinkFirst");
+    ASSERT_NE(firstToSecond, nullptr);
+    ASSERT_NE(firstToSink, nullptr);
+    ASSERT_NE(secondToFirst, nullptr);
+    firstToSecond->setValue(second);
+    firstToSink->setValue(sink);
+    secondToFirst->setValue(first);
+    ASSERT_NE(std::ranges::find(first->getOutList(), second), first->getOutList().end());
+    ASSERT_NE(std::ranges::find(first->getOutList(), sink), first->getOutList().end());
+    ASSERT_TRUE(sink->getOutList().empty());
+    ASSERT_NE(std::ranges::find(sink->getInList(), first), sink->getInList().end());
+
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("cycleWriter");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "Foreign");
+    ASSERT_NE(foreign, nullptr);
+    auto* writer = foreign->addObject<App::DocumentObject>("ForeignWriter");
+    ASSERT_NE(writer, nullptr);
+    struct ForeignGuard {
+        std::string name;
+        App::Document* document {nullptr};
+        App::DocumentObject* host {nullptr};
+        App::DocumentObject* writer {nullptr};
+        ~ForeignGuard()
+        {
+            const bool linked = host && writer
+                && std::ranges::find(host->getInList(), writer) != host->getInList().end();
+            if (linked) {
+                host->_removeBackLink(writer);
+            }
+            if (document && App::GetApplication().getDocument(name.c_str()) == document) {
+                App::GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } foreignGuard {foreignName, foreign, first, writer};
+
+    // A cycle makes getDependencyList fall through to partialTopologicalSort,
+    // which copies every in-list and then copies the sink again while draining
+    // output degree zero. topologicalSort is the same unlocked copy.
+    const auto partial = pauseDuringAdjacencyRead(
+        [&] {
+            static_cast<void>(_document->getDependencyList(
+                {first, second, sink}, App::Document::DepSort));
+        },
+        true,
+        writer,
+        false);
+    EXPECT_TRUE(partial.entered);
+    EXPECT_TRUE(partial.excluded);
+    EXPECT_FALSE(partial.snapshotContainsWriter);
+    EXPECT_GE(std::ranges::count(partial.seen, first), 1);
+    EXPECT_GE(std::ranges::count(partial.seen, second), 1);
+    EXPECT_GE(std::ranges::count(partial.seen, sink), 2);
+
+    ASSERT_EQ(_document->getObjects().size(), 3U);
+    const auto sorted = pauseDuringAdjacencyRead(
+        [&] { static_cast<void>(_document->topologicalSort()); },
+        true,
+        writer,
+        false);
+    EXPECT_TRUE(sorted.entered);
+    EXPECT_TRUE(sorted.excluded);
+    EXPECT_FALSE(sorted.snapshotContainsWriter);
+    EXPECT_GE(std::ranges::count(sorted.seen, first), 1);
+    EXPECT_GE(std::ranges::count(sorted.seen, second), 1);
+    EXPECT_GE(std::ranges::count(sorted.seen, sink), 1);
+}
+
+TEST_F(RecomputeHandleTest, RecursivePlanRejectsForeignDependentRemovedAfterTraversal)
+{
+    auto* feature = _document->addObject<App::FeatureTest>("RecursivePlanFeature");
+    ASSERT_NE(feature, nullptr);
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("planForeign");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "Foreign");
+    ASSERT_NE(foreign, nullptr);
+    ASSERT_NE(foreign->executionLane(), nullptr);
+    auto* probe = foreign->addObject<App::DocumentObject>("ForeignDependent");
+    ASSERT_NE(probe, nullptr);
+    feature->_addBackLink(probe);
+
+    struct Guard {
+        App::DocumentObject* feature {nullptr};
+        App::DocumentObject* probe {nullptr};
+        App::Document* foreign {nullptr};
+        std::string name;
+        ~Guard()
+        {
+            App::Internal::recursiveInListPlanTestHook().store(nullptr);
+            App::Internal::documentObjectGetDocumentTestHook().store(nullptr);
+            activeForeignPlanRemoval = nullptr;
+            trappedGetDocumentObject = nullptr;
+            trappedGetDocumentHits = nullptr;
+            if (feature && probe) {
+                feature->_removeBackLink(probe);
+            }
+            if (foreign && App::GetApplication().getDocument(name.c_str()) == foreign) {
+                App::GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } guard {feature, probe, foreign, foreignName};
+
+    const int transaction = foreign->executionLane()->dispatchToOwner([&] {
+        return foreign->openTransaction("retain removed dependent");
+    });
+    ASSERT_GT(transaction, 0);
+
+    std::atomic<int> hits {0};
+    trappedGetDocumentObject = probe;
+    trappedGetDocumentHits = &hits;
+    ForeignPlanRemoval removal;
+    removal.foreign = foreign;
+    removal.probeName = probe->getNameInDocument();
+    removal.probe = probe;
+    removal.hits = &hits;
+    activeForeignPlanRemoval = &removal;
+    App::Internal::documentObjectGetDocumentTestHook().store(&countTrappedGetDocument);
+    App::Internal::recursiveInListPlanTestHook().store(&removeForeignDependentAfterTraversal);
+
+    bool rejected = false;
+    try {
+        static_cast<void>(App::Internal::makeGenericIsolatedRecomputeRequest(
+            *_document, *feature, true));
+    }
+    catch (const std::invalid_argument& error) {
+        const auto message = std::string(error.what());
+        rejected = message.find("cross-document") != std::string::npos;
+        EXPECT_NE(message.find("cross-document"), std::string::npos) << message;
+    }
+    EXPECT_TRUE(rejected);
+    EXPECT_TRUE(removal.removed);
+    EXPECT_EQ(hits.load(), removal.hitsAfterRemoval);
+    EXPECT_EQ(std::ranges::find(foreign->getObjects(), probe), foreign->getObjects().end());
+}
+
+TEST_F(RecomputeHandleTest, RecursiveTraversalSkipsDetachedAndExpiredBacklinks)
+{
+    auto* source = _document->addObject<App::DocumentObject>("DetachSource");
+    auto* first = _document->addObject<App::DocumentObject>("DetachFirst");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(first, nullptr);
+    const std::string firstName = first->getNameInDocument();
+    source->_addBackLink(first);
+    source->_addBackLinkProp("From", first, "To");
+    const App::DepEdge firstEdge(first, "From", source, "To");
+
+    // The transaction keeps the removed dependent alive but detached; the
+    // traversal must read that state from the token, not call into the object.
+    _document->openTransaction("retain a detached dependent");
+    _document->removeObject(firstName.c_str());
+    EXPECT_EQ(_document->getObject(firstName.c_str()), nullptr);
+    const auto detached = source->getInListRecursive();
+    EXPECT_EQ(std::ranges::find(detached, first), detached.end());
+    EXPECT_FALSE(source->getInListExProp(true).contains(firstEdge));
+    _document->abortTransaction();
+    ASSERT_EQ(_document->getObject(firstName.c_str()), first);
+
+    // A dependent destroyed outside a transaction expires its weak token. The
+    // stale raw in-list entry must be skipped without dereferencing it.
+    _document->removeObject(firstName.c_str());
+    EXPECT_EQ(_document->getObject(firstName.c_str()), nullptr);
+    const auto expired = source->getInListRecursive();
+    EXPECT_EQ(std::ranges::find(expired, first), expired.end());
+    EXPECT_FALSE(source->getInListExProp(true).contains(firstEdge));
+
+    source->_removeBackLink(first);
+    source->_removeBackLinkProp("From", first, "To");
 }
