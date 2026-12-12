@@ -412,6 +412,8 @@ void onProbeShutdown(Gui::detail::GilProbePhase phase)
     std::unique_lock lock(probeShutdownMutex);
     switch (phase) {
         case Gui::detail::GilProbePhase::Requested:
+            // Start the result timeout only after the helper has parked.
+            requireSignal(probeShutdownCv, lock, [] { return probeParked; }, "probe parked");
             break;
         case Gui::detail::GilProbePhase::ProbeBeforeAcquire:
             probeParked = true;
@@ -764,7 +766,16 @@ bool concurrentWaitEntered = false;
 void onConcurrentShutdown(Gui::detail::GilProbePhase phase)
 {
     std::unique_lock lock(concurrentShutdownMutex);
-    if (phase == Gui::detail::GilProbePhase::ProbeBeforeAcquire) {
+    if (phase == Gui::detail::GilProbePhase::Requested) {
+        // Start the result timeout only after the helper has parked.
+        requireSignal(
+            concurrentShutdownCv,
+            lock,
+            [] { return concurrentHelperParked; },
+            "concurrent helper parked"
+        );
+    }
+    else if (phase == Gui::detail::GilProbePhase::ProbeBeforeAcquire) {
         concurrentHelperParked = true;
         concurrentShutdownCv.notify_all();
         // Longer than the orchestration wait so a missing barrier produces a

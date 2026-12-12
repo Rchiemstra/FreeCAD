@@ -309,6 +309,9 @@ PropertySheet::PropertySheet(const PropertySheet& other)
 
 PropertySheet::~PropertySheet()
 {
+    // Unregister before the derived cell/expression state is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
     clear();
 }
 

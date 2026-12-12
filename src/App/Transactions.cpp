@@ -72,19 +72,33 @@ Transaction::~Transaction()
             // of an object is not undone or when an addition is undone.
 
             if (!It.first->isAttachedToDocument()) {
+                bool retained = false;
                 if (It.first->isDerivedFrom<DocumentObject>()) {
-                    // #0003323: Crash when clearing transaction list
-                    // It can happen that when clearing the transaction list several objects
-                    // are destroyed with dependencies which can lead to dangling pointers.
-                    // When setting the 'Destroy' flag of an object the destructors of link
-                    // properties don't ry to remove backlinks, i.e. they don't try to access
-                    // possible dangling pointers.
-                    // An alternative solution is to call breakDependency inside
-                    // Document::_removeObject. Make this change in v0.18.
                     const DocumentObject* obj = static_cast<const DocumentObject*>(It.first);
-                    const_cast<DocumentObject*>(obj)->setStatus(ObjectStatus::Destroy, true);
+                    auto* mutableObj = const_cast<DocumentObject*>(obj);
+                    if (Document* document = mutableObj->getDocument();
+                        document
+                        && document->retainRetiredObjectDuringCreationNotification(mutableObj)) {
+                        // A creation notification still owns the reference its
+                        // observers were given. The document destroys it when
+                        // the outermost notification returns.
+                        retained = true;
+                    }
+                    else {
+                        // #0003323: Crash when clearing transaction list
+                        // It can happen that when clearing the transaction list several objects
+                        // are destroyed with dependencies which can lead to dangling pointers.
+                        // When setting the 'Destroy' flag of an object the destructors of link
+                        // properties don't ry to remove backlinks, i.e. they don't try to access
+                        // possible dangling pointers.
+                        // An alternative solution is to call breakDependency inside
+                        // Document::_removeObject. Make this change in v0.18.
+                        mutableObj->setStatus(ObjectStatus::Destroy, true);
+                    }
                 }
-                delete It.first;
+                if (!retained) {
+                    delete It.first;
+                }
             }
         }
         delete It.second;
@@ -500,6 +514,18 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
         To->_NameInDocument = Obj->detachFromDocument();
         index.emplace(Obj, To);
     }
+}
+
+bool Transaction::cancelObjectNew(const TransactionalObject* Obj)
+{
+    auto& index = _Objects.get<1>();
+    const auto pos = index.find(Obj);
+    if (pos == index.end() || pos->second->status != TransactionObject::Del) {
+        return false;
+    }
+    delete pos->second;
+    index.erase(pos);
+    return true;
 }
 
 void Transaction::addObjectDel(const TransactionalObject* Obj)

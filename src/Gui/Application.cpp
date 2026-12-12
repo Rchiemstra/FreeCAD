@@ -2460,7 +2460,8 @@ void Application::updateActions(bool delay)
 
 void Application::tryClose(QCloseEvent* e)
 {
-    e->setAccepted(getMainWindow()->closeAllDocuments(false));
+    CloseAllAuthorization authorization;
+    e->setAccepted(getMainWindow()->closeAllDocuments(false, authorization));
     if (!e->isAccepted()) {
         return;
     }
@@ -2484,6 +2485,15 @@ void Application::tryClose(QCloseEvent* e)
         while (itp != d->passive.end()) {
             (*itp)->onClose();
             itp = d->passive.begin();
+        }
+
+        // Passive-view callbacks run after the save preflight and can create or
+        // change documents. Re-preflight the live set with the decisions already
+        // made, asking again only for documents without a matching decision.
+        if (!getMainWindow()->closeAllDocuments(false, authorization)) {
+            d->isClosing = false;
+            e->ignore();
+            return;
         }
 
         App::GetApplication().closeAllDocuments();

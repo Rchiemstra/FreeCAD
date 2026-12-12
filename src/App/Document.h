@@ -574,6 +574,10 @@ public:
     /// Return the authoritative base file state.
     [[nodiscard]] DocumentFileState getFileChangeState() const;
 
+    /// Opaque persistent-content tokens, for change detection across modal callbacks.
+    /// These exclude canonical save/failure bookkeeping and never authorize a save.
+    [[nodiscard]] std::array<std::uint64_t, 6> getPersistentFileChangeTokens() const;
+
     /// Return persistent change categories relative to the canonical savepoint.
     [[nodiscard]] DocumentFileChanges getPendingFileChanges() const;
 
@@ -830,7 +834,7 @@ public:
      * @param[in] viewType    override the object's view provider name
      * @param[in] isPartial   indicate if this object is meant to be partially loaded
      *
-     * @return The newly added object.
+     * @return The newly added object, or nullptr if it was removed during notification.
      */
     DocumentObject* addObject(
         std::string_view sType,
@@ -855,7 +859,7 @@ public:
      * @param[in] viewType    override object's view provider name
      * @param[in] isPartial   indicate if this object is meant to be partially loaded
      *
-     * @return The newly added object.
+     * @return The newly added object, or nullptr if it was removed during notification.
      */
     template<typename T>
     T* addObject(const char* pObjectName = nullptr,
@@ -874,6 +878,7 @@ public:
      * @param[in] objectNames A list of object names
      * @param[in] isNew If false don't call the DocumentObject::setupObject()
      * callback (default is true)
+     * @return One entry per name, with nullptr for objects removed by observers.
      */
     std::vector<DocumentObject*>
     addObjects(const char* sType, const std::vector<std::string>& objectNames, bool isNew = true);
@@ -905,9 +910,10 @@ public:
      * @param[in] name if `nullptr` generate a new unique name based on @p
      * this name.
      *
+     * @return false if an observer removed the object during notification.
      * @throws Base::RuntimeError If the object is already in the document.
      */
-    void addObject(DocumentObject* obj, const char* name = nullptr);
+    bool addObject(DocumentObject* obj, const char* name = nullptr);
 
     /**
      * @brief Check whether the document contains a document object.
@@ -1807,7 +1813,7 @@ protected:
      * @param[in] options A bitmask of AddObjectOptions.
      * @param[in] viewType Override object's view provider name.
      */
-    void _addObject(DocumentObject* pcObject, const char* pObjectName, AddObjectOptions options = AddObjectOption::ActivateObject, const char* viewType = nullptr);
+    bool _addObject(DocumentObject* pcObject, const char* pObjectName, AddObjectOptions options = AddObjectOption::ActivateObject, const char* viewType = nullptr);
 
     /**
      * @brief Check if a valid transaction is open.
@@ -2183,6 +2189,17 @@ private:
     void emitCollaborationTransactionRemoveObject(DocumentObject& object,
                                                   Transaction* transaction);
     void emitCollaborationActivatedObject(DocumentObject& object);
+    // Creation-notification lifetime pin, counted so a nested addition of the
+    // same object (for example an undo restoring it) cannot release the outer
+    // notification's pin early.
+    void retainObjectDuringCreationNotification(const DocumentObject* object);
+    void releaseObjectDuringCreationNotification(const DocumentObject* object);
+    [[nodiscard]] bool isObjectDeliveringCreationNotification(
+        const DocumentObject* object) const;
+    // Transaction retirement hands a pinned detached object to the document so
+    // the creation observers can finish before it is destroyed.
+    [[nodiscard]] bool retainRetiredObjectDuringCreationNotification(
+        DocumentObject* object);
     void emitCollaborationAppendDynamicProperty(Property& property);
     void emitCollaborationChangePropertyEditor(const Property& property);
     [[nodiscard]] bool discardCollaborationTransientObjectNotifications(
