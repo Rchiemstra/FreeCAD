@@ -2,6 +2,7 @@
 
 #include <Python.h>
 #include <gtest/gtest.h>
+#include <QByteArray>
 
 #include <App/Application.h>
 #include <App/CleanupProcess.h>
@@ -209,6 +210,11 @@ private:
 
 void startThreadedGuiFromPython()
 {
+    // Coverage runs this binary without a display; other runners may select
+    // xcb explicitly. Set the platform before the worker creates QApplication.
+    if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
     PyObject* args = PyTuple_Pack(1, Py_True);
     if (!args) {
         finish(3);
