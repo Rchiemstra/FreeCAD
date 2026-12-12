@@ -13,6 +13,7 @@
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/GuiPythonGate.h>
+#include <Gui/MainWindow.h>
 #include <src/App/InitApplication.h>
 
 #include "MainThreadHooks.h"
@@ -83,6 +84,13 @@ protected:
     void SetUp() override
     {
         tests::initApplication();
+        // A previous test may have created Gui::Application without a main
+        // window. This test creates a main document, whose default 3D view is
+        // created through the main window; without one the application
+        // dereferences a null window.
+        if (Gui::Application::Instance && !Gui::MainWindow::getInstance()) {
+            new Gui::MainWindow();
+        }
         _hooks.emplace(&testIsMainThread, &testInvokeOnMain);
         _document = App::GetApplication().newDocument("GuiPythonGate");
         ASSERT_NE(_document, nullptr);
