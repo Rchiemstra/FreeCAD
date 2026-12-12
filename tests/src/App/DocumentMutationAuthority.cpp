@@ -676,6 +676,68 @@ TEST_F(CollaborationAuthorityRemovalTest, removingGroupAdmissionIgnoresForeignBa
     EXPECT_TRUE(property->testStatus(Property::Hidden));
 }
 
+TEST_F(CollaborationAuthorityRemovalTest, groundedPlacementAdmissionIgnoresForeignBacklinkOwners)
+{
+    auto* grounded = document().addObject<DocumentObject>("Grounded");
+    ASSERT_NE(grounded, nullptr);
+    auto* placement = grounded->addDynamicProperty("App::PropertyPlacement", "Placement");
+    ASSERT_NE(placement, nullptr);
+    const auto localPath = Application::getTempFileName() + ".FCStd";
+    const auto foreignPath = Application::getTempFileName() + ".FCStd";
+    Base::ScopeGuard removeSavedFiles([&] {
+        std::error_code error;
+        std::filesystem::remove(localPath, error);
+        std::filesystem::remove(foreignPath, error);
+    });
+    ASSERT_TRUE(document().saveAs(localPath.c_str()));
+    const auto foreignName = GetApplication().getUniqueDocumentName("groundAdmissionForeign");
+    auto* foreign = GetApplication().newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    Base::ScopeGuard closeForeign([&] { GetApplication().closeDocument(foreignName.c_str()); });
+    auto* foreignOwner = foreign->addObject<DocumentObject>("ForeignOwner");
+    ASSERT_NE(foreignOwner, nullptr);
+    auto* foreignLink = dynamic_cast<PropertyXLink*>(
+        foreignOwner->addDynamicProperty("App::PropertyXLink", "Target"));
+    ASSERT_NE(foreignLink, nullptr);
+    ASSERT_TRUE(foreign->saveAs(foreignPath.c_str()));
+    ASSERT_NO_THROW(foreignLink->setValue(grounded));
+
+    auto attempt = [&] {
+        CollaborationCompatibilityMutation mutation;
+        mutation.scope = CollaborationCompatibilityScope::Structural;
+        return document().collaborationService().commitCompatibilityMutationWithPolicy(
+            std::move(mutation),
+            [&] {
+                foreignOwnerReads.store(0, std::memory_order_relaxed);
+                foreignOwnerProbe.store(foreignOwner, std::memory_order_relaxed);
+                Internal::documentObjectGetDocumentTestHook().store(&countForeignOwnerRead);
+                Base::ScopeGuard reset([&] {
+                    Internal::documentObjectGetDocumentTestHook().store(nullptr);
+                    foreignOwnerProbe.store(nullptr, std::memory_order_relaxed);
+                });
+                placement->setStatus(Property::ReadOnly, true);
+            },
+            CollaborationCompatibilityRecomputePolicy::Deferred);
+    };
+
+    const auto rejected = attempt();
+    EXPECT_EQ(rejected.status, DocumentCommitStatus::ApplyFailed) << rejected.message;
+    EXPECT_NE(rejected.message.find("kind=Restricted"), std::string::npos) << rejected.message;
+    EXPECT_EQ(foreignOwnerReads.load(std::memory_order_relaxed), 0U);
+    EXPECT_FALSE(placement->testStatus(Property::ReadOnly));
+
+    auto* joint = document().addObject<DocumentObject>("GroundedJoint");
+    ASSERT_NE(joint, nullptr);
+    auto* link = dynamic_cast<PropertyLinkGlobal*>(
+        joint->addDynamicProperty("App::PropertyLinkGlobal", "ObjectToGround"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(grounded);
+    const auto accepted = attempt();
+    EXPECT_EQ(accepted.status, DocumentCommitStatus::Committed) << accepted.message;
+    EXPECT_EQ(foreignOwnerReads.load(std::memory_order_relaxed), 0U);
+    EXPECT_TRUE(placement->testStatus(Property::ReadOnly));
+}
+
 Property* staticFloat(DocumentObject& object)
 {
     auto* property = object.getPropertyByName("Float");
