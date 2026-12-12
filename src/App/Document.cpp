@@ -6855,6 +6855,11 @@ std::string Document::makeUniqueLabel(std::string_view modelLabel)
     return d->objectLabelManager.makeUniqueName(modelLabel, 3);
 }
 
+std::array<std::uint64_t, 6> Document::getPersistentFileChangeTokens() const
+{
+    return allFileChangeTokens(d->fileChangeTokens);
+}
+
 DocumentFileChanges Document::getPendingFileChanges() const
 {
     DocumentFileChanges changes;
@@ -9061,7 +9066,7 @@ DocumentObject* Document::addObject(
     auto* pcObject = static_cast<DocumentObject*>(typeInstance);
     pcObject->setDocument(this);
 
-    _addObject(pcObject,
+    const bool attached = _addObject(pcObject,
                pObjectName,
                AddObjectOption::SetNewStatus
                    | (isPartial ? AddObjectOption::SetPartialStatus : AddObjectOption::UnsetPartialStatus)
@@ -9069,8 +9074,8 @@ DocumentObject* Document::addObject(
                    | AddObjectOption::ActivateObject,
                viewType);
 
-    // return the Object
-    return pcObject;
+    // A synchronous observer may have removed the newly created object.
+    return attached ? pcObject : nullptr;
 }
 
 std::vector<DocumentObject*>
@@ -9100,6 +9105,9 @@ Document::addObjects(const char* sType, const std::vector<std::string>& objectNa
         return objects;
     }
 
+    // A later object's observer can remove an earlier object. Record document
+    // IDs while each result is live and resolve them after all notifications.
+    std::vector<long> objectIds(objects.size(), 0);
     for (auto it = objects.begin(); it != objects.end(); ++it) {
         size_t index = std::distance(objects.begin(), it);
         DocumentObject* pcObject = *it;
@@ -9107,17 +9115,22 @@ Document::addObjects(const char* sType, const std::vector<std::string>& objectNa
 
         // Add the object but only activate the last one
         bool isLast = index == (objects.size() - 1);
-        _addObject(pcObject,
-                   objectNames[index].c_str(),
-                   AddObjectOption::SetNewStatus
-                       | (isNew ? AddObjectOption::DoSetup : AddObjectOption::None)
-                       | (isLast ? AddObjectOption::ActivateObject : AddObjectOption::None));
+        if (_addObject(pcObject,
+                       objectNames[index].c_str(),
+                       AddObjectOption::SetNewStatus
+                           | (isNew ? AddObjectOption::DoSetup : AddObjectOption::None)
+                           | (isLast ? AddObjectOption::ActivateObject : AddObjectOption::None))) {
+            objectIds[index] = pcObject->getID();
+        }
     }
 
+    for (size_t index = 0; index < objects.size(); ++index) {
+        objects[index] = objectIds[index] ? getObjectByID(objectIds[index]) : nullptr;
+    }
     return objects;
 }
 
-void Document::addObject(DocumentObject* obj, const char* name)
+bool Document::addObject(DocumentObject* obj, const char* name)
 {
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "addObject(DocumentObject*)");
@@ -9127,10 +9140,54 @@ void Document::addObject(DocumentObject* obj, const char* name)
 
     obj->setDocument(this);
 
-    _addObject(obj, name, AddObjectOption::SetNewStatus | AddObjectOption::ActivateObject);
+    return _addObject(obj, name, AddObjectOption::SetNewStatus | AddObjectOption::ActivateObject);
 }
 
-void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, AddObjectOptions options, const char* viewType)
+void Document::retainObjectDuringCreationNotification(const DocumentObject* object)
+{
+    ++d->objectsDeliveringCreationNotifications[object];
+}
+
+void Document::releaseObjectDuringCreationNotification(const DocumentObject* object)
+{
+    const auto found = d->objectsDeliveringCreationNotifications.find(object);
+    if (found == d->objectsDeliveringCreationNotifications.end()) {
+        return;
+    }
+    if (found->second > 1) {
+        --found->second;
+        return;
+    }
+    d->objectsDeliveringCreationNotifications.erase(found);
+    const auto retired = d->creationNotificationRetirements.find(object);
+    if (retired != d->creationNotificationRetirements.end()) {
+        // Keep the established backlink-teardown contract: Destroy is set
+        // immediately before the object is actually deleted.
+        retired->second->setStatus(ObjectStatus::Destroy, true);
+        d->creationNotificationRetirements.erase(retired);
+    }
+}
+
+bool Document::isObjectDeliveringCreationNotification(const DocumentObject* object) const
+{
+    return d->objectsDeliveringCreationNotifications.contains(object);
+}
+
+bool Document::retainRetiredObjectDuringCreationNotification(DocumentObject* object)
+{
+    if (!isObjectDeliveringCreationNotification(object)) {
+        return false;
+    }
+    if (!d->creationNotificationRetirements.contains(object)) {
+        d->creationNotificationRetirements.emplace(
+            object,
+            std::unique_ptr<DocumentObject>(object)
+        );
+    }
+    return true;
+}
+
+bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, AddObjectOptions options, const char* viewType)
 {
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "_addObject");
@@ -9250,17 +9307,52 @@ void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
     // finishes. This does not lock undo: an observer may still book a transaction.
     CloseExclusionScope closeGuard(*this);
 
+    // A creation observer may remove the object it is being told about. Keep it
+    // under document ownership until these notifications return; _removeObject
+    // parks such an object in creationNotificationRetirements instead of
+    // freeing it under the observer's reference. The guard also retires the
+    // object after we have stopped using it here.
+    retainObjectDuringCreationNotification(pcObject);
+    const Base::ScopeGuard creationNotificationLifetime(
+        [&] { releaseObjectDuringCreationNotification(pcObject); }
+    );
+
+    const auto objectIsStillAttached = [&] {
+        const char* name = pcObject->getNameInDocument();
+        if (!name) {
+            return false;
+        }
+        const auto found = d->objectMap.find(name);
+        return found != d->objectMap.end() && found->second == pcObject;
+    };
+
     emitCollaborationNewObject(*pcObject);
+
+    // The creation observer may have removed and retired the object. Do not
+    // publish a transaction append or activate an object that is no longer
+    // attached: without an undo transaction the pointer is already retired,
+    // and with one it is a detached record that must not become active.
+    if (!objectIsStillAttached()) {
+        return false;
+    }
 
     // do no transactions if we do a rollback!
     if (!d->rollback && d->activeUndoTransaction) {
         emitCollaborationTransactionAppendObject(*pcObject, d->activeUndoTransaction);
+
+        // The transaction-append observer is another inline callback. It can
+        // remove the object as well, so the attachment check has to run again
+        // before the pointer is stored as active.
+        if (!objectIsStillAttached()) {
+            return false;
+        }
     }
 
     if (options.testFlag(AddObjectOption::ActivateObject)) {
         d->activeObject = pcObject;
         emitCollaborationActivatedObject(*pcObject);
     }
+    return objectIsStillAttached();
 }
 
 bool Document::containsObject(const DocumentObject* pcObject) const
@@ -9341,6 +9433,11 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         FC_ERR("Internal error, could not find " << pcObject->getFullName() << " to remove");
         return;
     }
+
+    // The object is still inside _addObject's creation notification. Detach it
+    // normally, but do not free it while observers still hold its reference.
+    const bool creationPending =
+        d->objectsDeliveringCreationNotifications.contains(pcObject);
 
     if (options.testFlag(RemoveObjectOption::PreserveChildrenVisibility)
         && !d->rollback && d->activeUndoTransaction && pcObject->hasChildElement()) {
@@ -9448,13 +9545,44 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         d->objectNameManager.removeExactName(pos->first);
         unregisterLabel(pcObject->Label.getStrValue());
 
+        // When the open transaction recorded this creation itself, removing
+        // the object in the same notification is net zero: cancel that record
+        // so undo cannot resurrect it. A transaction opened by the observer
+        // does not own the creation, so the removal is recorded normally and
+        // the transaction retains the detached object for undo.
+        const bool creationRecordedByTransaction =
+            creationPending && !d->rollback && d->activeUndoTransaction
+            && d->activeUndoTransaction->isObjectNew(pcObject);
+        // During transaction replay the object being restored is still owned by
+        // the transaction being applied: its New record is what
+        // TransactionDocumentObject::applyNew backlink updates and the later
+        // applyChn pass operate on. Keep it alive detached and let that
+        // transaction's destructor delete it after the replay finishes.
+        const bool replayRetainsCreation =
+            creationRecordedByTransaction && d->undoing;
+
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {
-            d->activeUndoTransaction->addObjectNew(pcObject);
+            if (creationRecordedByTransaction) {
+                static_cast<void>(d->activeUndoTransaction->cancelObjectNew(pcObject));
+            }
+            else {
+                d->activeUndoTransaction->addObjectNew(pcObject);
+            }
         }
 
         std::unique_ptr<DocumentObject> tobedestroyed;
-        if ((options.testFlag(RemoveObjectOption::MayDestroyOutOfTransaction) && !d->rollback && !d->activeUndoTransaction)
+        if (creationPending) {
+            // Only a net-zero creation or a removal without any retaining
+            // transaction retires the object. Otherwise addObjectNew() above
+            // handed a detached object to the observer's transaction, or the
+            // replay transaction still owns it until it is destroyed.
+            if (!replayRetainsCreation
+                && (d->rollback || !d->activeUndoTransaction || creationRecordedByTransaction)) {
+                tobedestroyed.reset(pos->second);
+            }
+        }
+        else if ((options.testFlag(RemoveObjectOption::MayDestroyOutOfTransaction) && !d->rollback && !d->activeUndoTransaction)
             || (options.testFlag(RemoveObjectOption::DestroyOnRollback) && d->rollback)) {
             // if not saved in undo -> delete object later
             std::unique_ptr<DocumentObject> delobj(pos->second);
@@ -9470,8 +9598,19 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         }
 
         // In case the object gets deleted the pointer must be nullified
-        if (tobedestroyed) {
-            tobedestroyed->pcNameInDocument = nullptr;
+        if (tobedestroyed || creationPending) {
+            pcObject->pcNameInDocument = nullptr;
+        }
+
+        if (creationPending && tobedestroyed) {
+            // The creation callback removed the object it was notified about.
+            // creationPending means the pin below is held, so the document
+            // takes ownership and destroys it only after the outermost
+            // notification returns. A nested removal may already have parked
+            // it; that path keeps the existing owner.
+            static_cast<void>(
+                retainRetiredObjectDuringCreationNotification(tobedestroyed.release())
+            );
         }
 
         // Erase last to avoid invalidating pcObject->pcNameInDocument

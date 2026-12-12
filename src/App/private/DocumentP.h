@@ -302,6 +302,16 @@ struct DocumentP
     // Close admission reads this from the GUI thread while the owner thread
     // acquires and releases it. It is independent of TransactionLock.
     std::atomic<unsigned int> closeExclusionDepth {0};
+    // Objects whose creation notification is still on the stack, with the
+    // nesting depth of that notification. A reentrant removal must detach them
+    // normally but defer their destruction until the outermost notification
+    // returns, so observers that already hold the reference keep reading a live
+    // object. Nested additions of the same object, such as an undo restoring
+    // it, must not drop the outer pin early.
+    std::unordered_map<const DocumentObject*, unsigned int>
+        objectsDeliveringCreationNotifications;
+    std::unordered_map<const DocumentObject*, std::unique_ptr<DocumentObject>>
+        creationNotificationRetirements;
     // Id and name that the next transaction will take
     // as soon as there is a change to the document
     int bookedTransaction {0};

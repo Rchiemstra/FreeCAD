@@ -106,6 +106,9 @@ PropertyExpressionContainer::PropertyExpressionContainer()
 
 PropertyExpressionContainer::~PropertyExpressionContainer()
 {
+    // Unregister before the derived expression/link state is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
     _ExprContainers.erase(this);
 }
 
@@ -394,7 +397,12 @@ PropertyExpressionEngine::PropertyExpressionEngine()
         });
 }
 
-PropertyExpressionEngine::~PropertyExpressionEngine() = default;
+PropertyExpressionEngine::~PropertyExpressionEngine()
+{
+    // Unregister before the derived expressions container is destroyed.
+    unregisterLabelReferences();
+    unregisterElementReference();
+}
 
 // fixme Should probably return something else than 0.
 unsigned int PropertyExpressionEngine::getMemSize() const
