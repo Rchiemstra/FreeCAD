@@ -283,6 +283,10 @@ PropertyLinkBase::~PropertyLinkBase()
 {
     unregisterLabelReferences();
     unregisterElementReference();
+    // Keep the same gate through unregister/re-register cycles: an older
+    // callback may still be running after unregistering itself.
+    std::lock_guard lock(linkReferenceMutex);
+    eraseCallbackGateLocked(this);
 }
 
 void PropertyLinkBase::setAllowExternal(bool allow)
@@ -357,12 +361,7 @@ void PropertyLinkBase::unregisterElementReference()
             }
         }
         _ElementRefs.clear();
-        if (_LabelRefs.empty() && _ElementRefs.empty()) {
-            gate = eraseCallbackGateLocked(this);
-        }
-        else {
-            gate = findCallbackGateLocked(this);
-        }
+        gate = findCallbackGateLocked(this);
     }
     waitForOtherCallbacks(gate);
 }
@@ -387,12 +386,7 @@ void PropertyLinkBase::unregisterLabelReferences()
     {
         std::lock_guard lock(linkReferenceMutex);
         unregisterLabelReferencesLocked();
-        if (_LabelRefs.empty() && _ElementRefs.empty()) {
-            gate = eraseCallbackGateLocked(this);
-        }
-        else {
-            gate = findCallbackGateLocked(this);
-        }
+        gate = findCallbackGateLocked(this);
     }
     waitForOtherCallbacks(gate);
 }

@@ -179,6 +179,31 @@ struct BlockingLabelState
     std::promise<void> release;
 };
 
+class ReRegisteringLabelProperty: public App::PropertyLinkSub
+{
+public:
+    explicit ReRegisteringLabelProperty(std::shared_ptr<BlockingLabelState> state)
+        : state(std::move(state))
+    {}
+    ~ReRegisteringLabelProperty() override
+    {
+        unregisterLabelReferences();
+        unregisterElementReference();
+    }
+    App::Property* CopyOnLabelChange(App::DocumentObject* object, const std::string&, const char*) const override
+    {
+        auto* self = const_cast<ReRegisteringLabelProperty*>(this);
+        self->unregisterLabelReferences();
+        self->registerLabelReferences({object->Label.getStrValue()});
+        auto held = state;
+        held->entered.set_value();
+        held->release.get_future().wait();
+        return nullptr;
+    }
+private:
+    std::shared_ptr<BlockingLabelState> state;
+};
+
 /// Coordinates the wait-completion/GIL-restore interleaving regression.
 ///
 /// A label callback is kept active on one thread, a waiter unregisters the
@@ -883,6 +908,32 @@ TEST_F(PropertyLinksReferenceRegistryTest, ActivePropertyDestructionWaitsForItsC
     EXPECT_EQ(deletion.wait_for(std::chrono::seconds(2)), std::future_status::timeout);
 
     blockerState->release.set_value();
+    updater.join();
+    EXPECT_EQ(deletion.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    destroyer.join();
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ReRegistrationKeepsActiveCallbackGate)
+{
+    auto state = std::make_shared<BlockingLabelState>();
+    auto* property = new ReRegisteringLabelProperty(state);
+    property->setContainer(_ownerC);
+    property->registerLabelReferences({_ownerC->Label.getStrValue()});
+    auto entered = state->entered.get_future();
+    std::promise<void> destructionStarted;
+    auto started = destructionStarted.get_future();
+    std::promise<void> deleted;
+    auto deletion = deleted.get_future();
+    std::thread updater([&] { App::PropertyLinkBase::updateLabelReferences(_ownerC, "Renamed"); });
+    entered.wait();
+    std::thread destroyer([&] {
+        destructionStarted.set_value();
+        delete property;
+        deleted.set_value();
+    });
+    started.wait();
+    EXPECT_EQ(deletion.wait_for(std::chrono::seconds(2)), std::future_status::timeout);
+    state->release.set_value();
     updater.join();
     EXPECT_EQ(deletion.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     destroyer.join();
