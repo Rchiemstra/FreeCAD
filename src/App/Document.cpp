@@ -3201,6 +3201,22 @@ Document::InternalTransactionLockScope::~InternalTransactionLockScope()
     _document.unlockTransactionInternal();
 }
 
+Document::CloseExclusionScope::CloseExclusionScope(Document& document)
+    : _document(document)
+{
+    _document.d->closeExclusionDepth.fetch_add(1, std::memory_order_acq_rel);
+}
+
+Document::CloseExclusionScope::~CloseExclusionScope()
+{
+    const auto previous = _document.d->closeExclusionDepth.fetch_sub(1, std::memory_order_acq_rel);
+    if (previous == 0) {
+        // A mismatch means a scope was destroyed twice. Restore the count
+        // instead of wrapping; no close can act on this error state.
+        _document.d->closeExclusionDepth.fetch_add(1, std::memory_order_release);
+    }
+}
+
 bool Document::isTransactionLocked() const
 {
     return d->TransactionLock > 0;
@@ -7373,6 +7389,11 @@ bool Document::isClosable() const
     return testStatus(Document::Closable);
 }
 
+bool Document::isCloseExcluded() const noexcept
+{
+    return d->closeExclusionDepth.load(std::memory_order_acquire) != 0;
+}
+
 int Document::countObjects() const
 {
     return static_cast<int>(d->objectArray.size());
@@ -8149,18 +8170,66 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
     // explicit object list is judged on that list alone: a partial recompute
     // deliberately leaves the dependents it touched for a later recompute, and
     // must not chase them here.
-    const auto stillTouched = [this, &objs]() {
-        const auto touched = [](const DocumentObject* object) {
-            return object && object->isAttachedToDocument() && object->isTouched();
+    //
+    // Finalization publishes signalRecomputed and drains pending removals
+    // before wait() returns, so a requested input may already be destroyed.
+    // Retain its document identity instead of the raw pointer, then resolve the
+    // survivors on the owner thread before the touched check and any second
+    // submission. An object re-created under the same name has a new id and is
+    // not the requested input.
+    struct InputIdentity
+    {
+        const Document* document;
+        long id;
+    };
+    std::vector<InputIdentity> inputIdentities;
+    inputIdentities.reserve(objs.size());
+    for (const auto* object : objs) {
+        inputIdentities.push_back(
+            {object ? object->getDocument() : nullptr, object ? object->getID() : 0});
+    }
+    const bool explicitInputs = !objs.empty();
+
+    struct PostPassInputs
+    {
+        std::vector<DocumentObject*> surviving;
+        bool stillTouched {false};
+    };
+    const auto resolvePostPassInputs = [this, explicitInputs, &inputIdentities]() {
+        const auto resolve = [this, explicitInputs, &inputIdentities]() {
+            PostPassInputs result;
+            const auto touched = [](const DocumentObject* object) {
+                return object && object->isAttachedToDocument() && object->isTouched();
+            };
+            if (!explicitInputs) {
+                result.stillTouched = std::ranges::any_of(d->objectArray, touched);
+                return result;
+            }
+            result.surviving.reserve(inputIdentities.size());
+            for (const auto& identity : inputIdentities) {
+                if (identity.document != this) {
+                    continue;
+                }
+                auto* object = getObjectByID(identity.id);
+                if (!object) {
+                    continue;
+                }
+                result.surviving.push_back(object);
+                result.stillTouched = result.stillTouched || touched(object);
+            }
+            return result;
         };
-        return objs.empty() ? std::ranges::any_of(d->objectArray, touched)
-                            : std::ranges::any_of(objs, touched);
+        if (d->executionLane && !isCollaborationOwnerThread()) {
+            return d->executionLane->dispatchToOwner(resolve);
+        }
+        return resolve();
     };
 
     int recomputed = 0;
     bool failed = false;
+    std::vector<DocumentObject*> inputs = objs;
     for (int pass = 0; pass < 2; ++pass) {
-        auto handle = recomputeAsync(objs, force, options);
+        auto handle = recomputeAsync(inputs, force, options);
         auto snapshot = handle->wait(std::chrono::minutes(6));
         if (!snapshot.terminal()) {
             static_cast<void>(
@@ -8179,9 +8248,14 @@ int Document::recompute(const std::vector<DocumentObject*>& objs,
                     || feature.state == DocumentRecomputeFeatureState::Failed;
                 return terminalFeature && feature.executed;
             }));
-        if (failed || !stillTouched()) {
+        if (failed || pass == 1) {
             break;
         }
+        auto postPass = resolvePostPassInputs();
+        if (!postPass.stillTouched) {
+            break;
+        }
+        inputs = std::move(postPass.surviving);
     }
     if (hasError) {
         *hasError = failed;
@@ -8784,6 +8858,12 @@ void Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
     d->collaborationInitializationSuppression.erase(pcObject);
 
     publishObjectBoundary();
+
+    // Creation, transaction-append, and activation notifications can run inline
+    // on the GUI thread. Refuse close until this function returns so a reentrant
+    // close cannot free the document or the new object before activation
+    // finishes. This does not lock undo: an observer may still book a transaction.
+    CloseExclusionScope closeGuard(*this);
 
     emitCollaborationNewObject(*pcObject);
 
