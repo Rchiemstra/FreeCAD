@@ -86,6 +86,8 @@ void publishPreReservationWildcard()
 namespace App::Internal
 {
 
+void setHistoryMemberHookForTesting(void (*hook)(Document*, const char*));
+
 class LabelReferenceUpdatesTestAccess
 {
 public:
@@ -93,6 +95,29 @@ public:
     { PreparedLabelReferenceUpdates::finalizationTestHook.store(hook); }
     static void rewrite(void (*hook)())
     { PreparedLabelReferenceUpdates::rewriteTestHook.store(hook); }
+    static void historyMember(void (*hook)(Document*, const char*))
+    { setHistoryMemberHookForTesting(hook); }
+};
+
+class DocumentCollaborationConcurrencyTestAccess
+{
+public:
+    static std::recursive_mutex& commitMutex(Document& document) noexcept
+    {
+        return document.collaborationCommitMutex();
+    }
+    static int openTransactionPreservingRedo(Document& document, const char* name)
+    {
+        return document._openTransaction(name, 0, true);
+    }
+    static void beginStableRead(Document& document)
+    {
+        document.beginCollaborationStableReadCapture();
+    }
+    static void finishStableRead(Document& document) noexcept
+    {
+        document.finishCollaborationStableReadCapture();
+    }
 };
 
 class DocumentCommitCoordinatorTestAccess
@@ -5175,6 +5200,7 @@ protected:
     {
         Internal::LabelReferenceUpdatesTestAccess::finalization(nullptr);
         Internal::LabelReferenceUpdatesTestAccess::rewrite(nullptr);
+        Internal::LabelReferenceUpdatesTestAccess::historyMember(nullptr);
         for (std::size_t i = 1; i < documents.size(); ++i) {
             App::GetApplication().closeDocument(documents[i]->getName());
         }
@@ -5214,7 +5240,368 @@ protected:
     std::vector<DocumentRevision> revisions;
     std::vector<DocumentPublicationSequence> sequences;
 };
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+Document* observedHistoryPeer = nullptr;
+std::shared_ptr<Internal::CollaborationServiceLifetimeGate> observedHistoryGate;
+int observedReplay = 0;
+int unpinnedReplay = 0;
+int observedAdmission = 0;
+int unpinnedAdmission = 0;
+int observedClear = 0;
+int unpinnedClear = 0;
+
+void observeHistoryMember(Document* peer, const char* stage)
+{
+    if (peer != observedHistoryPeer) { return; }
+    std::lock_guard lock(observedHistoryGate->mutex);
+    const auto owner = observedHistoryGate->accessOwners.find(std::this_thread::get_id());
+    const bool pinned = owner != observedHistoryGate->accessOwners.end() && owner->second > 0;
+    const std::string_view point(stage);
+    if (point == "replay") { ++observedReplay; if (!pinned) { ++unpinnedReplay; } }
+    if (point == "admit") { ++observedAdmission; if (!pinned) { ++unpinnedAdmission; } }
+    if (point == "clear") { ++observedClear; if (!pinned) { ++unpinnedClear; } }
 }
+
+std::string closeProbeName;
+Document* closeProbePeer = nullptr;
+int closeProbeReplayCalls = 0;
+bool closeProbeReentrantResult = true;
+bool closeProbeForeignResult = true;
+
+void probeCloseDuringReplay(Document* peer, const char* stage)
+{
+    if (peer != closeProbePeer || std::string_view(stage) != "replay") { return; }
+    if (++closeProbeReplayCalls != 1) { return; }
+    // Same-thread reentrant close owns the peer's lifetime admission: it must
+    // be refused instead of draining its own pin and deadlocking.
+    closeProbeReentrantResult = App::GetApplication().closeDocument(closeProbeName.c_str());
+    // A foreign close must also be refused: the replay holds the peer's
+    // serialization lock, so the close cannot claim the document.
+    std::thread foreign([&] {
+        closeProbeForeignResult = App::GetApplication().closeDocument(closeProbeName.c_str());
+    });
+    foreign.join();
+}
+#endif
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(LabelGroupRegressionTest, foreignHistoryMemberIsPinnedBeforeUse)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    observedHistoryPeer = documents.back();
+    observedHistoryGate = Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        observedHistoryPeer->collaborationService());
+    ASSERT_TRUE(observedHistoryGate);
+    observedReplay = unpinnedReplay = observedAdmission = unpinnedAdmission = 0;
+    observedClear = unpinnedClear = 0;
+    Internal::LabelReferenceUpdatesTestAccess::historyMember(&observeHistoryMember);
+
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    for (auto* doc : documents) { EXPECT_GT(doc->getAvailableRedos(), 0); }
+    auto* target = static_cast<FeatureTest*>(_target);
+    const auto result = _document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { target->String.setValue("New branch"); });
+    ASSERT_TRUE(result.committed()) << result.message;
+    expectModel("Before");
+    EXPECT_EQ(target->String.getStrValue(), "New branch");
+    for (auto* doc : documents) { EXPECT_EQ(doc->getAvailableRedos(), 0); }
+
+    Internal::LabelReferenceUpdatesTestAccess::historyMember(nullptr);
+    EXPECT_GT(observedReplay, 0);
+    EXPECT_EQ(unpinnedReplay, 0) << "replay read the peer before lifecycle admission";
+    EXPECT_GT(observedAdmission, 0);
+    EXPECT_EQ(unpinnedAdmission, 0) << "redo admission read the peer before lifecycle admission";
+    EXPECT_GT(observedClear, 0);
+    EXPECT_EQ(unpinnedClear, 0) << "redo cleanup reached an unpinned peer";
+    observedHistoryPeer = nullptr;
+    observedHistoryGate.reset();
+}
+
+TEST_F(LabelGroupRegressionTest, groupedReplayAdmissionRefusesReentrantAndForeignClose)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    closeProbePeer = documents.back();
+    closeProbeName = closeProbePeer->getName();
+    closeProbeReplayCalls = 0;
+    closeProbeReentrantResult = true;
+    closeProbeForeignResult = true;
+    Internal::LabelReferenceUpdatesTestAccess::historyMember(&probeCloseDuringReplay);
+
+    ASSERT_TRUE(_document->undo());
+    Internal::LabelReferenceUpdatesTestAccess::historyMember(nullptr);
+
+    expectModel("Before");
+    EXPECT_EQ(closeProbeReplayCalls, 1)
+        << "the peer admission boundary must be observed exactly once";
+    EXPECT_FALSE(closeProbeReentrantResult)
+        << "same-thread close must be refused while its lifetime admission is held";
+    EXPECT_FALSE(closeProbeForeignResult)
+        << "foreign close must be refused while the peer commit lock is held by replay";
+    for (auto* doc : documents) { EXPECT_GT(doc->getAvailableRedos(), 0); }
+    // The refused close did not touch or destroy the admitted peer.
+    EXPECT_STREQ(closeProbePeer->getName(), closeProbeName.c_str());
+    closeProbePeer = nullptr;
+}
+
+TEST_F(LabelGroupRegressionTest, closedPeerMakesSurvivingGroupedReplayRefuse)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    for (auto* doc : documents) { EXPECT_GT(doc->getAvailableRedos(), 0); }
+
+    auto* peer = documents.back();
+    const std::string peerName = peer->getName();
+    ASSERT_TRUE(App::GetApplication().closeDocument(peerName.c_str()));
+    documents.pop_back();
+
+    // The surviving redo still names the closed member. Replay must refuse
+    // before any model or history change instead of touching the stale entry.
+    EXPECT_THROW(_document->redo(), Base::RuntimeError);
+    expectModel("Before");
+    for (auto* doc : documents) { EXPECT_GT(doc->getAvailableRedos(), 0); }
+
+    // Ordinary branch semantics: a new native edit still commits and retires
+    // the incomplete branch on every surviving document.
+    auto* target = static_cast<FeatureTest*>(_target);
+    const auto result = _document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { target->String.setValue("New branch"); });
+    ASSERT_TRUE(result.committed()) << result.message;
+    expectModel("Before");
+    EXPECT_EQ(target->String.getStrValue(), "New branch");
+    for (auto* doc : documents) { EXPECT_EQ(doc->getAvailableRedos(), 0); }
+}
+
+TEST_F(LabelGroupRegressionTest, busyForeignHistoryMemberRefusesBranchWithoutMutation)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    auto* peer = documents.back();
+
+    std::mutex gateMutex;
+    std::condition_variable gateChanged;
+    bool peerLocked = false;
+    bool releasePeer = false;
+    std::thread holder([&] {
+        std::unique_lock peerLock(
+            Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(*peer));
+        {
+            std::lock_guard lock(gateMutex);
+            peerLocked = true;
+        }
+        gateChanged.notify_all();
+        std::unique_lock lock(gateMutex);
+        gateChanged.wait(lock, [&] { return releasePeer; });
+    });
+    {
+        std::unique_lock lock(gateMutex);
+        const bool locked = gateChanged.wait_for(
+            lock,
+            tests::scaledTimeout(std::chrono::seconds(2)),
+            [&] { return peerLocked; });
+        ASSERT_TRUE(locked);
+    }
+
+    auto* target = static_cast<FeatureTest*>(_target);
+    const auto result = _document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { target->String.setValue("Refused branch"); });
+
+    {
+        std::lock_guard lock(gateMutex);
+        releasePeer = true;
+    }
+    gateChanged.notify_all();
+    holder.join();
+
+    EXPECT_FALSE(result.committed())
+        << "a busy foreign history member must refuse the branch before mutation";
+    expectModel("Before");
+    EXPECT_NE(target->String.getStrValue(), "Refused branch");
+    for (auto* doc : documents) { EXPECT_GT(doc->getAvailableRedos(), 0); }
+}
+
+TEST_F(LabelGroupRegressionTest, sealedSourceRetiresOnlyItsOwnRedos)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    auto* sealed = documents.back();
+    const auto sealedRedos = sealed->getAvailableRedos();
+    ASSERT_GT(sealedRedos, 0);
+    auto gate = Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        sealed->collaborationService());
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    EXPECT_FALSE(Internal::DocumentCollaborationServiceTestAccess::pinDocumentAccess(
+        sealed->collaborationService()));
+
+    const auto sourceRedos = _document->getAvailableRedos();
+    const auto peerRedos = documents[1]->getAvailableRedos();
+    Internal::PreparedLabelReferenceUpdates::invalidateRedos(*sealed);
+
+    EXPECT_EQ(sealed->getAvailableRedos(), 0)
+        << "a sealed source retires its own redo without admitting a peer";
+    EXPECT_EQ(_document->getAvailableRedos(), sourceRedos)
+        << "a sealed source must not touch another document's redo branch";
+    EXPECT_EQ(documents[1]->getAvailableRedos(), peerRedos);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+}
+
+TEST_F(LabelGroupRegressionTest, sealedMemberIsSkippedByRedoAdmission)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    auto* sealed = documents.back();
+    const auto sealedRedos = sealed->getAvailableRedos();
+    ASSERT_GT(sealedRedos, 0);
+    auto gate = Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        sealed->collaborationService());
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+
+    Internal::PreparedLabelReferenceUpdates::invalidateRedos(*_document);
+    EXPECT_EQ(_document->getAvailableRedos(), 0);
+    EXPECT_EQ(sealed->getAvailableRedos(), sealedRedos)
+        << "a sealed group member must be skipped, not admitted";
+    EXPECT_EQ(documents[1]->getAvailableRedos(), 0)
+        << "an admitted surviving member still retires its redo branch";
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+}
+
+TEST_F(LabelGroupRegressionTest, pendingForeignTransactionRefusesBranch)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    auto* peer = documents.back();
+    ASSERT_GT(Internal::DocumentCollaborationConcurrencyTestAccess::
+                  openTransactionPreservingRedo(*peer, "peer pending"),
+              0);
+
+    auto* target = static_cast<FeatureTest*>(_target);
+    const auto result = _document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { target->String.setValue("Refused branch"); });
+    peer->abortTransaction();
+
+    EXPECT_FALSE(result.committed())
+        << "a member with a pending transaction must refuse the branch";
+    expectModel("Before");
+    EXPECT_NE(target->String.getStrValue(), "Refused branch");
+    for (auto* doc : documents) { EXPECT_GT(doc->getAvailableRedos(), 0); }
+}
+
+TEST_F(LabelGroupRegressionTest, blockedForeignMutationRefusesBranch)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    auto* peer = documents.back();
+    Internal::DocumentCollaborationConcurrencyTestAccess::beginStableRead(*peer);
+
+    auto* target = static_cast<FeatureTest*>(_target);
+    const auto result = _document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { target->String.setValue("Refused branch"); });
+    Internal::DocumentCollaborationConcurrencyTestAccess::finishStableRead(*peer);
+
+    EXPECT_FALSE(result.committed())
+        << "a member in a lifecycle mutation block must refuse the branch";
+    expectModel("Before");
+    EXPECT_NE(target->String.getStrValue(), "Refused branch");
+    for (auto* doc : documents) { EXPECT_GT(doc->getAvailableRedos(), 0); }
+}
+
+TEST_F(LabelGroupRegressionTest, closingParticipantIsRefusedDuringReplay)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    expectModel("After");
+    auto* peer = documents[1];
+    auto gate = Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        peer->collaborationService());
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    EXPECT_THROW(_document->undo(), Base::RuntimeError);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    expectModel("After");
+    for (auto* doc : documents) { EXPECT_EQ(doc->getAvailableRedos(), 0); }
+}
+
+TEST_F(LabelGroupRegressionTest, busyParticipantIsRefusedDuringReplay)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    expectModel("After");
+    auto* peer = documents[1];
+
+    std::mutex gateMutex;
+    std::condition_variable gateChanged;
+    bool peerLocked = false;
+    bool releasePeer = false;
+    std::thread holder([&] {
+        std::unique_lock peerLock(
+            Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(*peer));
+        {
+            std::lock_guard lock(gateMutex);
+            peerLocked = true;
+        }
+        gateChanged.notify_all();
+        std::unique_lock lock(gateMutex);
+        gateChanged.wait(lock, [&] { return releasePeer; });
+    });
+    {
+        std::unique_lock lock(gateMutex);
+        const bool locked = gateChanged.wait_for(
+            lock,
+            tests::scaledTimeout(std::chrono::seconds(2)),
+            [&] { return peerLocked; });
+        ASSERT_TRUE(locked);
+    }
+    EXPECT_THROW(_document->undo(), Base::RuntimeError);
+    {
+        std::lock_guard lock(gateMutex);
+        releasePeer = true;
+    }
+    gateChanged.notify_all();
+    holder.join();
+
+    expectModel("After");
+    for (auto* doc : documents) { EXPECT_EQ(doc->getAvailableRedos(), 0); }
+}
+#endif
 
 TEST_F(LabelGroupRegressionTest, crossDocumentRenameUndoRedoRestoresEveryHistory)
 {
@@ -5337,6 +5724,34 @@ TEST_F(LabelGroupRegressionTest, readOnlyCompatibilityCommitPreservesGroupedRedo
 class LabelBranchRegressionTest: public LabelGroupRegressionTest,
                                 public ::testing::WithParamInterface<bool>
 {};
+
+TEST_P(LabelBranchRegressionTest, atomicPresentationBranchInvalidatesEveryRedo)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    auto* branch = GetParam() ? documents.back() : _document;
+    auto* object = static_cast<FeatureTest*>(branch->getObject(
+        GetParam() ? "Dependent" : "Target"));
+    auto& service = branch->collaborationService();
+    const bool before = object->Visibility.getValue();
+    const std::vector<CollaborationAtomicPresentationWrite> allowedWrites {
+        {branch->collaborationObjectIdentity(*object), "Visibility"}};
+    std::optional<CollaborationAtomicCommitPointResult> commit;
+    const auto result = Internal::DocumentCollaborationServiceTestAccess::serializeAtomic(
+        service, [&] {
+            object->Visibility.setValue(!before);
+            commit.emplace(Internal::DocumentCollaborationServiceTestAccess::commitAtomic(service));
+        }, allowedWrites);
+    ASSERT_TRUE(result.committed()) << result.message;
+    ASSERT_TRUE(commit.has_value());
+    ASSERT_TRUE(commit->committed) << commit->diagnostic;
+    for (auto* doc : documents) {
+        EXPECT_EQ(doc->getAvailableRedos(), 0u);
+        EXPECT_FALSE(doc->redo());
+    }
+    expectModel("Before");
+}
 
 TEST_P(LabelBranchRegressionTest, realBranchInvalidatesEveryRedo)
 {

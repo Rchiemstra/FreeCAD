@@ -10,6 +10,7 @@ namespace App
 {
 class Document;
 class DocumentCommitCoordinator;
+class DocumentCollaborationService;
 class Property;
 class PropertyString;
 class Transaction;
@@ -55,6 +56,7 @@ public:
 
 private:
     friend class App::DocumentCommitCoordinator;
+    friend class App::DocumentCollaborationService;
     friend class App::Document;
     friend class LabelReferenceUpdatesTestAccess;
     static std::atomic<void (*)(Document&)> finalizationTestHook;

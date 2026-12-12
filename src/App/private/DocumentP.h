@@ -78,6 +78,7 @@ namespace App
 namespace Internal
 {
 class SpreadsheetDerivedCacheOperation;
+struct CollaborationServiceLifetimeGate;
 }
 using HasherMap = boost::bimap<StringHasherRef, int>;
 class Document;
@@ -335,13 +336,16 @@ struct DocumentP
     // as a grant; the removal handoff is a private, consumed stack value.
     const Internal::SpreadsheetCellClearOperation* collaborationSpreadsheetCellClear {nullptr};
     std::list<Transaction*> collaborationPreparedUndoSlot;
-    // Membership outlives any one participant's transaction record. Resolve
-    // addresses through the live application map before dereferencing, then
-    // check instance identity so a reused address cannot join an old group.
+    // Membership outlives any one participant's transaction record. A member
+    // is only ever resolved through its retained lifetime gate, which refuses
+    // admission after the owning service is sealed for close, so a stale
+    // address is never dereferenced. The recorded identity rejects a reused
+    // address or a reopened document.
     struct HistoryGroupMember
     {
         Document* document;
         DocumentRevisionIdentityBinding identity;
+        std::weak_ptr<Internal::CollaborationServiceLifetimeGate> lifetime;
     };
     using HistoryGroup = std::vector<HistoryGroupMember>;
     std::map<int, std::shared_ptr<const HistoryGroup>> historyGroups;
