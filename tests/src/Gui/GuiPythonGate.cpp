@@ -412,6 +412,8 @@ void onProbeShutdown(Gui::detail::GilProbePhase phase)
     std::unique_lock lock(probeShutdownMutex);
     switch (phase) {
         case Gui::detail::GilProbePhase::Requested:
+            // Start the result timeout only after the helper has parked.
+            requireSignal(probeShutdownCv, lock, [] { return probeParked; }, "probe parked");
             break;
         case Gui::detail::GilProbePhase::ProbeBeforeAcquire:
             probeParked = true;
