@@ -319,6 +319,16 @@ ObjectIdentifier Property::canonicalPath(const ObjectIdentifier& p) const
     return p;
 }
 
+namespace
+{
+// Property removal and destruction are observed on the thread whose callback
+// removes the property. Sharing this state between document lanes lets one
+// lane drain and delete a property that another lane still has on its call
+// stack. Keep the queue and the active-callback depth with their owner thread.
+thread_local std::vector<Property*> removedProperties;
+thread_local int propertyCleanerDepth = 0;
+}  // namespace
+
 namespace App
 {
 /*!
@@ -329,24 +339,25 @@ namespace App
  * onChanged() signal of the removing property. This patch introduced
  * static function Property::destroy() to make it safer by queueing any
  * removed property, and only deleting them when no onChanged() call is
- * active.
+ * active. The queue belongs to the removing thread so that parallel document
+ * lanes never destroy each other's properties.
  */
 struct PropertyCleaner
 {
     explicit PropertyCleaner(Property* p)
         : prop(p)
     {
-        ++_PropCleanerCounter;
+        ++propertyCleanerDepth;
     }
     ~PropertyCleaner()
     {
-        if (--_PropCleanerCounter) {
+        if (--propertyCleanerDepth) {
             return;
         }
         bool found = false;
-        while (!_RemovedProps.empty()) {
-            auto p = _RemovedProps.back();
-            _RemovedProps.pop_back();
+        while (!removedProperties.empty()) {
+            auto p = removedProperties.back();
+            removedProperties.pop_back();
             if (p != prop) {
                 p->setContainer(nullptr);
                 delete p;
@@ -357,23 +368,17 @@ struct PropertyCleaner
         }
 
         if (found) {
-            _RemovedProps.push_back(prop);
+            removedProperties.push_back(prop);
         }
     }
     static void add(Property* prop)
     {
-        _RemovedProps.push_back(prop);
+        removedProperties.push_back(prop);
     }
 
     Property* prop;
-
-    static std::vector<Property*> _RemovedProps;
-    static int _PropCleanerCounter;
 };
 }  // namespace App
-
-std::vector<Property*> PropertyCleaner::_RemovedProps;
-int PropertyCleaner::_PropCleanerCounter = 0;
 
 void Property::destroy(Property* p)
 {
