@@ -938,4 +938,3 @@ TEST(ThreadedGuiShutdown, ParkedStartupAfterQtApplicationIsJoined)
 
     Gui::ApplicationPyTestAccess::setThreadedGuiStartupTestHook(nullptr);
 }
-

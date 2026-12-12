@@ -108,6 +108,11 @@ endif()
 
 target_compile_definitions(Gui_tests_run PRIVATE TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
+# The host-interpreter shutdown subprocess imports the built Python extensions.
+add_dependencies(Gui_tests_run FreeCADMainPy FreeCADGuiPy)
+target_compile_definitions(Gui_tests_run PRIVATE
+    FREECAD_TEST_PY_MODULE_DIR="$<TARGET_FILE_DIR:FreeCADGuiPy>")
+
 # Collaboration integration tests use the production isolated-recompute
 # backend, which resolves only a trusted sibling FreeCADCmd executable.
 add_dependencies(Gui_tests_run FreeCADMainCmd)
