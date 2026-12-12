@@ -15,6 +15,7 @@ class PivyTestCases(unittest.TestCase):
         self.planarMesh = []
         FreeCAD.newDocument("MeshTest")
         self.doc = FreeCAD.ActiveDocument
+        self.doc_name = self.doc.Name
 
     def _mesh_points(self):
         self.planarMesh.append([-16.097176, -29.891157, 15.987688])
@@ -26,7 +27,8 @@ class PivyTestCases(unittest.TestCase):
         return Mesh.Mesh(self.planarMesh)
 
     def _show_mesh(self, mesh_object):
-        Mesh.show(mesh_object)
+        feature = self.doc.addObject("Mesh::Feature", "Mesh")
+        feature.Mesh = mesh_object
         recompute_document(self.doc)
         FreeCADGui.updateGui()
 
@@ -46,10 +48,15 @@ class PivyTestCases(unittest.TestCase):
             "visible": feature.ViewObject.Visibility if feature else None,
         }
 
+    def _close_foreign_document(self, name):
+        if name in FreeCAD.listDocuments():
+            close_document(FreeCAD.getDocument(name))
+        FreeCAD.setActiveDocument(self.doc_name)
+
     def testRayPick(self):
         planarMeshObject = self._mesh_points()
         self._show_mesh(planarMeshObject)
-        view = FreeCADGui.ActiveDocument.ActiveView.getViewer()
+        view = FreeCADGui.getDocument(self.doc_name).ActiveView.getViewer()
         # Live Coin catches up with a committed recompute on a later event
         # loop pass, so give the scene a few passes before picking fails.
         deadline = time.monotonic() + 5.0
@@ -64,10 +71,62 @@ class PivyTestCases(unittest.TestCase):
         det = coin.cast(det, det.getTypeId().getName().getString())
         self.assertEqual(det.getFaceIndex(), 1)
 
+    def testCloseDocumentAfterMeshPropertyAccess(self):
+        # Closing a document destroys the mesh property, which owns the Python
+        # wrapper created by the property access below.
+        self._show_mesh(self._mesh_points())
+        feature = self.doc.ActiveObject
+        self.assertEqual(feature.Mesh.CountFacets, 2)
+        self.assertEqual(feature.Mesh.CountFacets, 2)
+        del feature
+        close_document(self.doc)
+        self.assertNotIn(self.doc_name, FreeCAD.listDocuments())
+
+    def testMeshUsesFixtureDocumentWithForeignActiveDocument(self):
+        fixture_view = FreeCADGui.getDocument(self.doc_name).ActiveView
+        pc = coin.SoGetPrimitiveCountAction()
+        pc.apply(fixture_view.getSceneGraph())
+        before = pc.getTriangleCount()
+        other = FreeCAD.newDocument("MeshForeign")
+        other_name = other.Name
+        try:
+            self.assertEqual(other.Objects, [])
+            self.assertEqual(FreeCAD.activeDocument().Name, other_name)
+            self.assertIsNot(FreeCADGui.ActiveDocument.ActiveView, fixture_view)
+            self.assertIs(FreeCADGui.getDocument(self.doc_name).ActiveView, fixture_view)
+
+            self._show_mesh(self._mesh_points())
+            self.assertEqual(
+                [(obj.Name, obj.Document.Name) for obj in other.Objects],
+                [],
+                "the mesh must not be inserted into the foreign document",
+            )
+            feature = self.doc.ActiveObject
+            self.assertIsNotNone(feature)
+            self.assertIs(feature.Document, self.doc)
+            self.assertEqual(feature.Mesh.CountFacets, 2)
+            pc.apply(fixture_view.getSceneGraph())
+            self.assertEqual(pc.getTriangleCount() - before, 2)
+        finally:
+            self._close_foreign_document(other_name)
+
+    def testForeignDocumentCleanupAfterClose(self):
+        other = FreeCAD.newDocument("MeshForeign")
+        other_name = other.Name
+        try:
+            self.assertEqual(FreeCAD.activeDocument().Name, other_name)
+            close_document(other)
+            self.assertNotIn(other_name, FreeCAD.listDocuments())
+            self._close_foreign_document(other_name)
+            self.assertNotIn(other_name, FreeCAD.listDocuments())
+            self.assertEqual(FreeCAD.activeDocument().Name, self.doc_name)
+        finally:
+            self._close_foreign_document(other_name)
+
     def testPrimitiveCount(self):
         planarMeshObject = self._mesh_points()
 
-        view = FreeCADGui.ActiveDocument.ActiveView
+        view = FreeCADGui.getDocument(self.doc_name).ActiveView
         view.setAxisCross(False)
         pc = coin.SoGetPrimitiveCountAction()
         pc.apply(view.getSceneGraph())
@@ -78,5 +137,6 @@ class PivyTestCases(unittest.TestCase):
         self.assertEqual(mesh_tc, 2)
 
     def tearDown(self):
-        if self.doc.Name in FreeCAD.listDocuments():
-            close_document(self.doc)
+        # The document may already be closed by the test; its handle is invalid then.
+        if self.doc_name in FreeCAD.listDocuments():
+            close_document(FreeCAD.getDocument(self.doc_name))

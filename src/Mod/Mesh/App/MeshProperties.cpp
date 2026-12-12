@@ -25,6 +25,7 @@
 
 #include <Base/Converter.h>
 #include <Base/Exception.h>
+#include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Base/Stream.h>
 #include <Base/VectorPy.h>
@@ -732,6 +733,11 @@ PropertyMeshKernel::PropertyMeshKernel()
 PropertyMeshKernel::~PropertyMeshKernel()
 {
     if (meshPyObject) {
+        // The property is destroyed together with its document, which may happen on a
+        // thread that does not hold the GIL (e.g. a marshalled document close while the
+        // Python caller is blocked). Releasing the property's reference may deallocate the
+        // Python object, which requires an attached thread state.
+        Base::PyGILStateLocker lock;
         // Note: Do not call setInvalid() of the Python binding
         // because the mesh should still be accessible afterwards.
         meshPyObject->parentProperty = nullptr;
