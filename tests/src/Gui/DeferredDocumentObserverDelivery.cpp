@@ -17,6 +17,7 @@
 #include <Gui/Document.h>
 #include <Gui/DocumentObserverPython.h>
 #include <Gui/GuiPythonGate.h>
+#include <Gui/MainWindow.h>
 #include <src/App/InitApplication.h>
 
 #include <CXX/Objects.hxx>
@@ -224,6 +225,9 @@ void initializeGuiForObserverTests()
         Gui::Application::initApplication();
         Gui::Application::initOpenInventor();
         new Gui::Application(true);
+    }
+    if (!Gui::MainWindow::getInstance()) {
+        new Gui::MainWindow();
     }
 }
 
