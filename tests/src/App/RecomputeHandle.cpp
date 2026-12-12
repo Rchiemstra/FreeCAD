@@ -1272,6 +1272,30 @@ App::PropertyLink* addLink(App::DocumentObject* host, const char* name)
 
 }  // namespace
 
+TEST_F(RecomputeHandleTest, LocalBacklinkSnapshotExcludesForeignOwnersAndSerializesWriters)
+{
+    auto* target = _document->addObject<App::DocumentObject>("LocalSnapshotTarget");
+    auto* local = _document->addObject<App::DocumentObject>("LocalSnapshotOwner");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(local, nullptr);
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("localSnapshotForeign");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "Foreign");
+    ASSERT_NE(foreign, nullptr);
+    auto* foreignOwner = foreign->addObject<App::DocumentObject>("ForeignOwner");
+    ASSERT_NE(foreignOwner, nullptr);
+    target->_addBackLink(local);
+    target->_addBackLink(foreignOwner);
+    std::vector<App::DocumentObject*> result;
+    const auto observation = pauseDuringAdjacencyRead(
+        [&] { result = target->getLocalInListSnapshot(); }, false, foreignOwner, false);
+    EXPECT_TRUE(observation.entered);
+    EXPECT_TRUE(observation.excluded);
+    EXPECT_EQ(result, (std::vector<App::DocumentObject*> {local}));
+    target->_removeBackLink(foreignOwner);
+    target->_removeBackLink(local);
+    App::GetApplication().closeDocument(foreignName.c_str());
+}
+
 TEST_F(RecomputeHandleTest, AsyncBacklinksDoNotCallForeignAttachment)
 {
     ASSERT_NE(_document->executionLane(), nullptr);

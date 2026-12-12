@@ -127,6 +127,7 @@ DocumentObject::~DocumentObject()
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
+        _recomputeBacklinkTarget->clearBinding();
     }
     // A feature's execute() can destroy objects outright -- App::Link rebuilds
     // its elements that way -- and any deferred notification still naming this
@@ -267,6 +268,11 @@ void DocumentObject::setTouched(const char* name)
 
 void DocumentObject::touch(bool noRecompute)
 {
+    touchImpl(noRecompute, true);
+}
+
+void DocumentObject::touchImpl(bool noRecompute, bool emitSignal)
+{
     enforceAtomicPresentationMutationTarget(_pDoc);
     if (_pDoc) { Internal::PreparedLabelReferenceUpdates::noteMutation(*_pDoc); }
     Internal::NativeRecomputeRequestCapture::record(*this);
@@ -278,9 +284,17 @@ void DocumentObject::touch(bool noRecompute)
     if (publish) {
         _pDoc->publishCollaborationMutation(*this, false);
     }
-    if (_pDoc) {
+    if (emitSignal && _pDoc) {
         _pDoc->emitCollaborationTouchedObject(*this);
     }
+}
+
+void DocumentObject::enforceRecomputeWithoutSignal(const std::vector<std::string>& propNames)
+{
+    if (!propNames.empty()) {
+        touchedProps.insert(propNames.begin(), propNames.end());
+    }
+    touchImpl(false, false);
 }
 
 void DocumentObject::purgeTouched()
@@ -548,6 +562,7 @@ const char* DocumentObject::detachFromDocument()
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
+        _recomputeBacklinkTarget->clearBinding();
     }
     const std::string* name = pcNameInDocument;
     pcNameInDocument = nullptr;
@@ -693,6 +708,26 @@ const std::vector<App::DocumentObject*>& DocumentObject::getInList() const
 const std::vector<DepEdge>& DocumentObject::getInListProp() const
 {
     return _recomputeBacklinkTarget->inListProp;
+}
+
+std::vector<App::DocumentObject*> DocumentObject::getLocalInListSnapshot() const
+{
+    std::vector<DocumentObject*> result;
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook(*this);
+    }
+    const auto* owner = _recomputeBacklinkTarget->ownerDocument;
+    if (!owner) {
+        return result;
+    }
+    for (const auto& weak : _recomputeBacklinkTarget->recomputeBacklinks) {
+        const auto target = weak.lock();
+        if (target && target->attached && target->ownerDocument == owner) {
+            result.push_back(target->object);
+        }
+    }
+    return result;
 }
 
 // The original algorithm is highly inefficient in some special case.

@@ -57,6 +57,7 @@ class DocumentObjectPy;
 class Expression;
 namespace Internal
 {
+class DocumentStructuralCompatibilityTestAccess;
 class SpreadsheetCellClearOperation;
 class SpreadsheetCellRemovalPhysical;
 struct RecomputeBacklinkTarget;
@@ -640,6 +641,12 @@ public:
      */
     std::vector<App::DocumentObject*> getInListRecursive() const;
 
+    /** Snapshot direct backlinks owned by this object's document.
+     * The caller must serialize access to that document for the entire use of
+     * the returned pointers. Foreign objects are never dereferenced.
+     */
+    std::vector<App::DocumentObject*> getLocalInListSnapshot() const;
+
     /** @brief Get a set of all objects linking to this object.
      *
      * This function returns a set of all objects that link to this object,
@@ -1101,6 +1108,7 @@ public:
     friend class Document;
     friend class Transaction;
     friend class ObjectExecution;
+    friend class Internal::DocumentStructuralCompatibilityTestAccess;
 
     /**
      * @brief The standard return object for document object execution.
@@ -1565,6 +1573,9 @@ private:
     std::unordered_set<std::string> touchedProps;
 
 private:
+    void touchImpl(bool noRecompute, bool emitSignal);
+    void enforceRecomputeWithoutSignal(const std::vector<std::string>& propNames);
+
     // In-list adjacency is stored on the recompute token so a reader can walk
     // it without calling into a foreign object. Weak backlink tokens keep the
     // raw adjacency vectors and their attachment state in lock-step.

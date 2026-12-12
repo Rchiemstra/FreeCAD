@@ -3,11 +3,13 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 #include <App/DepEdge.h>
+#include <App/CollaborationRegistry.h>
 #include <FCGlobal.h>
 
 namespace App
@@ -19,6 +21,8 @@ class DocumentObject;
 namespace App::Internal
 {
 
+struct CollaborationServiceLifetimeGate;
+
 // An object owns its token for its whole lifetime. Backlinks only hold weak
 // references, so a reader can decide whether a dependent is still attached
 // without dereferencing a foreign DocumentObject.
@@ -27,6 +31,19 @@ namespace App::Internal
 // for in-list adjacency. They are protected by recomputeBacklinkMutex().
 struct RecomputeBacklinkTarget
 {
+    std::weak_ptr<CollaborationServiceLifetimeGate> lifetimeGate;
+    DocumentInstanceId documentInstanceId {0};
+    long objectId {0};
+    std::uint64_t attachmentId {0};
+
+    // Must be called under recomputeBacklinkMutex; preserve adjacency for undo.
+    void clearBinding() noexcept
+    {
+        lifetimeGate.reset();
+        documentInstanceId = 0;
+        objectId = 0;
+        attachmentId = 0;
+    }
     bool attached {false};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};

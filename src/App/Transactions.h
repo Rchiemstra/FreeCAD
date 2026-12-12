@@ -178,6 +178,19 @@ public:
     void addObjectNew(TransactionalObject* Obj);
 
     /**
+     * @brief Drop a pending addition record without deleting the object.
+     *
+     * Used when an object is removed while its creation notification is still
+     * running: the creation record must not resurrect it, but the document has
+     * to keep the object alive until the notification returns. Unlike
+     * addObjectNew() this leaves ownership of \a Obj with the caller.
+     *
+     * @return true when a pending addition record was dropped, false when the
+     * object had no such record.
+     */
+    bool cancelObjectNew(const TransactionalObject* Obj);
+
+    /**
      * @brief Record Obj as removed, immediately before an object already removed.
      *
      * Undo restores removed objects in sequence order. A view provider has to
