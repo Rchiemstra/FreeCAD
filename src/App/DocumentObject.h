@@ -57,8 +57,10 @@ class DocumentObjectPy;
 class Expression;
 namespace Internal
 {
+class DocumentStructuralCompatibilityTestAccess;
 class SpreadsheetCellClearOperation;
 class SpreadsheetCellRemovalPhysical;
+struct RecomputeBacklinkTarget;
 }
 
 // clang-format off
@@ -1100,6 +1102,7 @@ public:
     friend class Document;
     friend class Transaction;
     friend class ObjectExecution;
+    friend class Internal::DocumentStructuralCompatibilityTestAccess;
 
     /**
      * @brief The standard return object for document object execution.
@@ -1564,10 +1567,16 @@ private:
     std::unordered_set<std::string> touchedProps;
 
 private:
+    void touchImpl(bool noRecompute, bool emitSignal);
+    void enforceRecomputeWithoutSignal(const std::vector<std::string>& propNames);
+
     // Back pointer to all the fathers in a DAG of the document
     // this is used by the document (via friend) to have a effective DAG handling
     std::vector<App::DocumentObject*> _inList;
     std::vector<DepEdge> _inListProp;
+    const std::shared_ptr<Internal::RecomputeBacklinkTarget> _recomputeBacklinkTarget;
+    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputeBacklinks;
+    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputePropertyBacklinks;
     mutable std::vector<App::DocumentObject*> _outList;
     mutable std::vector<DepEdge> _outListProp;
     mutable std::unordered_map<const char*, App::DocumentObject*, CStringHasher, CStringHasher>

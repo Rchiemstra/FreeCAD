@@ -15,15 +15,36 @@
 #include <Base/PyObjectBase.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <exception>
 #include <limits>
 #include <mutex>
 #include <thread>
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace App::Internal
+{
+std::atomic<void (*)()> admissionBlockedHook {nullptr};
+void setAdmissionBlockedHookForTesting(void (*hook)()) noexcept
+{
+    admissionBlockedHook.store(hook, std::memory_order_release);
+}
+}
+#endif
+
 namespace
 {
+void notifyAdmissionBlockedForTesting() noexcept
+{
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    if (auto hook = App::Internal::admissionBlockedHook.load(std::memory_order_acquire)) {
+        hook();
+    }
+#endif
+}
 
 struct AtomicPresentationMutationAdmission
 {
@@ -39,6 +60,9 @@ struct AtomicPresentationMutationAdmission
     std::thread::id refreshOwner;
     unsigned int refreshDepth {0};
     std::deque<App::RecoveryAdmission*> recoveryQueue;
+    std::thread::id externalTouchOwner {};
+    unsigned int externalTouchDepth {0};
+    std::vector<std::function<void()>> deferredExternalTouches;
 };
 
 thread_local const App::DocumentRevisionIndex* coordinatorRevisionGrantIndex {nullptr};
@@ -66,6 +90,31 @@ unsigned int readOnlyTargetDepth(
     return admission.legacyReadOnlyDepth + admission.preparedReadOnlyDepth;
 }
 
+std::vector<std::function<void()>> takeReadyExternalTouches(
+    AtomicPresentationMutationAdmission& admission)
+{
+    if (admission.target || admission.refreshDepth != 0 || admission.externalTouchDepth != 0
+        || !admission.recoveryQueue.empty()) {
+        return {};
+    }
+    std::vector<std::function<void()>> taken;
+    taken.swap(admission.deferredExternalTouches);
+    return taken;
+}
+
+void runDeferredExternalTouches(std::vector<std::function<void()>> callbacks) noexcept
+{
+    for (auto& callback : callbacks) {
+        try {
+            if (callback) {
+                callback();
+            }
+        }
+        catch (...) {
+        }
+    }
+}
+
 bool revisionMutationAllowedLocked(
     AtomicPresentationMutationAdmission& admission,
     const App::DocumentRevisionIndex& index) noexcept
@@ -86,9 +135,25 @@ bool revisionMutationAllowedLocked(
 
 void beginMutationTarget(App::Document& document, bool prepared, bool readOnly)
 {
+    std::optional<Base::PyGILStateRelease> release;
     auto& admission = atomicPresentationMutationAdmission();
-    std::lock_guard lock(admission.mutex);
+    std::unique_lock lock(admission.mutex);
     const auto caller = std::this_thread::get_id();
+    if (admission.externalTouchDepth != 0 && admission.externalTouchOwner != caller) {
+        lock.unlock();
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release.emplace();
+        }
+        lock.lock();
+        admission.refreshChanged.wait(lock, [&] {
+            const bool ready = admission.externalTouchDepth == 0
+                || admission.externalTouchOwner == caller;
+            if (!ready) {
+                notifyAdmissionBlockedForTesting();
+            }
+            return ready;
+        });
+    }
     // A refresh may call back into admission on its own thread. Refuse that
     // too: otherwise its remaining provider work would run under the new
     // target, or a worker could hold locks while waiting for the GUI callback.
@@ -135,6 +200,7 @@ void endMutationTarget(const App::Document& document,
 {
     try {
         const App::Document* releasedDocument = nullptr;
+        std::vector<std::function<void()>> deferred;
         {
             auto& admission = atomicPresentationMutationAdmission();
             std::lock_guard lock(admission.mutex);
@@ -158,11 +224,13 @@ void endMutationTarget(const App::Document& document,
                 admission.legacyReadOnlyDepth = 0;
                 admission.preparedReadOnlyDepth = 0;
             }
+            deferred = takeReadyExternalTouches(admission);
         }
         if (releasedDocument) {
             atomicPresentationMutationAdmission().refreshChanged.notify_all();
             notifyDocumentExecutionLaneCloseAdmissionReleased(*releasedDocument);
         }
+        runDeferredExternalTouches(std::move(deferred));
     }
     catch (...) {
         // Teardown is noexcept. A mutex failure must not replace the original
@@ -243,6 +311,48 @@ App::Document* App::documentFromPropertyContainer(const PropertyContainer* conta
     return nullptr;
 }
 
+
+App::CollaborationExternalTouchLease::CollaborationExternalTouchLease(std::function<void()> retry)
+{
+    auto& admission = atomicPresentationMutationAdmission();
+    std::lock_guard lock(admission.mutex);
+    const auto caller = std::this_thread::get_id();
+    if (admission.target || admission.refreshDepth != 0 || !admission.recoveryQueue.empty()
+        || (admission.externalTouchDepth != 0 && admission.externalTouchOwner != caller)
+        || admission.externalTouchDepth == std::numeric_limits<unsigned int>::max()) {
+        if (retry) {
+            admission.deferredExternalTouches.push_back(std::move(retry));
+        }
+        return;
+    }
+    if (admission.externalTouchDepth == 0) {
+        admission.externalTouchOwner = caller;
+    }
+    ++admission.externalTouchDepth;
+    _acquired = true;
+}
+
+App::CollaborationExternalTouchLease::~CollaborationExternalTouchLease() noexcept
+{
+    if (!_acquired) {
+        return;
+    }
+    std::vector<std::function<void()>> deferred;
+    {
+        auto& admission = atomicPresentationMutationAdmission();
+        std::lock_guard lock(admission.mutex);
+        if (admission.externalTouchDepth != 0) {
+            --admission.externalTouchDepth;
+        }
+        if (admission.externalTouchDepth == 0) {
+            admission.externalTouchOwner = std::thread::id {};
+        }
+        admission.refreshChanged.notify_all();
+        deferred = takeReadyExternalTouches(admission);
+    }
+    runDeferredExternalTouches(std::move(deferred));
+}
+
 App::RecoveryAdmission::RecoveryAdmission()
 {
     auto& admission = atomicPresentationMutationAdmission();
@@ -257,7 +367,7 @@ bool App::RecoveryAdmission::tryAcquire()
     if (acquired) {
         return true;
     }
-    if (admission.target || admission.refreshDepth != 0
+    if (admission.target || admission.refreshDepth != 0 || admission.externalTouchDepth != 0
         || admission.recoveryQueue.empty() || admission.recoveryQueue.front() != this) {
         return false;
     }
@@ -284,8 +394,9 @@ void App::RecoveryAdmission::acquire()
         if (acquired) {
             return true;
         }
-        if (admission.target || admission.refreshDepth != 0
+        if (admission.target || admission.refreshDepth != 0 || admission.externalTouchDepth != 0
             || admission.recoveryQueue.empty() || admission.recoveryQueue.front() != this) {
+            notifyAdmissionBlockedForTesting();
             return false;
         }
         admission.recoveryQueue.pop_front();
@@ -298,25 +409,30 @@ void App::RecoveryAdmission::acquire()
 
 App::RecoveryAdmission::~RecoveryAdmission() noexcept
 {
-    auto& admission = atomicPresentationMutationAdmission();
-    std::lock_guard lock(admission.mutex);
-    if (acquired) {
-        // The final release belongs to the thread that acquired the reservation.
-        if (admission.refreshOwner != std::this_thread::get_id()
-            || admission.refreshDepth != 1) {
-            std::terminate();
+    std::vector<std::function<void()>> deferred;
+    {
+        auto& admission = atomicPresentationMutationAdmission();
+        std::lock_guard lock(admission.mutex);
+        if (acquired) {
+            // The final release belongs to the thread that acquired the reservation.
+            if (admission.refreshOwner != std::this_thread::get_id()
+                || admission.refreshDepth != 1) {
+                std::terminate();
+            }
+            admission.refreshDepth = 0;
+            admission.refreshOwner = {};
         }
-        admission.refreshDepth = 0;
-        admission.refreshOwner = {};
-    }
-    else {
-        const auto it = std::find(admission.recoveryQueue.begin(),
-                                  admission.recoveryQueue.end(), this);
-        if (it != admission.recoveryQueue.end()) {
-            admission.recoveryQueue.erase(it);
+        else {
+            const auto it = std::find(admission.recoveryQueue.begin(),
+                                      admission.recoveryQueue.end(), this);
+            if (it != admission.recoveryQueue.end()) {
+                admission.recoveryQueue.erase(it);
+            }
         }
+        admission.refreshChanged.notify_all();
+        deferred = takeReadyExternalTouches(admission);
     }
-    admission.refreshChanged.notify_all();
+    runDeferredExternalTouches(std::move(deferred));
 }
 
 App::LivePresentationRefreshScope::LivePresentationRefreshScope() noexcept
@@ -325,7 +441,7 @@ App::LivePresentationRefreshScope::LivePresentationRefreshScope() noexcept
         auto& admission = atomicPresentationMutationAdmission();
         std::unique_lock lock(admission.mutex, std::try_to_lock);
         const auto caller = std::this_thread::get_id();
-        if (!lock.owns_lock() || admission.target
+        if (!lock.owns_lock() || admission.target || admission.externalTouchDepth != 0
             || (!admission.recoveryQueue.empty() && admission.refreshDepth == 0)
             || (admission.refreshDepth != 0 && admission.refreshOwner != caller)
             || admission.refreshDepth == std::numeric_limits<unsigned int>::max()) {
@@ -346,16 +462,21 @@ App::LivePresentationRefreshScope::~LivePresentationRefreshScope() noexcept
         return;
     }
     try {
-        auto& admission = atomicPresentationMutationAdmission();
-        std::lock_guard lock(admission.mutex);
-        if (admission.refreshOwner != std::this_thread::get_id()
-            || admission.refreshDepth == 0) {
-            return;
+        std::vector<std::function<void()>> deferred;
+        {
+            auto& admission = atomicPresentationMutationAdmission();
+            std::lock_guard lock(admission.mutex);
+            if (admission.refreshOwner != std::this_thread::get_id()
+                || admission.refreshDepth == 0) {
+                return;
+            }
+            if (--admission.refreshDepth == 0) {
+                admission.refreshOwner = std::thread::id {};
+                admission.refreshChanged.notify_all();
+            }
+            deferred = takeReadyExternalTouches(admission);
         }
-        if (--admission.refreshDepth == 0) {
-            admission.refreshOwner = std::thread::id {};
-            admission.refreshChanged.notify_all();
-        }
+        runDeferredExternalTouches(std::move(deferred));
     }
     catch (...) {
         // Teardown is noexcept and must not replace a provider exception.

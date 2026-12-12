@@ -204,6 +204,7 @@ class DocumentCommitCoordinator;
 class DocumentCollaborationService;
 class DocumentRecomputeCoordinator;
 class DocumentExecutionLane;
+class DocumentGraphWriteGuard;
 class DocumentHandle;
 class RecomputeHandle;
 class StringHasher;
@@ -213,6 +214,7 @@ struct DocumentRevisionPublicationRequest;
 struct DocumentIdentity;
 struct DocumentRevisionIdentityBinding;
 struct DocumentRecomputeSnapshot;
+struct CollaborationDeferredExternalRecompute;
 struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
@@ -1750,6 +1752,7 @@ public:
     friend class DocumentCommitCoordinator;
     friend class DocumentCollaborationService;
     friend class DocumentExecutionLane;
+    friend class DocumentGraphWriteGuard;
     friend class RecomputeHandle;
     friend class Gui::Document;
     friend class Gui::MergeDocuments;
@@ -2176,6 +2179,11 @@ private:
     void beginCollaborationCommitNotificationBarrier();
     void prepareCollaborationCommitFinalization();
     void finishCollaborationCommitNotificationBarrier(bool committed) noexcept;
+    void enqueueDeferredExternalRecompute(const CollaborationDeferredExternalRecompute& record) noexcept;
+    static void executeDeferredExternalRecompute(
+        const CollaborationDeferredExternalRecompute& record);
+    static void poisonDeferredExternalRecomputeSource(
+        const CollaborationDeferredExternalRecompute& record) noexcept;
     void emitCollaborationObjectBeforeChange(DocumentObject& object, const Property& property);
     void emitCollaborationObjectEarlyChanged(DocumentObject& object, const Property& property);
     void emitCollaborationObjectChanged(DocumentObject& object, const Property& property);
