@@ -167,16 +167,20 @@ void closeRecomputeSelectionUnderLinkGraph(App::Document& document,
                                            std::vector<App::DocumentObject*> pending,
                                            std::unordered_set<App::DocumentObject*>& selected)
 {
+    // Pointer membership is checked before dereferencing any graph neighbour.
+    // The calling commit owns the document's serialized mutation boundary.
+    const auto& objects = document.getObjects();
+    const std::unordered_set<App::DocumentObject*> localObjects(objects.begin(), objects.end());
     while (!pending.empty()) {
         auto* object = pending.back();
         pending.pop_back();
-        if (!object || object->getDocument() != &document || !object->isAttachedToDocument()) {
+        if (!object || !localObjects.contains(object) || !object->isAttachedToDocument()) {
             continue;
         }
         if (!selected.insert(object).second) {
             continue;
         }
-        for (auto* neighbour : object->getInList()) {
+        for (auto* neighbour : object->getLocalInListSnapshot()) {
             pending.push_back(neighbour);
         }
         for (auto* neighbour : object->getOutList()) {

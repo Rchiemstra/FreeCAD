@@ -1139,98 +1139,318 @@ int MainWindow::confirmSave(App::Document* doc, QWidget* parent, bool addCheckbo
     return res;
 }
 
-bool MainWindow::closeAllDocuments(bool close)
+namespace
 {
-    auto docs = App::GetApplication().getDocuments();
-    try {
-        docs = App::Document::getDependentDocuments(docs, true);
-    }
-    catch (Base::Exception& e) {
-        e.reportException();
-    }
 
-    bool checkModify = true;
-    bool saveAll = false;
-    int failedSaves = 0;
-    // H4: set to true when any new async lane save is submitted this pass.
-    bool anyNewPendingSave = false;
+struct CloseAllDocumentState
+{
+    App::Document* document {nullptr};
+    std::string uid;
+    std::array<std::uint64_t, 6> tokens {};
+};
 
-    // moves the active document to the front
-    MDIView* activeView = this->activeWindow();
-    App::Document* activeDoc = (activeView ? activeView->getAppDocument() : nullptr);
-    if (activeDoc) {
-        for (auto it = ++docs.begin(); it != docs.end(); it++) {
-            if (*it == activeDoc) {
-                docs.erase(it);
-                docs.insert(docs.begin(), activeDoc);
+std::vector<CloseAllDocumentState> captureCloseAllDocumentStates()
+{
+    std::vector<CloseAllDocumentState> states;
+    for (auto* document : App::GetApplication().getDocuments()) {
+        states.push_back(
+            {document, document->Uid.getValueStr(), document->getPersistentFileChangeTokens()}
+        );
+    }
+    return states;
+}
+
+bool closeAllDocumentIsLive(App::Document* document)
+{
+    for (auto* candidate : App::GetApplication().getDocuments()) {
+        if (candidate == document) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool closeAllDocumentStatesMatch(const std::vector<CloseAllDocumentState>& before)
+{
+    const auto current = captureCloseAllDocumentStates();
+    if (current.size() != before.size()) {
+        return false;
+    }
+    for (const auto& previous : before) {
+        const CloseAllDocumentState* found = nullptr;
+        for (const auto& state : current) {
+            if (state.document == previous.document) {
+                found = &state;
+                break;
             }
         }
-    }
-
-    for (auto doc : docs) {
-        auto gdoc = Application::Instance->getDocument(doc);
-        if (!gdoc) {
-            continue;
-        }
-        // H4: skip documents whose async lane save is already in flight.
-        // scheduleSaveCommandCompletion will call window->close() when done.
-        if (gdoc->isPendingLaneClose()) {
-            continue;
-        }
-        if (!gdoc->canClose(false)) {
+        if (!found || found->uid != previous.uid || found->tokens != previous.tokens) {
             return false;
         }
-        if (gdoc->skipsSaveOnClose() || !gdoc->isModified()
-            || doc->testStatus(App::Document::PartialDoc)
-            || doc->testStatus(App::Document::TempDoc)) {
+    }
+    return true;
+}
+
+enum class CloseAllPermissionRecheck
+{
+    Ok,
+    Vetoed,
+    Changed
+};
+
+// Close permission is deliberately not part of the cached content tokens: a
+// document can become non-closable without changing its content. Re-check the
+// live permission of every document after a modal callback, before cached save
+// authorization is applied.
+CloseAllPermissionRecheck recheckCloseAllPermissions()
+{
+    for (auto* document : App::GetApplication().getDocuments()) {
+        auto* guiDocument = Application::Instance->getDocument(document);
+        if (!guiDocument || guiDocument->isPendingLaneClose()) {
             continue;
         }
-        bool save = saveAll;
-        if (!save && checkModify) {
-            int res = confirmSave(doc, this, docs.size() > 1);
-            switch (res) {
-                case ConfirmSaveResult::Cancel:
-                    return false;
-                case ConfirmSaveResult::SaveAll:
-                    saveAll = true;
-                    /* FALLTHRU */
-                case ConfirmSaveResult::Save:
-                    save = true;
-                    break;
-                case ConfirmSaveResult::DiscardAll:
-                    checkModify = false;
+        const auto before = captureCloseAllDocumentStates();
+        if (!guiDocument->canClose(false)) {
+            return CloseAllPermissionRecheck::Vetoed;
+        }
+        if (!closeAllDocumentStatesMatch(before)) {
+            return CloseAllPermissionRecheck::Changed;
+        }
+    }
+    return CloseAllPermissionRecheck::Ok;
+}
+
+CloseAllAuthorization::Entry* findCloseAllAuthorization(
+    CloseAllAuthorization& authorization,
+    App::Document* document
+)
+{
+    if (!closeAllDocumentIsLive(document)) {
+        return nullptr;
+    }
+    const auto uid = document->Uid.getValueStr();
+    const auto tokens = document->getPersistentFileChangeTokens();
+    for (auto& entry : authorization.entries) {
+        if (entry.document == document && entry.uid == uid && entry.tokens == tokens) {
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+void setCloseAllAuthorization(
+    CloseAllAuthorization& authorization,
+    App::Document* document,
+    bool save,
+    bool applied
+)
+{
+    const auto uid = document->Uid.getValueStr();
+    const auto tokens = document->getPersistentFileChangeTokens();
+    for (auto& entry : authorization.entries) {
+        if (entry.document == document) {
+            entry = {document, uid, tokens, save, applied};
+            return;
+        }
+    }
+    authorization.entries.push_back({document, uid, tokens, save, applied});
+}
+
+}  // namespace
+
+bool MainWindow::closeAllDocuments(bool close)
+{
+    CloseAllAuthorization authorization;
+    return closeAllDocuments(close, authorization);
+}
+
+bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
+{
+    int failedSaves = 0;
+    bool repeat = true;
+
+    while (repeat) {
+        repeat = false;
+        auto docs = App::GetApplication().getDocuments();
+        try {
+            docs = App::Document::getDependentDocuments(docs, true);
+        }
+        catch (Base::Exception& e) {
+            e.reportException();
+        }
+
+        // moves the active document to the front
+        MDIView* activeView = this->activeWindow();
+        App::Document* activeDoc = (activeView ? activeView->getAppDocument() : nullptr);
+        if (activeDoc) {
+            for (auto it = ++docs.begin(); it != docs.end(); it++) {
+                if (*it == activeDoc) {
+                    docs.erase(it);
+                    docs.insert(docs.begin(), activeDoc);
+                }
             }
         }
 
-        if (save) {
-            // B3: if the document has no file name, run Save As on the GUI thread
-            // before attempting any lane-level save.
-            if (!doc->isSaved()) {
-                // saveAs() shows a dialog. An admitted lane Save As sets the
-                // application-close pending flag and must not be judged by
-                // FileName, which the lane has not written yet (N9 / B3).
-                gdoc->saveAs(Document::PendingLaneCloseKind::Application);
-                if (gdoc->isPendingLaneClose()) {
-                    anyNewPendingSave = true;
-                    continue;
-                }
-                if (!doc->isSaved()) {
-                    failedSaves++;
-                    continue;
+        bool restart = false;
+        // H4: set to true when any new async lane save is submitted this pass.
+        bool anyNewPendingSave = false;
+
+        for (auto doc : docs) {
+            auto gdoc = Application::Instance->getDocument(doc);
+            if (!gdoc) {
+                continue;
+            }
+
+            auto* entry = findCloseAllAuthorization(authorization, doc);
+
+            // H4: skip documents whose async lane save is already in flight.
+            // scheduleSaveCommandCompletion will call window->close() when done.
+            if (gdoc->isPendingLaneClose()) {
+                if (!entry) {
+                    setCloseAllAuthorization(authorization, doc, false, true);
                 }
                 continue;
             }
+
+            // A cached decision caches only the save choice. Close permission
+            // can change between prompts and passes, and canClose() may run
+            // editing callbacks. Check the live document before using any
+            // cached authorization, including an already applied entry.
+            const auto beforeCanClose = captureCloseAllDocumentStates();
+            if (!gdoc->canClose(false)) {
+                return false;
+            }
+            if (!closeAllDocumentStatesMatch(beforeCanClose)) {
+                // canClose() may run editing callbacks. Re-preflight the live set.
+                restart = true;
+                break;
+            }
+
+            if (entry && entry->applied) {
+                continue;
+            }
+            bool restartAfterDecision = false;
+
+            if (!entry) {
+                if (gdoc->skipsSaveOnClose() || !gdoc->isModified()
+                    || doc->testStatus(App::Document::PartialDoc)
+                    || doc->testStatus(App::Document::TempDoc)) {
+                    setCloseAllAuthorization(authorization, doc, false, true);
+                    continue;
+                }
+
+                const auto beforePrompt = captureCloseAllDocumentStates();
+                const auto promptUid = doc->Uid.getValueStr();
+                const auto promptTokens = doc->getPersistentFileChangeTokens();
+                int res = confirmSave(doc, this, docs.size() > 1);
+                if (res == ConfirmSaveResult::Cancel) {
+                    return false;
+                }
+
+                if (res == ConfirmSaveResult::SaveAll || res == ConfirmSaveResult::DiscardAll) {
+                    // "Apply to all" covers exactly the documents that were
+                    // present and unchanged while the question was shown. A
+                    // document created or edited during the prompt still needs
+                    // its own decision.
+                    const bool allDecision = res == ConfirmSaveResult::SaveAll;
+                    for (const auto& state : beforePrompt) {
+                        if (state.document == doc || !closeAllDocumentIsLive(state.document)
+                            || state.uid != state.document->Uid.getValueStr()
+                            || state.tokens != state.document->getPersistentFileChangeTokens()
+                            || findCloseAllAuthorization(authorization, state.document)) {
+                            continue;
+                        }
+                        auto* otherGui = Application::Instance->getDocument(state.document);
+                        if (!otherGui || otherGui->isPendingLaneClose() || !otherGui->isModified()
+                            || state.document->testStatus(App::Document::PartialDoc)
+                            || state.document->testStatus(App::Document::TempDoc)) {
+                            continue;
+                        }
+                        setCloseAllAuthorization(authorization, state.document, allDecision, false);
+                    }
+                }
+
+                const bool save = res == ConfirmSaveResult::SaveAll || res == ConfirmSaveResult::Save;
+                if (closeAllDocumentIsLive(doc) && Application::Instance->getDocument(doc) == gdoc
+                    && doc->Uid.getValueStr() == promptUid
+                    && doc->getPersistentFileChangeTokens() == promptTokens) {
+                    setCloseAllAuthorization(authorization, doc, save, false);
+                }
+
+                // Apply this document's decision before re-preflighting the
+                // documents that were created or edited during the prompt.
+                restartAfterDecision = !closeAllDocumentStatesMatch(beforePrompt);
+                entry = findCloseAllAuthorization(authorization, doc);
+                if (!entry) {
+                    // The prompted document was removed or replaced.
+                    restart = true;
+                    break;
+                }
+            }
+
+            if (!entry->save) {
+                entry->applied = true;
+                if (restartAfterDecision) {
+                    restart = true;
+                    break;
+                }
+                // The prompt was modal and may have changed any live document's
+                // close permission without changing its tokens.
+                const auto permission = recheckCloseAllPermissions();
+                if (permission == CloseAllPermissionRecheck::Vetoed) {
+                    return false;
+                }
+                if (permission == CloseAllPermissionRecheck::Changed) {
+                    restart = true;
+                    break;
+                }
+                continue;
+            }
+
+            const auto beforeSave = captureCloseAllDocumentStates();
+            if (!doc->isSaved()) {
+                // B3: saveAs() shows a dialog. An admitted lane Save As sets the
+                // application-close pending flag and must not be judged by
+                // FileName, which the lane has not written yet (N9 / B3).
+                gdoc->saveAs(Document::PendingLaneCloseKind::Application);
+                entry->applied = true;
+                if (gdoc->isPendingLaneClose()) {
+                    anyNewPendingSave = true;
+                }
+                else if (!doc->isSaved()) {
+                    failedSaves++;
+                }
+                if (!gdoc->isPendingLaneClose()) {
+                    const auto permission = recheckCloseAllPermissions();
+                    if (permission == CloseAllPermissionRecheck::Vetoed) {
+                        return false;
+                    }
+                    if (permission == CloseAllPermissionRecheck::Changed) {
+                        restart = true;
+                        break;
+                    }
+                }
+                if (!closeAllDocumentStatesMatch(beforeSave)) {
+                    restart = true;
+                    break;
+                }
+                if (restartAfterDecision) {
+                    restart = true;
+                    break;
+                }
+                continue;
+            }
+            entry->applied = true;
             if (doc->executionLane()) {
                 // Submit async save. Completion re-issues the application close.
-                const auto outcome =
-                    submitDocumentKindCommand(*doc, App::DocumentCommandKind::Save);
+                const auto outcome = submitDocumentKindCommand(*doc, App::DocumentCommandKind::Save);
                 if (outcome.accepted()) {
                     scheduleSaveCommandCompletion(
                         doc->getName(),
                         doc->executionHandle().identity(),
-                        outcome.commandId);
-                    gdoc->setPendingLaneCloseAfterSave(
-                        Document::PendingLaneCloseKind::Application);
+                        outcome.commandId
+                    );
+                    gdoc->setPendingLaneCloseAfterSave(Document::PendingLaneCloseKind::Application);
                     anyNewPendingSave = true;
                     reportDocumentSaveAdmitted(*doc);
                 }
@@ -1243,49 +1463,90 @@ bool MainWindow::closeAllDocuments(bool close)
                     failedSaves++;
                 }
             }
-        }
-    }
-
-    // H4: if any async lane save was submitted this pass, defer the close.
-    // scheduleSaveCommandCompletion will call window->close() when each save
-    // completes, which retries closeAllDocuments.  No event-loop pump here.
-    if (anyNewPendingSave) {
-        return false;
-    }
-
-    // Also defer if a doc from a prior pass still has its pending-close flag
-    // (its save completion callback hasn't fired yet).
-    for (auto* doc : docs) {
-        if (auto* gdoc = Application::Instance->getDocument(doc)) {
-            if (gdoc->isPendingLaneClose()) {
+            if (!closeAllDocumentStatesMatch(beforeSave)) {
+                restart = true;
+                break;
+            }
+            if (restartAfterDecision) {
+                restart = true;
+                break;
+            }
+            // A save callback or dialog can change close permission too.
+            const auto permission = recheckCloseAllPermissions();
+            if (permission == CloseAllPermissionRecheck::Vetoed) {
                 return false;
             }
+            if (permission == CloseAllPermissionRecheck::Changed) {
+                restart = true;
+                break;
+            }
         }
-    }
 
-    if (failedSaves > 0) {
-        QMessageBox box(
-            QMessageBox::Warning,
-            QObject::tr("%1 Document(s) not saved").arg(QString::number(failedSaves)),
-            QObject::tr("Some documents could not be saved. Cancel closing?"),
-            QMessageBox::Discard | QMessageBox::Cancel,
-            getMainWindow());
-        box.setDefaultButton(QMessageBox::Cancel);
-        box.setEscapeButton(QMessageBox::Cancel);
-        if (auto* discard = box.button(QMessageBox::Discard)) {
-            discard->setText(QObject::tr("Close Without Saving"));
+        if (restart) {
+            repeat = true;
+            continue;
         }
-        const int ret = box.exec();
-        if (ret == QMessageBox::Cancel) {
+
+        // H4: if any async lane save was submitted this pass, defer the close.
+        // scheduleSaveCommandCompletion will call window->close() when each save
+        // completes, which retries closeAllDocuments.  No event-loop pump here.
+        if (anyNewPendingSave) {
             return false;
         }
+
+        // Also defer if a doc from a prior pass still has its pending-close flag
+        // (its save completion callback hasn't fired yet).
+        for (auto* doc : docs) {
+            if (auto* gdoc = Application::Instance->getDocument(doc)) {
+                if (gdoc->isPendingLaneClose()) {
+                    return false;
+                }
+            }
+        }
+
+        if (failedSaves > 0) {
+            const auto beforeDecision = captureCloseAllDocumentStates();
+            QMessageBox box(
+                QMessageBox::Warning,
+                QObject::tr("%1 Document(s) not saved").arg(QString::number(failedSaves)),
+                QObject::tr("Some documents could not be saved. Cancel closing?"),
+                QMessageBox::Discard | QMessageBox::Cancel,
+                getMainWindow()
+            );
+            box.setDefaultButton(QMessageBox::Cancel);
+            box.setEscapeButton(QMessageBox::Cancel);
+            if (auto* discard = box.button(QMessageBox::Discard)) {
+                discard->setText(QObject::tr("Close Without Saving"));
+            }
+            const int ret = box.exec();
+            if (ret == QMessageBox::Cancel) {
+                return false;
+            }
+            if (!closeAllDocumentStatesMatch(beforeDecision)) {
+                // The aggregate failed-save decision is modal too.
+                repeat = true;
+                continue;
+            }
+            const auto permission = recheckCloseAllPermissions();
+            if (permission == CloseAllPermissionRecheck::Vetoed) {
+                return false;
+            }
+            if (permission == CloseAllPermissionRecheck::Changed) {
+                // The dialog can run callbacks that change the live set; do not
+                // replay the aggregate decision for an unchanged document set.
+                repeat = true;
+                continue;
+            }
+        }
+
+        if (close) {
+            App::GetApplication().closeAllDocuments();
+        }
+
+        return true;
     }
 
-    if (close) {
-        App::GetApplication().closeAllDocuments();
-    }
-
-    return true;
+    return false;
 }
 
 void MainWindow::activateNextWindow()

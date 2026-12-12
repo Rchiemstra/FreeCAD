@@ -547,6 +547,14 @@
       "evidence": "qApp->processEvents();"
     },
     {
+      "path": "src/Gui/ApplicationPy.cpp",
+      "occurrence": 1,
+      "category": "thread-waits",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "_joinCompletedCv.wait(lock, [this] { return _joinCompleted; });"
+    },
+    {
       "path": "src/Gui/Assistant.cpp",
       "occurrence": 1,
       "category": "thread-waits",
@@ -2289,6 +2297,30 @@
       "subsystem": "Gui",
       "disposition": "investigate",
       "evidence": "for (auto* appDocument : App::GetApplication().getDocuments()) {"
+    },
+    {
+      "path": "src/Gui/MainWindow.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "for (auto* candidate : App::GetApplication().getDocuments()) {"
+    },
+    {
+      "path": "src/Gui/MainWindow.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "for (auto* document : App::GetApplication().getDocuments()) {"
+    },
+    {
+      "path": "src/Gui/MainWindow.cpp",
+      "occurrence": 2,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "for (auto* document : App::GetApplication().getDocuments()) {"
     },
     {
       "path": "src/Gui/MainWindow.cpp",
