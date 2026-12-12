@@ -588,7 +588,8 @@ def main() -> int:
             json.dumps({"preset": preset, "executable": str(executable.resolve())}) + "\n",
             encoding="utf-8",
         )
-    print(f"FreeCAD executable: {executable}", flush=True)
+    if executable.is_file():
+        print(f"FreeCAD executable: {executable}", flush=True)
 
     if args.dry_run:
         print("Dry run finished.")

@@ -607,7 +607,7 @@ def _launch_details(
         cwd = _repo_root()
         env = _launch_env(freecad_exe)
         return (
-            [pixi, "run", "--", _path_for_pixi_run(freecad_exe, cwd), *freecad_args],
+            [pixi, "run", "--locked", "--", _path_for_pixi_run(freecad_exe, cwd), *freecad_args],
             str(cwd),
             env,
         )
@@ -1019,7 +1019,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help=(
             "Update Pixi and its environment, then build FreeCAD with "
-            "build_freecad.py before launching"
+            "build_freecad.py before launching (native builds: "
+            "build_freecad.py --no-pixi)"
         ),
     )
     parser.add_argument(

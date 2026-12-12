@@ -271,6 +271,21 @@ class BuildWorkflowTests(unittest.TestCase):
         self.assertEqual(commands[1], ["pixi", "run", "--locked", "--", "cmake", "--build", str(self.build), "--config", "Release"])
         self.assertEqual(len(commands), 2)
 
+    def test_only_reports_existing_executable(self):
+        output = io.StringIO()
+        with (mock.patch.object(builder, "__file__", str(self.root / "build_freecad.py")),
+              mock.patch.object(builder.sys, "argv", ["build_freecad.py", "--skip-submodules", "--no-configure"]),
+              mock.patch.object(builder, "command_prefix", return_value=["pixi", "run", "--locked", "--"]),
+              mock.patch.object(builder, "ensure_compatible_pixi"),
+              mock.patch.object(builder, "run"), contextlib.redirect_stdout(output)):
+            self.assertEqual(builder.main(), 0)
+            self.assertNotIn("FreeCAD executable:", output.getvalue())
+            executable = builder.build_executable(self.build, "release")
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.touch()
+            self.assertEqual(builder.main(), 0)
+            self.assertIn(f"FreeCAD executable: {executable}", output.getvalue())
+
     def test_initial_build_configures_without_an_existing_cache(self):
         self.cache.unlink()
         code, commands = self.invoke()

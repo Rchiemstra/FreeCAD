@@ -96,6 +96,17 @@ class BuildSelectionTests(unittest.TestCase):
 
 
 class QtPluginTests(unittest.TestCase):
+    def test_pixi_launch_uses_locked_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = root / "build/release/bin/FreeCAD"
+            with (mock.patch.object(launcher, "_repo_root", return_value=root),
+                  mock.patch.object(launcher, "_pixi_for_freecad", return_value="pixi"),
+                  mock.patch.object(launcher, "_launch_env", return_value={})):
+                command, cwd, _ = launcher._launch_details(executable, ["model.FCStd"])
+                self.assertEqual(command, ["pixi", "run", "--locked", "--", "build/release/bin/FreeCAD", "model.FCStd"])
+                self.assertEqual(cwd, str(root))
+
     def test_direct_launch_resolves_relative_executable_before_changing_directory(self):
         executable = Path("build/release/bin/FreeCAD")
         with (mock.patch.object(launcher, "_pixi_for_freecad", return_value=None),
