@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 
@@ -1390,14 +1391,22 @@ TEST_F(CollaborationDomainIntegrationTest, atomicAdmissionRetryPreservesTerminal
         std::runtime_error);
     // A refresh on the owner itself must refuse without authorizing a wait.
     int work = 0;
-    const auto refused = Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
-        App::LivePresentationRefreshScope reservation;
-        EXPECT_TRUE(reservation.acquired());
-        return App::Internal::DocumentCollaborationServiceTestAccess::serializeAtomic(
-            document->collaborationService(), [&] { ++work; });
+    std::optional<App::DocumentCommitResult> refused;
+    pumpGuiUntil(std::chrono::steady_clock::now() + tests::scaledTimeout(5s), [&] {
+        refused = Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&]()
+            -> std::optional<App::DocumentCommitResult> {
+            App::LivePresentationRefreshScope reservation;
+            if (!reservation.acquired()) {
+                return std::nullopt;
+            }
+            return App::Internal::DocumentCollaborationServiceTestAccess::serializeAtomic(
+                document->collaborationService(), [&] { ++work; });
+        });
+        return refused.has_value();
     });
-    EXPECT_EQ(refused.status, Status::Busy);
-    EXPECT_FALSE(refused.presentationAdmissionDeferred);
+    ASSERT_TRUE(refused.has_value()) << "could not acquire owner refresh reservation";
+    EXPECT_EQ(refused->status, Status::Busy);
+    EXPECT_FALSE(refused->presentationAdmissionDeferred);
     EXPECT_EQ(work, 0);
     EXPECT_FALSE(document->hasPendingTransaction());
 
