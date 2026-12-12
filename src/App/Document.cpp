@@ -1943,8 +1943,18 @@ void Document::poisonDeferredExternalRecomputeSource(
         });
     }
     catch (const DocumentWouldBlock&) {
+        try {
+            FC_ERR("Deferred external recompute source poison refused by closing lane");
+        }
+        catch (...) {
+        }
     }
     catch (...) {
+        try {
+            FC_ERR("Failed to queue deferred external recompute source poison");
+        }
+        catch (...) {
+        }
     }
 }
 

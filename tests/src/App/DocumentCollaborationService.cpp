@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <Base/Console.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 
@@ -6324,6 +6325,25 @@ TEST_F(DeferredExternalRecomputeTest, poisonWithStaleSourceIdentityIsIgnored)
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }
 
+namespace
+{
+class PoisonRefusalLog final: public Base::ILogger
+{
+public:
+    void sendLog(const std::string&, const std::string& message, Base::LogStyle level,
+                 Base::IntendedRecipient, Base::ContentType) override
+    {
+        if (level == Base::LogStyle::Error
+            && message.find("Deferred external recompute source poison refused by closing lane")
+                != std::string::npos) {
+            seen.store(true, std::memory_order_release);
+        }
+    }
+    const char* name() override { return "PoisonRefusalLog"; }
+    std::atomic<bool> seen {false};
+};
+}
+
 TEST_F(DeferredExternalRecomputeTest, poisonDuringSourceLaneShutdownIsIgnored)
 {
     const auto name = GetApplication().getUniqueDocumentName("ExtRecomputeClosing");
@@ -6344,8 +6364,12 @@ TEST_F(DeferredExternalRecomputeTest, poisonDuringSourceLaneShutdownIsIgnored)
     record.sourceDocument = closing->collaborationIdentity();
     record.sourceLifetimeGate = documentLifetimeGate(*closing);
     closing->executionLane()->requestShutdown("deferred external poison test");
+    PoisonRefusalLog log;
+    Base::Console().attachObserver(&log);
     Internal::DocumentStructuralCompatibilityTestAccess::poisonDeferredExternalRecomputeSource(
         record);
+    Base::Console().detachObserver(&log);
+    EXPECT_TRUE(log.seen.load(std::memory_order_acquire));
     EXPECT_FALSE(closing->getMutationReadiness().poisoned);
 }
 
@@ -7869,14 +7893,59 @@ TEST_F(DeferredExternalRecomputeTest, mutationTargetOnOwningThreadRunsBesideLeas
     lease.reset();
 }
 
+namespace
+{
+std::atomic<bool> admissionWaitObserved {false};
+thread_local bool admissionWaitProbeArmed = false;
+std::condition_variable admissionWaitCv;
+std::mutex admissionWaitMutex;
+
+void recordAdmissionWait()
+{
+    if (!admissionWaitProbeArmed) {
+        return;
+    }
+    {
+        std::lock_guard lock(admissionWaitMutex);
+        admissionWaitObserved.store(true, std::memory_order_release);
+    }
+    admissionWaitCv.notify_all();
+}
+
+class AdmissionWaitProbe
+{
+public:
+    AdmissionWaitProbe()
+    {
+        admissionWaitObserved.store(false, std::memory_order_release);
+        Internal::setAdmissionBlockedHookForTesting(&recordAdmissionWait);
+    }
+    ~AdmissionWaitProbe()
+    {
+        Internal::setAdmissionBlockedHookForTesting(nullptr);
+    }
+    static void armCurrentThread() noexcept
+    {
+        admissionWaitProbeArmed = true;
+    }
+    bool wait()
+    {
+        std::unique_lock lock(admissionWaitMutex);
+        return admissionWaitCv.wait_for(lock, tests::scaledTimeout(std::chrono::seconds(5)), [] {
+            return admissionWaitObserved.load(std::memory_order_acquire);
+        });
+    }
+};
+}
+
 TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitsForForeignExternalTouch)
 {
     auto lease = std::make_unique<CollaborationExternalTouchLease>();
     ASSERT_TRUE(lease->acquired());
-    std::atomic<bool> attempted {false};
+    AdmissionWaitProbe blocked;
     std::atomic<bool> began {false};
     std::thread other([&] {
-        attempted.store(true);
+        AdmissionWaitProbe::armCurrentThread();
         beginAtomicPresentationMutationTarget(*_source);
         began.store(true);
         endAtomicPresentationMutationTarget(*_source);
@@ -7891,10 +7960,7 @@ TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitsForForeignExternalTouch
             }
         }
     } joinGuard {other};
-    while (!attempted.load()) {
-        std::this_thread::yield();
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(blocked.wait());
     EXPECT_FALSE(began.load());
     lease.reset();
     other.join();
@@ -7921,7 +7987,9 @@ TEST(ExternalTouchAdmissionTest, recoveryWaitObservesForeignLeaseRelease)
     auto lease = std::make_unique<CollaborationExternalTouchLease>();
     ASSERT_TRUE(lease->acquired());
     std::atomic<bool> acquired {false};
+    AdmissionWaitProbe blocked;
     std::thread waiter([&] {
+        AdmissionWaitProbe::armCurrentThread();
         RecoveryAdmission recovery;
         recovery.acquire();
         acquired.store(true);
@@ -7936,7 +8004,7 @@ TEST(ExternalTouchAdmissionTest, recoveryWaitObservesForeignLeaseRelease)
             }
         }
     } joinGuard {waiter};
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(blocked.wait());
     EXPECT_FALSE(acquired.load());
     lease.reset();
     waiter.join();
@@ -7969,7 +8037,9 @@ TEST(ExternalTouchAdmissionTest, recoveryServesQueuedReservationInOrder)
     std::optional<RecoveryAdmission> first(std::in_place);
     auto second = std::make_unique<RecoveryAdmission>();
     std::atomic<bool> secondAcquired {false};
+    AdmissionWaitProbe blocked;
     std::thread waiter([&] {
+        AdmissionWaitProbe::armCurrentThread();
         second->acquire();
         secondAcquired.store(true);
         second.reset();
@@ -7984,7 +8054,7 @@ TEST(ExternalTouchAdmissionTest, recoveryServesQueuedReservationInOrder)
             }
         }
     } joinGuard {waiter};
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(blocked.wait());
     EXPECT_FALSE(secondAcquired.load());
     first.reset();
     waiter.join();
@@ -7995,7 +8065,9 @@ TEST_F(DeferredExternalRecomputeTest, recoveryWaitObservesMutationTargetRelease)
 {
     beginAtomicPresentationMutationTarget(*_source);
     std::atomic<bool> acquired {false};
+    AdmissionWaitProbe blocked;
     std::thread waiter([&] {
+        AdmissionWaitProbe::armCurrentThread();
         RecoveryAdmission recovery;
         recovery.acquire();
         acquired.store(true);
@@ -8010,7 +8082,7 @@ TEST_F(DeferredExternalRecomputeTest, recoveryWaitObservesMutationTargetRelease)
             }
         }
     } joinGuard {waiter};
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_TRUE(blocked.wait());
     EXPECT_FALSE(acquired.load());
     endAtomicPresentationMutationTarget(*_source);
     waiter.join();
@@ -8019,28 +8091,31 @@ TEST_F(DeferredExternalRecomputeTest, recoveryWaitObservesMutationTargetRelease)
 
 TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitReleasesGILForForeignLease)
 {
-    std::promise<void> held;
-    std::thread holder([&] {
-        CollaborationExternalTouchLease lease;
-        held.set_value();
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    });
-    struct JoinGuard
-    {
-        std::thread& thread;
-        ~JoinGuard()
-        {
-            if (thread.joinable()) {
-                thread.join();
-            }
-        }
-    } joinGuard {holder};
-    held.get_future().wait();
-    {
-        Base::PyGILStateLocker gil;
+    using namespace std::chrono_literals;
+    auto lease = std::make_unique<CollaborationExternalTouchLease>();
+    ASSERT_TRUE(lease->acquired());
+    AdmissionWaitProbe blocked;
+    std::promise<void> gilAcquired;
+    auto acquired = gilAcquired.get_future();
+    Base::PyGILStateLocker gil;
+    Base::PyGILStateRelease release;
+    std::thread target([&] {
+        AdmissionWaitProbe::armCurrentThread();
+        Base::PyGILStateLocker workerGil;
         beginAtomicPresentationMutationTarget(*_source);
         endAtomicPresentationMutationTarget(*_source);
-    }
-    holder.join();
+    });
+    const bool waiting = blocked.wait();
+    std::thread contender([&] {
+        Base::PyGILStateLocker workerGil;
+        gilAcquired.set_value();
+    });
+    const bool acquiredBeforeRelease =
+        acquired.wait_for(tests::scaledTimeout(5s)) == std::future_status::ready;
+    lease.reset();
+    target.join();
+    contender.join();
+    EXPECT_TRUE(waiting);
+    EXPECT_TRUE(acquiredBeforeRelease);
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }

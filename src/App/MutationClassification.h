@@ -20,6 +20,13 @@ namespace Internal
 class PreparedLabelReferenceUpdates;
 }
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace Internal
+{
+AppExport void setAdmissionBlockedHookForTesting(void (*hook)()) noexcept;
+}
+#endif
+
 class Document;
 class DocumentCommitCoordinator;
 class PropertyContainer;

@@ -15,6 +15,7 @@
 #include <Base/PyObjectBase.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -23,8 +24,27 @@
 #include <mutex>
 #include <thread>
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace App::Internal
+{
+std::atomic<void (*)()> admissionBlockedHook {nullptr};
+void setAdmissionBlockedHookForTesting(void (*hook)()) noexcept
+{
+    admissionBlockedHook.store(hook, std::memory_order_release);
+}
+}
+#endif
+
 namespace
 {
+void notifyAdmissionBlockedForTesting() noexcept
+{
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    if (auto hook = App::Internal::admissionBlockedHook.load(std::memory_order_acquire)) {
+        hook();
+    }
+#endif
+}
 
 struct AtomicPresentationMutationAdmission
 {
@@ -126,7 +146,12 @@ void beginMutationTarget(App::Document& document, bool prepared, bool readOnly)
         }
         lock.lock();
         admission.refreshChanged.wait(lock, [&] {
-            return admission.externalTouchDepth == 0 || admission.externalTouchOwner == caller;
+            const bool ready = admission.externalTouchDepth == 0
+                || admission.externalTouchOwner == caller;
+            if (!ready) {
+                notifyAdmissionBlockedForTesting();
+            }
+            return ready;
         });
     }
     // A refresh may call back into admission on its own thread. Refuse that
@@ -371,6 +396,7 @@ void App::RecoveryAdmission::acquire()
         }
         if (admission.target || admission.refreshDepth != 0 || admission.externalTouchDepth != 0
             || admission.recoveryQueue.empty() || admission.recoveryQueue.front() != this) {
+            notifyAdmissionBlockedForTesting();
             return false;
         }
         admission.recoveryQueue.pop_front();
