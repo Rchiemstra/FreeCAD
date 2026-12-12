@@ -1390,6 +1390,8 @@ TEST_F(CollaborationDomainIntegrationTest, atomicAdmissionRetryPreservesTerminal
         -> App::DocumentCommitResult { throw std::runtime_error("attempt exception"); }),
         std::runtime_error);
     // A refresh on the owner itself must refuse without authorizing a wait.
+    // Its nonblocking reservation can decline while the GUI pumps events.
+    // Acquire the fixture reservation before attempting the edit once.
     int work = 0;
     std::optional<App::DocumentCommitResult> refused;
     pumpGuiUntil(std::chrono::steady_clock::now() + tests::scaledTimeout(5s), [&] {
