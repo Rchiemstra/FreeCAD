@@ -1763,6 +1763,58 @@ TEST_F(DocumentCollaborationBoundaryTest, typedAddReturnsNullWhenObserverRemoves
     EXPECT_EQ(document()->getObject("TypedRetained"), retained);
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, pythonAttachReportsCreationObserverRemoval)
+{
+    Base::PyGILStateLocker gil;
+    auto creation = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (object.getNameInDocument()
+                && std::string_view(object.getNameInDocument()) == "PythonAttachRemoval") {
+                document()->removeObject("PythonAttachRemoval");
+            }
+        }
+    );
+    Py::Object globals(PyDict_New(), true);
+    Py::Object doc(Py::asObject(document()->getPyObject()));
+    ASSERT_EQ(PyDict_SetItemString(globals.ptr(), "doc", doc.ptr()), 0);
+    const char* script = R"PY(
+class Proxy:
+    def __init__(self):
+        self.called = False
+    def attach(self, obj):
+        self.called = True
+proxy = Proxy()
+try:
+    doc.addObject('App::FeaturePython', 'PythonAttachRemoval', objProxy=proxy, attach=True)
+except RuntimeError as error:
+    assert 'removed during creation notification' in str(error)
+else:
+    raise AssertionError('removed object was returned')
+assert not proxy.called
+)PY";
+    PyObject* result = PyRun_String(script, Py_file_input, globals.ptr(), globals.ptr());
+    if (!result) {
+        PyErr_Print();
+    }
+    EXPECT_NE(result, nullptr);
+    Py_XDECREF(result);
+    creation.disconnect();
+    EXPECT_EQ(document()->getObject("PythonAttachRemoval"), nullptr);
+
+    const char* successScript = R"PY(
+proxy = Proxy()
+result = doc.addObject('App::FeaturePython', 'PythonAttachSuccess', objProxy=proxy, attach=True)
+assert proxy.called
+assert result.Name == 'PythonAttachSuccess'
+)PY";
+    result = PyRun_String(successScript, Py_file_input, globals.ptr(), globals.ptr());
+    if (!result) {
+        PyErr_Print();
+    }
+    EXPECT_NE(result, nullptr);
+    Py_XDECREF(result);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, bulkAddReturnsNullForObjectsRemovedByLaterObserver)
 {
     auto creation = document()->signalNewObject.connect(

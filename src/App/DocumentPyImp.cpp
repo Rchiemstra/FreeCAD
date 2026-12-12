@@ -1297,9 +1297,10 @@ PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
     }
     // Allows one to hide the handling with Proxy in client python code
     if (obj) {
+        // Hold the wrapper across exception handling. The underlying object can
+        // be retired by an observer or a Python callback.
+        Py::Object pyftr = Py::asObject(pcFtr->getPyObject());
         try {
-            // the python binding class to the document object
-            Py::Object pyftr = Py::asObject(pcFtr->getPyObject());
             // 'pyobj' is the python class with the implementation for DocumentObject
             Py::Object pyobj(obj);
             if (pyobj.hasAttr("__object__")) {
@@ -1308,7 +1309,11 @@ PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
             pyftr.setAttr("Proxy", pyobj);
 
             if (Base::asBoolean(attach)) {
-                getDocumentPtr()->addObject(pcFtr, sName);
+                if (!getDocumentPtr()->addObject(pcFtr, sName)) {
+                    PyErr_SetString(PyExc_RuntimeError,
+                                    "Object was removed during creation notification");
+                    return nullptr;
+                }
 
                 try {
                     Py::Callable method(pyobj.getAttr("attach"));
@@ -1344,6 +1349,11 @@ PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
         catch (Py::Exception& e) {
             e.clear();
         }
+        if (!static_cast<Base::PyObjectBase*>(pyftr.ptr())->isValid()) {
+            PyErr_SetString(PyExc_RuntimeError, "Object was removed during attachment");
+            return nullptr;
+        }
+        return Py::new_reference_to(pyftr);
     }
     return pcFtr->getPyObject();
 }

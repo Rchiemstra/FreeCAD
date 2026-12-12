@@ -906,9 +906,10 @@ public:
      * @param[in] name if `nullptr` generate a new unique name based on @p
      * this name.
      *
+     * @return false if an observer removed the object during notification.
      * @throws Base::RuntimeError If the object is already in the document.
      */
-    void addObject(DocumentObject* obj, const char* name = nullptr);
+    bool addObject(DocumentObject* obj, const char* name = nullptr);
 
     /**
      * @brief Check whether the document contains a document object.

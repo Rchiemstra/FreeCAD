@@ -8747,7 +8747,7 @@ Document::addObjects(const char* sType, const std::vector<std::string>& objectNa
     return objects;
 }
 
-void Document::addObject(DocumentObject* obj, const char* name)
+bool Document::addObject(DocumentObject* obj, const char* name)
 {
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "addObject(DocumentObject*)");
@@ -8757,7 +8757,7 @@ void Document::addObject(DocumentObject* obj, const char* name)
 
     obj->setDocument(this);
 
-    _addObject(obj, name, AddObjectOption::SetNewStatus | AddObjectOption::ActivateObject);
+    return _addObject(obj, name, AddObjectOption::SetNewStatus | AddObjectOption::ActivateObject);
 }
 
 void Document::retainObjectDuringCreationNotification(const DocumentObject* object)
