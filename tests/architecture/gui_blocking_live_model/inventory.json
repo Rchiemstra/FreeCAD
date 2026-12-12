@@ -2296,6 +2296,30 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
+      "evidence": "for (auto* candidate : App::GetApplication().getDocuments()) {"
+    },
+    {
+      "path": "src/Gui/MainWindow.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "for (auto* document : App::GetApplication().getDocuments()) {"
+    },
+    {
+      "path": "src/Gui/MainWindow.cpp",
+      "occurrence": 2,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "for (auto* document : App::GetApplication().getDocuments()) {"
+    },
+    {
+      "path": "src/Gui/MainWindow.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
       "evidence": "if (App::GetApplication().getDocuments().empty()) {"
     },
     {

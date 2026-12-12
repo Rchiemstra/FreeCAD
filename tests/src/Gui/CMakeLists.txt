@@ -26,6 +26,7 @@ add_executable(Gui_tests_run
         CollaborationDomainIntegration.cpp
         CollaborationResponsiveness.cpp
         CollaborationViewIsolation.cpp
+        CloseAllDocuments.cpp
         PersonalViewContext.cpp
         PropertyEditorPaint.cpp
         QtApplicationEnvironment.cpp
