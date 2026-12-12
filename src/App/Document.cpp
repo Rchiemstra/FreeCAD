@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <optional>
@@ -9649,20 +9650,33 @@ namespace
 {
 thread_local PreparedLabelReferenceUpdates* activeLabelReferenceUpdates = nullptr;
 thread_local bool groupedReplayEnabled = true;
+std::atomic<void (*)(Document*, const char*)> historyMemberHook {nullptr};
+// The cleanup context stays file-local so the private header does not need a
+// new declaration for it; only member functions of this class read it.
+thread_local const void* activeCleanupContext {nullptr};
+thread_local const void* cleanupContextOverride {nullptr};
 }
 
 std::atomic<void (*)(Document&)> PreparedLabelReferenceUpdates::finalizationTestHook {nullptr};
 std::atomic<void (*)()> PreparedLabelReferenceUpdates::rewriteTestHook {nullptr};
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+void setHistoryMemberHookForTesting(void (*hook)(Document*, const char*))
+{
+    historyMemberHook.store(hook);
+}
+#endif
 
 struct PreparedLabelReferenceUpdates::State
 {
     struct Participant
     {
         explicit Participant(Document& document)
-            : document(document), pin(document.collaborationService()),
-              lock(document.collaborationCommitMutex(), std::try_to_lock)
+            : document(document), gate(document.collaborationService().lifetimeGate()),
+              pin(gate), lock(document.collaborationCommitMutex(), std::try_to_lock)
         {}
         Document& document;
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
         DocumentCollaborationService::LifecyclePin pin;
         std::unique_lock<std::recursive_mutex> lock;
         bool suppressed {false};
@@ -9671,22 +9685,56 @@ struct PreparedLabelReferenceUpdates::State
         std::optional<DocumentRevisionPublicationReservation> reservation;
         std::vector<DocumentRevisionObservation> published;
     };
+    // A document admitted from its retained lifetime gate before any foreign
+    // member state is read. The pin keeps it alive; the try-lock keeps its
+    // history mutation serialized. Both are released only after settlement.
+    struct HistoryAdmission
+    {
+        explicit HistoryAdmission(std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate)
+            : gate(std::move(gate)), pin(this->gate)
+        {
+            if (auto* admitted = pin.document()) {
+                document = admitted;
+                lock = std::unique_lock<std::recursive_mutex>(
+                    admitted->collaborationCommitMutex(), std::try_to_lock);
+            }
+        }
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+        DocumentCollaborationService::LifecyclePin pin;
+        Document* document {nullptr};
+        std::unique_lock<std::recursive_mutex> lock;
+    };
     Document& source;
     bool retainUndoHistory;
     bool localUpdates {false};
     bool failed {false};
     std::vector<std::unique_ptr<Participant>> participants;
     // Admit all branches whose redo can be retired before changing the model.
-    std::vector<std::unique_ptr<Participant>> historyAdmissions;
+    std::vector<std::unique_ptr<HistoryAdmission>> historyAdmissions;
     struct Membership
     {
         Document* document;
         int id;
         decltype(DocumentP::historyGroups)::node_type previous;
     };
+    struct Admission
+    {
+        Document* document {nullptr};
+        bool inserted {false};
+    };
     std::vector<Membership> memberships;
     std::list<Transaction*> retiredRedos;
     bool finished {false};
+    // Admit one history member from its retained lifetime gate before any of
+    // its state is read. A strict caller refuses a sealed, vanished or
+    // identity-mismatched member; the redo walk treats those as a missing
+    // member so a surviving group replay refuses it later. A busy
+    // serialization always refuses before any history change.
+    Admission admitHistoryMember(
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+        const DocumentRevisionIdentityBinding* expected,
+        bool isSource,
+        bool strict);
     void admitRedoHistory(Document& document);
 };
 
@@ -9698,6 +9746,7 @@ PreparedLabelReferenceUpdates::PreparedLabelReferenceUpdates(Document& source,
         throw Base::RuntimeError("prepared label reference context is already active");
     }
     activeLabelReferenceUpdates = this;
+    activeCleanupContext = state.get();
 }
 
 PreparedLabelReferenceUpdates::ReplayMode::ReplayMode(bool grouped) noexcept
@@ -9714,6 +9763,7 @@ PreparedLabelReferenceUpdates::~PreparedLabelReferenceUpdates()
     rollback();
     finish(false);
     for (auto* transaction : state->retiredRedos) { delete transaction; }
+    activeCleanupContext = nullptr;
     activeLabelReferenceUpdates = nullptr;
 }
 
@@ -9783,70 +9833,151 @@ bool PreparedLabelReferenceUpdates::hasUnrestoredChanges(const Document& documen
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
                                                std::list<Transaction*>* deferred) noexcept
 {
+    const auto* admissions = static_cast<const State*>(
+        cleanupContextOverride ? cleanupContextOverride : activeCleanupContext);
     // Detach first: recursive group invalidation may come back to this member.
-    // No allocations or public transaction callbacks after durable commitment.
-    std::list<Transaction*> retired;
-    {
-        std::lock_guard<std::mutex> historyLock(document.d->transactionHistoryMutex);
-        retired.splice(retired.end(), document.mRedoTransactions);
-        retired.splice(retired.end(), document.d->collaborationParkedRedos);
-        document.mRedoMap.clear();
-        document.d->collaborationParkedRedoMap.clear();
-    }
-    for (auto* transaction : retired) {
-        const int id = transaction->getID();
-        const auto found = document.d->historyGroups.find(id);
-        if (found != document.d->historyGroups.end()) {
-            const auto group = found->second;
-            for (const auto& member : *group) {
-                auto* peer = member.document;
-                if (peer && peer != &document && GetApplication().getDocumentName(peer)
-                    && peer->collaborationRevisions().documentIdentity() == member.identity) {
-                    clearRedos(*peer, deferred);
+    // No allocations or public transaction callbacks after durable commitment,
+    // so the recursion carries the admission context rather than acquiring a
+    // fresh pin.
+    const auto clearOne = [&](auto&& self, Document& current) noexcept -> void {
+        std::list<Transaction*> retired;
+        {
+            std::lock_guard<std::mutex> historyLock(current.d->transactionHistoryMutex);
+            retired.splice(retired.end(), current.mRedoTransactions);
+            retired.splice(retired.end(), current.d->collaborationParkedRedos);
+            current.mRedoMap.clear();
+            current.d->collaborationParkedRedoMap.clear();
+        }
+        // Resolve a foreign member only through the admission this thread
+        // already owns. The weak handle never dereferences a stale address: a
+        // member whose gate expired or was sealed is left alone, and its
+        // surviving group replay is refused as incomplete instead of touching
+        // freed state. A member whose admission lock is no longer owned
+        // (post-settlement barrier) is also left for the same reason.
+        const auto admittedPeer = [&](const std::weak_ptr<Internal::CollaborationServiceLifetimeGate>& lifetime,
+                                      const DocumentRevisionIdentityBinding& identity) -> Document* {
+            const auto gate = lifetime.lock();
+            if (!gate || !admissions) { return nullptr; }
+            const auto matches = [&](const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& entryGate,
+                                     Document* document,
+                                     bool ownsLock) {
+                return entryGate == gate && ownsLock
+                    && document->collaborationRevisions().documentIdentity() == identity;
+            };
+            for (const auto& entry : admissions->historyAdmissions) {
+                if (matches(entry->gate, entry->document, entry->lock.owns_lock())) {
+                    return entry->document;
                 }
             }
+            return nullptr;
+        };
+        for (auto* transaction : retired) {
+            const int id = transaction->getID();
+            const auto found = current.d->historyGroups.find(id);
+            if (found != current.d->historyGroups.end()) {
+                const auto group = found->second;
+                for (const auto& member : *group) {
+                    if (member.document == &current) { continue; }
+                    auto* peer = admittedPeer(member.lifetime, member.identity);
+                    if (!peer) { continue; }
+                    if (const auto hook = historyMemberHook.load()) {
+                        hook(member.document, "clear");
+                    }
+                    self(self, *peer);
+                }
+            }
+            current.discardTransactionFileState(id);
+            if (!deferred) { delete transaction; }
         }
-        document.discardTransactionFileState(id);
-        if (!deferred) { delete transaction; }
+        if (deferred) { deferred->splice(deferred->end(), retired); }
+    };
+    clearOne(clearOne, document);
+}
+
+auto PreparedLabelReferenceUpdates::State::admitHistoryMember(
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+    const DocumentRevisionIdentityBinding* expected,
+    bool isSource,
+    bool strict) -> Admission
+{
+    Admission admission;
+    for (const auto& entry : historyAdmissions) {
+        if (entry->gate != gate) { continue; }
+        if (!entry->lock.owns_lock()) {
+            throw Base::RuntimeError("grouped history membership is busy; retry");
+        }
+        admission.document = entry->document;
+        return admission;
     }
-    if (deferred) { deferred->splice(deferred->end(), retired); }
+    auto entry = std::make_unique<HistoryAdmission>(std::move(gate));
+    Document* document = entry->document;
+    if (!entry->pin || !document) {
+        // Sealed for close or already destroyed: no dereference, and the
+        // surviving group replay refuses the now-incomplete membership.
+        if (strict) {
+            throw Base::RuntimeError("incomplete grouped history membership");
+        }
+        return admission;
+    }
+    if (!entry->lock.owns_lock()) {
+        throw Base::RuntimeError("grouped history membership is busy; retry");
+    }
+    if (expected
+        && document->collaborationRevisions().documentIdentity() != *expected) {
+        // A reused address or reopened epoch is not this group member.
+        if (strict) {
+            throw Base::RuntimeError("incomplete grouped history membership");
+        }
+        return admission;
+    }
+    if (document->collaborationIdentity().state != DocumentLifecycleState::Live
+        || (!isSource && (document->hasPendingTransaction()
+            || document->collaborationLifecycleMutationBlocked()
+            || document->recomputeCoordinator().hasPendingWork()))) {
+        throw Base::RuntimeError("grouped history admission is busy; retry");
+    }
+    admission.document = document;
+    admission.inserted = true;
+    historyAdmissions.push_back(std::move(entry));
+    return admission;
 }
 
 void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
 {
-    auto& admissions = historyAdmissions;
-    const auto admitHistory = [&](auto&& self, Document& doc) -> void {
-        if (std::ranges::any_of(admissions, [&](const auto& entry) {
-                return &entry->document == &doc;
-            })) {
-            return;
+    std::function<void(Document&)> scan;
+    std::function<bool(std::shared_ptr<Internal::CollaborationServiceLifetimeGate>,
+                       const DocumentRevisionIdentityBinding*,
+                       bool)> admit;
+    admit = [&](std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+                const DocumentRevisionIdentityBinding* expected,
+                bool isSource) -> bool {
+        const auto admission = admitHistoryMember(std::move(gate), expected, isSource, false);
+        if (admission.document && admission.inserted) {
+            scan(*admission.document);
         }
-        auto entry = std::make_unique<State::Participant>(doc);
-        if (!entry->pin || !entry->lock.owns_lock()
-            || doc.collaborationIdentity().state != DocumentLifecycleState::Live
-            || (&doc != &document && (doc.hasPendingTransaction()
-                || doc.collaborationLifecycleMutationBlocked()
-                || doc.recomputeCoordinator().hasPendingWork()))) {
-            throw Base::RuntimeError("grouped redo invalidation admission is busy; retry");
-        }
-        admissions.push_back(std::move(entry));
-        const auto scan = [&](const auto& transactions) {
+        return admission.document != nullptr;
+    };
+    scan = [&](Document& current) {
+        const auto scanTransactions = [&](const auto& transactions) {
             for (auto* transaction : transactions) {
-                const auto found = doc.d->historyGroups.find(transaction->getID());
-                if (found == doc.d->historyGroups.end()) { continue; }
+                const auto found = current.d->historyGroups.find(transaction->getID());
+                if (found == current.d->historyGroups.end()) { continue; }
                 for (const auto& member : *found->second) {
-                    auto* peer = member.document;
-                    if (peer && GetApplication().getDocumentName(peer)
-                        && peer->collaborationRevisions().documentIdentity() == member.identity) {
-                        self(self, *peer);
+                    if (member.document == &current) { continue; }
+                    auto gate = member.lifetime.lock();
+                    if (!gate) { continue; }
+                    if (admit(gate, &member.identity, false)) {
+                        if (const auto hook = historyMemberHook.load()) {
+                            hook(member.document, "admit");
+                        }
                     }
                 }
             }
         };
-        scan(doc.mRedoTransactions);
-        scan(doc.d->collaborationParkedRedos);
+        scanTransactions(current.mRedoTransactions);
+        scanTransactions(current.d->collaborationParkedRedos);
     };
-    admitHistory(admitHistory, document);
+    admit(document.collaborationService().lifetimeGate(), nullptr, true);
 }
 
 void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
@@ -9856,17 +9987,16 @@ void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
     }
     if (!GetApplication().getDocumentName(&document)) {
         // Teardown has already sealed this document's service admission.
-        // Any replay involving this missing member will be refused.
-        clearRedos(document);
-    }
-    else if (auto* context = activeLabelReferenceUpdates) {
-        context->state->admitRedoHistory(document);
-        clearRedos(document, &context->state->retiredRedos);
+        // Its local redo is retired without touching an unadmitted peer; any
+        // replay involving this missing member will be refused.
+        clearRedos(document, nullptr);
     }
     else {
         State admission {document, true, false, false, {}, {}, {}, {}};
         admission.admitRedoHistory(document);
-        clearRedos(document);
+        cleanupContextOverride = &admission;
+        clearRedos(document, nullptr);
+        cleanupContextOverride = nullptr;
     }
 }
 
@@ -9968,18 +10098,21 @@ void PreparedLabelReferenceUpdates::prepare()
             if (!std::ranges::any_of(*group, [&](const auto& member) {
                     return member.identity == identity;
                 })) {
-                group->push_back({&document, identity});
+                group->push_back(
+                    {&document, identity, document.collaborationService().lifetimeGate()});
             }
         };
         append(source);
         for (auto& entry : state->participants) { append(entry->document); }
         state->memberships.reserve(group->size());
         for (const auto& member : *group) {
-            auto* document = member.document;
-            if (!document || !GetApplication().getDocumentName(document)
-                || document->collaborationRevisions().documentIdentity() != member.identity) {
-                throw Base::RuntimeError("incomplete grouped history membership");
-            }
+            const auto admission = state->admitHistoryMember(
+                member.lifetime.lock(),
+                &member.identity,
+                member.document == &source,
+                true);
+            Document* document = admission.document;
+            if (const auto hook = historyMemberHook.load()) { hook(member.document, "prepare"); }
             auto previous = document->d->historyGroups.extract(id);
             state->memberships.push_back({document, id, std::move(previous)});
             document->d->historyGroups.emplace(id, group);
@@ -10134,16 +10267,6 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
     if (!group && (!grouped || !groupedReplayEnabled)) {
         return replayOne(source, transactionId);
     }
-    if (group) {
-        for (const auto& member : *group) {
-            auto* document = member.document;
-            if (!document || !GetApplication().getDocumentName(document)
-                || document->collaborationRevisions().documentIdentity() != member.identity
-                || !(undo ? document->getAvailableUndos(id) : document->getAvailableRedos(id))) {
-                throw Base::RuntimeError("incomplete grouped history; replay refused");
-            }
-        }
-    }
     struct Participant
     {
         Document* document;
@@ -10156,10 +10279,14 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         std::optional<DocumentRevisionPublicationReservation> reservation;
         std::vector<DocumentRevisionObservation> published;
     };
+    // Snapshot the live lifetime gates and admit each document before reading
+    // its state. A closing document refuses the pin; a busy one refuses the
+    // try-lock. Neither path dereferences an unadmitted pointer.
     std::vector<Participant> participants;
-    for (auto* document : GetApplication().getDocuments()) {
-        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(document->collaborationService());
-        if (!*pin) {
+    for (const auto& gate : GetApplication().activeCollaborationServiceLifetimeGates()) {
+        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+        auto* document = pin->document();
+        if (!document) {
             throw Base::RuntimeError("grouped history participant is closing");
         }
         std::unique_lock lock(document->collaborationCommitMutex(), std::try_to_lock);
@@ -10169,6 +10296,23 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         const int steps = undo ? document->getAvailableUndos(id) : document->getAvailableRedos(id);
         if (steps) {
             participants.push_back({document, std::move(pin), std::move(lock), false, false, steps, 0, {}, {}});
+        }
+    }
+    // Match the former application map traversal order for observer replay.
+    std::ranges::sort(participants, [](const Participant& left, const Participant& right) {
+        return std::string_view(left.document->getName())
+            < std::string_view(right.document->getName());
+    });
+    if (group) {
+        for (const auto& member : *group) {
+            if (const auto hook = historyMemberHook.load()) { hook(member.document, "replay"); }
+            const auto found = std::ranges::find_if(participants, [&](const Participant& peer) {
+                return peer.document->collaborationRevisions().documentIdentity()
+                    == member.identity;
+            });
+            if (found == participants.end()) {
+                throw Base::RuntimeError("incomplete grouped history; replay refused");
+            }
         }
     }
     if (participants.size() <= 1) {
