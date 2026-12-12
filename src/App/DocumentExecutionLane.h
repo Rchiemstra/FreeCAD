@@ -47,6 +47,14 @@ namespace Internal
 {
 class DocumentExecutionLaneTestAccess;
 struct CollaborationServiceLifetimeGate;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+/** Test hook run under the lane wait mutex between the drain predicate read and the wait. */
+inline std::atomic<void (*)()> externalWaitPredicateTestHook {nullptr};
+/** Test hook run immediately before a completion waits for the lane wait mutex. */
+inline std::atomic<void (*)()> externalCompletionPublisherBlockedTestHook {nullptr};
+/** Test hook run after an external-recompute completion has been published and notified. */
+inline std::atomic<void (*)()> externalRecomputeCompletionPublishedTestHook {nullptr};
+#endif
 }  // namespace Internal
 
 /**
@@ -368,12 +376,73 @@ public:
 
     void notifyCloseAdmissionReleased() const noexcept;
 
+    /** Wake an owner blocked in drainDispatchQueueUntil(). */
+    void wakeExternalWaiters() noexcept
+    {
+        _workAvailable.notify_all();
+    }
+
+    /**
+     * Publish a deferred external-recompute completion and wake an owner blocked
+     * in drainDispatchQueueUntil(). The flag is stored under the same wait mutex
+     * the drain predicate reads, so a completion that races the
+     * predicate-to-wait handoff is either observed by the predicate or wakes the
+     * registered waiter. This covers executed and dropped dispatch tasks.
+     */
+    void publishExternalCompletion(std::atomic<bool>& done) noexcept
+    {
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        if (const auto hook =
+                Internal::externalCompletionPublisherBlockedTestHook.load(
+                    std::memory_order_acquire)) {
+            try {
+                hook();
+            }
+            catch (...) {
+            }
+        }
+#endif
+        {
+            std::lock_guard lock(_mutex);
+            done.store(true, std::memory_order_release);
+        }
+        wakeExternalWaiters();
+    }
+
     [[nodiscard]] static std::shared_ptr<DocumentExecutionLane> find(
         DocumentInstanceId instanceId);
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    /** Test hook run after a reversible close is dropped and before the owner wakes. */
+    static void setBeforeApplicationCloseWakeHookForTesting(void (*hook)()) noexcept
+    {
+        _beforeApplicationCloseWakeTestHook.store(hook, std::memory_order_release);
+    }
+#endif
 
 private:
     friend struct DocumentHandle::State;
     friend class Internal::DocumentExecutionLaneTestAccess;
+    friend class Document;
+
+    // Queue onto the owner even during a reversible close claim. Reject only
+    // shutdown, a destroyed owner, and irrevocable close. The caller handles
+    // DocumentWouldBlock by skipping the record.
+    template<typename Fn>
+    void postExternalRecompute(Fn&& fn)
+    {
+        auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
+        {
+            std::lock_guard lock(_mutex);
+            if (_shutdownRequested || !_ownerDocumentAlive || _closeIrrevocable) {
+                throw DocumentWouldBlock(
+                    "document execution lane is closing or shutting down");
+            }
+            _dispatchQueue.push_back(std::move(task));
+            _workAvailable.notify_one();
+        }
+        static_cast<void>(future);
+    }
 
     /** True when the active command must finish before a dispatch may run. Holds _mutex. */
     [[nodiscard]] bool commandBlocksDispatchLocked(const bool allowWhileCommandActive) const
@@ -524,7 +593,11 @@ private:
     void startOwnerThread();
 
     void threadMain();
+    /** True when a non-owner close would destroy the document under a running dispatch. */
+    [[nodiscard]] bool unpinnedOwnerDispatchBlocksForeignClose() const noexcept;
     void drainDispatchQueue();
+    /** Owner thread: run queued dispatches until \p done, including ones posted by them. */
+    void drainDispatchQueueUntil(const std::atomic<bool>& done);
     void executeActiveCommand();
     void executeActiveRecompute();
     [[nodiscard]] bool executeInstantCommand(ActiveCommand& command);
@@ -566,6 +639,8 @@ private:
     bool _ownerDocumentAlive {true};
     /** True while Application::closeDocument has claimed close admission. */
     bool _applicationClosing {false};
+    /** Set while commitApplicationClose() drops the queue. Posts after this are refused. */
+    bool _closeIrrevocable {false};
     /** Thread currently inside the Close command's marshalled closeDocument(). */
     std::thread::id _marshalledCloseThread {};
 
@@ -587,6 +662,7 @@ private:
     inline static std::atomic<PumpTestHook> _pumpSnapshotCaptureTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _prePublishActiveSnapshotTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _preCancelSnapshotMutationTestHook {nullptr};
+    inline static std::atomic<PumpTestHook> _beforeApplicationCloseWakeTestHook {nullptr};
 };
 
 }  // namespace App
