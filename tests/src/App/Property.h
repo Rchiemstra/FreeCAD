@@ -32,19 +32,26 @@
 #include <App/VarSet.h>
 
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
-inline void settleDocumentExecutionLane(App::Document& document)
+namespace App::Internal
 {
-    auto* lane = document.executionLane();
-    if (!lane) {
-        return;
+class PropertyTestCloseAdmission
+{
+public:
+    static bool wait(DocumentExecutionLane& lane, std::chrono::milliseconds timeout)
+    {
+        std::optional<Base::PyGILStateRelease> release;
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release.emplace();
+        }
+        std::unique_lock lock(lane._mutex);
+        return lane._workAvailable.wait_for(lock, timeout, [&lane] {
+            return !lane._active && !lane.unpinnedOwnerDispatchBlocksForeignClose()
+                && !lane._applicationClosing;
+        });
     }
-    try {
-        lane->dispatchToOwner([] {});
-    }
-    catch (const App::DocumentWouldBlock&) {
-        // A closing lane is retried by closeDocumentAfterSettling().
-    }
+};
 }
 
 inline bool closeDocumentAfterSettling(App::Document* document)
@@ -53,13 +60,20 @@ inline bool closeDocumentAfterSettling(App::Document* document)
         return true;
     }
     const std::string name = document->getName();
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        settleDocumentExecutionLane(*document);
-        if (App::GetApplication().closeDocument(name.c_str())) {
-            return true;
+    if (auto* lane = document->executionLane()) {
+        try {
+            // Finish earlier owner work, then wait for the real close predicate.
+            lane->dispatchToOwner([] {});
+            if (!App::Internal::PropertyTestCloseAdmission::wait(
+                    *lane, tests::scaledTimeout(std::chrono::seconds(5)))) {
+                return false;
+            }
+        }
+        catch (const App::DocumentWouldBlock&) {
+            return false;
         }
     }
-    return false;
+    return App::GetApplication().closeDocument(name.c_str());
 }
 
 class RenameProperty: public ::testing::Test
