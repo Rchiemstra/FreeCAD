@@ -92,8 +92,8 @@
 #include "DocumentRecomputeCoordinator.h"
 #include "DocumentWouldBlock.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
-#include "private/RecomputeBacklinkTarget.h"
 #include "private/DocumentP.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "Application.h"
 #include "AutoTransaction.h"
 #include "BackupPolicy.h"
@@ -7650,7 +7650,17 @@ void Document::settleRecomputedFeature(DocumentObject& object)
     // dependent reporting Up-to-date while holding a stale value.
     //
     const bool fineGrained = GetApplication().isFineGrainedRecomputeEnabled();
-    std::vector<std::pair<long, std::string>> local;
+    struct CapturedBacklink
+    {
+        std::weak_ptr<Internal::RecomputeBacklinkTarget> token;
+        std::weak_ptr<Internal::CollaborationServiceLifetimeGate> lifetimeGate;
+        DocumentInstanceId documentInstanceId;
+        long objectId;
+        std::uint64_t attachmentId;
+        std::string property;
+    };
+    std::vector<CapturedBacklink> local;
+    std::vector<CapturedBacklink> foreign;
     std::vector<CollaborationDeferredExternalRecompute> immediate;
     auto& external = d->collaborationCommitNotificationBarrier
         ? d->collaborationDeferredExternalRecomputes
@@ -7663,68 +7673,75 @@ void Document::settleRecomputedFeature(DocumentObject& object)
         collaborationService().lifetimeGate();
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        const auto instanceId = object._recomputeBacklinkTarget->documentInstanceId;
         const auto capture = [&](const auto& weak, const std::string& property) {
             const auto token = weak.lock();
-            if (!token || !token->documentInstanceId) {
+            if (!token || !token->attached || !token->ownerDocument || !token->object) {
                 return;
             }
-            if (token->documentInstanceId == instanceId) {
-                local.emplace_back(token->objectId, property);
+            CapturedBacklink captured {weak, token->lifetimeGate, token->documentInstanceId,
+                                       token->objectId, token->attachmentId, property};
+            if (token->ownerDocument == this) {
+                local.push_back(std::move(captured));
                 return;
             }
-            if (!sourceIdentity) {
-                return;
-            }
-            const auto identity =
-                GetApplication().collaborationRegistry().identity(token->documentInstanceId);
-            if (!identity || identity->state != DocumentLifecycleState::Live) {
-                return;
-            }
-            auto record = std::ranges::find_if(external, [&](const auto& candidate) {
-                return candidate.document == *identity
-                    && candidate.attachmentId == token->attachmentId;
-            });
-            if (record == external.end()) {
-                record = external.emplace(external.end(), CollaborationDeferredExternalRecompute {
-                    *identity,
-                    token->lifetimeGate,
-                    weak,
-                    token->objectId,
-                    token->attachmentId,
-                    {},
-                    *sourceIdentity,
-                    sourceLifetimeGate,
-                });
-            }
-            if (fineGrained && std::ranges::find(record->propertyNames, property)
-                    == record->propertyNames.end()) {
-                record->propertyNames.push_back(property);
-            }
+            foreign.push_back(std::move(captured));
         };
 
         if (fineGrained) {
             // touchedProps must be read before purgeTouched clears it.
-            for (std::size_t i = 0; i < object._inListProp.size(); ++i) {
-                if (i >= object._recomputePropertyBacklinks.size()) {
+            for (std::size_t i = 0; i < object._recomputeBacklinkTarget->inListProp.size(); ++i) {
+                if (i >= object._recomputeBacklinkTarget->recomputePropertyBacklinks.size()) {
                     break;
                 }
-                const auto& edge = object._inListProp[i];
+                const auto& edge = object._recomputeBacklinkTarget->inListProp[i];
                 if (edge.toProp.empty() || object.touchedProps.contains(edge.toProp)) {
-                    capture(object._recomputePropertyBacklinks[i], edge.fromProp);
+                    capture(object._recomputeBacklinkTarget->recomputePropertyBacklinks[i], edge.fromProp);
                 }
             }
         }
         else {
-            for (const auto& weak : object._recomputeBacklinks) {
+            for (const auto& weak : object._recomputeBacklinkTarget->recomputeBacklinks) {
                 capture(weak, {});
             }
         }
     }
-    for (const auto& [id, property] : local) {
-        if (auto* dependent = getObjectByID(id)) {
+    for (const auto& captured : foreign) {
+        if (!sourceIdentity || !captured.documentInstanceId) {
+            continue;
+        }
+        const auto identity = GetApplication().collaborationRegistry().identity(
+            captured.documentInstanceId);
+        if (!identity || identity->state != DocumentLifecycleState::Live) {
+            continue;
+        }
+        auto record = std::ranges::find_if(external, [&](const auto& candidate) {
+            return candidate.document == *identity && candidate.attachmentId == captured.attachmentId;
+        });
+        if (record == external.end()) {
+            record = external.emplace(external.end(), CollaborationDeferredExternalRecompute {
+                *identity, captured.lifetimeGate, captured.token, captured.objectId,
+                captured.attachmentId, {}, *sourceIdentity, sourceLifetimeGate});
+        }
+        if (fineGrained && std::ranges::find(record->propertyNames, captured.property)
+                == record->propertyNames.end()) {
+            record->propertyNames.push_back(captured.property);
+        }
+    }
+    for (const auto& captured : local) {
+        DocumentObject* dependent = nullptr;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            const auto token = captured.token.lock();
+            if (token && token->attached && token->ownerDocument == this
+                && token->attachmentId == captured.attachmentId) {
+                dependent = token->object;
+            }
+        }
+        // Earlier callbacks may remove or reattach a later captured dependent.
+        // The serialized owner boundary protects membership through this use.
+        if (dependent && getObjectByID(captured.objectId) == dependent) {
             if (fineGrained) {
-                dependent->enforceRecompute(property);
+                dependent->enforceRecompute(captured.property);
             }
             else {
                 dependent->enforceRecompute();
@@ -8237,8 +8254,20 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     // recompute callers; the derived pass selects dirty work and downstream
     // dependents only.
     const bool forceFeatureExecution = force && !collaborationDerivedRecomputeGranted();
+    // Pointer identity against the owning array. containsObject() and getDocument()
+    // both dereference, so a foreign object named by the caller must be dropped
+    // before dependency collection, not after it.
+    const std::unordered_set<DocumentObject*> documentObjects(
+        d->objectArray.begin(), d->objectArray.end());
+    std::vector<DocumentObject*> requested;
+    requested.reserve(objs.size());
+    for (auto* object : objs) {
+        if (documentObjects.contains(object)) {
+            requested.push_back(object);
+        }
+    }
     const auto ordered = getDependencyList(
-        objs.empty() ? d->objectArray : objs,
+        objs.empty() ? d->objectArray : requested,
         DepSort | options);
     // Legacy recompute decides whether each downstream object must execute
     // only after its upstream dependencies have committed.  A detached plan
@@ -8249,15 +8278,20 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     std::unordered_set<DocumentObject*> scheduled;
     scheduled.reserve(ordered.size());
     for (auto* object : ordered) {
-        if (!object || !object->isAttachedToDocument()
+        if (!documentObjects.contains(object)) {
+            continue;
+        }
+        if (!object->isAttachedToDocument()
             || object->getDocument() != this
             || (!forceFeatureExecution && !object->isTouched() && object->mustRecompute() == 0)) {
             continue;
         }
         scheduled.insert(object);
         for (auto* dependent : object->getInListRecursive()) {
-            if (dependent && dependent->isAttachedToDocument()
-                && dependent->getDocument() == this) {
+            if (!documentObjects.contains(dependent)) {
+                continue;
+            }
+            if (dependent->isAttachedToDocument() && dependent->getDocument() == this) {
                 scheduled.insert(dependent);
             }
         }
@@ -8265,7 +8299,10 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     std::vector<DocumentObject*> selected;
     selected.reserve(ordered.size());
     for (auto* object : ordered) {
-        if (object && object->isAttachedToDocument() && object->getDocument() == this
+        if (!documentObjects.contains(object)) {
+            continue;
+        }
+        if (object->isAttachedToDocument() && object->getDocument() == this
             && scheduled.contains(object)) {
             // A partial recompute must retain diagnostics for native error
             // objects outside its plan, so unrelated compatibility repairs
@@ -8663,10 +8700,8 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
     std::map<DocumentObject*, std::pair<int, int>> countMap;
 
     for (auto objectIt : objects) {
-        // we need inlist with unique entries
-        auto in = objectIt->getInList();
-        std::sort(in.begin(), in.end());
-        in.erase(std::unique(in.begin(), in.end()), in.end());
+        // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
+        const auto in = objectIt->getInListEx(false);
 
         // we need outlist with unique entries
         auto out = objectIt->getOutList();
@@ -8732,10 +8767,8 @@ DocumentP::partialTopologicalSort(const std::vector<DocumentObject*>& objects)
             degOut.push_front(degOutIt->first);
             degOutIt->second.second = degOutIt->second.second - 1;
 
-            // we need inlist with unique entries
-            auto in = degOutIt->first->getInList();
-            std::sort(in.begin(), in.end());
-            in.erase(std::unique(in.begin(), in.end()), in.end());
+            // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
+            const auto in = degOutIt->first->getInListEx(false);
 
             for (auto inListIt : in) {
                 auto inListMapIt = countMap.find(inListIt);
@@ -8774,10 +8807,8 @@ DocumentP::topologicalSort(const std::vector<DocumentObject*>& objects) const
         if (!objectIt->isAttachedToDocument()) {
             continue;
         }
-        // we need inlist with unique entries
-        auto in = objectIt->getInList();
-        std::sort(in.begin(), in.end());
-        in.erase(std::unique(in.begin(), in.end()), in.end());
+        // Locked unique snapshot. Copying getInList() races a foreign backlink writer.
+        const auto in = objectIt->getInListEx(false);
 
         countMap[objectIt] = in.size();
     }
@@ -9243,12 +9274,18 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
         }
         d->objectIdMap[pcObject->_Id] = pcObject;
         d->objectArray.push_back(pcObject);
-        if (const auto* lane = executionLane()) {
-            auto gate = collaborationService().lifetimeGate();
+        {
+            const auto* lane = executionLane();
+            auto gate = lane ? collaborationService().lifetimeGate() : nullptr;
+            const auto instanceId = lane ? lane->identity().documentInstanceId : 0;
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            *pcObject->_recomputeBacklinkTarget = {
-                std::move(gate), lane->identity().documentInstanceId, pcObject->_Id, stableObjectIdentity
-            };
+            auto& token = *pcObject->_recomputeBacklinkTarget;
+            token.lifetimeGate = std::move(gate);
+            token.documentInstanceId = instanceId;
+            token.objectId = pcObject->_Id;
+            token.attachmentId = stableObjectIdentity;
+            token.ownerDocument = this;
+            token.attached = true;
         }
         d->collaborationInitializationSuppression.insert(pcObject);
 
@@ -9539,7 +9576,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         pcObject->setStatus(ObjectStatus::Remove, false);  // Unset the bit to be on the safe side
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            *pcObject->_recomputeBacklinkTarget = {};
+            pcObject->_recomputeBacklinkTarget->attached = false;
+            pcObject->_recomputeBacklinkTarget->ownerDocument = nullptr;
+            pcObject->_recomputeBacklinkTarget->clearBinding();
         }
         d->objectIdMap.erase(pcObject->_Id);
         d->objectNameManager.removeExactName(pos->first);

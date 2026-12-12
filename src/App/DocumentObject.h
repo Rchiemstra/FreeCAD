@@ -641,6 +641,12 @@ public:
      */
     std::vector<App::DocumentObject*> getInListRecursive() const;
 
+    /** Snapshot direct backlinks owned by this object's document.
+     * The caller must serialize access to that document for the entire use of
+     * the returned pointers. Foreign objects are never dereferenced.
+     */
+    std::vector<App::DocumentObject*> getLocalInListSnapshot() const;
+
     /** @brief Get a set of all objects linking to this object.
      *
      * This function returns a set of all objects that link to this object,
@@ -1570,13 +1576,10 @@ private:
     void touchImpl(bool noRecompute, bool emitSignal);
     void enforceRecomputeWithoutSignal(const std::vector<std::string>& propNames);
 
-    // Back pointer to all the fathers in a DAG of the document
-    // this is used by the document (via friend) to have a effective DAG handling
-    std::vector<App::DocumentObject*> _inList;
-    std::vector<DepEdge> _inListProp;
+    // In-list adjacency is stored on the recompute token so a reader can walk
+    // it without calling into a foreign object. Weak backlink tokens keep the
+    // raw adjacency vectors and their attachment state in lock-step.
     const std::shared_ptr<Internal::RecomputeBacklinkTarget> _recomputeBacklinkTarget;
-    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputeBacklinks;
-    std::vector<std::weak_ptr<Internal::RecomputeBacklinkTarget>> _recomputePropertyBacklinks;
     mutable std::vector<App::DocumentObject*> _outList;
     mutable std::vector<DepEdge> _outListProp;
     mutable std::unordered_map<const char*, App::DocumentObject*, CStringHasher, CStringHasher>

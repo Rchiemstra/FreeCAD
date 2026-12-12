@@ -23,6 +23,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <atomic>
 #include <stack>
 #include <memory>
 #include <map>
@@ -75,10 +76,35 @@ std::mutex& Internal::recomputeBacklinkMutex() noexcept
     return *mutex;
 }
 
+namespace
+{
+std::atomic<Internal::InListExAdjacencyTestHook> inListExAdjacencyHook {nullptr};
+std::atomic<Internal::InListExPropAdjacencyTestHook> inListExPropAdjacencyHook {nullptr};
+std::atomic<Internal::DocumentObjectPointerTestHook> documentObjectGetDocumentHook {nullptr};
+}  // namespace
+
+std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
+{
+    return inListExAdjacencyHook;
+}
+
+std::atomic<Internal::InListExPropAdjacencyTestHook>&
+Internal::inListExPropAdjacencyTestHook() noexcept
+{
+    return inListExPropAdjacencyHook;
+}
+
+std::atomic<Internal::DocumentObjectPointerTestHook>&
+Internal::documentObjectGetDocumentTestHook() noexcept
+{
+    return documentObjectGetDocumentHook;
+}
+
 DocumentObject::DocumentObject()
     : ExpressionEngine()
     , _recomputeBacklinkTarget(std::make_shared<Internal::RecomputeBacklinkTarget>())
 {
+    _recomputeBacklinkTarget->object = this;
     // define Label of type 'Output' to avoid being marked as touched after relabeling
     ADD_PROPERTY_TYPE(Label, ("Unnamed"), "Base", Prop_Output, "User name of the object (UTF8)");
     ADD_PROPERTY_TYPE(Label2, (""), "Base", Prop_Hidden, "User description of the object (UTF8)");
@@ -99,7 +125,9 @@ DocumentObject::~DocumentObject()
 {
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        *_recomputeBacklinkTarget = {};
+        _recomputeBacklinkTarget->attached = false;
+        _recomputeBacklinkTarget->ownerDocument = nullptr;
+        _recomputeBacklinkTarget->clearBinding();
     }
     // A feature's execute() can destroy objects outright -- App::Link rebuilds
     // its elements that way -- and any deferred notification still naming this
@@ -530,6 +558,12 @@ bool DocumentObject::isAttachedToDocument() const
 
 const char* DocumentObject::detachFromDocument()
 {
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        _recomputeBacklinkTarget->attached = false;
+        _recomputeBacklinkTarget->ownerDocument = nullptr;
+        _recomputeBacklinkTarget->clearBinding();
+    }
     const std::string* name = pcNameInDocument;
     pcNameInDocument = nullptr;
     return name ? name->c_str() : nullptr;
@@ -667,13 +701,33 @@ std::vector<App::DocumentObject*> DocumentObject::getOutListOfProperty(App::Prop
 
 const std::vector<App::DocumentObject*>& DocumentObject::getInList() const
 {
-    return _inList;
+    return _recomputeBacklinkTarget->inList;
 }
 
 // Fully mimics getInList()
 const std::vector<DepEdge>& DocumentObject::getInListProp() const
 {
-    return _inListProp;
+    return _recomputeBacklinkTarget->inListProp;
+}
+
+std::vector<App::DocumentObject*> DocumentObject::getLocalInListSnapshot() const
+{
+    std::vector<DocumentObject*> result;
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook(*this);
+    }
+    const auto* owner = _recomputeBacklinkTarget->ownerDocument;
+    if (!owner) {
+        return result;
+    }
+    for (const auto& weak : _recomputeBacklinkTarget->recomputeBacklinks) {
+        const auto target = weak.lock();
+        if (target && target->attached && target->ownerDocument == owner) {
+            result.push_back(target->object);
+        }
+    }
+    return result;
 }
 
 // The original algorithm is highly inefficient in some special case.
@@ -696,29 +750,42 @@ std::vector<App::DocumentObject*> DocumentObject::getInListRecursive() const
 // More efficient algorithm to find the recursive inList of an object,
 // including possible external parents.  One shortcoming of this algorithm is
 // it does not detect cyclic reference, althgouth it won't crash either.
+// The walk holds recomputeBacklinkMutex() and reads attachment off the token,
+// so it never calls into a foreign object.
 void DocumentObject::getInListEx(std::set<App::DocumentObject*>& inSet,
                                  bool recursive,
                                  std::vector<App::DocumentObject*>* inList) const
 {
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto& links = _recomputeBacklinkTarget->inList;
+    if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook(*this);
+    }
     if (!recursive) {
-        inSet.insert(_inList.begin(), _inList.end());
+        inSet.insert(links.begin(), links.end());
         if (inList) {
-            *inList = _inList;
+            *inList = links;
         }
         return;
     }
 
-    std::stack<DocumentObject*> pendings;
-    pendings.push(const_cast<DocumentObject*>(this));
+    std::stack<std::shared_ptr<Internal::RecomputeBacklinkTarget>> pendings;
+    pendings.push(_recomputeBacklinkTarget);
     while (!pendings.empty()) {
-        auto obj = pendings.top();
+        const auto token = pendings.top();
         pendings.pop();
-        for (auto o : obj->getInList()) {
-            if (o && o->isAttachedToDocument() && inSet.insert(o).second) {
-                pendings.push(o);
-                if (inList) {
-                    inList->push_back(o);
-                }
+        for (std::size_t index = 0; index < token->inList.size(); ++index) {
+            auto target = token->recomputeBacklinks[index].lock();
+            if (!target || !target->attached) {
+                continue;
+            }
+            auto* object = token->inList[index];
+            if (!inSet.insert(object).second) {
+                continue;
+            }
+            pendings.push(std::move(target));
+            if (inList) {
+                inList->push_back(object);
             }
         }
     }
@@ -731,21 +798,32 @@ void DocumentObject::getInListExProp(
     std::set<DepEdge>& inSet,
     bool recursive) const
 {
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto& links = _recomputeBacklinkTarget->inListProp;
+    if (const auto hook =
+            Internal::inListExPropAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook();
+    }
     if (!recursive) {
-        inSet.insert(_inListProp.begin(), _inListProp.end());
+        inSet.insert(links.begin(), links.end());
         return;
     }
 
-    std::stack<DocumentObject*> pendings;
-    pendings.push(const_cast<DocumentObject*>(this));
+    std::stack<std::shared_ptr<Internal::RecomputeBacklinkTarget>> pendings;
+    pendings.push(_recomputeBacklinkTarget);
     while (!pendings.empty()) {
-        auto obj = pendings.top();
+        const auto token = pendings.top();
         pendings.pop();
-        for (const auto& edge : obj->getInListProp()) {
-            if (edge.fromObj && edge.fromObj->isAttachedToDocument()
-                && inSet.insert(edge).second) {
-                pendings.push(edge.fromObj);
+        for (std::size_t index = 0; index < token->inListProp.size(); ++index) {
+            auto target = token->recomputePropertyBacklinks[index].lock();
+            if (!target || !target->attached) {
+                continue;
             }
+            const auto& edge = token->inListProp[index];
+            if (!inSet.insert(edge).second) {
+                continue;
+            }
+            pendings.push(std::move(target));
         }
     }
 }
@@ -829,7 +907,9 @@ bool DocumentObject::isInInListRecursive(DocumentObject* linkTo) const
 
 bool DocumentObject::isInInList(DocumentObject* linkTo) const
 {
-    return std::ranges::find(_inList, linkTo) != _inList.end();
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto& links = _recomputeBacklinkTarget->inList;
+    return std::ranges::find(links, linkTo) != links.end();
 }
 
 // helper for isInOutListRecursive()
@@ -936,6 +1016,11 @@ void DocumentObject::onLostLinkToObject(DocumentObject*)
 
 App::Document* DocumentObject::getDocument() const
 {
+    // Lets a test prove planning did not dereference a removed dependent.
+    if (const auto hook =
+            Internal::documentObjectGetDocumentTestHook().load(std::memory_order_acquire)) {
+        hook(this);
+    }
     return _pDoc;
 }
 
@@ -1787,10 +1872,12 @@ void App::DocumentObject::_removeBackLink(DocumentObject* rmvObj)
     // do not use erase-remove idom, as this erases ALL entries that match. we only want to remove a
     // single one.
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto it = std::ranges::find(_inList, rmvObj);
-    if (it != _inList.end()) {
-        _recomputeBacklinks.erase(_recomputeBacklinks.begin() + (it - _inList.begin()));
-        _inList.erase(it);
+    auto& links = _recomputeBacklinkTarget->inList;
+    auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
+    auto it = std::ranges::find(links, rmvObj);
+    if (it != links.end()) {
+        backlinks.erase(backlinks.begin() + (it - links.begin()));
+        links.erase(it);
     }
 }
 
@@ -1801,14 +1888,12 @@ void App::DocumentObject::_addBackLink(DocumentObject* newObj)
     // only once this removal would clear the object from the inlist, even though there may be other
     // link properties from this object that link to us.
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    _inList.push_back(newObj);
-    try {
-        _recomputeBacklinks.emplace_back(newObj ? newObj->_recomputeBacklinkTarget : nullptr);
-    }
-    catch (...) {
-        _inList.pop_back();
-        throw;
-    }
+    auto& links = _recomputeBacklinkTarget->inList;
+    auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
+    links.reserve(links.size() + 1);
+    backlinks.reserve(backlinks.size() + 1);
+    links.push_back(newObj);
+    backlinks.emplace_back(newObj ? newObj->_recomputeBacklinkTarget : nullptr);
 }
 
 // Fully mimics _removeBackLink()
@@ -1816,12 +1901,12 @@ void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObjec
 {
     DepEdge key(obj, objProp, this, myProp ? myProp : "");
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto it = std::ranges::find(_inListProp, key);
-    if (it != _inListProp.end()) {
-        _recomputePropertyBacklinks.erase(
-            _recomputePropertyBacklinks.begin() + (it - _inListProp.begin())
-        );
-        _inListProp.erase(it);
+    auto& links = _recomputeBacklinkTarget->inListProp;
+    auto& backlinks = _recomputeBacklinkTarget->recomputePropertyBacklinks;
+    auto it = std::ranges::find(links, key);
+    if (it != links.end()) {
+        backlinks.erase(backlinks.begin() + (it - links.begin()));
+        links.erase(it);
     }
 }
 
@@ -1829,14 +1914,12 @@ void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObjec
 void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    _inListProp.emplace_back(obj, objProp, this, myProp ? myProp : "");
-    try {
-        _recomputePropertyBacklinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr);
-    }
-    catch (...) {
-        _inListProp.pop_back();
-        throw;
-    }
+    auto& links = _recomputeBacklinkTarget->inListProp;
+    auto& backlinks = _recomputeBacklinkTarget->recomputePropertyBacklinks;
+    links.reserve(links.size() + 1);
+    backlinks.reserve(backlinks.size() + 1);
+    links.emplace_back(obj, objProp, this, myProp ? myProp : "");
+    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr);
 }
 
 int DocumentObject::setElementVisible(const char* element, bool visible)
