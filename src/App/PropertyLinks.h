@@ -398,7 +398,10 @@ public:
     static void updateAllElementReferences(const std::vector<DocumentT>& newDocs, bool reverse = false);
 
     /// Obtain link properties that contain element references to a given object
-    static const std::unordered_set<PropertyLinkBase*>& getElementReferences(DocumentObject*);
+    ///
+    /// The returned set is a snapshot. It stays valid, and is unaffected by
+    /// later registration or removal, after this call returns.
+    static std::unordered_set<PropertyLinkBase*> getElementReferences(DocumentObject*);
 
     /**
      * @brief Update individual element references.
@@ -652,6 +655,11 @@ protected:
                      const std::vector<PropertyLinkBase::ShadowSub>& shadows) const;
 
 private:
+    /// Unregister label references while the registry mutex is held.
+    void unregisterLabelReferencesLocked();
+    /// Register one resolved geometric target while the registry mutex is held.
+    void registerElementReference(App::DocumentObject* feature);
+
     std::set<std::string> _LabelRefs;
     std::set<App::DocumentObject*> _ElementRefs;
 };

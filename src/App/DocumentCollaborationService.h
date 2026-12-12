@@ -247,6 +247,11 @@ private:
     friend class RecomputeHandle;
     friend class Internal::DocumentCollaborationServiceTestAccess;
     friend class Internal::GenericIsolatedRecomputeAccess;
+    friend std::weak_ptr<Internal::CollaborationServiceLifetimeGate>
+    propertyLinkLifetimeGate(const DocumentCollaborationService&);
+    friend std::shared_ptr<void> propertyLinkPinLifetimeGate(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>&
+    );
     // Gui integration tests supply a serialize hook without a production GUI wait.
     friend class Gui::Test::SharedPresentationSerializeTestAccess;
     // The Gui test recovery wait keeps a lifecycle pin in worker-owned state.
@@ -414,5 +419,11 @@ private:
     inline static std::atomic<bool> _failNextLifecycleOwnerInsertForTesting {false};
 #endif
 };
+
+std::weak_ptr<Internal::CollaborationServiceLifetimeGate>
+propertyLinkLifetimeGate(const DocumentCollaborationService& service);
+
+std::shared_ptr<void>
+propertyLinkPinLifetimeGate(const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate);
 
 }  // namespace App
