@@ -46,9 +46,7 @@ class DocumentExecutionTelemetryCollector;
 namespace Internal
 {
 class DocumentExecutionLaneTestAccess;
-#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 class PropertyTestCloseAdmission;
-#endif
 struct CollaborationServiceLifetimeGate;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 /** Test hook run under the lane wait mutex between the drain predicate read and the wait. */
@@ -426,9 +424,8 @@ public:
 private:
     friend struct DocumentHandle::State;
     friend class Internal::DocumentExecutionLaneTestAccess;
-#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    // Both the App and Spreadsheet test targets use the property fixture.
     friend class Internal::PropertyTestCloseAdmission;
-#endif
     friend class Document;
 
     // Queue onto the owner even during a reversible close claim. Reject only
