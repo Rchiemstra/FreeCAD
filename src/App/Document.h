@@ -40,9 +40,12 @@
 #include "TransactionDefs.h"
 
 #include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <vector>
 #include <utility>
 #include <list>
@@ -1185,6 +1188,38 @@ public:
     /// True while a CloseExclusionScope is alive. Safe to call from any thread.
     bool isCloseExcluded() const noexcept;
 
+    /**
+     * Lock-free RAII pin keeping this document alive while a property setter or
+     * one of its inline property notifications is executing.  A reentrant close
+     * from a Python observer must be refused instead of destroying the document
+     * under the native frame that is still using it.
+     */
+    class AppExport PropertyMutationFrameGuard
+    {
+    public:
+        explicit PropertyMutationFrameGuard(Document* document) noexcept;
+        explicit PropertyMutationFrameGuard(Document& document) noexcept;
+        ~PropertyMutationFrameGuard() noexcept;
+
+        PropertyMutationFrameGuard(const PropertyMutationFrameGuard&) = delete;
+        PropertyMutationFrameGuard& operator=(const PropertyMutationFrameGuard&) = delete;
+        PropertyMutationFrameGuard(PropertyMutationFrameGuard&&) = delete;
+        PropertyMutationFrameGuard& operator=(PropertyMutationFrameGuard&&) = delete;
+        static void* operator new(std::size_t) = delete;
+        static void* operator new[](std::size_t) = delete;
+
+    private:
+        Document* _document {nullptr};
+        std::shared_ptr<std::atomic<std::size_t>> _depth;
+        PropertyMutationFrameGuard* _previous {nullptr};
+        friend class Document;
+    };
+
+    /// True while any thread holds a PropertyMutationFrameGuard on this document.
+    [[nodiscard]] bool propertyMutationFrameActive() const noexcept;
+    /// True while the current thread holds a PropertyMutationFrameGuard on this document.
+    [[nodiscard]] bool propertyMutationFrameActiveOnCurrentThread() const noexcept;
+
     /// Set the document to autoCreated, this is off by default.
     void setAutoCreated(bool);
 
@@ -1713,6 +1748,11 @@ public:
             });
 
     PyObject* getPyObject() override;
+
+    Document* propertyMutationGuardDocument() const noexcept override
+    {
+        return const_cast<Document*>(this);
+    }
 
     std::string getFullName() const override;
 

@@ -43,6 +43,7 @@ namespace App
 {
 class Property;
 class PropertyContainer;
+class Document;
 class DocumentObject;
 class Extension;
 
@@ -322,6 +323,19 @@ public:
    * @return The full name of the property container.
    */
   virtual std::string getFullName() const {return {};}
+
+  /**
+   * @brief Document pinned while a property of this container is mutating.
+   *
+   * documentFromPropertyContainer() deliberately stays nullptr for GUI-owned
+   * containers so collaboration code can distinguish them from App documents.
+   * Close admission still has to keep the owning document alive across their
+   * property mutations.
+   */
+  virtual Document* propertyMutationGuardDocument() const noexcept
+  {
+      return nullptr;
+  }
 
   /**
    * @brief Find a property by its name.

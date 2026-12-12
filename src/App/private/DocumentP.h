@@ -30,6 +30,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <list>
@@ -269,6 +270,10 @@ struct DocumentP
     std::atomic<unsigned int> collaborationLifecycleMutationBlockDepth {0};
     std::atomic<unsigned int> collaborationStableNotificationDepth {0};
     std::atomic<unsigned int> collaborationRecomputeTeardownDepth {0};
+    // Shared so a stack guard can release its count even if a bug lets the
+    // owning Document die first (the guard then never dereferences Document).
+    std::shared_ptr<std::atomic<std::size_t>> propertyMutationFrameDepth =
+        std::make_shared<std::atomic<std::size_t>>(0);
     std::recursive_mutex collaborationCommitMutex;
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
     // against concurrent getMutationReadiness() -> mustExecute() readers (shared lock)
