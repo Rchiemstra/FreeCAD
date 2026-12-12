@@ -255,6 +255,39 @@ class ModuleAttributionTests(unittest.TestCase):
 
 
 class GateSemanticsTests(unittest.TestCase):
+    def test_assembly_timer_alternative_is_an_exact_e2e_pair(self):
+        stop, start = checker.ASSEMBLY_TIMER_WARNINGS
+        baseline = {"TestAssemblyGui": {stop: 12, start: 24}}
+        for counts, expected in (
+            ((8, 16), True), ((10, 20), True), ((12, 24), True),
+            ((8, 24), False), ((12, 16), False), ((10, 16), False),
+            ((10, 24), False), ((0, 0), False), ((9, 18), False),
+            ((8, 17), False), ((13, 24), False),
+        ):
+            with self.subTest(counts=counts):
+                observed = {"TestAssemblyGui": dict(zip((stop, start), counts))}
+                failures, notes = checker.evaluate(
+                    observed, {"TestAssemblyGui"}, baseline, log_format="e2e"
+                )
+                self.assertEqual(not failures and not notes, expected)
+
+        observed = {"TestAssemblyGui": {stop: 8, start: 16}}
+        failures, _ = checker.evaluate(observed, {"TestAssemblyGui"}, baseline, log_format="flat")
+        self.assertTrue(failures)
+        failures, _ = checker.evaluate(
+            {"OtherGui": {stop: 8, start: 16}}, {"OtherGui"},
+            {"OtherGui": {stop: 12, start: 24}}, log_format="e2e"
+        )
+        self.assertTrue(failures)
+        failures, _ = checker.evaluate(
+            observed, {"TestAssemblyGui"},
+            {"TestAssemblyGui": {stop: 11, start: 24}}, log_format="e2e"
+        )
+        self.assertTrue(failures)
+        observed["TestAssemblyGui"]["QObject::other: unexpected"] = 1
+        failures, _ = checker.evaluate(observed, {"TestAssemblyGui"}, baseline, log_format="e2e")
+        self.assertTrue(any(f["kind"] == "new" for f in failures))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -633,6 +666,21 @@ class ShellHookTests(unittest.TestCase):
         res_clean = self.run_e2e_hook("Running GUI tests for module: TestPartGui\n", runner_rc=124)
         self.assertEqual(res_clean.returncode, 124)
         self.assertIn("log-gate: PASS", res_clean.stdout)
+
+    def test_e2e_timer_pair_does_not_hide_runner_failure(self):
+        stop, start = checker.ASSEMBLY_TIMER_WARNINGS
+        baseline = {"TestAssemblyGui": {stop: 12, start: 24}}
+        for counts, runner_rc, expected_rc in (
+            ((8, 16), 0, 0), ((10, 20), 0, 0), ((12, 24), 0, 0),
+            ((8, 24), 0, 1), ((8, 16), 1, 1),
+        ):
+            with self.subTest(counts=counts, runner_rc=runner_rc):
+                out = ("Running GUI tests for module: TestAssemblyGui\n"
+                       + (stop + "\n") * counts[0] + (start + "\n") * counts[1])
+                res = self.run_e2e_hook(out, runner_rc=runner_rc, baseline=baseline)
+                self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
+                if counts in ((8, 16), (10, 20)):
+                    self.assertIn("log-gate: PASS", res.stdout)
 
     def run_integration_hook(self, output: str, rc: int, baseline: dict | None = None):
         with tempfile.TemporaryDirectory() as temp:
