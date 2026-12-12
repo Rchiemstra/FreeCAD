@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -39,6 +40,7 @@
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
+#include <App/Transactions.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Base/Parameter.h>
@@ -104,6 +106,23 @@ public:
     }
 
     bool* destroyed {nullptr};
+};
+
+class DestructionCountProbeFeature final: public App::FeatureTest
+{
+public:
+    ~DestructionCountProbeFeature() override
+    {
+        if (destructions) {
+            ++*destructions;
+        }
+        if (destroyStatus) {
+            *destroyStatus = testStatus(App::ObjectStatus::Destroy);
+        }
+    }
+
+    int* destructions {nullptr};
+    bool* destroyStatus {nullptr};
 };
 
 class ThrowOnArmedCopy
@@ -1650,6 +1669,511 @@ TEST_F(DocumentCollaborationBoundaryTest, documentAddAndRemoveObjectUseTypedLife
     document()->removeObject("ObjectIngress");
     expectExactDeltasAndConflicts(before, {1, 0, 0, 1, 0}, "Document::removeObject");
     EXPECT_EQ(document()->getObject("ObjectIngress"), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, creationObserverRemovalDoesNotActivateARetiredObject)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "ExistingActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationRemovalProbe";
+    int destructions = 0;
+    bool destroyStatus = false;
+    bool destroyedDuringNotification = false;
+    bool removedDuringNotification = false;
+    bool activePreservedDuringNotification = false;
+    int activated = 0;
+    bool activatedRemovedObject = false;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    probe->destroyStatus = &destroyStatus;
+    auto* raw = probe.get();
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            EXPECT_EQ(document()->getObject(objectName.c_str()), &object);
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            destroyedDuringNotification = destructions != 0;
+            activePreservedDuringNotification = document()->getActiveObject() == existing;
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            ++activated;
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                activatedRemovedObject = true;
+            }
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_FALSE(destroyedDuringNotification)
+        << "the removed object must stay alive while the creation notification runs";
+    EXPECT_TRUE(activePreservedDuringNotification);
+    EXPECT_EQ(destructions, 1) << "removal without an undo transaction retires the object";
+    EXPECT_TRUE(destroyStatus)
+        << "the retirement must keep the Destroy status for backlink teardown";
+    EXPECT_EQ(activated, 0);
+    EXPECT_FALSE(activatedRemovedObject);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_FALSE(document()->hasPendingTransaction());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, typedAddReturnsNullWhenObserverRemovesObject)
+{
+    auto creation = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (object.getNameInDocument()
+                && std::string_view(object.getNameInDocument()) == "TypedCreationRemoval") {
+                document()->removeObject("TypedCreationRemoval");
+            }
+        }
+    );
+    EXPECT_EQ(document()->addObject("App::FeatureTest", "TypedCreationRemoval"), nullptr);
+    creation.disconnect();
+
+    auto activation = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (object.getNameInDocument()
+                && std::string_view(object.getNameInDocument()) == "TypedActivationRemoval") {
+                document()->removeObject("TypedActivationRemoval");
+            }
+        }
+    );
+    EXPECT_EQ(document()->addObject("App::FeatureTest", "TypedActivationRemoval"), nullptr);
+    activation.disconnect();
+
+    auto* retained = document()->addObject("App::FeatureTest", "TypedRetained");
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(document()->getObject("TypedRetained"), retained);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, bulkAddReturnsNullForObjectsRemovedByLaterObserver)
+{
+    auto creation = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()) {
+                return;
+            }
+            const std::string_view name(object.getNameInDocument());
+            if (name == "BulkSecond") {
+                document()->removeObject("BulkFirst");
+            }
+            else if (name == "BulkThird") {
+                document()->removeObject("BulkThird");
+            }
+        }
+    );
+    const auto objects = document()->addObjects(
+        "App::FeatureTest", {"BulkFirst", "BulkSecond", "BulkThird"});
+    creation.disconnect();
+
+    ASSERT_EQ(objects.size(), 3U);
+    EXPECT_EQ(objects[0], nullptr);
+    ASSERT_NE(objects[1], nullptr);
+    EXPECT_EQ(objects[1], document()->getObject("BulkSecond"));
+    EXPECT_EQ(objects[2], nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, creationObserverRemovalUnderUndoRetiresWithoutResurrection)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "UndoActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("creation removal"), 0);
+
+    const std::string objectName = "CreationRemovalUndoProbe";
+    bool destroyed = false;
+    bool destroyedDuringNotification = false;
+    bool removedDuringNotification = false;
+    bool activePreservedDuringNotification = false;
+    int activated = 0;
+    auto probe = std::make_unique<CloseDestructionProbeFeature>();
+    probe->destroyed = &destroyed;
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(probe.get());
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            EXPECT_EQ(document()->getObject(objectName.c_str()), &object);
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            destroyedDuringNotification = destroyed;
+            activePreservedDuringNotification = document()->getActiveObject() == existing;
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                ++activated;
+            }
+        }
+    );
+
+    document()->addObject(probe.get(), objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_FALSE(destroyedDuringNotification)
+        << "the creation record must not free the object under its observer";
+    EXPECT_TRUE(activePreservedDuringNotification);
+    EXPECT_TRUE(destroyed)
+        << "a creation removed in the same transaction retires after the notification";
+    EXPECT_EQ(activated, 0);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_TRUE(document()->hasPendingTransaction());
+
+    document()->commitTransaction();
+    EXPECT_FALSE(document()->hasPendingTransaction());
+    document()->undo();
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr)
+        << "undo must not resurrect the creation removed by its own notification";
+    document()->redo();
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, creationObserverOpenedTransactionRetainsRemovedObjectForUndo)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "ObserverActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationRemovalObserverUndoProbe";
+    bool destroyed = false;
+    bool removedDuringNotification = false;
+    bool aliveAfterRemoval = false;
+    int bookedTransaction = 0;
+    int activated = 0;
+    auto probe = std::make_unique<CloseDestructionProbeFeature>();
+    probe->destroyed = &destroyed;
+    auto* raw = probe.get();
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            bookedTransaction = document()->openTransaction("observer creation removal");
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            aliveAfterRemoval = !destroyed;
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                ++activated;
+            }
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_NE(bookedTransaction, 0);
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_TRUE(aliveAfterRemoval)
+        << "the observer's transaction must retain the removed object";
+    EXPECT_FALSE(destroyed);
+    EXPECT_EQ(activated, 0);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_TRUE(document()->hasPendingTransaction());
+
+    document()->commitTransaction();
+    ASSERT_TRUE(document()->undo()) << "undo must restore the transaction's removed object";
+    EXPECT_EQ(document()->getObject(objectName.c_str()), raw);
+    EXPECT_FALSE(destroyed);
+    EXPECT_EQ(document()->getActiveObject(), raw);
+
+    raw->destroyed = nullptr;
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionAppendObserverRemovalDoesNotActivateRetiredObject)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "AppendActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("append observer removal"), 0);
+
+    const std::string objectName = "TransactionAppendRemovalProbe";
+    bool destroyed = false;
+    bool removedDuringAppend = false;
+    bool destroyedDuringAppend = false;
+    int activated = 0;
+    bool activatedRemovedObject = false;
+    auto probe = std::make_unique<CloseDestructionProbeFeature>();
+    probe->destroyed = &destroyed;
+    auto* raw = probe.get();
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+
+    auto appendConnection = document()->signalTransactionAppend.connect(
+        [&](const App::DocumentObject& object, App::Transaction*) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            document()->removeObject(objectName.c_str());
+            removedDuringAppend = document()->getObject(objectName.c_str()) == nullptr;
+            destroyedDuringAppend = destroyed;
+            EXPECT_EQ(document()->getActiveObject(), existing);
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            ++activated;
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                activatedRemovedObject = true;
+            }
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    appendConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_TRUE(removedDuringAppend);
+    EXPECT_FALSE(destroyedDuringAppend);
+    EXPECT_TRUE(destroyed);
+    EXPECT_EQ(activated, 0);
+    EXPECT_FALSE(activatedRemovedObject);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+
+    document()->commitTransaction();
+    document()->undo();
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, clearUndosInsideCreationNotificationKeepsObjectUntilObserversReturn)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "ClearUndoActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationClearUndoProbe";
+    int destructions = 0;
+    bool destroyStatus = false;
+    bool removedDuringNotification = false;
+    int destroyedBeforeClear = -1;
+    int destroyedAfterClear = -1;
+    int secondObserverSaw = -1;
+    int bookedTransaction = 0;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    probe->destroyStatus = &destroyStatus;
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(probe.get());
+
+    auto firstConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            bookedTransaction = document()->openTransaction("clear during creation");
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            destroyedBeforeClear = destructions;
+            document()->clearUndos();
+            destroyedAfterClear = destructions;
+        }
+    );
+    auto secondConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                secondObserverSaw = destructions;
+            }
+        }
+    );
+
+    document()->addObject(probe.get(), objectName.c_str());
+    probe.release();
+    firstConnection.disconnect();
+    secondConnection.disconnect();
+
+    EXPECT_NE(bookedTransaction, 0);
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_EQ(destroyedBeforeClear, 0);
+    EXPECT_EQ(destroyedAfterClear, 0)
+        << "clearUndos must not destroy an object whose creation observers are still running";
+    EXPECT_EQ(secondObserverSaw, 0);
+    EXPECT_EQ(destructions, 1) << "the object must be destroyed exactly once, after the observers";
+    EXPECT_TRUE(destroyStatus)
+        << "transaction retirement must keep the Destroy status for backlink teardown";
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_FALSE(document()->hasPendingTransaction());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, nestedUndoRestorationKeepsCreationPinUntilOuterNotificationReturns)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "NestedUndoActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationNestedUndoProbe";
+    int destructions = 0;
+    bool nestedCreationIgnored = false;
+    bool restoredByUndo = false;
+    bool destroyedBeforeSecondRemoval = false;
+    bool destroyedAfterSecondRemoval = false;
+    bool insideCreationObserver = false;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    auto* raw = probe.get();
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            if (insideCreationObserver) {
+                nestedCreationIgnored = true;
+                return;
+            }
+            insideCreationObserver = true;
+            EXPECT_NE(document()->openTransaction("nested undo"), 0);
+            document()->removeObject(objectName.c_str());
+            document()->commitTransaction();
+            EXPECT_TRUE(document()->undo());
+            restoredByUndo = document()->getObject(objectName.c_str()) == raw
+                && destructions == 0;
+            destroyedBeforeSecondRemoval = destructions != 0;
+            document()->removeObject(objectName.c_str());
+            destroyedAfterSecondRemoval = destructions != 0;
+            insideCreationObserver = false;
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+
+    EXPECT_TRUE(nestedCreationIgnored);
+    EXPECT_TRUE(restoredByUndo);
+    EXPECT_FALSE(destroyedBeforeSecondRemoval);
+    EXPECT_FALSE(destroyedAfterSecondRemoval)
+        << "the nested undo must not release the outer creation notification's pin";
+    EXPECT_EQ(destructions, 1);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, ordinaryUndoObserverRemovalKeepsReplayObjectAlive)
+{
+    const std::string objectName = "UndoReplayCreationProbe";
+    int destructions = 0;
+    bool destroyStatus = false;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    probe->destroyStatus = &destroyStatus;
+    auto* raw = probe.get();
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    auto* existing = document()->addObject("App::FeatureTest", "UndoReplayActive");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    ASSERT_NE(document()->openTransaction("remove for undo"), 0);
+    document()->removeObject(objectName.c_str());
+    document()->commitTransaction();
+    ASSERT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    ASSERT_EQ(destructions, 0);
+
+    bool sawCreation = false;
+    bool removedDuringReplay = false;
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (&object != raw) {
+                return;
+            }
+            sawCreation = true;
+            document()->removeObject(objectName.c_str());
+            removedDuringReplay = document()->getObject(objectName.c_str()) == nullptr;
+        }
+    );
+
+    const bool undone = document()->undo();
+    creationConnection.disconnect();
+
+    EXPECT_TRUE(undone);
+    EXPECT_TRUE(sawCreation);
+    EXPECT_TRUE(removedDuringReplay);
+    EXPECT_EQ(destructions, 1) << "the replayed creation must be destroyed exactly once";
+    EXPECT_TRUE(destroyStatus)
+        << "replay retirement must keep the Destroy status for backlink teardown";
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_FALSE(document()->hasPendingTransaction());
+
+    document()->clearUndos();
+    EXPECT_FALSE(document()->undo());
+
+    auto* later = document()->addObject("App::FeatureTest", "UndoReplayAftercare");
+    ASSERT_NE(later, nullptr);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("after replay"), 0);
+    document()->removeObject("UndoReplayAftercare");
+    document()->commitTransaction();
+    ASSERT_TRUE(document()->undo()) << "ordinary undo must still work after replay retirement";
+    EXPECT_EQ(document()->getObject("UndoReplayAftercare"), later);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, cancelObjectNewOnlyDropsCreationRecords)
+{
+    App::FeatureTest object;
+    App::Transaction transaction;
+
+    EXPECT_FALSE(transaction.cancelObjectNew(&object));
+    transaction.addObjectChange(&object, &object.Label);
+    ASSERT_TRUE(transaction.hasObject(&object));
+    EXPECT_FALSE(transaction.isObjectNew(&object));
+    EXPECT_FALSE(transaction.cancelObjectNew(&object));
+    EXPECT_TRUE(transaction.hasObject(&object));
+
+    transaction.addObjectDel(&object);
+    ASSERT_TRUE(transaction.isObjectNew(&object));
+    EXPECT_TRUE(transaction.cancelObjectNew(&object));
+    EXPECT_FALSE(transaction.hasObject(&object));
+    EXPECT_FALSE(transaction.cancelObjectNew(&object));
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, undoRetainedRemovedObjectWritesDoNotPublish)
