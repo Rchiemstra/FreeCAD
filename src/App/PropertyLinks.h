@@ -1603,6 +1603,10 @@ protected:
                          const std::vector<PropertyLinkBase::ShadowSub>& shadows) const;
 
 protected:
+    /// Detach child links before a deferred destruction, when the owning
+    /// container may already be gone.
+    void detachChildLinks();
+
     std::list<PropertyXLinkSub> _Links;
 };
 
@@ -1668,6 +1672,10 @@ protected:
     void _onBreakLink(App::DocumentObject* obj);
 
 protected:
+    /// Detach child links before a deferred destruction, when the owning
+    /// container may already be gone.
+    void detachChildLinks();
+
     std::map<App::DocumentObject*, bool> _Deps;
     std::map<std::pair<std::string, App::DocumentObject*>, bool> _PropDeps;
     std::map<std::string, std::unique_ptr<PropertyXLink>> _XLinks;
