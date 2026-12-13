@@ -782,6 +782,12 @@ public:
     void _addBackLink(DocumentObject* obj, const PropertyLinkBase* source);
     void _removeBackLink(DocumentObject* obj, const PropertyLinkBase* source);
 
+    /// Add both rows for a single target and preserve a weak reference for retirement.
+    [[nodiscard]] std::weak_ptr<Internal::RecomputeBacklinkTarget> _addBackLinkPair(
+        DocumentObject* obj, const PropertyLinkBase& source, const char* objProp);
+    static void _retireBackLinkPair(const std::weak_ptr<Internal::RecomputeBacklinkTarget>& target,
+                                    const PropertyLinkBase& source) noexcept;
+
     /// internal, used by PropertyLink to maintain DAG back links
     void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
     /// internal, used by PropertyLink to maintain DAG back links

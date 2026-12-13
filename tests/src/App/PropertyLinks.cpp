@@ -1701,12 +1701,10 @@ TEST_F(PropertyLinksReferenceRegistryTest, BacklinkTagsPreserveInterleavedOwnerO
     ASSERT_NE(target, nullptr);
     App::PropertyLink firstProperty;
     App::PropertyLink laterProperty;
-    target->_addBackLink(_ownerA, &firstProperty);
-    target->_addBackLinkProp("Link", _ownerA, nullptr, &firstProperty);
+    const auto firstTarget = target->_addBackLinkPair(_ownerA, firstProperty, "Link");
     target->_addBackLink(_ownerB);
     target->_addBackLinkProp("Link", _ownerB);
-    target->_addBackLink(_ownerA, &laterProperty);
-    target->_addBackLinkProp("Link", _ownerA, nullptr, &laterProperty);
+    const auto laterTarget = target->_addBackLinkPair(_ownerA, laterProperty, "Link");
     target->_addBackLink(_ownerA);
     target->_addBackLinkProp("Link", _ownerA);
 
@@ -1724,12 +1722,11 @@ TEST_F(PropertyLinksReferenceRegistryTest, BacklinkTagsPreserveInterleavedOwnerO
     target->_removeBackLinkProp("Link", _ownerA);
     expectOrder({_ownerA, _ownerB, _ownerA});
 
-    target->_removeBackLink(_ownerA, &laterProperty);
-    target->_removeBackLinkProp("Link", _ownerA, nullptr, &laterProperty);
+    App::DocumentObject::_retireBackLinkPair(laterTarget, laterProperty);
+    App::DocumentObject::_retireBackLinkPair(laterTarget, laterProperty);
     expectOrder({_ownerA, _ownerB});
 
-    target->_removeBackLink(_ownerA, &firstProperty);
-    target->_removeBackLinkProp("Link", _ownerA, nullptr, &firstProperty);
+    App::DocumentObject::_retireBackLinkPair(firstTarget, firstProperty);
     expectOrder({_ownerB});
     target->_removeBackLink(_ownerB);
     target->_removeBackLinkProp("Link", _ownerB);

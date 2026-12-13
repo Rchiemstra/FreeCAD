@@ -1874,14 +1874,19 @@ void DocumentObject::unsetupObject()
 namespace
 {
 
+void eraseBacklinkAt(auto& links, auto& backlinks, std::size_t index) noexcept
+{
+    backlinks.erase(backlinks.begin() + index);
+    links.erase(links.begin() + index);
+}
+
 // Keep both adjacency views in insertion order, including duplicates. An
 // untagged caller can only remove an untagged contribution.
 void removeBacklink(auto& links, auto& backlinks, const auto& key, const App::PropertyLinkBase* source)
 {
     for (std::size_t index = 0; index < links.size(); ++index) {
         if (links[index] == key && backlinks[index].property == source) {
-            backlinks.erase(backlinks.begin() + index);
-            links.erase(links.begin() + index);
+            eraseBacklinkAt(links, backlinks, index);
             return;
         }
     }
@@ -1947,6 +1952,49 @@ void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* 
     backlinks.reserve(backlinks.size() + 1);
     links.emplace_back(obj, objProp, this, myProp ? myProp : "");
     backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr, source);
+}
+
+std::weak_ptr<App::Internal::RecomputeBacklinkTarget> App::DocumentObject::_addBackLinkPair(
+    DocumentObject* obj, const PropertyLinkBase& source, const char* objProp)
+{
+    DepEdge edge(obj, objProp, this, "");
+    const auto& target = _recomputeBacklinkTarget;
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    auto& links = target->inList;
+    auto& backlinks = target->recomputeBacklinks;
+    auto& propertyLinks = target->inListProp;
+    auto& propertyBacklinks = target->recomputePropertyBacklinks;
+
+    // Reserve all four vectors before writing either of the two adjacency rows.
+    links.reserve(links.size() + 1);
+    backlinks.reserve(backlinks.size() + 1);
+    propertyLinks.reserve(propertyLinks.size() + 1);
+    propertyBacklinks.reserve(propertyBacklinks.size() + 1);
+    const auto dependent = obj ? obj->_recomputeBacklinkTarget : nullptr;
+    links.push_back(obj);
+    backlinks.emplace_back(dependent, &source);
+    propertyLinks.push_back(std::move(edge));
+    propertyBacklinks.emplace_back(dependent, &source);
+    return target;
+}
+
+void App::DocumentObject::_retireBackLinkPair(
+    const std::weak_ptr<Internal::RecomputeBacklinkTarget>& target,
+    const PropertyLinkBase& source) noexcept
+{
+    const auto state = target.lock();
+    if (!state) {
+        return;
+    }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto remove = [&source](auto& links, auto& backlinks) {
+        const auto row = std::ranges::find(backlinks, &source, &Internal::RecomputeBacklink::property);
+        if (row != backlinks.end()) {
+            eraseBacklinkAt(links, backlinks, row - backlinks.begin());
+        }
+    };
+    remove(state->inList, state->recomputeBacklinks);
+    remove(state->inListProp, state->recomputePropertyBacklinks);
 }
 
 int DocumentObject::setElementVisible(const char* element, bool visible)
