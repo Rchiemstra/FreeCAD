@@ -1722,9 +1722,7 @@ void PropertyString::setValue(const char* newValue)
     aboutToSetValue();
     if (auto* document = freecad_cast<Document*>(getContainer());
         document && (this == &document->FileName || this == &document->TransientDir)) {
-        // Keep notifications outside the path lock and publish at the actual store.
-        std::lock_guard lock(document->fileNameStorageMutex());
-        _cValue.swap(newValueStr);
+        document->storeFileNameProperty(*this, _cValue, newValueStr);
     }
     else {
         _cValue = newValueStr;

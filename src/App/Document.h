@@ -2234,7 +2234,9 @@ private:
     std::list<Transaction*> mRedoTransactions;
     std::map<int, Transaction*> mRedoMap;
 
-    std::mutex& fileNameStorageMutex() noexcept;
+    void storeFileNameProperty(const PropertyString& property,
+                               std::string& value,
+                               std::string& replacement);
 
     struct DocumentP* d;
 

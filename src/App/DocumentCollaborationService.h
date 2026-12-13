@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Gui
@@ -37,6 +38,7 @@ namespace App
 class Document;
 class DocumentPy;
 class Application;
+class DocInfo;
 class DocumentRecomputeCoordinator;
 struct RecoverySnapshotSaveOptions;
 
@@ -45,6 +47,26 @@ namespace Internal
 class DocumentCollaborationServiceTestAccess;
 class GenericIsolatedRecomputeAccess;
 class PreparedLabelReferenceUpdates;
+
+// Readable independently of the model, including while its lifetime gate is sealed.
+struct DocumentFileNameState
+{
+    explicit DocumentFileNameState(std::string name)
+        : documentName(std::move(name))
+    {}
+
+    [[nodiscard]] std::string snapshot() const
+    {
+        std::lock_guard lock(mutex);
+        return useTransientDir ? transientDir : fileName;
+    }
+
+    const std::string documentName;
+    mutable std::mutex mutex;
+    std::string fileName;
+    std::string transientDir;
+    bool useTransientDir {false};
+};
 
 struct CollaborationServiceLifetimeGate
 {
@@ -55,6 +77,8 @@ struct CollaborationServiceLifetimeGate
     bool sealed {false};
     // Only dereference after acquiring an unsealed lifecycle admission.
     Document* document {nullptr};
+    // Set during construction, before the gate is activated for foreign readers.
+    std::shared_ptr<const DocumentFileNameState> fileNameState;
 };
 }  // namespace Internal
 
@@ -240,6 +264,7 @@ private:
     friend class Application;
     friend class Internal::PreparedLabelReferenceUpdates;
     friend class Document;
+    friend class DocInfo;
     friend class DocumentPy;
     // The lane's Edit command opens and closes its undo transaction here, so
     // the private native controls stay behind the coordinator.

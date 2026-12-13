@@ -3950,7 +3950,13 @@ public:
             }
         }
         if (inserted) {
-            info->init(objName, l, knownDocument);
+            try {
+                info->init(objName, l, knownDocument);
+            }
+            catch (...) {
+                info->deinit(true);
+                throw;
+            }
         }
         else if (knownDocument) {
             info->attach(knownDocument, true);
@@ -3963,11 +3969,8 @@ public:
                        objName,
                        l->testFlag(PropertyLinkBase::LinkAllowPartial))
                     == 0) {
-                for (App::Document* doc : App::GetApplication().getDocuments()) {
-                    if (getFullPath(doc->getFileNameSnapshot().c_str()) == fullpath) {
-                        info->attach(doc);
-                        break;
-                    }
+                if (const auto access = findOpenDocument(fullpath)) {
+                    info->attach(access->document());
                 }
             }
         }
@@ -3984,6 +3987,31 @@ public:
         std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
         info->links.insert(l);
         return info;
+    }
+
+    using LifecyclePin = DocumentCollaborationService::LifecyclePin;
+
+    static std::unique_ptr<LifecyclePin> findOpenDocument(const QString& path)
+    {
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> match;
+        for (const auto& gate : App::GetApplication().activeCollaborationServiceLifetimeGates()) {
+            const auto& fileName = gate->fileNameState;
+            if (fileName && (!match || fileName->documentName < match->fileNameState->documentName)
+                && getFullPath(fileName->snapshot().c_str()) == path) {
+                match = gate;
+            }
+        }
+        if (!match) {
+            return {};
+        }
+        auto access = std::make_unique<LifecyclePin>(match);
+        if (!*access || !access->document()) {
+            throw Base::RuntimeError("Linked document is closing");
+        }
+        if (getFullPath(match->fileNameState->snapshot().c_str()) != path) {
+            throw Base::RuntimeError("Linked document path changed during lookup");
+        }
+        return access;
     }
 
     static QString getFullPath(const char* p)
@@ -4017,20 +4045,21 @@ public:
         return myPath.c_str();
     }
 
-    void deinit()
+    void deinit(bool onlyUnbound = false)
     {
-        FC_LOG("deinit " << (pcDoc ? pcDoc->getName() : filePath()));
         auto me = shared_from_this();
+        std::string path;
         {
             std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-            if (!links.empty()) {
+            if (!links.empty() || myPos == _DocInfoMap.end() || (onlyUnbound && pcDoc)) {
                 return;
             }
             _DocInfoMap.erase(myPos);
             myPos = _DocInfoMap.end();
-            myPath.clear();
+            path.swap(myPath);
             pcDoc = nullptr;
         }
+        FC_LOG("deinit " << path);
         connFinishRestoreDocument.disconnect();
         connPendingReloadDocument.disconnect();
         connDeleteDocument.disconnect();
@@ -4068,11 +4097,9 @@ public:
             FC_ERR("document not found " << filePath());
         }
         else {
-            for (App::Document* doc : App::GetApplication().getDocuments()) {
-                if (getFullPath(doc->getFileNameSnapshot().c_str()) == fullpath) {
-                    if (doc->testStatus(App::Document::PartialDoc) && !doc->getObject(objName)) {
-                        break;
-                    }
+            if (const auto access = findOpenDocument(fullpath)) {
+                auto* doc = access->document();
+                if (!doc->testStatus(App::Document::PartialDoc) || doc->getObject(objName)) {
                     attach(doc);
                     return;
                 }

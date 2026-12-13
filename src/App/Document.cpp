@@ -2973,9 +2973,10 @@ void Document::setStatus(const Status pos, const bool on) // NOLINT
     }
     enforceAtomicPresentationMutationTarget(*this);
     if (pos == TempDoc) {
-        std::lock_guard lock(d->fileNameMutex);
+        auto& state = *d->fileNameState;
+        std::lock_guard lock(state.mutex);
         d->StatusBits.set(static_cast<size_t>(pos), on);
-        d->fileNameUsesTransientDir = on;
+        state.useTransientDir = on;
     }
     else {
         d->StatusBits.set(static_cast<size_t>(pos), on);
@@ -4678,7 +4679,9 @@ Document::Document(const char* documentName, const char* documentLabel)
     bool pythonWrapperCreated = false;
     ConstructionDirectory directory(this);
     try {
+    d->fileNameState = std::make_shared<Internal::DocumentFileNameState>(myName);
     d->collaborationService.reset(new DocumentCollaborationService(*this));
+    d->collaborationService->lifetimeGate()->fileNameState = d->fileNameState;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
     if (Internal::constructionTestHook)
         Internal::constructionTestHook(*this, 1, nullptr, Internal::constructionTestContext);
@@ -7461,13 +7464,19 @@ const char* Document::getFileName() const
 
 std::string Document::getFileNameSnapshot() const
 {
-    std::lock_guard lock(d->fileNameMutex);
-    return (d->fileNameUsesTransientDir ? TransientDir : FileName).getStrValue();
+    return d->fileNameState->snapshot();
 }
 
-std::mutex& Document::fileNameStorageMutex() noexcept
+void Document::storeFileNameProperty(const PropertyString& property,
+                                     std::string& value,
+                                     std::string& replacement)
 {
-    return d->fileNameMutex;
+    // Allocate before storing either value, then publish the same path to the model and gate.
+    auto snapshot = replacement;
+    auto& state = *d->fileNameState;
+    std::lock_guard lock(state.mutex);
+    value.swap(replacement);
+    (&property == &FileName ? state.fileName : state.transientDir).swap(snapshot);
 }
 
 bool Document::parkTransactionForNestedCommit()

@@ -1230,6 +1230,16 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     EXPECT_EQ(link->getDocument(), _document);
     link->resetLink();
 
+    // Filename resolution follows the current path even before a save publishes it.
+    const auto stagedPath = Base::FileInfo::pathToString(files.path() / "StagedTarget.FCStd");
+    const std::unique_ptr<Property> savedPath(_document->FileName.Copy());
+    _document->FileName.setValue(stagedPath);
+    link->setValue(std::string(stagedPath), std::string("Target"), {});
+    EXPECT_EQ(link->getValue(), _target);
+    EXPECT_EQ(link->getDocument(), _document);
+    link->resetLink();
+    _document->FileName.Paste(*savedPath);
+
     link->setValue(std::string(targetPath), std::string("Target"), {});
     ASSERT_EQ(link->getValue(), _target);
     std::unique_ptr<Property> intent(link->Copy());
