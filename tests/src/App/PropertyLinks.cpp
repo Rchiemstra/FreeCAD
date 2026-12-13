@@ -1963,3 +1963,79 @@ TEST_F(PropertyLinksReferenceRegistryTest, LinkListValidatesAllTargetsBeforeChan
     links->getLinks(resolved);
     EXPECT_EQ(resolved, (std::vector<App::DocumentObject*> {existing, replacement}));
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, CompoundExternalLinksEnumerateSubnamesAcrossReopen)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument foreign("xlink_subnames_source");
+    App::DocumentObject* first = foreign.document->addObject<App::FeatureTest>("First");
+    App::DocumentObject* second = foreign.document->addObject<App::FeatureTest>("Second");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    auto* links = dynamic_cast<App::PropertyXLinkSubList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkSubList", "ExternalSubnames"));
+    ASSERT_NE(links, nullptr);
+    links->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {
+        {first, {"Face1", "Face2"}}, {second, {}}});
+
+    auto check = [&](App::DocumentObject* expectedFirst, App::DocumentObject* expectedSecond) {
+        std::vector<App::DocumentObject*> objects;
+        std::vector<std::string> subnames;
+        links->getLinks(objects, false, &subnames, true);
+        ASSERT_EQ(objects.size(), subnames.size());
+        std::vector<std::pair<App::DocumentObject*, std::string>> pairs;
+        for (std::size_t i = 0; i < objects.size(); ++i) {
+            pairs.emplace_back(objects[i], subnames[i]);
+        }
+        const std::vector<std::pair<App::DocumentObject*, std::string>> expected {
+            {expectedFirst, "Face1"}, {expectedFirst, "Face2"}, {expectedSecond, ""}};
+        EXPECT_TRUE(std::ranges::is_permutation(pairs, expected));
+    };
+    check(first, second);
+    ASSERT_TRUE(app.closeDocument(foreign.name.c_str()));
+    foreign.document = nullptr;
+    std::vector<App::DocumentObject*> objects;
+    std::vector<std::string> subnames;
+    links->getLinks(objects, false, &subnames, true);
+    EXPECT_TRUE(objects.empty());
+    EXPECT_TRUE(subnames.empty());
+    foreign.document = app.openDocument(sourcePath.c_str());
+    ASSERT_NE(foreign.document, nullptr);
+    foreign.name = foreign.document->getName();
+    first = foreign.document->getObject("First");
+    second = foreign.document->getObject("Second");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    check(first, second);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ResolveOpenExternalDocumentByFilename)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument foreign("xlink_filename_source");
+    auto* target = foreign.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "ExternalByFilename"));
+    ASSERT_NE(link, nullptr);
+
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face2"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face2");
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face2"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face2");
+}
