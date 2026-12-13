@@ -1700,3 +1700,44 @@ TEST_F(PropertyLinksReferenceRegistryTest, ConflictingExternalPathPreservesTheCu
     EXPECT_EQ(link->getValue(), preferredTarget);
     EXPECT_STREQ(link->getSubName(), "Face3");
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, MultipleUnavailableExternalLinksReattachOnOpen)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument foreign("xlink_unavailable_source");
+    ASSERT_NE(foreign.document, nullptr);
+    ASSERT_NE(foreign.document->addObject<App::FeatureTest>("First"), nullptr);
+    ASSERT_NE(foreign.document->addObject<App::FeatureTest>("Second"), nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    ASSERT_TRUE(app.closeDocument(foreign.name.c_str()));
+    foreign.document = nullptr;
+
+    auto* first = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "FirstExternal"));
+    auto* second = dynamic_cast<App::PropertyXLink*>(
+        _ownerB->addDynamicProperty("App::PropertyXLink", "SecondExternal"));
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    first->setValue(std::string(sourcePath), std::string("First"), {"Face1"});
+    second->setValue(std::string(sourcePath), std::string("Second"), {"Face2"});
+    EXPECT_EQ(first->getValue(), nullptr);
+    EXPECT_EQ(second->getValue(), nullptr);
+    EXPECT_STREQ(first->getObjectName(), "First");
+    EXPECT_STREQ(second->getObjectName(), "Second");
+
+    foreign.document = app.openDocument(sourcePath.c_str());
+    ASSERT_NE(foreign.document, nullptr);
+    foreign.name = foreign.document->getName();
+    auto* reopenedFirst = foreign.document->getObject("First");
+    auto* reopenedSecond = foreign.document->getObject("Second");
+    ASSERT_NE(reopenedFirst, nullptr);
+    ASSERT_NE(reopenedSecond, nullptr);
+    EXPECT_EQ(first->getValue(), reopenedFirst);
+    EXPECT_EQ(second->getValue(), reopenedSecond);
+    EXPECT_STREQ(first->getSubName(), "Face1");
+    EXPECT_STREQ(second->getSubName(), "Face2");
+}
