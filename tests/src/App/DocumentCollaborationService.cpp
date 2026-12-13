@@ -5430,6 +5430,26 @@ int observedAdmission = 0;
 int unpinnedAdmission = 0;
 int observedClear = 0;
 int unpinnedClear = 0;
+std::size_t retiredRedoDeletes = 0;
+std::size_t targetRedoDeletes = 0;
+int targetRedoId = 0;
+Document* observedFinalizationDocument = nullptr;
+bool sawFinalization = false;
+std::size_t targetDeletesAtFinalization = 0;
+
+void observeRetiredRedoDelete(int id) noexcept
+{
+    ++retiredRedoDeletes;
+    if (id == targetRedoId) { ++targetRedoDeletes; }
+}
+
+void observeRedoFinalization(Document& document)
+{
+    if (&document == observedFinalizationDocument) {
+        sawFinalization = true;
+        targetDeletesAtFinalization = targetRedoDeletes;
+    }
+}
 
 void observeHistoryMember(Document* peer, const char* stage)
 {
@@ -5467,6 +5487,60 @@ void probeCloseDuringReplay(Document* peer, const char* stage)
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(LabelGroupRegressionTest, redoRetirementWaitsForPreparedContextDestruction)
+{
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { _target->Label.setValue("After"); }).committed());
+    ASSERT_TRUE(_document->undo());
+    expectModel("Before");
+    const int groupedRedoId = _document->getTransactionID(false);
+    ASSERT_GT(groupedRedoId, 0);
+    for (auto* doc : documents) {
+        ASSERT_GT(doc->getAvailableRedos(groupedRedoId), 0);
+        ASSERT_EQ(doc->getTransactionID(false), groupedRedoId);
+    }
+
+    struct ResetHook
+    {
+        ~ResetHook()
+        {
+            Internal::setRetiredRedoDeleteHookForTesting(nullptr);
+            Internal::LabelReferenceUpdatesTestAccess::finalization(nullptr);
+            observedFinalizationDocument = nullptr;
+        }
+    } resetHook;
+    retiredRedoDeletes = 0;
+    targetRedoDeletes = 0;
+    targetRedoId = groupedRedoId;
+    observedFinalizationDocument = _document;
+    sawFinalization = false;
+    targetDeletesAtFinalization = 0;
+    Internal::setRetiredRedoDeleteHookForTesting(&observeRetiredRedoDelete);
+    Internal::LabelReferenceUpdatesTestAccess::finalization(&observeRedoFinalization);
+    bool callbackRan = false;
+    auto* target = static_cast<FeatureTest*>(_target);
+    const auto result = _document->collaborationService().commitCompatibilityMutation(
+        {}, [&] {
+            callbackRan = true;
+            // The coordinator owns an active prepared context here. Retire a
+            // grouped redo through a peer while that context is still live.
+            EXPECT_EQ(documents.back()->getTransactionID(false), groupedRedoId);
+            EXPECT_GT(documents.back()->getAvailableRedos(groupedRedoId), 0);
+            Internal::PreparedLabelReferenceUpdates::invalidateRedos(*documents.back());
+            for (auto* doc : documents) { EXPECT_EQ(doc->getAvailableRedos(), 0); }
+            EXPECT_EQ(retiredRedoDeletes, 0);
+            target->String.setValue("New branch");
+        });
+    ASSERT_TRUE(callbackRan);
+    ASSERT_TRUE(result.committed()) << result.message;
+    EXPECT_TRUE(sawFinalization);
+    EXPECT_EQ(targetDeletesAtFinalization, 0);
+    EXPECT_EQ(targetRedoDeletes, documents.size());
+    expectModel("Before");
+    EXPECT_EQ(target->String.getStrValue(), "New branch");
+    for (auto* doc : documents) { EXPECT_EQ(doc->getAvailableRedos(), 0); }
+}
+
 TEST_F(LabelGroupRegressionTest, foreignHistoryMemberIsPinnedBeforeUse)
 {
     ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation(

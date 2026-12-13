@@ -16,6 +16,11 @@ class PropertyString;
 class Transaction;
 namespace Internal
 {
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+/// Observe a redo transaction immediately before its destruction in tests.
+AppExport void setRetiredRedoDeleteHookForTesting(void (*hook)(int) noexcept);
+#endif
+
 class LabelReferenceUpdatesTestAccess;
 // Native Label reference effects join the prepared operation's rollback and
 // publication boundary. Only the coordinator can establish this context.

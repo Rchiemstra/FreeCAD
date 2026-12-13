@@ -10222,6 +10222,19 @@ std::atomic<void (*)(Document*, const char*)> historyMemberHook {nullptr};
 // new declaration for it; only member functions of this class read it.
 thread_local const void* activeCleanupContext {nullptr};
 thread_local const void* cleanupContextOverride {nullptr};
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+std::atomic<void (*)(int) noexcept> retiredRedoDeleteHook {nullptr};
+#endif
+
+void deleteRetiredRedo(Transaction* transaction) noexcept
+{
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    if (const auto hook = retiredRedoDeleteHook.load(std::memory_order_acquire)) {
+        hook(transaction->getID());
+    }
+#endif
+    delete transaction;
+}
 }
 
 std::atomic<void (*)(Document&)> PreparedLabelReferenceUpdates::finalizationTestHook {nullptr};
@@ -10231,6 +10244,11 @@ std::atomic<void (*)()> PreparedLabelReferenceUpdates::rewriteTestHook {nullptr}
 void setHistoryMemberHookForTesting(void (*hook)(Document*, const char*))
 {
     historyMemberHook.store(hook);
+}
+
+void setRetiredRedoDeleteHookForTesting(void (*hook)(int) noexcept)
+{
+    retiredRedoDeleteHook.store(hook, std::memory_order_release);
 }
 #endif
 
@@ -10329,7 +10347,7 @@ PreparedLabelReferenceUpdates::~PreparedLabelReferenceUpdates()
 {
     rollback();
     finish(false);
-    for (auto* transaction : state->retiredRedos) { delete transaction; }
+    for (auto* transaction : state->retiredRedos) { deleteRetiredRedo(transaction); }
     activeCleanupContext = nullptr;
     activeLabelReferenceUpdates = nullptr;
 }
@@ -10454,7 +10472,7 @@ void PreparedLabelReferenceUpdates::clearRedos(Document& document,
                 }
             }
             current.discardTransactionFileState(id);
-            if (!deferred) { delete transaction; }
+            if (!deferred) { deleteRetiredRedo(transaction); }
         }
         if (deferred) { deferred->splice(deferred->end(), retired); }
     };
@@ -10557,6 +10575,12 @@ void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
         // Its local redo is retired without touching an unadmitted peer; any
         // replay involving this missing member will be refused.
         clearRedos(document, nullptr);
+    }
+    else if (auto* context = activeLabelReferenceUpdates) {
+        // Keep all redo transactions alive until this prepared context has
+        // finished and its admitted participants have settled.
+        context->state->admitRedoHistory(document);
+        clearRedos(document, &context->state->retiredRedos);
     }
     else {
         State admission {document, true, false, false, {}, {}, {}, {}};
