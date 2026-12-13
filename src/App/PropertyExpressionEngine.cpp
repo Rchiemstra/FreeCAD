@@ -131,6 +131,51 @@ ExpressionContainerRegistry& expressionContainers()
 }
 }  // namespace
 
+namespace App::Internal
+{
+// Only published attached owners can use this admission. The registry token
+// is metadata, not a lease; never hold its mutex while acquiring either lock.
+struct AttachedExpressionRead
+{
+    std::unique_ptr<Document::XLinkObjectRead> read;
+    std::unique_lock<std::recursive_mutex> lock;
+    DocumentObject* owner = nullptr;
+    static std::optional<AttachedExpressionRead> admit(
+        const ExpressionContainerRegistry::Entry& entry);
+};
+
+std::optional<AttachedExpressionRead> AttachedExpressionRead::admit(
+    const ExpressionContainerRegistry::Entry& entry)
+{
+    const auto& [attachment, isEngine] = *entry.attachedOwner;
+    auto read = Document::readObjectAttachment(attachment);
+    if (!read) {
+        return std::nullopt;
+    }
+    auto* owner = read->object();
+    std::unique_lock lock(owner->getDocument()->collaborationCommitMutex(), std::try_to_lock);
+    if (!lock.owns_lock()) {
+        throw Base::RuntimeError(
+            "Cannot rebuild expression dependencies while a document is editing");
+    }
+    if (isEngine) {
+        if (!expressionContainers().contains(entry) || &owner->ExpressionEngine != entry.first) {
+            return std::nullopt;
+        }
+    }
+    else {
+        bool embedded = false;
+        owner->visitEmbeddedProperties([&](Property* property) {
+            embedded |= property == entry.first;
+        });
+        if (!embedded || !expressionContainers().contains(entry)) {
+            return std::nullopt;
+        }
+    }
+    return AttachedExpressionRead {std::move(read), std::move(lock), owner};
+}
+}  // namespace App::Internal
+
 PropertyExpressionContainer::PropertyExpressionContainer()
 {
     static const bool hooksRegistered = [] {
@@ -150,31 +195,18 @@ PropertyExpressionContainer::PropertyExpressionContainer()
                     continue;
                 }
                 auto* container = entry.first;
-                std::unique_ptr<Document::XLinkObjectRead> read;
-                std::unique_lock<std::recursive_mutex> ownerLock;
+                std::optional<Internal::AttachedExpressionRead> admitted;
                 DocumentObject* owner = nullptr;
                 if (entry.attachedOwner) {
                     const auto& [attachment, isEngine] = *entry.attachedOwner;
                     if (isEngine || attachment.ownerDocument == &source) {
                         continue;
                     }
-                    read = Document::readObjectAttachment(attachment);
-                    if (!read) {
+                    admitted = Internal::AttachedExpressionRead::admit(entry);
+                    if (!admitted) {
                         continue;
                     }
-                    owner = read->object();
-                    ownerLock = std::unique_lock(owner->getDocument()->collaborationCommitMutex(),
-                                                 std::try_to_lock);
-                    if (!ownerLock.owns_lock()) {
-                        throw Base::RuntimeError("Cannot rebuild expression dependencies while a document is editing");
-                    }
-                    bool embedded = false;
-                    owner->visitEmbeddedProperties([&](Property* property) {
-                        embedded |= property == container;
-                    });
-                    if (!embedded || !expressionContainers().contains(entry)) {
-                        continue;
-                    }
+                    owner = admitted->owner;
                 }
                 else {
                     if (dynamic_cast<PropertyExpressionEngine*>(container)) {
@@ -514,8 +546,7 @@ PropertyExpressionEngine::PropertyExpressionEngine()
                     continue;
                 }
                 auto* container = entry.first;
-                std::unique_ptr<Document::XLinkObjectRead> read;
-                std::unique_lock<std::recursive_mutex> ownerLock;
+                std::optional<Internal::AttachedExpressionRead> admitted;
                 PropertyExpressionEngine* engine = nullptr;
                 DocumentObject* owner = nullptr;
                 if (entry.attachedOwner) {
@@ -523,20 +554,11 @@ PropertyExpressionEngine::PropertyExpressionEngine()
                     if (!isEngine || attachment.ownerDocument == &source) {
                         continue;
                     }
-                    read = Document::readObjectAttachment(attachment);
-                    if (!read) {
+                    admitted = Internal::AttachedExpressionRead::admit(entry);
+                    if (!admitted) {
                         continue;
                     }
-                    owner = read->object();
-                    auto* document = owner->getDocument();
-                    ownerLock = std::unique_lock(document->collaborationCommitMutex(), std::try_to_lock);
-                    if (!ownerLock.owns_lock()) {
-                        throw Base::RuntimeError("Cannot rebuild expression dependencies while a document is editing");
-                    }
-                    if (!expressionContainers().contains(entry)
-                        || &owner->ExpressionEngine != container) {
-                        continue;
-                    }
+                    owner = admitted->owner;
                     engine = &owner->ExpressionEngine;
                 }
                 else {

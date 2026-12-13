@@ -218,6 +218,7 @@ struct CollaborationDeferredExternalRecompute;
 struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
+struct AttachedExpressionRead;
 class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
@@ -2229,6 +2230,7 @@ private:
 private:
     friend class DocInfo;
     friend class PropertyXLink;
+    friend struct Internal::AttachedExpressionRead;
     friend class PropertyExpressionEngine;
     friend class PropertyExpressionContainer;
 
