@@ -41,6 +41,7 @@
 #include <Base/Tools.h>
 
 #include "PropertyLinks.h"
+#include "private/PropertyLinkSetterScope.h"
 #include "PropertyExpressionEngine.h"
 #include "ExternalSourceDependency.h"
 #include "Expression.h"
@@ -1181,6 +1182,7 @@ void PropertyLink::setValue(App::DocumentObject* lValue)
         throw Base::ValueError("PropertyLink does not support external object");
     }
 
+    Internal::PropertyLinkSetterScope setterScope(parent, this);
     aboutToSetValue();
 
     // maintain the back link in the DocumentObject class if it is from a document object

@@ -44,6 +44,7 @@
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "private/RecomputeBacklinkTarget.h"
+#include "private/PropertyLinkSetterScope.h"
 #include "DocumentObject.h"
 #include "NativeRecomputeErrors.h"
 #include "DocumentObjectPy.h"
@@ -1063,6 +1064,9 @@ bool DocumentObject::removeDynamicPropertyImpl(
     Internal::SpreadsheetCellRemovalPhysical* capability)
 {
     auto* prop = &property;
+    if (Internal::PropertyLinkSetterScope::contains(prop)) {
+        throw Base::RuntimeError("cannot remove a property while its link setter is active");
+    }
     if (prop->isDerivedFrom<PropertyLinkBase>()) {
         clearOutListCache();
     }
