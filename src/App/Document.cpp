@@ -4222,6 +4222,7 @@ void Document::clearDocument() // NOLINT
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::clearDocument");
+    XLinkObjectClear xlinkClear(*this);
     const auto clearPublication = documentClearPublicationRequests(*this, d->objectArray);
     d->activeObject = nullptr;
 
@@ -7148,6 +7149,7 @@ void Document::restore(const char* filename,
                        const std::vector<std::string>& objNames)
 {
     enforceAtomicPresentationMutationTarget(*this);
+    std::optional<XLinkObjectClear> xlinkClear(std::in_place, *this);
     const bool previousFileChangeSuppression = d->suppressFileChangeTracking;
     d->suppressFileChangeTracking = true;
     BOOST_SCOPE_EXIT_ALL(&) {
@@ -7182,6 +7184,7 @@ void Document::restore(const char* filename,
         static_cast<void>(d->collaborationRevisions.publish(clearPublication));
     }
     d->collaborationObjectIdentities.clear();
+    xlinkClear.reset();
 
     if (signal) {
         GetApplication().signalNewDocument(*this, true);
@@ -9306,7 +9309,9 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
             auto gate = lane ? collaborationService().lifetimeGate() : nullptr;
             const auto instanceId = lane ? lane->identity().documentInstanceId : 0;
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            auto& token = *pcObject->_recomputeBacklinkTarget;
+            const auto& target = pcObject->_recomputeBacklinkTarget;
+            d->xlinkTargets.insert_or_assign(ObjectName, target);
+            auto& token = *target;
             token.lifetimeGate = std::move(gate);
             token.documentInstanceId = instanceId;
             token.objectId = pcObject->_Id;
@@ -9477,6 +9482,19 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         return;
     }
 
+    const auto retiring = pcObject->_recomputeBacklinkTarget;
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        if (retiring->xlinkReaders != 0 || retiring->xlinkRetiring) {
+            throw Base::RuntimeError("Object is in use by an external link");
+        }
+        retiring->xlinkRetiring = true;
+    }
+    const Base::ScopeGuard retirement([&] {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        retiring->xlinkRetiring = false;
+    });
+
     // Keep every affected dependent pinned and serialized through retirement.
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
@@ -9603,6 +9621,7 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         pcObject->setStatus(ObjectStatus::Remove, false);  // Unset the bit to be on the safe side
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            d->xlinkTargets.erase(pos->first);
             pcObject->_recomputeBacklinkTarget->attached = false;
             pcObject->_recomputeBacklinkTarget->ownerDocument = nullptr;
             pcObject->_recomputeBacklinkTarget->clearBinding();
@@ -9744,6 +9763,73 @@ void Document::clearObjectDependenciesForDocumentTeardown()
     for (auto* owner : d->objectArray) {
         owner->ExpressionEngine.breakLink(owner, true);
     }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    d->xlinkTargets.clear();
+}
+
+Document::XLinkObjectRead::XLinkObjectRead(
+    Document& document,
+    std::shared_ptr<void> pin,
+    std::shared_ptr<Internal::RecomputeBacklinkTarget> target)
+    : document(document)
+    , pin(std::move(pin))
+    , target(std::move(target))
+{
+    // Constructed under the backlink lock after validating the attachment.
+    ++document.d->xlinkObjectReaders;
+    ++this->target->xlinkReaders;
+}
+
+Document::XLinkObjectRead::~XLinkObjectRead()
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    --document.d->xlinkObjectReaders;
+    --target->xlinkReaders;
+}
+
+DocumentObject* Document::XLinkObjectRead::object() const noexcept
+{
+    return target->object;
+}
+
+Document::XLinkObjectClear::XLinkObjectClear(Document& document)
+    : document(document)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (document.d->xlinkObjectReaders != 0 || document.d->clearingXLinkObjects) {
+        throw Base::RuntimeError("Document objects are in use by an external link");
+    }
+    document.d->clearingXLinkObjects = true;
+}
+
+Document::XLinkObjectClear::~XLinkObjectClear()
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    document.d->clearingXLinkObjects = false;
+}
+
+std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string_view name)
+{
+    auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(collaborationService()).lock());
+    if (!pin) {
+        throw Base::RuntimeError("Linked document is closing");
+    }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (d->clearingXLinkObjects) {
+        throw Base::RuntimeError("Linked document objects are being replaced");
+    }
+    const auto it = d->xlinkTargets.find(name);
+    if (it == d->xlinkTargets.end()) {
+        return {};
+    }
+    auto target = it->second.lock();
+    if (!target || !target->attached || target->ownerDocument != this) {
+        return {};
+    }
+    if (target->xlinkRetiring) {
+        throw Base::RuntimeError("Linked object is being removed");
+    }
+    return std::make_unique<XLinkObjectRead>(*this, std::move(pin), std::move(target));
 }
 
 std::vector<DocumentObject*>

@@ -4142,7 +4142,7 @@ public:
         else {
             if (const auto access = findOpenDocument(fullpath)) {
                 auto* doc = access->document();
-                if (!doc->testStatus(App::Document::PartialDoc) || doc->getObject(objName)) {
+                if (!doc->testStatus(App::Document::PartialDoc) || doc->readXLinkObject(objName)) {
                     attach(doc);
                     return;
                 }
@@ -4178,9 +4178,9 @@ public:
                 parentLinks[link->parentProp].push_back(link);
                 continue;
             }
-            auto obj = doc->getObject(link->objectName.c_str());
-            if (obj) {
-                link->restoreLink(obj);
+            const auto target = doc->readXLinkObject(link->objectName);
+            if (target) {
+                link->restoreLink(target->object());
             }
             else if (doc->testStatus(App::Document::PartialDoc)) {
                 App::GetApplication().addPendingDocument(doc->FileName.getValue(),
@@ -4198,9 +4198,9 @@ public:
             v.first->setFlag(PropertyLinkBase::LinkRestoring);
             v.first->aboutToSetValue();
             for (auto link : v.second) {
-                auto obj = doc->getObject(link->objectName.c_str());
-                if (obj) {
-                    link->restoreLink(obj);
+                const auto target = doc->readXLinkObject(link->objectName);
+                if (target) {
+                    link->restoreLink(target->object());
                 }
                 else if (doc->testStatus(App::Document::PartialDoc)) {
                     App::GetApplication().addPendingDocument(doc->FileName.getValue(),
@@ -4719,12 +4719,14 @@ void PropertyXLink::setValue(std::string&& filename,
     DocumentObject* pObject = nullptr;
     DocInfo::Binding binding;
     std::unique_ptr<DocInfo::LifecyclePin> targetAccess;
+    std::unique_ptr<Document::XLinkObjectRead> targetObject;
     if (!filename.empty()) {
         owner->getDocument()->signalLinkXsetValue(filename);
         binding = DocInfo::resolve(filename.c_str(), owner->getDocument(), this, name.c_str());
         targetAccess = binding.info->pinAttachedDocument();
         if (targetAccess) {
-            pObject = targetAccess->document()->getObject(name.c_str());
+            targetObject = targetAccess->document()->readXLinkObject(name);
+            pObject = targetObject ? targetObject->object() : nullptr;
         }
     }
     else {

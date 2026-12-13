@@ -45,6 +45,8 @@ struct RecomputeBacklinkTarget
         attachmentId = 0;
     }
     bool attached {false};
+    bool xlinkRetiring {false};
+    std::size_t xlinkReaders {0};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};
     std::vector<DocumentObject*> inList;

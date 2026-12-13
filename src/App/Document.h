@@ -222,6 +222,7 @@ class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
 class GenericIsolatedRecomputeAccess;
+struct RecomputeBacklinkTarget;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
 class DocumentExecutionLaneTestAccess;
@@ -2225,6 +2226,42 @@ private:
     [[nodiscard]] Base::ScopeGuard setDefiningTransaction();
 
 private:
+    friend class DocInfo;
+    friend class PropertyXLink;
+
+    class XLinkObjectRead
+    {
+    public:
+        XLinkObjectRead(Document& document,
+                        std::shared_ptr<void> pin,
+                        std::shared_ptr<Internal::RecomputeBacklinkTarget> target);
+        ~XLinkObjectRead();
+
+        XLinkObjectRead(const XLinkObjectRead&) = delete;
+        XLinkObjectRead& operator=(const XLinkObjectRead&) = delete;
+
+        [[nodiscard]] DocumentObject* object() const noexcept;
+
+    private:
+        Document& document;
+        std::shared_ptr<void> pin;
+        std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
+    };
+
+    class XLinkObjectClear
+    {
+    public:
+        explicit XLinkObjectClear(Document& document);
+        ~XLinkObjectClear();
+
+        XLinkObjectClear(const XLinkObjectClear&) = delete;
+        XLinkObjectClear& operator=(const XLinkObjectClear&) = delete;
+
+    private:
+        Document& document;
+    };
+
+    [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document

@@ -247,6 +247,12 @@ public:
 class DocumentStructuralCompatibilityTestAccess
 {
 public:
+    static bool hasXLinkReader(const DocumentObject& object)
+    {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        return object._recomputeBacklinkTarget->xlinkReaders != 0;
+    }
+
     // Prototype only: a producer gets this value from an already pinned,
     // registered owner lane; it never receives a target object pointer.
     struct LookupSnapshot
@@ -1239,16 +1245,23 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
             Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(_document->collaborationService());
         ASSERT_TRUE(gate);
         bool observedAccess = false;
+        bool observedObjectAccess = false;
         const fastsignals::scoped_connection observer =
             ownerDocument->signalBeforeChangeObject.connect(
                 [&](const DocumentObject&, const Property& property) {
                     if (&property == link) {
-                        std::lock_guard lock(gate->mutex);
-                        observedAccess = gate->accessOwners.contains(std::this_thread::get_id());
+                        {
+                            std::lock_guard lock(gate->mutex);
+                            observedAccess = gate->accessOwners.contains(std::this_thread::get_id());
+                        }
+                        observedObjectAccess =
+                            Internal::DocumentStructuralCompatibilityTestAccess::hasXLinkReader(*_target);
                     }
                 });
         link->setValue(std::string(stagedPath), std::string("Target"), {});
         EXPECT_TRUE(observedAccess);
+        EXPECT_TRUE(observedObjectAccess);
+        EXPECT_FALSE(Internal::DocumentStructuralCompatibilityTestAccess::hasXLinkReader(*_target));
     }
     EXPECT_EQ(link->getValue(), _target);
     EXPECT_EQ(link->getDocument(), _document);
