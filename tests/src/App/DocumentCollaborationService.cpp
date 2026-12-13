@@ -1225,6 +1225,11 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
         owner->addDynamicProperty("App::PropertyXLink", "TargetReference"));
     ASSERT_NE(link, nullptr);
 
+    link->setValue(_target);
+    ASSERT_EQ(link->getValue(), _target);
+    EXPECT_EQ(link->getDocument(), _document);
+    link->resetLink();
+
     link->setValue(std::string(targetPath), std::string("Target"), {});
     ASSERT_EQ(link->getValue(), _target);
     std::unique_ptr<Property> intent(link->Copy());
