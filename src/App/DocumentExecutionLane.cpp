@@ -552,7 +552,7 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         recordBusyRejection(command.kind);
         outcome.result = DocumentCommandSubmitResult::Busy;
         outcome.diagnostic =
-            "cannot close document while a property mutation or notification is active";
+            "document execution lane is busy: a property mutation or notification is active";
         return outcome;
     }
 

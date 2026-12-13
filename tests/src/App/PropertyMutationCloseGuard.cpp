@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -328,6 +329,8 @@ TEST_F(PropertyMutationCloseGuardTest, PythonObserverCannotCloseAsyncDuringMutat
               "    FreeCAD.removeDocumentObserver(obs)\n"
               "assert state['succeeded'] is False, state\n"
               "assert len(state['errors']) == 1, state\n"
+              "assert 'close after' in state['errors'][0].lower(), state\n"
+              "assert 'lane is busy' not in state['errors'][0].lower(), state\n"
               "assert obj.Integer == 9\n"
               "assert FreeCAD.getDocument(doc_name) is not None\n");
 
@@ -335,6 +338,63 @@ TEST_F(PropertyMutationCloseGuardTest, PythonObserverCannotCloseAsyncDuringMutat
     EXPECT_EQ(object->Integer.getValue(), 9);
 
     expectSurvivedThenClose("assert obj.Integer == 9, obj.Integer\n");
+}
+
+TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncCanRetryAfterAForeignFrame)
+{
+    GuiThreadSignalHarness gui;
+    int closeAdmissions = 0;
+    fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](const App::Document& document) {
+                if (&document == _doc) {
+                    ++closeAdmissions;
+                }
+            });
+    std::promise<void> frameStarted;
+    auto active = frameStarted.get_future();
+    std::promise<void> releaseFrame;
+    auto released = releaseFrame.get_future();
+    std::jthread worker([&, release = std::move(released)] {
+        App::Document::PropertyMutationFrameGuard guard(*_doc);
+        frameStarted.set_value();
+        release.wait();
+    });
+    const auto timeout = tests::scaledTimeout(std::chrono::seconds(5));
+    const bool frameActive = active.wait_for(timeout) == std::future_status::ready;
+    const std::string getDocument = "import FreeCAD\ndoc = FreeCAD.getDocument('"
+        + _docName + "')\n";
+    if (frameActive) {
+        runPython(getDocument +
+                  "try:\n"
+                  "    doc.closeAsync()\n"
+                  "except RuntimeError as error:\n"
+                  "    assert 'lane is busy' in str(error), error\n"
+                  "else:\n"
+                  "    raise AssertionError('Close was admitted during a property frame')\n");
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        runPython(getDocument +
+                  "try:\n"
+                  "    doc.closeAsync()\n"
+                  "except RuntimeError as error:\n"
+                  "    assert 'close after' in str(error).lower(), error\n"
+                  "    assert 'lane is busy' not in str(error), error\n"
+                  "else:\n"
+                  "    raise AssertionError('Close was admitted inside the blocking callback')\n");
+    }
+    releaseFrame.set_value();
+    worker.join();
+    ASSERT_TRUE(frameActive);
+    EXPECT_EQ(closeAdmissions, 0);
+
+    runPython(getDocument + "close_handle = doc.closeAsync()\n");
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (App::GetApplication().getDocument(_docName.c_str())
+           && std::chrono::steady_clock::now() < deadline) {
+        gui.drain(std::chrono::milliseconds(2));
+    }
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    EXPECT_EQ(closeAdmissions, 1);
 }
 
 TEST_F(PropertyMutationCloseGuardTest, SiblingDocumentStillClosesDuringMutation)

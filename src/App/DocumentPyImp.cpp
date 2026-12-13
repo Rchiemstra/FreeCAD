@@ -2441,6 +2441,15 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
                 getDocumentPtr()->getName());
             return nullptr;
         }
+        if (getDocumentPtr()->propertyMutationFrameActiveOnCurrentThread()
+            || (MainThreadSignalConfig::insideBlockingInvoke()
+                && getDocumentPtr()->propertyMutationFrameActive())) {
+            PyErr_SetString(
+                PyExc_RuntimeError,
+                "Cannot close document during a property mutation or notification. "
+                "Close after it returns.");
+            return nullptr;
+        }
         if (DocumentWouldBlock::isGuiThread()
             && !getDocumentPtr()->propertyMutationFrameActive()) {
             // Completed recovery IO can still retain its GUI lifecycle pin
