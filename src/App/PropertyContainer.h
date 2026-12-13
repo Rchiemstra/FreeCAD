@@ -297,6 +297,12 @@ private:
  *
  * For a more high-level overview see topic @ref PropertyFramework "Property Framework".
  */
+// GUI installs its resolver only while document view providers exist. The
+// callback is never used by documentFromPropertyContainer().
+using PropertyMutationGuiResolver = Document* (*)(const PropertyContainer*) noexcept;
+AppExport void retainPropertyMutationGuiResolver(PropertyMutationGuiResolver resolver);
+AppExport void releasePropertyMutationGuiResolver(PropertyMutationGuiResolver resolver) noexcept;
+
 class AppExport PropertyContainer: public Base::Persistence
 {
 
@@ -332,10 +338,7 @@ public:
    * Close admission still has to keep the owning document alive across their
    * property mutations.
    */
-  virtual Document* propertyMutationGuardDocument() const noexcept
-  {
-      return nullptr;
-  }
+  Document* propertyMutationGuardDocument() const noexcept;
 
   /**
    * @brief Find a property by its name.

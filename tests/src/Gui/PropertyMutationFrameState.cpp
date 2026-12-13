@@ -10,6 +10,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/FeatureTest.h>
+#include <App/MutationClassification.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
@@ -104,9 +105,15 @@ TEST_F(PropertyMutationFrameStateGuiTest, DetachedViewProviderGuardDocumentIsNul
 {
     EXPECT_EQ(_provider->propertyMutationGuardDocument(), _document);
 
-    Gui::ViewProviderDocumentObject detached;
-    EXPECT_EQ(detached.getObject(), nullptr);
-    EXPECT_EQ(detached.propertyMutationGuardDocument(), nullptr);
+    EXPECT_EQ(App::documentFromPropertyContainer(_provider), nullptr);
+    {
+        Gui::ViewProviderDocumentObject detached;
+        EXPECT_EQ(detached.getObject(), nullptr);
+        EXPECT_EQ(detached.propertyMutationGuardDocument(), nullptr);
+        EXPECT_EQ(App::documentFromPropertyContainer(&detached), nullptr);
+    }
+    // Destroying another provider must not unregister the live one's resolver.
+    EXPECT_EQ(_provider->propertyMutationGuardDocument(), _document);
 }
 
 TEST_F(PropertyMutationFrameStateGuiTest, ViewProviderAppendSignalIsGuarded)
