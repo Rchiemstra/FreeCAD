@@ -13,6 +13,7 @@
 #include "NativeRecomputeErrors.h"
 #include "MainThreadSignal.h"
 #include "MutationClassification.h"
+#include "private/PreparedLabelReferenceUpdates.h"
 
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
@@ -2166,7 +2167,9 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
         }
     }
 
+    std::unique_ptr<Internal::PreparedLabelReferenceUpdates> labelUpdates;
     try {
+        labelUpdates.reset(new Internal::PreparedLabelReferenceUpdates(_document, true));
         _atomicCompatibilityObjectFingerprint.clear();
         const auto objects = _document.getObjects();
         _atomicCompatibilityObjectFingerprint.reserve(objects.size());
@@ -2204,7 +2207,7 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
         _atomicCompatibilityOwner = {};
         _atomicCompatibilityObjectFingerprint.clear();
     };
-    const auto emergencyCleanup = [this, priorSuppression, &clearAtomicState](
+    const auto emergencyCleanup = [this, priorSuppression, &clearAtomicState, &labelUpdates](
                                       bool* required) noexcept {
         if (!*required) {
             return;
@@ -2218,6 +2221,7 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
         }
         clearAtomicState();
         _document.setCollaborationRevisionPublicationSuppressed(priorSuppression);
+        labelUpdates->finish(committed);
         _document.finishCollaborationCommitNotificationBarrier(committed);
     };
     std::unique_ptr<bool, decltype(emergencyCleanup)> cleanupGuard(&cleanupRequired,
@@ -2229,6 +2233,7 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
             == 0) {
             clearAtomicState();
             _document.setCollaborationRevisionPublicationSuppressed(priorSuppression);
+            labelUpdates->finish(false);
             _document.finishCollaborationCommitNotificationBarrier(false);
             cleanupRequired = false;
             return rejectedCompatibilityCommit(DocumentCommitStatus::Busy,
@@ -2246,6 +2251,7 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
         const auto rollback = _coordinator.rollbackNativeCommitTransaction(false);
         clearAtomicState();
         _document.setCollaborationRevisionPublicationSuppressed(priorSuppression);
+        labelUpdates->finish(false);
         _document.finishCollaborationCommitNotificationBarrier(false);
         cleanupRequired = false;
         if (!rollback.restored) {
@@ -2302,6 +2308,7 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
         }
         clearAtomicState();
         _document.setCollaborationRevisionPublicationSuppressed(priorSuppression);
+        labelUpdates->finish(true);
         _document.finishCollaborationCommitNotificationBarrier(true);
         cleanupRequired = false;
         if (!callbackFailure.empty()) {
@@ -2318,6 +2325,7 @@ DocumentCollaborationService::serializeAtomicCompatibilityCallbackOnDocumentThre
     const auto rollback = _coordinator.rollbackNativeCommitTransaction(false);
     clearAtomicState();
     _document.setCollaborationRevisionPublicationSuppressed(priorSuppression);
+    labelUpdates->finish(false);
     _document.finishCollaborationCommitNotificationBarrier(false);
     cleanupRequired = false;
     if (!rollback.restored) {
