@@ -6358,6 +6358,39 @@ TEST_F(DeferredExternalRecomputeTest, asyncRecomputeRetriesAfterForeignDocumentW
     }
 }
 
+TEST_F(DeferredExternalRecomputeTest, asyncRecomputeTraversesSharedForeignPrerequisite)
+{
+    auto* prerequisite = _source->addObject<FeatureTest>("ForeignPrerequisite");
+    auto* second = _source->addObject<FeatureTest>("SecondForeignInput");
+    ASSERT_TRUE(prerequisite && second);
+    _sourceObject->Source1.setValue(prerequisite);
+    second->Source1.setValue(prerequisite);
+    auto* firstLink = dynamic_cast<PropertyXLink*>(
+        _drivenObject->addDynamicProperty("App::PropertyXLink", "FirstForeignInput"));
+    auto* secondLink = dynamic_cast<PropertyXLink*>(
+        _drivenObject->addDynamicProperty("App::PropertyXLink", "SecondForeignInput"));
+    ASSERT_TRUE(firstLink && secondLink);
+    firstLink->setValue(_sourceObject);
+    secondLink->setValue(second);
+    static_cast<void>(_source->recompute());
+
+    ScopedRecomputeMode mode;
+    for (bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        mode.set(fineGrained);
+        _drivenObject->touch();
+        const auto handle = _driven->recomputeAsync({_drivenObject}, true);
+        const auto result = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
+        ASSERT_EQ(result.state, DocumentRecomputeState::Completed) << result.diagnostic;
+        ASSERT_EQ(result.features.size(), 1U);
+        EXPECT_EQ(result.features.front().featureId, "DrivenObj");
+        EXPECT_EQ(result.features.front().state, DocumentRecomputeFeatureState::Committed);
+        EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+        EXPECT_EQ(firstLink->getValue(), _sourceObject);
+        EXPECT_EQ(secondLink->getValue(), second);
+    }
+}
+
 TEST_F(DeferredExternalRecomputeTest, isolatedPlanKeepsOnlySelectedLocalDependencyEdges)
 {
     auto* prerequisite = _driven->addObject<FeatureTest>("LocalPrerequisite");
