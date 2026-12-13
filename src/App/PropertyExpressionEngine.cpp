@@ -23,6 +23,7 @@
  ***************************************************************************/
 
 #include <algorithm>
+#include <mutex>
 #include <boost/graph/topological_sort.hpp>
 #include <boost/unordered/unordered_map.hpp>
 #include <boost_graph_adjacency_list.hpp>
@@ -49,7 +50,56 @@ namespace sp = std::placeholders;
 
 TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyExpressionContainer, App::PropertyXLinkContainer)
 
-static std::set<PropertyExpressionContainer*> _ExprContainers;
+namespace
+{
+// This synchronizes registry metadata only. A snapshot does not lease an
+// object: callers still need the existing owner/admission lifetime guarantees
+// while inspecting a container or invoking a callback.
+class ExpressionContainerRegistry
+{
+public:
+    using Token = std::shared_ptr<const char>;
+    using Entry = std::pair<PropertyExpressionContainer*, Token>;
+
+    void insert(PropertyExpressionContainer* container)
+    {
+        std::lock_guard lock(mutex);
+        entries.emplace(container, std::make_shared<const char>(0));
+    }
+
+    void erase(PropertyExpressionContainer* container)
+    {
+        std::lock_guard lock(mutex);
+        entries.erase(container);
+    }
+
+    // New registrations participate in the next traversal. Withdrawn entries
+    // are checked against their original identity before each callback.
+    std::vector<Entry> snapshot()
+    {
+        std::lock_guard lock(mutex);
+        return {entries.begin(), entries.end()};
+    }
+
+    bool contains(const Entry& entry)
+    {
+        std::lock_guard lock(mutex);
+        auto it = entries.find(entry.first);
+        return it != entries.end() && it->second == entry.second;
+    }
+
+private:
+    std::mutex mutex;
+    std::map<PropertyExpressionContainer*, Token> entries;
+};
+
+ExpressionContainerRegistry& expressionContainers()
+{
+    // Containers can be destroyed during process teardown.
+    static auto* registry = new ExpressionContainerRegistry;
+    return *registry;
+}
+}  // namespace
 
 PropertyExpressionContainer::PropertyExpressionContainer()
 {
@@ -65,7 +115,11 @@ PropertyExpressionContainer::PropertyExpressionContainer()
             // Engines rebuild their property-specific and hidden edges below.
             // Other expression containers (notably Spreadsheet Cells) need
             // the same restoration, with their own runtime dependency hooks.
-            for (auto* container : _ExprContainers) {
+            for (const auto& entry : expressionContainers().snapshot()) {
+                if (!expressionContainers().contains(entry)) {
+                    continue;
+                }
+                auto* container = entry.first;
                 if (dynamic_cast<PropertyExpressionEngine*>(container)) {
                     continue;
                 }
@@ -108,33 +162,36 @@ PropertyExpressionContainer::PropertyExpressionContainer()
         return true;
     }();
     (void)hooksRegistered;
-    _ExprContainers.insert(this);
+    expressionContainers().insert(this);
 }
 
 PropertyExpressionContainer::~PropertyExpressionContainer()
 {
-    // Unregister before the derived expression/link state is destroyed.
+    // Transaction-owned snapshots are withdrawn before derived teardown;
+    // other containers still require their owners to serialize destruction.
     unregisterLabelReferences();
     unregisterElementReference();
-    _ExprContainers.erase(this);
+    expressionContainers().erase(this);
 }
 
 void PropertyExpressionContainer::withdrawTransactionSnapshot(Property* property)
 {
     if (auto* container = dynamic_cast<PropertyExpressionContainer*>(property)) {
-        _ExprContainers.erase(container);
+        expressionContainers().erase(container);
     }
 }
 
 void PropertyExpressionContainer::slotRelabelDocument(const App::Document& doc)
 {
-    // For use a private _ExprContainers to track all living
-    // PropertyExpressionContainer including those inside undo/redo stack,
+    // Track living PropertyExpressionContainers including those inside the
+    // undo/redo stack,
     // because document relabel is not undoable/redoable.
 
     if (doc.getOldLabel() != doc.Label.getValue()) {
-        for (auto prop : _ExprContainers) {
-            prop->onRelabeledDocument(doc);
+        for (const auto& entry : expressionContainers().snapshot()) {
+            if (expressionContainers().contains(entry)) {
+                entry.first->onRelabeledDocument(doc);
+            }
         }
     }
 }
@@ -147,16 +204,20 @@ void PropertyExpressionContainer::slotRenameDynamicProperty(const App::Property&
     if (!dynamic_cast<const App::DocumentObject*>(prop.getContainer())) {
         return;
     }
-    for (auto container : _ExprContainers) {
-        container->onRenameDynamicProperty(prop, oldName);
+    for (const auto& entry : expressionContainers().snapshot()) {
+        if (expressionContainers().contains(entry)) {
+            entry.first->onRenameDynamicProperty(prop, oldName);
+        }
     }
 }
 
 void PropertyExpressionContainer::slotMoveDynamicProperty(const App::Property& prop,
                                                           const App::DocumentObject& targetObj)
 {
-    for (auto container : _ExprContainers) {
-        container->onMoveDynamicProperty(prop, targetObj);
+    for (const auto& entry : expressionContainers().snapshot()) {
+        if (expressionContainers().contains(entry)) {
+            entry.first->onMoveDynamicProperty(prop, targetObj);
+        }
     }
 }
 
@@ -383,7 +444,11 @@ PropertyExpressionEngine::PropertyExpressionEngine()
             // runtime graph. Undo reattaches the source before this signal. The
             // replay admission keeps these owners pinned and locked; rebuild
             // only runtime state, without foreign property mutation callbacks.
-            for (auto* container : _ExprContainers) {
+            for (const auto& entry : expressionContainers().snapshot()) {
+                if (!expressionContainers().contains(entry)) {
+                    continue;
+                }
+                auto* container = entry.first;
                 auto* engine = dynamic_cast<PropertyExpressionEngine*>(container);
                 auto* owner = engine
                     ? dynamic_cast<DocumentObject*>(engine->getContainer()) : nullptr;
