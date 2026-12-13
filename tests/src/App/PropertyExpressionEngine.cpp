@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -11,6 +12,7 @@
 
 #include "Base/Quantity.h"
 #include "Base/Interpreter.h"
+#include "Base/Tools.h"
 
 #include "App/Application.h"
 #include "App/Document.h"
@@ -1069,6 +1071,77 @@ TEST_F(DerivedExternalExpressionTest, successfulEvaluationReleasesSourceRestrict
     ASSERT_NO_THROW(_source->addObject("App::FeatureTest", "AfterEvaluation"));
     EXPECT_NO_THROW(_source->removeObject("AfterEvaluation"));
     EXPECT_EQ(_source->getObject("AfterEvaluation"), nullptr);
+}
+
+TEST_F(DerivedExternalExpressionTest, readsSettledValuesThroughTwoExternalDocuments)
+{
+    auto& application = App::GetApplication();
+    const auto upstreamName = application.getUniqueDocumentName("ExternalUpstream");
+    auto* upstream = application.newDocument(upstreamName.c_str());
+    ASSERT_NE(upstream, nullptr);
+    const Base::ScopeGuard closeUpstream([&] {
+        application.closeDocument(upstreamName.c_str());
+    });
+    auto* column = upstream->addObject<App::FeatureTestColumn>("UpstreamColumn");
+    ASSERT_NE(column, nullptr);
+    column->Column.setValue("C");
+    ASSERT_TRUE(upstream->saveAs((_directory / "upstream.FCStd").string().c_str()));
+    source->setExpression(App::ObjectIdentifier(source->Column),
+        std::shared_ptr<App::Expression>(App::Expression::parse(
+            source, upstreamName + "#UpstreamColumn.Column")));
+    static_cast<void>(upstream->recompute());
+    static_cast<void>(_source->recompute());
+    static_cast<void>(_driven->recompute());
+    ASSERT_FALSE(_source->mustExecute());
+    ASSERT_FALSE(_driven->mustExecute());
+
+    auto preparation = prepare();
+    ASSERT_TRUE(preparation.detachedTask);
+    auto operation = preparation.detachedTask(std::stop_token {});
+    auto result = apply(*operation);
+    ASSERT_TRUE(result.committed()) << result.message;
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
+
+    App::CollaborationCompatibilityMutation mutation;
+    mutation.scope = App::CollaborationCompatibilityScope::ObjectModel;
+    mutation.objectName = column->getNameInDocument();
+    mutation.stableObjectIdentity = upstream->collaborationObjectIdentity(*column);
+    std::promise<void> ownerEntered;
+    std::promise<void> releaseOwner;
+    auto entered = ownerEntered.get_future();
+    auto released = releaseOwner.get_future();
+    auto edit = std::async(std::launch::async, [&] {
+        return upstream->collaborationService().commitCompatibilityMutationWithPolicy(
+            mutation, [&] {
+                ownerEntered.set_value();
+                released.wait();
+                column->Column.setValue("E");
+            }, App::CollaborationCompatibilityRecomputePolicy::Deferred);
+    });
+    std::future<void> pendingPreparation;
+    {
+        const Base::ScopeGuard allowEdit([&] { releaseOwner.set_value(); });
+        const auto timeout = tests::scaledTimeout(std::chrono::seconds(5));
+        ASSERT_EQ(entered.wait_for(timeout), std::future_status::ready);
+        pendingPreparation = std::async(std::launch::async, [&] { expectPreparationRefusal(); });
+        EXPECT_EQ(pendingPreparation.wait_for(timeout), std::future_status::ready);
+    }
+    pendingPreparation.get();
+    result = edit.get();
+    ASSERT_TRUE(result.committed()) << result.message;
+
+    ASSERT_FALSE(source->isTouched());
+    expectPreparationRefusal();
+    static_cast<void>(upstream->recompute());
+    static_cast<void>(_source->recompute());
+    static_cast<void>(_driven->recompute());
+
+    preparation = prepare();
+    ASSERT_TRUE(preparation.detachedTask);
+    operation = preparation.detachedTask(std::stop_token {});
+    result = apply(*operation);
+    EXPECT_TRUE(result.committed()) << result.message;
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("E"));
 }
 
 TEST_F(DerivedExternalExpressionTest, cleanSourceWithDirtyAncestorIsRefused)
