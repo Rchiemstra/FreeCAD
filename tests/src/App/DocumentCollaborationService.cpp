@@ -1230,6 +1230,11 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     auto* link = dynamic_cast<PropertyXLink*>(
         owner->addDynamicProperty("App::PropertyXLink", "TargetReference"));
     ASSERT_NE(link, nullptr);
+    const auto linkedTargets = [](const PropertyXLink& property) {
+        std::vector<DocumentObject*> targets;
+        property.getLinks(targets);
+        return targets;
+    };
 
     const auto gate =
         Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(_document->collaborationService());
@@ -1269,7 +1274,9 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     assignWithAdmission([&] { link->setValue(_target); });
     ASSERT_EQ(link->getValue(), _target);
     EXPECT_EQ(link->getDocument(), _document);
+    EXPECT_EQ(linkedTargets(*link), std::vector<DocumentObject*> {_target});
     link->resetLink();
+    EXPECT_TRUE(linkedTargets(*link).empty());
 
     // Filename resolution follows the current path even before a save publishes it.
     const auto stagedPath = Base::FileInfo::pathToString(files.path() / "StagedTarget.FCStd");
@@ -1281,6 +1288,7 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     link->resetLink();
     link->setValue(std::string(stagedPath), std::string("Missing"), {});
     EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_TRUE(linkedTargets(*link).empty());
     EXPECT_STREQ(link->getObjectName(), "Missing");
     EXPECT_EQ(link->getDocument(), _document);
     link->resetLink();
@@ -1305,6 +1313,7 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     auto* restoredLink = dynamic_cast<PropertyXLink*>(restoredOwner->getPropertyByName("TargetReference"));
     ASSERT_NE(restoredLink, nullptr);
     EXPECT_EQ(restoredLink->getValue(), _target);
+    EXPECT_EQ(linkedTargets(*restoredLink), std::vector<DocumentObject*> {_target});
 }
 
 TEST_F(DocumentCollaborationServiceTest, lifecyclePinFailureDoesNotStrandGateOrClose)

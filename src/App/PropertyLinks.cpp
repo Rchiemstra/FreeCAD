@@ -51,6 +51,7 @@
 #include "DocumentObject.h"
 #include "DocumentObjectPy.h"
 #include "DocumentObserver.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "ObjectIdentifier.h"
 #include "ElementNamingUtils.h"
 #include "GeoFeature.h"
@@ -63,6 +64,66 @@ using namespace App;
 using namespace Base;
 using namespace std;
 namespace sp = std::placeholders;
+
+namespace
+{
+struct XLinkAttachment
+{
+    std::weak_ptr<Internal::RecomputeBacklinkTarget> target;
+    std::uint64_t incarnation;
+};
+
+// Protected by the backlink mutex. The key is the link whose setter captured
+// this exact attachment. Keep the metadata separate from the public property
+// layout and never dereference a target to test whether it is still attached.
+using XLinkAttachments = std::map<const PropertyLink*, XLinkAttachment>;
+XLinkAttachments xlinkAttachments;
+
+XLinkAttachments::node_type prepareXLinkAttachment(
+    const PropertyXLink& link, const std::shared_ptr<Internal::RecomputeBacklinkTarget>& target)
+{
+    if (!target) {
+        return {};
+    }
+    XLinkAttachment attachment;
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        attachment = {target, target->attachmentId};
+    }
+    // Allocate before changing the link or either side of its adjacency.
+    XLinkAttachments prepared;
+    auto entry = prepared.emplace(&link, std::move(attachment)).first;
+    return prepared.extract(entry);
+}
+
+void publishXLinkAttachment(const PropertyLink& link, XLinkAttachments::node_type attachment)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (attachment.empty()) {
+        xlinkAttachments.erase(&link);
+        return;
+    }
+    auto inserted = xlinkAttachments.insert(std::move(attachment));
+    if (!inserted.inserted) {
+        inserted.position->second = std::move(inserted.node.mapped());
+    }
+}
+
+DocumentObject* attachedXLinkTarget(const PropertyXLink& link)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto entry = xlinkAttachments.find(&link);
+    if (entry == xlinkAttachments.end()) {
+        return nullptr;
+    }
+    const auto target = entry->second.target.lock();
+    if (!target || !target->attached || target->xlinkRetiring
+        || target->attachmentId != entry->second.incarnation) {
+        return nullptr;
+    }
+    return target->object;
+}
+}  // namespace
 
 namespace App
 {
@@ -1169,6 +1230,9 @@ void PropertyLink::resetLinkNoNotify()
                 _pcLink->_removeBackLinkProp(getName(), parent);
             }
         }
+    }
+    if (dynamic_cast<PropertyXLink*>(this)) {
+        publishXLinkAttachment(*this, {});
     }
     _pcLink = nullptr;
 }
@@ -4476,6 +4540,7 @@ PropertyXLink::~PropertyXLink()
     try {
         unlink();
     } catch (std::bad_weak_ptr &) {
+        publishXLinkAttachment(*this, {});
         FC_WARN("Bad pointer exception caught when destroying PropertyXLink\n");
     }
 }
@@ -4579,6 +4644,7 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
         throw Base::RuntimeError("invalid container");
     }
 
+    auto attachment = prepareXLinkAttachment(*this, lValue->_recomputeBacklinkTarget);
     bool touched = owner->isTouched();
     setFlag(LinkDetached, false);
     setFlag(LinkRestoring);
@@ -4590,6 +4656,7 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
     }
 
     _pcLink = lValue;
+    publishXLinkAttachment(*this, std::move(attachment));
     updateElementReference(nullptr);
     hasSetValue();
     setFlag(LinkRestoring, false);
@@ -4647,6 +4714,8 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
         }
     }
 
+    auto attachment = prepareXLinkAttachment(
+        *this, lValue ? lValue->_recomputeBacklinkTarget : nullptr);
     aboutToSetValue();
 
     DocInfoPtr info;
@@ -4702,6 +4771,7 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
         filePath.clear();
     }
     _pcLink = lValue;
+    publishXLinkAttachment(*this, std::move(attachment));
     if (docInfo && docInfo->pcDoc) {
         stamp = docInfo->pcDoc->LastModifiedDate.getValue();
     }
@@ -4761,6 +4831,7 @@ void PropertyXLink::setValue(std::string&& filename,
     }
 
     _pcLink = nullptr;
+    publishXLinkAttachment(*this, {});
     if (docInfo != binding.info) {
         unlink();
         docInfo = std::move(binding.info);
@@ -5511,12 +5582,11 @@ void PropertyXLink::getLinks(std::vector<App::DocumentObject*>& objs,
                              std::vector<std::string>* subs,
                              bool newStyle) const
 {
-    if ((all || _pcScope != LinkScope::Hidden) && _pcLink && _pcLink->isAttachedToDocument()) {
-        // we use to run this method everytime the program needed to access the sub-elements in
-        // a property link, but it caused multiple issues (#23441 and #23402) so it has been
-        // commented out.
-        // updateElementReferences(_pcLink, false);
-        objs.push_back(_pcLink);
+    if (!all && _pcScope == LinkScope::Hidden) {
+        return;
+    }
+    if (auto* target = attachedXLinkTarget(*this)) {
+        objs.push_back(target);
         if (subs && _SubList.size() == _ShadowSubList.size()) {
             *subs = getSubValues(newStyle);
         }
