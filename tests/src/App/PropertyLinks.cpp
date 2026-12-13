@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <QTemporaryDir>
 
 #include <atomic>
 #include <chrono>
@@ -1509,3 +1510,63 @@ class _LinkLockOrderObserver:
 }
 
 }  // namespace
+
+TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinkCopyPasteReplacementAndDetach)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument foreign("xlink_source");
+    auto* source = foreign.document;
+    ASSERT_NE(source, nullptr);
+
+    source->FileName.setValue(directory.filePath(QStringLiteral("source.FCStd")).toStdString());
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    auto* first = source->addObject<App::FeatureTest>("First");
+    auto* second = source->addObject<App::FeatureTest>("Second");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "External"));
+    auto* pasted = dynamic_cast<App::PropertyXLink*>(
+        _ownerB->addDynamicProperty("App::PropertyXLink", "ExternalCopy"));
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(pasted, nullptr);
+
+    link->setValue(first, std::vector<std::string>{"Face1"});
+    EXPECT_EQ(link->getValue(), first);
+    std::vector<App::DocumentObject*> links;
+    link->getLinks(links);
+    ASSERT_EQ(links.size(), 1U);
+    EXPECT_EQ(links.front(), first);
+
+    std::unique_ptr<App::Property> copy(link->Copy());
+    pasted->Paste(*copy);
+    EXPECT_EQ(pasted->getValue(), first);
+    EXPECT_STREQ(pasted->getSubName(), "Face1");
+    links.clear();
+    pasted->getLinks(links);
+    ASSERT_EQ(links.size(), 1U);
+    EXPECT_EQ(links.front(), first);
+
+    link->setValue(second);
+    EXPECT_EQ(link->getValue(), second);
+    links.clear();
+    link->getLinks(links);
+    ASSERT_EQ(links.size(), 1U);
+    EXPECT_EQ(links.front(), second);
+    EXPECT_EQ(pasted->getValue(), first);
+
+    link->setValue(nullptr);
+    links.clear();
+    link->getLinks(links);
+    EXPECT_TRUE(links.empty());
+    EXPECT_EQ(pasted->getValue(), first);
+
+    ASSERT_TRUE(app.closeDocument(foreign.name.c_str()));
+    foreign.document = nullptr;
+    links.clear();
+    pasted->getLinks(links);
+    EXPECT_TRUE(links.empty());
+    EXPECT_EQ(pasted->getValue(), nullptr);
+}
