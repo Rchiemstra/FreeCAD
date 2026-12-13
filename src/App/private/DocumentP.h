@@ -295,6 +295,9 @@ struct DocumentP
     mutable std::mutex transactionHistoryMutex;
     std::thread::id collaborationOwnerThread {std::this_thread::get_id()};
     std::array<char, 1024> collaborationCommitPoisonDiagnostic {};
+    // Guards the path property stores and effective path selection for snapshots.
+    mutable std::mutex fileNameMutex;
+    bool fileNameUsesTransientDir {false};
     std::bitset<32> StatusBits;
     unsigned int UndoMemSize {0};
     unsigned int UndoMaxStackSize {20};

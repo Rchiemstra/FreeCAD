@@ -3906,12 +3906,12 @@ public:
             }
         }
 
-        const char* docPath = pDoc->getFileName();
-        if (!docPath || *docPath == 0) {
+        const auto docPath = pDoc->getFileNameSnapshot();
+        if (docPath.empty()) {
             throw Base::RuntimeError("Owner document not saved");
         }
 
-        QFileInfo docFileInfo{QString::fromUtf8(docPath)};
+        QFileInfo docFileInfo {QString::fromUtf8(docPath.c_str())};
         QDir docDir(docFileInfo.canonicalPath());
         if (!absolute) {
             path = QDir::cleanPath(docDir.absoluteFilePath(path));
@@ -3956,7 +3956,7 @@ public:
                            l->testFlag(PropertyLinkBase::LinkAllowPartial))
                         == 0) {
                     for (App::Document* doc : App::GetApplication().getDocuments()) {
-                        if (getFullPath(doc->getFileName()) == fullpath) {
+                        if (getFullPath(doc->getFileNameSnapshot().c_str()) == fullpath) {
                             info->attach(doc);
                             break;
                         }
@@ -4053,7 +4053,7 @@ public:
         }
         else {
             for (App::Document* doc : App::GetApplication().getDocuments()) {
-                if (getFullPath(doc->getFileName()) == fullpath) {
+                if (getFullPath(doc->getFileNameSnapshot().c_str()) == fullpath) {
                     if (doc->testStatus(App::Document::PartialDoc) && !doc->getObject(objName)) {
                         break;
                     }
@@ -4075,7 +4075,7 @@ public:
             assert(!pcDoc);
             pcDoc = doc;
         }
-        FC_LOG("attaching " << doc->getName() << ", " << doc->getFileName());
+        FC_LOG("attaching " << doc->getName() << ", " << doc->getFileNameSnapshot());
         std::map<App::PropertyLinkBase*, std::vector<App::PropertyXLink*>> parentLinks;
         for (auto link : snapshotLinks()) {
             if (link->_pcLink) {
@@ -4168,7 +4168,7 @@ public:
             return;
         }
         QString fullpath(getFullPath());
-        if (!fullpath.isEmpty() && getFullPath(doc.getFileName()) == fullpath) {
+        if (!fullpath.isEmpty() && getFullPath(doc.getFileNameSnapshot().c_str()) == fullpath) {
             attach(const_cast<App::Document*>(&doc));
         }
     }
@@ -4199,8 +4199,8 @@ public:
         }
         QFileInfo info(savedPath);
         QString path(info.absoluteFilePath());
-        const char* filename = doc.getFileName();
-        QString docPath(getFullPath(filename));
+        const auto filename = doc.getFileNameSnapshot();
+        const auto docPath = getFullPath(filename.c_str());
 
         if (path.isEmpty() || path != docPath) {
             FC_LOG("document '" << doc.getName() << "' path changed");
@@ -4226,7 +4226,7 @@ public:
             for (auto link : tmp) {
                 auto owner = static_cast<DocumentObject*>(link->getContainer());
                 // adjust file path for each PropertyXLink
-                DocInfo::get(filename, owner->getDocument(), link, link->objectName.c_str());
+                DocInfo::get(filename.c_str(), owner->getDocument(), link, link->objectName.c_str());
             }
         }
 
@@ -4533,12 +4533,12 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
         name = lValue->getNameInDocument();
         if (lValue->getDocument() != owner->getDocument()) {
             if (!docInfo || lValue->getDocument() != docInfo->pcDoc) {
-                const char* filename = lValue->getDocument()->getFileName();
-                if (!filename || *filename == 0) {
+                const auto filename = lValue->getDocument()->getFileNameSnapshot();
+                if (filename.empty()) {
                     throw Base::RuntimeError("Linked document not saved");
                 }
                 FC_LOG("xlink set to new document " << lValue->getDocument()->getName());
-                info = DocInfo::get(filename, owner->getDocument(), this, name);
+                info = DocInfo::get(filename.c_str(), owner->getDocument(), this, name);
                 assert(info && info->pcDoc == lValue->getDocument());
             }
             else {
@@ -4815,8 +4815,8 @@ void PropertyXLink::Save(Base::Writer& writer) const
             }
             else {
                 auto pDoc = owner->getDocument();
-                const char* docPath = pDoc->getFileName();
-                if (!Base::Tools::isNullOrEmpty(docPath)) {
+                const auto docPath = pDoc->getFileNameSnapshot();
+                if (!docPath.empty()) {
                     if (!filePath.empty()) {
                         _path = DocInfo::getDocPath(filePath.c_str(), pDoc, false);
                     }
@@ -5545,7 +5545,7 @@ void validateXLinkSubListEndpoint(PropertyXLinkSubList& property, DocumentObject
         throw Base::ValueError("self linking");
     }
     if (value->getDocument() != owner->getDocument()
-        && Base::Tools::isNullOrEmpty(value->getDocument()->getFileName())) {
+        && value->getDocument()->getFileNameSnapshot().empty()) {
         throw Base::RuntimeError("Linked document not saved");
     }
 }

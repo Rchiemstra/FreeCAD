@@ -2972,7 +2972,14 @@ void Document::setStatus(const Status pos, const bool on) // NOLINT
         return;
     }
     enforceAtomicPresentationMutationTarget(*this);
-    d->StatusBits.set(static_cast<size_t>(pos), on);
+    if (pos == TempDoc) {
+        std::lock_guard lock(d->fileNameMutex);
+        d->StatusBits.set(static_cast<size_t>(pos), on);
+        d->fileNameUsesTransientDir = on;
+    }
+    else {
+        d->StatusBits.set(static_cast<size_t>(pos), on);
+    }
 }
 
 // bool _has_cycle_dfs(const DependencyList & g, vertex_t u, default_color_type * color)
@@ -7450,6 +7457,17 @@ const char* Document::getProgramVersion() const
 const char* Document::getFileName() const
 {
     return testStatus(TempDoc) ? TransientDir.getValue() : FileName.getValue();
+}
+
+std::string Document::getFileNameSnapshot() const
+{
+    std::lock_guard lock(d->fileNameMutex);
+    return (d->fileNameUsesTransientDir ? TransientDir : FileName).getStrValue();
+}
+
+std::mutex& Document::fileNameStorageMutex() noexcept
+{
+    return d->fileNameMutex;
 }
 
 bool Document::parkTransactionForNestedCommit()

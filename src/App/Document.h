@@ -810,6 +810,9 @@ public:
      * content of property 'TransientDir'.
      */
     const char* getFileName() const;
+
+    /// Copy the effective filename while its storage is protected. The caller must retain the document.
+    [[nodiscard]] std::string getFileNameSnapshot() const;
     /// @}
 
     void Save(Base::Writer& writer) const override;
@@ -1745,6 +1748,7 @@ public:
     friend class DocumentObject;
     friend class DynamicProperty;
     friend class Property;
+    friend class PropertyString;
     friend class Transaction;
     friend class TransactionDocumentObject;
     friend class MergeDocuments;
@@ -2229,6 +2233,8 @@ private:
     std::map<int, Transaction*> mUndoMap;
     std::list<Transaction*> mRedoTransactions;
     std::map<int, Transaction*> mRedoMap;
+
+    std::mutex& fileNameStorageMutex() noexcept;
 
     struct DocumentP* d;
 
