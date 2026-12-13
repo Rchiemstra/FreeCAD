@@ -1657,6 +1657,44 @@ TEST_F(PropertyLinksReferenceRegistryTest, CompoundSetterRetainsRootAdmissionAcr
     EXPECT_EQ(outer->getSubValues(target), std::vector<std::string> {"Face1"});
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, CompoundLinkEditUndoRedoPreservesOtherBacklinks)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CompoundReplayOwner");
+    auto* survivor = _doc->addObject<App::FeatureTest>("CompoundReplaySurvivor");
+    auto* target = _doc->addObject<App::FeatureTest>("CompoundReplayTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(survivor, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* links = dynamic_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "CompoundReplay"));
+    auto* kept = dynamic_cast<App::PropertyLink*>(
+        survivor->addDynamicProperty("App::PropertyLink", "KeptReplay"));
+    ASSERT_NE(links, nullptr);
+    ASSERT_NE(kept, nullptr);
+    kept->setValue(target);
+    links->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {
+        {target, {"Face1", "Face2"}}});
+    const auto initialInList = target->getInList();
+    const auto initialProperties = target->getInListProp();
+    ASSERT_EQ(initialInList.size(), 2);
+    ASSERT_EQ(initialProperties.size(), 2);
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Clear compound link"), 0);
+    links->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {});
+    _doc->commitTransaction();
+    EXPECT_EQ(target->getInList(), (std::vector<App::DocumentObject*> {survivor}));
+    ASSERT_TRUE(_doc->undo());
+    EXPECT_EQ(links->getValues(), (std::vector<App::DocumentObject*> {target}));
+    EXPECT_EQ(links->getSubValues(target), (std::vector<std::string> {"Face1", "Face2"}));
+    EXPECT_EQ(target->getInList(), initialInList);
+    EXPECT_EQ(target->getInListProp(), initialProperties);
+    ASSERT_TRUE(_doc->redo());
+    EXPECT_TRUE(links->getValues().empty());
+    EXPECT_EQ(target->getInList(), (std::vector<App::DocumentObject*> {survivor}));
+    ASSERT_EQ(target->getInListProp().size(), 1);
+    EXPECT_EQ(target->getInListProp().front(), initialProperties.front());
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterExcludesOwnerDocumentClose)
 {
     auto* owner = _doc->addObject<App::FeatureTest>("CloseOwner");
