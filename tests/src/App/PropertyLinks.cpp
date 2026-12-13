@@ -1741,3 +1741,45 @@ TEST_F(PropertyLinksReferenceRegistryTest, MultipleUnavailableExternalLinksReatt
     EXPECT_STREQ(first->getSubName(), "Face1");
     EXPECT_STREQ(second->getSubName(), "Face2");
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, LocalXLinkReplacementAndHiddenEnumeration)
+{
+    auto* first = _doc->addObject<App::FeatureTest>("LocalFirst");
+    auto* second = _doc->addObject<App::FeatureTest>("LocalSecond");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "LocalLink"));
+    ASSERT_NE(link, nullptr);
+
+    link->setValue(first, "Face1");
+    link->setValue(first, "Face1");
+    EXPECT_EQ(link->getValue(), first);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    link->setValue(second, "Face2");
+    EXPECT_EQ(link->getValue(), second);
+    EXPECT_STREQ(link->getSubName(), "Face2");
+
+    ForeignDocument unsaved("xlink_unsaved");
+    auto* foreign = unsaved.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(foreign, nullptr);
+    EXPECT_THROW(link->setValue(foreign), Base::RuntimeError);
+    EXPECT_EQ(link->getValue(), second);
+    EXPECT_STREQ(link->getSubName(), "Face2");
+
+    link->setValue(nullptr);
+    EXPECT_EQ(link->getValue(), nullptr);
+    link->setValue(first);
+    EXPECT_EQ(link->getValue(), first);
+
+    auto* hidden = dynamic_cast<App::PropertyXLink*>(
+        _ownerB->addDynamicProperty("App::PropertyXLink", "HiddenLink"));
+    ASSERT_NE(hidden, nullptr);
+    hidden->setScope(App::LinkScope::Hidden);
+    hidden->setValue(second);
+    std::vector<App::DocumentObject*> links;
+    hidden->getLinks(links);
+    EXPECT_TRUE(links.empty());
+    hidden->getLinks(links, true);
+    EXPECT_EQ(links, std::vector<App::DocumentObject*> {second});
+}
