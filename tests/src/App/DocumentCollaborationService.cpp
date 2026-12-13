@@ -6286,6 +6286,8 @@ TEST_F(DeferredExternalRecomputeTest, sortedDependenciesFollowAnExternalLinkBack
         EXPECT_EQ(Document::getDependencyList({consumer}, sorted), full);
         EXPECT_EQ(Document::getDependencyList({consumer}, sorted | Document::DepNoXLinked),
                   localOnly);
+        EXPECT_TRUE(std::ranges::is_permutation(Document::getDependencyList({consumer}, 0), full));
+        EXPECT_EQ(Document::getDependencyList({consumer}, Document::DepNoXLinked), localOnly);
     }
 }
 
@@ -6320,6 +6322,39 @@ TEST_F(DeferredExternalRecomputeTest, asyncRecomputeWithForeignInputAndLocalPrer
             EXPECT_EQ(planned->state, DocumentRecomputeFeatureState::Committed) << name;
         }
         EXPECT_DOUBLE_EQ(consumer->Float.getValue(), 6.0);
+    }
+}
+
+TEST_F(DeferredExternalRecomputeTest, asyncRecomputeRetriesAfterForeignDocumentWork)
+{
+    auto* prerequisite = _source->addObject<FeatureTest>("ForeignPrerequisite");
+    ASSERT_NE(prerequisite, nullptr);
+    _sourceObject->Source1.setValue(prerequisite);
+    static_cast<void>(_source->recompute());
+
+    ScopedRecomputeMode mode;
+    for (bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        mode.set(fineGrained);
+        for (auto status : {Document::Recomputing, Document::Restoring, Document::Importing}) {
+            SCOPED_TRACE(status);
+            _source->executionLane()->dispatchToOwner([&] { _source->setStatus(status, true); });
+            const Base::ScopeGuard clearStatus([&] {
+                _source->executionLane()->dispatchToOwner(
+                    [&] { _source->setStatus(status, false); });
+            });
+            EXPECT_THROW(static_cast<void>(_driven->recomputeAsync({_drivenObject}, true)),
+                         Base::RuntimeError);
+            EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+        }
+
+        const auto handle = _driven->recomputeAsync({_drivenObject}, true);
+        const auto result = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
+        ASSERT_EQ(result.state, DocumentRecomputeState::Completed) << result.diagnostic;
+        ASSERT_EQ(result.features.size(), 1U);
+        EXPECT_EQ(result.features.front().featureId, "DrivenObj");
+        EXPECT_EQ(result.features.front().state, DocumentRecomputeFeatureState::Committed);
+        EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
     }
 }
 
