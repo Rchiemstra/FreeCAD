@@ -10235,6 +10235,7 @@ struct PreparedLabelReferenceUpdates::State
         bool suppressed {false};
         bool barrier {false};
         bool committed {false};
+        bool hasUpdates {false};
         std::optional<DocumentRevisionPublicationReservation> reservation;
         std::vector<DocumentRevisionObservation> published;
     };
@@ -10286,14 +10287,21 @@ PreparedLabelReferenceUpdates::~PreparedLabelReferenceUpdates()
 
 void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
 {
-    auto* context = activeLabelReferenceUpdates;
     auto* dependent = documentFromPropertyContainer(property.getContainer());
+    admitOwner(source, dependent, true);
+}
+
+void PreparedLabelReferenceUpdates::admitOwner(Document& source, const Document* owner,
+                                               bool hasUpdates)
+{
+    auto* context = activeLabelReferenceUpdates;
+    auto* dependent = const_cast<Document*>(owner);
     if (!context || &context->state->source != &source || !dependent) {
         return;
     }
     auto& state = *context->state;
     if (dependent == &source) {
-        state.localUpdates = true;
+        state.localUpdates |= hasUpdates;
         return;
     }
     auto found = std::find_if(state.participants.begin(), state.participants.end(),
@@ -10301,8 +10309,16 @@ void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
     if (found == state.participants.end()) {
         auto entry = std::make_unique<State::Participant>(*dependent);
         if (!entry->pin || !entry->lock.owns_lock()
-            || dependent->collaborationIdentity().state != DocumentLifecycleState::Live
-            || dependent->collaborationCommitPoisoned()
+            || dependent->collaborationIdentity().state != DocumentLifecycleState::Live) {
+            throw Base::RuntimeError("cannot update label references: dependent document '"
+                                     + std::string(dependent->getName())
+                                     + "' has active work; retry after it ends");
+        }
+        state.participants.push_back(std::move(entry));
+        found = std::prev(state.participants.end());
+    }
+    if (hasUpdates && !(*found)->hasUpdates) {
+        if (dependent->collaborationCommitPoisoned()
             || dependent->collaborationStableReadBlocked()
             || dependent->collaborationLifecycleMutationBlocked()
             || dependent->recomputeCoordinator().hasPendingWork()
@@ -10311,7 +10327,7 @@ void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
                                      + std::string(dependent->getName())
                                      + "' has active work; retry after it ends");
         }
-        state.participants.push_back(std::move(entry));
+        (*found)->hasUpdates = true;
     }
 }
 
@@ -10458,6 +10474,10 @@ void PreparedLabelReferenceUpdates::activate(Document& source)
         return;
     }
     auto& state = *context->state;
+    // Candidate callbacks may produce no rewrite. Keep their locks until the
+    // complete rewrite set has been admitted, but do not publish or create
+    // transactions for those documents.
+    std::erase_if(state.participants, [](const auto& entry) { return !entry->hasUpdates; });
     for (auto& entry : state.participants) {
         auto& participant = *entry;
         auto* dependent = &participant.document;

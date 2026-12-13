@@ -28,6 +28,8 @@ public:
     bool rollback() noexcept;
     void finish(bool committed) noexcept;
     static void admit(Document& source, Property& property);
+    // The caller must hold a lifecycle pin for owner before passing its identity.
+    static void admitOwner(Document& source, const Document* owner, bool hasUpdates = false);
     static void activate(Document& source);
     static void preserveRedo(Document& document);
     static void noteMutation(Document& document);

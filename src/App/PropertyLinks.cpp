@@ -51,6 +51,7 @@
 #include "DocumentObject.h"
 #include "DocumentObjectPy.h"
 #include "DocumentObserver.h"
+#include "private/PreparedLabelReferenceUpdates.h"
 #include "ObjectIdentifier.h"
 #include "ElementNamingUtils.h"
 #include "GeoFeature.h"
@@ -482,6 +483,7 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
     {
         PropertyLinkBase* prop;
         LabelReferenceRegistration registration;
+        std::shared_ptr<CallbackGate> callbackGate;
     };
     std::vector<Candidate> candidates;
     {
@@ -497,39 +499,63 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
             if (!registration.mayLinkExternally && registration.ownerDoc != sourceDoc) {
                 continue;
             }
-            candidates.push_back({prop, registration});
+            candidates.push_back({prop, registration, callbackGateLocked(prop)});
         }
     }
     std::string ref("$");
     ref += obj->Label.getValue();
     ref += '.';
     for (const auto& candidate : candidates) {
+        // A withdrawn or replaced candidate cannot require admission. Check
+        // only registry metadata here; the property is still opaque.
+        const auto isCurrentCandidate = [&]() {
+            auto live = _LabelMap.find(label);
+            if (live == _LabelMap.end()) {
+                return false;
+            }
+            auto entry = live->second.find(candidate.prop);
+            if (entry == live->second.end()) {
+                return false;
+            }
+            const auto& currentGate = entry->second.ownerGate;
+            const auto& capturedGate = candidate.registration.ownerGate;
+            return entry->second.ownerDoc == candidate.registration.ownerDoc
+                && !currentGate.owner_before(capturedGate)
+                && !capturedGate.owner_before(currentGate)
+                && findCallbackGateLocked(candidate.prop) == candidate.callbackGate
+                && (entry->second.mayLinkExternally || entry->second.ownerDoc == sourceDoc);
+        };
+        {
+            std::lock_guard lock(linkReferenceMutex);
+            if (!isCurrentCandidate()) {
+                continue;
+            }
+        }
         bool skip = false;
         auto ownerPin = pinLifetimeGate(candidate.registration.ownerGate, skip);
         if (skip) {
             continue;
+        }
+        // The captured gate pins the opaque owner identity before it is used.
+        // Prepared edits retain its document admission through publication.
+        if (candidate.registration.ownerDoc && ownerPin) {
+            Internal::PreparedLabelReferenceUpdates::admitOwner(
+                *const_cast<Document*>(sourceDoc), candidate.registration.ownerDoc);
         }
         std::unique_ptr<ActiveCallback> active;
         {
             // Re-check under the registry mutex, register the callback thread,
             // then release the mutex before the property callback.
             std::lock_guard lock(linkReferenceMutex);
-            auto live = _LabelMap.find(label);
-            if (live == _LabelMap.end()) {
-                continue;
-            }
-            auto entry = live->second.find(candidate.prop);
-            if (entry == live->second.end()) {
-                continue;
-            }
-            if (!entry->second.mayLinkExternally
-                && entry->second.ownerDoc != sourceDoc) {
+            // Revalidate after admission: an address can be withdrawn and
+            // reused between the metadata check and acquiring the owner lock.
+            if (!isCurrentCandidate()) {
                 continue;
             }
             if (!candidate.prop->getContainer()) {
                 continue;
             }
-            active = std::make_unique<ActiveCallback>(callbackGateLocked(candidate.prop));
+            active = std::make_unique<ActiveCallback>(candidate.callbackGate);
         }
         std::unique_ptr<Property> copy(
             candidate.prop->CopyOnLabelChange(obj, ref, newLabel)
