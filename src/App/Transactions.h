@@ -383,6 +383,7 @@ protected:
     std::string _NameInDocument;
 
 private:
+    void withdrawExpressionSnapshots();
     void applyChnImpl(Document& Doc, TransactionalObject* obj, bool propagateErrors);
 };
 

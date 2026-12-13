@@ -59,6 +59,13 @@ Transaction::Transaction(int id)
 Transaction::~Transaction()
 {
     auto& index = _Objects.get<0>();
+    // Expression copies may retain their original owner. Withdraw every owned
+    // copy before disposing any transaction object or detached owner, including
+    // owners belonging to other records. Keep destruction in its usual order:
+    // ordinary link copies can depend on that ordering.
+    for (const auto& entry : index) {
+        entry.second->withdrawExpressionSnapshots();
+    }
     for (const auto& It : index) {
         if (It.second->status == TransactionObject::New) {
             // If an object has been removed from the document the transaction
@@ -591,6 +598,15 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::TransactionObject, Base::Persistence)
 TransactionObject::TransactionObject() = default;
 
 TransactionObject::~TransactionObject() = default;
+
+void TransactionObject::withdrawExpressionSnapshots()
+{
+    for (const auto& [id, data] : _PropChangeMap) {
+        if (data.snapshot) {
+            PropertyExpressionContainer::withdrawTransactionSnapshot(data.snapshot.get());
+        }
+    }
+}
 
 void TransactionObject::PropData::SnapshotDeleter::operator()(Property* property) const
 {
