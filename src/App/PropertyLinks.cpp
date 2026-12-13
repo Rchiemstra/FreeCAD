@@ -3876,6 +3876,7 @@ public:
     DocInfoMap::iterator myPos;
     std::string myPath;
     App::Document* pcDoc {nullptr};
+    std::weak_ptr<Internal::CollaborationServiceLifetimeGate> documentGate;
     std::set<PropertyXLink*> links;
 
     static std::string getDocPath(const char* filename,
@@ -3926,11 +3927,39 @@ public:
         return std::string(path.toUtf8().constData());
     }
 
+    struct Binding
+    {
+        DocInfoPtr info;
+        std::string relativePath;
+
+        void registerLink(PropertyXLink& link)
+        {
+            auto* owner = freecad_cast<DocumentObject*>(link.getContainer());
+            auto* ownerDocument = owner ? owner->getDocument() : nullptr;
+            std::lock_guard lock(xlinkRegistryMutex);
+            if (!info->pcDoc || info->pcDoc != ownerDocument) {
+                info->links.insert(&link);
+            }
+            link.filePath = std::move(relativePath);
+        }
+    };
+
     static DocInfoPtr get(const char* filename,
                           App::Document* pDoc,
                           PropertyXLink* l,
                           const char* objName,
                           App::Document* knownDocument = nullptr)
+    {
+        auto binding = resolve(filename, pDoc, l, objName, knownDocument);
+        binding.registerLink(*l);
+        return std::move(binding.info);
+    }
+
+    static Binding resolve(const char* filename,
+                           App::Document* pDoc,
+                           PropertyXLink* l,
+                           const char* objName,
+                           App::Document* knownDocument = nullptr)
     {
         QString path;
         auto relativePath = getDocPath(filename, pDoc, true, &path);
@@ -3975,21 +4004,34 @@ public:
             }
         }
 
-        l->filePath = std::move(relativePath);
-        if (const auto* document = info->attachedDocument()) {
-            // make sure to attach only external object
-            auto owner = freecad_cast<DocumentObject*>(l->getContainer());
-            if (owner && owner->getDocument() == document) {
-                return info;
-            }
-        }
-
-        std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        info->links.insert(l);
-        return info;
+        return {std::move(info), std::move(relativePath)};
     }
 
     using LifecyclePin = DocumentCollaborationService::LifecyclePin;
+
+    std::unique_ptr<LifecyclePin> pinAttachedDocument() const
+    {
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+        {
+            std::lock_guard lock(xlinkRegistryMutex);
+            if (!pcDoc) {
+                return {};
+            }
+            gate = documentGate.lock();
+        }
+
+        auto access = std::make_unique<LifecyclePin>(gate);
+        if (!access->document()) {
+            throw Base::RuntimeError("Linked document is closing");
+        }
+        {
+            std::lock_guard lock(xlinkRegistryMutex);
+            if (documentGate.lock() != gate || pcDoc != access->document()) {
+                throw Base::RuntimeError("Linked document changed during lookup");
+            }
+        }
+        return access;
+    }
 
     static std::unique_ptr<LifecyclePin> findOpenDocument(const QString& path)
     {
@@ -4058,6 +4100,7 @@ public:
             myPos = _DocInfoMap.end();
             path.swap(myPath);
             pcDoc = nullptr;
+            documentGate.reset();
         }
         FC_LOG("deinit " << path);
         connFinishRestoreDocument.disconnect();
@@ -4113,6 +4156,7 @@ public:
 
     void attach(Document* doc, bool requireExactDocument = false)
     {
+        const auto gate = propertyLinkLifetimeGate(doc->collaborationService());
         {
             std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
             if (pcDoc) {
@@ -4122,6 +4166,7 @@ public:
                 return;
             }
             pcDoc = doc;
+            documentGate = gate;
         }
         FC_LOG("attaching " << doc->getName() << ", " << doc->getFileNameSnapshot());
         std::map<App::PropertyLinkBase*, std::vector<App::PropertyXLink*>> parentLinks;
@@ -4338,7 +4383,10 @@ public:
             }
         }
         std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        pcDoc = nullptr;
+        if (pcDoc == &doc) {
+            pcDoc = nullptr;
+            documentGate.reset();
+        }
     }
 
     bool hasXLink(const App::Document* doc) const
@@ -4556,7 +4604,17 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
                              std::vector<std::string>&& subs,
                              std::vector<ShadowSub>&& shadows)
 {
-    if (_pcLink == lValue && _SubList == subs) {
+    setResolvedValue(lValue, std::move(subs), std::move(shadows), {}, {});
+}
+
+void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
+                                     std::vector<std::string>&& subs,
+                                     std::vector<ShadowSub>&& shadows,
+                                     DocInfoPtr resolvedDocument,
+                                     std::string resolvedPath)
+{
+    if (_pcLink == lValue && _SubList == subs
+        && (!resolvedDocument || (docInfo == resolvedDocument && filePath == resolvedPath))) {
         return;
     }
 
@@ -4592,7 +4650,15 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
             if (!targetAccess) {
                 throw Base::RuntimeError("Linked document is closing");
             }
-            if (!docInfo || targetDocument != docInfo->attachedDocument()) {
+            if (resolvedDocument) {
+                if (resolvedDocument->attachedDocument() != targetDocument) {
+                    throw Base::RuntimeError("Linked document changed during assignment");
+                }
+                DocInfo::Binding binding {std::move(resolvedDocument), std::move(resolvedPath)};
+                binding.registerLink(*this);
+                info = std::move(binding.info);
+            }
+            else if (!docInfo || targetDocument != docInfo->attachedDocument()) {
                 const auto filename = targetDocument->getFileNameSnapshot();
                 if (filename.empty()) {
                     throw Base::RuntimeError("Linked document not saved");
@@ -4651,12 +4717,14 @@ void PropertyXLink::setValue(std::string&& filename,
     }
 
     DocumentObject* pObject = nullptr;
-    DocInfoPtr info;
+    DocInfo::Binding binding;
+    std::unique_ptr<DocInfo::LifecyclePin> targetAccess;
     if (!filename.empty()) {
         owner->getDocument()->signalLinkXsetValue(filename);
-        info = DocInfo::get(filename.c_str(), owner->getDocument(), this, name.c_str());
-        if (info->pcDoc) {
-            pObject = info->pcDoc->getObject(name.c_str());
+        binding = DocInfo::resolve(filename.c_str(), owner->getDocument(), this, name.c_str());
+        targetAccess = binding.info->pinAttachedDocument();
+        if (targetAccess) {
+            pObject = targetAccess->document()->getObject(name.c_str());
         }
     }
     else {
@@ -4664,11 +4732,18 @@ void PropertyXLink::setValue(std::string&& filename,
     }
 
     if (pObject) {
-        setValue(pObject, std::move(subs), std::move(shadows));
+        setResolvedValue(pObject,
+                         std::move(subs),
+                         std::move(shadows),
+                         std::move(binding.info),
+                         std::move(binding.relativePath));
         return;
     }
     setFlag(LinkDetached, false);
     aboutToSetValue();
+    if (binding.info) {
+        binding.registerLink(*this);
+    }
 
     if (_pcLink && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
         _pcLink->_removeBackLink(owner);
@@ -4676,18 +4751,19 @@ void PropertyXLink::setValue(std::string&& filename,
     }
 
     _pcLink = nullptr;
-    if (docInfo != info) {
+    if (docInfo != binding.info) {
         unlink();
-        docInfo = info;
+        docInfo = std::move(binding.info);
     }
     if (!docInfo) {
         filePath.clear();
     }
-    if (docInfo && docInfo->pcDoc) {
-        stamp = docInfo->pcDoc->LastModifiedDate.getValue();
+    if (targetAccess) {
+        stamp = targetAccess->document()->LastModifiedDate.getValue();
     }
     objectName = std::move(name);
     setSubValuesNoNotify(std::move(subs), std::move(shadows));
+    targetAccess.reset();
     hasSetValue();
 }
 

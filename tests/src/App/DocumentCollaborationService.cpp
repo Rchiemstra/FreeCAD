@@ -1234,8 +1234,28 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     const auto stagedPath = Base::FileInfo::pathToString(files.path() / "StagedTarget.FCStd");
     const std::unique_ptr<Property> savedPath(_document->FileName.Copy());
     _document->FileName.setValue(stagedPath);
-    link->setValue(std::string(stagedPath), std::string("Target"), {});
+    {
+        const auto gate =
+            Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(_document->collaborationService());
+        ASSERT_TRUE(gate);
+        bool observedAccess = false;
+        const fastsignals::scoped_connection observer =
+            ownerDocument->signalBeforeChangeObject.connect(
+                [&](const DocumentObject&, const Property& property) {
+                    if (&property == link) {
+                        std::lock_guard lock(gate->mutex);
+                        observedAccess = gate->accessOwners.contains(std::this_thread::get_id());
+                    }
+                });
+        link->setValue(std::string(stagedPath), std::string("Target"), {});
+        EXPECT_TRUE(observedAccess);
+    }
     EXPECT_EQ(link->getValue(), _target);
+    EXPECT_EQ(link->getDocument(), _document);
+    link->resetLink();
+    link->setValue(std::string(stagedPath), std::string("Missing"), {});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_STREQ(link->getObjectName(), "Missing");
     EXPECT_EQ(link->getDocument(), _document);
     link->resetLink();
     _document->FileName.Paste(*savedPath);
