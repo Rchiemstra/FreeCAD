@@ -103,6 +103,8 @@ protected:
                                        const App::DocumentObject& targetObj) = 0;
 
 private:
+    friend class Document;
+    void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     friend class TransactionObject;
     // Called while a transaction snapshot is still a fully formed object.
     static void withdrawTransactionSnapshot(Property* property);
@@ -330,8 +332,6 @@ protected:
     void hasSetValue() override;
 
 private:
-    friend class Document;
-    void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     using Edge = std::pair<int, int>;
 // Note: use std::map instead of unordered_map to keep the binding order stable
 #if defined(FC_OS_MACOSX) || defined(FC_OS_BSD) || defined(_LIBCPP_VERSION)

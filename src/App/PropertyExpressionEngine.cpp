@@ -60,11 +60,17 @@ class ExpressionContainerRegistry
 {
 public:
     using Token = std::shared_ptr<const char>;
+    struct AttachedOwner
+    {
+        Internal::RecomputeObjectAttachment attachment;
+        bool isEngine;
+    };
+
     struct Entry
     {
         PropertyExpressionContainer* first;
         Token second;
-        std::optional<Internal::RecomputeObjectAttachment> attachedOwner;
+        std::optional<AttachedOwner> attachedOwner;
     };
 
     void insert(PropertyExpressionContainer* container)
@@ -81,7 +87,7 @@ public:
     }
 
     void publishOwner(PropertyExpressionContainer* container,
-                      const Internal::RecomputeObjectAttachment& owner)
+                      const AttachedOwner& owner)
     {
         std::lock_guard lock(mutex);
         if (entries.contains(container)) {
@@ -114,7 +120,7 @@ public:
 private:
     std::mutex mutex;
     std::map<PropertyExpressionContainer*, Token> entries;
-    std::map<PropertyExpressionContainer*, Internal::RecomputeObjectAttachment> attachedOwners;
+    std::map<PropertyExpressionContainer*, AttachedOwner> attachedOwners;
 };
 
 ExpressionContainerRegistry& expressionContainers()
@@ -144,10 +150,38 @@ PropertyExpressionContainer::PropertyExpressionContainer()
                     continue;
                 }
                 auto* container = entry.first;
-                if (dynamic_cast<PropertyExpressionEngine*>(container)) {
-                    continue;
+                std::unique_ptr<Document::XLinkObjectRead> read;
+                std::unique_lock<std::recursive_mutex> ownerLock;
+                DocumentObject* owner = nullptr;
+                if (entry.attachedOwner) {
+                    const auto& [attachment, isEngine] = *entry.attachedOwner;
+                    if (isEngine || attachment.ownerDocument == &source) {
+                        continue;
+                    }
+                    read = Document::readObjectAttachment(attachment);
+                    if (!read) {
+                        continue;
+                    }
+                    owner = read->object();
+                    ownerLock = std::unique_lock(owner->getDocument()->collaborationCommitMutex(),
+                                                 std::try_to_lock);
+                    if (!ownerLock.owns_lock()) {
+                        throw Base::RuntimeError("Cannot rebuild expression dependencies while a document is editing");
+                    }
+                    bool embedded = false;
+                    owner->visitEmbeddedProperties([&](Property* property) {
+                        embedded |= property == container;
+                    });
+                    if (!embedded || !expressionContainers().contains(entry)) {
+                        continue;
+                    }
                 }
-                auto* owner = dynamic_cast<DocumentObject*>(container->getContainer());
+                else {
+                    if (dynamic_cast<PropertyExpressionEngine*>(container)) {
+                        continue;
+                    }
+                    owner = dynamic_cast<DocumentObject*>(container->getContainer());
+                }
                 if (!owner || !owner->isAttachedToDocument()
                     || owner->getDocument() == &source) {
                     continue;
@@ -459,10 +493,11 @@ struct PropertyExpressionEngine::Private
 TYPESYSTEM_SOURCE(App::PropertyExpressionEngine, App::PropertyExpressionContainer)
 
 
-void PropertyExpressionEngine::publishAttachedOwner(
+void PropertyExpressionContainer::publishAttachedOwner(
     const Internal::RecomputeObjectAttachment& owner)
 {
-    expressionContainers().publishOwner(this, owner);
+    expressionContainers().publishOwner(
+        this, {owner, dynamic_cast<PropertyExpressionEngine*>(this) != nullptr});
 }
 
 PropertyExpressionEngine::PropertyExpressionEngine()
@@ -479,13 +514,16 @@ PropertyExpressionEngine::PropertyExpressionEngine()
                     continue;
                 }
                 auto* container = entry.first;
-                const auto& attachment = entry.attachedOwner;
                 std::unique_ptr<Document::XLinkObjectRead> read;
                 std::unique_lock<std::recursive_mutex> ownerLock;
                 PropertyExpressionEngine* engine = nullptr;
                 DocumentObject* owner = nullptr;
-                if (attachment) {
-                    read = Document::readObjectAttachment(*attachment);
+                if (entry.attachedOwner) {
+                    const auto& [attachment, isEngine] = *entry.attachedOwner;
+                    if (!isEngine || attachment.ownerDocument == &source) {
+                        continue;
+                    }
+                    read = Document::readObjectAttachment(attachment);
                     if (!read) {
                         continue;
                     }

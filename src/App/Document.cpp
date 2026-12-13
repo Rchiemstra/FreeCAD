@@ -9441,7 +9441,14 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
         {
             const auto attachment = Internal::recomputeObjectAttachment(pcObject);
             if (attachment) {
-                pcObject->ExpressionEngine.publishAttachedOwner(*attachment);
+                pcObject->visitEmbeddedProperties([&](Property* property) {
+                    auto* expressions = dynamic_cast<PropertyExpressionContainer*>(property);
+                    // The engine-specific visitor currently admits only the built-in engine.
+                    if (expressions && (!dynamic_cast<PropertyExpressionEngine*>(expressions)
+                                        || expressions == &pcObject->ExpressionEngine)) {
+                        expressions->publishAttachedOwner(*attachment);
+                    }
+                });
             }
         }
         d->collaborationInitializationSuppression.insert(pcObject);

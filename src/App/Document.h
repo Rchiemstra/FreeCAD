@@ -2230,6 +2230,7 @@ private:
     friend class DocInfo;
     friend class PropertyXLink;
     friend class PropertyExpressionEngine;
+    friend class PropertyExpressionContainer;
 
     class RecomputeDependencyRead;
     [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
