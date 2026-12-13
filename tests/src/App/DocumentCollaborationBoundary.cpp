@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -5489,6 +5490,58 @@ TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusalPreservesBothDocumentLa
     EXPECT_TRUE(App::GetApplication().closeAllDocuments());
     EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
     EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllGuiAdmissionRefusesOtherThreadAccessAndRollsBack)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+
+    {
+        std::promise<bool> acquired;
+        std::promise<void> release;
+        auto releaseSignal = release.get_future();
+        std::thread owner([&] {
+            auto pin = App::propertyLinkPinLifetimeGate(gate);
+            acquired.set_value(static_cast<bool>(pin));
+            releaseSignal.wait();
+        });
+        const auto joinOwner = qScopeGuard([&] {
+            release.set_value();
+            owner.join();
+        });
+        ASSERT_TRUE(acquired.get_future().get());
+        {
+            tests::ScopedMainThreadHooks hooks(
+                [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+            EXPECT_FALSE(application.closeAllDocuments());
+        }
+        ASSERT_EQ(application.getDocument(firstName.c_str()), document());
+        ASSERT_EQ(application.getDocument(later.name.c_str()), later.document);
+        EXPECT_EQ(application.collaborationRegistry().identity(*document()), firstIdentity);
+        EXPECT_EQ(application.collaborationRegistry().identity(*later.document), laterIdentity);
+        for (auto* doc : {document(), later.document}) {
+            auto* lane = doc->executionLane();
+            ASSERT_NE(lane, nullptr);
+            auto future = lane->postToOwner([] { return 42; });
+            ASSERT_EQ(future.wait_for(tests::scaledTimeout(std::chrono::seconds(5))), std::future_status::ready);
+            EXPECT_EQ(future.get(), 42);
+        }
+    }
+    EXPECT_TRUE(application.closeAllDocuments());
+    EXPECT_EQ(application.getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllExcludedDocumentLeavesBatchReusable)
