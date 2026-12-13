@@ -4001,6 +4001,9 @@ public:
             auto* owner = freecad_cast<DocumentObject*>(link.getContainer());
             auto* ownerDocument = owner ? owner->getDocument() : nullptr;
             std::lock_guard lock(xlinkRegistryMutex);
+            if (info->myPos == _DocInfoMap.end()) {
+                throw Base::RuntimeError("Linked document registration is no longer available");
+            }
             if (!info->pcDoc || info->pcDoc != ownerDocument) {
                 info->links.insert(&link);
             }
@@ -4120,30 +4123,29 @@ public:
         return access;
     }
 
-    static QString getFullPath(const char* p)
+    static QString getFullPath(const QString& path)
     {
-        QString path = QString::fromUtf8(p);
-        if (path.isEmpty()) {
-            return path;
-        }
-
-        if (path.startsWith(QLatin1String("https://"))) {
+        if (path.isEmpty() || path.startsWith(QLatin1String("https://"))) {
             return path;
         }
         return QFileInfo(path).absoluteFilePath();
+    }
+
+    static QString getFullPath(const char* path)
+    {
+        return getFullPath(QString::fromUtf8(path));
     }
 
     QString getFullPath() const
     {
         QString path;
         {
-            std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-            path = myPos->first;
+            std::lock_guard guard(xlinkRegistryMutex);
+            if (myPos != _DocInfoMap.end()) {
+                path = myPos->first;
+            }
         }
-        if (path.startsWith(QLatin1String("https://"))) {
-            return path;
-        }
-        return QFileInfo(path).absoluteFilePath();
+        return getFullPath(path);
     }
 
     const char* filePath() const
@@ -4223,6 +4225,9 @@ public:
         const auto gate = propertyLinkLifetimeGate(doc->collaborationService());
         {
             std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
+            if (myPos == _DocInfoMap.end()) {
+                return;
+            }
             if (pcDoc) {
                 if (requireExactDocument && pcDoc != doc) {
                     throw Base::RuntimeError("Link path belongs to a different open document");
@@ -4310,7 +4315,7 @@ public:
 
     void slotFinishRestoreDocument(const App::Document& doc)
     {
-        if (pcDoc) {
+        if (attachedDocument()) {
             return;
         }
         QString fullpath(getFullPath());
@@ -4321,11 +4326,18 @@ public:
 
     void slotSaveDocument(const App::Document& doc)
     {
-        if (!pcDoc) {
-            slotFinishRestoreDocument(doc);
-            return;
+        QString savedPath;
+        bool needsAttachment;
+        {
+            std::lock_guard guard(xlinkRegistryMutex);
+            if (myPos == _DocInfoMap.end() || (pcDoc && pcDoc != &doc)) {
+                return;
+            }
+            needsAttachment = !pcDoc;
+            savedPath = myPos->first;
         }
-        if (&doc != pcDoc) {
+        if (needsAttachment) {
+            slotFinishRestoreDocument(doc);
             return;
         }
 
@@ -4338,13 +4350,7 @@ public:
             return;
         }
 
-        QString savedPath;
-        {
-            std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-            savedPath = myPos->first;
-        }
-        QFileInfo info(savedPath);
-        QString path(info.absoluteFilePath());
+        const auto path = QFileInfo(savedPath).absoluteFilePath();
         const auto filename = doc.getFileNameSnapshot();
         const auto docPath = getFullPath(filename.c_str());
 
@@ -4355,6 +4361,9 @@ public:
             bool inserted;
             {
                 std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
+                if (myPos == _DocInfoMap.end() || pcDoc != &doc || myPos->first != savedPath) {
+                    return;
+                }
                 auto ret = _DocInfoMap.insert(std::make_pair(docPath, me));
                 inserted = ret.second;
                 if (inserted) {

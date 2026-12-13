@@ -1760,6 +1760,15 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinksFollowSourceSaveAsAndReo
 
     link->setValue(nullptr);
     copy->setValue(nullptr);
+    EXPECT_FALSE(reopened->getInListEx(false).contains(_ownerA));
+    EXPECT_FALSE(reopened->getInListEx(false).contains(_ownerB));
+
+    link->setValue(std::string(renamedPath), std::string("Target"), {"Face2"});
+    EXPECT_EQ(link->getValue(), reopened);
+    EXPECT_EQ(link->getDocument(), foreign.document);
+    EXPECT_STREQ(link->getSubName(), "Face2");
+    EXPECT_TRUE(reopened->getInListEx(false).contains(_ownerA));
+    link->setValue(nullptr);
     ASSERT_TRUE(logFile.open(QIODevice::ReadOnly));
     const auto diagnostics = logFile.readAll();
     EXPECT_TRUE(diagnostics.contains(QByteArray::fromStdString("attaching " + foreign.name)));
@@ -2226,4 +2235,71 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExportOwnerAndTargetRemapsLinkToImpor
     EXPECT_TRUE(importedTarget->getInListEx(false).contains(importedOwner));
     EXPECT_FALSE(existing->getInListEx(false).contains(importedOwner));
     EXPECT_FALSE(target->getInListEx(false).contains(importedOwner));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ClosingOneOwnerPreservesOtherLinksThroughSourceSaveAs)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument source("xlink_shared_save_source");
+    ForeignDocument otherOwner("xlink_shared_save_owner");
+    ASSERT_NE(source.document, nullptr);
+    ASSERT_NE(otherOwner.document, nullptr);
+    App::DocumentObject* firstTarget = source.document->addObject<App::FeatureTest>("First");
+    App::DocumentObject* secondTarget = source.document->addObject<App::FeatureTest>("Second");
+    auto* otherObject = otherOwner.document->addObject<App::FeatureTest>("OtherOwner");
+    ASSERT_NE(firstTarget, nullptr);
+    ASSERT_NE(secondTarget, nullptr);
+    ASSERT_NE(otherObject, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    const auto movedPath = directory.filePath(QStringLiteral("moved.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    otherOwner.document->FileName.setValue(
+        directory.filePath(QStringLiteral("other-owner.FCStd")).toStdString());
+    auto* links = dynamic_cast<App::PropertyXLinkSubList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkSubList", "ExternalList"));
+    auto* otherLink = dynamic_cast<App::PropertyXLink*>(
+        otherObject->addDynamicProperty("App::PropertyXLink", "External"));
+    ASSERT_NE(links, nullptr);
+    ASSERT_NE(otherLink, nullptr);
+    links->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {
+        {firstTarget, {"Face1"}}, {secondTarget, {"Face2"}}});
+    otherLink->setValue(firstTarget, "Face3");
+
+    ASSERT_TRUE(source.document->saveAs(movedPath.c_str()));
+    EXPECT_EQ(otherLink->getValue(), firstTarget);
+    ASSERT_TRUE(app.closeDocument(otherOwner.name.c_str()));
+    otherOwner.document = nullptr;
+    std::vector<App::DocumentObject*> resolved;
+    links->getLinks(resolved);
+    const std::vector<App::DocumentObject*> expected {firstTarget, secondTarget};
+    EXPECT_TRUE(std::ranges::is_permutation(resolved, expected));
+    EXPECT_TRUE(firstTarget->getInListEx(false).contains(_ownerA));
+    EXPECT_TRUE(secondTarget->getInListEx(false).contains(_ownerA));
+
+    ASSERT_TRUE(app.closeDocument(source.name.c_str()));
+    source.document = nullptr;
+    resolved.clear();
+    links->getLinks(resolved);
+    EXPECT_TRUE(resolved.empty());
+    source.document = app.openDocument(movedPath.c_str());
+    ASSERT_NE(source.document, nullptr);
+    source.name = source.document->getName();
+    firstTarget = source.document->getObject("First");
+    secondTarget = source.document->getObject("Second");
+    ASSERT_NE(firstTarget, nullptr);
+    ASSERT_NE(secondTarget, nullptr);
+    resolved.clear();
+    std::vector<std::string> subnames;
+    links->getLinks(resolved, false, &subnames, true);
+    ASSERT_EQ(resolved.size(), subnames.size());
+    std::vector<std::pair<App::DocumentObject*, std::string>> pairs;
+    for (std::size_t i = 0; i < resolved.size(); ++i) {
+        pairs.emplace_back(resolved[i], subnames[i]);
+    }
+    const std::vector<std::pair<App::DocumentObject*, std::string>> expectedPairs {
+        {firstTarget, "Face1"}, {secondTarget, "Face2"}};
+    EXPECT_TRUE(std::ranges::is_permutation(pairs, expectedPairs));
 }
