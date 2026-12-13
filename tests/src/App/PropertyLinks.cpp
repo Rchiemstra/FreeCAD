@@ -1667,3 +1667,36 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinksFollowSourceSaveAsAndReo
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_STREQ(copy->getSubName(), "Face1");
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, ConflictingExternalPathPreservesTheCurrentLink)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument contender("Z_ExternalPath");
+    ForeignDocument preferred("A_ExternalPath");
+    ASSERT_NE(contender.document, nullptr);
+    ASSERT_NE(preferred.document, nullptr);
+    auto* preferredTarget = preferred.document->addObject<App::FeatureTest>("Target");
+    auto* contenderTarget = contender.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(preferredTarget, nullptr);
+    ASSERT_NE(contenderTarget, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    preferred.document->FileName.setValue(sourcePath);
+    contender.document->FileName.setValue(sourcePath);
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "External"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    ASSERT_EQ(link->getValue(), preferredTarget);
+
+    EXPECT_THROW(link->setValue(contenderTarget, "Face2"), Base::RuntimeError);
+    EXPECT_EQ(link->getValue(), preferredTarget);
+    EXPECT_EQ(link->getDocument(), preferred.document);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+
+    link->setValue(preferredTarget, "Face3");
+    EXPECT_EQ(link->getValue(), preferredTarget);
+    EXPECT_STREQ(link->getSubName(), "Face3");
+}
