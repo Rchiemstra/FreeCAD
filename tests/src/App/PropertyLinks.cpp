@@ -2037,6 +2037,44 @@ TEST_F(PropertyLinksReferenceRegistryTest, CompoundExternalLinksEnumerateSubname
     check(first, second);
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, ExternalAssignmentRequiresSavedDocuments)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("xlink_unsaved_source");
+    ASSERT_NE(source.document, nullptr);
+    auto* external = source.document->addObject<App::FeatureTest>("External");
+    ASSERT_NE(external, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "CheckedExternalLink"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(_ownerB, "Face1");
+
+    const auto expectOriginal = [&] {
+        EXPECT_EQ(link->getValue(), _ownerB);
+        EXPECT_STREQ(link->getSubName(), "Face1");
+        EXPECT_TRUE(_ownerB->getInListEx(false).contains(_ownerA));
+        EXPECT_FALSE(external->getInListEx(false).contains(_ownerA));
+    };
+    EXPECT_THROW(link->setValue(external, "Face2"), Base::RuntimeError);
+    expectOriginal();
+
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    EXPECT_THROW(link->setValue(std::string(sourcePath), std::string("External"), {"Face2"}),
+                 Base::RuntimeError);
+    expectOriginal();
+
+    const auto ownerPath = directory.filePath(QStringLiteral("owner.FCStd")).toStdString();
+    ASSERT_TRUE(_doc->saveAs(ownerPath.c_str()));
+    link->setValue(std::string(sourcePath), std::string("External"), {"Face2"});
+    EXPECT_EQ(link->getValue(), external);
+    EXPECT_EQ(link->getDocument(), source.document);
+    EXPECT_STREQ(link->getSubName(), "Face2");
+    EXPECT_FALSE(_ownerB->getInListEx(false).contains(_ownerA));
+    EXPECT_TRUE(external->getInListEx(false).contains(_ownerA));
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, ResolveOpenExternalDocumentByFilename)
 {
     QTemporaryDir directory;
