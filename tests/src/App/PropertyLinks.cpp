@@ -1589,3 +1589,36 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinkCopyPasteReplacementAndDe
     compound->getLinks(links);
     EXPECT_EQ(links, (std::vector<App::DocumentObject*> {reopenedFirst, reopenedSecond}));
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, MissingExternalObjectKeepsBindingForReplacement)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument foreign("xlink_missing_target");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* target = foreign.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "External"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(target);
+    link->setValue(std::string(sourcePath), std::string("MissingTarget"), {"Face1"});
+
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_EQ(link->getDocument(), foreign.document);
+    EXPECT_STREQ(link->getObjectName(), "MissingTarget");
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    std::vector<App::DocumentObject*> links;
+    link->getLinks(links);
+    EXPECT_TRUE(links.empty());
+
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    link->getLinks(links);
+    EXPECT_EQ(links, std::vector<App::DocumentObject*> {target});
+}
