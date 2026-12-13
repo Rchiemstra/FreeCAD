@@ -1907,6 +1907,16 @@ TEST_F(PropertyLinksReferenceRegistryTest, FilenameSetterResolvesAndClearsLocalN
     link->setValue(std::string(), std::string("LocalTarget"), {"Face3"});
     EXPECT_EQ(link->getValue(), target);
     EXPECT_STREQ(link->getSubName(), "Face3");
+
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("owner.FCStd")).toStdString();
+    ASSERT_TRUE(_doc->saveAs(path.c_str()));
+    link->setValue(std::string(path), std::string("LocalTarget"), {"Face4"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_EQ(link->getDocument(), nullptr);
+    EXPECT_STREQ(link->getSubName(), "Face4");
+
     link->setValue(std::string(), std::string(), {});
     EXPECT_EQ(link->getValue(), nullptr);
     EXPECT_EQ(link->checkRestore(), 0);
@@ -2041,7 +2051,19 @@ TEST_F(PropertyLinksReferenceRegistryTest, ResolveOpenExternalDocumentByFilename
         _ownerA->addDynamicProperty("App::PropertyXLink", "ExternalByFilename"));
     ASSERT_NE(link, nullptr);
 
-    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    bool retainedDuringNotification = false;
+    {
+        fastsignals::scoped_connection observer = _ownerA->signalBeforeChange.connect(
+            [&](const App::DocumentObject&, const App::Property& property) {
+                if (&property == link) {
+                    retainedDuringNotification =
+                        foreign.document->collaborationService().closeAdmissionActive();
+                }
+            });
+        link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    }
+    EXPECT_TRUE(retainedDuringNotification);
+    EXPECT_FALSE(foreign.document->collaborationService().closeAdmissionActive());
     EXPECT_EQ(link->getValue(), target);
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
@@ -2118,4 +2140,52 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExportOwnerWithoutLocalTargetRetainsE
     EXPECT_EQ(importedLink->getDocument(), _doc);
     EXPECT_STREQ(importedLink->getSubName(), "Face1");
     EXPECT_TRUE(target->getInListEx(false).contains(imported.front()));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ExportOwnerAndTargetRemapsLinkToImportedObject)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("ExportTarget");
+    ASSERT_NE(target, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "ExportLink"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(target, "Face1");
+
+    std::stringstream archive(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        App::MergeDocuments exporter(_doc);
+        _doc->exportObjects({_ownerA, target}, archive);
+    }
+    ForeignDocument destination("xlink_contained_export_destination");
+    ASSERT_NE(destination.document, nullptr);
+    auto* existing = destination.document->addObject<App::FeatureTest>("ExportTarget");
+    ASSERT_NE(existing, nullptr);
+    archive.seekg(0);
+    App::MergeDocuments importer(destination.document);
+    const auto imported = importer.importObjects(archive);
+    ASSERT_EQ(imported.size(), 2U);
+    App::DocumentObject* importedOwner = nullptr;
+    App::DocumentObject* importedTarget = nullptr;
+    for (auto* object : imported) {
+        if (object->getPropertyByName("ExportLink")) {
+            importedOwner = object;
+        }
+        else {
+            importedTarget = object;
+        }
+    }
+    ASSERT_NE(importedOwner, nullptr);
+    ASSERT_NE(importedTarget, nullptr);
+    ASSERT_NE(importedTarget, existing);
+    EXPECT_EQ(destination.document->getObject("ExportTarget"), existing);
+    EXPECT_STRNE(importedTarget->getNameInDocument(), "ExportTarget");
+    auto* importedLink = dynamic_cast<App::PropertyXLink*>(
+        importedOwner->getPropertyByName("ExportLink"));
+    ASSERT_NE(importedLink, nullptr);
+    EXPECT_EQ(importedLink->getValue(), importedTarget);
+    EXPECT_EQ(importedLink->getDocument(), nullptr);
+    EXPECT_STREQ(importedLink->getSubName(), "Face1");
+    EXPECT_TRUE(importedTarget->getInListEx(false).contains(importedOwner));
+    EXPECT_FALSE(existing->getInListEx(false).contains(importedOwner));
+    EXPECT_FALSE(target->getInListEx(false).contains(importedOwner));
 }

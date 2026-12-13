@@ -4656,26 +4656,36 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
     }
 }
 
+struct PropertyXLink::ResolvedTarget
+{
+    DocumentObject* object;
+    DocInfo::Binding binding;
+    std::unique_ptr<Document::XLinkObjectRead> read;
+};
+
 void PropertyXLink::setValue(App::DocumentObject* lValue,
                              std::vector<std::string>&& subs,
                              std::vector<ShadowSub>&& shadows)
 {
-    setResolvedValue(lValue, std::move(subs), std::move(shadows), {}, {});
+    setResolvedValue({lValue, {}, {}}, std::move(subs), std::move(shadows));
 }
 
-void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
+void PropertyXLink::setResolvedValue(ResolvedTarget target,
                                      std::vector<std::string>&& subs,
-                                     std::vector<ShadowSub>&& shadows,
-                                     DocInfoPtr resolvedDocument,
-                                     std::string resolvedPath)
+                                     std::vector<ShadowSub>&& shadows)
 {
+    auto* lValue = target.object;
+    auto& binding = target.binding;
     if (_pcLink == lValue && _SubList == subs
-        && (!resolvedDocument || (docInfo == resolvedDocument && filePath == resolvedPath))) {
+        && (!binding.info || (docInfo == binding.info && filePath == binding.relativePath))) {
         return;
     }
 
-    const auto targetAttachment = Internal::recomputeObjectAttachment(lValue);
-    if (lValue && !targetAttachment) {
+    // Filename lookup already holds the exact target. Keep that read through
+    // the assignment, including the notification, instead of admitting it twice.
+    const auto targetAttachment = target.read ? std::nullopt
+                                              : Internal::recomputeObjectAttachment(lValue);
+    if (lValue && !target.read && !targetAttachment) {
         throw Base::ValueError("Invalid object");
     }
 
@@ -4689,14 +4699,17 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
     }
 
     auto* ownerDocument = owner->getDocument();
-    std::string name;
-    std::unique_ptr<Document::XLinkObjectRead> targetAccess;
     if (targetAttachment && targetAttachment->ownerDocument != ownerDocument) {
-        targetAccess = Document::readAttachedXLinkObject(*targetAttachment, lValue);
-        if (!targetAccess) {
+        target.read = Document::readAttachedXLinkObject(*targetAttachment, lValue);
+        if (!target.read) {
             throw Base::RuntimeError("Linked object is no longer available");
         }
-        name = targetAccess->object()->getNameInDocument();
+    }
+    auto* targetDocument = target.read ? target.read->object()->getDocument() : ownerDocument;
+    const bool foreign = targetDocument != ownerDocument;
+    std::string name;
+    if (foreign) {
+        name = target.read->object()->getNameInDocument();
     }
 
     auto attachment = prepareXLinkAttachment(
@@ -4705,13 +4718,11 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
 
     DocInfoPtr info;
     if (lValue) {
-        if (targetAccess) {
-            auto* targetDocument = targetAccess->object()->getDocument();
-            if (resolvedDocument) {
-                if (resolvedDocument->attachedDocument() != targetDocument) {
+        if (foreign) {
+            if (binding.info) {
+                if (binding.info->attachedDocument() != targetDocument) {
                     throw Base::RuntimeError("Linked document changed during assignment");
                 }
-                DocInfo::Binding binding {std::move(resolvedDocument), std::move(resolvedPath)};
                 binding.registerLink(*this);
                 info = std::move(binding.info);
             }
@@ -4798,11 +4809,8 @@ void PropertyXLink::setValue(std::string&& filename,
     }
 
     if (pObject) {
-        setResolvedValue(pObject,
-                         std::move(subs),
-                         std::move(shadows),
-                         std::move(binding.info),
-                         std::move(binding.relativePath));
+        setResolvedValue({pObject, std::move(binding), std::move(targetObject)},
+                         std::move(subs), std::move(shadows));
         return;
     }
     setFlag(LinkDetached, false);
