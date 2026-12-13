@@ -45,6 +45,7 @@ using namespace std::chrono_literals;
 #include <App/DocumentObject.h>
 #include <App/PropertyStandard.h>
 #include <App/MutationClassification.h>
+#include <App/RecoveryAdmission.h>
 #include <Base/Interpreter.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
@@ -1389,27 +1390,37 @@ TEST_F(CollaborationDomainIntegrationTest, atomicAdmissionRetryPreservesTerminal
     EXPECT_THROW(Gui::Test::serializeWithPresentationAdmissionRetry([]()
         -> App::DocumentCommitResult { throw std::runtime_error("attempt exception"); }),
         std::runtime_error);
-    // A refresh on the owner itself must refuse without authorizing a wait.
-    // Its nonblocking reservation can decline while the GUI pumps events.
-    // Acquire the fixture reservation before attempting the edit once.
-    int work = 0;
-    std::optional<App::DocumentCommitResult> refused;
-    pumpGuiUntil(std::chrono::steady_clock::now() + tests::scaledTimeout(5s), [&] {
-        refused = Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&]()
-            -> std::optional<App::DocumentCommitResult> {
-            App::LivePresentationRefreshScope reservation;
-            if (!reservation.acquired()) {
-                return std::nullopt;
-            }
-            return App::Internal::DocumentCollaborationServiceTestAccess::serializeAtomic(
-                document->collaborationService(), [&] { ++work; });
-        });
-        return refused.has_value();
+    // A temporary document cannot schedule its own auto-recovery on this lane.
+    // Other documents' recovery can complete while the GUI continues pumping.
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    flags.temporary = true;
+    const auto refreshDocumentName =
+        App::GetApplication().getUniqueDocumentName("ownerRefreshAdmission");
+    auto* refreshDocument = App::GetApplication().newDocument(
+        refreshDocumentName.c_str(), "owner refresh admission", flags);
+    ASSERT_NE(refreshDocument, nullptr);
+    const auto closeRefreshDocument = qScopeGuard([&] {
+        App::GetApplication().closeDocument(refreshDocumentName.c_str());
     });
-    ASSERT_TRUE(refused.has_value()) << "could not acquire owner refresh reservation";
-    EXPECT_EQ(refused->status, Status::Busy);
-    EXPECT_FALSE(refused->presentationAdmissionDeferred);
+    ASSERT_FALSE(refreshDocument->canWriteRecoverySnapshot());
+
+    // Recovery admission reserves the same refresh owner and depth as a live
+    // refresh. Register before dispatch, then acquire and release on the owner.
+    int work = 0;
+    auto recovery = std::make_unique<App::RecoveryAdmission>();
+    const auto refused = Gui::Test::runOnDocumentOwnerWhilePumpingGui(*refreshDocument, [&] {
+        auto reservation = std::move(recovery);
+        reservation->acquire();
+        return App::Internal::DocumentCollaborationServiceTestAccess::serializeAtomic(
+            refreshDocument->collaborationService(), [&] { ++work; });
+    });
+    EXPECT_EQ(refused.status, Status::Busy);
+    EXPECT_FALSE(refused.presentationAdmissionDeferred);
+    EXPECT_NE(refused.message.find("an idle live presentation refresh is active"),
+              std::string::npos);
     EXPECT_EQ(work, 0);
+    EXPECT_FALSE(refreshDocument->hasPendingTransaction());
     EXPECT_FALSE(document->hasPendingTransaction());
 
     // An unrelated native transaction is terminal and its reason survives the helper.
