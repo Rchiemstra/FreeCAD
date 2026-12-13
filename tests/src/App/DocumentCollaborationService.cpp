@@ -1231,7 +1231,42 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
         owner->addDynamicProperty("App::PropertyXLink", "TargetReference"));
     ASSERT_NE(link, nullptr);
 
-    link->setValue(_target);
+    const auto gate =
+        Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(_document->collaborationService());
+    ASSERT_TRUE(gate);
+    const auto assignWithAdmission = [&](auto assign) {
+        bool admittedBefore = false;
+        bool admittedAfter = false;
+        const auto admitted = [&] {
+            bool documentAdmitted;
+            {
+                std::lock_guard lock(gate->mutex);
+                documentAdmitted = gate->accessOwners.contains(std::this_thread::get_id());
+            }
+            return documentAdmitted
+                && Internal::DocumentStructuralCompatibilityTestAccess::hasXLinkReader(*_target);
+        };
+        const fastsignals::scoped_connection before =
+            ownerDocument->signalBeforeChangeObject.connect(
+                [&](const DocumentObject&, const Property& property) {
+                    if (&property == link) {
+                        admittedBefore = admitted();
+                    }
+                });
+        const fastsignals::scoped_connection after =
+            ownerDocument->signalChangedObject.connect(
+                [&](const DocumentObject&, const Property& property) {
+                    if (&property == link) {
+                        admittedAfter = admitted();
+                    }
+                });
+        assign();
+        EXPECT_TRUE(admittedBefore);
+        EXPECT_TRUE(admittedAfter);
+        EXPECT_FALSE(Internal::DocumentStructuralCompatibilityTestAccess::hasXLinkReader(*_target));
+    };
+
+    assignWithAdmission([&] { link->setValue(_target); });
     ASSERT_EQ(link->getValue(), _target);
     EXPECT_EQ(link->getDocument(), _document);
     link->resetLink();
@@ -1240,29 +1275,7 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     const auto stagedPath = Base::FileInfo::pathToString(files.path() / "StagedTarget.FCStd");
     const std::unique_ptr<Property> savedPath(_document->FileName.Copy());
     _document->FileName.setValue(stagedPath);
-    {
-        const auto gate =
-            Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(_document->collaborationService());
-        ASSERT_TRUE(gate);
-        bool observedAccess = false;
-        bool observedObjectAccess = false;
-        const fastsignals::scoped_connection observer =
-            ownerDocument->signalBeforeChangeObject.connect(
-                [&](const DocumentObject&, const Property& property) {
-                    if (&property == link) {
-                        {
-                            std::lock_guard lock(gate->mutex);
-                            observedAccess = gate->accessOwners.contains(std::this_thread::get_id());
-                        }
-                        observedObjectAccess =
-                            Internal::DocumentStructuralCompatibilityTestAccess::hasXLinkReader(*_target);
-                    }
-                });
-        link->setValue(std::string(stagedPath), std::string("Target"), {});
-        EXPECT_TRUE(observedAccess);
-        EXPECT_TRUE(observedObjectAccess);
-        EXPECT_FALSE(Internal::DocumentStructuralCompatibilityTestAccess::hasXLinkReader(*_target));
-    }
+    assignWithAdmission([&] { link->setValue(std::string(stagedPath), std::string("Target"), {}); });
     EXPECT_EQ(link->getValue(), _target);
     EXPECT_EQ(link->getDocument(), _document);
     link->resetLink();

@@ -4631,25 +4631,27 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
         throw Base::ValueError("self linking");
     }
 
-    aboutToSetValue();
-
-    std::shared_ptr<void> targetAccess;
-    DocInfoPtr info;
+    auto* ownerDocument = owner->getDocument();
+    auto* targetDocument = lValue ? lValue->getDocument() : nullptr;
     std::string name;
-    if (lValue) {
-        auto* targetDocument = lValue->getDocument();
+    std::unique_ptr<Document::XLinkObjectRead> targetAccess;
+    if (lValue && targetDocument != ownerDocument) {
         const auto* targetName = lValue->getNameInDocument();
         if (!targetDocument || !targetName) {
             throw Base::ValueError("Invalid linked object");
         }
         name = targetName;
-        auto* ownerDocument = owner->getDocument();
-        if (targetDocument != ownerDocument) {
-            const auto gate = propertyLinkLifetimeGate(targetDocument->collaborationService());
-            targetAccess = propertyLinkPinLifetimeGate(gate.lock());
-            if (!targetAccess) {
-                throw Base::RuntimeError("Linked document is closing");
-            }
+        targetAccess = targetDocument->readXLinkObject(name);
+        if (!targetAccess || targetAccess->object() != lValue) {
+            throw Base::RuntimeError("Linked object is no longer available");
+        }
+    }
+
+    aboutToSetValue();
+
+    DocInfoPtr info;
+    if (lValue) {
+        if (targetAccess) {
             if (resolvedDocument) {
                 if (resolvedDocument->attachedDocument() != targetDocument) {
                     throw Base::RuntimeError("Linked document changed during assignment");
@@ -4669,6 +4671,13 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
             else {
                 info = docInfo;
             }
+        }
+        else {
+            const auto* targetName = lValue->getNameInDocument();
+            if (!targetName || !lValue->getDocument()) {
+                throw Base::ValueError("Invalid linked object");
+            }
+            name = targetName;
         }
     }
 
@@ -4698,7 +4707,6 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
     }
     objectName = std::move(name);
     setSubValuesNoNotify(std::move(subs), std::move(shadows));
-    targetAccess.reset();
     hasSetValue();
 }
 
