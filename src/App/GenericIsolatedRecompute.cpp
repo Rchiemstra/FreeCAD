@@ -2339,6 +2339,42 @@ void ensureGenericIsolatedRecomputeRegistered()
 namespace
 {
 
+// Reproduce the built-in XLink getLinks() behavior for this local plan without
+// consulting an endpoint until it is known to be a live document member.
+// Other link types retain their virtual dispatch, including third-party
+// overrides, so this is not a general cross-document lifetime guarantee.
+void appendLocalPlanLinks(
+    const PropertyLinkBase& property,
+    const std::unordered_set<const DocumentObject*>& liveMembers,
+    std::vector<DocumentObject*>& result)
+{
+    const auto appendIfLocal = [&](DocumentObject* target) {
+        if (target && liveMembers.contains(target) && target->isAttachedToDocument()) {
+            result.push_back(target);
+        }
+    };
+
+    const auto& type = typeid(property);
+    if (type == typeid(PropertyXLink) || type == typeid(PropertyXLinkSub)
+        || type == typeid(PropertyXLinkSubHidden)) {
+        if (property.getScope() != LinkScope::Hidden) {
+            appendIfLocal(static_cast<const PropertyXLink&>(property).getValue());
+        }
+        return;
+    }
+    if (type == typeid(PropertyXLinkSubList) || type == typeid(PropertyXLinkList)) {
+        if (property.getScope() != LinkScope::Hidden) {
+            for (const auto& child :
+                 static_cast<const PropertyXLinkSubList&>(property).getSubListValues()) {
+                appendIfLocal(child.getValue());
+            }
+        }
+        return;
+    }
+
+    property.getLinks(result);
+}
+
 /** The edges the recompute plan must order its nodes by.
  *
  * Mirrors the getOutListFineGrained() lambda in Document::buildDependencyList().
@@ -2347,15 +2383,50 @@ namespace
  * written by its dependents, so depending on the object as a whole turns a
  * legal property-level edge into a cycle and the plan is rejected outright.
  */
-std::vector<DocumentObject*> planDependencies(DocumentObject& object)
+std::vector<DocumentObject*> planDependencies(
+    DocumentObject& object, const std::unordered_set<const DocumentObject*>& liveMembers)
 {
-    if (!GetApplication().isFineGrainedRecomputeEnabled()) {
-        return object.getOutList();
-    }
+    // Match DocumentObject's out-list aggregation, including extension
+    // properties and its separate ExpressionEngine contribution. A fresh
+    // traversal is necessary: the shared out-list builders inspect XLink
+    // endpoints before this plan can check local membership.
+    const bool fineGrained = GetApplication().isFineGrainedRecomputeEnabled();
+    std::vector<Property*> properties;
+    object.getPropertyList(properties);
+    std::vector<DocumentObject*> propertyLinks;
     std::vector<DocumentObject*> outList;
     std::unordered_set<DocumentObject*> seen;
-    for (const auto& [fromObj, fromProp, toObj, toProp] : object.getOutListProp(0)) {
-        if (!toObj) {
+    for (auto* property : properties) {
+        auto* link = freecad_cast<PropertyLinkBase*>(property);
+        if (!link || (fineGrained && link == &object.ExpressionEngine)) {
+            continue;
+        }
+        if (fineGrained) {
+            // getOutListProp() gives each property its own output vector.
+            std::vector<DocumentObject*> links;
+            appendLocalPlanLinks(*link, liveMembers, links);
+            for (auto* target : links) {
+                if (liveMembers.contains(target) && seen.insert(target).second) {
+                    outList.push_back(target);
+                }
+            }
+        }
+        else {
+            // getOutList() passes the accumulated vector to each override.
+            appendLocalPlanLinks(*link, liveMembers, propertyLinks);
+        }
+    }
+    if (!fineGrained) {
+        appendLocalPlanLinks(object.ExpressionEngine, liveMembers, propertyLinks);
+        std::erase_if(propertyLinks, [&](const auto* target) { return !liveMembers.contains(target); });
+        return propertyLinks;
+    }
+    std::vector<std::pair<std::string, DocumentObject*>> expressionLinks;
+    object.ExpressionEngine.getLinksProp(expressionLinks);
+    for (const auto& [toProp, toObj] : expressionLinks) {
+        // This plan orders local features. Check membership before reading
+        // a target's input-property metadata.
+        if (!liveMembers.contains(toObj)) {
             continue;
         }
         if (toProp.empty()) {
@@ -2525,9 +2596,8 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
         // know this up front, not only after execute() has already run.
         node.ownerThreadExecution = ownerThreadExecution || !object->canRecomputeOnWorker();
         node.provenance = std::string(provenance);
-        for (auto* dependency : planDependencies(*object)) {
-            if (dependency && dependency != object && dependency->getDocument() == &document
-                && dependency->getNameInDocument()
+        for (auto* dependency : planDependencies(*object, liveMembers)) {
+            if (dependency != object && dependency->getNameInDocument()
                 && byName.contains(dependency->getNameInDocument())) {
                 node.dependencies.emplace_back(dependency->getNameInDocument());
             }
