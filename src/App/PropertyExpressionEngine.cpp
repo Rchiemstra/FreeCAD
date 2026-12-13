@@ -53,16 +53,15 @@ static std::set<PropertyExpressionContainer*> _ExprContainers;
 
 PropertyExpressionContainer::PropertyExpressionContainer()
 {
-    static bool inited;
-    if (!inited) {
-        inited = true;
-        GetApplication().signalRelabelDocument.connect(
-            PropertyExpressionContainer::slotRelabelDocument);
-        GetApplication().signalRenameDynamicProperty.connect(
-            PropertyExpressionContainer::slotRenameDynamicProperty);
-        GetApplication().signalMoveDynamicProperty.connect(
-            PropertyExpressionContainer::slotMoveDynamicProperty);
-        GetApplication().signalUndoDocument.connect([](const Document& source) {
+    static const bool hooksRegistered = [] {
+        // Roll back earlier connections if a later connection fails.
+        fastsignals::scoped_connection relabel(GetApplication().signalRelabelDocument.connect(
+            PropertyExpressionContainer::slotRelabelDocument));
+        fastsignals::scoped_connection rename(GetApplication().signalRenameDynamicProperty.connect(
+            PropertyExpressionContainer::slotRenameDynamicProperty));
+        fastsignals::scoped_connection move(GetApplication().signalMoveDynamicProperty.connect(
+            PropertyExpressionContainer::slotMoveDynamicProperty));
+        const auto onUndo = [](const Document& source) {
             // Engines rebuild their property-specific and hidden edges below.
             // Other expression containers (notably Spreadsheet Cells) need
             // the same restoration, with their own runtime dependency hooks.
@@ -99,8 +98,16 @@ PropertyExpressionContainer::PropertyExpressionContainer()
                     container->StatusBits.set(Property::Touched);
                 }
             }
-        });
-    }
+        };
+        fastsignals::scoped_connection undo(GetApplication().signalUndoDocument.connect(onUndo));
+        // Ordinary connections do not disconnect when their handles are destroyed.
+        relabel.release();
+        rename.release();
+        move.release();
+        undo.release();
+        return true;
+    }();
+    (void)hooksRegistered;
     _ExprContainers.insert(this);
 }
 
@@ -412,7 +419,7 @@ unsigned int PropertyExpressionEngine::getMemSize() const
 
 Property* PropertyExpressionEngine::Copy() const
 {
-    PropertyExpressionEngine* engine = new PropertyExpressionEngine();
+    auto engine = std::make_unique<PropertyExpressionEngine>();
 
     for (const auto& it : expressions) {
         ExpressionInfo info;
@@ -425,7 +432,7 @@ Property* PropertyExpressionEngine::Copy() const
     engine->validator = validator;
     Private::copyExternalSources(*this, *engine);
 
-    return engine;
+    return engine.release();
 }
 
 void PropertyExpressionEngine::hasSetValue()
