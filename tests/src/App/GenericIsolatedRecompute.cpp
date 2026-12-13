@@ -590,6 +590,37 @@ TEST_F(GenericIsolatedRecomputeTest,
 }
 
 TEST_F(GenericIsolatedRecomputeTest,
+       expressionDependenciesAreIncludedInBothPlanModes)
+{
+    auto* source = _document->addObject<App::FeatureTestColumn>("Source");
+    auto* consumer = _document->addObject<App::FeatureTest>("Consumer");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(consumer, nullptr);
+    consumer->setExpression(
+        App::ObjectIdentifier::parse(consumer, "Distance"),
+        std::shared_ptr<App::Expression>(App::Expression::parse(consumer, "Source.Value")));
+
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Document");
+    const bool previous = preferences->GetBool("FineGrainedRecompute", true);
+    struct RestorePreference
+    {
+        decltype(preferences) group;
+        bool value;
+        ~RestorePreference() { group->SetBool("FineGrainedRecompute", value); }
+    } restore {preferences, previous};
+
+    for (const bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        preferences->SetBool("FineGrainedRecompute", fineGrained);
+        const auto request = App::Internal::makeGenericIsolatedRecomputeRequest(
+            *_document, {source, consumer}, "expression plan", "expression:");
+        EXPECT_EQ(node(request, "Consumer").dependencies,
+                  std::vector<std::string> {"Source"});
+    }
+}
+
+TEST_F(GenericIsolatedRecomputeTest,
        cycleRepairKeepsEveryDependencyDownstreamOfTheCycle)
 {
     // Z_Group <-> Z_Source is the cycle; C_First -> B_Middle -> A_Result hangs
