@@ -7696,13 +7696,14 @@ void Document::settleRecomputedFeature(DocumentObject& object)
                 }
                 const auto& edge = object._recomputeBacklinkTarget->inListProp[i];
                 if (edge.toProp.empty() || object.touchedProps.contains(edge.toProp)) {
-                    capture(object._recomputeBacklinkTarget->recomputePropertyBacklinks[i], edge.fromProp);
+                    capture(object._recomputeBacklinkTarget->recomputePropertyBacklinks[i].dependent,
+                            edge.fromProp);
                 }
             }
         }
         else {
-            for (const auto& weak : object._recomputeBacklinkTarget->recomputeBacklinks) {
-                capture(weak, {});
+            for (const auto& backlink : object._recomputeBacklinkTarget->recomputeBacklinks) {
+                capture(backlink.dependent, {});
             }
         }
     }

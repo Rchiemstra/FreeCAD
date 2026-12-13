@@ -778,10 +778,18 @@ public:
      */
     void _addBackLink(DocumentObject*);
 
+    /// Tag a contribution with its generating property, even if its displayed name is empty.
+    void _addBackLink(DocumentObject* obj, const PropertyLinkBase* source);
+    void _removeBackLink(DocumentObject* obj, const PropertyLinkBase* source);
+
     /// internal, used by PropertyLink to maintain DAG back links
     void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
     /// internal, used by PropertyLink to maintain DAG back links
     void _addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
+    void _addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                          const PropertyLinkBase* source);
+    void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                             const PropertyLinkBase* source);
 
     /**
      * @brief Test an about to created link for circular references.

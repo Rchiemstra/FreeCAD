@@ -1695,6 +1695,47 @@ TEST_F(PropertyLinksReferenceRegistryTest, CompoundLinkEditUndoRedoPreservesOthe
     EXPECT_EQ(target->getInListProp().front(), initialProperties.front());
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, BacklinkTagsPreserveInterleavedOwnerOrder)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("TaggedTarget");
+    ASSERT_NE(target, nullptr);
+    App::PropertyLink firstProperty;
+    App::PropertyLink laterProperty;
+    target->_addBackLink(_ownerA, &firstProperty);
+    target->_addBackLinkProp("Link", _ownerA, nullptr, &firstProperty);
+    target->_addBackLink(_ownerB);
+    target->_addBackLinkProp("Link", _ownerB);
+    target->_addBackLink(_ownerA, &laterProperty);
+    target->_addBackLinkProp("Link", _ownerA, nullptr, &laterProperty);
+    target->_addBackLink(_ownerA);
+    target->_addBackLinkProp("Link", _ownerA);
+
+    const auto expectOrder = [&](const std::vector<App::DocumentObject*>& expected) {
+        EXPECT_EQ(target->getInList(), expected);
+        std::vector<App::DocumentObject*> propertyOwners;
+        for (const auto& edge : target->getInListProp()) {
+            propertyOwners.push_back(edge.fromObj);
+        }
+        EXPECT_EQ(propertyOwners, expected);
+    };
+    expectOrder({_ownerA, _ownerB, _ownerA, _ownerA});
+
+    target->_removeBackLink(_ownerA);
+    target->_removeBackLinkProp("Link", _ownerA);
+    expectOrder({_ownerA, _ownerB, _ownerA});
+
+    target->_removeBackLink(_ownerA, &laterProperty);
+    target->_removeBackLinkProp("Link", _ownerA, nullptr, &laterProperty);
+    expectOrder({_ownerA, _ownerB});
+
+    target->_removeBackLink(_ownerA, &firstProperty);
+    target->_removeBackLinkProp("Link", _ownerA, nullptr, &firstProperty);
+    expectOrder({_ownerB});
+    target->_removeBackLink(_ownerB);
+    target->_removeBackLinkProp("Link", _ownerB);
+    expectOrder({});
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterExcludesOwnerDocumentClose)
 {
     auto* owner = _doc->addObject<App::FeatureTest>("CloseOwner");

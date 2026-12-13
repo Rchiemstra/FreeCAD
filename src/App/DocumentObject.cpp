@@ -722,8 +722,8 @@ std::vector<App::DocumentObject*> DocumentObject::getLocalInListSnapshot() const
     if (!owner) {
         return result;
     }
-    for (const auto& weak : _recomputeBacklinkTarget->recomputeBacklinks) {
-        const auto target = weak.lock();
+    for (const auto& backlink : _recomputeBacklinkTarget->recomputeBacklinks) {
+        const auto target = backlink.dependent.lock();
         if (target && target->attached && target->ownerDocument == owner) {
             result.push_back(target->object);
         }
@@ -776,7 +776,7 @@ void DocumentObject::getInListEx(std::set<App::DocumentObject*>& inSet,
         const auto token = pendings.top();
         pendings.pop();
         for (std::size_t index = 0; index < token->inList.size(); ++index) {
-            auto target = token->recomputeBacklinks[index].lock();
+            auto target = token->recomputeBacklinks[index].dependent.lock();
             if (!target || !target->attached) {
                 continue;
             }
@@ -816,7 +816,7 @@ void DocumentObject::getInListExProp(
         const auto token = pendings.top();
         pendings.pop();
         for (std::size_t index = 0; index < token->inListProp.size(); ++index) {
-            auto target = token->recomputePropertyBacklinks[index].lock();
+            auto target = token->recomputePropertyBacklinks[index].dependent.lock();
             if (!target || !target->attached) {
                 continue;
             }
@@ -1871,51 +1871,74 @@ void DocumentObject::unsetupObject()
     }
 }
 
-void App::DocumentObject::_removeBackLink(DocumentObject* rmvObj)
+namespace
 {
-    // do not use erase-remove idom, as this erases ALL entries that match. we only want to remove a
-    // single one.
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto& links = _recomputeBacklinkTarget->inList;
-    auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
-    auto it = std::ranges::find(links, rmvObj);
-    if (it != links.end()) {
-        backlinks.erase(backlinks.begin() + (it - links.begin()));
-        links.erase(it);
+
+// Keep both adjacency views in insertion order, including duplicates. An
+// untagged caller can only remove an untagged contribution.
+void removeBacklink(auto& links, auto& backlinks, const auto& key, const App::PropertyLinkBase* source)
+{
+    for (std::size_t index = 0; index < links.size(); ++index) {
+        if (links[index] == key && backlinks[index].property == source) {
+            backlinks.erase(backlinks.begin() + index);
+            links.erase(links.begin() + index);
+            return;
+        }
     }
 }
 
-void App::DocumentObject::_addBackLink(DocumentObject* newObj)
+} // namespace
+
+void App::DocumentObject::_removeBackLink(DocumentObject* obj)
 {
-    // we need to add all links, even if they are available multiple times. The reason for this is
-    // the removal: If a link loses this object it removes the backlink. If we would have added it
-    // only once this removal would clear the object from the inlist, even though there may be other
-    // link properties from this object that link to us.
+    _removeBackLink(obj, nullptr);
+}
+
+void App::DocumentObject::_removeBackLink(DocumentObject* obj, const PropertyLinkBase* source)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    removeBacklink(_recomputeBacklinkTarget->inList, _recomputeBacklinkTarget->recomputeBacklinks,
+                   obj, source);
+}
+
+void App::DocumentObject::_addBackLink(DocumentObject* obj)
+{
+    _addBackLink(obj, nullptr);
+}
+
+void App::DocumentObject::_addBackLink(DocumentObject* obj, const PropertyLinkBase* source)
+{
+    // Each outbound contribution has a separate backlink even when owners match.
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto& links = _recomputeBacklinkTarget->inList;
     auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
     links.reserve(links.size() + 1);
     backlinks.reserve(backlinks.size() + 1);
-    links.push_back(newObj);
-    backlinks.emplace_back(newObj ? newObj->_recomputeBacklinkTarget : nullptr);
+    links.push_back(obj);
+    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr, source);
 }
 
-// Fully mimics _removeBackLink()
 void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
 {
-    DepEdge key(obj, objProp, this, myProp ? myProp : "");
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto& links = _recomputeBacklinkTarget->inListProp;
-    auto& backlinks = _recomputeBacklinkTarget->recomputePropertyBacklinks;
-    auto it = std::ranges::find(links, key);
-    if (it != links.end()) {
-        backlinks.erase(backlinks.begin() + (it - links.begin()));
-        links.erase(it);
-    }
+    _removeBackLinkProp(objProp, obj, myProp, nullptr);
 }
 
-// Fully mimics _addBackLink()
+void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                                              const PropertyLinkBase* source)
+{
+    const DepEdge key(obj, objProp, this, myProp ? myProp : "");
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    removeBacklink(_recomputeBacklinkTarget->inListProp,
+                   _recomputeBacklinkTarget->recomputePropertyBacklinks, key, source);
+}
+
 void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
+{
+    _addBackLinkProp(objProp, obj, myProp, nullptr);
+}
+
+void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                                           const PropertyLinkBase* source)
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto& links = _recomputeBacklinkTarget->inListProp;
@@ -1923,7 +1946,7 @@ void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* 
     links.reserve(links.size() + 1);
     backlinks.reserve(backlinks.size() + 1);
     links.emplace_back(obj, objProp, this, myProp ? myProp : "");
-    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr);
+    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr, source);
 }
 
 int DocumentObject::setElementVisible(const char* element, bool visible)
