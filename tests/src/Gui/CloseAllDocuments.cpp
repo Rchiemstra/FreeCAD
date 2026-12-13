@@ -1217,79 +1217,136 @@ TEST_F(CloseAllDocumentsTest, quitRefusalKeepsRecoverySchedulableAndLaterCloseSu
     EXPECT_EQ(App::GetApplication().getDocument(laterName.c_str()), nullptr);
 }
 
-TEST_F(CloseAllDocumentsTest, quitAcceptsStablePassiveViewSet)
+TEST_F(CloseAllDocumentsTest, nonInteractiveSessionRefusalKeepsDocumentAndRecoveryAvailable)
 {
-    if (qEnvironmentVariableIsSet("FREECAD_QUIT_ISOLATION_CHILD")) {
-        bool callbackRan = false;
-        PassiveCloseCallback passive([&] { callbackRan = true; });
-
-        QCloseEvent event;
-        Gui::Application::Instance->tryClose(&event);
-
-        EXPECT_TRUE(callbackRan);
-        EXPECT_TRUE(event.isAccepted());
-        EXPECT_TRUE(App::GetApplication().getDocuments().empty());
-        return;
+    auto* document = createDocument("SessionCloseBusy", false);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    const auto identity = document->collaborationIdentity();
+    auto* guiDocument = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(guiDocument, nullptr);
+    // A noninteractive session must not ask about unsaved model changes.
+    modifyDocument(document);
+    auto& recovery = Gui::AutoSaver::instance()->recoveryWrites();
+    ASSERT_TRUE(recovery.isAccepting());
+    {
+        auto gate = App::propertyLinkLifetimeGate(document->collaborationService()).lock();
+        ASSERT_TRUE(gate);
+        auto pin = App::propertyLinkPinLifetimeGate(gate);
+        ASSERT_TRUE(pin);
+        SavePromptHandler noDialogs({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected dialog during noninteractive close";
+            dialog->reject();
+        });
+        EXPECT_FALSE(window->closeForNonInteractiveSession());
+        EXPECT_FALSE(Gui::Application::Instance->isClosing());
+        EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), document);
+        EXPECT_EQ(document->collaborationIdentity(), identity);
+        EXPECT_TRUE(guiDocument->isModified());
+        EXPECT_TRUE(recovery.isAccepting());
+        EXPECT_TRUE(window->isVisible());
+        EXPECT_EQ(noDialogs.prompts, 0);
     }
+    // A later interactive close can honor the user's save decision.
+    SavePromptHandler discard([&](int, QMessageBox* box) {
+        clickPromptButton(box, QMessageBox::Discard);
+    });
+    EXPECT_TRUE(window->closeAllDocuments());
+    EXPECT_EQ(discard.prompts, 1);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+}
 
-    // A successful tryClose() leaves Gui::Application::isClosing() true for the
-    // rest of the process. Run the terminal-success scenario in a fresh child
-    // process so the shared singleton of this test process keeps its state.
+namespace
+{
+constexpr auto terminalCloseChild = "FREECAD_QUIT_ISOLATION_CHILD";
+
+QString terminalCloseTestName()
+{
+    const auto* test = testing::UnitTest::GetInstance()->current_test_info();
+    return QString::fromUtf8(test->test_suite_name()) + QLatin1Char('.')
+        + QString::fromUtf8(test->name());
+}
+
+bool isTerminalCloseChild()
+{
+    return qEnvironmentVariable(terminalCloseChild) == terminalCloseTestName();
+}
+
+void expectIsolatedTerminalClose()
+{
     ASSERT_FALSE(Gui::Application::Instance->isClosing());
+    QTemporaryDir userHome;
+    ASSERT_TRUE(userHome.isValid());
+    const auto name = terminalCloseTestName();
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto& key : environment.keys()) {
+        if (key.startsWith(QStringLiteral("GTEST_"))) {
+            environment.remove(key);
+        }
+    }
+    environment.insert(QString::fromLatin1(terminalCloseChild), name);
+    environment.insert(QStringLiteral("FREECAD_USER_HOME"), userHome.path());
+    environment.remove(QStringLiteral("FREECAD_USER_DATA"));
+    environment.remove(QStringLiteral("FREECAD_USER_TEMP"));
 
     QProcess child;
-    child.setProcessChannelMode(QProcess::SeparateChannels);
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    environment.insert(QStringLiteral("FREECAD_QUIT_ISOLATION_CHILD"), QStringLiteral("1"));
-    // The child must not write the parent's GTest XML evidence.
-    environment.remove(QStringLiteral("GTEST_OUTPUT"));
     child.setProcessEnvironment(environment);
-
-    const QString executable = QCoreApplication::applicationFilePath();
-    ASSERT_FALSE(executable.isEmpty());
-    const QStringList arguments {
-        QStringLiteral("--gtest_filter=CloseAllDocumentsTest.quitAcceptsStablePassiveViewSet"),
-    };
-    child.start(executable, arguments);
-    if (!child.waitForStarted(30000)) {
-        if (child.state() != QProcess::NotRunning) {
-            child.kill();
-            child.waitForFinished(10000);
-        }
-        FAIL() << "Could not start the Quit isolation child: " << child.errorString().toStdString();
-    }
-
-    bool finished = child.waitForFinished(120000);
-    if (!finished) {
-        child.kill();
-        finished = child.waitForFinished(10000);
-    }
-    if (child.state() != QProcess::NotRunning) {
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.start(QCoreApplication::applicationFilePath(),
+                {QStringLiteral("--gtest_filter=") + name, QStringLiteral("--gtest_brief=0"),
+                 QStringLiteral("--gtest_color=no")});
+    ASSERT_TRUE(child.waitForStarted(30000)) << child.errorString().toStdString();
+    if (!child.waitForFinished(120000)) {
         child.kill();
         child.waitForFinished(10000);
+        FAIL() << "Terminal close child timed out\n" << child.readAll().constData();
     }
-    const QByteArray standardOutput = child.readAllStandardOutput();
-    const QByteArray standardError = child.readAllStandardError();
-    const bool normalExit = child.exitStatus() == QProcess::NormalExit;
-    const int exitCode = child.exitCode();
-
-    // Keep the child transcript in the parent log as raw child evidence.
-    std::cout << "[quit-isolation child] finished=" << finished << " normalExit=" << normalExit
-              << " exitCode=" << exitCode << '\n'
-              << standardOutput.constData() << standardError.constData() << std::flush;
-
-    EXPECT_TRUE(finished) << "Quit isolation child did not finish within 120 s";
-    EXPECT_TRUE(normalExit) << "Quit isolation child did not exit normally";
-    EXPECT_EQ(exitCode, 0) << standardOutput.constData() << standardError.constData();
-    EXPECT_TRUE(
-        standardOutput.contains("[       OK ] CloseAllDocumentsTest.quitAcceptsStablePassiveViewSet")
-    ) << standardOutput.constData()
-      << standardError.constData();
-    EXPECT_TRUE(standardOutput.contains("[  PASSED  ] 1 test."))
-        << "The selected Quit case did not run exactly once: " << standardOutput.constData()
-        << standardError.constData();
-    EXPECT_EQ(child.state(), QProcess::NotRunning);
+    const auto output = child.readAll();
+    ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << output.constData();
+    ASSERT_EQ(child.exitCode(), 0) << output.constData();
+    EXPECT_TRUE(output.contains(QByteArray("[       OK ] ") + name.toUtf8()))
+        << output.constData();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.constData();
     EXPECT_FALSE(Gui::Application::Instance->isClosing());
+}
+}  // namespace
+
+TEST_F(CloseAllDocumentsTest, nonInteractiveSessionClosesDocumentsWithoutSaveDialog)
+{
+    if (!isTerminalCloseChild()) {
+        expectIsolatedTerminalClose();
+        return;
+    }
+    auto* document = createDocument("SessionCloseAccepted", false);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    modifyDocument(document);
+    SavePromptHandler noDialogs({}, [](QDialog* dialog) {
+        ADD_FAILURE() << "Unexpected dialog during noninteractive close";
+        dialog->reject();
+    });
+    EXPECT_TRUE(window->closeForNonInteractiveSession());
+    EXPECT_EQ(noDialogs.prompts, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    EXPECT_TRUE(Gui::Application::Instance->isClosing());
+}
+
+TEST_F(CloseAllDocumentsTest, quitAcceptsStablePassiveViewSet)
+{
+    // An accepted close leaves the GUI singleton in its terminal state.
+    if (!isTerminalCloseChild()) {
+        expectIsolatedTerminalClose();
+        return;
+    }
+    bool callbackRan = false;
+    PassiveCloseCallback passive([&] { callbackRan = true; });
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_TRUE(callbackRan);
+    EXPECT_TRUE(event.isAccepted());
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
 TEST_F(CloseAllDocumentsTest, quitCachedDecisionHonorsCloseVetoFromPassiveView)

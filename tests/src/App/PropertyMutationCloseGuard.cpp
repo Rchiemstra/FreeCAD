@@ -7,6 +7,7 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/FeatureTest.h>
@@ -15,6 +16,7 @@
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -395,6 +397,97 @@ TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncCanRetryAfterAForeignFram
     }
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
     EXPECT_EQ(closeAdmissions, 1);
+}
+
+TEST_F(PropertyMutationCloseGuardTest, SingleCloseDrainsForeignLifecyclePinWithGilHeld)
+{
+    const auto identity = _doc->collaborationIdentity();
+    const auto gate = App::propertyLinkLifetimeGate(_doc->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    std::promise<bool> pinReady;
+    auto ready = pinReady.get_future();
+    std::atomic<bool> observedClosing {false};
+    std::jthread worker([gate, identity, &pinReady, &observedClosing] {
+        auto pin = App::propertyLinkPinLifetimeGate(gate);
+        pinReady.set_value(static_cast<bool>(pin));
+        if (!pin) {
+            return;
+        }
+        const auto deadline = std::chrono::steady_clock::now()
+            + tests::scaledTimeout(std::chrono::seconds(5));
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto current = App::GetApplication().collaborationRegistry().identity(
+                identity.instanceId);
+            if (current && current->state == App::DocumentLifecycleState::Closing) {
+                observedClosing.store(true);
+                // Keep the accepted admission alive while the close drains it.
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    ASSERT_EQ(ready.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
+              std::future_status::ready);
+    ASSERT_TRUE(ready.get());
+    {
+        GuiThreadSignalHarness gui;
+        EXPECT_FALSE(App::GetApplication().closeDocument(_docName.c_str()));
+        EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+        EXPECT_EQ(_doc->collaborationIdentity(), identity);
+    }
+    {
+        Base::PyGILStateLocker gil;
+        ASSERT_TRUE(PyGILState_Check());
+        EXPECT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
+    }
+    worker.join();
+    EXPECT_TRUE(observedClosing.load());
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    _doc = nullptr;
+}
+
+TEST_F(PropertyMutationCloseGuardTest, BlockingNotificationCloseAdviceReflectsMutationFrame)
+{
+    GuiThreadSignalHarness gui;
+    int closeAdmissions = 0;
+    fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](const App::Document& document) {
+                if (&document == _doc) {
+                    ++closeAdmissions;
+                }
+            });
+    const std::string getDocument = "import FreeCAD\nname = '" + _docName + "'\n";
+    {
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        runPython(getDocument +
+                  "try:\n"
+                  "    FreeCAD.closeDocument(name)\n"
+                  "except RuntimeError as error:\n"
+                  "    assert 'blocking document notification' in str(error), error\n"
+                  "    assert 'Document.closeAsync()' in str(error), error\n"
+                  "else:\n"
+                  "    raise AssertionError('close succeeded inside blocking notification')\n");
+    }
+    {
+        App::Document::PropertyMutationFrameGuard frame(*_doc);
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        runPython(getDocument +
+                  "try:\n"
+                  "    FreeCAD.closeDocument(name)\n"
+                  "except RuntimeError as error:\n"
+                  "    assert 'blocking document notification' in str(error), error\n"
+                  "    assert 'close after' in str(error), error\n"
+                  "    assert 'Document.closeAsync()' not in str(error), error\n"
+                  "else:\n"
+                  "    raise AssertionError('close succeeded during active mutation')\n");
+    }
+    EXPECT_EQ(closeAdmissions, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    runPython(getDocument + "FreeCAD.closeDocument(name)\n");
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    _doc = nullptr;
 }
 
 TEST_F(PropertyMutationCloseGuardTest, SiblingDocumentStillClosesDuringMutation)

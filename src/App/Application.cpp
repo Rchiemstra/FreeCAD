@@ -3725,6 +3725,23 @@ void Application::runApplication()
     }
 }
 
+void Application::closeDocumentsForShutdown()
+{
+    bool closed;
+    try {
+        closed = GetApplication().closeAllDocuments();
+    }
+    catch (const std::exception& error) {
+        throw Base::RuntimeError(std::string("FreeCAD document shutdown failed: ") + error.what());
+    }
+    catch (...) {
+        throw Base::RuntimeError("FreeCAD document shutdown failed");
+    }
+    if (!closed) {
+        throw Base::RuntimeError("FreeCAD could not close its documents during shutdown");
+    }
+}
+
 void Application::logStatus()
 {
     const std::string time_str = boost::posix_time::to_simple_string(

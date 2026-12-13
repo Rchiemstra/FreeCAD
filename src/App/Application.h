@@ -771,6 +771,9 @@ public:
     /// Run the application in a specific mode.
     static void runApplication();
 
+    /// Close all documents before terminal application teardown. Throws if close fails.
+    static void closeDocumentsForShutdown();
+
     friend Application &GetApplication();
 
     /// Get the application configuration map.
