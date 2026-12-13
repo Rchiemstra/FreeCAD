@@ -223,6 +223,7 @@ class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
 class GenericIsolatedRecomputeAccess;
 struct RecomputeBacklinkTarget;
+struct RecomputeObjectAttachment;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
 class DocumentExecutionLaneTestAccess;
@@ -2228,6 +2229,7 @@ private:
 private:
     friend class DocInfo;
     friend class PropertyXLink;
+    friend class PropertyExpressionEngine;
 
     class RecomputeDependencyRead;
     [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
@@ -2272,6 +2274,8 @@ private:
     };
 
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
+    [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
+    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment);
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document

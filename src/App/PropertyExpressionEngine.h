@@ -42,6 +42,7 @@ class XMLReader;
 
 namespace App
 {
+namespace Internal { struct RecomputeObjectAttachment; }
 
 class DocumentObject;
 class DocumentObjectExecReturn;
@@ -329,6 +330,8 @@ protected:
     void hasSetValue() override;
 
 private:
+    friend class Document;
+    void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     using Edge = std::pair<int, int>;
 // Note: use std::map instead of unordered_map to keep the binding order stable
 #if defined(FC_OS_MACOSX) || defined(FC_OS_BSD) || defined(_LIBCPP_VERSION)

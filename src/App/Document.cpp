@@ -9438,6 +9438,12 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
             token.ownerDocument = this;
             token.attached = true;
         }
+        {
+            const auto attachment = Internal::recomputeObjectAttachment(pcObject);
+            if (attachment) {
+                pcObject->ExpressionEngine.publishAttachedOwner(*attachment);
+            }
+        }
         d->collaborationInitializationSuppression.insert(pcObject);
 
         // Do no transactions if we do a rollback.
@@ -9957,6 +9963,25 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string
         throw Base::RuntimeError("Linked object is being removed");
     }
     return std::make_unique<XLinkObjectRead>(*this, std::move(pin), std::move(target));
+}
+
+std::unique_ptr<Document::XLinkObjectRead>
+Document::readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment)
+{
+    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
+        attachment.lifetimeGate.lock());
+    auto* document = pin->document();
+    if (!document || document != attachment.ownerDocument) {
+        return {};
+    }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    auto target = attachment.target.lock();
+    if (!target || !target->attached || target->xlinkRetiring
+        || target->ownerDocument != document || target->attachmentId != attachment.incarnation
+        || document->d->clearingXLinkObjects) {
+        return {};
+    }
+    return std::make_unique<XLinkObjectRead>(*document, std::move(pin), std::move(target));
 }
 
 std::vector<DocumentObject*>

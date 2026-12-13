@@ -39,6 +39,7 @@
 
 #include "PropertyExpressionEngine.h"
 #include "ExpressionVisitors.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 
 FC_LOG_LEVEL_INIT("App", true);
@@ -59,7 +60,12 @@ class ExpressionContainerRegistry
 {
 public:
     using Token = std::shared_ptr<const char>;
-    using Entry = std::pair<PropertyExpressionContainer*, Token>;
+    struct Entry
+    {
+        PropertyExpressionContainer* first;
+        Token second;
+        std::optional<Internal::RecomputeObjectAttachment> attachedOwner;
+    };
 
     void insert(PropertyExpressionContainer* container)
     {
@@ -71,6 +77,16 @@ public:
     {
         std::lock_guard lock(mutex);
         entries.erase(container);
+        attachedOwners.erase(container);
+    }
+
+    void publishOwner(PropertyExpressionContainer* container,
+                      const Internal::RecomputeObjectAttachment& owner)
+    {
+        std::lock_guard lock(mutex);
+        if (entries.contains(container)) {
+            attachedOwners.insert_or_assign(container, owner);
+        }
     }
 
     // New registrations participate in the next traversal. Withdrawn entries
@@ -78,7 +94,14 @@ public:
     std::vector<Entry> snapshot()
     {
         std::lock_guard lock(mutex);
-        return {entries.begin(), entries.end()};
+        std::vector<Entry> result;
+        result.reserve(entries.size());
+        for (const auto& [container, token] : entries) {
+            const auto found = attachedOwners.find(container);
+            result.push_back({container, token, found == attachedOwners.end()
+                ? std::nullopt : std::optional {found->second}});
+        }
+        return result;
     }
 
     bool contains(const Entry& entry)
@@ -91,6 +114,7 @@ public:
 private:
     std::mutex mutex;
     std::map<PropertyExpressionContainer*, Token> entries;
+    std::map<PropertyExpressionContainer*, Internal::RecomputeObjectAttachment> attachedOwners;
 };
 
 ExpressionContainerRegistry& expressionContainers()
@@ -435,6 +459,12 @@ struct PropertyExpressionEngine::Private
 TYPESYSTEM_SOURCE(App::PropertyExpressionEngine, App::PropertyExpressionContainer)
 
 
+void PropertyExpressionEngine::publishAttachedOwner(
+    const Internal::RecomputeObjectAttachment& owner)
+{
+    expressionContainers().publishOwner(this, owner);
+}
+
 PropertyExpressionEngine::PropertyExpressionEngine()
     : validator(0)
 {
@@ -449,9 +479,34 @@ PropertyExpressionEngine::PropertyExpressionEngine()
                     continue;
                 }
                 auto* container = entry.first;
-                auto* engine = dynamic_cast<PropertyExpressionEngine*>(container);
-                auto* owner = engine
-                    ? dynamic_cast<DocumentObject*>(engine->getContainer()) : nullptr;
+                const auto& attachment = entry.attachedOwner;
+                std::unique_ptr<Document::XLinkObjectRead> read;
+                std::unique_lock<std::recursive_mutex> ownerLock;
+                PropertyExpressionEngine* engine = nullptr;
+                DocumentObject* owner = nullptr;
+                if (attachment) {
+                    read = Document::readObjectAttachment(*attachment);
+                    if (!read) {
+                        continue;
+                    }
+                    owner = read->object();
+                    auto* document = owner->getDocument();
+                    ownerLock = std::unique_lock(document->collaborationCommitMutex(), std::try_to_lock);
+                    if (!ownerLock.owns_lock()) {
+                        throw Base::RuntimeError("Cannot rebuild expression dependencies while a document is editing");
+                    }
+                    if (!expressionContainers().contains(entry)
+                        || &owner->ExpressionEngine != container) {
+                        continue;
+                    }
+                    engine = &owner->ExpressionEngine;
+                }
+                else {
+                    // Additional expression-engine properties retain their
+                    // existing registry behavior until they publish owner identity.
+                    engine = dynamic_cast<PropertyExpressionEngine*>(container);
+                    owner = engine ? dynamic_cast<DocumentObject*>(engine->getContainer()) : nullptr;
+                }
                 if (!owner || !owner->isAttachedToDocument()
                     || owner->getDocument() == &source) {
                     continue;
