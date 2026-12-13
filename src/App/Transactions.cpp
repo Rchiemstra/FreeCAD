@@ -35,6 +35,7 @@
 #include "Document.h"
 #include "DocumentObject.h"
 #include "Property.h"
+#include "PropertyExpressionEngine.h"
 
 
 FC_LOG_LEVEL_INIT("App", true, true)
@@ -590,6 +591,14 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::TransactionObject, Base::Persistence)
 TransactionObject::TransactionObject() = default;
 
 TransactionObject::~TransactionObject() = default;
+
+void TransactionObject::PropData::SnapshotDeleter::operator()(Property* property) const
+{
+    // Transaction records own these copies; borrowed live properties never
+    // enter this deleter. Withdraw before the most-derived destructor runs.
+    PropertyExpressionContainer::withdrawTransactionSnapshot(property);
+    delete property;
+}
 
 void TransactionObject::applyDel(Document& /*Doc*/, TransactionalObject* /*pcObj*/)
 {}

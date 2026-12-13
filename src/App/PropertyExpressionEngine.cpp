@@ -119,6 +119,13 @@ PropertyExpressionContainer::~PropertyExpressionContainer()
     _ExprContainers.erase(this);
 }
 
+void PropertyExpressionContainer::withdrawTransactionSnapshot(Property* property)
+{
+    if (auto* container = dynamic_cast<PropertyExpressionContainer*>(property)) {
+        _ExprContainers.erase(container);
+    }
+}
+
 void PropertyExpressionContainer::slotRelabelDocument(const App::Document& doc)
 {
     // For use a private _ExprContainers to track all living

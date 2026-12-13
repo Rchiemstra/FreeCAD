@@ -102,6 +102,9 @@ protected:
                                        const App::DocumentObject& targetObj) = 0;
 
 private:
+    friend class TransactionObject;
+    // Called while a transaction snapshot is still a fully formed object.
+    static void withdrawTransactionSnapshot(Property* property);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);
     static void slotMoveDynamicProperty(const App::Property& prop,
