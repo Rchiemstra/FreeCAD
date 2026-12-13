@@ -46,6 +46,38 @@
 
 #include "Property.h"
 
+TEST(PropertyCloseAdmission, waitsForAnActiveOwnerDispatch)
+{
+    using namespace std::chrono_literals;
+    tests::initApplication();
+    const auto name = App::GetApplication().getUniqueDocumentName("PropertyCloseAdmission");
+    auto* document = App::GetApplication().newDocument(name.c_str());
+    ASSERT_NE(document, nullptr);
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    std::promise<void> entered;
+    auto enteredFuture = entered.get_future();
+    std::promise<void> release;
+    auto releaseFuture = release.get_future().share();
+    auto dispatch = std::async(std::launch::async, [&] {
+        lane->dispatchToOwner([&] {
+            entered.set_value();
+            releaseFuture.wait();
+        });
+    });
+    const bool started = enteredFuture.wait_for(tests::scaledTimeout(5s))
+        == std::future_status::ready;
+    EXPECT_TRUE(started);
+    if (started) {
+        EXPECT_FALSE(App::Internal::PropertyTestCloseAdmission::wait(*lane, 0ms));
+    }
+    release.set_value();
+    dispatch.get();
+    EXPECT_TRUE(App::Internal::PropertyTestCloseAdmission::wait(
+        *lane, tests::scaledTimeout(5s)));
+    EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+}
+
 TEST(PropertyLink, TestSetValues)
 {
     App::PropertyLinkSubList prop;

@@ -14,6 +14,8 @@
 #include <App/MutationClassification.h>
 #include <Base/Exception.h>
 #include <App/PropertyStandard.h>
+#include <App/PropertyLinks.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <Mod/Spreadsheet/App/Sheet.h>
@@ -22,6 +24,7 @@
 #include <src/App/InitApplication.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -49,6 +52,36 @@ public:
 
 namespace
 {
+
+std::atomic<const App::DocumentObject*> cacheForeignProbe {nullptr};
+std::atomic<const App::DocumentObject*> cacheLocalProbe {nullptr};
+std::atomic<unsigned> cacheForeignReads {0};
+std::atomic<unsigned> cacheLocalReads {0};
+
+void countCacheProducerOwnerRead(const App::DocumentObject* object)
+{
+    if (object == cacheForeignProbe.load(std::memory_order_relaxed)) {
+        cacheForeignReads.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (object == cacheLocalProbe.load(std::memory_order_relaxed)) {
+        cacheLocalReads.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+PyObject* beginCacheOwnerProbe(PyObject*, PyObject*)
+{
+    App::Internal::documentObjectGetDocumentTestHook().store(&countCacheProducerOwnerRead);
+    Py_RETURN_NONE;
+}
+
+PyObject* endCacheOwnerProbe(PyObject*, PyObject*)
+{
+    App::Internal::documentObjectGetDocumentTestHook().store(nullptr);
+    Py_RETURN_NONE;
+}
+
+PyMethodDef beginCacheProbeMethod = {"begin_cache_probe", beginCacheOwnerProbe, METH_NOARGS, nullptr};
+PyMethodDef endCacheProbeMethod = {"end_cache_probe", endCacheOwnerProbe, METH_NOARGS, nullptr};
 
 class PyObjectRef final
 {
@@ -252,6 +285,8 @@ protected:
             "    denial_snapshots = 0\n"
             "    derived_input = '=6+7'\n"
             "    require_derived_success = False\n"
+            "    before_recompute = None\n"
+            "    after_recompute = None\n"
             "    def execute(self, obj):\n"
             "        if not self.armed:\n"
             "            return\n"
@@ -270,7 +305,11 @@ protected:
             "        if self.capture_derived:\n"
             "            obj.Target.set('A1', 'Amount')\n"
             "            obj.Target.set('A2', self.derived_input)\n"
-            "        refreshed = obj.Target.recompute()\n"
+            "        if self.before_recompute: self.before_recompute()\n"
+            "        try:\n"
+            "            refreshed = obj.Target.recompute()\n"
+            "        finally:\n"
+            "            if self.after_recompute: self.after_recompute()\n"
             "        if self.require_derived_success and not refreshed:\n"
             "            self.denial_snapshot = (refreshed,\n"
             "                'A2' in obj.Target.PropertiesList,\n"
@@ -1556,6 +1595,64 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest,
 }
 
 }  // namespace
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest,
+       linkedProducerCacheAdmissionIgnoresForeignXLinkOwner)
+{
+    ScopedTemporaryDirectory files("spreadsheet-xlink-admission-");
+    const auto localPath = (files.path / "local.FCStd").string();
+    const auto foreignPath = (files.path / "foreign.FCStd").string();
+    _sheet->setCell("A1", "7");
+    ASSERT_TRUE(_document->recompute());
+    ASSERT_TRUE(_document->saveAs(localPath.c_str()));
+
+    const auto foreignName =
+        App::GetApplication().getUniqueDocumentName("spreadsheetForeignProducer");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    Base::ScopeGuard closeForeign([&] { App::GetApplication().closeDocument(foreignName.c_str()); });
+    auto* foreignOwner = foreign->addObject<App::DocumentObject>("ForeignOwner");
+    ASSERT_NE(foreignOwner, nullptr);
+    auto* foreignLink = dynamic_cast<App::PropertyXLink*>(
+        foreignOwner->addDynamicProperty("App::PropertyXLink", "Target"));
+    ASSERT_NE(foreignLink, nullptr);
+    ASSERT_TRUE(foreign->saveAs(foreignPath.c_str()));
+    ASSERT_NO_THROW(foreignLink->setValue(_sheet));
+    // Insert the foreign backlink first, before the executing local producer.
+    auto* producer = makeCellClearProducer(true, true);
+    useLiteralDerivedInput(producer);
+    cacheForeignReads.store(0);
+    cacheLocalReads.store(0);
+    cacheForeignProbe.store(foreignOwner);
+    cacheLocalProbe.store(producer);
+    Base::ScopeGuard resetHook([&] {
+        App::Internal::documentObjectGetDocumentTestHook().store(nullptr);
+        cacheForeignProbe.store(nullptr);
+        cacheLocalProbe.store(nullptr);
+    });
+    {
+        Base::PyGILStateLocker gil;
+        PyObjectRef object(producer->getPyObject());
+        PyObjectRef proxy(PyObject_GetAttrString(object.get(), "Proxy"));
+        ASSERT_NE(proxy.get(), nullptr);
+        PyObjectRef before(PyCFunction_New(&beginCacheProbeMethod, nullptr));
+        PyObjectRef after(PyCFunction_New(&endCacheProbeMethod, nullptr));
+        ASSERT_NE(before.get(), nullptr);
+        ASSERT_NE(after.get(), nullptr);
+        ASSERT_EQ(PyObject_SetAttrString(proxy.get(), "before_recompute", before.get()), 0);
+        ASSERT_EQ(PyObject_SetAttrString(proxy.get(), "after_recompute", after.get()), 0);
+    }
+    armCellClearProducer(producer);
+    producer->touch();
+    bool hasError = false;
+    static_cast<void>(_document->recompute({}, false, &hasError));
+    EXPECT_FALSE(hasError);
+    EXPECT_GT(cacheLocalReads.load(), 0U);
+    EXPECT_EQ(cacheForeignReads.load(), 0U);
+    auto* value = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A2"));
+    ASSERT_NE(value, nullptr);
+    EXPECT_EQ(value->getValue(), 13);
+}
 
 TEST_F(SpreadsheetCollaborationCompatibilityTest,
        linkedProducerDerivedReuseRejectsUnadoptedPersistentCell)

@@ -29,6 +29,11 @@
 #include <QMdiArea>
 #include <QString>
 
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
 #include "Window.h"
 #include "InputHint.h"
 
@@ -94,6 +99,28 @@ struct StatusBarItemSpec
     int order = 0;                     ///< Sort key within the slot (lower = closer to the centre).
     bool persistentVisibility = true;  ///< Persist the user's show/hide choice across sessions.
     int stretch = 0;                   ///< Layout stretch factor.
+};
+
+/**
+ * Save decisions made by one application-close preflight.
+ *
+ * A decision remains valid only for the document instance and persistent
+ * content tokens it was made against. Callers can therefore keep the
+ * authorization across modal callbacks and preflight only documents that were
+ * created or changed since then.
+ */
+struct CloseAllAuthorization
+{
+    struct Entry
+    {
+        App::Document* document {nullptr};
+        std::string uid;
+        std::array<std::uint64_t, 6> tokens {};
+        bool save {false};
+        bool applied {false};
+    };
+
+    std::vector<Entry> entries;
 };
 
 /**
@@ -283,6 +310,13 @@ public Q_SLOTS:
      * Closes all document window.
      */
     bool closeAllDocuments(bool close = true);
+    /**
+     * Closes all document windows while retaining every save decision in
+     * \a authorization. Documents created or changed between calls are
+     * preflighted again, so passive-view callbacks cannot bypass the save
+     * decision for a new document.
+     */
+    bool closeAllDocuments(bool close, CloseAllAuthorization& authorization);
     /** Pop up a message box asking for saving document
      */
     int confirmSave(App::Document* doc, QWidget* parent = nullptr, bool addCheckBox = false);
