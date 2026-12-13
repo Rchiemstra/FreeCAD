@@ -1051,15 +1051,24 @@ bool Document::collaborationNotificationsReplaying() const noexcept
     return d->collaborationReplayingNotifications.load(std::memory_order_acquire);
 }
 
-bool Document::collaborationStableReadBlocked() const noexcept
+bool Document::collaborationStableReadBoundaryBlocked() const noexcept
 {
     return d->collaborationCommitNotificationBarrier
         || d->collaborationReplayingNotifications || hasPendingTransaction()
         || transacting() || getBookedTransactionID() != 0 || isTransactionLocked()
-        || mustExecute()
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
         || !d->pendingRemove.empty();
+}
+
+bool Document::collaborationStableReadBlocked() const noexcept
+{
+    return collaborationStableReadBoundaryBlocked() || mustExecute();
+}
+
+bool Document::recomputeSourceReadBlocked() const
+{
+    return collaborationStableReadBoundaryBlocked() || recomputeDependencyGraphTouched();
 }
 
 bool Document::collaborationRecomputeCaptureBlocked() const noexcept
@@ -2972,7 +2981,15 @@ void Document::setStatus(const Status pos, const bool on) // NOLINT
         return;
     }
     enforceAtomicPresentationMutationTarget(*this);
-    d->StatusBits.set(static_cast<size_t>(pos), on);
+    if (pos == TempDoc) {
+        auto& state = *d->fileNameState;
+        std::lock_guard lock(state.mutex);
+        d->StatusBits.set(static_cast<size_t>(pos), on);
+        state.useTransientDir = on;
+    }
+    else {
+        d->StatusBits.set(static_cast<size_t>(pos), on);
+    }
 }
 
 // bool _has_cycle_dfs(const DependencyList & g, vertex_t u, default_color_type * color)
@@ -4214,6 +4231,7 @@ void Document::clearDocument() // NOLINT
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::clearDocument");
+    XLinkObjectClear xlinkClear(*this);
     const auto clearPublication = documentClearPublicationRequests(*this, d->objectArray);
     d->activeObject = nullptr;
 
@@ -4671,7 +4689,9 @@ Document::Document(const char* documentName, const char* documentLabel)
     bool pythonWrapperCreated = false;
     ConstructionDirectory directory(this);
     try {
+    d->fileNameState = std::make_shared<Internal::DocumentFileNameState>(myName);
     d->collaborationService.reset(new DocumentCollaborationService(*this));
+    d->collaborationService->lifetimeGate()->fileNameState = d->fileNameState;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
     if (Internal::constructionTestHook)
         Internal::constructionTestHook(*this, 1, nullptr, Internal::constructionTestContext);
@@ -7138,6 +7158,7 @@ void Document::restore(const char* filename,
                        const std::vector<std::string>& objNames)
 {
     enforceAtomicPresentationMutationTarget(*this);
+    std::optional<XLinkObjectClear> xlinkClear(std::in_place, *this);
     const bool previousFileChangeSuppression = d->suppressFileChangeTracking;
     d->suppressFileChangeTracking = true;
     BOOST_SCOPE_EXIT_ALL(&) {
@@ -7172,6 +7193,7 @@ void Document::restore(const char* filename,
         static_cast<void>(d->collaborationRevisions.publish(clearPublication));
     }
     d->collaborationObjectIdentities.clear();
+    xlinkClear.reset();
 
     if (signal) {
         GetApplication().signalNewDocument(*this, true);
@@ -7450,6 +7472,23 @@ const char* Document::getProgramVersion() const
 const char* Document::getFileName() const
 {
     return testStatus(TempDoc) ? TransientDir.getValue() : FileName.getValue();
+}
+
+std::string Document::getFileNameSnapshot() const
+{
+    return d->fileNameState->snapshot();
+}
+
+void Document::storeFileNameProperty(const PropertyString& property,
+                                     std::string& value,
+                                     std::string& replacement)
+{
+    // Allocate before storing either value, then publish the same path to the model and gate.
+    auto snapshot = replacement;
+    auto& state = *d->fileNameState;
+    std::lock_guard lock(state.mutex);
+    value.swap(replacement);
+    (&property == &FileName ? state.fileName : state.transientDir).swap(snapshot);
 }
 
 bool Document::parkTransactionForNestedCommit()
@@ -7895,6 +7934,96 @@ std::vector<DocumentObject*> Document::getInList(const DocumentObject* me) const
     return result;
 }
 
+// A recompute plan traverses foreign objects to preserve dependency ordering,
+// but it only schedules local objects. Retain the foreign admissions until
+// the graph is sorted, then release them before submitting any work.
+class Document::RecomputeDependencyRead
+{
+public:
+    class Unavailable : public Base::RuntimeError
+    {
+    public:
+        using Base::RuntimeError::RuntimeError;
+    };
+
+private:
+    struct ForeignDocument
+    {
+        std::shared_ptr<DocumentCollaborationService::LifecyclePin> pin;
+        Document* document;
+        std::unique_lock<std::recursive_mutex> commitLock;
+
+        explicit ForeignDocument(const Internal::RecomputeObjectAttachment& attachment)
+            : pin(std::make_shared<DocumentCollaborationService::LifecyclePin>(
+                  attachment.lifetimeGate.lock()))
+            , document(pin->document())
+        {
+            if (!document || document != attachment.ownerDocument) {
+                throw Unavailable("Dependency document is closing");
+            }
+            commitLock = std::unique_lock(document->collaborationCommitMutex(), std::try_to_lock);
+            if (!commitLock.owns_lock()
+                || document->collaborationIdentity().state != DocumentLifecycleState::Live
+                || document->collaborationNestedRecomputeCaptureBlocked()
+                || document->testStatus(Document::Recomputing)
+                || document->testStatus(Document::Restoring)
+                || document->testStatus(Document::Importing)) {
+                throw Unavailable("Dependency document is busy. Retry recompute after it finishes.");
+            }
+            document->beginCollaborationStableReadCapture();
+        }
+
+        ~ForeignDocument()
+        {
+            document->finishCollaborationStableReadCapture();
+        }
+    };
+
+public:
+    explicit RecomputeDependencyRead(const Document& owner)
+        : owner(owner)
+    {}
+
+    bool admit(const DocumentObject* object)
+    {
+        if (foreignObjects.contains(object)) {
+            return true;
+        }
+        const auto attachment = Internal::recomputeObjectAttachment(object);
+        if (!attachment) {
+            return false;
+        }
+        if (attachment->ownerDocument == &owner) {
+            return true;
+        }
+        auto source = foreignDocuments.find(attachment->ownerDocument);
+        if (source == foreignDocuments.end()) {
+            auto read = std::make_unique<ForeignDocument>(*attachment);
+            source = foreignDocuments.emplace(attachment->ownerDocument, std::move(read)).first;
+        }
+        auto& admitted = *source->second;
+        std::unique_ptr<XLinkObjectRead> read;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            const auto target = attachment->target.lock();
+            if (!target || !target->attached || target->xlinkRetiring
+                || target->attachmentId != attachment->incarnation
+                || target->ownerDocument != admitted.document || target->object != object
+                || admitted.document->d->clearingXLinkObjects) {
+                return false;
+            }
+            read = std::make_unique<XLinkObjectRead>(*admitted.document, admitted.pin, target);
+        }
+        foreignObjects.emplace(object, std::move(read));
+        return true;
+    }
+
+private:
+    const Document& owner;
+    std::unordered_map<const Document*, std::unique_ptr<ForeignDocument>> foreignDocuments;
+    std::unordered_map<const DocumentObject*, std::unique_ptr<XLinkObjectRead>> foreignObjects;
+};
+
 // This function unifies the old _rebuildDependencyList() and
 // getDependencyList().  The algorithm basically obtains the object dependency
 // by recrusivly visiting the OutList of each object in the given object array.
@@ -7913,7 +8042,8 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
                                  std::vector<DocumentObject*>* depObjs,
                                  DependencyList* depList,
                                  std::map<DocumentObject*, Vertex>* objectMap,
-                                 bool* touchCheck = nullptr)
+                                 bool* touchCheck = nullptr,
+                                 const std::function<bool(const DocumentObject*)>& admit = {})
 {
     std::map<DocumentObject*, std::vector<DocumentObject*>> outLists;
     std::deque<DocumentObject*> objs;
@@ -7925,13 +8055,16 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
         depList->clear();
     }
 
-    auto getOutListFineGrained = [](DocumentObject* obj, int op) {
+    auto getOutListFineGrained = [&admit](DocumentObject* obj, int op) {
         // Convert an OutListProp to a regular outlist with only DocumentObject*
         std::vector<DocumentObject*> outList;
         std::unordered_set<DocumentObject*> outListSet; // For O(1) avg lookup
 
         std::vector<DepEdge> outListProp = obj->getOutListProp(op);
         for (const auto& [objFrom, propFrom, objTo, propNameTo] : outListProp) {
+            if (admit && !admit(objTo)) {
+                continue;
+            }
             // Add dependencies on HEAD
             if (propNameTo.empty()) {
                 if (outListSet.insert(objTo).second) {
@@ -7956,7 +8089,7 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
         while (!objs.empty()) {
             auto objF = objs.front();
             objs.pop_front();
-            if (!objF || !objF->isAttachedToDocument()) {
+            if (!objF || !(admit ? admit(objF) : objF->isAttachedToDocument())) {
                 continue;
             }
 
@@ -7993,8 +8126,9 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
     if (objectMap && depList) {
         for (const auto& [key, objects] : outLists) {
             for (auto obj : objects) {
-                if (obj && obj->isAttachedToDocument()) {
-                    add_edge((*objectMap)[key], (*objectMap)[obj], *depList);
+                const auto vertex = objectMap->find(obj);
+                if (vertex != objectMap->end()) {
+                    add_edge(objectMap->at(key), vertex->second, *depList);
                 }
             }
         }
@@ -8004,9 +8138,16 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
 std::vector<DocumentObject*>
 Document::getDependencyList(const std::vector<DocumentObject*>& objs, int options)
 {
+    return getDependencyListWithAdmission(objs, options, {});
+}
+
+std::vector<DocumentObject*> Document::getDependencyListWithAdmission(
+    const std::vector<DocumentObject*>& objs, int options,
+    const std::function<bool(const DocumentObject*)>& admit)
+{
     std::vector<DocumentObject*> ret;
     if ((options & DepSort) == 0) {
-        buildDependencyList(objs, options, &ret, nullptr, nullptr);
+        buildDependencyList(objs, options, &ret, nullptr, nullptr, nullptr, admit);
         return ret;
     }
 
@@ -8014,7 +8155,7 @@ Document::getDependencyList(const std::vector<DocumentObject*>& objs, int option
     std::map<DocumentObject*, Vertex> objectMap;
     std::map<Vertex, DocumentObject*> vertexMap;
 
-    buildDependencyList(objs, options, nullptr, &depList, &objectMap);
+    buildDependencyList(objs, options, nullptr, &depList, &objectMap, nullptr, admit);
 
     for (auto& v : objectMap) {
         vertexMap[v.second] = v.first;
@@ -8266,9 +8407,16 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
             requested.push_back(object);
         }
     }
-    const auto ordered = getDependencyList(
-        objs.empty() ? d->objectArray : requested,
-        DepSort | options);
+    const auto ordered = [&] {
+        // Foreign retirement serializes against the dependent document's
+        // commit mutex before changing its link properties. Keep those
+        // properties stable from outgoing capture through admission.
+        std::lock_guard lock(collaborationCommitMutex());
+        RecomputeDependencyRead read(*this);
+        return getDependencyListWithAdmission(
+            objs.empty() ? d->objectArray : requested, DepSort | options,
+            [&read](const DocumentObject* object) { return read.admit(object); });
+    }();
     // Legacy recompute decides whether each downstream object must execute
     // only after its upstream dependencies have committed.  A detached plan
     // must therefore include the in-document downstream closure of every
@@ -9279,7 +9427,10 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
             auto gate = lane ? collaborationService().lifetimeGate() : nullptr;
             const auto instanceId = lane ? lane->identity().documentInstanceId : 0;
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            auto& token = *pcObject->_recomputeBacklinkTarget;
+            const auto& target = pcObject->_recomputeBacklinkTarget;
+            d->xlinkTargets.insert_or_assign(ObjectName, target);
+            Internal::publishRecomputeObjectAttachment(target);
+            auto& token = *target;
             token.lifetimeGate = std::move(gate);
             token.documentInstanceId = instanceId;
             token.objectId = pcObject->_Id;
@@ -9450,6 +9601,19 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         return;
     }
 
+    const auto retiring = pcObject->_recomputeBacklinkTarget;
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        if (retiring->xlinkReaders != 0 || retiring->xlinkRetiring) {
+            throw Base::RuntimeError("Object is in use by an external link");
+        }
+        retiring->xlinkRetiring = true;
+    }
+    const Base::ScopeGuard retirement([&] {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        retiring->xlinkRetiring = false;
+    });
+
     // Keep every affected dependent pinned and serialized through retirement.
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
@@ -9576,6 +9740,8 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         pcObject->setStatus(ObjectStatus::Remove, false);  // Unset the bit to be on the safe side
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            d->xlinkTargets.erase(pos->first);
+            Internal::withdrawRecomputeObjectAttachment(*pcObject->_recomputeBacklinkTarget);
             pcObject->_recomputeBacklinkTarget->attached = false;
             pcObject->_recomputeBacklinkTarget->ownerDocument = nullptr;
             pcObject->_recomputeBacklinkTarget->clearBinding();
@@ -9717,6 +9883,80 @@ void Document::clearObjectDependenciesForDocumentTeardown()
     for (auto* owner : d->objectArray) {
         owner->ExpressionEngine.breakLink(owner, true);
     }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    for (auto* object : d->objectArray) {
+        auto& target = *object->_recomputeBacklinkTarget;
+        Internal::withdrawRecomputeObjectAttachment(target);
+        target.attached = false;
+        target.ownerDocument = nullptr;
+        target.clearBinding();
+    }
+    d->xlinkTargets.clear();
+}
+
+Document::XLinkObjectRead::XLinkObjectRead(
+    Document& document,
+    std::shared_ptr<void> pin,
+    std::shared_ptr<Internal::RecomputeBacklinkTarget> target)
+    : document(document)
+    , pin(std::move(pin))
+    , target(std::move(target))
+{
+    // Constructed under the backlink lock after validating the attachment.
+    ++document.d->xlinkObjectReaders;
+    ++this->target->xlinkReaders;
+}
+
+Document::XLinkObjectRead::~XLinkObjectRead()
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    --document.d->xlinkObjectReaders;
+    --target->xlinkReaders;
+}
+
+DocumentObject* Document::XLinkObjectRead::object() const noexcept
+{
+    return target->object;
+}
+
+Document::XLinkObjectClear::XLinkObjectClear(Document& document)
+    : document(document)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (document.d->xlinkObjectReaders != 0 || document.d->clearingXLinkObjects) {
+        throw Base::RuntimeError("Document objects are in use by an external link");
+    }
+    document.d->clearingXLinkObjects = true;
+}
+
+Document::XLinkObjectClear::~XLinkObjectClear()
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    document.d->clearingXLinkObjects = false;
+}
+
+std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string_view name)
+{
+    auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(collaborationService()).lock());
+    if (!pin) {
+        throw Base::RuntimeError("Linked document is closing");
+    }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (d->clearingXLinkObjects) {
+        throw Base::RuntimeError("Linked document objects are being replaced");
+    }
+    const auto it = d->xlinkTargets.find(name);
+    if (it == d->xlinkTargets.end()) {
+        return {};
+    }
+    auto target = it->second.lock();
+    if (!target || !target->attached || target->ownerDocument != this) {
+        return {};
+    }
+    if (target->xlinkRetiring) {
+        throw Base::RuntimeError("Linked object is being removed");
+    }
+    return std::make_unique<XLinkObjectRead>(*this, std::move(pin), std::move(target));
 }
 
 std::vector<DocumentObject*>
@@ -10194,9 +10434,28 @@ Document::getPathsByOutList(const DocumentObject* from, const DocumentObject* to
 
 bool Document::mustExecute() const
 {
+    return mustExecuteWithAdmission({});
+}
+
+bool Document::recomputeDependencyGraphTouched() const
+{
+    RecomputeDependencyRead read(*this);
+    try {
+        return mustExecuteWithAdmission(
+            [&read](const DocumentObject* object) { return read.admit(object); });
+    }
+    catch (const RecomputeDependencyRead::Unavailable&) {
+        // A source that cannot be inspected cannot establish a clean graph.
+        return true;
+    }
+}
+
+bool Document::mustExecuteWithAdmission(
+    const std::function<bool(const DocumentObject*)>& admit) const
+{
     if (PropertyXLink::hasXLink(this)) {
         bool touched = false;
-        buildDependencyList(d->objectArray, 0, nullptr, nullptr, nullptr, &touched);
+        buildDependencyList(d->objectArray, 0, nullptr, nullptr, nullptr, &touched, admit);
         return touched;
     }
 

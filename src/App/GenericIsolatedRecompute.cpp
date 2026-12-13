@@ -14,6 +14,7 @@
 #include "PropertyLinks.h"
 #include "PropertyPythonObject.h"
 #include "private/CollaborativeOperationRegistryInternal.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
@@ -80,7 +81,7 @@ public:
                 || _source->testStatus(Document::Restoring)
                 || _source->testStatus(Document::Importing)
                 || _source->testStatus(Document::PartialDoc)
-                || _source->collaborationStableReadBlocked()
+                || _source->recomputeSourceReadBlocked()
                 || _source->recomputeCoordinator().hasUnresolvedWork()) {
                 refuse();
             }
@@ -104,9 +105,14 @@ public:
             return *_source;
         }
 
-        static std::weak_ptr<CollaborationServiceLifetimeGate> lifetimeGate(Document& source)
+        bool hasAttachment(const RecomputeObjectAttachment& attachment,
+                           const DocumentObject* object) const
         {
-            return source.collaborationService().lifetimeGate();
+            std::lock_guard lock(recomputeBacklinkMutex());
+            const auto target = attachment.target.lock();
+            return target && target->attached && !target->xlinkRetiring
+                && target->attachmentId == attachment.incarnation
+                && target->object == object && target->ownerDocument == _source;
         }
 
     private:
@@ -550,8 +556,8 @@ bool isNullProxyExternalLinkHolderBookkeepingTarget(
     const auto dependencies = object.getOutList();
     return !dependencies.empty()
         && std::ranges::all_of(dependencies, [&object](const auto* dependency) {
-               return dependency
-                   && dependency->getDocument() == object.getDocument()
+               const auto attachment = App::Internal::recomputeObjectAttachment(dependency);
+               return attachment && attachment->ownerDocument == object.getDocument()
                    && isSafePlainAppLinkBookkeepingTarget(*dependency);
            });
 }
@@ -1743,8 +1749,8 @@ std::vector<App::DocumentObject*> collectClosure(
         if (!seen.insert(object).second) {
             continue;
         }
-        if (!object || object->getDocument() != &document
-            || !object->isAttachedToDocument()) {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!attachment || attachment->ownerDocument != &document) {
             throw std::invalid_argument(
                 "generic recompute has an unresolved cross-document dependency");
         }
@@ -1765,23 +1771,24 @@ std::vector<App::DocumentObject*> collectClosure(
         }
         closure.push_back(object);
         for (auto* dependency : object->getOutList()) {
-            if (!dependency || dependency->getDocument() != &document) {
-                if (settledOwnerInputs && dependency && externalInputs
+            const auto inputAttachment = App::Internal::recomputeObjectAttachment(dependency);
+            if (!inputAttachment || inputAttachment->ownerDocument != &document) {
+                if (settledOwnerInputs && inputAttachment && externalInputs
                     && !object->ExpressionEngine.isTouched()) {
                     const auto nativeInputs = object->getOutListProp(
                         App::DocumentObject::OutListNoExpression);
-                    auto* source = dependency->getDocument();
-                    if (source && std::ranges::none_of(nativeInputs, [dependency](const auto& edge) {
+                    if (std::ranges::none_of(nativeInputs, [dependency](const auto& edge) {
                             return edge.toObj == dependency;
                         })) {
                         App::Internal::GenericIsolatedRecomputeAccess::SourceReadGuard
-                            read(document, *source);
-                        if (dependency->isAttachedToDocument()) {
+                            read(document, inputAttachment->lifetimeGate.lock());
+                        if (read.hasAttachment(*inputAttachment, dependency)) {
+                            const auto& source = read.document();
                             externalInputs->push_back({
-                                read.lifetimeGate(*source),
-                                source->collaborationIdentity(), dependency->getNameInDocument(),
-                                source->collaborationObjectIdentity(*dependency),
-                                sourcePublicationSequence(*source)});
+                                inputAttachment->lifetimeGate,
+                                source.collaborationIdentity(), dependency->getNameInDocument(),
+                                source.collaborationObjectIdentity(*dependency),
+                                sourcePublicationSequence(source)});
                             continue;
                         }
                     }
@@ -1827,7 +1834,8 @@ bool closureOptsIntoWorkerExecution(const App::Document& document, App::Document
         if (!object || !seen.insert(object).second) {
             continue;
         }
-        if (object->getDocument() != &document || !object->isAttachedToDocument()) {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!attachment || attachment->ownerDocument != &document) {
             // Not this probe's call: collectClosure() rejects a cross-document
             // or detached member fail-closed, so leave that refusal to it.
             continue;
@@ -2339,6 +2347,26 @@ void ensureGenericIsolatedRecomputeRegistered()
 namespace
 {
 
+// Built-in XLink getters capture attachment identity without inspecting the
+// target object. Filter their results before another property can consume the
+// accumulated coarse out list. Custom link types retain virtual dispatch.
+void appendLocalPlanLinks(
+    const PropertyLinkBase& property,
+    const std::unordered_set<const DocumentObject*>& liveMembers,
+    std::vector<DocumentObject*>& result)
+{
+    const auto firstNewLink = result.size();
+    property.getLinks(result);
+    const auto& type = typeid(property);
+    if (type == typeid(PropertyXLink) || type == typeid(PropertyXLinkSub)
+        || type == typeid(PropertyXLinkSubHidden) || type == typeid(PropertyXLinkSubList)
+        || type == typeid(PropertyXLinkList)) {
+        auto foreign = std::remove_if(result.begin() + firstNewLink, result.end(),
+                                      [&](const auto* target) { return !liveMembers.contains(target); });
+        result.erase(foreign, result.end());
+    }
+}
+
 /** The edges the recompute plan must order its nodes by.
  *
  * Mirrors the getOutListFineGrained() lambda in Document::buildDependencyList().
@@ -2347,15 +2375,49 @@ namespace
  * written by its dependents, so depending on the object as a whole turns a
  * legal property-level edge into a cycle and the plan is rejected outright.
  */
-std::vector<DocumentObject*> planDependencies(DocumentObject& object)
+std::vector<DocumentObject*> planDependencies(
+    DocumentObject& object, const std::unordered_set<const DocumentObject*>& liveMembers)
 {
-    if (!GetApplication().isFineGrainedRecomputeEnabled()) {
-        return object.getOutList();
-    }
+    // Match DocumentObject's out-list aggregation, including extension
+    // properties and its separate ExpressionEngine contribution. Filter for
+    // local membership before inspecting input-property metadata.
+    const bool fineGrained = GetApplication().isFineGrainedRecomputeEnabled();
+    std::vector<Property*> properties;
+    object.getPropertyList(properties);
+    std::vector<DocumentObject*> propertyLinks;
     std::vector<DocumentObject*> outList;
     std::unordered_set<DocumentObject*> seen;
-    for (const auto& [fromObj, fromProp, toObj, toProp] : object.getOutListProp(0)) {
-        if (!toObj) {
+    for (auto* property : properties) {
+        auto* link = freecad_cast<PropertyLinkBase*>(property);
+        if (!link || (fineGrained && link == &object.ExpressionEngine)) {
+            continue;
+        }
+        if (fineGrained) {
+            // getOutListProp() gives each property its own output vector.
+            std::vector<DocumentObject*> links;
+            appendLocalPlanLinks(*link, liveMembers, links);
+            for (auto* target : links) {
+                if (liveMembers.contains(target) && seen.insert(target).second) {
+                    outList.push_back(target);
+                }
+            }
+        }
+        else {
+            // getOutList() passes the accumulated vector to each override.
+            appendLocalPlanLinks(*link, liveMembers, propertyLinks);
+        }
+    }
+    if (!fineGrained) {
+        appendLocalPlanLinks(object.ExpressionEngine, liveMembers, propertyLinks);
+        std::erase_if(propertyLinks, [&](const auto* target) { return !liveMembers.contains(target); });
+        return propertyLinks;
+    }
+    std::vector<std::pair<std::string, DocumentObject*>> expressionLinks;
+    object.ExpressionEngine.getLinksProp(expressionLinks);
+    for (const auto& [toProp, toObj] : expressionLinks) {
+        // This plan orders local features. Check membership before reading
+        // a target's input-property metadata.
+        if (!liveMembers.contains(toObj)) {
             continue;
         }
         if (toProp.empty()) {
@@ -2525,9 +2587,8 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
         // know this up front, not only after execute() has already run.
         node.ownerThreadExecution = ownerThreadExecution || !object->canRecomputeOnWorker();
         node.provenance = std::string(provenance);
-        for (auto* dependency : planDependencies(*object)) {
-            if (dependency && dependency != object && dependency->getDocument() == &document
-                && dependency->getNameInDocument()
+        for (auto* dependency : planDependencies(*object, liveMembers)) {
+            if (dependency != object && dependency->getNameInDocument()
                 && byName.contains(dependency->getNameInDocument())) {
                 node.dependencies.emplace_back(dependency->getNameInDocument());
             }

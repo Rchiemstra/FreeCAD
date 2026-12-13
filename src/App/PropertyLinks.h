@@ -1403,6 +1403,12 @@ protected:
 
     void restoreLink(App::DocumentObject*);
 
+    void setResolvedValue(App::DocumentObject* value,
+                          std::vector<std::string>&& subs,
+                          std::vector<ShadowSub>&& shadows,
+                          DocInfoPtr resolvedDocument,
+                          std::string resolvedPath);
+
     void copyTo(PropertyXLink& other,
                 App::DocumentObject* linked = nullptr,
                 std::vector<std::string>* subs = nullptr) const;
