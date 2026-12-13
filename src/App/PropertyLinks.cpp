@@ -4674,7 +4674,8 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
         return;
     }
 
-    if (lValue && (!lValue->isAttachedToDocument() || !lValue->getDocument())) {
+    const auto targetAttachment = Internal::recomputeObjectAttachment(lValue);
+    if (lValue && !targetAttachment) {
         throw Base::ValueError("Invalid object");
     }
 
@@ -4688,19 +4689,14 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
     }
 
     auto* ownerDocument = owner->getDocument();
-    auto* targetDocument = lValue ? lValue->getDocument() : nullptr;
     std::string name;
     std::unique_ptr<Document::XLinkObjectRead> targetAccess;
-    if (lValue && targetDocument != ownerDocument) {
-        const auto* targetName = lValue->getNameInDocument();
-        if (!targetDocument || !targetName) {
-            throw Base::ValueError("Invalid linked object");
-        }
-        name = targetName;
-        targetAccess = targetDocument->readXLinkObject(name);
-        if (!targetAccess || targetAccess->object() != lValue) {
+    if (targetAttachment && targetAttachment->ownerDocument != ownerDocument) {
+        targetAccess = Document::readAttachedXLinkObject(*targetAttachment, lValue);
+        if (!targetAccess) {
             throw Base::RuntimeError("Linked object is no longer available");
         }
+        name = targetAccess->object()->getNameInDocument();
     }
 
     auto attachment = prepareXLinkAttachment(
@@ -4710,6 +4706,7 @@ void PropertyXLink::setResolvedValue(App::DocumentObject* lValue,
     DocInfoPtr info;
     if (lValue) {
         if (targetAccess) {
+            auto* targetDocument = targetAccess->object()->getDocument();
             if (resolvedDocument) {
                 if (resolvedDocument->attachedDocument() != targetDocument) {
                     throw Base::RuntimeError("Linked document changed during assignment");

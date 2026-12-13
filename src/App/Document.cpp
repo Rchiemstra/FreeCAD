@@ -9949,14 +9949,39 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string
     if (it == d->xlinkTargets.end()) {
         return {};
     }
-    auto target = it->second.lock();
+    return admitXLinkObjectLocked(pin, it->second.lock());
+}
+
+std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
+    const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected)
+{
+    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
+        attachment.lifetimeGate.lock());
+    auto* document = pin->document();
+    if (!document || document != attachment.ownerDocument) {
+        throw Base::RuntimeError("Linked document is closing");
+    }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (document->d->clearingXLinkObjects) {
+        throw Base::RuntimeError("Linked document objects are being replaced");
+    }
+    auto target = attachment.target.lock();
+    if (!target || target->attachmentId != attachment.incarnation || target->object != expected) {
+        return {};
+    }
+    return document->admitXLinkObjectLocked(pin, std::move(target));
+}
+
+std::unique_ptr<Document::XLinkObjectRead> Document::admitXLinkObjectLocked(
+    const std::shared_ptr<void>& pin, std::shared_ptr<Internal::RecomputeBacklinkTarget> target)
+{
     if (!target || !target->attached || target->ownerDocument != this) {
         return {};
     }
     if (target->xlinkRetiring) {
         throw Base::RuntimeError("Linked object is being removed");
     }
-    return std::make_unique<XLinkObjectRead>(*this, std::move(pin), std::move(target));
+    return std::make_unique<XLinkObjectRead>(*this, pin, std::move(target));
 }
 
 std::vector<DocumentObject*>

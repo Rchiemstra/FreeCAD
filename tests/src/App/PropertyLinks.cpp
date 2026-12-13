@@ -26,6 +26,7 @@
 
 #include "App/Application.h"
 #include "App/Document.h"
+#include "App/DocumentCollaborationService.h"
 #include "App/DocumentObject.h"
 #include "App/DocumentObjectGroup.h"
 #include "App/DocumentObserver.h"
@@ -1538,7 +1539,19 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinkCopyPasteReplacementAndDe
     ASSERT_NE(compound, nullptr);
     compound->setValues(std::vector<App::DocumentObject*> {first, second});
 
-    link->setValue(first, std::vector<std::string>{"Face1"});
+    bool retainedDuringNotification = false;
+    {
+        fastsignals::scoped_connection observer = _ownerA->signalBeforeChange.connect(
+            [&](const App::DocumentObject&, const App::Property& property) {
+                if (&property == link) {
+                    retainedDuringNotification =
+                        source->collaborationService().closeAdmissionActive();
+                }
+            });
+        link->setValue(first, std::vector<std::string>{"Face1"});
+    }
+    EXPECT_TRUE(retainedDuringNotification);
+    EXPECT_FALSE(source->collaborationService().closeAdmissionActive());
     EXPECT_EQ(link->getValue(), first);
     std::vector<App::DocumentObject*> links;
     link->getLinks(links);
@@ -1759,6 +1772,10 @@ TEST_F(PropertyLinksReferenceRegistryTest, LocalXLinkReplacementAndHiddenEnumera
     link->setValue(second, "Face2");
     EXPECT_EQ(link->getValue(), second);
     EXPECT_STREQ(link->getSubName(), "Face2");
+
+    App::FeatureTest unattached;
+    EXPECT_THROW(link->setValue(&unattached), Base::ValueError);
+    EXPECT_EQ(link->getValue(), second);
 
     ForeignDocument unsaved("xlink_unsaved");
     auto* foreign = unsaved.document->addObject<App::FeatureTest>("Target");
