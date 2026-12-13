@@ -1158,6 +1158,11 @@ void PropertyLink::resetLink()
 
 void PropertyLink::resetLinkNoNotify()
 {
+    if (dynamic_cast<PropertyXLink*>(this) && DocumentObject::_retireBackLinkPair(*this)) {
+        _pcLink = nullptr;
+        return;
+    }
+
     // in case this property gets dynamically removed
     // maintain the back link in the DocumentObject class if it is from a document object
     if (_pcScope != LinkScope::Hidden && _pcLink && getContainer()
@@ -4368,6 +4373,18 @@ void PropertyLinkBase::breakLinks(App::DocumentObject* link,
 
 TYPESYSTEM_SOURCE(App::PropertyXLink, App::PropertyLink)
 
+namespace
+{
+
+bool usesPairedBacklinks(const PropertyXLink& link)
+{
+    const auto* parent = link.parent();
+    return parent && (typeid(*parent) == typeid(PropertyXLinkSubList)
+                      || typeid(*parent) == typeid(PropertyXLinkList));
+}
+
+} // namespace
+
 PropertyXLink::PropertyXLink(bool _allowPartial, PropertyLinkBase* parent)
     : parentProp(parent)
 {
@@ -4496,8 +4513,13 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
     aboutToSetValue();
 
     if (!owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-        lValue->_addBackLink(owner);
-        lValue->_addBackLinkProp(getName(), owner);
+        if (usesPairedBacklinks(*this)) {
+            lValue->_addBackLinkPair(owner, *this, getName());
+        }
+        else {
+            lValue->_addBackLink(owner);
+            lValue->_addBackLinkProp(getName(), owner);
+        }
     }
 
     _pcLink = lValue;
@@ -4556,7 +4578,16 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
 
     setFlag(LinkDetached, false);
 
-    if (!owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
+    const bool paired = usesPairedBacklinks(*this);
+    if (paired) {
+        if (lValue && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
+            lValue->_addBackLinkPair(owner, *this, getName());
+        }
+        else {
+            DocumentObject::_retireBackLinkPair(*this);
+        }
+    }
+    else if (!owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
         if (_pcLink) {
             _pcLink->_removeBackLink(owner);
             _pcLink->_removeBackLinkProp(getName(), owner);
@@ -4568,7 +4599,14 @@ void PropertyXLink::setValue(App::DocumentObject* lValue,
     }
 
     if (docInfo != info) {
-        unlink();
+        if (paired) {
+            if (docInfo) {
+                docInfo->remove(this);
+            }
+        }
+        else {
+            unlink();
+        }
         docInfo = info;
     }
     if (!docInfo) {
@@ -4617,7 +4655,10 @@ void PropertyXLink::setValue(std::string&& filename,
     setFlag(LinkDetached, false);
     aboutToSetValue();
 
-    if (_pcLink && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
+    if (usesPairedBacklinks(*this)) {
+        DocumentObject::_retireBackLinkPair(*this);
+    }
+    else if (_pcLink && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
         _pcLink->_removeBackLink(owner);
         _pcLink->_removeBackLinkProp(getName(), owner);
     }
@@ -6215,22 +6256,37 @@ std::vector<std::string> PropertyXLinkSubList::getSubValues(App::DocumentObject*
     return {};
 }
 
+void PropertyXLinkSubList::collectAttachedLinks(std::vector<DocumentObject*>& objects, bool all,
+                                               std::vector<const PropertyLinkBase*>* sources) const
+{
+    if (!all && _pcScope == LinkScope::Hidden) {
+        return;
+    }
+    objects.reserve(objects.size() + _Links.size());
+    if (sources) {
+        sources->reserve(sources->size() + _Links.size());
+    }
+    for (const auto& link : _Links) {
+        auto* object = link.getValue();
+        if (object && object->isAttachedToDocument()) {
+            objects.push_back(object);
+            if (sources) {
+                sources->push_back(&link);
+            }
+        }
+    }
+}
+
 void PropertyXLinkSubList::getLinks(std::vector<App::DocumentObject*>& objs,
                                     bool all,
                                     std::vector<std::string>* subs,
                                     bool newStyle) const
 {
+    if (!subs) {
+        collectAttachedLinks(objs, all, nullptr);
+        return;
+    }
     if (all || _pcScope != LinkScope::Hidden) {
-        if (!subs) {
-            objs.reserve(objs.size() + _Links.size());
-            for (auto& l : _Links) {
-                auto obj = l.getValue();
-                if (obj && obj->isAttachedToDocument()) {
-                    objs.push_back(obj);
-                }
-            }
-            return;
-        }
         size_t count = 0;
         for (auto& l : _Links) {
             auto obj = l.getValue();

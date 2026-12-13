@@ -55,6 +55,9 @@ struct RecomputeBacklinkTarget
     bool attached {false};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};
+    // Sources aligned with the owning object's cached out-list rows.
+    std::vector<const PropertyLinkBase*> outListSources;
+    std::vector<const PropertyLinkBase*> outListPropSources;
     std::vector<DocumentObject*> inList;
     std::vector<DepEdge> inListProp;
     std::vector<RecomputeBacklink> recomputeBacklinks;

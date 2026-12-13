@@ -1616,6 +1616,11 @@ protected:
     void detachChildLinks();
 
     std::list<PropertyXLinkSub> _Links;
+
+private:
+    friend class DocumentObject;
+    void collectAttachedLinks(std::vector<DocumentObject*>& objects, bool all,
+                             std::vector<const PropertyLinkBase*>* sources) const;
 };
 
 

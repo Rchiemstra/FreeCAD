@@ -782,11 +782,9 @@ public:
     void _addBackLink(DocumentObject* obj, const PropertyLinkBase* source);
     void _removeBackLink(DocumentObject* obj, const PropertyLinkBase* source);
 
-    /// Add both rows for a single target and preserve a weak reference for retirement.
-    [[nodiscard]] std::weak_ptr<Internal::RecomputeBacklinkTarget> _addBackLinkPair(
-        DocumentObject* obj, const PropertyLinkBase& source, const char* objProp);
-    static void _retireBackLinkPair(const std::weak_ptr<Internal::RecomputeBacklinkTarget>& target,
-                                    const PropertyLinkBase& source) noexcept;
+    /// Add both rows and retain their target by weak identity for retirement.
+    void _addBackLinkPair(DocumentObject* obj, const PropertyLinkBase& source, const char* objProp);
+    static bool _retireBackLinkPair(const PropertyLinkBase& source) noexcept;
 
     /// internal, used by PropertyLink to maintain DAG back links
     void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
@@ -1550,6 +1548,12 @@ protected:
 
 private:
     friend class Internal::SpreadsheetCellClearOperation;
+    friend class TransactionDocumentObject;
+    const std::vector<const PropertyLinkBase*>& getOutListPropSources();
+    const std::vector<const PropertyLinkBase*>& getOutListSources() const;
+    static void collectLinkPropertyObjects(const PropertyLinkBase& property,
+                                           std::vector<DocumentObject*>& objects, bool all,
+                                           std::vector<const PropertyLinkBase*>* sources);
     bool removeDynamicPropertyForCellClear(Internal::SpreadsheetCellClearOperation& operation);
     bool removeDynamicPropertyImpl(const char* name, Property& property,
                                   Internal::SpreadsheetCellRemovalPhysical* capability);
