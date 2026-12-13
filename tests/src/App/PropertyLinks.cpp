@@ -2049,3 +2049,34 @@ TEST_F(PropertyLinksReferenceRegistryTest, ResolveOpenExternalDocumentByFilename
     EXPECT_EQ(link->getValue(), target);
     EXPECT_STREQ(link->getSubName(), "Face2");
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, UnboundExternalLinksResolveAfterSourceGetsFilename)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("xlink_late_filename_source");
+    auto* firstTarget = source.document->addObject<App::FeatureTest>("First");
+    auto* secondTarget = source.document->addObject<App::FeatureTest>("Second");
+    ASSERT_NE(firstTarget, nullptr);
+    ASSERT_NE(secondTarget, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    auto* first = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "FirstExternal"));
+    auto* second = dynamic_cast<App::PropertyXLink*>(
+        _ownerB->addDynamicProperty("App::PropertyXLink", "SecondExternal"));
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    first->setValue(std::string(sourcePath), std::string("First"), {"Face1"});
+    EXPECT_EQ(first->getValue(), nullptr);
+    EXPECT_STREQ(first->getObjectName(), "First");
+    source.document->FileName.setValue(sourcePath);
+    second->setValue(std::string(sourcePath), std::string("Second"), {"Face2"});
+    EXPECT_EQ(first->getValue(), firstTarget);
+    EXPECT_EQ(second->getValue(), secondTarget);
+    EXPECT_STREQ(first->getSubName(), "Face1");
+    EXPECT_STREQ(second->getSubName(), "Face2");
+    EXPECT_TRUE(firstTarget->getInListEx(false).contains(_ownerA));
+    EXPECT_TRUE(secondTarget->getInListEx(false).contains(_ownerB));
+}
