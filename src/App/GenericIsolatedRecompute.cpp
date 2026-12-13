@@ -109,10 +109,8 @@ public:
                            const DocumentObject* object) const
         {
             std::lock_guard lock(recomputeBacklinkMutex());
-            const auto target = attachment.target.lock();
-            return target && target->attached && !target->xlinkRetiring
-                && target->attachmentId == attachment.incarnation
-                && target->object == object && target->ownerDocument == _source;
+            const auto target = resolveRecomputeAttachmentLocked(attachment, *_source, object);
+            return target && !target->xlinkRetiring;
         }
 
     private:

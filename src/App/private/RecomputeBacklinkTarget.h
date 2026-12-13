@@ -75,6 +75,13 @@ void withdrawRecomputeObjectAttachment(const RecomputeBacklinkTarget& target) no
 std::optional<RecomputeObjectAttachment>
 recomputeObjectAttachment(const DocumentObject* object);
 
+// The caller holds recomputeBacklinkMutex and retains the expected document.
+// A retiring target can still have this identity. Callers decide whether to
+// report that state or skip it.
+std::shared_ptr<RecomputeBacklinkTarget> resolveRecomputeAttachmentLocked(
+    const RecomputeObjectAttachment& attachment, const Document& owner,
+    const DocumentObject* object) noexcept;
+
 // Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
 // first adjacency read, so a writer can observe that it is excluded.
 using InListExAdjacencyTestHook = void (*)(const DocumentObject&);

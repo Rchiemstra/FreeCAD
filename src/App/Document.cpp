@@ -8005,14 +8005,13 @@ public:
         std::unique_ptr<XLinkObjectRead> read;
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            const auto target = attachment->target.lock();
-            if (!target || !target->attached || target->xlinkRetiring
-                || target->attachmentId != attachment->incarnation
-                || target->ownerDocument != admitted.document || target->object != object
-                || admitted.document->d->clearingXLinkObjects) {
+            auto target = Internal::resolveRecomputeAttachmentLocked(*attachment, *admitted.document,
+                                                                     object);
+            if (!target || target->xlinkRetiring || admitted.document->d->clearingXLinkObjects) {
                 return false;
             }
-            read = std::make_unique<XLinkObjectRead>(*admitted.document, admitted.pin, target);
+            read = std::make_unique<XLinkObjectRead>(*admitted.document, admitted.pin,
+                                                     std::move(target));
         }
         foreignObjects.emplace(object, std::move(read));
         return true;
@@ -9949,7 +9948,11 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string
     if (it == d->xlinkTargets.end()) {
         return {};
     }
-    return admitXLinkObjectLocked(pin, it->second.lock());
+    auto target = it->second.lock();
+    if (!target || !target->attached || target->ownerDocument != this) {
+        return {};
+    }
+    return admitXLinkObjectLocked(pin, std::move(target));
 }
 
 std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
@@ -9965,8 +9968,8 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
     if (document->d->clearingXLinkObjects) {
         throw Base::RuntimeError("Linked document objects are being replaced");
     }
-    auto target = attachment.target.lock();
-    if (!target || target->attachmentId != attachment.incarnation || target->object != expected) {
+    auto target = Internal::resolveRecomputeAttachmentLocked(attachment, *document, expected);
+    if (!target) {
         return {};
     }
     return document->admitXLinkObjectLocked(pin, std::move(target));
@@ -9975,9 +9978,6 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
 std::unique_ptr<Document::XLinkObjectRead> Document::admitXLinkObjectLocked(
     const std::shared_ptr<void>& pin, std::shared_ptr<Internal::RecomputeBacklinkTarget> target)
 {
-    if (!target || !target->attached || target->ownerDocument != this) {
-        return {};
-    }
     if (target->xlinkRetiring) {
         throw Base::RuntimeError("Linked object is being removed");
     }
