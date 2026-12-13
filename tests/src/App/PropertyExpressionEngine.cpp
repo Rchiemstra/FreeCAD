@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <thread>
@@ -436,6 +437,34 @@ TEST_P(CrossDocumentSpreadsheetLifecycleTest, sheetOnlyUndoAdmissionRetainsHisto
     ASSERT_NE(cells, nullptr);
     cells->getLinks(links, true);
     EXPECT_EQ(links, std::vector<App::DocumentObject*>({_sourceObject}));
+}
+
+TEST_P(CrossDocumentSpreadsheetLifecycleTest, missingReplayEntryDoesNotAdmitBusyDependent)
+{
+    addSheet();
+    ASSERT_NE(sheet, nullptr);
+    if (GetParam()) {
+        setCell("=hiddenref(" + _sourceName + "#Dims.Float)");
+    }
+    for (double value : {8.0, 12.0}) {
+        _source->openTransaction("Change referenced dimension");
+        _sourceObject->Float.setValue(value);
+        _source->commitTransaction();
+    }
+    ASSERT_TRUE(_source->undo());
+    static_cast<void>(_source->recompute());
+    static_cast<void>(_driven->recompute());
+    const auto undos = _source->getAvailableUndoNames();
+    const auto redos = _source->getAvailableRedoNames();
+    ASSERT_FALSE(undos.empty());
+    ASSERT_FALSE(redos.empty());
+    _driven->setStatus(App::Document::Recomputing, true);
+    const Base::ScopeGuard clearBusy([&] { _driven->setStatus(App::Document::Recomputing, false); });
+    EXPECT_FALSE(_source->undo(std::numeric_limits<int>::min()));
+    EXPECT_FALSE(_source->redo(std::numeric_limits<int>::min()));
+    EXPECT_EQ(_source->getAvailableUndoNames(), undos);
+    EXPECT_EQ(_source->getAvailableRedoNames(), redos);
+    EXPECT_DOUBLE_EQ(_sourceObject->Float.getValue(), 8.0);
 }
 
 TEST_P(CrossDocumentSpreadsheetLifecycleTest, terminalErrorDoesNotDiscardFreshDirtyCell)

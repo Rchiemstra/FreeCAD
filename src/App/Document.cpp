@@ -3068,6 +3068,11 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
     // Replay must not throw across Qt.
     ensureCollaborationTransactionControlAllowed();
     enforceAtomicPresentationMutationTarget(*this);
+    // A missing explicit entry cannot replay anything. Avoid discovering and
+    // admitting external dependents for this no-op request.
+    if (id != 0 && !mUndoMap.contains(id)) {
+        return false;
+    }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
         [](Document& dependent) -> std::recursive_mutex& {
@@ -3159,6 +3164,9 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
 {
     ensureCollaborationTransactionControlAllowed();
     enforceAtomicPresentationMutationTarget(*this);
+    if (id != 0 && !mRedoMap.contains(id)) {
+        return false;
+    }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
         [](Document& dependent) -> std::recursive_mutex& {
