@@ -1825,3 +1825,55 @@ TEST_F(PropertyLinksReferenceRegistryTest, LocalXLinkReplacementAndHiddenEnumera
     hidden->getLinks(links, true);
     EXPECT_EQ(links, std::vector<App::DocumentObject*> {second});
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, FilenameSetterResolvesAndClearsLocalNames)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("LocalTarget");
+    ASSERT_NE(target, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "LocalByName"));
+    ASSERT_NE(link, nullptr);
+
+    link->setValue(std::string(), std::string("LocalTarget"), {"Face1"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    link->setValue(std::string(), std::string("MissingLocal"), {"Face2"});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_STREQ(link->getObjectName(), "MissingLocal");
+    EXPECT_EQ(link->checkRestore(), 2);
+    link->setValue(std::string(), std::string("LocalTarget"), {"Face3"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face3");
+    link->setValue(std::string(), std::string(), {});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_EQ(link->checkRestore(), 0);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, PartialExternalLinkLoadsWhenPartialIsDisabled)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument foreign("xlink_partial_source");
+    ASSERT_NE(foreign.document, nullptr);
+    ASSERT_NE(foreign.document->addObject<App::FeatureTest>("Target"), nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    ASSERT_TRUE(app.closeDocument(foreign.name.c_str()));
+    foreign.document = nullptr;
+
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "PartialExternal"));
+    ASSERT_NE(link, nullptr);
+    link->setAllowPartial(true);
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_EQ(link->checkRestore(), 0);
+    link->setAllowPartial(false);
+    foreign.document = link->getDocument();
+    ASSERT_NE(foreign.document, nullptr);
+    foreign.name = foreign.document->getName();
+    EXPECT_EQ(link->getValue(), foreign.document->getObject("Target"));
+    EXPECT_STREQ(link->getSubName(), "Face1");
+}
