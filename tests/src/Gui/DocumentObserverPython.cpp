@@ -21,7 +21,7 @@
 #include <Gui/DocumentObserverPython.h>
 #include <Gui/GuiPythonGate.h>
 #include <Gui/ViewProvider.h>
-#include <src/App/InitApplication.h>
+#include "QtApplicationEnvironment.h"
 
 #include <Python.h>
 
@@ -265,12 +265,7 @@ protected:
             static char* argv[] = {name, nullptr};
             new QApplication(argc, argv);
         }
-        tests::initApplication();
-        if (!Gui::Application::Instance) {
-            Gui::Application::initApplication();
-            Gui::Application::initOpenInventor();
-            new Gui::Application(true);
-        }
+        Gui::Test::ensureGuiApplication();
     }
 
     void SetUp() override

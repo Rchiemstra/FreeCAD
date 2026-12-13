@@ -23,10 +23,70 @@
 #include <Gui/private/GuiMainThreadSignalTestHooks.h>
 #include <src/App/InitApplication.h>
 
+#include "QtApplicationEnvironment.h"
+
+namespace Gui::Test
+{
+void ensureGuiApplication(bool createMainWindow)
+{
+    if (!QApplication::instance()) {
+        static int argc = 1;
+        static char executable[] = "Gui_tests_run";
+        static char* argv[] = {executable, nullptr};
+        new QApplication(argc, argv);
+    }
+    tests::initApplication();
+    if (!Gui::Application::Instance) {
+        Gui::Application::initApplication();
+        Gui::Application::initOpenInventor();
+        new Gui::Application(true);
+    }
+    if (createMainWindow && !Gui::MainWindow::getInstance()) {
+        new Gui::MainWindow();
+    }
+}
+
+void expectIsolatedGuiTest(const QString& testName, const QString& childMarker)
+{
+    QTemporaryDir childHome;
+    ASSERT_TRUE(childHome.isValid());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(childMarker, QStringLiteral("1"));
+    env.insert(QStringLiteral("FREECAD_USER_HOME"), childHome.path());
+    env.insert(QStringLiteral("HOME"), childHome.path());
+    env.insert(QStringLiteral("TMPDIR"), childHome.path());
+    env.insert(QStringLiteral("XDG_CONFIG_HOME"), childHome.filePath(QStringLiteral("config")));
+    env.insert(QStringLiteral("XDG_DATA_HOME"), childHome.filePath(QStringLiteral("data")));
+    env.remove(QStringLiteral("GTEST_TOTAL_SHARDS"));
+    env.remove(QStringLiteral("GTEST_SHARD_INDEX"));
+    env.remove(QStringLiteral("GTEST_SHARD_STATUS_FILE"));
+    env.remove(QStringLiteral("GTEST_OUTPUT"));
+
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.setWorkingDirectory(QDir::currentPath());
+    child.start(
+        QCoreApplication::applicationFilePath(),
+        {QStringLiteral("--gtest_filter=") + testName, QStringLiteral("--gtest_repeat=1")}
+    );
+    ASSERT_TRUE(child.waitForStarted(10000)) << child.errorString().toStdString();
+    if (!child.waitForFinished(60000)) {
+        child.kill();
+        child.waitForFinished(5000);
+        FAIL() << "The isolated test did not finish: " << testName.toStdString();
+    }
+    const auto output = child.readAllStandardOutput() + child.readAllStandardError();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit) << output.toStdString();
+    EXPECT_EQ(child.exitCode(), 0) << output.toStdString();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.toStdString();
+}
+}  // namespace Gui::Test
+
 namespace
 {
 
 using namespace std::chrono_literals;
+using Gui::Test::ensureGuiApplication;
 
 // Whichever test runs first creates the QApplication, and all later ones share
 // it. Delete it after the last test, as FreeCAD does when it exits: Qt frees its
@@ -55,29 +115,6 @@ bool sameHooks(
 bool hooksInstalled(const App::Test::MainThreadSignalHooks& hooks)
 {
     return hooks.isMainThread != nullptr && hooks.invoke != nullptr;
-}
-
-// The outer environment tests may create Gui::Application themselves, so this
-// is the same initialization their fixtures use. The caller supplies the GUI
-// platform: the assigned lane runs these tests with QT_QPA_PLATFORM=xcb under
-// Xvfb, and that DISPLAY/platform pair is inherited by the acceptance child.
-void ensureGuiApplication()
-{
-    if (!QApplication::instance()) {
-        static int argc = 1;
-        static char executable[] = "Gui_tests_run";
-        static char* argv[] = {executable, nullptr};
-        new QApplication(argc, argv);
-    }
-    tests::initApplication();
-    if (!Gui::Application::Instance) {
-        Gui::Application::initApplication();
-        Gui::Application::initOpenInventor();
-        new Gui::Application(true);
-    }
-    if (!Gui::MainWindow::getInstance()) {
-        new Gui::MainWindow();
-    }
 }
 
 // What one test's ownership transition means, separated from reporting so the
@@ -219,6 +256,7 @@ TEST(MainThreadHooksEnvironmentTest, acceptsHooksInstalledByApplicationTheTestCr
         listener.begin();
         ensureGuiApplication();
         ASSERT_NE(Gui::Application::Instance, nullptr);
+        ASSERT_NE(Gui::MainWindow::getInstance(), nullptr);
 
         const auto check = listener.checkAtEnd();
         EXPECT_FALSE(check.failed());
@@ -231,39 +269,13 @@ TEST(MainThreadHooksEnvironmentTest, acceptsHooksInstalledByApplicationTheTestCr
         return;
     }
 
-    // The parent only needs a QCoreApplication to locate this executable; the
-    // acceptance transition itself runs in the fresh child below.
     ensureGuiApplication();
-    QTemporaryDir childHome;
-    ASSERT_TRUE(childHome.isValid());
-    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert(QStringLiteral("FREECAD_HOOK_ACCEPTANCE_CHILD"), QStringLiteral("1"));
-    env.insert(QStringLiteral("FREECAD_USER_HOME"), childHome.path());
-    env.insert(QStringLiteral("HOME"), childHome.path());
-    env.insert(QStringLiteral("TMPDIR"), childHome.path());
-    env.insert(QStringLiteral("XDG_CONFIG_HOME"), childHome.filePath(QStringLiteral("config")));
-    env.insert(QStringLiteral("XDG_DATA_HOME"), childHome.filePath(QStringLiteral("data")));
-
-    QProcess child;
-    child.setProcessEnvironment(env);
-    child.setWorkingDirectory(QDir::currentPath());
-    child.start(
-        QCoreApplication::applicationFilePath(),
-        {QStringLiteral(
-            "--gtest_filter=MainThreadHooksEnvironmentTest."
-            "acceptsHooksInstalledByApplicationTheTestCreates"
-        )}
+    Gui::Test::expectIsolatedGuiTest(
+        QStringLiteral(
+            "MainThreadHooksEnvironmentTest.acceptsHooksInstalledByApplicationTheTestCreates"
+        ),
+        QStringLiteral("FREECAD_HOOK_ACCEPTANCE_CHILD")
     );
-    ASSERT_TRUE(child.waitForStarted(10000)) << child.errorString().toStdString();
-    if (!child.waitForFinished(60000)) {
-        child.kill();
-        child.waitForFinished(5000);
-        FAIL() << "the isolated hook-acceptance child did not finish";
-    }
-    const auto output = child.readAllStandardOutput() + child.readAllStandardError();
-    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit) << output.toStdString();
-    EXPECT_EQ(child.exitCode(), 0) << output.toStdString();
-    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.toStdString();
 }
 
 // The following test must still dispatch through the real GUI hooks. A test
