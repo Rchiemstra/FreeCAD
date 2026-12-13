@@ -25,6 +25,12 @@
 #include <vector>
 
 #include <QCryptographicHash>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QTemporaryDir>
+
+#define BOOST_DLL_USE_STD_FS
+#include <boost/dll/runtime_symbol_info.hpp>
 
 #include <App/Application.h>
 #include <App/BackupPolicy.h>
@@ -5213,8 +5219,71 @@ TEST_F(DocumentCollaborationBoundaryTest,
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace
+{
+constexpr auto closeAllChildTestVariable = "FREECAD_CLOSE_ALL_TEST_CHILD";
+
+QString closeAllTestName()
+{
+    const auto* test = testing::UnitTest::GetInstance()->current_test_info();
+    return QString::fromUtf8(test->test_suite_name()) + QLatin1Char('.')
+        + QString::fromUtf8(test->name());
+}
+
+bool isIsolatedCloseAllChild()
+{
+    return qEnvironmentVariable(closeAllChildTestVariable) == closeAllTestName();
+}
+
+void expectIsolatedCloseAllTest()
+{
+    const auto name = closeAllTestName();
+    QTemporaryDir userHome;
+    ASSERT_TRUE(userHome.isValid());
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto& key : environment.keys()) {
+        if (key.startsWith(QStringLiteral("GTEST_"))) {
+            environment.remove(key);
+        }
+    }
+    environment.insert(QString::fromLatin1(closeAllChildTestVariable), name);
+    environment.insert(QStringLiteral("FREECAD_USER_HOME"), userHome.path());
+    environment.remove(QStringLiteral("FREECAD_USER_DATA"));
+    environment.remove(QStringLiteral("FREECAD_USER_TEMP"));
+
+    // Coverage can run a relinked App test binary from a separate tree.
+    std::error_code executableError;
+    const auto executable = boost::dll::program_location(executableError);
+    ASSERT_FALSE(executableError) << executableError.message();
+    QProcess child;
+    child.setProcessEnvironment(environment);
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.start(QString::fromStdU16String(executable.u16string()),
+                {QStringLiteral("--gtest_filter=") + name, QStringLiteral("--gtest_brief=0"),
+                 QStringLiteral("--gtest_color=no")});
+    const int timeout = static_cast<int>(
+        tests::scaledTimeout(std::chrono::milliseconds(30'000)).count());
+    ASSERT_TRUE(child.waitForStarted(timeout)) << child.errorString().toStdString();
+    if (!child.waitForFinished(timeout)) {
+        child.kill();
+        child.waitForFinished();
+        FAIL() << "Close All child timed out\n" << child.readAll().constData();
+    }
+    const auto output = child.readAll();
+    ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << output.constData();
+    ASSERT_EQ(child.exitCode(), 0) << output.constData();
+    EXPECT_TRUE(output.contains(QByteArray("[       OK ] ") + name.toUtf8()))
+        << output.constData();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.constData();
+}
+}  // namespace
+
 TEST_F(DocumentCollaborationBoundaryTest, closeAllClosesTwoLiveDocuments)
 {
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
     ScopedApplicationDocument later("zzCloseAllLater");
     ASSERT_NE(later.document, nullptr);
     const std::string firstName = document()->getName();
@@ -5265,6 +5334,10 @@ TEST_F(DocumentCollaborationBoundaryTest, closeAllClosesTwoLiveDocuments)
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusalPreservesBothDocumentLanes)
 {
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
     ScopedApplicationDocument later("zzCloseAllLater");
     ASSERT_NE(later.document, nullptr);
     const std::string firstName = document()->getName();
@@ -5303,6 +5376,10 @@ TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusalPreservesBothDocumentLa
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllRollsBackWhenSecondTombstoneReservationFails)
 {
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
     ScopedApplicationDocument later("zzCloseAllLater");
     ASSERT_NE(later.document, nullptr);
     const std::string firstName = document()->getName();
