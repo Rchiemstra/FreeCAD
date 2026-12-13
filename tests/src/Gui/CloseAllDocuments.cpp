@@ -1256,6 +1256,45 @@ TEST_F(CloseAllDocumentsTest, nonInteractiveSessionRefusalKeepsDocumentAndRecove
     EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
 }
 
+TEST_F(CloseAllDocumentsTest, passiveViewVetoRestoresInteractiveCloseAfterSessionRefusal)
+{
+    auto* document = createDocument("SessionPassiveVeto", false);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    modifyDocument(document);
+
+    class VetoView: public Gui::MDIView
+    {
+    public:
+        VetoView() : Gui::MDIView(nullptr, nullptr) {}
+        bool canClose() override { ++calls; return false; }
+        int calls {0};
+    };
+
+    {
+        VetoView passive;
+        SavePromptHandler noDialogs({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected dialog during noninteractive close";
+            dialog->reject();
+        });
+        EXPECT_FALSE(window->closeForNonInteractiveSession());
+        EXPECT_EQ(passive.calls, 1);
+        EXPECT_EQ(noDialogs.prompts, 0);
+        EXPECT_FALSE(Gui::Application::Instance->isClosing());
+        expectModified(name);
+        EXPECT_TRUE(window->isVisible());
+    }
+
+    // The session-only mode must have been restored after refusal.
+    SavePromptHandler cancel([&](int, QMessageBox* box) {
+        clickPromptButton(box, QMessageBox::Cancel);
+    });
+    EXPECT_FALSE(window->close());
+    EXPECT_EQ(cancel.prompts, 1);
+    EXPECT_FALSE(Gui::Application::Instance->isClosing());
+    expectModified(name);
+}
+
 namespace
 {
 constexpr auto terminalCloseChild = "FREECAD_QUIT_ISOLATION_CHILD";

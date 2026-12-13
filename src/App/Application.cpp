@@ -696,7 +696,7 @@ struct Application::DocumentCloseAdmission
             return false;
         }
         serialized = std::unique_lock(document.collaborationCommitMutex(), std::try_to_lock);
-        if (!serialized || isBlocked(document) || callerOwnsAccess()) {
+        if (!serialized || isBlocked(document)) {
             return false;
         }
 

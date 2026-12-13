@@ -51,6 +51,7 @@
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
+#include <App/RecoverySnapshot.h>
 #include <App/Transactions.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
@@ -70,6 +71,11 @@ public:
     static auto prepareCloses(CollaborationRegistry& registry, std::span<const CloseTarget> targets)
     {
         return registry.prepareDocumentCloses(targets);
+    }
+
+    static auto prepareOne(CollaborationRegistry& registry, const Document& document)
+    {
+        return registry.prepareDocumentClose(document);
     }
 
     template<typename Prepared>
@@ -251,6 +257,13 @@ void failSecondBatchTombstoneReservation()
 void throwTombstonePreparationAllocationFailure()
 {
     throw std::bad_alloc();
+}
+
+struct NonStandardClosePreparationFailure {};
+
+void throwNonStandardClosePreparationFailure()
+{
+    throw NonStandardClosePreparationFailure {};
 }
 
 class TombstonePreparationHookReset
@@ -5548,6 +5561,48 @@ TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesChangedDocumentDuringAd
     EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRechecksEpochAfterRecoveryAdmission)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto previous = later.document->collaborationIdentity();
+    const auto fileTokens = later.document->getPersistentFileChangeTokens();
+    ASSERT_EQ(application.getDocuments().size(), 2u);
+    std::optional<App::DocumentIdentity> recovered;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document& observed) {
+                    if (&observed == later.document) {
+                        recovered = application.advanceDocumentCollaborationEpoch(
+                            observed, App::RecoverySnapshotSaveOptions {}, "Recover before close");
+                    }
+                });
+        EXPECT_FALSE(application.closeAllDocuments());
+    }
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->instanceId, previous.instanceId);
+    EXPECT_NE(recovered->lifecycleEpoch, previous.lifecycleEpoch);
+    EXPECT_EQ(later.document->getPersistentFileChangeTokens(), fileTokens);
+    EXPECT_EQ(application.getDocument(firstName.c_str()), document());
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_EQ(application.collaborationRegistry().identity(*document()), firstIdentity);
+    EXPECT_EQ(application.collaborationRegistry().identity(*later.document), recovered);
+
+    EXPECT_TRUE(application.closeAllDocuments());
+    EXPECT_EQ(application.getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, closeAllRollsBackWhenSecondTombstoneReservationFails)
 {
     if (!isIsolatedCloseAllChild()) {
@@ -5567,6 +5622,9 @@ TEST_F(DocumentCollaborationBoundaryTest, closeAllRollsBackWhenSecondTombstoneRe
         &failSecondBatchTombstoneReservation);
     EXPECT_THROW(App::GetApplication().closeAllDocuments(), std::bad_alloc);
     batchTombstoneReservations = 0;
+    EXPECT_THROW(App::Application::closeDocumentsForShutdown(), Base::RuntimeError);
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(
+        &throwNonStandardClosePreparationFailure);
     EXPECT_THROW(App::Application::closeDocumentsForShutdown(), Base::RuntimeError);
     App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(nullptr);
 
@@ -5635,6 +5693,64 @@ TEST_F(DocumentCollaborationBoundaryTest, batchCloseRejectsDuplicatesAndStaleTar
     EXPECT_EQ(registry.identity(*document()), first);
     EXPECT_EQ(registry.identity(other), otherClosing);
     EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseRejectsMissingAndUnregisteredTargets)
+{
+    ScopedApplicationDocument otherDocument("batchCloseUnregistered");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+
+    // Both are real live application documents, but this independent registry
+    // initially has neither. A failed single close must not register one.
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareOne(registry, other));
+    EXPECT_FALSE(registry.identity(other));
+    const auto first = registry.registerDocument(*document());
+
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> missing {{
+        {document(), first}, {nullptr, {}}}};
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, missing));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_FALSE(registry.identity(other));
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> unregistered {{
+        {document(), first}, {&other, {}}}};
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, unregistered));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_FALSE(registry.identity(other));
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseWithZeroTombstoneCapacity)
+{
+    ScopedApplicationDocument otherDocument("batchCloseZeroCapacity");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry(0);
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{
+        {document(), first}, {&other, second}}};
+
+    auto prepared = App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets);
+    ASSERT_TRUE(prepared);
+    ASSERT_EQ(prepared->size(), 2u);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+    EXPECT_EQ(registry.identity(*document())->state, App::DocumentLifecycleState::Closing);
+    EXPECT_EQ(registry.identity(other)->state, App::DocumentLifecycleState::Closing);
+
+    const auto closedFirst =
+        App::Internal::CollaborationRegistryTestAccess::completeClose(registry, *document(), (*prepared)[0]);
+    const auto closedSecond =
+        App::Internal::CollaborationRegistryTestAccess::completeClose(registry, other, (*prepared)[1]);
+    ASSERT_TRUE(closedFirst);
+    ASSERT_TRUE(closedSecond);
+    EXPECT_EQ(closedFirst->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(closedSecond->state, App::DocumentLifecycleState::Closed);
+    EXPECT_FALSE(registry.identity(first.instanceId));
+    EXPECT_FALSE(registry.identity(second.instanceId));
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, batchCloseRollsBackEarlierTombstoneOnFailure)

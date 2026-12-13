@@ -13,6 +13,7 @@
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
 #include <App/Property.h>
+#include <App/PropertyContainer.h>
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 
@@ -31,6 +32,23 @@
 
 namespace
 {
+
+const App::PropertyContainer* resolverContainer = nullptr;
+App::Document* resolverDocument = nullptr;
+
+App::Document* resolveTestContainer(const App::PropertyContainer* container) noexcept
+{
+    return container == resolverContainer ? resolverDocument : nullptr;
+}
+
+class ScopedResolverProvider
+{
+public:
+    ScopedResolverProvider() { App::retainPropertyMutationGuiResolver(&resolveTestContainer); }
+    ~ScopedResolverProvider() { App::releasePropertyMutationGuiResolver(&resolveTestContainer); }
+    ScopedResolverProvider(const ScopedResolverProvider&) = delete;
+    ScopedResolverProvider& operator=(const ScopedResolverProvider&) = delete;
+};
 
 // The App test binary has no QApplication. These hooks make the current thread
 // look like the GUI/main thread and service marshalled lane work synchronously,
@@ -198,6 +216,26 @@ protected:
     std::string _docName;
     App::Document* _doc {nullptr};
 };
+
+TEST_F(PropertyMutationCloseGuardTest, ResolverRemainsInstalledUntilLastProviderReleases)
+{
+    App::PropertyContainer container;
+    ASSERT_EQ(container.propertyMutationGuardDocument(), nullptr);
+    resolverContainer = &container;
+    resolverDocument = _doc;
+    {
+        ScopedResolverProvider first;
+        EXPECT_EQ(container.propertyMutationGuardDocument(), _doc);
+        {
+            ScopedResolverProvider second;
+            EXPECT_EQ(container.propertyMutationGuardDocument(), _doc);
+        }
+        EXPECT_EQ(container.propertyMutationGuardDocument(), _doc);
+    }
+    EXPECT_EQ(container.propertyMutationGuardDocument(), nullptr);
+    resolverContainer = nullptr;
+    resolverDocument = nullptr;
+}
 
 TEST_F(PropertyMutationCloseGuardTest, PythonBeforeChangeObserverCannotCloseDocument)
 {
@@ -389,7 +427,12 @@ TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncCanRetryAfterAForeignFram
     ASSERT_TRUE(frameActive);
     EXPECT_EQ(closeAdmissions, 0);
 
-    runPython(getDocument + "close_handle = doc.closeAsync()\n");
+    {
+        // A blocking GUI notification can request asynchronous close once it
+        // no longer holds or blocks a property mutation frame.
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        runPython(getDocument + "close_handle = doc.closeAsync()\n");
+    }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (App::GetApplication().getDocument(_docName.c_str())
            && std::chrono::steady_clock::now() < deadline) {

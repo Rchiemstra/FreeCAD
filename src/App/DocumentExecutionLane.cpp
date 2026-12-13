@@ -547,8 +547,7 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         return outcome;
     }
 
-    if (command.kind == DocumentCommandKind::Close && _ownerDocumentAlive
-        && _document.propertyMutationFrameActive()) {
+    if (command.kind == DocumentCommandKind::Close && _document.propertyMutationFrameActive()) {
         recordBusyRejection(command.kind);
         outcome.result = DocumentCommandSubmitResult::Busy;
         outcome.diagnostic =
