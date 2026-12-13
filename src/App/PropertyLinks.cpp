@@ -4233,15 +4233,7 @@ public:
             documentGate = gate;
         }
         FC_LOG("attaching " << doc->getName() << ", " << doc->getFileNameSnapshot());
-        std::map<App::PropertyLinkBase*, std::vector<App::PropertyXLink*>> parentLinks;
-        for (auto link : snapshotLinks()) {
-            if (link->_pcLink) {
-                continue;
-            }
-            if (link->parentProp) {
-                parentLinks[link->parentProp].push_back(link);
-                continue;
-            }
+        const auto restoreLink = [doc](PropertyXLink* link) {
             const auto target = doc->readXLinkObject(link->objectName);
             if (target) {
                 link->restoreLink(target->object());
@@ -4257,26 +4249,23 @@ public:
                 FC_WARN("object '" << link->objectName << "' not found in document '"
                                    << doc->getName() << "'");
             }
+        };
+        std::map<App::PropertyLinkBase*, std::vector<App::PropertyXLink*>> parentLinks;
+        for (auto link : snapshotLinks()) {
+            if (link->_pcLink) {
+                continue;
+            }
+            if (link->parentProp) {
+                parentLinks[link->parentProp].push_back(link);
+                continue;
+            }
+            restoreLink(link);
         }
         for (auto& v : parentLinks) {
             v.first->setFlag(PropertyLinkBase::LinkRestoring);
             v.first->aboutToSetValue();
             for (auto link : v.second) {
-                const auto target = doc->readXLinkObject(link->objectName);
-                if (target) {
-                    link->restoreLink(target->object());
-                }
-                else if (doc->testStatus(App::Document::PartialDoc)) {
-                    App::GetApplication().addPendingDocument(doc->FileName.getValue(),
-                                                             link->objectName.c_str(),
-                                                             false);
-                    FC_WARN("reloading partial document '"
-                            << doc->FileName.getValue() << "' due to object " << link->objectName);
-                }
-                else {
-                    FC_WARN("object '" << link->objectName << "' not found in document '"
-                                       << doc->getName() << "'");
-                }
+                restoreLink(link);
             }
             v.first->hasSetValue();
             v.first->setFlag(PropertyLinkBase::LinkRestoring, false);
