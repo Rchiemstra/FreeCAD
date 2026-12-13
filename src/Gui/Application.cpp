@@ -3241,7 +3241,8 @@ void setAppNameAndIcon()
 #endif
 }
 
-void tryRunEventLoop(GUISingleApplication& mainApp)
+template<class Shutdown>
+void tryRunEventLoop(GUISingleApplication& mainApp, const Shutdown& finishShutdown)
 {
     std::stringstream out;
     out << App::Application::getUserCachePath() << App::Application::getExecutableName() << "_"
@@ -3268,11 +3269,6 @@ void tryRunEventLoop(GUISingleApplication& mainApp)
                 throw Base::SystemExitException(*mainApp.caughtException.get());
             }
 
-            // close the lock file, in case of a crash we can see the existing lock file
-            // on the next restart and try to repair the documents, if needed.
-            flock.unlock();
-            lock.close();
-            fi.deleteFile();
             if (exitCode != 0) {
                 // Propagate async startup failures after leaving Qt's event
                 // handlers, through the existing executable exit-code path.
@@ -3281,6 +3277,12 @@ void tryRunEventLoop(GUISingleApplication& mainApp)
                 PyErr_SetObject(PyExc_SystemExit, code.ptr());
                 throw Base::SystemExitException();
             }
+
+            // Keep the recovery marker and its lock until close is accepted.
+            finishShutdown();
+            flock.unlock();
+            lock.close();
+            fi.deleteFile();
         }
         else {
             Base::Console().error(
@@ -3302,10 +3304,11 @@ void tryRunEventLoop(GUISingleApplication& mainApp)
     }
 }
 
-void runEventLoop(GUISingleApplication& mainApp)
+template<class Shutdown>
+void runEventLoop(GUISingleApplication& mainApp, const Shutdown& finishShutdown)
 {
     try {
-        tryRunEventLoop(mainApp);
+        tryRunEventLoop(mainApp, finishShutdown);
     }
     catch (const Base::SystemExitException&) {
         Base::Console().message("System exit\n");
@@ -3390,14 +3393,20 @@ void Application::runApplication()
     mw.setProperty("QuitOnClosed", true);
 
     int refusalExitCode = EXIT_FAILURE;
-    // A terminal exit cannot unwind the GUI while App documents still use it.
-    auto shutdownGuard = qScopeGuard([&] {
+    bool shutdownComplete = false;
+    const auto finishShutdown = [&]() noexcept {
+        if (shutdownComplete) {
+            return;
+        }
+        // A terminal exit cannot unwind the GUI while App documents still use it.
         if (!app.shutdown()) {
             std::fputs("FreeCAD could not close its documents during GUI shutdown.\n", stderr);
             std::fflush(stderr);
             std::_Exit(refusalExitCode);
         }
-    });
+        shutdownComplete = true;
+    };
+    auto shutdownGuard = qScopeGuard(finishShutdown);
 
     try {
         // https://forum.freecad.org/viewtopic.php?f=3&t=15540
@@ -3425,7 +3434,7 @@ void Application::runApplication()
         // https://forum.freecad.org/viewtopic.php?f=10&t=21665
         Gui::getMainWindow()->setProperty("eventLoop", true);
 
-        runEventLoop(mainApp);
+        runEventLoop(mainApp, finishShutdown);
 
         Base::Console().log("Finish: Event loop left\n");
     }
