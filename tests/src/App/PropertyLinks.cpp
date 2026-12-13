@@ -1551,6 +1551,16 @@ TEST_F(PropertyLinksReferenceRegistryTest, OutListsFilterExternalLinksAcrossReop
         EXPECT_TRUE(std::ranges::is_permutation(allEdges, expectedAll, {}, &App::DepEdge::toObj));
         ASSERT_EQ(localEdges.size(), 1U);
         EXPECT_EQ(localEdges.front().toObj, _ownerB);
+
+        auto* prefix = expectedExternal ? expectedExternal : _ownerA;
+        std::vector<App::DocumentObject*> appended {prefix};
+        _ownerC->getOutList(App::DocumentObject::OutListNoXLinked, appended);
+        EXPECT_EQ(appended, (std::vector<App::DocumentObject*> {prefix, _ownerB}));
+        std::vector<App::DepEdge> appendedEdges {{_ownerA, "Existing", prefix, ""}};
+        _ownerC->getOutListProp(App::DocumentObject::OutListNoXLinked, appendedEdges);
+        ASSERT_EQ(appendedEdges.size(), 2U);
+        EXPECT_EQ(appendedEdges.front().toObj, prefix);
+        EXPECT_EQ(appendedEdges.back().toObj, _ownerB);
     };
     check(external);
     ASSERT_TRUE(App::GetApplication().closeDocument(foreign.name.c_str()));

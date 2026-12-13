@@ -23,6 +23,7 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
 #include <atomic>
 #include <stack>
 #include <memory>
@@ -86,6 +87,17 @@ auto& recomputeObjectAttachments()
     static auto* attachments = new std::unordered_map<
         const App::DocumentObject*, std::weak_ptr<Internal::RecomputeBacklinkTarget>>;
     return *attachments;
+}
+
+// Only the attachment record is inspected. A foreign endpoint may be
+// withdrawing while the local owner enumerates its outgoing dependencies.
+bool excludeFromLocalOutList(const DocumentObject* target, const Document* owner)
+{
+    if (!target) {
+        return false;
+    }
+    const auto attachment = Internal::recomputeObjectAttachment(target);
+    return !attachment || attachment->ownerDocument != owner;
 }
 
 std::atomic<Internal::InListExAdjacencyTestHook> inListExAdjacencyHook {nullptr};
@@ -675,16 +687,12 @@ void DocumentObject::getOutListProp(int options, std::vector<DepEdge>& res)
     }
 
     if (options & OutListNoXLinked) {
-        for (auto it = res.begin() + size; it != res.end();) {
-            auto& [objFrom, propFrom, objTo, propTo] = *it;
-            const auto attachment = Internal::recomputeObjectAttachment(objTo);
-            if (objTo && (!attachment || attachment->ownerDocument != getDocument())) {
-                it = res.erase(it);
-            }
-            else {
-                ++it;
-            }
-        }
+        const auto* owner = getDocument();
+        const auto newEnd = std::remove_if(
+            res.begin() + size, res.end(), [owner](const DepEdge& edge) {
+                return excludeFromLocalOutList(edge.toObj, owner);
+            });
+        res.erase(newEnd, res.end());
     }
 }
 
@@ -726,16 +734,12 @@ void DocumentObject::getOutList(int options, std::vector<DocumentObject*>& res) 
     }
 
     if (options & OutListNoXLinked) {
-        for (auto it = res.begin() + size; it != res.end();) {
-            const auto* obj = *it;
-            const auto attachment = Internal::recomputeObjectAttachment(obj);
-            if (obj && (!attachment || attachment->ownerDocument != getDocument())) {
-                it = res.erase(it);
-            }
-            else {
-                ++it;
-            }
-        }
+        const auto* owner = getDocument();
+        const auto newEnd = std::remove_if(
+            res.begin() + size, res.end(), [owner](const DocumentObject* object) {
+                return excludeFromLocalOutList(object, owner);
+            });
+        res.erase(newEnd, res.end());
     }
 }
 
