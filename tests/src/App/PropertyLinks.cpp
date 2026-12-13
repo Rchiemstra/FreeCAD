@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QTemporaryDir>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1515,6 +1516,55 @@ class _LinkLockOrderObserver:
 
 }  // namespace
 
+TEST_F(PropertyLinksReferenceRegistryTest, OutListsFilterExternalLinksAcrossReopen)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument foreign("xlink_outlist_source");
+    ASSERT_NE(foreign.document, nullptr);
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    App::DocumentObject* external = foreign.document->addObject<App::FeatureTest>("External");
+    ASSERT_NE(external, nullptr);
+    ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
+    auto* localLink = dynamic_cast<App::PropertyLink*>(
+        _ownerC->addDynamicProperty("App::PropertyLink", "LocalInput"));
+    auto* externalLink = dynamic_cast<App::PropertyXLink*>(
+        _ownerC->addDynamicProperty("App::PropertyXLink", "ExternalInput"));
+    ASSERT_NE(localLink, nullptr);
+    ASSERT_NE(externalLink, nullptr);
+    localLink->setValue(_ownerB);
+    externalLink->setValue(external);
+
+    const auto check = [&](App::DocumentObject* expectedExternal) {
+        const std::vector<App::DocumentObject*> expectedLocal {_ownerB};
+        auto expectedAll = expectedLocal;
+        if (expectedExternal) {
+            expectedAll.push_back(expectedExternal);
+        }
+        const auto all = _ownerC->getOutList(0);
+        const auto local = _ownerC->getOutList(App::DocumentObject::OutListNoXLinked);
+        EXPECT_TRUE(std::ranges::is_permutation(all, expectedAll));
+        EXPECT_EQ(local, expectedLocal);
+        const auto allEdges = _ownerC->getOutListProp(0);
+        const auto localEdges = _ownerC->getOutListProp(App::DocumentObject::OutListNoXLinked);
+        EXPECT_TRUE(std::ranges::is_permutation(allEdges, expectedAll, {}, &App::DepEdge::toObj));
+        ASSERT_EQ(localEdges.size(), 1U);
+        EXPECT_EQ(localEdges.front().toObj, _ownerB);
+    };
+    check(external);
+    ASSERT_TRUE(App::GetApplication().closeDocument(foreign.name.c_str()));
+    foreign.document = nullptr;
+    check(nullptr);
+    foreign.document = App::GetApplication().openDocument(sourcePath.c_str());
+    ASSERT_NE(foreign.document, nullptr);
+    foreign.name = foreign.document->getName();
+    external = foreign.document->getObject("External");
+    ASSERT_NE(external, nullptr);
+    EXPECT_EQ(externalLink->getValue(), external);
+    check(external);
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinkCopyPasteReplacementAndDetach)
 {
     QTemporaryDir directory;
@@ -1876,4 +1926,40 @@ TEST_F(PropertyLinksReferenceRegistryTest, PartialExternalLinkLoadsWhenPartialIs
     foreign.name = foreign.document->getName();
     EXPECT_EQ(link->getValue(), foreign.document->getObject("Target"));
     EXPECT_STREQ(link->getSubName(), "Face1");
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, LinkListValidatesAllTargetsBeforeChangingTheList)
+{
+    auto* existing = _doc->addObject<App::FeatureTest>("ExistingTarget");
+    auto* replacement = _doc->addObject<App::FeatureTest>("ReplacementTarget");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_NE(replacement, nullptr);
+    ForeignDocument source("unsaved_list_source");
+    auto* external = source.document->addObject<App::FeatureTest>("ExternalTarget");
+    ASSERT_NE(external, nullptr);
+
+    auto* links = dynamic_cast<App::PropertyXLinkList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkList", "ValidatedLinks"));
+    ASSERT_NE(links, nullptr);
+    links->setValues(std::vector<App::DocumentObject*> {existing});
+
+    App::FeatureTest unattached;
+    EXPECT_THROW(links->setValues(std::vector<App::DocumentObject*> {replacement, &unattached}),
+                 Base::ValueError);
+    EXPECT_THROW(links->setValues(std::vector<App::DocumentObject*> {replacement, _ownerA}),
+                 Base::ValueError);
+    EXPECT_THROW(links->appendPair(replacement, external), Base::RuntimeError);
+    EXPECT_EQ(links->getSize(), 1);
+    std::vector<App::DocumentObject*> resolved;
+    links->getLinks(resolved);
+    EXPECT_EQ(resolved, std::vector<App::DocumentObject*> {existing});
+    EXPECT_TRUE(existing->getInListEx(false).contains(_ownerA));
+    EXPECT_FALSE(replacement->getInListEx(false).contains(_ownerA));
+    EXPECT_FALSE(external->getInListEx(false).contains(_ownerA));
+
+    links->appendPair(replacement, nullptr);
+    EXPECT_EQ(links->getSize(), 3);
+    resolved.clear();
+    links->getLinks(resolved);
+    EXPECT_EQ(resolved, (std::vector<App::DocumentObject*> {existing, replacement}));
 }
