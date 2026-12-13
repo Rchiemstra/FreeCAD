@@ -1520,18 +1520,23 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinkCopyPasteReplacementAndDe
     auto* source = foreign.document;
     ASSERT_NE(source, nullptr);
 
-    source->FileName.setValue(directory.filePath(QStringLiteral("source.FCStd")).toStdString());
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
     _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
     auto* first = source->addObject<App::FeatureTest>("First");
     auto* second = source->addObject<App::FeatureTest>("Second");
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
+    ASSERT_TRUE(source->saveAs(sourcePath.c_str()));
     auto* link = dynamic_cast<App::PropertyXLink*>(
         _ownerA->addDynamicProperty("App::PropertyXLink", "External"));
     auto* pasted = dynamic_cast<App::PropertyXLink*>(
         _ownerB->addDynamicProperty("App::PropertyXLink", "ExternalCopy"));
+    auto* compound = dynamic_cast<App::PropertyXLinkSubList*>(
+        _ownerB->addDynamicProperty("App::PropertyXLinkSubList", "ExternalList"));
     ASSERT_NE(link, nullptr);
     ASSERT_NE(pasted, nullptr);
+    ASSERT_NE(compound, nullptr);
+    compound->setValues(std::vector<App::DocumentObject*> {first, second});
 
     link->setValue(first, std::vector<std::string>{"Face1"});
     EXPECT_EQ(link->getValue(), first);
@@ -1569,4 +1574,18 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinkCopyPasteReplacementAndDe
     pasted->getLinks(links);
     EXPECT_TRUE(links.empty());
     EXPECT_EQ(pasted->getValue(), nullptr);
+    compound->getLinks(links);
+    EXPECT_TRUE(links.empty());
+
+    foreign.document = app.openDocument(sourcePath.c_str());
+    ASSERT_NE(foreign.document, nullptr);
+    foreign.name = foreign.document->getName();
+    auto* reopenedFirst = foreign.document->getObject("First");
+    auto* reopenedSecond = foreign.document->getObject("Second");
+    ASSERT_NE(reopenedFirst, nullptr);
+    ASSERT_NE(reopenedSecond, nullptr);
+    EXPECT_EQ(pasted->getValue(), reopenedFirst);
+    EXPECT_STREQ(pasted->getSubName(), "Face1");
+    compound->getLinks(links);
+    EXPECT_EQ(links, (std::vector<App::DocumentObject*> {reopenedFirst, reopenedSecond}));
 }
