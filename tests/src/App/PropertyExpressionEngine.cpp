@@ -1144,6 +1144,30 @@ TEST_F(DerivedExternalExpressionTest, readsSettledValuesThroughTwoExternalDocume
     EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("E"));
 }
 
+TEST_F(DerivedExternalExpressionTest, nativeLinkToExpressionSourceRequiresOrdinaryRecompute)
+{
+    auto* nativeInput = dynamic_cast<App::PropertyXLink*>(
+        driven->addDynamicProperty("App::PropertyXLink", "NativeInput"));
+    ASSERT_NE(nativeInput, nullptr);
+    nativeInput->setValue(source);
+    static_cast<void>(_driven->recompute());
+    ASSERT_FALSE(driven->ExpressionEngine.isTouched());
+    ASSERT_FALSE(_source->mustExecute());
+    ASSERT_FALSE(_driven->mustExecute());
+    expectPreparationRefusal();
+    EXPECT_EQ(nativeInput->getValue(), source);
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
+
+    nativeInput->setValue(nullptr);
+    static_cast<void>(_driven->recompute());
+    auto preparation = prepare();
+    ASSERT_TRUE(preparation.detachedTask);
+    auto operation = preparation.detachedTask(std::stop_token {});
+    const auto result = apply(*operation);
+    EXPECT_TRUE(result.committed()) << result.message;
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
+}
+
 TEST_F(DerivedExternalExpressionTest, cleanSourceWithDirtyAncestorIsRefused)
 {
     auto* ancestor = _source->addObject<App::FeatureTestColumn>("Ancestor");
