@@ -1622,3 +1622,48 @@ TEST_F(PropertyLinksReferenceRegistryTest, MissingExternalObjectKeepsBindingForR
     link->getLinks(links);
     EXPECT_EQ(links, std::vector<App::DocumentObject*> {target});
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinksFollowSourceSaveAsAndReopen)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument foreign("xlink_save_as");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* target = foreign.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    const auto originalPath = directory.filePath(QStringLiteral("original.FCStd")).toStdString();
+    const auto renamedPath = directory.filePath(QStringLiteral("renamed.FCStd")).toStdString();
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    ASSERT_TRUE(foreign.document->saveAs(originalPath.c_str()));
+
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "External"));
+    auto* copy = dynamic_cast<App::PropertyXLink*>(
+        _ownerB->addDynamicProperty("App::PropertyXLink", "ExternalCopy"));
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(copy, nullptr);
+    link->setValue(target, std::vector<std::string>{"Face1"});
+    std::unique_ptr<App::Property> snapshot(link->Copy());
+    copy->Paste(*snapshot);
+
+    ASSERT_TRUE(foreign.document->saveAs(renamedPath.c_str()));
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_EQ(copy->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_STREQ(copy->getSubName(), "Face1");
+    ASSERT_TRUE(app.closeDocument(foreign.name.c_str()));
+    foreign.document = nullptr;
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_EQ(copy->getValue(), nullptr);
+
+    foreign.document = app.openDocument(renamedPath.c_str());
+    ASSERT_NE(foreign.document, nullptr);
+    foreign.name = foreign.document->getName();
+    auto* reopened = foreign.document->getObject("Target");
+    ASSERT_NE(reopened, nullptr);
+    EXPECT_EQ(link->getValue(), reopened);
+    EXPECT_EQ(copy->getValue(), reopened);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_STREQ(copy->getSubName(), "Face1");
+}
