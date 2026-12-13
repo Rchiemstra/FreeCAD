@@ -6408,54 +6408,26 @@ void PropertyXLinkSubList::getLinks(std::vector<App::DocumentObject*>& objs,
                                     std::vector<std::string>* subs,
                                     bool newStyle) const
 {
-    if (all || _pcScope != LinkScope::Hidden) {
+    if (!all && _pcScope == LinkScope::Hidden) {
+        return;
+    }
+    objs.reserve(objs.size() + _Links.size());
+    for (const auto& link : _Links) {
+        auto* target = attachedXLinkTarget(link);
+        if (!target) {
+            continue;
+        }
         if (!subs) {
-            objs.reserve(objs.size() + _Links.size());
-            for (auto& l : _Links) {
-                auto obj = l.getValue();
-                if (obj && obj->isAttachedToDocument()) {
-                    objs.push_back(obj);
-                }
-            }
-            return;
+            objs.push_back(target);
+            continue;
         }
-        size_t count = 0;
-        for (auto& l : _Links) {
-            auto obj = l.getValue();
-            if (obj && obj->isAttachedToDocument()) {
-                count += std::max((int)l.getSubValues().size(), 1);
-            }
+        auto subnames = link.getSubValues(newStyle);
+        if (subnames.empty()) {
+            subnames.emplace_back();
         }
-        if (!count) {
-            objs.reserve(objs.size() + _Links.size());
-            for (auto& l : _Links) {
-                auto obj = l.getValue();
-                if (obj && obj->isAttachedToDocument()) {
-                    objs.push_back(obj);
-                }
-            }
-            return;
-        }
-
-        objs.reserve(objs.size() + count);
-        subs->reserve(subs->size() + count);
-        for (auto& l : _Links) {
-            auto obj = l.getValue();
-            if (obj && obj->isAttachedToDocument()) {
-                // we use to run this method everytime the program needed to access the sub-elements in
-                // a property link, but it caused multiple issues (#23441 and #23402) so it has been
-                // commented out.
-                // updateElementReferences(obj);
-
-                auto subnames = l.getSubValues(newStyle);
-                if (subnames.empty()) {
-                    subnames.emplace_back("");
-                }
-                for (auto& sub : subnames) {
-                    objs.push_back(obj);
-                    subs->push_back(std::move(sub));
-                }
-            }
+        for (auto& subname : subnames) {
+            objs.push_back(target);
+            subs->push_back(std::move(subname));
         }
     }
 }

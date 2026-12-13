@@ -2339,40 +2339,24 @@ void ensureGenericIsolatedRecomputeRegistered()
 namespace
 {
 
-// Reproduce the built-in XLink getLinks() behavior for this local plan without
-// consulting an endpoint until it is known to be a live document member.
-// Other link types retain their virtual dispatch, including third-party
-// overrides, so this is not a general cross-document lifetime guarantee.
+// Built-in XLink getters capture attachment identity without inspecting the
+// target object. Filter their results before another property can consume the
+// accumulated coarse out list. Custom link types retain virtual dispatch.
 void appendLocalPlanLinks(
     const PropertyLinkBase& property,
     const std::unordered_set<const DocumentObject*>& liveMembers,
     std::vector<DocumentObject*>& result)
 {
-    const auto appendIfLocal = [&](DocumentObject* target) {
-        if (target && liveMembers.contains(target) && target->isAttachedToDocument()) {
-            result.push_back(target);
-        }
-    };
-
+    const auto firstNewLink = result.size();
+    property.getLinks(result);
     const auto& type = typeid(property);
     if (type == typeid(PropertyXLink) || type == typeid(PropertyXLinkSub)
-        || type == typeid(PropertyXLinkSubHidden)) {
-        if (property.getScope() != LinkScope::Hidden) {
-            appendIfLocal(static_cast<const PropertyXLink&>(property).getValue());
-        }
-        return;
+        || type == typeid(PropertyXLinkSubHidden) || type == typeid(PropertyXLinkSubList)
+        || type == typeid(PropertyXLinkList)) {
+        auto foreign = std::remove_if(result.begin() + firstNewLink, result.end(),
+                                      [&](const auto* target) { return !liveMembers.contains(target); });
+        result.erase(foreign, result.end());
     }
-    if (type == typeid(PropertyXLinkSubList) || type == typeid(PropertyXLinkList)) {
-        if (property.getScope() != LinkScope::Hidden) {
-            for (const auto& child :
-                 static_cast<const PropertyXLinkSubList&>(property).getSubListValues()) {
-                appendIfLocal(child.getValue());
-            }
-        }
-        return;
-    }
-
-    property.getLinks(result);
 }
 
 /** The edges the recompute plan must order its nodes by.
@@ -2387,9 +2371,8 @@ std::vector<DocumentObject*> planDependencies(
     DocumentObject& object, const std::unordered_set<const DocumentObject*>& liveMembers)
 {
     // Match DocumentObject's out-list aggregation, including extension
-    // properties and its separate ExpressionEngine contribution. A fresh
-    // traversal is necessary: the shared out-list builders inspect XLink
-    // endpoints before this plan can check local membership.
+    // properties and its separate ExpressionEngine contribution. Filter for
+    // local membership before inspecting input-property metadata.
     const bool fineGrained = GetApplication().isFineGrainedRecomputeEnabled();
     std::vector<Property*> properties;
     object.getPropertyList(properties);

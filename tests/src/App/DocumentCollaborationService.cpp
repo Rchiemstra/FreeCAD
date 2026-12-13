@@ -6344,6 +6344,21 @@ TEST_F(DeferredExternalRecomputeTest, isolatedPlanPreservesMixedXLinkListDepende
             second, _sourceObject, first, second, unselected});
         hiddenLinks->setValues(std::vector<DocumentObject*> {hidden, _sourceObject});
         ASSERT_EQ(links->getSize(), 5);
+        const std::vector<DocumentObject*> expectedTargets {
+            second, _sourceObject, first, second, unselected};
+        std::vector<DocumentObject*> listed;
+        links->getLinks(listed);
+        EXPECT_EQ(listed, expectedTargets);
+        listed.clear();
+        std::vector<std::string> subnames;
+        links->getLinks(listed, false, &subnames);
+        EXPECT_EQ(listed, expectedTargets);
+        EXPECT_EQ(subnames, std::vector<std::string>(expectedTargets.size()));
+        listed.clear();
+        hiddenLinks->getLinks(listed);
+        EXPECT_TRUE(listed.empty());
+        hiddenLinks->getLinks(listed, true);
+        EXPECT_EQ(listed, (std::vector<DocumentObject*> {hidden, _sourceObject}));
         // Exercise the same plan after the normal outgoing-list cache is warm.
         static_cast<void>(consumer->getOutList());
     }
