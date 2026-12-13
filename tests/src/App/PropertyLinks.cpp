@@ -34,6 +34,7 @@
 #include "App/GeoFeature.h"
 #include "App/PropertyLinks.h"
 #include "src/App/InitApplication.h"
+#include "App/private/PropertyLinkSetterScope.h"
 
 namespace PropertyLinksReferenceRegistry
 {
@@ -1610,6 +1611,50 @@ TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterAllowsUnrelatedCallba
     EXPECT_EQ(_doc->getObject("CallbackRemovable"), nullptr);
     const std::vector<App::DocumentObject*> backlinks {owner, owner};
     EXPECT_EQ(target->getInList(), backlinks);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, CompoundSetterRetainsRootAdmissionAcrossChildNotifications)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CompoundOwner");
+    auto* target = _doc->addObject<App::FeatureTest>("CompoundTarget");
+    auto* other = _doc->addObject<App::FeatureTest>("CompoundOther");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(other, nullptr);
+    auto* outer = dynamic_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "Compound"));
+    auto* inner = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "Nested"));
+    ASSERT_NE(outer, nullptr);
+    ASSERT_NE(inner, nullptr);
+
+    int calls = 0;
+    auto connection = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property != outer) {
+                return;
+            }
+            ++calls;
+            EXPECT_TRUE(App::Internal::PropertyLinkSetterScope::contains(outer));
+            EXPECT_TRUE(App::Internal::PropertyLinkSetterScope::owns(owner));
+            inner->setValue(other);
+            EXPECT_TRUE(App::Internal::PropertyLinkSetterScope::contains(outer));
+        });
+    outer->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {
+        {target, {"Face1"}}});
+    connection.disconnect();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(inner->getValue(), other);
+    EXPECT_EQ(outer->getValues(), std::vector<App::DocumentObject*> {target});
+    EXPECT_EQ(outer->getSubValues(target), std::vector<std::string> {"Face1"});
+    EXPECT_FALSE(App::Internal::PropertyLinkSetterScope::contains(outer));
+    EXPECT_FALSE(App::Internal::PropertyLinkSetterScope::owns(owner));
+
+    std::unique_ptr<App::Property> copy(outer->Copy());
+    outer->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {});
+    outer->Paste(*copy);
+    EXPECT_EQ(outer->getValues(), std::vector<App::DocumentObject*> {target});
+    EXPECT_EQ(outer->getSubValues(target), std::vector<std::string> {"Face1"});
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterExcludesOwnerDocumentClose)

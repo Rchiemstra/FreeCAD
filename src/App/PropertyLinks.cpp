@@ -5654,6 +5654,13 @@ void PropertyXLinkSubList::setValues(
         validateXLinkSubListEndpoint(*this, v.first);
     }
 
+    auto* owner = dynamic_cast<DocumentObject*>(getContainer());
+    std::optional<Document::CloseExclusionScope> closeScope;
+    if (owner && owner->getDocument()) {
+        closeScope.emplace(*owner->getDocument());
+    }
+    Internal::PropertyLinkSetterScope setterScope(owner, this);
+
     atomic_change guard(*this);
 
     for (auto it = _Links.begin(), itNext = it; it != _Links.end(); it = itNext) {
