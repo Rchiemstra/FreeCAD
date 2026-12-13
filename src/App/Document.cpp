@@ -11020,16 +11020,6 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
     if (!group && (!grouped || !groupedReplayEnabled)) {
         return replayOne(source, transactionId);
     }
-    if (group) {
-        for (const auto& member : *group) {
-            auto* document = member.document;
-            if (!document || !GetApplication().getDocumentName(document)
-                || document->collaborationRevisions().documentIdentity() != member.identity
-                || !(undo ? document->getAvailableUndos(id) : document->getAvailableRedos(id))) {
-                throw Base::RuntimeError("incomplete grouped history; replay refused");
-            }
-        }
-    }
     struct Participant
     {
         Document* document;
@@ -11042,10 +11032,17 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         std::optional<DocumentRevisionPublicationReservation> reservation;
         std::vector<DocumentRevisionObservation> published;
     };
+    auto lifetimes = GetApplication().activeCollaborationServiceLifetimeGates();
+    // Match the application document order without reading any document before
+    // its lifetime is admitted. The registry publishes immutable internal names.
+    std::ranges::sort(lifetimes, {}, [](const auto& gate) -> const std::string& {
+        return gate->fileNameState->documentName;
+    });
     std::vector<Participant> participants;
-    for (auto* document : GetApplication().getDocuments()) {
-        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(document->collaborationService());
-        if (!*pin) {
+    for (const auto& lifetime : lifetimes) {
+        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(lifetime);
+        auto* document = pin->document();
+        if (!document) {
             throw Base::RuntimeError("grouped history participant is closing");
         }
         std::unique_lock lock(document->collaborationCommitMutex(), std::try_to_lock);
@@ -11055,6 +11052,17 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         const int steps = undo ? document->getAvailableUndos(id) : document->getAvailableRedos(id);
         if (steps) {
             participants.push_back({document, std::move(pin), std::move(lock), false, false, steps, 0, {}, {}});
+        }
+    }
+    if (group) {
+        for (const auto& member : *group) {
+            const auto admittedMember =
+                std::ranges::find(participants, member.document, &Participant::document);
+            if (admittedMember == participants.end()
+                || admittedMember->document->collaborationRevisions().documentIdentity()
+                    != member.identity) {
+                throw Base::RuntimeError("incomplete grouped history; replay refused");
+            }
         }
     }
     if (participants.size() <= 1) {
