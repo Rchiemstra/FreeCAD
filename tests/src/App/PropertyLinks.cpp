@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
 
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <sys/mman.h>
 #include <thread>
@@ -37,6 +39,7 @@
 #include "App/ElementNamingUtils.h"
 #include "App/FeatureTest.h"
 #include "App/GeoFeature.h"
+#include "App/MergeDocuments.h"
 #include "App/PropertyLinks.h"
 #include "src/App/InitApplication.h"
 
@@ -2079,4 +2082,40 @@ TEST_F(PropertyLinksReferenceRegistryTest, UnboundExternalLinksResolveAfterSourc
     EXPECT_STREQ(second->getSubName(), "Face2");
     EXPECT_TRUE(firstTarget->getInListEx(false).contains(_ownerA));
     EXPECT_TRUE(secondTarget->getInListEx(false).contains(_ownerB));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ExportOwnerWithoutLocalTargetRetainsExternalReference)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto* target = _doc->addObject<App::FeatureTest>("ExportTarget");
+    ASSERT_NE(target, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "ExportLink"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(target, "Face1");
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(_doc->saveAs(sourcePath.c_str()));
+
+    std::stringstream archive(std::ios::in | std::ios::out | std::ios::binary);
+    {
+        App::MergeDocuments exporter(_doc);
+        _doc->exportObjects({_ownerA}, archive);
+    }
+    ASSERT_TRUE(QDir().mkpath(directory.filePath(QStringLiteral("destination"))));
+    ForeignDocument destination("xlink_export_destination");
+    ASSERT_NE(destination.document, nullptr);
+    destination.document->FileName.setValue(
+        directory.filePath(QStringLiteral("destination/destination.FCStd")).toStdString());
+    archive.seekg(0);
+    App::MergeDocuments importer(destination.document);
+    const auto imported = importer.importObjects(archive);
+    ASSERT_EQ(imported.size(), 1U);
+    auto* importedLink = dynamic_cast<App::PropertyXLink*>(
+        imported.front()->getPropertyByName("ExportLink"));
+    ASSERT_NE(importedLink, nullptr);
+    EXPECT_EQ(importedLink->getValue(), target);
+    EXPECT_EQ(importedLink->getDocument(), _doc);
+    EXPECT_STREQ(importedLink->getSubName(), "Face1");
+    EXPECT_TRUE(target->getInListEx(false).contains(imported.front()));
 }
