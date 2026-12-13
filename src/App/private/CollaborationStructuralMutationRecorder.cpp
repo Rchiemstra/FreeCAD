@@ -120,7 +120,8 @@ bool isClaimedByRemovingContainer(const DocumentObject& object)
     // those children do not yet carry Remove themselves. Treat membership in
     // a removing group as the same removal-owned grant, without adding a new
     // enumerated predicate.
-    return std::ranges::any_of(object.getInList(), [&object](const DocumentObject* parent) {
+    const auto localParents = object.getLocalInListSnapshot();
+    return std::ranges::any_of(localParents, [&object](const DocumentObject* parent) {
         if (!parent || !parent->testStatus(ObjectStatus::Remove)
             || parent->getDocument() != object.getDocument()) {
             return false;
@@ -163,7 +164,7 @@ bool isGroundedJointPlacementLockMutation(const DocumentObject& object,
         return false;
     }
     return std::ranges::any_of(
-        object.getInList(), [&object](const DocumentObject* joint) {
+        object.getLocalInListSnapshot(), [&object](const DocumentObject* joint) {
             if (!joint || !joint->isAttachedToDocument()
                 || joint->getDocument() != object.getDocument()) {
                 return false;
@@ -262,7 +263,8 @@ std::optional<bool> CollaborationStructuralMutationRecorder::recomputeSpreadshee
     }
     // The calling producer must be executing in this document and hold a real
     // dependency link to the sheet. No recursive scheduler or type-name trust.
-    if (!std::ranges::any_of(object.getInList(), [&document](const DocumentObject* producer) {
+    const auto localProducers = object.getLocalInListSnapshot();
+    if (!std::ranges::any_of(localProducers, [&document](const DocumentObject* producer) {
             return producer && producer->getDocument() == &document
                 && producer->testStatus(ObjectStatus::Recompute);
         })) {
