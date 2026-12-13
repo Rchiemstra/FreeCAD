@@ -589,18 +589,7 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::TransactionObject, Base::Persistence)
 
 TransactionObject::TransactionObject() = default;
 
-TransactionObject::~TransactionObject()
-{
-    for (auto& v : _PropChangeMap) {
-        auto& data = v.second;
-        // If nameOrig is used, it means it is a transaction of a rename
-        // operation.  This operation does not interact with v.second.property,
-        // so it should not be deleted in that case.
-	if (data.nameOrig.empty()) {
-	    delete v.second.property;
-	}
-    }
-}
+TransactionObject::~TransactionObject() = default;
 
 void TransactionObject::applyDel(Document& /*Doc*/, TransactionalObject* /*pcObj*/)
 {}
@@ -871,7 +860,8 @@ void TransactionObject::setProperty(const Property* pcProp)
         static_cast<DynamicProperty::PropData&>(data) =
             pcProp->getContainer()->getDynamicPropertyData(pcProp);
         data.propertyOrig = pcProp;
-        data.property = pcProp->Copy();
+        data.snapshot.reset(pcProp->Copy());
+        data.property = data.snapshot.get();
         data.propertyType = pcProp->getTypeId();
         data.property->setStatusValue(pcProp->getStatus());
     }
@@ -907,7 +897,8 @@ void TransactionObject::arrangeMoveProperty(const Property* pcProp,
     }
 
     // the source information
-    data.property = pcProp->Copy();
+    data.snapshot.reset(pcProp->Copy());
+    data.property = data.snapshot.get();
     data.propertyType = pcProp->getTypeId();
     data.property->setStatusValue(pcProp->getStatus());
     data.source = pcProp->getContainer();
@@ -934,7 +925,7 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         return;
     }
     if (data.property) {
-        delete data.property;
+        data.snapshot.reset();
         data.property = nullptr;
     }
     data.propertyOrig = pcProp;
@@ -944,7 +935,8 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         data.property = nullptr;
     }
     else {
-        data.property = pcProp->Copy();
+        data.snapshot.reset(pcProp->Copy());
+        data.property = data.snapshot.get();
         data.propertyType = pcProp->getTypeId();
         data.property->setStatusValue(pcProp->getStatus());
     }
