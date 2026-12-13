@@ -2229,6 +2229,11 @@ private:
     friend class DocInfo;
     friend class PropertyXLink;
 
+    class RecomputeDependencyRead;
+    static std::vector<DocumentObject*> getDependencyListWithAdmission(
+        const std::vector<DocumentObject*>& objects, int options,
+        const std::function<bool(const DocumentObject*)>& admit);
+
     class XLinkObjectRead
     {
     public:

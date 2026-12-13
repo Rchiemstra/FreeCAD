@@ -14,6 +14,7 @@
 #include "PropertyLinks.h"
 #include "PropertyPythonObject.h"
 #include "private/CollaborativeOperationRegistryInternal.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
@@ -104,9 +105,14 @@ public:
             return *_source;
         }
 
-        static std::weak_ptr<CollaborationServiceLifetimeGate> lifetimeGate(Document& source)
+        bool hasAttachment(const RecomputeObjectAttachment& attachment,
+                           const DocumentObject* object) const
         {
-            return source.collaborationService().lifetimeGate();
+            std::lock_guard lock(recomputeBacklinkMutex());
+            const auto target = attachment.target.lock();
+            return target && target->attached && !target->xlinkRetiring
+                && target->attachmentId == attachment.incarnation
+                && target->object == object && target->ownerDocument == _source;
         }
 
     private:
@@ -550,8 +556,8 @@ bool isNullProxyExternalLinkHolderBookkeepingTarget(
     const auto dependencies = object.getOutList();
     return !dependencies.empty()
         && std::ranges::all_of(dependencies, [&object](const auto* dependency) {
-               return dependency
-                   && dependency->getDocument() == object.getDocument()
+               const auto attachment = App::Internal::recomputeObjectAttachment(dependency);
+               return attachment && attachment->ownerDocument == object.getDocument()
                    && isSafePlainAppLinkBookkeepingTarget(*dependency);
            });
 }
@@ -1743,8 +1749,8 @@ std::vector<App::DocumentObject*> collectClosure(
         if (!seen.insert(object).second) {
             continue;
         }
-        if (!object || object->getDocument() != &document
-            || !object->isAttachedToDocument()) {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!attachment || attachment->ownerDocument != &document) {
             throw std::invalid_argument(
                 "generic recompute has an unresolved cross-document dependency");
         }
@@ -1765,23 +1771,24 @@ std::vector<App::DocumentObject*> collectClosure(
         }
         closure.push_back(object);
         for (auto* dependency : object->getOutList()) {
-            if (!dependency || dependency->getDocument() != &document) {
-                if (settledOwnerInputs && dependency && externalInputs
+            const auto inputAttachment = App::Internal::recomputeObjectAttachment(dependency);
+            if (!inputAttachment || inputAttachment->ownerDocument != &document) {
+                if (settledOwnerInputs && inputAttachment && externalInputs
                     && !object->ExpressionEngine.isTouched()) {
                     const auto nativeInputs = object->getOutListProp(
                         App::DocumentObject::OutListNoExpression);
-                    auto* source = dependency->getDocument();
-                    if (source && std::ranges::none_of(nativeInputs, [dependency](const auto& edge) {
+                    if (std::ranges::none_of(nativeInputs, [dependency](const auto& edge) {
                             return edge.toObj == dependency;
                         })) {
                         App::Internal::GenericIsolatedRecomputeAccess::SourceReadGuard
-                            read(document, *source);
-                        if (dependency->isAttachedToDocument()) {
+                            read(document, inputAttachment->lifetimeGate.lock());
+                        if (read.hasAttachment(*inputAttachment, dependency)) {
+                            const auto& source = read.document();
                             externalInputs->push_back({
-                                read.lifetimeGate(*source),
-                                source->collaborationIdentity(), dependency->getNameInDocument(),
-                                source->collaborationObjectIdentity(*dependency),
-                                sourcePublicationSequence(*source)});
+                                inputAttachment->lifetimeGate,
+                                source.collaborationIdentity(), dependency->getNameInDocument(),
+                                source.collaborationObjectIdentity(*dependency),
+                                sourcePublicationSequence(source)});
                             continue;
                         }
                     }
@@ -1827,7 +1834,8 @@ bool closureOptsIntoWorkerExecution(const App::Document& document, App::Document
         if (!object || !seen.insert(object).second) {
             continue;
         }
-        if (object->getDocument() != &document || !object->isAttachedToDocument()) {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!attachment || attachment->ownerDocument != &document) {
             // Not this probe's call: collectClosure() rejects a cross-document
             // or detached member fail-closed, so leave that refusal to it.
             continue;

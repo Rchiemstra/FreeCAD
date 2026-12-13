@@ -6287,6 +6287,40 @@ TEST_F(DeferredExternalRecomputeTest, sortedDependenciesFollowAnExternalLinkBack
     }
 }
 
+TEST_F(DeferredExternalRecomputeTest, asyncRecomputeWithForeignInputAndLocalPrerequisite)
+{
+    auto* prerequisite = _driven->addObject<FeatureTest>("LocalPrerequisite");
+    auto* consumer = _driven->addObject<FeatureTest>("LocalConsumer");
+    ASSERT_TRUE(prerequisite && consumer);
+    auto* inward = dynamic_cast<PropertyXLink*>(
+        _sourceObject->addDynamicProperty("App::PropertyXLink", "LocalDependency"));
+    ASSERT_NE(inward, nullptr);
+    inward->setValue(prerequisite);
+    consumer->setExpression(
+        ObjectIdentifier(consumer->Float),
+        std::shared_ptr<Expression>(Expression::parse(
+            consumer, _sourceName + "#SourceObj.Float")));
+
+    ScopedRecomputeMode mode;
+    for (bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        mode.set(fineGrained);
+        prerequisite->touch();
+        consumer->touch();
+        auto handle = _driven->recomputeAsync({consumer}, true);
+        const auto snapshot = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
+        ASSERT_EQ(snapshot.state, DocumentRecomputeState::Completed) << snapshot.diagnostic;
+        ASSERT_EQ(snapshot.features.size(), 2U);
+        for (const char* name : {"LocalConsumer", "LocalPrerequisite"}) {
+            const auto planned = std::ranges::find(snapshot.features, name,
+                                                    &DocumentRecomputeFeatureSnapshot::featureId);
+            ASSERT_NE(planned, snapshot.features.end()) << name;
+            EXPECT_EQ(planned->state, DocumentRecomputeFeatureState::Committed) << name;
+        }
+        EXPECT_DOUBLE_EQ(consumer->Float.getValue(), 6.0);
+    }
+}
+
 TEST_F(DeferredExternalRecomputeTest, isolatedPlanKeepsOnlySelectedLocalDependencyEdges)
 {
     auto* prerequisite = _driven->addObject<FeatureTest>("LocalPrerequisite");

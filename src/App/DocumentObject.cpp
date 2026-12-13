@@ -28,6 +28,7 @@
 #include <memory>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -78,10 +79,47 @@ std::mutex& Internal::recomputeBacklinkMutex() noexcept
 
 namespace
 {
+auto& recomputeObjectAttachments()
+{
+    // Like the backlink mutex, this must outlive objects destroyed during
+    // application shutdown.
+    static auto* attachments = new std::unordered_map<
+        const App::DocumentObject*, std::weak_ptr<Internal::RecomputeBacklinkTarget>>;
+    return *attachments;
+}
+
 std::atomic<Internal::InListExAdjacencyTestHook> inListExAdjacencyHook {nullptr};
 std::atomic<Internal::InListExPropAdjacencyTestHook> inListExPropAdjacencyHook {nullptr};
 std::atomic<Internal::DocumentObjectPointerTestHook> documentObjectGetDocumentHook {nullptr};
 }  // namespace
+
+void Internal::publishRecomputeObjectAttachment(
+    const std::shared_ptr<RecomputeBacklinkTarget>& target)
+{
+    recomputeObjectAttachments().insert_or_assign(target->object, target);
+}
+
+void Internal::withdrawRecomputeObjectAttachment(const RecomputeBacklinkTarget& target) noexcept
+{
+    recomputeObjectAttachments().erase(target.object);
+}
+
+std::optional<Internal::RecomputeObjectAttachment>
+Internal::recomputeObjectAttachment(const DocumentObject* object)
+{
+    std::lock_guard lock(recomputeBacklinkMutex());
+    const auto& attachments = recomputeObjectAttachments();
+    const auto entry = attachments.find(object);
+    if (entry == attachments.end()) {
+        return std::nullopt;
+    }
+    const auto target = entry->second.lock();
+    if (!target || !target->attached) {
+        return std::nullopt;
+    }
+    return RecomputeObjectAttachment {
+        target, target->lifetimeGate, target->ownerDocument, target->attachmentId};
+}
 
 std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
 {
@@ -125,6 +163,7 @@ DocumentObject::~DocumentObject()
 {
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
@@ -560,6 +599,7 @@ const char* DocumentObject::detachFromDocument()
 {
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
@@ -625,7 +665,8 @@ void DocumentObject::getOutListProp(int options, std::vector<DepEdge>& res)
     if (options & OutListNoXLinked) {
         for (auto it = res.begin() + size; it != res.end();) {
             auto& [objFrom, propFrom, objTo, propTo] = *it;
-            if (objTo && objTo->getDocument() != getDocument()) {
+            const auto attachment = Internal::recomputeObjectAttachment(objTo);
+            if (objTo && (!attachment || attachment->ownerDocument != getDocument())) {
                 it = res.erase(it);
             }
             else {
@@ -674,8 +715,9 @@ void DocumentObject::getOutList(int options, std::vector<DocumentObject*>& res) 
 
     if (options & OutListNoXLinked) {
         for (auto it = res.begin() + size; it != res.end();) {
-            auto obj = *it;
-            if (obj && obj->getDocument() != getDocument()) {
+            const auto* obj = *it;
+            const auto attachment = Internal::recomputeObjectAttachment(obj);
+            if (obj && (!attachment || attachment->ownerDocument != getDocument())) {
                 it = res.erase(it);
             }
             else {
