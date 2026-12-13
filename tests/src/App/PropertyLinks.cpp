@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1509,3 +1510,63 @@ class _LinkLockOrderObserver:
 }
 
 }  // namespace
+
+TEST_F(PropertyLinksReferenceRegistryTest, transactionReplayPreservesOrdinaryLinkMultiplicity)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("ReplayTarget");
+    auto* other = _doc->addObject<App::FeatureTest>("ReplayOther");
+    auto* owner = _doc->addObject<App::FeatureTest>("ReplayOwner");
+    auto* survivor = _doc->addObject<App::FeatureTest>("ReplaySurvivor");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(other, nullptr);
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(survivor, nullptr);
+    auto* list = dynamic_cast<App::PropertyLinkList*>(
+        owner->addDynamicProperty("App::PropertyLinkList", "ReplayLinks"));
+    auto* single = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "ReplaySingle"));
+    auto* kept = dynamic_cast<App::PropertyLink*>(
+        survivor->addDynamicProperty("App::PropertyLink", "Kept"));
+    ASSERT_NE(list, nullptr);
+    ASSERT_NE(single, nullptr);
+    ASSERT_NE(kept, nullptr);
+    list->setValues({target, other, target});
+    single->setValue(target);
+    kept->setValue(target);
+    const std::vector<App::DocumentObject*> expectedTargets {target, other, target};
+    EXPECT_EQ(owner->getOutListOfProperty(list), expectedTargets);
+    const std::vector<App::DocumentObject*> initialBacklinks {owner, owner, owner, survivor};
+    const std::vector<App::DepEdge> initialEdges {
+        {owner, "ReplayLinks", target, ""}, {owner, "ReplayLinks", target, ""},
+        {owner, "ReplaySingle", target, ""}, {survivor, "Kept", target, ""}};
+    EXPECT_EQ(target->getInList(), initialBacklinks);
+    EXPECT_EQ(target->getInListProp(), initialEdges);
+
+    const std::vector<App::DocumentObject*> keptBacklinks {survivor};
+    const std::vector<App::DepEdge> keptEdges {{survivor, "Kept", target, ""}};
+    const std::vector<App::DocumentObject*> replayedBacklinks {survivor, owner, owner, owner};
+    const std::vector<App::DepEdge> replayedEdges {
+        {survivor, "Kept", target, ""}, {owner, "ReplayLinks", target, ""},
+        {owner, "ReplayLinks", target, ""}, {owner, "ReplaySingle", target, ""}};
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Remove link owner"), 0);
+    _doc->removeObject("ReplayOwner");
+    _doc->commitTransaction();
+    EXPECT_EQ(target->getInList(), keptBacklinks);
+    EXPECT_EQ(target->getInListProp(), keptEdges);
+    ASSERT_TRUE(_doc->undo());
+    ASSERT_EQ(_doc->getObject("ReplayOwner"), owner);
+    EXPECT_EQ(owner->getOutListOfProperty(list), expectedTargets);
+    EXPECT_EQ(target->getInList(), replayedBacklinks);
+    const auto firstReplayEdges = target->getInListProp();
+    ASSERT_EQ(firstReplayEdges.size(), replayedEdges.size());
+    EXPECT_EQ(firstReplayEdges.front(), keptEdges.front());
+    EXPECT_TRUE(std::is_permutation(firstReplayEdges.begin(), firstReplayEdges.end(),
+                                    replayedEdges.begin(), replayedEdges.end()));
+    ASSERT_TRUE(_doc->redo());
+    EXPECT_EQ(target->getInList(), keptBacklinks);
+    EXPECT_EQ(target->getInListProp(), keptEdges);
+    ASSERT_TRUE(_doc->undo());
+    EXPECT_EQ(target->getInList(), replayedBacklinks);
+    EXPECT_EQ(target->getInListProp(), firstReplayEdges);
+}
