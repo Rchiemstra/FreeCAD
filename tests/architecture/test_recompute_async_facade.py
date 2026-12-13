@@ -394,7 +394,7 @@ def test_sync_async_and_feature_facades_share_the_coordinator_generic_plan() -> 
     )
     assert 0 <= registration < plan < submission < handle
 
-    async_call = synchronous.find("recomputeAsync(objs,force,options)")
+    async_call = synchronous.find("recomputeAsync(inputs,force,options)")
     wait = synchronous.find("handle->wait(", async_call)
     assert 0 <= async_call < wait
     assert "recomputeLegacy(" not in synchronous
@@ -872,7 +872,7 @@ def test_all_56_inventory_callers_reach_a_public_recompute_facade() -> None:
 
 def test_wp13_removed_legacy_and_structural_recompute_paths_and_handle_wiring() -> None:
     document_recompute = _compact(_body(DOCUMENT_SOURCE, "Document::recompute"))
-    assert "recomputeAsync(objs,force,options)" in document_recompute
+    assert "recomputeAsync(inputs,force,options)" in document_recompute
     assert "recomputeLegacy(" not in document_recompute
 
     legacy_sites: list[str] = []

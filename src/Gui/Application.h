@@ -313,6 +313,7 @@ public:
     static void runInitGuiScript();
     static void runApplication();
     void tryClose(QCloseEvent* e);
+    void tryClose(QCloseEvent* e, bool allowSaveDialogs);
     //@}
 
     /// whenever GUI is about to start with the main window hidden
@@ -391,7 +392,7 @@ private:
     /// workbench python dictionary
     PyObject* _pcWorkbenchDictionary;
     NavlibInterface* pNavlibInterface;
-    void shutdown();
+    bool shutdown() noexcept;
     static void init3DMouse(MainWindow* mainWindow, QApplication* qtApp);
 
     friend class ApplicationPy;

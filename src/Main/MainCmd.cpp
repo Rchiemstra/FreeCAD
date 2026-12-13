@@ -164,10 +164,18 @@ int main(int argc, char** argv)
     Console().log("FreeCAD terminating...\n");
 
     try {
-        // close open documents
-        App::GetApplication().closeAllDocuments();
+        if (!App::GetApplication().closeAllDocuments()) {
+            Console().error("FreeCAD could not close its documents during shutdown\n");
+            return 1;
+        }
+    }
+    catch (const std::exception& e) {
+        Console().error("FreeCAD document shutdown failed: {}\n", e.what());
+        return 1;
     }
     catch (...) {
+        Console().error("FreeCAD document shutdown failed\n");
+        return 1;
     }
 
     // cleans up

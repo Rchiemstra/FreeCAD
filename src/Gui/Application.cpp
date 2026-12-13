@@ -55,12 +55,15 @@
 
 #include <QLoggingCategory>
 #include <format>
+#include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <list>
 #include <memory>
 #include <ranges>
 #include <utility>
 
+#include <App/CleanupProcess.h>
 #include <App/Document.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/CollaborationRegistry.h>
@@ -92,6 +95,7 @@
 #include "Command.h"
 #include "DocumentExecutionIngress.h"
 #include "DocumentObserverPython.h"
+#include "GuiPythonGate.h"
 #include "CommandActionPy.h"
 #include "CommandPy.h"
 #include "Control.h"
@@ -2458,33 +2462,42 @@ void Application::updateActions(bool delay)
 
 void Application::tryClose(QCloseEvent* e)
 {
-    e->setAccepted(getMainWindow()->closeAllDocuments(false));
-    if (!e->isAccepted()) {
+    tryClose(e, true);
+}
+
+void Application::tryClose(QCloseEvent* e, bool allowSaveDialogs)
+{
+    CloseAllAuthorization authorization;
+    if (allowSaveDialogs && !getMainWindow()->closeAllDocuments(false, authorization)) {
+        e->ignore();
         return;
     }
 
-    // ask all passive views if closable
-    for (std::list<Gui::BaseView*>::iterator It = d->passive.begin(); It != d->passive.end(); ++It) {
-        e->setAccepted((*It)->canClose());
-        if (!e->isAccepted()) {
+    for (auto* view : d->passive) {
+        if (!view->canClose()) {
+            e->ignore();
             return;
         }
     }
 
-    if (e->isAccepted()) {
-        d->isClosing = true;
+    const bool wasClosing = d->isClosing;
+    d->isClosing = true;
+    auto restoreOnRefusal = qScopeGuard([&] {
+        d->isClosing = wasClosing;
+        e->ignore();
+    });
+    while (!d->passive.empty()) {
+        d->passive.front()->onClose();
+    }
 
-        std::map<const App::Document*, Gui::Document*>::iterator It;
-
-        // detach the passive views
-        // SetActiveDocument(0);
-        std::list<Gui::BaseView*>::iterator itp = d->passive.begin();
-        while (itp != d->passive.end()) {
-            (*itp)->onClose();
-            itp = d->passive.begin();
-        }
-
-        App::GetApplication().closeAllDocuments();
+    // Passive views may create or change documents. Recheck save decisions
+    // against the final document set when session interaction is permitted.
+    if (allowSaveDialogs && !getMainWindow()->closeAllDocuments(false, authorization)) {
+        return;
+    }
+    if (App::GetApplication().closeAllDocuments()) {
+        e->accept();
+        restoreOnRefusal.dismiss();
     }
 }
 
@@ -3057,6 +3070,11 @@ void Application::initApplication()
         init_resources();
         setCategoryFilterRules();
         old_qtmsg_handler = qInstallMessageHandler(messageHandler);
+        // Application::destruct calls this before InterpreterSingleton::finalize,
+        // while the probe helper can still enter PyGILState_Ensure. Importing
+        // FreeCADGui never reaches destruct; the Python atexit hook covers it.
+        App::CleanupProcess::registerCleanup([]() { GuiPythonGate::shutdownProbeService(); });
+        GuiPythonGate::registerProbeShutdownAtExit();
         init = true;
     }
     catch (...) {
@@ -3371,45 +3389,71 @@ void Application::runApplication()
     MainWindow mw;
     mw.setProperty("QuitOnClosed", true);
 
-    // Destroy deferred views while their GUI and Python owners are still alive.
-    auto shutdownGuard = qScopeGuard([&app]() { app.shutdown(); });
+    int refusalExitCode = EXIT_FAILURE;
+    // A terminal exit cannot unwind the GUI while App documents still use it.
+    auto shutdownGuard = qScopeGuard([&] {
+        if (!app.shutdown()) {
+            std::fputs("FreeCAD could not close its documents during GUI shutdown.\n", stderr);
+            std::fflush(stderr);
+            std::_Exit(refusalExitCode);
+        }
+    });
 
-    // https://forum.freecad.org/viewtopic.php?f=3&t=15540
-    // Needs to be set after app is created to override platform defaults (qt commit a2aa1f81a81)
-    QApplication::setAttribute(Qt::AA_DontShowIconsInMenus, false);
+    try {
+        // https://forum.freecad.org/viewtopic.php?f=3&t=15540
+        // Needs to be set after app is created to override platform defaults (qt commit a2aa1f81a81)
+        QApplication::setAttribute(Qt::AA_DontShowIconsInMenus, false);
 
 #ifdef FC_DEBUG  // redirect Coin messages to FreeCAD
-    SoDebugError::setHandlerCallback(messageHandlerCoin, 0);
+        SoDebugError::setHandlerCallback(messageHandlerCoin, 0);
 #endif
 
-    StartupPostProcess postProcess(&mw, app, &mainApp);
-    postProcess.execute();
+        StartupPostProcess postProcess(&mw, app, &mainApp);
+        postProcess.execute();
 
-    init3DMouse(&mw, &mainApp);
+        init3DMouse(&mw, &mainApp);
 
-    Instance->d->startingUp = false;
+        Instance->d->startingUp = false;
 
-    // gets called once we start the event loop
-    QTimer::singleShot(0, &mw, SLOT(delayedStartup()));
+        // gets called once we start the event loop
+        QTimer::singleShot(0, &mw, SLOT(delayedStartup()));
 
-    // run the Application event loop
-    Base::Console().log("Init: Entering event loop\n");
+        // run the Application event loop
+        Base::Console().log("Init: Entering event loop\n");
 
-    // boot phase reference point
-    // https://forum.freecad.org/viewtopic.php?f=10&t=21665
-    Gui::getMainWindow()->setProperty("eventLoop", true);
+        // boot phase reference point
+        // https://forum.freecad.org/viewtopic.php?f=10&t=21665
+        Gui::getMainWindow()->setProperty("eventLoop", true);
 
-    runEventLoop(mainApp);
+        runEventLoop(mainApp);
 
-    Base::Console().log("Finish: Event loop left\n");
+        Base::Console().log("Finish: Event loop left\n");
+    }
+    catch (const Base::SystemExitException& e) {
+        refusalExitCode = static_cast<int>(e.getExitCode());
+        throw;
+    }
 }
 
-void Application::shutdown()
+bool Application::shutdown() noexcept
 {
-    AutoSaver::shutdownRecoveryWrites();
+    const bool wasClosing = d->isClosing;
     d->isClosing = true;
-    App::GetApplication().closeAllDocuments();
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    try {
+        if (App::GetApplication().closeAllDocuments()) {
+            AutoSaver::shutdownRecoveryWrites();
+            QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            return true;
+        }
+    }
+    catch (const std::exception& e) {
+        std::fputs(e.what(), stderr);
+        std::fputc('\n', stderr);
+    }
+    catch (...) {
+    }
+    d->isClosing = wasClosing;
+    return false;
 }
 
 void Application::init3DMouse(MainWindow* mainWindow, QApplication* qtApp)

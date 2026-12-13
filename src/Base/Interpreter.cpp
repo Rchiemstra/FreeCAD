@@ -45,6 +45,8 @@ namespace
 
 std::atomic<bool> g_gilGuiHandoffReserved {false};
 std::atomic<std::thread::id> g_gilGuiHandoffThread {};
+std::atomic<void (*)()> g_pyGilReleaseYieldHook {nullptr};
+std::atomic<void (*)()> g_pyGilReleaseBeforeRestoreHook {nullptr};
 
 }  // namespace
 
@@ -90,6 +92,46 @@ PyGILStateLocker::PyGILStateLocker()
             break;
         }
         PyGILState_Release(gstate);
+    }
+}
+
+void PyGILStateRelease::setYieldWaitHook(void (*hook)())
+{
+    g_pyGilReleaseYieldHook.store(hook, std::memory_order_release);
+}
+
+void PyGILStateRelease::setBeforeRestoreHook(void (*hook)())
+{
+    g_pyGilReleaseBeforeRestoreHook.store(hook, std::memory_order_release);
+}
+
+PyGILStateRelease::~PyGILStateRelease()
+{
+    // Yield while another thread has reserved the GUI handoff, then restore.
+    // If that reservation begins during the blocking restore, detach and wait
+    // again so the reserving thread can take the interpreter before caller
+    // code runs. Otherwise the GUI thread could block here indefinitely.
+    using namespace std::chrono_literals;
+    bool announced = false;
+    bool retry = true;
+    while (retry) {
+        while (GilGuiHandoff::yieldRequired()) {
+            if (!announced) {
+                announced = true;
+                if (void (*hook)() = g_pyGilReleaseYieldHook.load(std::memory_order_acquire)) {
+                    hook();
+                }
+            }
+            std::this_thread::sleep_for(50us);
+        }
+        if (void (*hook)() = g_pyGilReleaseBeforeRestoreHook.load(std::memory_order_acquire)) {
+            hook();
+        }
+        PyEval_RestoreThread(state);
+        retry = GilGuiHandoff::yieldRequired();
+        if (retry) {
+            state = PyEval_SaveThread();  // NOLINT
+        }
     }
 }
 

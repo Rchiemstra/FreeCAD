@@ -7,8 +7,10 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <initializer_list>
 #include <map>
@@ -28,6 +30,8 @@
 #include <App/BackupPolicy.h>
 #include <App/CollaborationRegistry.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentFileWriter.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectPy.h>
@@ -39,6 +43,7 @@
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
+#include <App/Transactions.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Base/Parameter.h>
@@ -52,6 +57,24 @@ namespace App::Internal
 class CollaborationRegistryTestAccess
 {
 public:
+    using CloseTarget = CollaborationRegistry::DocumentCloseTarget;
+    static auto prepareCloses(CollaborationRegistry& registry, std::span<const CloseTarget> targets)
+    {
+        return registry.prepareDocumentCloses(targets);
+    }
+
+    template<typename Prepared>
+    static auto completeClose(CollaborationRegistry& registry, const Document& doc, const Prepared& prepared)
+    {
+        return registry.completePreparedDocumentClose(doc, prepared);
+    }
+
+    static std::size_t reservedSlots(CollaborationRegistry& registry)
+    {
+        std::lock_guard lock(registry._mutex);
+        return static_cast<std::size_t>(std::count(registry._tombstoneOrder.begin(), registry._tombstoneOrder.end(), 0));
+    }
+
     static void setTombstonePreparationHook(void (*hook)())
     {
         CollaborationRegistry::_tombstonePreparationTestHook.store(
@@ -104,6 +127,23 @@ public:
     }
 
     bool* destroyed {nullptr};
+};
+
+class DestructionCountProbeFeature final: public App::FeatureTest
+{
+public:
+    ~DestructionCountProbeFeature() override
+    {
+        if (destructions) {
+            ++*destructions;
+        }
+        if (destroyStatus) {
+            *destroyStatus = testStatus(App::ObjectStatus::Destroy);
+        }
+    }
+
+    int* destructions {nullptr};
+    bool* destroyStatus {nullptr};
 };
 
 class ThrowOnArmedCopy
@@ -191,6 +231,14 @@ private:
 };
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+int batchTombstoneReservations = 0;
+void failSecondBatchTombstoneReservation()
+{
+    if (++batchTombstoneReservations == 2) {
+        throw std::bad_alloc();
+    }
+}
+
 void throwTombstonePreparationAllocationFailure()
 {
     throw std::bad_alloc();
@@ -1650,6 +1698,563 @@ TEST_F(DocumentCollaborationBoundaryTest, documentAddAndRemoveObjectUseTypedLife
     document()->removeObject("ObjectIngress");
     expectExactDeltasAndConflicts(before, {1, 0, 0, 1, 0}, "Document::removeObject");
     EXPECT_EQ(document()->getObject("ObjectIngress"), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, creationObserverRemovalDoesNotActivateARetiredObject)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "ExistingActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationRemovalProbe";
+    int destructions = 0;
+    bool destroyStatus = false;
+    bool destroyedDuringNotification = false;
+    bool removedDuringNotification = false;
+    bool activePreservedDuringNotification = false;
+    int activated = 0;
+    bool activatedRemovedObject = false;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    probe->destroyStatus = &destroyStatus;
+    auto* raw = probe.get();
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            EXPECT_EQ(document()->getObject(objectName.c_str()), &object);
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            destroyedDuringNotification = destructions != 0;
+            activePreservedDuringNotification = document()->getActiveObject() == existing;
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            ++activated;
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                activatedRemovedObject = true;
+            }
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_FALSE(destroyedDuringNotification)
+        << "the removed object must stay alive while the creation notification runs";
+    EXPECT_TRUE(activePreservedDuringNotification);
+    EXPECT_EQ(destructions, 1) << "removal without an undo transaction retires the object";
+    EXPECT_TRUE(destroyStatus)
+        << "the retirement must keep the Destroy status for backlink teardown";
+    EXPECT_EQ(activated, 0);
+    EXPECT_FALSE(activatedRemovedObject);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_FALSE(document()->hasPendingTransaction());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, typedAddReturnsNullWhenObserverRemovesObject)
+{
+    auto creation = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (object.getNameInDocument()
+                && std::string_view(object.getNameInDocument()) == "TypedCreationRemoval") {
+                document()->removeObject("TypedCreationRemoval");
+            }
+        }
+    );
+    EXPECT_EQ(document()->addObject("App::FeatureTest", "TypedCreationRemoval"), nullptr);
+    creation.disconnect();
+
+    auto activation = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (object.getNameInDocument()
+                && std::string_view(object.getNameInDocument()) == "TypedActivationRemoval") {
+                document()->removeObject("TypedActivationRemoval");
+            }
+        }
+    );
+    EXPECT_EQ(document()->addObject("App::FeatureTest", "TypedActivationRemoval"), nullptr);
+    activation.disconnect();
+
+    auto* retained = document()->addObject("App::FeatureTest", "TypedRetained");
+    ASSERT_NE(retained, nullptr);
+    EXPECT_EQ(document()->getObject("TypedRetained"), retained);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonAttachReportsCreationObserverRemoval)
+{
+    Base::PyGILStateLocker gil;
+    auto creation = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (object.getNameInDocument()
+                && std::string_view(object.getNameInDocument()) == "PythonAttachRemoval") {
+                document()->removeObject("PythonAttachRemoval");
+            }
+        }
+    );
+    Py::Object globals(PyDict_New(), true);
+    Py::Object doc(Py::asObject(document()->getPyObject()));
+    ASSERT_EQ(PyDict_SetItemString(globals.ptr(), "doc", doc.ptr()), 0);
+    const char* script = R"PY(
+class Proxy:
+    def __init__(self):
+        self.called = False
+    def attach(self, obj):
+        self.called = True
+proxy = Proxy()
+try:
+    doc.addObject('App::FeaturePython', 'PythonAttachRemoval', objProxy=proxy, attach=True)
+except RuntimeError as error:
+    assert 'removed during creation notification' in str(error)
+else:
+    raise AssertionError('removed object was returned')
+assert not proxy.called
+)PY";
+    PyObject* result = PyRun_String(script, Py_file_input, globals.ptr(), globals.ptr());
+    if (!result) {
+        PyErr_Print();
+    }
+    EXPECT_NE(result, nullptr);
+    Py_XDECREF(result);
+    creation.disconnect();
+    EXPECT_EQ(document()->getObject("PythonAttachRemoval"), nullptr);
+
+    const char* successScript = R"PY(
+proxy = Proxy()
+result = doc.addObject('App::FeaturePython', 'PythonAttachSuccess', objProxy=proxy, attach=True)
+assert proxy.called
+assert result.Name == 'PythonAttachSuccess'
+)PY";
+    result = PyRun_String(successScript, Py_file_input, globals.ptr(), globals.ptr());
+    if (!result) {
+        PyErr_Print();
+    }
+    EXPECT_NE(result, nullptr);
+    Py_XDECREF(result);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, bulkAddReturnsNullForObjectsRemovedByLaterObserver)
+{
+    auto creation = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()) {
+                return;
+            }
+            const std::string_view name(object.getNameInDocument());
+            if (name == "BulkSecond") {
+                document()->removeObject("BulkFirst");
+            }
+            else if (name == "BulkThird") {
+                document()->removeObject("BulkThird");
+            }
+        }
+    );
+    const auto objects = document()->addObjects(
+        "App::FeatureTest", {"BulkFirst", "BulkSecond", "BulkThird"});
+    creation.disconnect();
+
+    ASSERT_EQ(objects.size(), 3U);
+    EXPECT_EQ(objects[0], nullptr);
+    ASSERT_NE(objects[1], nullptr);
+    EXPECT_EQ(objects[1], document()->getObject("BulkSecond"));
+    EXPECT_EQ(objects[2], nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, creationObserverRemovalUnderUndoRetiresWithoutResurrection)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "UndoActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("creation removal"), 0);
+
+    const std::string objectName = "CreationRemovalUndoProbe";
+    bool destroyed = false;
+    bool destroyedDuringNotification = false;
+    bool removedDuringNotification = false;
+    bool activePreservedDuringNotification = false;
+    int activated = 0;
+    auto probe = std::make_unique<CloseDestructionProbeFeature>();
+    probe->destroyed = &destroyed;
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(probe.get());
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            EXPECT_EQ(document()->getObject(objectName.c_str()), &object);
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            destroyedDuringNotification = destroyed;
+            activePreservedDuringNotification = document()->getActiveObject() == existing;
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                ++activated;
+            }
+        }
+    );
+
+    document()->addObject(probe.get(), objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_FALSE(destroyedDuringNotification)
+        << "the creation record must not free the object under its observer";
+    EXPECT_TRUE(activePreservedDuringNotification);
+    EXPECT_TRUE(destroyed)
+        << "a creation removed in the same transaction retires after the notification";
+    EXPECT_EQ(activated, 0);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_TRUE(document()->hasPendingTransaction());
+
+    document()->commitTransaction();
+    EXPECT_FALSE(document()->hasPendingTransaction());
+    document()->undo();
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr)
+        << "undo must not resurrect the creation removed by its own notification";
+    document()->redo();
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, creationObserverOpenedTransactionRetainsRemovedObjectForUndo)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "ObserverActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationRemovalObserverUndoProbe";
+    bool destroyed = false;
+    bool removedDuringNotification = false;
+    bool aliveAfterRemoval = false;
+    int bookedTransaction = 0;
+    int activated = 0;
+    auto probe = std::make_unique<CloseDestructionProbeFeature>();
+    probe->destroyed = &destroyed;
+    auto* raw = probe.get();
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            bookedTransaction = document()->openTransaction("observer creation removal");
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            aliveAfterRemoval = !destroyed;
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                ++activated;
+            }
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_NE(bookedTransaction, 0);
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_TRUE(aliveAfterRemoval)
+        << "the observer's transaction must retain the removed object";
+    EXPECT_FALSE(destroyed);
+    EXPECT_EQ(activated, 0);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_TRUE(document()->hasPendingTransaction());
+
+    document()->commitTransaction();
+    ASSERT_TRUE(document()->undo()) << "undo must restore the transaction's removed object";
+    EXPECT_EQ(document()->getObject(objectName.c_str()), raw);
+    EXPECT_FALSE(destroyed);
+    EXPECT_EQ(document()->getActiveObject(), raw);
+
+    raw->destroyed = nullptr;
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionAppendObserverRemovalDoesNotActivateRetiredObject)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "AppendActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("append observer removal"), 0);
+
+    const std::string objectName = "TransactionAppendRemovalProbe";
+    bool destroyed = false;
+    bool removedDuringAppend = false;
+    bool destroyedDuringAppend = false;
+    int activated = 0;
+    bool activatedRemovedObject = false;
+    auto probe = std::make_unique<CloseDestructionProbeFeature>();
+    probe->destroyed = &destroyed;
+    auto* raw = probe.get();
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(raw);
+
+    auto appendConnection = document()->signalTransactionAppend.connect(
+        [&](const App::DocumentObject& object, App::Transaction*) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            document()->removeObject(objectName.c_str());
+            removedDuringAppend = document()->getObject(objectName.c_str()) == nullptr;
+            destroyedDuringAppend = destroyed;
+            EXPECT_EQ(document()->getActiveObject(), existing);
+        }
+    );
+    auto activationConnection = document()->signalActivatedObject.connect(
+        [&](const App::DocumentObject& object) {
+            ++activated;
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                activatedRemovedObject = true;
+            }
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    appendConnection.disconnect();
+    activationConnection.disconnect();
+
+    EXPECT_TRUE(removedDuringAppend);
+    EXPECT_FALSE(destroyedDuringAppend);
+    EXPECT_TRUE(destroyed);
+    EXPECT_EQ(activated, 0);
+    EXPECT_FALSE(activatedRemovedObject);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+
+    document()->commitTransaction();
+    document()->undo();
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, clearUndosInsideCreationNotificationKeepsObjectUntilObserversReturn)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "ClearUndoActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationClearUndoProbe";
+    int destructions = 0;
+    bool destroyStatus = false;
+    bool removedDuringNotification = false;
+    int destroyedBeforeClear = -1;
+    int destroyedAfterClear = -1;
+    int secondObserverSaw = -1;
+    int bookedTransaction = 0;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    probe->destroyStatus = &destroyStatus;
+    const auto rawAddress = reinterpret_cast<std::uintptr_t>(probe.get());
+
+    auto firstConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            bookedTransaction = document()->openTransaction("clear during creation");
+            document()->removeObject(objectName.c_str());
+            removedDuringNotification =
+                document()->getObject(objectName.c_str()) == nullptr;
+            destroyedBeforeClear = destructions;
+            document()->clearUndos();
+            destroyedAfterClear = destructions;
+        }
+    );
+    auto secondConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (reinterpret_cast<std::uintptr_t>(&object) == rawAddress) {
+                secondObserverSaw = destructions;
+            }
+        }
+    );
+
+    document()->addObject(probe.get(), objectName.c_str());
+    probe.release();
+    firstConnection.disconnect();
+    secondConnection.disconnect();
+
+    EXPECT_NE(bookedTransaction, 0);
+    EXPECT_TRUE(removedDuringNotification);
+    EXPECT_EQ(destroyedBeforeClear, 0);
+    EXPECT_EQ(destroyedAfterClear, 0)
+        << "clearUndos must not destroy an object whose creation observers are still running";
+    EXPECT_EQ(secondObserverSaw, 0);
+    EXPECT_EQ(destructions, 1) << "the object must be destroyed exactly once, after the observers";
+    EXPECT_TRUE(destroyStatus)
+        << "transaction retirement must keep the Destroy status for backlink teardown";
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_FALSE(document()->hasPendingTransaction());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, nestedUndoRestorationKeepsCreationPinUntilOuterNotificationReturns)
+{
+    auto* existing = document()->addObject("App::FeatureTest", "NestedUndoActiveObject");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    const std::string objectName = "CreationNestedUndoProbe";
+    int destructions = 0;
+    bool nestedCreationIgnored = false;
+    bool restoredByUndo = false;
+    bool destroyedBeforeSecondRemoval = false;
+    bool destroyedAfterSecondRemoval = false;
+    bool insideCreationObserver = false;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    auto* raw = probe.get();
+
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (!object.getNameInDocument()
+                || std::string_view(object.getNameInDocument()) != objectName) {
+                return;
+            }
+            if (insideCreationObserver) {
+                nestedCreationIgnored = true;
+                return;
+            }
+            insideCreationObserver = true;
+            EXPECT_NE(document()->openTransaction("nested undo"), 0);
+            document()->removeObject(objectName.c_str());
+            document()->commitTransaction();
+            EXPECT_TRUE(document()->undo());
+            restoredByUndo = document()->getObject(objectName.c_str()) == raw
+                && destructions == 0;
+            destroyedBeforeSecondRemoval = destructions != 0;
+            document()->removeObject(objectName.c_str());
+            destroyedAfterSecondRemoval = destructions != 0;
+            insideCreationObserver = false;
+        }
+    );
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    creationConnection.disconnect();
+
+    EXPECT_TRUE(nestedCreationIgnored);
+    EXPECT_TRUE(restoredByUndo);
+    EXPECT_FALSE(destroyedBeforeSecondRemoval);
+    EXPECT_FALSE(destroyedAfterSecondRemoval)
+        << "the nested undo must not release the outer creation notification's pin";
+    EXPECT_EQ(destructions, 1);
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, ordinaryUndoObserverRemovalKeepsReplayObjectAlive)
+{
+    const std::string objectName = "UndoReplayCreationProbe";
+    int destructions = 0;
+    bool destroyStatus = false;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    probe->destroyStatus = &destroyStatus;
+    auto* raw = probe.get();
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    auto* existing = document()->addObject("App::FeatureTest", "UndoReplayActive");
+    ASSERT_NE(existing, nullptr);
+    ASSERT_EQ(document()->getActiveObject(), existing);
+    document()->clearUndos();
+
+    ASSERT_NE(document()->openTransaction("remove for undo"), 0);
+    document()->removeObject(objectName.c_str());
+    document()->commitTransaction();
+    ASSERT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    ASSERT_EQ(destructions, 0);
+
+    bool sawCreation = false;
+    bool removedDuringReplay = false;
+    auto creationConnection = document()->signalNewObject.connect(
+        [&](const App::DocumentObject& object) {
+            if (&object != raw) {
+                return;
+            }
+            sawCreation = true;
+            document()->removeObject(objectName.c_str());
+            removedDuringReplay = document()->getObject(objectName.c_str()) == nullptr;
+        }
+    );
+
+    const bool undone = document()->undo();
+    creationConnection.disconnect();
+
+    EXPECT_TRUE(undone);
+    EXPECT_TRUE(sawCreation);
+    EXPECT_TRUE(removedDuringReplay);
+    EXPECT_EQ(destructions, 1) << "the replayed creation must be destroyed exactly once";
+    EXPECT_TRUE(destroyStatus)
+        << "replay retirement must keep the Destroy status for backlink teardown";
+    EXPECT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    EXPECT_EQ(document()->getActiveObject(), existing);
+    EXPECT_FALSE(document()->hasPendingTransaction());
+
+    document()->clearUndos();
+    EXPECT_FALSE(document()->undo());
+
+    auto* later = document()->addObject("App::FeatureTest", "UndoReplayAftercare");
+    ASSERT_NE(later, nullptr);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("after replay"), 0);
+    document()->removeObject("UndoReplayAftercare");
+    document()->commitTransaction();
+    ASSERT_TRUE(document()->undo()) << "ordinary undo must still work after replay retirement";
+    EXPECT_EQ(document()->getObject("UndoReplayAftercare"), later);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, cancelObjectNewOnlyDropsCreationRecords)
+{
+    App::FeatureTest object;
+    App::Transaction transaction;
+
+    EXPECT_FALSE(transaction.cancelObjectNew(&object));
+    transaction.addObjectChange(&object, &object.Label);
+    ASSERT_TRUE(transaction.hasObject(&object));
+    EXPECT_FALSE(transaction.isObjectNew(&object));
+    EXPECT_FALSE(transaction.cancelObjectNew(&object));
+    EXPECT_TRUE(transaction.hasObject(&object));
+
+    transaction.addObjectDel(&object);
+    ASSERT_TRUE(transaction.isObjectNew(&object));
+    EXPECT_TRUE(transaction.cancelObjectNew(&object));
+    EXPECT_FALSE(transaction.hasObject(&object));
+    EXPECT_FALSE(transaction.cancelObjectNew(&object));
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, undoRetainedRemovedObjectWritesDoNotPublish)
@@ -4403,6 +5008,47 @@ TEST_F(DocumentCollaborationBoundaryTest, throwingTipObserverPublishesLateRemova
     );
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, propertyMutationFrameCoversInlineNotifications)
+{
+    auto* doc = document();
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    ASSERT_FALSE(doc->propertyMutationFrameActive());
+
+    bool beforeObserved = false;
+    bool beforeFrameActive = false;
+    bool changedObserved = false;
+    bool changedFrameActive = false;
+    auto beforeConnection = doc->signalBeforeChange.connect(
+        [&](const App::Document& observed, const App::Property& property) {
+            if (&observed == doc && &property == &doc->Label) {
+                beforeObserved = true;
+                beforeFrameActive = doc->propertyMutationFrameActive();
+            }
+        }
+    );
+    auto changedConnection = doc->signalChanged.connect(
+        [&](const App::Document& observed, const App::Property& property) {
+            if (&observed == doc && &property == &doc->Label) {
+                changedObserved = true;
+                changedFrameActive = doc->propertyMutationFrameActive();
+            }
+        }
+    );
+
+    doc->Label.setValue("property frame notification test");
+    beforeConnection.disconnect();
+    changedConnection.disconnect();
+
+    EXPECT_TRUE(beforeObserved);
+    EXPECT_TRUE(beforeFrameActive);
+    EXPECT_TRUE(changedObserved);
+    EXPECT_TRUE(changedFrameActive);
+    EXPECT_FALSE(doc->propertyMutationFrameActive());
+    EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, applicationCloseCrossesTheLifecycleRegistryBoundary)
 {
     App::DocumentInitFlags flags;
@@ -4567,6 +5213,200 @@ TEST_F(DocumentCollaborationBoundaryTest,
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(DocumentCollaborationBoundaryTest, closeAllClosesTwoLiveDocuments)
+{
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    ASSERT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    auto* owner = document()->addObject("App::FeatureTest", "LinkOwner");
+    auto* target = later.document->addObject("App::FeatureTest", "LinkTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* link = dynamic_cast<App::PropertyLinkGlobal*>(
+        owner->addDynamicProperty("App::PropertyLinkGlobal", "ExternalTarget"));
+    ASSERT_NE(link, nullptr);
+    link->setAllowExternal(true);
+    link->setValue(target);
+    ASSERT_EQ(link->getValue(), target);
+
+    bool sawFirstPreDelete = false;
+    fastsignals::scoped_connection connection = App::GetApplication().signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (&closing != document()) {
+                return;
+            }
+            sawFirstPreDelete = true;
+            const auto firstDuringClose = App::GetApplication().collaborationRegistry().identity(firstIdentity.instanceId);
+            const auto laterDuringClose = App::GetApplication().collaborationRegistry().identity(laterIdentity.instanceId);
+            ASSERT_TRUE(firstDuringClose);
+            ASSERT_TRUE(laterDuringClose);
+            EXPECT_EQ(firstDuringClose->state, App::DocumentLifecycleState::Closing);
+            EXPECT_EQ(laterDuringClose->state, App::DocumentLifecycleState::Closing);
+            EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), later.document);
+            EXPECT_EQ(link->getValue(), target);
+        });
+
+    EXPECT_TRUE(App::GetApplication().closeAllDocuments());
+    connection.disconnect();
+    EXPECT_TRUE(sawFirstPreDelete);
+    EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+    const auto firstClosed = App::GetApplication().collaborationRegistry().identity(firstIdentity.instanceId);
+    const auto laterClosed = App::GetApplication().collaborationRegistry().identity(laterIdentity.instanceId);
+    ASSERT_TRUE(firstClosed);
+    ASSERT_TRUE(laterClosed);
+    EXPECT_EQ(firstClosed->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(laterClosed->state, App::DocumentLifecycleState::Closed);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusalPreservesBothDocumentLanes)
+{
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    ASSERT_EQ(App::GetApplication().getDocuments().size(), 2u);
+
+    {
+        // Use the ordinary property-link access pin: it owns a real
+        // LifecyclePin on this thread and makes only the later admission fail.
+        auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+        ASSERT_TRUE(gate);
+        auto pin = App::propertyLinkPinLifetimeGate(gate);
+        ASSERT_TRUE(pin);
+        EXPECT_FALSE(App::GetApplication().closeAllDocuments());
+        ASSERT_EQ(App::GetApplication().getDocument(firstName.c_str()), document());
+        ASSERT_EQ(App::GetApplication().getDocument(later.name.c_str()), later.document);
+        EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*document()), firstIdentity);
+        EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*later.document), laterIdentity);
+
+        // Rollback reopens both lanes even before the later pin is released.
+        for (auto* doc : {document(), later.document}) {
+            auto* lane = doc->executionLane();
+            ASSERT_NE(lane, nullptr);
+            auto future = lane->postToOwner([] { return 42; });
+            ASSERT_EQ(future.wait_for(tests::scaledTimeout(std::chrono::seconds(5))), std::future_status::ready);
+            EXPECT_EQ(future.get(), 42);
+        }
+    }
+
+    EXPECT_TRUE(App::GetApplication().closeAllDocuments());
+    EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRollsBackWhenSecondTombstoneReservationFails)
+{
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    ASSERT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    TombstonePreparationHookReset hookReset;
+    batchTombstoneReservations = 0;
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(
+        &failSecondBatchTombstoneReservation);
+    EXPECT_THROW(App::GetApplication().closeAllDocuments(), std::bad_alloc);
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(nullptr);
+
+    ASSERT_EQ(App::GetApplication().getDocument(firstName.c_str()), document());
+    ASSERT_EQ(App::GetApplication().getDocument(later.name.c_str()), later.document);
+    EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*document()), firstIdentity);
+    EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*later.document), laterIdentity);
+    for (auto* doc : {document(), later.document}) {
+        auto* lane = doc->executionLane();
+        ASSERT_NE(lane, nullptr);
+        auto future = lane->postToOwner([] { return 42; });
+        ASSERT_EQ(future.wait_for(tests::scaledTimeout(std::chrono::seconds(5))), std::future_status::ready);
+        EXPECT_EQ(future.get(), 42);
+    }
+    EXPECT_TRUE(App::GetApplication().closeAllDocuments());
+    EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseStagesAllBeforePublishing)
+{
+    ScopedApplicationDocument otherDocument("batchCloseOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{{document(), first}, {&other, second}}};
+    auto prepared = App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets);
+    ASSERT_TRUE(prepared);
+    ASSERT_EQ(prepared->size(), 2u);
+    EXPECT_EQ(registry.identity(*document())->state, App::DocumentLifecycleState::Closing);
+    EXPECT_EQ(registry.identity(other)->state, App::DocumentLifecycleState::Closing);
+    const auto closedSecond = App::Internal::CollaborationRegistryTestAccess::completeClose(registry, other, (*prepared)[1]);
+    const auto closedFirst = App::Internal::CollaborationRegistryTestAccess::completeClose(registry, *document(), (*prepared)[0]);
+    ASSERT_TRUE(closedFirst);
+    ASSERT_TRUE(closedSecond);
+    EXPECT_EQ(closedFirst->instanceId, first.instanceId);
+    EXPECT_EQ(closedSecond->instanceId, second.instanceId);
+    EXPECT_EQ(closedFirst->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(closedSecond->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseRejectsDuplicatesAndStaleTargets)
+{
+    ScopedApplicationDocument otherDocument("batchCloseOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    EXPECT_EQ(second.state, App::DocumentLifecycleState::Live);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> duplicate {{{document(), first}, {document(), first}}};
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, duplicate));
+    EXPECT_EQ(registry.identity(*document()), first);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{{document(), first}, {&other, second}}};
+    const auto advanced = registry.advanceEpoch(other);
+    ASSERT_TRUE(advanced);
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_EQ(registry.identity(other), advanced);
+    ASSERT_TRUE(registry.markClosing(other));
+    const auto otherClosing = registry.identity(other);
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_EQ(registry.identity(other), otherClosing);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseRollsBackEarlierTombstoneOnFailure)
+{
+    ScopedApplicationDocument otherDocument("batchCloseOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{{document(), first}, {&other, second}}};
+    TombstonePreparationHookReset hookReset;
+    batchTombstoneReservations = 0;
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(&failSecondBatchTombstoneReservation);
+    EXPECT_THROW(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets), std::bad_alloc);
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(nullptr);
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_EQ(registry.identity(other), second);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+    auto prepared = App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets);
+    ASSERT_TRUE(prepared);
+    EXPECT_TRUE(App::Internal::CollaborationRegistryTestAccess::completeClose(registry, *document(), (*prepared)[0]));
+    EXPECT_TRUE(App::Internal::CollaborationRegistryTestAccess::completeClose(registry, other, (*prepared)[1]));
+}
+
 TEST_F(DocumentCollaborationBoundaryTest,
        tombstoneReservationFailurePrecedesIrrevocableClosingBoundary)
 {

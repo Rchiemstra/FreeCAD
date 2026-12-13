@@ -26,10 +26,55 @@
 #include <gtest/gtest.h>
 
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/PropertyStandard.h>
 #include <App/VarSet.h>
 
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
+
+namespace App::Internal
+{
+class PropertyTestCloseAdmission
+{
+public:
+    static bool wait(DocumentExecutionLane& lane, std::chrono::milliseconds timeout)
+    {
+        std::optional<Base::PyGILStateRelease> release;
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release.emplace();
+        }
+        std::unique_lock lock(lane._mutex);
+        return lane._workAvailable.wait_for(lock, timeout, [&lane] {
+            return !lane._active && !lane.unpinnedOwnerDispatchBlocksForeignClose()
+                && !lane._applicationClosing;
+        });
+    }
+};
+}
+
+inline bool closeDocumentAfterSettling(App::Document* document)
+{
+    if (!document) {
+        return true;
+    }
+    const std::string name = document->getName();
+    if (auto* lane = document->executionLane()) {
+        try {
+            // Finish earlier owner work, then wait for the real close predicate.
+            lane->dispatchToOwner([] {});
+            if (!App::Internal::PropertyTestCloseAdmission::wait(
+                    *lane, tests::scaledTimeout(std::chrono::seconds(5)))) {
+                return false;
+            }
+        }
+        catch (const App::DocumentWouldBlock&) {
+            return false;
+        }
+    }
+    return App::GetApplication().closeDocument(name.c_str());
+}
 
 class RenameProperty: public ::testing::Test
 {
@@ -57,7 +102,7 @@ protected:
 
     static void TearDownTestSuite()
     {
-        App::GetApplication().closeDocument(doc->getName());
+        EXPECT_TRUE(closeDocumentAfterSettling(doc)) << "RenameProperty doc close refused";
     }
 
     const long value = 123;
@@ -98,8 +143,8 @@ protected:
             doc1->removeObject(obj->getNameInDocument());
         }
         doc2->removeObject(varSetDoc2->getNameInDocument());
-        App::GetApplication().closeDocument(doc1->getName());
-        App::GetApplication().closeDocument(doc2->getName());
+        EXPECT_TRUE(closeDocumentAfterSettling(doc1)) << "MoveProperty doc1 close refused";
+        EXPECT_TRUE(closeDocumentAfterSettling(doc2)) << "MoveProperty doc2 close refused";
     }
 
     void assertMovedProperty(App::Property* property, App::DocumentObject* target);

@@ -26,6 +26,7 @@ add_executable(Gui_tests_run
         CollaborationDomainIntegration.cpp
         CollaborationResponsiveness.cpp
         CollaborationViewIsolation.cpp
+        CloseAllDocuments.cpp
         PersonalViewContext.cpp
         PropertyEditorPaint.cpp
         PropertyMutationCloseGuard.cpp
@@ -110,6 +111,11 @@ endif()
 
 target_compile_definitions(Gui_tests_run PRIVATE TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
+# The host-interpreter shutdown subprocess imports the built Python extensions.
+add_dependencies(Gui_tests_run FreeCADMainPy FreeCADGuiPy)
+target_compile_definitions(Gui_tests_run PRIVATE
+    FREECAD_TEST_PY_MODULE_DIR="$<TARGET_FILE_DIR:FreeCADGuiPy>")
+
 # Collaboration integration tests use the production isolated-recompute
 # backend, which resolves only a trusted sibling FreeCADCmd executable.
 add_dependencies(Gui_tests_run FreeCADMainCmd)
@@ -125,10 +131,16 @@ if(WIN32)
 endif()
 
 # Kept in its own process because it deliberately destroys the one supported
-# MainWindow instance and verifies the QObject child-teardown path.
+# MainWindow instance and verifies the QObject child-teardown path. The
+# threaded GUI tests need a process that can observe no QApplication and can
+# finalize its own interpreter.
 add_executable(GuiShutdown_tests_run
+    ThreadedGuiShutdown.cpp
     MainWindowShutdown.cpp
 )
+add_dependencies(GuiShutdown_tests_run FreeCADMainPy FreeCADGuiPy)
+target_compile_definitions(GuiShutdown_tests_run PRIVATE
+    FREECAD_TEST_PY_MODULE_DIR="$<TARGET_FILE_DIR:FreeCADGuiPy>")
 
 # BUILD_DYNAMIC_LINK_PYTHON is OFF outside MSVC, so this process has to link
 # libpython itself. keep_python_linked() runs for every TestExecutables entry.

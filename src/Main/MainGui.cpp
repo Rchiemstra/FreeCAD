@@ -344,6 +344,9 @@ int main(int argc, char** argv)
         }
         else {
             App::Application::runApplication();
+            if (!App::GetApplication().closeAllDocuments()) {
+                throw Base::RuntimeError("FreeCAD could not close its documents during shutdown");
+            }
         }
     }
     catch (const Base::SystemExitException& e) {

@@ -6,6 +6,7 @@
 #include <App/StringHasher.h>
 #include <App/StringHasherPy.h>
 #include <App/StringIDPy.h>
+#include <Base/Interpreter.h>
 
 #include <QCryptographicHash>
 #include <array>
@@ -221,6 +222,9 @@ TEST_F(StringIDTest, getPyObject)  // NOLINT
 {
     // Arrange
     Py_Initialize();
+    // Application init releases the GIL, which makes Py_Initialize a no-op here, so
+    // the test must take it before creating, refcounting or destroying Python objects.
+    Base::PyGILStateLocker lock;
     auto id = new App::StringID(1, nullptr);
     id->ref();
 
@@ -236,6 +240,9 @@ TEST_F(StringIDTest, getPyObjectWithIndex)  // NOLINT
 {
     // Arrange
     Py_Initialize();
+    // Application init releases the GIL, which makes Py_Initialize a no-op here, so
+    // the test must take it before creating, refcounting or destroying Python objects.
+    Base::PyGILStateLocker lock;
     auto id = new App::StringID(1, nullptr);
     id->ref();
 
@@ -1007,6 +1014,9 @@ TEST_F(StringIDRefTest, toBytes)  // NOLINT
 TEST_F(StringIDRefTest, getPyObject)  // NOLINT
 {
     Py_Initialize();
+    // Application init releases the GIL, which makes Py_Initialize a no-op here, so
+    // the test must take it before creating, refcounting or destroying Python objects.
+    Base::PyGILStateLocker lock;
     // Arrange
     auto ref = App::StringIDRef(createStringID());
     auto empty = App::StringIDRef();
@@ -1524,6 +1534,9 @@ TEST_F(StringHasherTest, count)  // NOLINT
 
 TEST_F(StringHasherTest, getPyObject)  // NOLINT
 {
+    // Application init releases the GIL, which makes Py_Initialize a no-op here, so
+    // the test must take it before creating, refcounting or destroying Python objects.
+    Base::PyGILStateLocker lock;
     // Arrange - done in setUp()
 
     // Act
