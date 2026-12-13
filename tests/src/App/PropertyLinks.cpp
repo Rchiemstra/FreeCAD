@@ -1570,3 +1570,74 @@ TEST_F(PropertyLinksReferenceRegistryTest, transactionReplayPreservesOrdinaryLin
     EXPECT_EQ(target->getInList(), replayedBacklinks);
     EXPECT_EQ(target->getInListProp(), firstReplayEdges);
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterAllowsUnrelatedCallbackMutations)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CallbackOwner");
+    auto* target = _doc->addObject<App::FeatureTest>("CallbackTarget");
+    auto* unrelated = _doc->addObject<App::FeatureTest>("CallbackUnrelated");
+    auto* removable = _doc->addObject<App::FeatureTest>("CallbackRemovable");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(unrelated, nullptr);
+    ASSERT_NE(removable, nullptr);
+    auto* outer = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "Outer"));
+    auto* inner = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "Inner"));
+    ASSERT_NE(outer, nullptr);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(unrelated->addDynamicProperty("App::PropertyLink", "Disposable"), nullptr);
+
+    int calls = 0;
+    auto connection = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property != outer) {
+                return;
+            }
+            ++calls;
+            inner->setValue(target);
+            unrelated->Label.setValue("Changed in callback");
+            EXPECT_TRUE(unrelated->removeDynamicProperty("Disposable"));
+            _doc->removeObject("CallbackRemovable");
+        });
+    outer->setValue(target);
+    connection.disconnect();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(outer->getValue(), target);
+    EXPECT_EQ(inner->getValue(), target);
+    EXPECT_STREQ(unrelated->Label.getValue(), "Changed in callback");
+    EXPECT_EQ(_doc->getObject("CallbackRemovable"), nullptr);
+    const std::vector<App::DocumentObject*> backlinks {owner, owner};
+    EXPECT_EQ(target->getInList(), backlinks);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterExcludesOwnerDocumentClose)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CloseOwner");
+    auto* target = _doc->addObject<App::FeatureTest>("CloseTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* link = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "CloseLink"));
+    ASSERT_NE(link, nullptr);
+    const auto otherName = App::GetApplication().getUniqueDocumentName("link_other");
+    ASSERT_NE(App::GetApplication().newDocument(otherName.c_str(), "testUser"), nullptr);
+
+    int calls = 0;
+    auto connection = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property != link) {
+                return;
+            }
+            ++calls;
+            EXPECT_FALSE(App::GetApplication().closeDocument(_docName.c_str()));
+            EXPECT_TRUE(App::GetApplication().closeDocument(otherName.c_str()));
+        });
+    link->setValue(target);
+    connection.disconnect();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_EQ(_doc->getObject("CloseOwner"), owner);
+    EXPECT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
+}

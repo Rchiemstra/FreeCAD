@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -1182,6 +1183,10 @@ void PropertyLink::setValue(App::DocumentObject* lValue)
         throw Base::ValueError("PropertyLink does not support external object");
     }
 
+    std::optional<Document::CloseExclusionScope> closeScope;
+    if (parent && parent->getDocument()) {
+        closeScope.emplace(*parent->getDocument());
+    }
     Internal::PropertyLinkSetterScope setterScope(parent, this);
     aboutToSetValue();
 
