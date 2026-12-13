@@ -81,7 +81,7 @@ public:
                 || _source->testStatus(Document::Restoring)
                 || _source->testStatus(Document::Importing)
                 || _source->testStatus(Document::PartialDoc)
-                || _source->collaborationStableReadBlocked()
+                || _source->recomputeSourceReadBlocked()
                 || _source->recomputeCoordinator().hasUnresolvedWork()) {
                 refuse();
             }

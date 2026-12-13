@@ -1051,15 +1051,24 @@ bool Document::collaborationNotificationsReplaying() const noexcept
     return d->collaborationReplayingNotifications.load(std::memory_order_acquire);
 }
 
-bool Document::collaborationStableReadBlocked() const noexcept
+bool Document::collaborationStableReadBoundaryBlocked() const noexcept
 {
     return d->collaborationCommitNotificationBarrier
         || d->collaborationReplayingNotifications || hasPendingTransaction()
         || transacting() || getBookedTransactionID() != 0 || isTransactionLocked()
-        || mustExecute()
         || d->collaborationRecomputeTeardownDepth.load(std::memory_order_acquire) != 0
         || d->pendingRemovalProcessing.load(std::memory_order_acquire)
         || !d->pendingRemove.empty();
+}
+
+bool Document::collaborationStableReadBlocked() const noexcept
+{
+    return collaborationStableReadBoundaryBlocked() || mustExecute();
+}
+
+bool Document::recomputeSourceReadBlocked() const
+{
+    return collaborationStableReadBoundaryBlocked() || recomputeDependencyGraphTouched();
 }
 
 bool Document::collaborationRecomputeCaptureBlocked() const noexcept
@@ -10425,17 +10434,28 @@ Document::getPathsByOutList(const DocumentObject* from, const DocumentObject* to
 
 bool Document::mustExecute() const
 {
+    return mustExecuteWithAdmission({});
+}
+
+bool Document::recomputeDependencyGraphTouched() const
+{
+    RecomputeDependencyRead read(*this);
+    try {
+        return mustExecuteWithAdmission(
+            [&read](const DocumentObject* object) { return read.admit(object); });
+    }
+    catch (const RecomputeDependencyRead::Unavailable&) {
+        // A source that cannot be inspected cannot establish a clean graph.
+        return true;
+    }
+}
+
+bool Document::mustExecuteWithAdmission(
+    const std::function<bool(const DocumentObject*)>& admit) const
+{
     if (PropertyXLink::hasXLink(this)) {
-        RecomputeDependencyRead read(*this);
         bool touched = false;
-        try {
-            buildDependencyList(d->objectArray, 0, nullptr, nullptr, nullptr, &touched,
-                                [&read](const DocumentObject* object) { return read.admit(object); });
-        }
-        catch (const RecomputeDependencyRead::Unavailable&) {
-            // A source that cannot be inspected cannot establish a clean graph.
-            return true;
-        }
+        buildDependencyList(d->objectArray, 0, nullptr, nullptr, nullptr, &touched, admit);
         return touched;
     }
 

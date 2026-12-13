@@ -2230,6 +2230,11 @@ private:
     friend class PropertyXLink;
 
     class RecomputeDependencyRead;
+    [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
+    [[nodiscard]] bool recomputeSourceReadBlocked() const;
+    [[nodiscard]] bool recomputeDependencyGraphTouched() const;
+    [[nodiscard]] bool mustExecuteWithAdmission(
+        const std::function<bool(const DocumentObject*)>& admit) const;
     static std::vector<DocumentObject*> getDependencyListWithAdmission(
         const std::vector<DocumentObject*>& objects, int options,
         const std::function<bool(const DocumentObject*)>& admit);
