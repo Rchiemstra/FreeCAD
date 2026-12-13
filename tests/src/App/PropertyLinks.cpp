@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <QFile>
 #include <QTemporaryDir>
 
 #include <atomic>
@@ -20,8 +21,10 @@
 #include <utility>
 #include <vector>
 
+#include <Base/ConsoleObserver.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
+#include <Base/Tools.h>
 #include "App/DocumentObserverPython.h"
 
 #include "App/Application.h"
@@ -1640,6 +1643,18 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinksFollowSourceSaveAsAndReo
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
+    QFile logFile(directory.filePath(QStringLiteral("links.log")));
+    Base::ConsoleObserverFile log(logFile.fileName().toStdString().c_str());
+    auto& console = Base::Console();
+    auto& linkLogLevel = *console.getLogLevel("PropertyLinks");
+    const auto previousLogLevel = linkLogLevel;
+    linkLogLevel = FC_LOGLEVEL_LOG;
+    console.attachObserver(&log);
+    const Base::ScopeGuard restoreLogging([&] {
+        console.detachObserver(&log);
+        linkLogLevel = previousLogLevel;
+    });
+
     auto& app = App::GetApplication();
     ForeignDocument foreign("xlink_save_as");
     ASSERT_NE(foreign.document, nullptr);
@@ -1679,6 +1694,16 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinksFollowSourceSaveAsAndReo
     EXPECT_EQ(copy->getValue(), reopened);
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_STREQ(copy->getSubName(), "Face1");
+
+    link->setValue(nullptr);
+    copy->setValue(nullptr);
+    ASSERT_TRUE(logFile.open(QIODevice::ReadOnly));
+    const auto diagnostics = logFile.readAll();
+    EXPECT_TRUE(diagnostics.contains(QByteArray::fromStdString("attaching " + foreign.name)));
+    EXPECT_TRUE(diagnostics.contains("original.FCStd"));
+    EXPECT_TRUE(diagnostics.contains("renamed.FCStd"));
+    EXPECT_TRUE(diagnostics.contains("path changed"));
+    EXPECT_TRUE(diagnostics.contains("deinit "));
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, ConflictingExternalPathPreservesTheCurrentLink)
