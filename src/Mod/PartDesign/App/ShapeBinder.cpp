@@ -998,13 +998,29 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
 
 void SubShapeBinder::slotRecomputedObject(const App::DocumentObject& Obj)
 {
-    if (Context.getValue() == &Obj && !this->testStatus(App::ObjectStatus::Recompute2)) {
+    if (Context.getValue() != &Obj || testStatus(App::ObjectStatus::Recompute2)) {
+        return;
+    }
+    const auto updateFor = [](App::DocumentObject& object, const App::DocumentObject& recomputed) {
+        auto* binder = freecad_cast<SubShapeBinder*>(&object);
+        if (!binder || binder->Context.getValue() != &recomputed
+            || binder->testStatus(App::ObjectStatus::Recompute2)) {
+            return;
+        }
         try {
-            update();
+            binder->update();
         }
         catch (Base::Exception& e) {
             e.reportException();
         }
+    };
+    try {
+        if (!App::DocumentObject::postAttachedPairToOwner(this, &Obj, updateFor)) {
+            updateFor(*this, Obj);
+        }
+    }
+    catch (Base::Exception& e) {
+        e.reportException();
     }
 }
 

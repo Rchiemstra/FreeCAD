@@ -42,6 +42,7 @@
 #include "Application.h"
 #include "ElementNamingUtils.h"
 #include "Document.h"
+#include "DocumentExecutionLane.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "private/RecomputeBacklinkTarget.h"
@@ -1847,6 +1848,37 @@ void DocumentObject::visitAttachedObject(
     Document::ModelReadScope modelRead(
         *attached.getDocument(), "Object document is busy. Retry when its edit finishes.");
     visitor(attached);
+}
+
+bool DocumentObject::postAttachedPairToOwner(
+    const DocumentObject* object, const DocumentObject* other,
+    const std::function<void(DocumentObject&, const DocumentObject&)>& callback)
+{
+    const auto ownerAttachment = Internal::recomputeObjectAttachment(object);
+    if (!ownerAttachment) {
+        return false;
+    }
+    auto ownerRead = Document::readObjectAttachment(*ownerAttachment);
+    if (!ownerRead || ownerRead->object() != object) {
+        return true;
+    }
+    auto* lane = ownerRead->object()->getDocument()->executionLane();
+    if (!lane || lane->isOwnerThread()) {
+        return false;
+    }
+    const auto otherAttachment = Internal::recomputeObjectAttachment(other);
+    if (!otherAttachment) {
+        return true;
+    }
+    (void)lane->postToOwner([ownerAttachment = *ownerAttachment,
+                             otherAttachment = *otherAttachment, callback] {
+        auto ownerRead = Document::readObjectAttachment(ownerAttachment);
+        auto otherRead = Document::readObjectAttachment(otherAttachment);
+        if (ownerRead && otherRead) {
+            callback(*ownerRead->object(), *otherRead->object());
+        }
+    });
+    return true;
 }
 
 void DocumentObject::visitAttachedParents(
