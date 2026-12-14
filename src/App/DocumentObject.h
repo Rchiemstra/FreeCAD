@@ -1106,6 +1106,7 @@ public:
     }
 
     friend class Document;
+    friend class DocInfo;
     friend class PropertyXLink;
     friend class Transaction;
     friend class ObjectExecution;

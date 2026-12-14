@@ -3967,7 +3967,9 @@ public:
     std::string myPath;
     App::Document* pcDoc {nullptr};
     std::weak_ptr<Internal::CollaborationServiceLifetimeGate> documentGate;
-    std::set<PropertyXLink*> links;
+    // A link's property pointer is for link callbacks. Readers can use
+    // its owner's token without chasing the property or its container.
+    std::map<PropertyXLink*, std::weak_ptr<Internal::RecomputeBacklinkTarget>> links;
 
     static std::string getDocPath(const char* filename,
                                   App::Document* pDoc,
@@ -4028,7 +4030,9 @@ public:
             auto* ownerDocument = owner ? owner->getDocument() : nullptr;
             std::lock_guard lock(xlinkRegistryMutex);
             if (!info->pcDoc || info->pcDoc != ownerDocument) {
-                info->links.insert(&link);
+                info->links.insert_or_assign(
+                    &link, owner ? owner->_recomputeBacklinkTarget
+                                 : std::weak_ptr<Internal::RecomputeBacklinkTarget>{});
             }
             link.filePath = std::move(relativePath);
         }
@@ -4309,10 +4313,15 @@ public:
         }
     }
 
-    std::set<PropertyXLink*> snapshotLinks() const
+    std::vector<PropertyXLink*> snapshotLinks() const
     {
-        std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        return links;
+        std::lock_guard lock(xlinkRegistryMutex);
+        std::vector<PropertyXLink*> result;
+        result.reserve(links.size());
+        for (const auto& registration : links) {
+            result.push_back(registration.first);
+        }
+        return result;
     }
 
     void remove(PropertyXLink* l)
@@ -4388,7 +4397,7 @@ public:
         if (path.isEmpty() || path != docPath) {
             FC_LOG("document '" << doc.getName() << "' path changed");
             auto me = shared_from_this();
-            std::set<PropertyXLink*> tmp;
+            decltype(links) tmp;
             bool inserted;
             {
                 std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
@@ -4406,7 +4415,8 @@ public:
                 slotDeleteDocument(doc);
                 return;
             }
-            for (auto link : tmp) {
+            for (const auto& registration : tmp) {
+                auto* link = registration.first;
                 auto owner = static_cast<DocumentObject*>(link->getContainer());
                 // adjust file path for each PropertyXLink
                 DocInfo::get(filename.c_str(), owner->getDocument(), link, link->objectName.c_str());
@@ -4482,8 +4492,8 @@ public:
     bool hasXLink(const App::Document* doc) const
     {
         std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        for (auto link : links) {
-            auto obj = dynamic_cast<DocumentObject*>(link->getContainer());
+        for (const auto& registration : links) {
+            auto obj = dynamic_cast<DocumentObject*>(registration.first->getContainer());
             if (obj && obj->getDocument() == doc) {
                 return true;
             }
@@ -5420,7 +5430,8 @@ PropertyXLink::getDocumentOutList(App::Document* doc)
     std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
     std::map<App::Document*, std::set<App::Document*>> ret;
     for (auto& v : _DocInfoMap) {
-        for (auto link : v.second->links) {
+        for (const auto& registration : v.second->links) {
+            auto* link = registration.first;
             if (!v.second->pcDoc || link->getScope() == LinkScope::Hidden
                 || link->testStatus(Property::PropTransient)
                 || link->testStatus(Property::Transient)
@@ -5450,7 +5461,8 @@ PropertyXLink::getDocumentInList(App::Document* doc)
             continue;
         }
         auto& docs = ret[v.second->pcDoc];
-        for (auto link : v.second->links) {
+        for (const auto& registration : v.second->links) {
+            auto* link = registration.first;
             if (link->getScope() == LinkScope::Hidden || link->testStatus(Property::PropTransient)
                 || link->testStatus(Property::Transient)
                 || link->testStatus(Property::PropNoPersist)) {
@@ -5470,16 +5482,15 @@ std::set<Document*> App::externalSourceDependentDocuments(
 {
     std::set<Document*> dependents;
     {
-        std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        for (auto& entry : _DocInfoMap) {
+        std::scoped_lock lock(xlinkRegistryMutex, Internal::recomputeBacklinkMutex());
+        for (const auto& entry : _DocInfoMap) {
             if (entry.second->pcDoc != &source) {
                 continue;
             }
-            for (auto* link : entry.second->links) {
-                auto* owner = dynamic_cast<DocumentObject*>(link->getContainer());
-                if (owner && owner->DocumentObject::isAttachedToDocument()
-                    && owner->getDocument() != &source) {
-                    dependents.insert(owner->getDocument());
+            for (const auto& registration : entry.second->links) {
+                const auto owner = registration.second.lock();
+                if (owner && owner->attached && owner->ownerDocument != &source) {
+                    dependents.insert(owner->ownerDocument);
                 }
             }
         }

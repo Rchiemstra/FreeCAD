@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <thread>
 #include <string>
 
@@ -188,6 +189,30 @@ protected:
     App::FeatureTest* _sourceObject {};
     App::FeatureTest* _drivenObject {};
 };
+
+TEST_F(CrossDocumentExpressionRecomputeTest, runtimeLinkDiscoveryFollowsOwnerAttachment)
+{
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), {});
+    auto* link = static_cast<App::PropertyXLink*>(
+        _drivenObject->addDynamicProperty("App::PropertyXLink", "RuntimeSource"));
+    ASSERT_NE(link, nullptr);
+    link->setScope(App::LinkScope::Hidden);
+    link->setValue(_sourceObject);
+
+    EXPECT_EQ(App::externalSourceDependentDocuments(*_source), std::set {_driven});
+
+    const auto newPath = (_directory / "new_source.FCStd").string();
+    ASSERT_TRUE(_source->saveAs(newPath.c_str()));
+    EXPECT_EQ(App::externalSourceDependentDocuments(*_source), std::set {_driven});
+
+    ASSERT_NE(_driven->openTransaction("Remove link owner"), 0);
+    _driven->removeObject("Pad");
+    _driven->commitTransaction();
+    EXPECT_TRUE(App::externalSourceDependentDocuments(*_source).empty());
+
+    ASSERT_TRUE(_driven->undo());
+    EXPECT_EQ(App::externalSourceDependentDocuments(*_source), std::set {_driven});
+}
 
 // Dynamic expression containers are independently owned properties. Their
 // retained transaction copies must still follow non-undoable document labels.
