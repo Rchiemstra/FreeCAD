@@ -287,7 +287,8 @@ PropertySheet::PropertySheet(Sheet* _owner)
 {}
 
 PropertySheet::PropertySheet(const PropertySheet& other)
-    : dirty(other.dirty)
+    : PropertyExpressionContainer(RegistryPublication::Deferred)
+    , dirty(other.dirty)
     , mergedCells(other.mergedCells)
     , owner(other.owner)
     , propertyNameToCellMap(other.propertyNameToCellMap)
@@ -298,12 +299,17 @@ PropertySheet::PropertySheet(const PropertySheet& other)
     , revAliasProp(other.revAliasProp)
     , updateCount(other.updateCount)
 {
-    std::map<CellAddress, Cell*>::const_iterator i = other.data.begin();
-
-    /* Copy cells */
-    while (i != other.data.end()) {
-        data[i->first] = new Cell(this, *i->second);
-        ++i;
+    // If construction fails, the property destructor does not run. Keep
+    // each copied cell owned until the complete cell map has been built.
+    std::vector<std::unique_ptr<Cell>> copiedCells;
+    copiedCells.reserve(other.data.size());
+    for (const auto& [address, cell] : other.data) {
+        auto copy = std::make_unique<Cell>(this, *cell);
+        data.emplace(address, copy.get());
+        copiedCells.push_back(std::move(copy));
+    }
+    for (auto& cell : copiedCells) {
+        cell.release();
     }
 }
 
@@ -317,7 +323,9 @@ PropertySheet::~PropertySheet()
 
 App::Property* PropertySheet::Copy() const
 {
-    return new PropertySheet(*this);
+    auto copy = std::unique_ptr<PropertySheet>(new PropertySheet(*this));
+    copy->publishExpressionContainer();
+    return copy.release();
 }
 
 void PropertySheet::Paste(const Property& from)
@@ -2039,6 +2047,7 @@ Property* PropertySheet::CopyOnImportExternal(const std::map<std::string, std::s
     for (auto& change : changed) {
         copy->data[change.first]->setExpression(std::move(change.second));
     }
+    copy->publishExpressionContainer();
     return copy.release();
 }
 
@@ -2067,6 +2076,7 @@ Property* PropertySheet::CopyOnLabelChange(
     for (auto& change : changed) {
         copy->data[change.first]->setExpression(std::move(change.second));
     }
+    copy->publishExpressionContainer();
     return copy.release();
 }
 
@@ -2095,6 +2105,7 @@ Property* PropertySheet::CopyOnLinkReplace(
     for (auto& change : changed) {
         copy->data[change.first]->setExpression(std::move(change.second));
     }
+    copy->publishExpressionContainer();
     return copy.release();
 }
 
