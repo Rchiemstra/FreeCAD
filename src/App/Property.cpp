@@ -35,6 +35,7 @@
 #include "PropertyTouchPublication.h"
 #include "Document.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
+#include "private/PreparedLabelReferenceUpdates.h"
 #include "ObjectIdentifier.h"
 #include "PropertyContainer.h"
 #include "DocumentObject.h"
@@ -411,6 +412,9 @@ void Property::touch()
     if (father) {
         if (Document* doc = documentFromPropertyContainer(father)) {
             enforceAtomicPresentationMutationTarget(doc);
+            if (father == doc) {
+                Internal::PreparedLabelReferenceUpdates::admitRedoInvalidation(*doc, this);
+            }
         }
     }
     StatusBits.set(Touched);

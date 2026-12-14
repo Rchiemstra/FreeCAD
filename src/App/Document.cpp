@@ -4402,14 +4402,19 @@ unsigned int Document::getMaxUndoStackSize() const
 void Document::onBeforeChange(const Property* prop)
 {
     ScopedDocumentMutation::check(*this);
-    if (!d->collaborationCommitNotificationBarrier
-        && !saveBookkeepingPropertySuppressed(*d, prop)) {
-        Internal::PreparedLabelReferenceUpdates::noteMutation(*this);
+    const bool suppressBookkeepingProperty = saveBookkeepingPropertySuppressed(*d, prop);
+    if (!suppressBookkeepingProperty) {
+        if (!d->collaborationCommitNotificationBarrier) {
+            Internal::PreparedLabelReferenceUpdates::noteMutation(*this);
+        }
+        else {
+            Internal::PreparedLabelReferenceUpdates::admitRedoInvalidation(*this, prop);
+        }
     }
     if (prop == &Label) {
         oldLabel = Label.getValue();
     }
-    if (saveBookkeepingPropertySuppressed(*d, prop)) {
+    if (suppressBookkeepingProperty) {
         return;
     }
     if (d->collaborationCommitNotificationBarrier) {
@@ -10798,6 +10803,23 @@ void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
         // this attempt so the next attempt checks the complete group again.
         admissions.resize(admittedBefore);
         throw;
+    }
+}
+
+void PreparedLabelReferenceUpdates::admitRedoInvalidation(Document& document,
+                                                          const Property* property)
+{
+    auto* context = activeLabelReferenceUpdates;
+    const auto& data = *document.d;
+    // Document properties survive object transaction rollback. Admit grouped
+    // redo peers before the notification can record an untracked change.
+    if (!context || !data.collaborationCommitNotificationBarrier || data.rollback || data.undoing
+        || !property || !property->isNotifyEnabled()
+        || saveBookkeepingPropertySuppressed(data, property)) {
+        return;
+    }
+    if (!document.mRedoTransactions.empty() || !data.collaborationParkedRedos.empty()) {
+        context->state->admitRedoHistory(document);
     }
 }
 

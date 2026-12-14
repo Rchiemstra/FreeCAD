@@ -58,11 +58,13 @@ public:
 private:
     friend class App::DocumentCommitCoordinator;
     friend class App::Document;
+    friend class App::Property;
     friend class LabelReferenceUpdatesTestAccess;
     static std::atomic<void (*)(Document&)> finalizationTestHook;
     static std::atomic<void (*)()> rewriteTestHook;
     PreparedLabelReferenceUpdates(Document& source, bool retainUndoHistory);
     struct State;
+    static void admitRedoInvalidation(Document& document, const Property* property);
     static void clearRedos(Document& document, std::list<Transaction*>* deferred,
                            const State* admission) noexcept;
     std::unique_ptr<State> state;
