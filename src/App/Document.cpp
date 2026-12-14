@@ -4287,25 +4287,37 @@ void Document::clearCompatibilityTransactionHistoryImpl()
     // transaction. Since the document object may be also deleted when the transaction
     // is deleted we must make sure not access an object once it's destroyed. Thus, we
     // go from front to back and not the other way round.
-    std::list<Transaction*> retiredUndos;
+    // The local batch owns the detached records without allocating while they
+    // leave the document. Its fallback also retires from oldest to newest.
+    struct RetiredUndoBatch
+    {
+        std::list<Transaction*> records;
+
+        ~RetiredUndoBatch()
+        {
+            for (auto* transaction : records) {
+                transaction->withdrawExpressionSnapshots();
+            }
+            while (!records.empty()) {
+                std::unique_ptr<Transaction> transaction(records.front());
+                records.pop_front();
+            }
+        }
+    } retiredUndos;
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
         mUndoMap.clear();
-        retiredUndos.splice(retiredUndos.end(), mUndoTransactions);
+        retiredUndos.records.splice(retiredUndos.records.end(), mUndoTransactions);
     }
     // Withdraw the discarded batch before any detached owner is destroyed.
-    for (auto* transaction : retiredUndos) {
+    for (auto* transaction : retiredUndos.records) {
         transaction->withdrawExpressionSnapshots();
     }
-    while (!retiredUndos.empty()) {
-        discardTransactionFileState(retiredUndos.front()->getID());
-        delete retiredUndos.front();
-        retiredUndos.pop_front();
+    while (!retiredUndos.records.empty()) {
+        std::unique_ptr<Transaction> transaction(retiredUndos.records.front());
+        retiredUndos.records.pop_front();
+        discardTransactionFileState(transaction->getID());
     }
-    // while (!mUndoTransactions.empty()) {
-    //     delete mUndoTransactions.back();
-    //     mUndoTransactions.pop_back();
-    // }
 
     _clearRedos();
     d->transactionFileChanges.clear();
