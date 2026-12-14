@@ -2525,3 +2525,55 @@ TEST_F(PropertyLinksReferenceRegistryTest, ReopeningOwnerRestoresTwoLinksToSameS
     EXPECT_TRUE(first->getValue()->getInListEx(false).contains(reopenedOwner));
     EXPECT_TRUE(second->getValue()->getInListEx(false).contains(reopenedOwner));
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, ReassignSameExternalLinkAfterOwnerMoves)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ASSERT_TRUE(QDir().mkpath(directory.filePath(QStringLiteral("first"))));
+    ASSERT_TRUE(QDir().mkpath(directory.filePath(QStringLiteral("second"))));
+    auto& app = App::GetApplication();
+    ForeignDocument source("xlink_rebase_source");
+    ForeignDocument owner("xlink_rebase_owner");
+    ASSERT_NE(source.document, nullptr);
+    ASSERT_NE(owner.document, nullptr);
+    auto* target = source.document->addObject<App::FeatureTest>("Target");
+    auto* object = owner.document->addObject<App::FeatureTest>("Owner");
+    ASSERT_TRUE(target && object);
+    const auto sourcePath = directory.filePath(QStringLiteral("first/source.FCStd")).toStdString();
+    const auto originalPath = directory.filePath(QStringLiteral("first/owner.FCStd")).toStdString();
+    const auto movedPath = directory.filePath(QStringLiteral("second/owner.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(owner.document->saveAs(originalPath.c_str()));
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        object->addDynamicProperty("App::PropertyXLink", "External"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    ASSERT_EQ(link->getValue(), target);
+    ASSERT_TRUE(owner.document->saveAs(movedPath.c_str()));
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    ASSERT_TRUE(owner.document->save());
+    ASSERT_TRUE(app.closeDocument(owner.name.c_str()));
+    owner.document = nullptr;
+    ASSERT_TRUE(app.closeDocument(source.name.c_str()));
+    source.document = nullptr;
+
+    owner.document = app.openDocument(movedPath.c_str());
+    ASSERT_NE(owner.document, nullptr);
+    owner.name = owner.document->getName();
+    auto* reopenedOwner = owner.document->getObject("Owner");
+    ASSERT_NE(reopenedOwner, nullptr);
+    link = dynamic_cast<App::PropertyXLink*>(reopenedOwner->getPropertyByName("External"));
+    ASSERT_NE(link, nullptr);
+    auto* reopenedTarget = link->getValue();
+    ASSERT_NE(reopenedTarget, nullptr);
+    source.document = reopenedTarget->getDocument();
+    ASSERT_NE(source.document, nullptr);
+    source.name = source.document->getName();
+    EXPECT_EQ(source.document->getFileNameSnapshot(), sourcePath);
+    EXPECT_EQ(reopenedTarget, source.document->getObject("Target"));
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(reopenedTarget->getInListEx(false).contains(reopenedOwner));
+}
