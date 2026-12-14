@@ -315,10 +315,12 @@ struct DocumentP
     // returns, so observers that already hold the reference keep reading a live
     // object. Nested additions of the same object, such as an undo restoring
     // it, must not drop the outer pin early.
-    std::unordered_map<const DocumentObject*, unsigned int>
-        objectsDeliveringCreationNotifications;
-    std::unordered_map<const DocumentObject*, std::unique_ptr<DocumentObject>>
-        creationNotificationRetirements;
+    struct CreationNotification
+    {
+        unsigned int depth = 0;
+        std::unique_ptr<DocumentObject> retired;
+    };
+    std::unordered_map<const DocumentObject*, CreationNotification> creationNotifications;
     // Id and name that the next transaction will take
     // as soon as there is a change to the document
     int bookedTransaction {0};

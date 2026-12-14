@@ -9340,44 +9340,39 @@ bool Document::addObject(DocumentObject* obj, const char* name)
 
 void Document::retainObjectDuringCreationNotification(const DocumentObject* object)
 {
-    ++d->objectsDeliveringCreationNotifications[object];
+    ++d->creationNotifications[object].depth;
 }
 
 void Document::releaseObjectDuringCreationNotification(const DocumentObject* object)
 {
-    const auto found = d->objectsDeliveringCreationNotifications.find(object);
-    if (found == d->objectsDeliveringCreationNotifications.end()) {
+    const auto found = d->creationNotifications.find(object);
+    if (found == d->creationNotifications.end() || --found->second.depth != 0) {
         return;
     }
-    if (found->second > 1) {
-        --found->second;
-        return;
-    }
-    d->objectsDeliveringCreationNotifications.erase(found);
-    const auto retired = d->creationNotificationRetirements.find(object);
-    if (retired != d->creationNotificationRetirements.end()) {
-        // Keep the established backlink-teardown contract: Destroy is set
-        // immediately before the object is actually deleted.
-        retired->second->setStatus(ObjectStatus::Destroy, true);
-        d->creationNotificationRetirements.erase(retired);
+    auto retired = std::move(found->second.retired);
+    d->creationNotifications.erase(found);
+    if (retired) {
+        // Set Destroy immediately before deletion. Remove the notification
+        // state first because destruction can reenter ordinary document code.
+        retired->setStatus(ObjectStatus::Destroy, true);
     }
 }
 
 bool Document::isObjectDeliveringCreationNotification(const DocumentObject* object) const
 {
-    return d->objectsDeliveringCreationNotifications.contains(object);
+    return d->creationNotifications.contains(object);
 }
 
 bool Document::retainRetiredObjectDuringCreationNotification(DocumentObject* object)
 {
-    if (!isObjectDeliveringCreationNotification(object)) {
+    const auto found = d->creationNotifications.find(object);
+    if (found == d->creationNotifications.end()) {
         return false;
     }
-    if (!d->creationNotificationRetirements.contains(object)) {
-        d->creationNotificationRetirements.emplace(
-            object,
-            std::unique_ptr<DocumentObject>(object)
-        );
+    // Use the slot allocated before the outermost notification so the
+    // ownership transfer does not allocate after detachment.
+    if (!found->second.retired) {
+        found->second.retired.reset(object);
     }
     return true;
 }
@@ -9525,9 +9520,8 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
     CloseExclusionScope closeGuard(*this);
 
     // A creation observer may remove the object it is being told about. Keep it
-    // under document ownership until these notifications return; _removeObject
-    // parks such an object in creationNotificationRetirements instead of
-    // freeing it under the observer's reference. The guard also retires the
+    // under document ownership until these notifications return. _removeObject
+    // puts it in the notification's retirement slot. The guard retires the
     // object after we have stopped using it here.
     retainObjectDuringCreationNotification(pcObject);
     const Base::ScopeGuard creationNotificationLifetime(
@@ -9666,8 +9660,7 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
 
     // The object is still inside _addObject's creation notification. Detach it
     // normally, but do not free it while observers still hold its reference.
-    const bool creationPending =
-        d->objectsDeliveringCreationNotifications.contains(pcObject);
+    const bool creationPending = isObjectDeliveringCreationNotification(pcObject);
 
     if (options.testFlag(RemoveObjectOption::PreserveChildrenVisibility)
         && !d->rollback && d->activeUndoTransaction && pcObject->hasChildElement()) {
