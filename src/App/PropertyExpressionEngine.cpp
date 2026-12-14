@@ -68,13 +68,20 @@ public:
         bool isEngine;
     };
 
+    struct CopyOwner
+    {
+        std::weak_ptr<Internal::RecomputeBacklinkTarget> object;
+        std::weak_ptr<Internal::CollaborationServiceLifetimeGate> documentGate;
+        const Document* document;
+    };
+
     struct Entry
     {
         PropertyExpressionContainer* container;
         Token identity;
         std::optional<AttachedOwner> attachedOwner;
         bool detachedTransactionSnapshot = false;
-        std::optional<std::weak_ptr<Internal::RecomputeBacklinkTarget>> copyOwner;
+        std::optional<CopyOwner> copyOwner;
         std::weak_ptr<PropertyExpressionContainer> ownedSnapshot;
         Internal::ExpressionTransactionCopyFactory copyFactory = nullptr;
     };
@@ -87,7 +94,7 @@ public:
 
     struct TransactionCopyOwner
     {
-        std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
+        std::optional<CopyOwner> owner;
         bool withdrawn = false;
     };
 
@@ -169,7 +176,7 @@ public:
         if (!found->second.detachedTransactionSnapshot || !found->second.copyOwner) {
             return {};
         }
-        return {found->second.copyOwner->lock()};
+        return {found->second.copyOwner};
     }
 
     // New registrations participate in the next traversal. Withdrawn entries
@@ -196,11 +203,11 @@ public:
     }
 
 private:
-    static std::optional<std::weak_ptr<Internal::RecomputeBacklinkTarget>> originalCopyOwner(
-        const Entry& source)
+    static std::optional<CopyOwner> originalCopyOwner(const Entry& source)
     {
         if (source.attachedOwner) {
-            return source.attachedOwner->attachment.target;
+            const auto& attachment = source.attachedOwner->attachment;
+            return CopyOwner {attachment.target, attachment.lifetimeGate, attachment.ownerDocument};
         }
         return source.copyOwner;
     }
@@ -386,20 +393,27 @@ void PropertyExpressionContainer::setTransactionCopyFactory(
 bool PropertyExpressionContainer::visitTransactionCopyOwner(
     const std::function<void(const DocumentObject&)>& visitor) const
 {
-    const auto [target, withdrawn] = expressionContainers().transactionCopyOwner(this);
+    const auto [originalOwner, withdrawn] = expressionContainers().transactionCopyOwner(this);
     if (withdrawn) {
         // A rewrite traversal may still own the snapshot after history retires it.
         // No subsequent replay can see this copy.
         return true;
     }
-    if (!target) {
+    if (!originalOwner) {
+        return false;
+    }
+    const auto target = originalOwner->object.lock();
+    const auto documentGate = originalOwner->documentGate.lock();
+    if (!target || !documentGate) {
         return false;
     }
     std::optional<Internal::RecomputeObjectAttachment> attachment;
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        if (target->attached) {
-            attachment.emplace(target, target->lifetimeGate, target->ownerDocument,
+        // Undo can give this same object a new attachment in its original document.
+        if (target->attached && target->ownerDocument == originalOwner->document
+            && target->lifetimeGate.lock() == documentGate) {
+            attachment.emplace(target, documentGate, originalOwner->document,
                                target->attachmentId);
         }
     }

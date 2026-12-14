@@ -1320,6 +1320,13 @@ class SpreadsheetCases(unittest.TestCase):
             self.doc.recompute()
             self.doc.commitTransaction()
 
+            self.doc.openTransaction("Remove sheet")
+            self.doc.removeObject(sheet.Name)
+            self.doc.commitTransaction()
+            self.assertIsNone(self.doc.getObject("Spreadsheet"))
+            self.doc.undo()
+            self.assertEqual(self.doc.getObject("Spreadsheet"), sheet)
+
             source.Label = "Sheet History Middle"
             obj.renameProperty("InputValue", "RenamedInput")
             source.Label = "Sheet History After"
