@@ -839,7 +839,8 @@ void walkAttachedBacklinksLocked(
 }
 }  // namespace
 
-void DocumentObject::visitInListRecursive(const std::function<void(DocumentObject&)>& visitor) const
+void DocumentObject::visitInList(const bool recursive,
+                                 const std::function<void(DocumentObject&)>& visitor) const
 {
     std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> parents;
     {
@@ -849,12 +850,12 @@ void DocumentObject::visitInListRecursive(const std::function<void(DocumentObjec
             hook(*this);
         }
         walkAttachedBacklinksLocked(_recomputeBacklinkTarget, [&](auto* object, const auto& target) {
-            if (!seen.insert(object).second) {
+            if (recursive && !seen.insert(object).second) {
                 return false;
             }
             parents.emplace_back(object, Internal::RecomputeObjectAttachment {
                 target, target->lifetimeGate, target->ownerDocument, target->attachmentId});
-            return true;
+            return recursive;
         });
     }
     for (const auto& [object, attachment] : parents) {

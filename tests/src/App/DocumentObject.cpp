@@ -245,7 +245,7 @@ TEST_F(DocumentObjectTest, firstParentWrapperKeepsTheParentAdmitted)
     EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
 }
 
-TEST_F(DocumentObjectTest, pythonRecursiveBacklinksRetainEachReturnedObject)
+TEST_F(DocumentObjectTest, pythonBacklinksRetainEachReturnedObject)
 {
     auto* child = _doc->addObject<DocumentObject>("Child");
     auto ownedParent = std::make_unique<GroupWithObservedWrapper>();
@@ -274,6 +274,20 @@ TEST_F(DocumentObjectTest, pythonRecursiveBacklinksRetainEachReturnedObject)
     const Py::Object expectedAncestor(ancestor->getPyObject(), true);
     EXPECT_EQ(PyList_GetItem(result.ptr(), 0), expectedParent.ptr());
     EXPECT_EQ(PyList_GetItem(result.ptr(), 1), expectedAncestor.ptr());
+
+    auto* reference = dynamic_cast<App::PropertyLink*>(
+        parent->addDynamicProperty("App::PropertyLink", "AdditionalReference"));
+    ASSERT_NE(reference, nullptr);
+    reference->setValue(child);
+
+    const Py::Object direct(PyObject_GetAttrString(wrapper.ptr(), "InList"), true);
+    ASSERT_TRUE(PyList_Check(direct.ptr()));
+    ASSERT_EQ(PyList_Size(direct.ptr()), 2);
+    EXPECT_EQ(PyList_GetItem(direct.ptr(), 0), expectedParent.ptr());
+    EXPECT_EQ(PyList_GetItem(direct.ptr(), 1), expectedParent.ptr());
+    EXPECT_TRUE(parent->sawDocumentAdmission);
+    EXPECT_TRUE(parent->sawObjectAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
 }
 
 TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)

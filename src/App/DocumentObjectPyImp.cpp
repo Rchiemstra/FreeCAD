@@ -358,11 +358,9 @@ Py::Object DocumentObjectPy::getViewObject() const
 Py::List DocumentObjectPy::getInList() const
 {
     Py::List ret;
-    std::vector<DocumentObject*> list = getDocumentObjectPtr()->getInList();
-
-    for (auto It : list) {
-        ret.append(Py::Object(It->getPyObject(), true));
-    }
+    getDocumentObjectPtr()->visitInList(false, [&](DocumentObject& object) {
+        ret.append(Py::Object(object.getPyObject(), true));
+    });
 
     return ret;
 }
@@ -371,7 +369,7 @@ Py::List DocumentObjectPy::getInListRecursive() const
 {
     Py::List ret;
     try {
-        getDocumentObjectPtr()->visitInListRecursive([&](DocumentObject& object) {
+        getDocumentObjectPtr()->visitInList(true, [&](DocumentObject& object) {
             ret.append(Py::Object(object.getPyObject(), true));
         });
     }
