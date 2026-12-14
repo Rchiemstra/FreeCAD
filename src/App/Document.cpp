@@ -10547,7 +10547,8 @@ struct PreparedLabelReferenceUpdates::State
     std::vector<std::unique_ptr<Participant>> historyAdmissions;
     struct Membership
     {
-        Document* document;
+        std::unique_ptr<DocumentCollaborationService::LifecyclePin> pin;
+        std::unique_lock<std::recursive_mutex> lock;
         int id;
         decltype(DocumentP::historyGroups)::node_type previous;
     };
@@ -10738,9 +10739,19 @@ void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
                 const auto found = doc.d->historyGroups.find(transaction->getID());
                 if (found == doc.d->historyGroups.end()) { continue; }
                 for (const auto& member : *found->second) {
-                    auto* peer = member.document;
-                    if (peer && GetApplication().getDocumentName(peer)
-                        && peer->collaborationRevisions().documentIdentity() == member.identity) {
+                    if (member.document == &doc) {
+                        continue;
+                    }
+                    const auto gate = member.lifetime.lock();
+                    if (!gate) {
+                        continue;
+                    }
+                    const DocumentCollaborationService::LifecyclePin pin(gate);
+                    auto* peer = pin.document();
+                    if (!peer) {
+                        throw Base::RuntimeError("grouped redo participant is closing; retry");
+                    }
+                    if (peer->collaborationRevisions().documentIdentity() == member.identity) {
                         self(self, *peer);
                     }
                 }
@@ -10875,20 +10886,27 @@ void PreparedLabelReferenceUpdates::prepare()
             if (!std::ranges::any_of(*group, [&](const auto& member) {
                     return member.identity == identity;
                 })) {
-                group->push_back({&document, identity});
+                group->push_back({&document, identity, document.collaborationService().lifetimeGate()});
             }
         };
         append(source);
         for (auto& entry : state->participants) { append(entry->document); }
         state->memberships.reserve(group->size());
         for (const auto& member : *group) {
-            auto* document = member.document;
-            if (!document || !GetApplication().getDocumentName(document)
-                || document->collaborationRevisions().documentIdentity() != member.identity) {
+            auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(member.lifetime.lock());
+            auto* document = pin->document();
+            if (!document) {
+                throw Base::RuntimeError("incomplete grouped history membership");
+            }
+            std::unique_lock lock(document->collaborationCommitMutex(), std::try_to_lock);
+            if (!lock.owns_lock()) {
+                throw Base::RuntimeError("grouped history membership is busy; retry");
+            }
+            if (document->collaborationRevisions().documentIdentity() != member.identity) {
                 throw Base::RuntimeError("incomplete grouped history membership");
             }
             auto previous = document->d->historyGroups.extract(id);
-            state->memberships.push_back({document, id, std::move(previous)});
+            state->memberships.push_back({std::move(pin), std::move(lock), id, std::move(previous)});
             document->d->historyGroups.emplace(id, group);
         }
     }
@@ -10956,11 +10974,12 @@ void PreparedLabelReferenceUpdates::finish(bool committed) noexcept
     }
     if (!committed) {
         for (auto& membership : state->memberships) {
-            membership.document->d->historyGroups.erase(membership.id);
+            auto& history = membership.pin->document()->d->historyGroups;
+            history.erase(membership.id);
             if (!membership.previous.empty()) {
                 // Rollback may have erased the replacement slot. Restore the
                 // preallocated node, including nested membership, without allocation.
-                membership.document->d->historyGroups.insert(std::move(membership.previous));
+                history.insert(std::move(membership.previous));
             }
         }
     }

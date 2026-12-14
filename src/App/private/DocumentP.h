@@ -367,13 +367,13 @@ struct DocumentP
     // as a grant; the removal handoff is a private, consumed stack value.
     const Internal::SpreadsheetCellClearOperation* collaborationSpreadsheetCellClear {nullptr};
     std::list<Transaction*> collaborationPreparedUndoSlot;
-    // Membership outlives any one participant's transaction record. Resolve
-    // addresses through the live application map before dereferencing, then
-    // check instance identity so a reused address cannot join an old group.
+    // Membership outlives any one participant's transaction record. Retain the
+    // document identity for matching and a gate for admitting a live member.
     struct HistoryGroupMember
     {
         Document* document;
         DocumentRevisionIdentityBinding identity;
+        std::weak_ptr<Internal::CollaborationServiceLifetimeGate> lifetime;
     };
     using HistoryGroup = std::vector<HistoryGroupMember>;
     std::map<int, std::shared_ptr<const HistoryGroup>> historyGroups;
