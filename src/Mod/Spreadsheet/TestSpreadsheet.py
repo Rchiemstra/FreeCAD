@@ -1300,7 +1300,8 @@ class SpreadsheetCases(unittest.TestCase):
         obj.addProperty("App::PropertyFloat", "FixedValue")
         obj.InputValue = 7
         obj.FixedValue = 4
-        sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
+        sheet_name = "SpreadsheetWithRetainedHistory"
+        sheet = self.doc.addObject("Spreadsheet::Sheet", sheet_name)
 
         with tempfile.TemporaryDirectory() as directory:
             formulas_path = os.path.join(directory, "formulas.FCStd")
@@ -1324,13 +1325,13 @@ class SpreadsheetCases(unittest.TestCase):
             self.doc.openTransaction("Remove sheet")
             self.doc.removeObject(sheet.Name)
             self.doc.commitTransaction()
-            self.assertIsNone(self.doc.getObject("Spreadsheet"))
+            self.assertIsNone(self.doc.getObject(sheet_name))
             self.doc.undo()
-            self.assertEqual(self.doc.getObject("Spreadsheet"), sheet)
+            self.assertEqual(self.doc.getObject(sheet_name), sheet)
             self.doc.redo()
-            self.assertIsNone(self.doc.getObject("Spreadsheet"))
+            self.assertIsNone(self.doc.getObject(sheet_name))
             self.doc.undo()
-            self.assertEqual(self.doc.getObject("Spreadsheet"), sheet)
+            self.assertEqual(self.doc.getObject(sheet_name), sheet)
 
             source.Label = "Sheet History Middle"
             obj.renameProperty("InputValue", "RenamedInput")
@@ -1363,7 +1364,7 @@ class SpreadsheetCases(unittest.TestCase):
             FreeCAD.closeDocument(self.doc.Name)
             self.doc = FreeCAD.openDocument(formulas_path)
             self.doc.recompute()
-            reopened = self.doc.getObject("Spreadsheet")
+            reopened = self.doc.getObject(sheet_name)
             self.assertIsNotNone(reopened)
             self.assertIn("FinalInput", reopened.getContents("A1"))
             self.assertIn("Sheet History Cleared", reopened.getContents("B1"))

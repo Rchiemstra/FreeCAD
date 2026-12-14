@@ -438,6 +438,55 @@ void Transaction::applyImpl(Document& Doc, bool forward, bool propagateErrors)
     }
 }
 
+namespace
+{
+std::string detachWithSavedName(TransactionalObject& object)
+{
+    std::string name;
+    if (const auto* documentObject = freecad_cast<const DocumentObject*>(&object)) {
+        if (const auto* attachedName = documentObject->getNameInDocument()) {
+            name = attachedName;
+        }
+    }
+    const auto* detachedName = object.detachFromDocument();
+    if (!detachedName) {
+        name.clear();
+    }
+    else if (name != detachedName) {
+        name = detachedName;
+    }
+    return name;
+}
+}  // namespace
+
+void Transaction::insertRemovalRecord(TransactionalObject& object, const TransactionalObject* before)
+{
+    std::unique_ptr<TransactionObject> record(
+        TransactionFactory::instance().createTransaction(object.getTypeId()));
+    if (!record) {
+        return;
+    }
+
+    // Allocate the node and make room in the index before detaching the object.
+    // Extract the record before calling virtual code so it remains private.
+    auto& order = _Objects.get<0>();
+    const auto entry = order.insert(order.end(), Info {&object, record.get()});
+    if (!entry.second) {
+        return;
+    }
+    auto node = order.extract(entry.first);
+    record->_NameInDocument = detachWithSavedName(object);
+    record->status = TransactionObject::New;
+
+    auto& index = _Objects.get<1>();
+    const auto anchor = before ? index.find(before) : index.end();
+    const auto position = anchor != index.end() && anchor->second->status == TransactionObject::New
+        ? _Objects.project<0>(anchor) : order.end();
+    if (order.insert(position, std::move(node)).inserted) {
+        record.release();
+    }
+}
+
 void Transaction::addObjectNewBefore(TransactionalObject* Obj, const TransactionalObject* before)
 {
     auto& index = _Objects.get<1>();
@@ -467,19 +516,7 @@ void Transaction::addObjectNewBefore(TransactionalObject* Obj, const Transaction
         return;
     }
 
-    auto* transactionObject = TransactionFactory::instance().createTransaction(Obj->getTypeId());
-    if (!transactionObject) {
-        return;
-    }
-    transactionObject->status = TransactionObject::New;
-    transactionObject->_NameInDocument = Obj->detachFromDocument();
-    auto& sequence = _Objects.get<0>();
-    const auto inserted = sequence.insert(
-        _Objects.project<0>(anchor),
-        Info {Obj, transactionObject});
-    if (!inserted.second) {
-        delete transactionObject;
-    }
+    insertRemovalRecord(*Obj, before);
 }
 
 void Transaction::addObjectNew(TransactionalObject* Obj)
@@ -497,16 +534,14 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
         }
         else {
             pos->second->status = TransactionObject::New;
-            pos->second->_NameInDocument = Obj->detachFromDocument();
+            pos->second->_NameInDocument = detachWithSavedName(*Obj);
             // move item at the end to make sure the order of removal is kept
             auto& seq = _Objects.get<0>();
             seq.relocate(seq.end(), _Objects.project<0>(pos));
         }
     }
-    else if (auto To = TransactionFactory::instance().createTransaction(Obj->getTypeId())) {
-        To->status = TransactionObject::New;
-        To->_NameInDocument = Obj->detachFromDocument();
-        index.emplace(Obj, To);
+    else {
+        insertRemovalRecord(*Obj, nullptr);
     }
 }
 

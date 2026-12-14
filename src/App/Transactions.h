@@ -243,6 +243,7 @@ public:
 
 private:
     void applyImpl(Document& doc, bool forward, bool propagateErrors);
+    void insertRemovalRecord(TransactionalObject& object, const TransactionalObject* before);
     static void retireDetachedObject(const TransactionalObject* object, bool deferDuringCreation);
 
     void changeProperty(TransactionalObject* Obj,
