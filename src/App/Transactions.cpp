@@ -92,6 +92,7 @@ void Transaction::retireDetachedObject(const TransactionalObject* object, bool d
 {
     if (object->isDerivedFrom<DocumentObject>()) {
         auto* documentObject = const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object));
+        PropertyExpressionContainer::withdrawEmbeddedOwner(documentObject->_recomputeBacklinkTarget);
         if (deferDuringCreation) {
             auto* document = documentObject->getDocument();
             // The outermost creation notification still owns its reference.

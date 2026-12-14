@@ -66,6 +66,9 @@ bool sameWeakOwner(const std::weak_ptr<T>& left, const std::weak_ptr<T>& right)
 // while inspecting a container or invoking a callback.
 class ExpressionContainerRegistry
 {
+    using OwnerIndex = std::multimap<std::weak_ptr<Internal::RecomputeBacklinkTarget>,
+                                     PropertyExpressionContainer*, std::owner_less<void>>;
+
 public:
     enum class View { All, Runtime };
     using Token = std::shared_ptr<const char>;
@@ -120,7 +123,10 @@ public:
         if (const auto found = entries.find(source); found != entries.end()) {
             entry.copyOwner = originalCopyOwner(found->second);
         }
-        entries.emplace(container, std::move(entry));
+        // Prepare the index node before the container is published. Attachment
+        // can then publish its owner without allocating after document insertion.
+        auto ownerNode = owners.extract(owners.emplace(OwnerIndex::key_type {}, container));
+        entries.emplace(container, Registration {std::move(entry), std::move(ownerNode)});
     }
 
     std::optional<CopyFactoryRegistration> copyFactory(const PropertyExpressionContainer* source)
@@ -142,14 +148,18 @@ public:
         if (found == entries.end() || found->second.identity != identity) {
             throw Base::RuntimeError("Cannot retain expression history after its source was withdrawn");
         }
-        entries.emplace(copy.get(), Entry {copy.get(), std::make_shared<const char>(0), {}, true,
-                                          originalCopyOwner(found->second), copy});
+        entries.emplace(copy.get(), Registration {
+            Entry {copy.get(), std::make_shared<const char>(0), {}, true,
+                   originalCopyOwner(found->second), copy}, {}});
     }
 
     void erase(PropertyExpressionContainer* container)
     {
         std::lock_guard lock(mutex);
-        entries.erase(container);
+        if (const auto found = entries.find(container); found != entries.end()) {
+            static_cast<void>(extractOwner(found->second));
+            entries.erase(found);
+        }
     }
 
     void withdrawDocumentOwners(const Document& document)
@@ -157,8 +167,22 @@ public:
         std::lock_guard lock(mutex);
         std::erase_if(entries, [&](const auto& registration) {
             const auto& owner = registration.second.attachedOwner;
-            return owner && owner->attachment.ownerDocument == &document;
+            if (!owner || owner->attachment.ownerDocument != &document) {
+                return false;
+            }
+            static_cast<void>(extractOwner(registration.second));
+            return true;
         });
+    }
+
+    void withdrawEmbeddedOwner(const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner)
+    {
+        std::lock_guard lock(mutex);
+        const auto [first, last] = owners.equal_range(owner);
+        for (auto it = first; it != last; ++it) {
+            entries.erase(it->second);
+        }
+        owners.erase(first, last);
     }
 
     void publishOwner(PropertyExpressionContainer* container,
@@ -166,7 +190,17 @@ public:
     {
         std::lock_guard lock(mutex);
         if (const auto found = entries.find(container); found != entries.end()) {
-            found->second.attachedOwner = owner;
+            auto& entry = found->second;
+            if (!entry.attachedOwner
+                || !sameWeakOwner(entry.attachedOwner->attachment.target, owner.attachment.target)) {
+                auto node = entry.attachedOwner ? extractOwner(entry) : std::move(entry.unlinkedOwner);
+                if (!node) {
+                    return;
+                }
+                node.key() = owner.attachment.target;
+                owners.insert(std::move(node));
+            }
+            entry.attachedOwner = owner;
         }
     }
 
@@ -248,6 +282,24 @@ public:
     }
 
 private:
+    struct Registration: Entry
+    {
+        OwnerIndex::node_type unlinkedOwner;
+    };
+
+    OwnerIndex::node_type extractOwner(const Entry& entry)
+    {
+        if (entry.attachedOwner) {
+            const auto [first, last] = owners.equal_range(entry.attachedOwner->attachment.target);
+            for (auto it = first; it != last; ++it) {
+                if (it->second == entry.container) {
+                    return owners.extract(it);
+                }
+            }
+        }
+        return {};
+    }
+
     static std::optional<CopyOwner> originalCopyOwner(const Entry& source)
     {
         if (source.attachedOwner) {
@@ -258,7 +310,10 @@ private:
     }
 
     std::mutex mutex;
-    std::map<const PropertyExpressionContainer*, Entry> entries;
+    std::map<const PropertyExpressionContainer*, Registration> entries;
+    // Index published embedded owners so retirement can withdraw their
+    // registrations without calling into the object or allocating memory.
+    OwnerIndex owners;
 };
 
 ExpressionContainerRegistry& expressionContainers()
@@ -483,6 +538,12 @@ void PropertyExpressionContainer::withdrawExpressionContainer()
 void PropertyExpressionContainer::withdrawDocumentOwners(const Document& document)
 {
     expressionContainers().withdrawDocumentOwners(document);
+}
+
+void PropertyExpressionContainer::withdrawEmbeddedOwner(
+    const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner)
+{
+    expressionContainers().withdrawEmbeddedOwner(owner);
 }
 
 PropertyExpressionContainer::~PropertyExpressionContainer()

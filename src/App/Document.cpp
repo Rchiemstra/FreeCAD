@@ -9820,6 +9820,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
             tobedestroyed.reset(pos->second);
             tobedestroyed->setStatus(ObjectStatus::Destroy, true);
         }
+        if (tobedestroyed) {
+            PropertyExpressionContainer::withdrawEmbeddedOwner(tobedestroyed->_recomputeBacklinkTarget);
+        }
 
         for (auto it = d->objectArray.begin(); it != d->objectArray.end(); ++it) {
             if (*it == pcObject) {

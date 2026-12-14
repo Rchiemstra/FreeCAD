@@ -46,6 +46,7 @@ class PropertyExpressionContainer;
 namespace Internal
 {
 struct RecomputeObjectAttachment;
+struct RecomputeBacklinkTarget;
 using ExpressionTransactionCopyFactory = PropertyExpressionContainer* (*)(
     const PropertyExpressionContainer&);
 }  // namespace Internal
@@ -123,6 +124,9 @@ private:
     friend class Document;
     static void withdrawDocumentOwners(const Document& document);
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
+    friend class Transaction;
+    static void withdrawEmbeddedOwner(
+        const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner);
     friend class TransactionObject;
     static std::shared_ptr<Property> copyTransactionSnapshot(const Property& original);
     static void withdrawTransactionSnapshot(Property* property);
