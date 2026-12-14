@@ -10666,24 +10666,29 @@ bool PreparedLabelReferenceUpdates::hasUnrestoredChanges(const Document& documen
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
                                                std::list<Transaction*>* deferred) noexcept
 {
-    clearRedos(document, deferred, nullptr);
+    const auto* context = activeLabelReferenceUpdates;
+    clearRedos(document, deferred, context ? context->state.get() : nullptr);
 }
 
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
                                                std::list<Transaction*>* deferred,
                                                const State* admission) noexcept
 {
-    const auto admittedPeer = [admission](const DocumentP::HistoryGroupMember& member) -> Document* {
-        if (admission) {
+    const bool rootAdmitted = admission
+        && std::ranges::any_of(admission->historyAdmissions, [&](const auto& entry) {
+               return entry->pin.document() == &document && entry->lock.owns_lock();
+           });
+    const auto admittedPeer = [&](const DocumentP::HistoryGroupMember& member) -> Document* {
+        if (rootAdmitted) {
             for (const auto& entry : admission->historyAdmissions) {
-                if (&entry->document == member.document) {
+                if (entry->pin.document() == member.document && entry->lock.owns_lock()) {
                     return entry->pin.document();
                 }
             }
             return nullptr;
         }
-        // Barrier finalization and teardown have separate ownership rules.
-        // Their existing traversal is used when no admission was supplied.
+        // Keep the established traversal for barriers and teardown that did
+        // not run redo preflight for this root.
         return !member.lifetime.expired() && GetApplication().getDocumentName(member.document)
             ? member.document : nullptr;
     };
@@ -11028,9 +11033,9 @@ void PreparedLabelReferenceUpdates::finish(bool committed) noexcept
             })))) {
         // Settle the entire branch while admission locks still cover every
         // affected member, before any observer can dispatch new work.
-        clearRedos(state->source, &state->retiredRedos);
+        clearRedos(state->source, &state->retiredRedos, state.get());
         for (auto& entry : state->participants) {
-            clearRedos(entry->document, &state->retiredRedos);
+            clearRedos(entry->document, &state->retiredRedos, state.get());
         }
     }
     for (auto& entry : state->historyAdmissions) {
