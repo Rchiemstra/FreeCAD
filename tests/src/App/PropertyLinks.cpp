@@ -1931,6 +1931,27 @@ TEST_F(PropertyLinksReferenceRegistryTest, FilenameSetterResolvesAndClearsLocalN
     EXPECT_EQ(link->checkRestore(), 0);
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, SavedLocalFilenameResolvesAfterTargetCreation)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("owner.FCStd")).toStdString();
+    ASSERT_TRUE(_doc->saveAs(path.c_str()));
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "LocalByFilename"));
+    ASSERT_NE(link, nullptr);
+
+    link->setValue(std::string(path), std::string("LaterTarget"), {"Face1"});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_STREQ(link->getObjectName(), "LaterTarget");
+    auto* target = _doc->addObject<App::FeatureTest>("LaterTarget");
+    ASSERT_NE(target, nullptr);
+    link->setValue(std::string(path), std::string("LaterTarget"), {"Face1"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, PartialExternalLinkLoadsWhenPartialIsDisabled)
 {
     QTemporaryDir directory;
