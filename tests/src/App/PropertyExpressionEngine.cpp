@@ -19,6 +19,7 @@
 #include "App/DocumentObject.h"
 #include "App/DocumentObjectGroup.h"
 #include "App/Expression.h"
+#include "App/ExternalSourceDependency.h"
 #include "App/FeatureTest.h"
 #include "App/GenericIsolatedRecompute.h"
 #include "App/RecomputeHandle.h"
@@ -187,6 +188,51 @@ protected:
     App::FeatureTest* _sourceObject {};
     App::FeatureTest* _drivenObject {};
 };
+
+// Dynamic expression containers are independently owned properties. Their
+// retained transaction copies must still follow non-undoable document labels.
+TEST_F(CrossDocumentExpressionRecomputeTest, dynamicExpressionHistoryFollowsDocumentRelabel)
+{
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    _source->Label.setValue("Dynamic History Before");
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    _driven->clearUndos();
+    ASSERT_NE(_driven->openTransaction("Add expression property"), 0);
+    auto* engine = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->addDynamicProperty("App::PropertyExpressionEngine", "ExtraExpressions"));
+    ASSERT_NE(engine, nullptr);
+    engine->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "<<Dynamic History Before>>#Dims.Float")));
+    _driven->commitTransaction();
+    ASSERT_TRUE(_driven->undo());
+    EXPECT_EQ(_drivenObject->getPropertyByName("ExtraExpressions"), nullptr);
+    ASSERT_TRUE(_driven->redo());
+    engine = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->getPropertyByName("ExtraExpressions"));
+    ASSERT_NE(engine, nullptr);
+    ASSERT_EQ(engine->getExpressions().size(), 1U);
+    EXPECT_TRUE(App::externalSourceDependentDocuments(*_source, true).contains(_driven));
+
+    ASSERT_NE(_driven->openTransaction("Remove expression property"), 0);
+    ASSERT_TRUE(_drivenObject->removeDynamicProperty("ExtraExpressions"));
+    _driven->commitTransaction();
+    _source->Label.setValue("Dynamic History After");
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(_driven->undo());
+        engine = dynamic_cast<App::PropertyExpressionEngine*>(
+            _drivenObject->getPropertyByName("ExtraExpressions"));
+        ASSERT_NE(engine, nullptr);
+        const auto expressions = engine->getExpressions();
+        ASSERT_EQ(expressions.size(), 1U);
+        ASSERT_NE(expressions.begin()->second, nullptr);
+        const auto formula = expressions.begin()->second->toString();
+        EXPECT_NE(formula.find("Dynamic History After"), std::string::npos);
+        EXPECT_EQ(formula.find("Dynamic History Before"), std::string::npos);
+        EXPECT_TRUE(App::externalSourceDependentDocuments(*_source, true).contains(_driven));
+        ASSERT_TRUE(_driven->redo());
+        EXPECT_EQ(_drivenObject->getPropertyByName("ExtraExpressions"), nullptr);
+    }
+}
 
 TEST_F(CrossDocumentExpressionRecomputeTest, openSourceDocumentDrivesTheDependentValue)
 {
