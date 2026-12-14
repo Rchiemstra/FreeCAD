@@ -4264,7 +4264,7 @@ public:
         const auto restoreLink = [doc](PropertyXLink* link) {
             const auto target = doc->readXLinkObject(link->objectName);
             if (target) {
-                link->restoreLink(target->object());
+                link->restoreLink(target->object(), *doc);
             }
             else if (doc->testStatus(App::Document::PartialDoc)) {
                 App::GetApplication().addPendingDocument(doc->FileName.getValue(),
@@ -4656,7 +4656,7 @@ void PropertyXLink::setValue(App::DocumentObject* lValue, const char* subname)
     setValue(lValue, std::move(subs));
 }
 
-void PropertyXLink::restoreLink(App::DocumentObject* lValue)
+void PropertyXLink::restoreLink(App::DocumentObject* lValue, const App::Document& doc)
 {
     assert(!_pcLink && lValue && docInfo);
 
@@ -4682,8 +4682,9 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue)
     hasSetValue();
     setFlag(LinkRestoring, false);
 
-    if (!touched && owner->isTouched() && docInfo && docInfo->pcDoc
-        && stamp == docInfo->pcDoc->LastModifiedDate.getValue()) {
+    if (!touched && owner->isTouched() && docInfo
+        && docInfo->attachedDocument() == &doc
+        && stamp == doc.LastModifiedDate.getValue()) {
         owner->purgeTouched();
     }
 }

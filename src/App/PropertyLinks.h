@@ -1401,7 +1401,7 @@ protected:
     void unlink();
     void detach();
 
-    void restoreLink(App::DocumentObject*);
+    void restoreLink(App::DocumentObject*, const App::Document& doc);
 
     void copyTo(PropertyXLink& other,
                 App::DocumentObject* linked = nullptr,
