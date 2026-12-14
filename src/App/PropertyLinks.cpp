@@ -4117,7 +4117,7 @@ public:
             return {};
         }
         auto access = std::make_unique<LifecyclePin>(match);
-        if (!*access || !access->document()) {
+        if (!access->document()) {
             throw Base::RuntimeError("Linked document is closing");
         }
         if (getFullPath(match->fileNameState->snapshot().c_str()) != path) {
