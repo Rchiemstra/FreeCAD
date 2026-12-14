@@ -10666,6 +10666,28 @@ bool PreparedLabelReferenceUpdates::hasUnrestoredChanges(const Document& documen
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
                                                std::list<Transaction*>* deferred) noexcept
 {
+    clearRedos(document, deferred, nullptr);
+}
+
+void PreparedLabelReferenceUpdates::clearRedos(Document& document,
+                                               std::list<Transaction*>* deferred,
+                                               const State* admission) noexcept
+{
+    const auto admittedPeer = [admission](const DocumentP::HistoryGroupMember& member) -> Document* {
+        if (admission) {
+            for (const auto& entry : admission->historyAdmissions) {
+                if (&entry->document == member.document) {
+                    return entry->pin.document();
+                }
+            }
+            return nullptr;
+        }
+        // Barrier finalization and teardown have separate ownership rules.
+        // Their existing traversal is used when no admission was supplied.
+        return !member.lifetime.expired() && GetApplication().getDocumentName(member.document)
+            ? member.document : nullptr;
+    };
+
     // Withdraw the snapshots of the entire discarded redo group before
     // destroying any of its transactions.
     std::list<Transaction*> retiringHere;
@@ -10695,9 +10717,11 @@ void PreparedLabelReferenceUpdates::clearRedos(Document& document,
             if (found != doc.d->historyGroups.end()) {
                 const auto group = found->second;
                 for (const auto& member : *group) {
-                    auto* peer = member.document;
-                    if (peer && peer != &doc && GetApplication().getDocumentName(peer)
-                        && peer->collaborationRevisions().documentIdentity() == member.identity) {
+                    if (member.document == &doc) {
+                        continue;
+                    }
+                    if (auto* peer = admittedPeer(member);
+                        peer && peer->collaborationRevisions().documentIdentity() == member.identity) {
                         recurse(recurse, *peer);
                     }
                 }
@@ -10760,7 +10784,16 @@ void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
         scan(doc.mRedoTransactions);
         scan(doc.d->collaborationParkedRedos);
     };
-    admitHistory(admitHistory, document);
+    const auto admittedBefore = admissions.size();
+    try {
+        admitHistory(admitHistory, document);
+    }
+    catch (...) {
+        // A later peer can refuse admission. Drop every entry acquired during
+        // this attempt so the next attempt checks the complete group again.
+        admissions.resize(admittedBefore);
+        throw;
+    }
 }
 
 void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
@@ -10771,16 +10804,16 @@ void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
     if (!GetApplication().getDocumentName(&document)) {
         // Teardown has already sealed this document's service admission.
         // Any replay involving this missing member will be refused.
-        clearRedos(document);
+        clearRedos(document, nullptr, nullptr);
     }
     else if (auto* context = activeLabelReferenceUpdates) {
         context->state->admitRedoHistory(document);
-        clearRedos(document, &context->state->retiredRedos);
+        clearRedos(document, &context->state->retiredRedos, context->state.get());
     }
     else {
         State admission {document, true, false, false, {}, {}, {}, {}};
         admission.admitRedoHistory(document);
-        clearRedos(document);
+        clearRedos(document, nullptr, &admission);
     }
 }
 

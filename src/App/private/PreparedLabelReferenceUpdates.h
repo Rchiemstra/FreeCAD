@@ -63,6 +63,8 @@ private:
     static std::atomic<void (*)()> rewriteTestHook;
     PreparedLabelReferenceUpdates(Document& source, bool retainUndoHistory);
     struct State;
+    static void clearRedos(Document& document, std::list<Transaction*>* deferred,
+                           const State* admission) noexcept;
     std::unique_ptr<State> state;
 };
 
