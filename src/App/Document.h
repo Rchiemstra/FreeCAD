@@ -2169,6 +2169,7 @@ private:
     [[nodiscard]] bool undoCompatibilityTransactionImpl(int id);
     [[nodiscard]] bool redoCompatibilityTransactionImpl(int id);
     void clearCompatibilityTransactionHistoryImpl();
+    void retireOldestUndoIfOverLimit();
     [[nodiscard]] bool commitApplicationTransactionThroughCoordinator();
     void abortApplicationTransactionThroughCoordinator();
     void lockTransactionInternal();

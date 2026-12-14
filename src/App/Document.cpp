@@ -2660,21 +2660,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // and before the stable notification can allow the document to be closed.
     retiringTransaction.reset();
     d->collaborationReplayingNotifications.store(false, std::memory_order_release);
-    Transaction* evictedUndo = nullptr;
-    int evictedUndoId = 0;
-    {
-        std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-        if (mUndoTransactions.size() > d->UndoMaxStackSize) {
-            evictedUndo = mUndoTransactions.front();
-            evictedUndoId = evictedUndo->getID();
-            mUndoMap.erase(evictedUndoId);
-            mUndoTransactions.pop_front();
-        }
-    }
-    if (evictedUndo) {
-        discardTransactionFileState(evictedUndoId);
-        delete evictedUndo;
-    }
+    retireOldestUndoIfOverLimit();
     d->collaborationLifecycleMutationBlockDepth.fetch_sub(1, std::memory_order_release);
     emitBecameStable();
 }
@@ -3861,21 +3847,7 @@ bool Document::_commitTransaction(const bool notify, const bool retainUndoHistor
 
             // check the stack for the limits
             if (retainUndoHistory && !d->collaborationCommitNotificationBarrier) {
-                Transaction* evictedUndo = nullptr;
-                int evictedUndoId = 0;
-                {
-                    std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-                    if (mUndoTransactions.size() > d->UndoMaxStackSize) {
-                        evictedUndo = mUndoTransactions.front();
-                        evictedUndoId = evictedUndo->getID();
-                        mUndoMap.erase(evictedUndoId);
-                        mUndoTransactions.pop_front();
-                    }
-                }
-                if (evictedUndo) {
-                    discardTransactionFileState(evictedUndoId);
-                    delete evictedUndo;
-                }
+                retireOldestUndoIfOverLimit();
             }
             if (d->collaborationCommitNotificationBarrier) {
                 d->collaborationDeferredNotifications.push_back(
@@ -4277,6 +4249,25 @@ void Document::clearDocument() // NOLINT
 void Document::clearUndos()
 {
     collaborationService().clearCompatibilityTransactionHistory();
+}
+
+void Document::retireOldestUndoIfOverLimit()
+{
+    Transaction* evictedUndo = nullptr;
+    int evictedUndoId = 0;
+    {
+        std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
+        if (mUndoTransactions.size() > d->UndoMaxStackSize) {
+            evictedUndo = mUndoTransactions.front();
+            evictedUndoId = evictedUndo->getID();
+            mUndoMap.erase(evictedUndoId);
+            mUndoTransactions.pop_front();
+        }
+    }
+    if (evictedUndo) {
+        discardTransactionFileState(evictedUndoId);
+        delete evictedUndo;
+    }
 }
 
 void Document::clearCompatibilityTransactionHistoryImpl()
