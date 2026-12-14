@@ -2,12 +2,22 @@
 """Core tree commands with ordinary document links."""
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 import FreeCAD as App
 import FreeCADGui as Gui
 from PySide6 import QtCore, QtWidgets
+
+
+class OutputChildrenView:
+    def __init__(self, view):
+        self.view = view
+        view.Proxy = self
+
+    def claimChildren(self):
+        return list(self.view.Object.Children)
 
 
 class TestCoreGuiLinkSelection(unittest.TestCase):
@@ -88,3 +98,56 @@ class TestCoreGuiLinkSelection(unittest.TestCase):
                 dialog_preferences.SetBool("DontUseNativeDialog", old_dialog["DontUseNativeDialog"])
             else:
                 dialog_preferences.RemBool("DontUseNativeDialog")
+
+    def test_linked_tree_updates_after_output_children_change(self):
+        Gui.activateWorkbench("TestWorkbench")
+        Gui.updateGui()
+        doc = App.newDocument("CoreGuiOutputChildren")
+        try:
+            first = doc.addObject("App::FeaturePython", "ChildOne")
+            second = doc.addObject("App::FeaturePython", "ChildTwo")
+            source = doc.addObject("App::FeaturePython", "Source")
+            source.addProperty("App::PropertyLinkList", "Children")
+            source.setPropertyStatus("Children", "Output")
+            OutputChildrenView(source.ViewObject)
+            source.Children = [first]
+            link = doc.addObject("App::Link", "Link")
+            link.setLink(source)
+            doc.recompute()
+            Gui.updateGui()
+
+            trees = Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget)
+            for tree in trees:
+                tree.expandAll()
+
+            def linked_children():
+                def find(item):
+                    if item.text(0) == link.Label:
+                        return [item.child(i).text(0) for i in range(item.childCount())]
+                    for i in range(item.childCount()):
+                        result = find(item.child(i))
+                        if result is not None:
+                            return result
+                    return None
+
+                for tree in trees:
+                    for i in range(tree.topLevelItemCount()):
+                        result = find(tree.topLevelItem(i))
+                        if result is not None:
+                            return result
+                return None
+
+            def wait_for(expected):
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    QtWidgets.QApplication.processEvents()
+                    if linked_children() == expected:
+                        return
+                    QtCore.QThread.msleep(20)
+                self.fail(f"Linked tree children: expected {expected}, got {linked_children()}")
+
+            wait_for([first.Label])
+            source.Children = [second]
+            wait_for([second.Label])
+        finally:
+            App.closeDocument(doc.Name)
