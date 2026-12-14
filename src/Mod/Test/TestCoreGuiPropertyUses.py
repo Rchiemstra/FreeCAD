@@ -12,6 +12,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 class TestCoreGuiPropertyUses(unittest.TestCase):
     def setUp(self):
         self.doc = App.newDocument("CoreGuiPropertyUses")
+        self.addCleanup(App.closeDocument, self.doc.Name)
+        self.addCleanup(Gui.Selection.clearSelection)
         self.source = self.doc.addObject("App::FeaturePython", "Source")
         self.source.addProperty("App::PropertyFloat", "Value")
         self.source.addProperty("App::PropertyFloat", "Unused")
@@ -25,10 +27,6 @@ class TestCoreGuiPropertyUses(unittest.TestCase):
         self.view = Gui.getMainWindow().findChild(QtWidgets.QTreeView, "propertyEditorData")
         self.assertIsNotNone(self.view)
         self.wait_for(lambda: self.index("Value").isValid())
-
-    def tearDown(self):
-        Gui.Selection.clearSelection()
-        App.closeDocument(self.doc.Name)
 
     def wait_for(self, predicate):
         deadline = time.monotonic() + 10
@@ -77,10 +75,16 @@ class TestCoreGuiPropertyUses(unittest.TestCase):
                                     QtCore.Qt.NoModifier)
             QtWidgets.QApplication.sendEvent(menu, event)
 
-        QtCore.QTimer.singleShot(100, choose_action)
+        timer = QtCore.QTimer(self.view)
+        timer.setSingleShot(True)
+        timer.timeout.connect(choose_action)
         event = QtGui.QContextMenuEvent(QtGui.QContextMenuEvent.Mouse, point,
                                         self.view.viewport().mapToGlobal(point))
-        QtWidgets.QApplication.sendEvent(self.view.viewport(), event)
+        timer.start(100)
+        try:
+            QtWidgets.QApplication.sendEvent(self.view.viewport(), event)
+        finally:
+            timer.stop()
         self.assertFalse(errors, errors)
         dialog = next((w for w in QtWidgets.QApplication.topLevelWidgets()
                        if isinstance(w, QtWidgets.QDialog) and w.windowTitle() == "Property Uses"), None)
