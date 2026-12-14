@@ -220,7 +220,8 @@ class AssemblyWorkbench(Workbench):
                 self.title = translate("Assembly", "Create")
 
             def shouldShow(self):
-                return hasRootAssembly(FreeCAD.ActiveDocument) is False
+                doc = FreeCAD.ActiveDocument
+                return hasRootAssembly(doc) is False
 
         class AssemblyActivateWatcher:
             """Shows 'Activate Assembly' when an assembly exists but is not active."""
