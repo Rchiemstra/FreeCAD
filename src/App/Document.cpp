@@ -4253,21 +4253,20 @@ void Document::clearUndos()
 
 void Document::retireOldestUndoIfOverLimit()
 {
-    Transaction* evictedUndo = nullptr;
-    int evictedUndoId = 0;
+    std::unique_ptr<Transaction> retired;
+    int transactionId;
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-        if (mUndoTransactions.size() > d->UndoMaxStackSize) {
-            evictedUndo = mUndoTransactions.front();
-            evictedUndoId = evictedUndo->getID();
-            mUndoMap.erase(evictedUndoId);
-            mUndoTransactions.pop_front();
+        if (mUndoTransactions.size() <= d->UndoMaxStackSize) {
+            return;
         }
+        auto* oldest = mUndoTransactions.front();
+        transactionId = oldest->getID();
+        mUndoMap.erase(transactionId);
+        mUndoTransactions.pop_front();
+        retired.reset(oldest);
     }
-    if (evictedUndo) {
-        discardTransactionFileState(evictedUndoId);
-        delete evictedUndo;
-    }
+    discardTransactionFileState(transactionId);
 }
 
 void Document::clearCompatibilityTransactionHistoryImpl()
