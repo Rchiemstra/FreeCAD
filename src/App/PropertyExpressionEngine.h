@@ -90,10 +90,9 @@ protected:
     enum class RegistryPublication { Immediate, Deferred };
 
     explicit PropertyExpressionContainer(RegistryPublication publication);
-    // Copy factories publish once after the complete copy is initialized.
-    void publishExpressionContainer();
+    // Publish initialized state and its history copy factory together.
+    void publishExpressionContainer(Internal::ExpressionTransactionCopyFactory factory = nullptr);
     void publishExpressionCopy(const PropertyExpressionContainer& source);
-    void setTransactionCopyFactory(Internal::ExpressionTransactionCopyFactory factory);
     // History retirement also handles the rewrite because the copy is no longer replayable.
     bool visitTransactionCopyOwner(const std::function<void(const DocumentObject&)>& visitor) const;
     // Withdrawal prevents new registry lookups; it does not lease in-flight readers.

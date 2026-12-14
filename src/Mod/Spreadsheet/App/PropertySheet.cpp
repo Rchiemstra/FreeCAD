@@ -284,9 +284,10 @@ Cell* PropertySheet::createCell(CellAddress address)
 }
 
 PropertySheet::PropertySheet(Sheet* _owner)
-    : owner(_owner)
+    : PropertyExpressionContainer(RegistryPublication::Deferred)
+    , owner(_owner)
 {
-    setTransactionCopyFactory([](const App::PropertyExpressionContainer& source)
+    publishExpressionContainer([](const App::PropertyExpressionContainer& source)
                                   -> App::PropertyExpressionContainer* {
         if (typeid(source) != typeid(PropertySheet)) {
             return nullptr;

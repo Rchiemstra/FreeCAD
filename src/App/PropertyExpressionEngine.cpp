@@ -99,23 +99,15 @@ public:
     };
 
     void insert(PropertyExpressionContainer* container,
-                const PropertyExpressionContainer* source = nullptr)
+                const PropertyExpressionContainer* source = nullptr,
+                Internal::ExpressionTransactionCopyFactory factory = nullptr)
     {
         std::lock_guard lock(mutex);
-        Entry entry {container, std::make_shared<const char>(0), {}, false, {}, {}};
+        Entry entry {container, std::make_shared<const char>(0), {}, false, {}, {}, factory};
         if (const auto found = entries.find(source); found != entries.end()) {
             entry.copyOwner = originalCopyOwner(found->second);
         }
         entries.emplace(container, std::move(entry));
-    }
-
-    void setCopyFactory(PropertyExpressionContainer* container,
-                        Internal::ExpressionTransactionCopyFactory factory)
-    {
-        std::lock_guard lock(mutex);
-        if (const auto found = entries.find(container); found != entries.end()) {
-            found->second.copyFactory = factory;
-        }
     }
 
     std::optional<CopyFactoryRegistration> copyFactory(const PropertyExpressionContainer* source)
@@ -374,20 +366,15 @@ PropertyExpressionContainer::PropertyExpressionContainer(RegistryPublication pub
     }
 }
 
-void PropertyExpressionContainer::publishExpressionContainer()
+void PropertyExpressionContainer::publishExpressionContainer(
+    Internal::ExpressionTransactionCopyFactory factory)
 {
-    expressionContainers().insert(this);
+    expressionContainers().insert(this, nullptr, factory);
 }
 
 void PropertyExpressionContainer::publishExpressionCopy(const PropertyExpressionContainer& source)
 {
     expressionContainers().insert(this, &source);
-}
-
-void PropertyExpressionContainer::setTransactionCopyFactory(
-    Internal::ExpressionTransactionCopyFactory factory)
-{
-    expressionContainers().setCopyFactory(this, factory);
 }
 
 bool PropertyExpressionContainer::visitTransactionCopyOwner(
@@ -732,9 +719,9 @@ void PropertyExpressionContainer::publishAttachedOwner(
 }
 
 PropertyExpressionEngine::PropertyExpressionEngine()
-    : PropertyExpressionEngine(RegistryPublication::Immediate)
+    : PropertyExpressionEngine(RegistryPublication::Deferred)
 {
-    setTransactionCopyFactory([](const PropertyExpressionContainer& source)
+    publishExpressionContainer([](const PropertyExpressionContainer& source)
                                   -> PropertyExpressionContainer* {
         if (typeid(source) != typeid(PropertyExpressionEngine)) {
             return nullptr;
