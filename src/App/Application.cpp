@@ -823,6 +823,10 @@ bool Application::closeDocument(const char* name)
         runIrrevocableCloseStep("post-drain hook", hook);
     }
 
+    runIrrevocableCloseStep("withdraw document history snapshots", [&] {
+        pos->second->withdrawClosingHistorySnapshots();
+    });
+
     Base::ConsoleRefreshDisabler disabler;
 
     // Trigger observers before removing the document from the internal map.

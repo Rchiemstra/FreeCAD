@@ -2279,6 +2279,7 @@ private:
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
     [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
     readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment);
+    void withdrawClosingHistorySnapshots();
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document

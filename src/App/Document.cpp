@@ -9901,6 +9901,26 @@ void Document::breakDependency(DocumentObject* pcObject, const bool clear) // NO
     PropertyLinkBase::breakLinks(pcObject, d->objectArray, clear);
 }
 
+void Document::withdrawClosingHistorySnapshots()
+{
+    // Close has drained document access. Stop admitting expression rewrites
+    // before notifying observers, while the history records still own their data.
+    std::lock_guard lock(d->transactionHistoryMutex);
+    const auto withdraw = [](Transaction* transaction) {
+        if (transaction) {
+            transaction->withdrawExpressionSnapshots();
+        }
+    };
+    for (const auto* history : {&mUndoTransactions, &mRedoTransactions,
+                                &d->collaborationParkedRedos, &d->collaborationPreparedUndoSlot}) {
+        for (auto* transaction : *history) {
+            withdraw(transaction);
+        }
+    }
+    withdraw(d->activeUndoTransaction);
+    withdraw(d->parkedNestedTransaction);
+}
+
 void Document::clearObjectDependenciesForDocumentTeardown()
 {
     // clearDocument() deletes objectMap directly. Clear expression fine-grained
