@@ -898,6 +898,19 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
 
+    def test_core_app_instrumentation_selects_headless_document_cases(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['BaseTests', 'Document']\n")
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"]), [
+                ("Document.DocumentBasicCases", False),
+                ("Document.DocumentGroupCases", False),
+                ("Document.DocumentExpressionCases", False),
+            ])
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
     def test_core_gui_suite_is_selected_only_for_core_gui_instrumentation(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)

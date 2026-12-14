@@ -1477,10 +1477,19 @@ def registered_suites(init: Path) -> list[str]:
 def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
     """(suite, needs a GUI) for instrumented modules that need functional coverage.
 
-    Run Assembly's registered GUI suites alongside its native GUI tests
-    so the public commands and the native test fixtures both contribute coverage.
+    Exercise the core document Python API and public GUI commands alongside the
+    native fixtures for their instrumented libraries.
     """
     suites: list[tuple[str, bool]] = []
+    if "lib/libFreeCADApp.so" in linked_outputs:
+        registered = registered_suites(tree / "Mod" / "Test" / "Init.py")
+        if "Document" in registered:
+            document_cases = (
+                "DocumentBasicCases",
+                "DocumentGroupCases",
+                "DocumentExpressionCases",
+            )
+            suites.extend((f"Document.{case}", False) for case in document_cases)
     if "lib/libFreeCADGui.so" in linked_outputs:
         registered = registered_suites(tree / "Mod" / "Test" / "InitGui.py")
         for core_suite in ("TestCoreGuiLinkSelection", "TestCoreGuiPropertyUses"):
