@@ -2326,3 +2326,63 @@ TEST_F(PropertyLinksReferenceRegistryTest, SavingNewSourceResolvesPendingExterna
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, PartialSourceReloadRetainsExternalLink)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument source("xlink_partial_reload_source");
+    ForeignDocument owner("xlink_partial_reload_owner");
+    ASSERT_NE(source.document, nullptr);
+    ASSERT_NE(owner.document, nullptr);
+    auto* target = source.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(source.document->addObject<App::FeatureTest>("Unrelated"), nullptr);
+    auto* object = owner.document->addObject<App::FeatureTest>("Owner");
+    ASSERT_NE(object, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    const auto ownerPath = directory.filePath(QStringLiteral("owner.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(owner.document->saveAs(ownerPath.c_str()));
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        object->addDynamicProperty("App::PropertyXLink", "External"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(target, "Face1");
+    ASSERT_TRUE(owner.document->save());
+    ASSERT_TRUE(app.closeDocument(owner.name.c_str()));
+    owner.document = nullptr;
+    ASSERT_TRUE(app.closeDocument(source.name.c_str()));
+    source.document = nullptr;
+
+    owner.document = app.openDocument(ownerPath.c_str());
+    ASSERT_NE(owner.document, nullptr);
+    owner.name = owner.document->getName();
+    auto* reopenedOwner = owner.document->getObject("Owner");
+    ASSERT_NE(reopenedOwner, nullptr);
+    link = dynamic_cast<App::PropertyXLink*>(reopenedOwner->getPropertyByName("External"));
+    ASSERT_NE(link, nullptr);
+    auto* partialTarget = link->getValue();
+    ASSERT_NE(partialTarget, nullptr);
+    source.document = partialTarget->getDocument();
+    ASSERT_NE(source.document, nullptr);
+    source.name = source.document->getName();
+    ASSERT_TRUE(source.document->testStatus(App::Document::PartialDoc));
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    link->setValue(nullptr);
+    EXPECT_EQ(link->getValue(), nullptr);
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face2"});
+    EXPECT_EQ(link->getValue(), partialTarget);
+    EXPECT_STREQ(link->getSubName(), "Face2");
+
+    auto* fullSource = app.openDocument(sourcePath.c_str());
+    ASSERT_NE(fullSource, nullptr);
+    source.document = fullSource;
+    source.name = source.document->getName();
+    EXPECT_FALSE(source.document->testStatus(App::Document::PartialDoc));
+    EXPECT_NE(source.document->getObject("Unrelated"), nullptr);
+    ASSERT_NE(source.document->getObject("Target"), nullptr);
+    ASSERT_EQ(link->getValue(), source.document->getObject("Target"));
+    EXPECT_STREQ(link->getSubName(), "Face2");
+    EXPECT_TRUE(link->getValue()->getInListEx(false).contains(reopenedOwner));
+}
