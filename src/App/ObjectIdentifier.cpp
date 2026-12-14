@@ -119,10 +119,10 @@ struct ObjectIdentifier::ReadScope::State
         return object;
     }
 
-    std::vector<DocumentObject*> readDocumentObjectsByLabel(const Document* document, const char* label)
+    std::pair<DocumentObject*, bool> readDocumentObjectByLabel(const Document* document, const char* label)
     {
         if (!documents.contains(document)) {
-            return {};
+            return {nullptr, false};
         }
         std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> attachments;
         {
@@ -136,15 +136,22 @@ struct ObjectIdentifier::ReadScope::State
                 }
             }
         }
-        std::vector<DocumentObject*> result;
+        std::unique_ptr<Document::XLinkObjectRead> match;
         for (const auto& [object, attachment] : attachments) {
             auto read = Document::readObjectAttachment(attachment);
             if (read && read->object() == object && strcmp(object->Label.getValue(), label) == 0) {
-                objects.try_emplace(object, std::move(read));
-                result.push_back(object);
+                if (match) {
+                    return {nullptr, true};
+                }
+                match = std::move(read);
             }
         }
-        return result;
+        if (!match) {
+            return {nullptr, false};
+        }
+        auto* object = match->object();
+        objects.try_emplace(object, std::move(match));
+        return {object, false};
     }
 };
 
@@ -921,11 +928,19 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
     DocumentObject* objectByLabel = nullptr;
     const auto* label = static_cast<const char*>(name);
     const auto* scope = ReadScope::current;
-    const auto docObjects = scope
-        ? scope->state->readDocumentObjectsByLabel(doc, label)
-        : doc->getObjects();
-    for (auto docObject : docObjects) {
-        if (!scope && strcmp(docObject->Label.getValue(), label) != 0) {
+    if (scope) {
+        const auto [object, ambiguous] = scope->state->readDocumentObjectByLabel(doc, label);
+        if (ambiguous) {
+            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
+            return nullptr;
+        }
+        if (object) {
+            flags.set(ResolveByLabel);
+        }
+        return object;
+    }
+    for (auto docObject : doc->getObjects()) {
+        if (strcmp(docObject->Label.getValue(), label) != 0) {
             continue;
         }
         if (objectByLabel) {

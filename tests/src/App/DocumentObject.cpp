@@ -151,6 +151,60 @@ TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
     EXPECT_FALSE(ambiguous);
 }
 
+TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
+{
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Document");
+    const bool previous = preferences->GetBool("DuplicateLabels");
+    preferences->SetBool("DuplicateLabels", true);
+    const auto restorePreferences = qScopeGuard([&] { preferences->SetBool("DuplicateLabels", previous); });
+    auto* owner = _doc->addObject<App::FeatureTest>("Owner");
+    auto* first = _doc->addObject<App::FeatureTest>("First");
+    auto* second = _doc->addObject<App::FeatureTest>("Second");
+    ASSERT_TRUE(owner && first && second);
+    first->Label.setValue("Shared Label");
+    second->Label.setValue("Other Label");
+    const auto firstAttachment = Internal::recomputeObjectAttachment(first);
+    const auto secondAttachment = Internal::recomputeObjectAttachment(second);
+    ASSERT_TRUE(firstAttachment && secondAttachment);
+    const auto readers = [](const auto& attachment) {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        const auto token = attachment.target.lock();
+        return token ? token->xlinkReaders : 0U;
+    };
+    const auto firstBaseline = readers(*firstAttachment);
+    const auto secondBaseline = readers(*secondAttachment);
+    const auto lookup = [&](const char* label) {
+        ObjectIdentifier id(owner);
+        id.setDocumentObjectName(ObjectIdentifier::String(label, true), true);
+        return id;
+    };
+    const auto shared = lookup("Shared Label");
+    const auto missing = lookup("Missing Label");
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(shared.getDocumentObject(), first);
+        EXPECT_GT(readers(*firstAttachment), firstBaseline);
+        EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    }
+    EXPECT_EQ(readers(*firstAttachment), firstBaseline);
+    EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(missing.getDocumentObject(), nullptr);
+        EXPECT_EQ(readers(*firstAttachment), firstBaseline);
+        EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    }
+    second->Label.setValue("Shared Label");
+    ASSERT_STREQ(first->Label.getValue(), second->Label.getValue());
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(shared.getDocumentObject(), nullptr);
+        EXPECT_EQ(readers(*firstAttachment), firstBaseline);
+        EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    }
+}
+
 TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
 {
     QTemporaryDir directory;
