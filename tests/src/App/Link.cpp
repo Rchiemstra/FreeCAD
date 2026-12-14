@@ -452,6 +452,86 @@ TEST_F(LinkTest, documentLinkSearchWithoutTargetFindsAllLinks)
     EXPECT_EQ(PySequence_Contains(all.ptr(), secondWrapper.ptr()), 1);
 }
 
+TEST_F(LinkTest, savedDocumentLinkSearchRestoresLocalAndExternalLinks)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    const auto foreignPath = directory.filePath(QStringLiteral("foreign.FCStd")).toStdString();
+    auto foreignName = application.getUniqueDocumentName("SavedLinkForeign");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        if (application.getDocument(foreignName.c_str())) {
+            application.closeDocument(foreignName.c_str());
+        }
+    });
+
+    auto* target = _doc->addObject<App::DocumentObject>("Target");
+    auto* local = addLink(_doc);
+    auto* outer = addLink(_doc);
+    ASSERT_TRUE(target && local && outer);
+    const std::string localName = local->getNameInDocument();
+    const std::string outerName = outer->getNameInDocument();
+    local->LinkedObject.setValue(target);
+    outer->LinkedObject.setValue(local);
+    ASSERT_TRUE(_doc->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(foreign->saveAs(foreignPath.c_str()));
+    auto* remote = addLink(foreign);
+    ASSERT_NE(remote, nullptr);
+    const std::string remoteName = remote->getNameInDocument();
+    remote->LinkedObject.setValue(target);
+    ASSERT_TRUE(foreign->save());
+
+    ASSERT_TRUE(application.closeDocument(foreignName.c_str()));
+    ASSERT_TRUE(application.closeDocument(_docName.c_str()));
+    _doc = application.openDocument(sourcePath.c_str());
+    ASSERT_NE(_doc, nullptr);
+    _docName = _doc->getName();
+    foreign = application.openDocument(foreignPath.c_str());
+    ASSERT_NE(foreign, nullptr);
+    foreignName = foreign->getName();
+    target = _doc->getObject("Target");
+    auto* reopenedLocal = _doc->getObject(localName.c_str());
+    auto* reopenedOuter = _doc->getObject(outerName.c_str());
+    auto* reopenedRemote = foreign->getObject(remoteName.c_str());
+    ASSERT_TRUE(target && reopenedLocal && reopenedOuter && reopenedRemote);
+
+    Base::PyGILStateLocker lock;
+    const Py::Object localDocument(_doc->getPyObject(), true);
+    const Py::Object foreignDocument(foreign->getPyObject(), true);
+    const Py::Object targetWrapper(target->getPyObject(), true);
+    const Py::Object localWrapper(reopenedLocal->getPyObject(), true);
+    const Py::Object outerWrapper(reopenedOuter->getPyObject(), true);
+    const Py::Object remoteWrapper(reopenedRemote->getPyObject(), true);
+    const auto search = [](const Py::Object& document, PyObject* object, int options, int maximum) {
+        const Py::Object links(PyObject_CallMethod(document.ptr(), "getLinksTo", "Oii",
+                                                  object, options, maximum), true);
+        std::set<PyObject*> result;
+        if (!PyTuple_Check(links.ptr())) {
+            ADD_FAILURE() << "getLinksTo did not return a tuple";
+            return result;
+        }
+        for (Py_ssize_t i = 0; i < PyTuple_Size(links.ptr()); ++i) {
+            result.insert(PyTuple_GetItem(links.ptr(), i));
+        }
+        return result;
+    };
+    EXPECT_EQ(search(localDocument, targetWrapper.ptr(), 0, 0), (std::set<PyObject*> {localWrapper.ptr()}));
+    EXPECT_EQ(search(localDocument, targetWrapper.ptr(), App::GetLinkRecursive, 0),
+              (std::set<PyObject*> {localWrapper.ptr(), outerWrapper.ptr()}));
+    EXPECT_EQ(search(localDocument, targetWrapper.ptr(), App::GetLinkRecursive, 1),
+              (std::set<PyObject*> {localWrapper.ptr()}));
+    EXPECT_TRUE(search(localDocument, targetWrapper.ptr(), App::GetLinkExternal, 0).empty());
+    EXPECT_EQ(search(foreignDocument, targetWrapper.ptr(), App::GetLinkExternal, 0),
+              (std::set<PyObject*> {remoteWrapper.ptr()}));
+    EXPECT_EQ(search(foreignDocument, targetWrapper.ptr(), App::GetLinkedObject, 0),
+              (std::set<PyObject*> {targetWrapper.ptr()}));
+    EXPECT_EQ(search(localDocument, Py_None, App::GetLinkArrayElement, 0),
+              (std::set<PyObject*> {localWrapper.ptr(), outerWrapper.ptr()}));
+}
+
 TEST_F(LinkTest, documentRootWrappersRetainObjectsDuringConversion)
 {
     auto probeOwner = std::make_unique<LinkSearchResultProbe>();
