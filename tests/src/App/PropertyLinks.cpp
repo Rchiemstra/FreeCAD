@@ -1946,6 +1946,53 @@ TEST_F(PropertyLinksReferenceRegistryTest, ReassigningOneExternalLinkPreservesTh
     EXPECT_TRUE(external->getInListProp().empty());
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, RetiringExternalTargetKeepsPartialLinkIdentity)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("partial_link_retirement");
+    ASSERT_NE(source.document, nullptr);
+    auto* removed = source.document->addObject<App::FeatureTest>("RemovedTarget");
+    auto* surviving = source.document->addObject<App::FeatureTest>("SurvivingTarget");
+    ASSERT_NE(removed, nullptr);
+    ASSERT_NE(surviving, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+
+    auto* partial = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "PartialLink"));
+    auto* other = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "OtherLink"));
+    ASSERT_NE(partial, nullptr);
+    ASSERT_NE(other, nullptr);
+    partial->setAllowPartial(true);
+    partial->setValue(removed, "Face1");
+    other->setValue(surviving, "Face2");
+
+    bool observedDetach = false;
+    fastsignals::scoped_connection observer = _ownerA->signalChanged.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property == partial && !partial->getValue()) {
+                observedDetach = true;
+                const auto* retiring = source.document->getObject("RemovedTarget");
+                ASSERT_NE(retiring, nullptr);
+                EXPECT_TRUE(retiring->getInList().empty());
+                EXPECT_TRUE(retiring->getInListProp().empty());
+            }
+        });
+    source.document->removeObject("RemovedTarget");
+    EXPECT_TRUE(observedDetach);
+
+    EXPECT_EQ(partial->getValue(), nullptr);
+    EXPECT_STREQ(partial->getObjectName(), "RemovedTarget");
+    EXPECT_STREQ(partial->getSubName(), "Face1");
+    EXPECT_EQ(other->getValue(), surviving);
+    EXPECT_STREQ(other->getSubName(), "Face2");
+    EXPECT_EQ(surviving->getInListProp(),
+              (std::vector<App::DepEdge> {{_ownerA, "OtherLink", surviving, ""}}));
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, FilenameSetterResolvesAndClearsLocalNames)
 {
     auto* target = _doc->addObject<App::FeatureTest>("LocalTarget");
