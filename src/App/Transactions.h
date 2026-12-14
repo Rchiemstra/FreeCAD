@@ -243,6 +243,7 @@ public:
 
 private:
     void applyImpl(Document& doc, bool forward, bool propagateErrors);
+    static void retireDetachedObject(const TransactionalObject* object, bool deferDuringCreation);
 
     void changeProperty(TransactionalObject* Obj,
                         std::function<void(TransactionObject* to)> changeFunc);

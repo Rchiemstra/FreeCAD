@@ -1353,6 +1353,31 @@ class SpreadsheetCases(unittest.TestCase):
             self.assertIn("Sheet History Cleared", sheet.getContents("B1"))
             self.assertEqual((sheet.A1, sheet.B1), (9, 5))
 
+    def testClearingSheetRemovalHistoryKeepsLiveFormulas(self):
+        source = self.doc.addObject("App::FeaturePython", "Source")
+        source.addProperty("App::PropertyFloat", "InputValue")
+        source.InputValue = 7
+        removed = self.doc.addObject("Spreadsheet::Sheet", "RemovedSheet")
+        live = self.doc.addObject("Spreadsheet::Sheet", "LiveSheet")
+        removed.set("A1", "=Source.InputValue")
+        live.set("A1", "=Source.InputValue + 1")
+        self.doc.recompute()
+        self.assertEqual((removed.A1, live.A1), (7, 8))
+
+        self.doc.UndoMode = 1
+        self.doc.openTransaction("Remove sheet")
+        self.doc.removeObject(removed.Name)
+        self.doc.commitTransaction()
+        self.assertIsNone(self.doc.getObject("RemovedSheet"))
+        self.assertGreater(self.doc.UndoCount, 0)
+        self.doc.clearUndos()
+        self.assertEqual((self.doc.UndoCount, self.doc.RedoCount), (0, 0))
+
+        source.renameProperty("InputValue", "RenamedInput")
+        self.doc.recompute()
+        self.assertIn("RenamedInput", live.getContents("A1"))
+        self.assertEqual(live.A1, 8)
+
     def testMatrix(self):
         """Test Matrix/Vector/Placement/Rotation operations"""
 

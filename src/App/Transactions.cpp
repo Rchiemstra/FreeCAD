@@ -80,37 +80,28 @@ Transaction::~Transaction()
             // of an object is not undone or when an addition is undone.
 
             if (!It.first->isAttachedToDocument()) {
-                bool retained = false;
-                if (It.first->isDerivedFrom<DocumentObject>()) {
-                    const DocumentObject* obj = static_cast<const DocumentObject*>(It.first);
-                    auto* mutableObj = const_cast<DocumentObject*>(obj);
-                    if (Document* document = mutableObj->getDocument();
-                        document
-                        && document->retainRetiredObjectDuringCreationNotification(mutableObj)) {
-                        // A creation notification still owns the reference its
-                        // observers were given. The document destroys it when
-                        // the outermost notification returns.
-                        retained = true;
-                    }
-                    else {
-                        // #0003323: Crash when clearing transaction list
-                        // It can happen that when clearing the transaction list several objects
-                        // are destroyed with dependencies which can lead to dangling pointers.
-                        // When setting the 'Destroy' flag of an object the destructors of link
-                        // properties don't ry to remove backlinks, i.e. they don't try to access
-                        // possible dangling pointers.
-                        // An alternative solution is to call breakDependency inside
-                        // Document::_removeObject. Make this change in v0.18.
-                        mutableObj->setStatus(ObjectStatus::Destroy, true);
-                    }
-                }
-                if (!retained) {
-                    delete It.first;
-                }
+                retireDetachedObject(It.first, /*deferDuringCreation=*/true);
             }
         }
         delete It.second;
     }
+}
+
+void Transaction::retireDetachedObject(const TransactionalObject* object, bool deferDuringCreation)
+{
+    if (object->isDerivedFrom<DocumentObject>()) {
+        auto* documentObject = const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object));
+        if (deferDuringCreation) {
+            auto* document = documentObject->getDocument();
+            // The outermost creation notification still owns its reference.
+            if (document && document->retainRetiredObjectDuringCreationNotification(documentObject)) {
+                return;
+            }
+        }
+        // #0003323: link destructors must skip backlinks through already retired peers.
+        documentObject->setStatus(ObjectStatus::Destroy, true);
+    }
+    delete object;
 }
 
 static std::atomic<int> _TransactionID;
@@ -271,13 +262,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                             continue;
                         }
                         nested->withdrawExpressionSnapshots();
-                        if (object->isDerivedFrom<DocumentObject>()) {
-                            // #0003323: suppress backlink teardown through
-                            // dangling peers.
-                            const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object))
-                                ->setStatus(ObjectStatus::Destroy, true);
-                        }
-                        delete object;
+                        retireDetachedObject(object, /*deferDuringCreation=*/false);
                     }
                 }
                 else {
