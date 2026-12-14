@@ -1025,7 +1025,7 @@ public:
     static void visitAttachedObject(
         const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor);
 
-    /** Post work for two exact attached incarnations to the first object's owner lane.
+    /** Post work for two exact attached incarnations once the first object's owner lane is idle.
      * Returns false if no lane dispatch is needed, allowing the caller's inline path.
      * Unavailable attachments are skipped; the callback holds both lifetime admissions.
      */

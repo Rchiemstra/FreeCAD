@@ -1870,12 +1870,23 @@ bool DocumentObject::postAttachedPairToOwner(
     if (!otherAttachment) {
         return true;
     }
-    (void)lane->postToOwner([ownerAttachment = *ownerAttachment,
-                             otherAttachment = *otherAttachment, callback] {
-        auto ownerRead = Document::readObjectAttachment(ownerAttachment);
-        auto otherRead = Document::readObjectAttachment(otherAttachment);
-        if (ownerRead && otherRead) {
-            callback(*ownerRead->object(), *otherRead->object());
+    (void)lane->postToOwnerWhenIdle([ownerAttachment = *ownerAttachment,
+                                    otherAttachment = *otherAttachment, callback] {
+        try {
+            auto ownerRead = Document::readObjectAttachment(ownerAttachment);
+            auto otherRead = Document::readObjectAttachment(otherAttachment);
+            if (ownerRead && otherRead) {
+                callback(*ownerRead->object(), *otherRead->object());
+            }
+        }
+        catch (const Base::Exception& e) {
+            e.reportException();
+        }
+        catch (const std::exception& e) {
+            Base::Console().error("Deferred object update failed: {}\n", e.what());
+        }
+        catch (...) {
+            Base::Console().error("Deferred object update failed with an unknown exception\n");
         }
     });
     return true;
