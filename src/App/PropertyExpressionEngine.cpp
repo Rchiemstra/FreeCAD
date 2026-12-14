@@ -31,6 +31,7 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
 #include <Base/Reader.h>
@@ -54,6 +55,12 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyExpressionContainer, App::PropertyXLinkC
 
 namespace
 {
+template<typename T>
+bool sameWeakOwner(const std::weak_ptr<T>& left, const std::weak_ptr<T>& right)
+{
+    return !left.owner_before(right) && !right.owner_before(left);
+}
+
 // This synchronizes registry metadata only. A snapshot does not lease an
 // object: callers still need the existing owner/admission lifetime guarantees
 // while inspecting a container or invoking a callback.
@@ -218,6 +225,19 @@ public:
         }
         const auto& current = found->second;
         if (!current.detachedTransactionSnapshot) {
+            if (current.attachedOwner.has_value() != entry.attachedOwner.has_value()) {
+                return {};
+            }
+            if (current.attachedOwner) {
+                const auto& expected = entry.attachedOwner->attachment;
+                const auto& actual = current.attachedOwner->attachment;
+                if (actual.ownerDocument != expected.ownerDocument
+                    || actual.incarnation != expected.incarnation
+                    || !sameWeakOwner(actual.target, expected.target)
+                    || !sameWeakOwner(actual.lifetimeGate, expected.lifetimeGate)) {
+                    return {};
+                }
+            }
             return {{}, current.container};
         }
         // A retired registration must not acquire a new shared read, even if
@@ -252,7 +272,17 @@ template<typename Callback>
 void visitExpressionContainers(const Callback& callback)
 {
     auto& registry = expressionContainers();
+    const std::weak_ptr<Internal::CollaborationServiceLifetimeGate> emptyGate;
     for (const auto& entry : registry.snapshot()) {
+        // Keep a registered owner's document alive through its callback.
+        // Attachment admission for the object itself is a separate lifetime.
+        const auto& ownerGate = entry.attachedOwner ? entry.attachedOwner->attachment.lifetimeGate
+                                                   : emptyGate;
+        const auto gate = ownerGate.lock();
+        const auto documentPin = gate ? propertyLinkPinLifetimeGate(gate) : nullptr;
+        if (!documentPin && !sameWeakOwner(ownerGate, emptyGate)) {
+            continue;
+        }
         const auto target = registry.readRewriteTarget(entry);
         if (target.container) {
             callback(*target.container);
