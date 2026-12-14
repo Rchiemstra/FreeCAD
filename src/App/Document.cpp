@@ -2331,7 +2331,27 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // Selection, view-provider teardown, or later deletion observers. Keep
     // ordinary signal delivery unchanged and marshal the entire resilient
     // delivery synchronously before releasing retirement ownership.
-    const auto emitDeletion = [&](auto& signal, auto&&... args) {
+    const auto emitDeletion = [&](const CollaborationDeferredNotification& notification,
+                                  auto& signal, auto&&... args) {
+        auto& object = *notification.object;
+        const auto* previousName = [&] {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            const auto* previous = object.pcNameInDocument;
+            if (!previous && !notification.text.empty()) {
+                object.pcNameInDocument = &notification.text;
+                object._recomputeBacklinkTarget->nameInDocument = &notification.text;
+            }
+            return previous;
+        }();
+        // Keep the retired object's name available through the synchronous
+        // signal, including when a receiver runs on the main thread.
+        BOOST_SCOPE_EXIT_ALL(&) {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            object.pcNameInDocument = previousName;
+            if (!previousName) {
+                object._recomputeBacklinkTarget->nameInDocument = nullptr;
+            }
+        };
         auto deliver = [&] {
             signal.underlying().emit_resilient(
                 [&](std::exception_ptr failure) {
@@ -2345,7 +2365,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
                         reportNotificationFailure("deletion observer", nullptr);
                     }
                 },
-                args...);
+                object, args...);
         };
         if (MainThreadSignalConfig::isMainThread()) {
             deliver();
@@ -2502,60 +2522,15 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
             case CollaborationDeferredNotificationKind::NewObject:
                 signalNewObject(*notification.object);
                 break;
-            case CollaborationDeferredNotificationKind::DeletedObject: {
-                const auto* previousName = notification.object->pcNameInDocument;
-                if (!previousName && !notification.text.empty()) {
-                    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-                    notification.object->pcNameInDocument = &notification.text;
-                    notification.object->_recomputeBacklinkTarget->nameInDocument = &notification.text;
-                }
-                try {
-                    emitDeletion(signalDeletedObject, *notification.object);
-                }
-                catch (...) {
-                    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-                    notification.object->pcNameInDocument = previousName;
-                    if (!previousName) {
-                        notification.object->_recomputeBacklinkTarget->nameInDocument = nullptr;
-                    }
-                    throw;
-                }
-                std::lock_guard lock(Internal::recomputeBacklinkMutex());
-                notification.object->pcNameInDocument = previousName;
-                if (!previousName) {
-                    notification.object->_recomputeBacklinkTarget->nameInDocument = nullptr;
-                }
+            case CollaborationDeferredNotificationKind::DeletedObject:
+                emitDeletion(notification, signalDeletedObject);
                 break;
-            }
             case CollaborationDeferredNotificationKind::TransactionAppendObject:
                 signalTransactionAppend(*notification.object, notification.transaction);
                 break;
-            case CollaborationDeferredNotificationKind::TransactionRemoveObject: {
-                const auto* previousName = notification.object->pcNameInDocument;
-                if (!previousName && !notification.text.empty()) {
-                    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-                    notification.object->pcNameInDocument = &notification.text;
-                    notification.object->_recomputeBacklinkTarget->nameInDocument = &notification.text;
-                }
-                try {
-                    emitDeletion(signalTransactionRemove, *notification.object,
-                                 notification.transaction);
-                }
-                catch (...) {
-                    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-                    notification.object->pcNameInDocument = previousName;
-                    if (!previousName) {
-                        notification.object->_recomputeBacklinkTarget->nameInDocument = nullptr;
-                    }
-                    throw;
-                }
-                std::lock_guard lock(Internal::recomputeBacklinkMutex());
-                notification.object->pcNameInDocument = previousName;
-                if (!previousName) {
-                    notification.object->_recomputeBacklinkTarget->nameInDocument = nullptr;
-                }
+            case CollaborationDeferredNotificationKind::TransactionRemoveObject:
+                emitDeletion(notification, signalTransactionRemove, notification.transaction);
                 break;
-            }
             case CollaborationDeferredNotificationKind::ActivatedObject:
                 signalActivatedObject(*notification.object);
                 break;
