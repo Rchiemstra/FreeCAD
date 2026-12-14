@@ -1833,6 +1833,20 @@ void DocumentObject::visitParents(int depth, const std::function<void(ParentPath
     }
 }
 
+std::shared_ptr<DocumentObject> DocumentObject::retainAttachedObject(const DocumentObject* object)
+{
+    const auto attachment = Internal::recomputeObjectAttachment(object);
+    if (!attachment) {
+        return {};
+    }
+    auto read = Document::readObjectAttachment(*attachment);
+    if (!read) {
+        return {};
+    }
+    auto* attached = read->object();
+    return {std::shared_ptr<Document::XLinkObjectRead>(std::move(read)), attached};
+}
+
 void DocumentObject::visitAttachedObject(
     const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor)
 {

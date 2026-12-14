@@ -1019,6 +1019,12 @@ public:
      */
     void visitParents(int depth, const std::function<void(ParentPaths&&)>& visitor) const;
 
+    /** Retain the current attachment of an object for a short operation.
+     * Use visitAttachedObject when reading model state under the commit lock.
+     */
+    [[nodiscard]] static std::shared_ptr<DocumentObject> retainAttachedObject(
+        const DocumentObject* object);
+
     /** Read an attached object while its attachment and model are admitted.
      * An unavailable object is skipped. Copy values needed after the callback.
      */
