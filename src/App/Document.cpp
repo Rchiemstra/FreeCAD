@@ -127,6 +127,22 @@ FC_LOG_LEVEL_INIT("App", true, true, true)
 using Base::Console;
 using Base::streq;
 using Base::Writer;
+void App::Internal::RetiredRedoBatch::retire() noexcept
+{
+    while (!transactions.empty()) {
+        std::unique_ptr<Transaction> transaction(transactions.front());
+        transactions.pop_front();
+        if (beforeDelete) {
+            beforeDelete(context, *transaction);
+        }
+    }
+}
+
+App::Internal::RetiredRedoBatch::~RetiredRedoBatch()
+{
+    retire();
+}
+
 using namespace App;
 using namespace boost;
 using namespace zipios;
@@ -2205,12 +2221,14 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // A failed operation keeps redo only after a complete rollback; document
     // metadata and sticky dirty state are outside the native transaction.
     // Successful edits retire the branch only after model commitment.
-    std::list<Transaction*> retiredRedos;
+    Internal::RetiredRedoBatch retiredRedos(this, [](void* owner, Transaction& transaction) noexcept {
+        static_cast<Document*>(owner)->discardTransactionFileState(transaction.getID());
+    });
     if (d->collaborationRedoHistoryParked) {
         if ((committed && d->collaborationHistoryChanged)
             || Internal::PreparedLabelReferenceUpdates::hasUnrestoredChanges(*this)) {
             Internal::PreparedLabelReferenceUpdates::clearRedos(*this, &retiredRedos);
-            retiredRedos.splice(retiredRedos.end(), d->collaborationParkedRedos);
+            retiredRedos.records().splice(retiredRedos.records().end(), d->collaborationParkedRedos);
             d->collaborationParkedRedoMap.clear();
         }
         else {
@@ -2220,16 +2238,6 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         }
         d->collaborationRedoHistoryParked = false;
     }
-    const auto deleteRetiredRedos = [this](std::list<Transaction*>* retired) noexcept {
-        for (auto* transaction : *retired) {
-            discardTransactionFileState(transaction->getID());
-            delete transaction;
-        }
-    };
-    // A deleter stored inline cannot allocate after durable commitment.
-    std::unique_ptr<std::list<Transaction*>, decltype(deleteRetiredRedos)> retiringRedoGuard(
-        &retiredRedos, deleteRetiredRedos);
-
     // The preallocated finalization slot also owns a non-history transaction
     // retired by recompute. Its removed objects must survive the entire replay:
     // deletion observers still hold Selection and view-provider pointers to them.
@@ -10584,7 +10592,7 @@ struct PreparedLabelReferenceUpdates::State
         decltype(DocumentP::historyGroups)::node_type previous;
     };
     std::vector<Membership> memberships;
-    std::list<Transaction*> retiredRedos;
+    RetiredRedoBatch retiredRedos;
     bool finished {false};
     void admitRedoHistory(Document& document);
 };
@@ -10612,7 +10620,7 @@ PreparedLabelReferenceUpdates::~PreparedLabelReferenceUpdates()
 {
     rollback();
     finish(false);
-    for (auto* transaction : state->retiredRedos) { delete transaction; }
+    state->retiredRedos.retire();
     activeLabelReferenceUpdates = nullptr;
 }
 
@@ -10695,14 +10703,14 @@ bool PreparedLabelReferenceUpdates::hasUnrestoredChanges(const Document& documen
 }
 
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
-                                               std::list<Transaction*>* deferred) noexcept
+                                               RetiredRedoBatch* deferred) noexcept
 {
     const auto* context = activeLabelReferenceUpdates;
     clearRedos(document, deferred, context ? context->state.get() : nullptr);
 }
 
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
-                                               std::list<Transaction*>* deferred,
+                                               RetiredRedoBatch* deferred,
                                                const State* admission) noexcept
 {
     const bool rootAdmitted = admission
@@ -10726,13 +10734,14 @@ void PreparedLabelReferenceUpdates::clearRedos(Document& document,
 
     // Withdraw the snapshots of the entire discarded redo group before
     // destroying any of its transactions.
-    std::list<Transaction*> retiringHere;
-    auto& retirements = deferred ? *deferred : retiringHere;
+    RetiredRedoBatch retiringHere;
+    auto& retirements = (deferred ? *deferred : retiringHere).records();
 
     const auto collect = [&](auto&& recurse, Document& doc) -> void {
         // Detach first: recursive group invalidation may come back to this member.
         // No allocations or public transaction callbacks after durable commitment.
-        std::list<Transaction*> retired;
+        RetiredRedoBatch retiredBatch;
+        auto& retired = retiredBatch.records();
         {
             std::lock_guard<std::mutex> historyLock(doc.d->transactionHistoryMutex);
             retired.splice(retired.end(), doc.mRedoTransactions);
@@ -10771,9 +10780,7 @@ void PreparedLabelReferenceUpdates::clearRedos(Document& document,
         retirements.splice(retirements.end(), retired);
     };
     collect(collect, document);
-    for (auto* transaction : retiringHere) {
-        delete transaction;
-    }
+    retiringHere.retire();
 }
 
 void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)

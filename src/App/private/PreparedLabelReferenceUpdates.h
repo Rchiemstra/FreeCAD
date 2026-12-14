@@ -16,6 +16,25 @@ class Transaction;
 namespace Internal
 {
 class LabelReferenceUpdatesTestAccess;
+
+// Owns detached redo records and transfers their list nodes without allocation.
+class RetiredRedoBatch final
+{
+public:
+    using BeforeDelete = void (*)(void*, Transaction&) noexcept;
+    RetiredRedoBatch(void* context = nullptr, BeforeDelete beforeDelete = nullptr) noexcept
+        : context(context), beforeDelete(beforeDelete) {}
+    RetiredRedoBatch(RetiredRedoBatch&&) noexcept = default;
+    RetiredRedoBatch(const RetiredRedoBatch&) = delete;
+    RetiredRedoBatch& operator=(const RetiredRedoBatch&) = delete;
+    ~RetiredRedoBatch();
+    void retire() noexcept;
+    std::list<Transaction*>& records() noexcept { return transactions; }
+private:
+    std::list<Transaction*> transactions;
+    void* context;
+    BeforeDelete beforeDelete;
+};
 // Native Label reference effects join the prepared operation's rollback and
 // publication boundary. Only the coordinator can establish this context.
 class AppExport PreparedLabelReferenceUpdates final
@@ -37,7 +56,7 @@ public:
     static bool presentationRefreshOnCallingThread() noexcept;
     static void invalidateRedos(Document& document);
     static void clearRedos(Document& document,
-                           std::list<Transaction*>* deferred = nullptr) noexcept;
+                           RetiredRedoBatch* deferred = nullptr) noexcept;
     static void failed(Document& source) noexcept;
     bool failed() const noexcept;
     class ReplayMode final
@@ -65,7 +84,7 @@ private:
     PreparedLabelReferenceUpdates(Document& source, bool retainUndoHistory);
     struct State;
     static void admitRedoInvalidation(Document& document, const Property* property);
-    static void clearRedos(Document& document, std::list<Transaction*>* deferred,
+    static void clearRedos(Document& document, RetiredRedoBatch* deferred,
                            const State* admission) noexcept;
     std::unique_ptr<State> state;
 };
