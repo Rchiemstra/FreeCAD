@@ -348,6 +348,7 @@ constexpr std::array reviewedDelegations {
         1
     },
     ReviewedDelegation {"PropertyLinks.cpp:PropertyXLink::setValue", "setValue(", 3},
+    ReviewedDelegation {"PropertyLinks.cpp:PropertyXLink::setValue", "setResolvedValue(", 1},
     ReviewedDelegation {"PropertyLinks.cpp:PropertyXLink::setPyObject", "setValue(", 1},
     ReviewedDelegation {"PropertyLinks.cpp:PropertyXLink::setAllowPartial", "setFlag(", 1},
     ReviewedDelegation {"PropertyLinks.cpp:PropertyXLinkSubList::setSyncSubObject", "_Flags.set", 1},
@@ -520,7 +521,7 @@ constexpr std::array expectedSourceMutators {
     ExpectedMutatorInventory {"PropertyFile.cpp", "setter", 5},
     ExpectedMutatorInventory {"PropertyGeo.cpp", "setter", 14},
     ExpectedMutatorInventory {"PropertyLinks.cpp", "collection", 12},
-    ExpectedMutatorInventory {"PropertyLinks.cpp", "setter", 47},
+    ExpectedMutatorInventory {"PropertyLinks.cpp", "setter", 48},
     ExpectedMutatorInventory {"PropertyPythonObject.cpp", "conversion", 1},
     ExpectedMutatorInventory {"PropertyPythonObject.cpp", "setter", 2},
     ExpectedMutatorInventory {"PropertyStandard.cpp", "collection", 2},
