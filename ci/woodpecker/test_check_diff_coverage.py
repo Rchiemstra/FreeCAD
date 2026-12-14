@@ -898,6 +898,19 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
 
+    def test_core_gui_suite_is_selected_only_for_core_gui_instrumentation(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "InitGui.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiLinkSelection']\n")
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"]),
+                             [("TestCoreGuiLinkSelection", True)])
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"]), [])
+            init.write_text("FreeCAD.__unit_test__ += []\n")
+            with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
+                gate.functional_suites(tree, ["lib/libFreeCADGui.so"])
+
     def test_functional_suites_cover_libraries_without_native_counters(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)

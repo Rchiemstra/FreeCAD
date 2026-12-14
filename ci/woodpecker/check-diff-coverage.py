@@ -1481,6 +1481,12 @@ def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, 
     so the public commands and the native test fixtures both contribute coverage.
     """
     suites: list[tuple[str, bool]] = []
+    if "lib/libFreeCADGui.so" in linked_outputs:
+        core_suite = "TestCoreGuiLinkSelection"
+        registered = registered_suites(tree / "Mod" / "Test" / "InitGui.py")
+        if core_suite not in registered:
+            raise RuntimeError(f"core GUI coverage suite is not registered: {core_suite}")
+        suites.append((core_suite, True))
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":
