@@ -297,6 +297,74 @@ TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
     EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
 }
 
+TEST_F(DocumentObjectTest, savedExpressionUsesResolveAfterReopeningDocuments)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    auto foreignName = application.getUniqueDocumentName("SavedExpressionForeign");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        if (application.getDocument(foreignName.c_str())) {
+            application.closeDocument(foreignName.c_str());
+        }
+    });
+    const auto sourcePath = directory.filePath(QStringLiteral("Saved Expression Document.FCStd")).toStdString();
+    const auto foreignPath = directory.filePath(QStringLiteral("consumer.FCStd")).toStdString();
+    auto* source = _doc->addObject<App::FeatureTest>("Source");
+    auto* local = _doc->addObject<App::FeatureTest>("LocalConsumer");
+    auto* remote = foreign->addObject<App::FeatureTest>("RemoteConsumer");
+    ASSERT_TRUE(source && local && remote);
+    ASSERT_TRUE(_doc->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(foreign->saveAs(foreignPath.c_str()));
+    source->Label.setValue("Saved Expression Source");
+    source->Distance.setValue(12.0);
+    local->setExpression(ObjectIdentifier::parse(local, "Distance"),
+        std::shared_ptr<Expression>(Expression::parse(local, "Source.Distance")));
+    remote->setExpression(ObjectIdentifier::parse(remote, "Distance"),
+        std::shared_ptr<Expression>(Expression::parse(
+            remote, "<<Saved Expression Document>>#<<Saved Expression Source>>.Distance")));
+    remote->setExpression(ObjectIdentifier::parse(remote, "Placement.Base.x"),
+        std::shared_ptr<Expression>(Expression::parse(
+            remote, "<<Saved Expression Document>>#<<Saved Expression Source>>.Distance")));
+    _doc->recompute();
+    foreign->recompute();
+    ASSERT_TRUE(_doc->save());
+    ASSERT_TRUE(foreign->save());
+
+    ASSERT_TRUE(application.closeDocument(foreignName.c_str()));
+    ASSERT_TRUE(application.closeDocument(_docName.c_str()));
+    _doc = application.openDocument(sourcePath.c_str());
+    ASSERT_NE(_doc, nullptr);
+    _docName = _doc->getName();
+    foreign = application.openDocument(foreignPath.c_str());
+    ASSERT_NE(foreign, nullptr);
+    foreignName = foreign->getName();
+    source = dynamic_cast<App::FeatureTest*>(_doc->getObject("Source"));
+    local = dynamic_cast<App::FeatureTest*>(_doc->getObject("LocalConsumer"));
+    remote = dynamic_cast<App::FeatureTest*>(foreign->getObject("RemoteConsumer"));
+    ASSERT_TRUE(source && local && remote);
+    EXPECT_STREQ(_doc->Label.getValue(), "Saved Expression Document");
+    EXPECT_STREQ(source->Label.getValue(), "Saved Expression Source");
+    EXPECT_DOUBLE_EQ(source->Distance.getValue(), 12.0);
+    EXPECT_DOUBLE_EQ(local->Distance.getValue(), 12.0);
+    EXPECT_DOUBLE_EQ(remote->Distance.getValue(), 12.0);
+
+    const auto localDistance = ObjectIdentifier::parse(local, "Distance");
+    const auto remoteDistance = ObjectIdentifier::parse(remote, "Distance");
+    const auto remoteSubpath = ObjectIdentifier::parse(remote, "Placement.Base.x");
+    const std::set<ObjectIdentifier> expected {localDistance, remoteDistance, remoteSubpath};
+    bool visited = false;
+    DocumentObject::visitPropertyUses(&source->Distance, [&](const auto* owner, const auto& uses) {
+        visited = true;
+        EXPECT_EQ(owner, source);
+        EXPECT_EQ(uses, expected);
+    });
+    EXPECT_TRUE(visited);
+    EXPECT_EQ(DocumentObject::getPropertyUses(&source->Distance), expected);
+}
+
 TEST_F(DocumentObjectTest, firstParentWrapperKeepsTheParentAdmitted)
 {
     auto* child = _doc->addObject<DocumentObject>("Child");
