@@ -1311,6 +1311,7 @@ class SpreadsheetCases(unittest.TestCase):
             self.doc.UndoMode = 1
             sheet.set("A1", "=<<Sheet History Before>>#Source.InputValue + 2")
             sheet.set("B1", "=<<Sheet History Before>>#Source.FixedValue + 1")
+            sheet.set("C1", "=<<Sheet History Before>>#Source.FixedValue + 2")
             sheet.setAlias("A1", "SavedResult")
             sheet.setStyle("A1", "bold")
             self.doc.recompute()
@@ -1326,8 +1327,12 @@ class SpreadsheetCases(unittest.TestCase):
             self.doc.removeObject(sheet.Name)
             self.doc.commitTransaction()
             self.assertIsNone(self.doc.getObject(sheet_name))
+            source.Label = "Sheet History Removed"
             self.doc.undo()
             self.assertEqual(self.doc.getObject(sheet_name), sheet)
+            self.doc.recompute()
+            self.assertIn("Sheet History Removed", sheet.getContents("C1"))
+            self.assertEqual(sheet.C1, 6)
             self.doc.redo()
             self.assertIsNone(self.doc.getObject(sheet_name))
             self.doc.undo()
