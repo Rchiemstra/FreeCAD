@@ -1811,7 +1811,11 @@ void PropertySheet::recomputeDependencies(CellAddress key)
 
 void PropertySheet::hasSetValue()
 {
-    if (updateCount == 0 || !owner || !owner->isAttachedToDocument() || owner->isRestoring()
+    // A detached copy keeps the original owner for expression bookkeeping,
+    // but it is never that owner's canonical cells property. Check the
+    // container before consulting the borrowed owner.
+    if (updateCount == 0 || !owner || getContainer() != owner
+        || !owner->isAttachedToDocument() || owner->isRestoring()
         || this != &owner->cells || testFlag(LinkDetached)) {
         PropertyExpressionContainer::hasSetValue();
         return;
