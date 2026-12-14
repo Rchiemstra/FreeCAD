@@ -3103,11 +3103,11 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
     }
     // redo
     Transaction* currentUndo = mUndoTransactions.back();
-    auto* pendingRedo = new Transaction(currentUndo->getID());
+    auto pendingRedo = std::make_unique<Transaction>(currentUndo->getID());
     pendingRedo->Name = currentUndo->Name;
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-        d->activeUndoTransaction = pendingRedo;
+        d->activeUndoTransaction = pendingRedo.release();
     }
 
     {
@@ -3116,7 +3116,7 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
         currentUndo->apply(*this, false);
 
         // save the redo and unlink the applied undo before deleting it
-        Transaction* retiredUndo = nullptr;
+        std::unique_ptr<Transaction> retiredUndo;
         {
             std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
             mRedoMap[d->activeUndoTransaction->getID()] = d->activeUndoTransaction;
@@ -3124,11 +3124,11 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
             d->activeUndoTransaction = nullptr;
             d->bookedTransaction = 0;
 
-            retiredUndo = mUndoTransactions.back();
-            mUndoMap.erase(retiredUndo->getID());
+            Transaction* appliedUndo = mUndoTransactions.back();
+            mUndoMap.erase(appliedUndo->getID());
             mUndoTransactions.pop_back();
+            retiredUndo.reset(appliedUndo);
         }
-        delete retiredUndo;
     }
 
     for (const auto& obj : d->objectArray) {
@@ -3195,11 +3195,11 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
 
     // undo
     Transaction* currentRedo = mRedoTransactions.back();
-    auto* pendingUndo = new Transaction(currentRedo->getID());
+    auto pendingUndo = std::make_unique<Transaction>(currentRedo->getID());
     pendingUndo->Name = currentRedo->Name;
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-        d->activeUndoTransaction = pendingUndo;
+        d->activeUndoTransaction = pendingUndo.release();
     }
 
     // do the redo
@@ -3207,7 +3207,7 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
         Base::FlagToggler<bool> flag(d->undoing);
         currentRedo->apply(*this, true);
 
-        Transaction* retiredRedo = nullptr;
+        std::unique_ptr<Transaction> retiredRedo;
         {
             std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
             mUndoMap[d->activeUndoTransaction->getID()] = d->activeUndoTransaction;
@@ -3215,11 +3215,11 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
             d->activeUndoTransaction = nullptr;
             d->bookedTransaction = 0;
 
-            retiredRedo = mRedoTransactions.back();
-            mRedoMap.erase(retiredRedo->getID());
+            Transaction* appliedRedo = mRedoTransactions.back();
+            mRedoMap.erase(appliedRedo->getID());
             mRedoTransactions.pop_back();
+            retiredRedo.reset(appliedRedo);
         }
-        delete retiredRedo;
     }
 
     for (const auto& obj : d->objectArray) {
