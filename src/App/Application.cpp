@@ -126,6 +126,7 @@
 #include "Services.h"
 #include "Document.h"
 #include "private/DocumentP.h"
+#include "private/LinkSearchReads.h"
 #include "private/RecomputeBacklinkTarget.h"
 #include "DocumentExecutionLane.h"
 #include "DocumentRevisionIndex.h"
@@ -1768,26 +1769,8 @@ void Application::visitLinksTo(
     const std::function<void(const std::set<DocumentObject*>&)>& visitor) const
 {
     std::set<DocumentObject*> links;
-    std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> admitted;
-    std::unordered_map<const DocumentObject*, Internal::RecomputeObjectAttachment> captured;
-    const auto admit = [&](const DocumentObject* candidate) {
-        if (admitted.contains(candidate)) {
-            return true;
-        }
-        const auto snapshot = captured.find(candidate);
-        const auto attachment = snapshot == captured.end()
-            ? Internal::recomputeObjectAttachment(candidate)
-            : std::optional {snapshot->second};
-        if (!attachment) {
-            return false;
-        }
-        auto read = Document::readObjectAttachment(*attachment);
-        if (!read) {
-            return false;
-        }
-        admitted.emplace(candidate, std::move(read));
-        return true;
-    };
+    Document::LinkSearchReads reads;
+    const auto admit = [&](const DocumentObject* candidate) { return reads.admit(candidate); };
 
     std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>> documents;
     if (object) {
@@ -1832,8 +1815,8 @@ void Application::visitLinksTo(
                     continue;
                 }
                 ordered.emplace_back(token->attachmentId, token->object);
-                captured.try_emplace(token->object, Internal::RecomputeObjectAttachment {
-                    token, token->lifetimeGate, document, token->attachmentId});
+                reads.capture(token->object,
+                              {token, token->lifetimeGate, document, token->attachmentId});
             }
         }
         // Attachment IDs are assigned in the order objects enter the document.
@@ -1850,9 +1833,7 @@ void Application::visitLinksTo(
     }
     // Search candidates outside the result do not need to be held through
     // callbacks that may run GUI or Python observers.
-    std::erase_if(admitted, [&](const auto& entry) {
-        return entry.first != object && !links.contains(entry.second->object());
-    });
+    reads.retainResults(object, links);
     visitor(links);
 }
 

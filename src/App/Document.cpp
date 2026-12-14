@@ -93,6 +93,7 @@
 #include "DocumentWouldBlock.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/DocumentP.h"
+#include "private/LinkSearchReads.h"
 #include "private/RecomputeBacklinkTarget.h"
 #include "Application.h"
 #include "AutoTransaction.h"
@@ -7869,6 +7870,40 @@ void Document::getLinksTo(std::set<DocumentObject*>& links,
     collectLinksTo(links, obj, options, maxCount, objs.empty() ? d->objectArray : objs, {});
 }
 
+void Document::LinkSearchReads::capture(
+    const DocumentObject* object, const Internal::RecomputeObjectAttachment& attachment)
+{
+    captured.try_emplace(object, attachment);
+}
+
+bool Document::LinkSearchReads::admit(const DocumentObject* object)
+{
+    if (admitted.contains(object)) {
+        return true;
+    }
+    const auto snapshot = captured.find(object);
+    const auto attachment = snapshot == captured.end()
+        ? Internal::recomputeObjectAttachment(object)
+        : std::optional {snapshot->second};
+    if (!attachment) {
+        return false;
+    }
+    auto read = Document::readObjectAttachment(*attachment);
+    if (!read) {
+        return false;
+    }
+    admitted.emplace(object, std::move(read));
+    return true;
+}
+
+void Document::LinkSearchReads::retainResults(
+    const DocumentObject* queried, const std::set<DocumentObject*>& results)
+{
+    std::erase_if(admitted, [&](const auto& entry) {
+        return entry.first != queried && !results.contains(entry.second->object());
+    });
+}
+
 void Document::visitLinksTo(
     const DocumentObject* object, int options, int maxCount,
     const std::function<void(const std::set<DocumentObject*>&)>& visitor) const
@@ -7879,26 +7914,8 @@ void Document::visitLinksTo(
     if (!pin) {
         throw Base::RuntimeError("Link search document is closing");
     }
-    std::unordered_map<const DocumentObject*, std::unique_ptr<XLinkObjectRead>> admitted;
-    std::unordered_map<const DocumentObject*, Internal::RecomputeObjectAttachment> captured;
-    const auto admit = [&](const DocumentObject* candidate) {
-        if (admitted.contains(candidate)) {
-            return true;
-        }
-        const auto snapshot = captured.find(candidate);
-        const auto attachment = snapshot == captured.end()
-            ? Internal::recomputeObjectAttachment(candidate)
-            : std::optional {snapshot->second};
-        if (!attachment) {
-            return false;
-        }
-        auto read = readObjectAttachment(*attachment);
-        if (!read) {
-            return false;
-        }
-        admitted.emplace(candidate, std::move(read));
-        return true;
-    };
+    LinkSearchReads reads;
+    const auto admit = [&](const DocumentObject* candidate) { return reads.admit(candidate); };
     if (object && !admit(object)) {
         visitor(links);
         return;
@@ -7915,8 +7932,7 @@ void Document::visitLinksTo(
                     continue;
                 }
                 candidates.push_back(candidate);
-                captured.emplace(candidate, Internal::RecomputeObjectAttachment {
-                    token, token->lifetimeGate, this, token->attachmentId});
+                reads.capture(candidate, {token, token->lifetimeGate, this, token->attachmentId});
             }
         }
         collectLinksTo(links, object, options, maxCount, candidates, admit);

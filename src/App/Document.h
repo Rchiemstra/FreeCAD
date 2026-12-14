@@ -2264,6 +2264,8 @@ private:
         std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
     };
 
+    class LinkSearchReads;
+
     class XLinkObjectClear
     {
     public:
