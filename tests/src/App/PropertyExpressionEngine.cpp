@@ -1287,3 +1287,26 @@ TEST_F(DerivedExternalExpressionTest, foreignThreadSourceReadIsRefused)
 }
 
 // clang-format on
+
+TEST_F(DerivedExternalExpressionTest, sourceTransactionDefersPreparationUntilCommit)
+{
+    _source->openTransaction("Edit source");
+    bool transactionOpen = true;
+    const Base::ScopeGuard closeTransaction([&] {
+        if (transactionOpen) {
+            _source->abortTransaction();
+        }
+    });
+    ASSERT_NE(_source->getBookedTransactionID(), 0);
+    expectPreparationRefusal();
+    _source->commitTransaction();
+    transactionOpen = false;
+    EXPECT_EQ(_source->getBookedTransactionID(), 0);
+
+    auto preparation = prepare();
+    ASSERT_TRUE(preparation.detachedTask);
+    auto operation = preparation.detachedTask(std::stop_token {});
+    const auto result = apply(*operation);
+    ASSERT_TRUE(result.committed()) << result.message;
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
+}
