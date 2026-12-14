@@ -45,6 +45,10 @@ struct RecomputeBacklinkTarget
         objectId = 0;
         attachmentId = 0;
     }
+    // Call while holding recomputeBacklinkMutex.
+    void removeBacklinkLocked(const DocumentObject* source);
+    void removePropertyBacklinkLocked(const DepEdge& edge);
+
     bool attached {false};
     bool xlinkRetiring {false};
     std::size_t xlinkReaders {0};

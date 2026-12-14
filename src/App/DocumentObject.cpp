@@ -1925,18 +1925,20 @@ void DocumentObject::unsetupObject()
     }
 }
 
+void Internal::RecomputeBacklinkTarget::removeBacklinkLocked(const DocumentObject* source)
+{
+    // Several properties on the same object can link to the same target.
+    const auto it = std::ranges::find(inList, source);
+    if (it != inList.end()) {
+        recomputeBacklinks.erase(recomputeBacklinks.begin() + (it - inList.begin()));
+        inList.erase(it);
+    }
+}
+
 void App::DocumentObject::_removeBackLink(DocumentObject* rmvObj)
 {
-    // do not use erase-remove idom, as this erases ALL entries that match. we only want to remove a
-    // single one.
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto& links = _recomputeBacklinkTarget->inList;
-    auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
-    auto it = std::ranges::find(links, rmvObj);
-    if (it != links.end()) {
-        backlinks.erase(backlinks.begin() + (it - links.begin()));
-        links.erase(it);
-    }
+    _recomputeBacklinkTarget->removeBacklinkLocked(rmvObj);
 }
 
 void App::DocumentObject::_addBackLink(DocumentObject* newObj)
@@ -1954,18 +1956,21 @@ void App::DocumentObject::_addBackLink(DocumentObject* newObj)
     backlinks.emplace_back(newObj ? newObj->_recomputeBacklinkTarget : nullptr);
 }
 
-// Fully mimics _removeBackLink()
+void Internal::RecomputeBacklinkTarget::removePropertyBacklinkLocked(const DepEdge& edge)
+{
+    const auto it = std::ranges::find(inListProp, edge);
+    if (it != inListProp.end()) {
+        recomputePropertyBacklinks.erase(
+            recomputePropertyBacklinks.begin() + (it - inListProp.begin()));
+        inListProp.erase(it);
+    }
+}
+
 void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
 {
     DepEdge key(obj, objProp, this, myProp ? myProp : "");
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto& links = _recomputeBacklinkTarget->inListProp;
-    auto& backlinks = _recomputeBacklinkTarget->recomputePropertyBacklinks;
-    auto it = std::ranges::find(links, key);
-    if (it != links.end()) {
-        backlinks.erase(backlinks.begin() + (it - links.begin()));
-        links.erase(it);
-    }
+    _recomputeBacklinkTarget->removePropertyBacklinkLocked(key);
 }
 
 // Fully mimics _addBackLink()

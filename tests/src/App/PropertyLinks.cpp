@@ -1910,6 +1910,42 @@ TEST_F(PropertyLinksReferenceRegistryTest, LocalXLinkReplacementAndHiddenEnumera
     EXPECT_EQ(links, std::vector<App::DocumentObject*> {second});
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, ReassigningOneExternalLinkPreservesTheOtherBacklink)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("shared_external_target");
+    auto* external = source.document->addObject<App::FeatureTest>("ExternalTarget");
+    ASSERT_NE(external, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+
+    auto* first = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "FirstExternal"));
+    auto* second = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "SecondExternal"));
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    first->setValue(external);
+    second->setValue(external);
+    EXPECT_EQ(std::ranges::count(external->getInList(), _ownerA), 2);
+
+    first->setValue(_ownerB);
+    EXPECT_EQ(first->getValue(), _ownerB);
+    EXPECT_EQ(second->getValue(), external);
+    EXPECT_TRUE(_ownerB->getInListEx(false).contains(_ownerA));
+    EXPECT_EQ(std::ranges::count(external->getInList(), _ownerA), 1);
+    EXPECT_EQ(external->getInListProp(),
+              (std::vector<App::DepEdge> {{_ownerA, "SecondExternal", external, ""}}));
+
+    second->setValue(std::string(), std::string("MissingTarget"), {});
+    EXPECT_EQ(second->getValue(), nullptr);
+    EXPECT_STREQ(second->getObjectName(), "MissingTarget");
+    EXPECT_TRUE(external->getInList().empty());
+    EXPECT_TRUE(external->getInListProp().empty());
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, FilenameSetterResolvesAndClearsLocalNames)
 {
     auto* target = _doc->addObject<App::FeatureTest>("LocalTarget");

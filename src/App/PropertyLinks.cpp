@@ -109,19 +109,36 @@ void publishXLinkAttachment(const PropertyLink& link, XLinkAttachments::node_typ
     }
 }
 
+std::shared_ptr<Internal::RecomputeBacklinkTarget> findXLinkAttachmentLocked(const PropertyLink& link)
+{
+    const auto entry = xlinkAttachments.find(&link);
+    if (entry == xlinkAttachments.end()) {
+        return {};
+    }
+    const auto target = entry->second.target.lock();
+    if (!target || !target->attached || target->attachmentId != entry->second.incarnation) {
+        return {};
+    }
+    return target;
+}
+
 DocumentObject* attachedXLinkTarget(const PropertyXLink& link)
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    const auto entry = xlinkAttachments.find(&link);
-    if (entry == xlinkAttachments.end()) {
-        return nullptr;
+    const auto target = findXLinkAttachmentLocked(link);
+    return target && !target->xlinkRetiring ? target->object : nullptr;
+}
+
+void removeXLinkBacklinks(const PropertyLink& link, const DepEdge& edge)
+{
+    // Withdrawal and backlink edits share the mutex. A retiring object can
+    // still have live edges to remove during breakDependency.
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto target = findXLinkAttachmentLocked(link);
+    if (target && target->object == edge.toObj) {
+        target->removeBacklinkLocked(edge.fromObj);
+        target->removePropertyBacklinkLocked(edge);
     }
-    const auto target = entry->second.target.lock();
-    if (!target || !target->attached || target->xlinkRetiring
-        || target->attachmentId != entry->second.incarnation) {
-        return nullptr;
-    }
-    return target->object;
 }
 }  // namespace
 
@@ -1217,21 +1234,21 @@ void PropertyLink::resetLink()
 
 void PropertyLink::resetLinkNoNotify()
 {
-    // in case this property gets dynamically removed
-    // maintain the back link in the DocumentObject class if it is from a document object
+    const bool isXLink = dynamic_cast<PropertyXLink*>(this) != nullptr;
     if (_pcScope != LinkScope::Hidden && _pcLink && getContainer()
         && getContainer()->isDerivedFrom<App::DocumentObject>()) {
-        App::DocumentObject* parent = static_cast<DocumentObject*>(getContainer());
-        // before accessing internals make sure the object is not about to be destroyed
-        // otherwise the backlink contains dangling pointers
+        auto* parent = static_cast<DocumentObject*>(getContainer());
         if (!parent->testStatus(ObjectStatus::Destroy)) {
-            if (_pcLink) {
+            if (isXLink) {
+                removeXLinkBacklinks(*this, DepEdge(parent, getName(), _pcLink, ""));
+            }
+            else {
                 _pcLink->_removeBackLink(parent);
                 _pcLink->_removeBackLinkProp(getName(), parent);
             }
         }
     }
-    if (dynamic_cast<PropertyXLink*>(this)) {
+    if (isXLink) {
         publishXLinkAttachment(*this, {});
     }
     _pcLink = nullptr;
@@ -4748,20 +4765,16 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
 
     setFlag(LinkDetached, false);
 
-    if (!owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-        if (_pcLink) {
-            _pcLink->_removeBackLink(owner);
-            _pcLink->_removeBackLinkProp(getName(), owner);
-        }
-        if (lValue) {
-            lValue->_addBackLink(owner);
-            lValue->_addBackLinkProp(getName(), owner);
-        }
-    }
-
     if (docInfo != info) {
         unlink();
         docInfo = info;
+    }
+    else {
+        resetLinkNoNotify();
+    }
+    if (lValue && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
+        lValue->_addBackLink(owner);
+        lValue->_addBackLinkProp(getName(), owner);
     }
     if (!docInfo) {
         filePath.clear();
@@ -4818,16 +4831,12 @@ void PropertyXLink::setValue(std::string&& filename,
         binding.registerLink(*this, targetAccess ? targetAccess->document() : nullptr);
     }
 
-    if (_pcLink && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-        _pcLink->_removeBackLink(owner);
-        _pcLink->_removeBackLinkProp(getName(), owner);
-    }
-
-    _pcLink = nullptr;
-    publishXLinkAttachment(*this, {});
     if (docInfo != binding.info) {
         unlink();
         docInfo = std::move(binding.info);
+    }
+    else {
+        resetLinkNoNotify();
     }
     if (!docInfo) {
         filePath.clear();
