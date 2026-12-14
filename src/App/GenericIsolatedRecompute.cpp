@@ -2348,23 +2348,6 @@ namespace
 // Built-in XLink getters capture attachment identity without inspecting the
 // target object. Filter their results before another property can consume the
 // accumulated coarse out list. Custom link types retain virtual dispatch.
-void appendLocalPlanLinks(
-    const PropertyLinkBase& property,
-    const std::unordered_set<const DocumentObject*>& liveMembers,
-    std::vector<DocumentObject*>& result)
-{
-    const auto firstNewLink = result.size();
-    property.getLinks(result);
-    const auto& type = typeid(property);
-    if (type == typeid(PropertyXLink) || type == typeid(PropertyXLinkSub)
-        || type == typeid(PropertyXLinkSubHidden) || type == typeid(PropertyXLinkSubList)
-        || type == typeid(PropertyXLinkList)) {
-        auto foreign = std::remove_if(result.begin() + firstNewLink, result.end(),
-                                      [&](const auto* target) { return !liveMembers.contains(target); });
-        result.erase(foreign, result.end());
-    }
-}
-
 /** The edges the recompute plan must order its nodes by.
  *
  * Mirrors the getOutListFineGrained() lambda in Document::buildDependencyList().
@@ -2376,55 +2359,41 @@ void appendLocalPlanLinks(
 std::vector<DocumentObject*> planDependencies(
     DocumentObject& object, const std::unordered_set<const DocumentObject*>& liveMembers)
 {
-    // Match DocumentObject's out-list aggregation, including extension
-    // properties and its separate ExpressionEngine contribution. Filter for
-    // local membership before inspecting input-property metadata.
     const bool fineGrained = GetApplication().isFineGrainedRecomputeEnabled();
     std::vector<Property*> properties;
     object.getPropertyList(properties);
-    std::vector<DocumentObject*> propertyLinks;
+    std::vector<DocumentObject*> links;
     std::vector<DocumentObject*> outList;
-    std::unordered_set<DocumentObject*> seen;
-    for (auto* property : properties) {
-        auto* link = freecad_cast<PropertyLinkBase*>(property);
-        if (!link || (fineGrained && link == &object.ExpressionEngine)) {
-            continue;
-        }
-        if (fineGrained) {
-            // getOutListProp() gives each property its own output vector.
-            std::vector<DocumentObject*> links;
-            appendLocalPlanLinks(*link, liveMembers, links);
-            for (auto* target : links) {
-                if (liveMembers.contains(target) && seen.insert(target).second) {
-                    outList.push_back(target);
-                }
+    const auto appendLocal = [&](const PropertyLinkBase& property) {
+        // Give each producer its own output. A later property can only see
+        // the objects from its own link enumeration, irrespective of type.
+        links.clear();
+        property.getLinks(links);
+        for (auto* target : links) {
+            if (liveMembers.contains(target)) {
+                outList.push_back(target);
             }
         }
-        else {
-            // getOutList() passes the accumulated vector to each override.
-            appendLocalPlanLinks(*link, liveMembers, propertyLinks);
+    };
+    for (auto* property : properties) {
+        auto* link = freecad_cast<PropertyLinkBase*>(property);
+        if (link && link != &object.ExpressionEngine) {
+            appendLocal(*link);
         }
     }
     if (!fineGrained) {
-        appendLocalPlanLinks(object.ExpressionEngine, liveMembers, propertyLinks);
-        std::erase_if(propertyLinks, [&](const auto* target) { return !liveMembers.contains(target); });
-        return propertyLinks;
+        appendLocal(object.ExpressionEngine);
+        return outList;
     }
+
+    // The feature request deduplicates all dependency names. Avoid repeated
+    // property lookups here for targets already admitted by an object link.
+    std::unordered_set<DocumentObject*> seen(outList.begin(), outList.end());
     std::vector<std::pair<std::string, DocumentObject*>> expressionLinks;
     object.ExpressionEngine.getLinksProp(expressionLinks);
     for (const auto& [toProp, toObj] : expressionLinks) {
-        // This plan orders local features. Check membership before reading
-        // a target's input-property metadata.
-        if (!liveMembers.contains(toObj)) {
-            continue;
-        }
-        if (toProp.empty()) {
-            if (seen.insert(toObj).second) {
-                outList.push_back(toObj);
-            }
-            continue;
-        }
-        if (!seen.contains(toObj) && !toObj->isInputProperty(toProp)) {
+        if (liveMembers.contains(toObj) && !seen.contains(toObj)
+            && (toProp.empty() || !toObj->isInputProperty(toProp))) {
             seen.insert(toObj);
             outList.push_back(toObj);
         }
