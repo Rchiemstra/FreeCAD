@@ -282,6 +282,32 @@ TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)
     expectPythonParent(*child, nullptr);
 }
 
+TEST_F(DocumentObjectTest, firstParentTracksContainingGroupRemovalUndoRedo)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(group, nullptr);
+    ASSERT_FALSE(group->addObject(child).empty());
+    expectPythonParent(*child, group);
+
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Remove containing group"), 0);
+    _doc->removeObject("Group");
+    _doc->commitTransaction();
+    EXPECT_EQ(_doc->getObject("Group"), nullptr);
+    expectPythonParent(*child, nullptr);
+
+    ASSERT_TRUE(_doc->undo());
+    auto* restored = _doc->getObject("Group");
+    ASSERT_NE(restored, nullptr);
+    expectPythonParent(*child, restored);
+
+    ASSERT_TRUE(_doc->redo());
+    EXPECT_EQ(_doc->getObject("Group"), nullptr);
+    expectPythonParent(*child, nullptr);
+}
+
 TEST_F(DocumentObjectTest, firstParentNameIncludesGroupsFromAnotherDocument)
 {
     QTemporaryDir directory;
