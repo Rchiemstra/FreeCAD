@@ -202,6 +202,16 @@ class AssemblyWorkbench(Workbench):
 
         translate = FreeCAD.Qt.translate
 
+        def hasRootAssembly(doc):
+            if doc is None:
+                return False
+            try:
+                roots = doc.RootObjects
+            except (ReferenceError, RuntimeError):
+                # The task panel refreshes while a document is closing or busy.
+                return None
+            return any(obj.isDerivedFrom("Assembly::AssemblyObject") for obj in roots)
+
         class AssemblyCreateWatcher:
             """Shows 'Create Assembly' when no assembly exists in the document."""
 
@@ -210,13 +220,7 @@ class AssemblyWorkbench(Workbench):
                 self.title = translate("Assembly", "Create")
 
             def shouldShow(self):
-                doc = FreeCAD.ActiveDocument
-
-                if hasattr(doc, "RootObjects"):
-                    for obj in doc.RootObjects:
-                        if obj.isDerivedFrom("Assembly::AssemblyObject"):
-                            return False
-                return True
+                return hasRootAssembly(FreeCAD.ActiveDocument) is False
 
         class AssemblyActivateWatcher:
             """Shows 'Activate Assembly' when an assembly exists but is not active."""
@@ -227,17 +231,11 @@ class AssemblyWorkbench(Workbench):
 
             def shouldShow(self):
                 doc = FreeCAD.ActiveDocument
-
-                has_assembly = False
-                if hasattr(doc, "RootObjects"):
-                    for obj in doc.RootObjects:
-                        if obj.isDerivedFrom("Assembly::AssemblyObject"):
-                            has_assembly = True
-                            break
+                if not hasRootAssembly(doc):
+                    return False
 
                 assembly = UtilsAssembly.activeAssembly()
-
-                return has_assembly and (assembly is None or assembly.Document != doc)
+                return assembly is None or assembly.Document != doc
 
         class AssemblyBaseWatcher:
             """Base class for watchers that require an active assembly."""
