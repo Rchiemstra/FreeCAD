@@ -18,6 +18,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Gui
@@ -46,6 +47,34 @@ class DocumentCollaborationServiceTestAccess;
 class GenericIsolatedRecomputeAccess;
 class PreparedLabelReferenceUpdates;
 
+// Readable independently of the model, including while its lifetime gate is sealed.
+struct DocumentFileNameState
+{
+    DocumentFileNameState(std::string name, std::string label)
+        : documentName(std::move(name))
+        , documentLabel(std::move(label))
+    {}
+
+    [[nodiscard]] std::string snapshot() const
+    {
+        std::lock_guard lock(mutex);
+        return useTransientDir ? transientDir : fileName;
+    }
+
+    [[nodiscard]] std::string labelSnapshot() const
+    {
+        std::lock_guard lock(mutex);
+        return documentLabel;
+    }
+
+    const std::string documentName;
+    mutable std::mutex mutex;
+    std::string documentLabel;
+    std::string fileName;
+    std::string transientDir;
+    bool useTransientDir {false};
+};
+
 struct CollaborationServiceLifetimeGate
 {
     std::mutex mutex;
@@ -55,6 +84,8 @@ struct CollaborationServiceLifetimeGate
     bool sealed {false};
     // Only dereference after acquiring an unsealed lifecycle admission.
     Document* document {nullptr};
+    // Set during construction, before the gate is activated for foreign readers.
+    std::shared_ptr<const DocumentFileNameState> fileNameState;
 };
 }  // namespace Internal
 

@@ -1095,6 +1095,21 @@ static_assert(!std::is_constructible_v<DocumentCollaborationService, Document&>)
 static_assert(!std::is_copy_constructible_v<DocumentCollaborationService>);
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(DocumentCollaborationServiceTest, lifetimeGateMetadataTracksDocumentLabel)
+{
+    const auto gate = Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        _document->collaborationService());
+    ASSERT_TRUE(gate);
+    const auto metadata = gate->fileNameState;
+    ASSERT_TRUE(metadata);
+    EXPECT_EQ(metadata->documentName, _documentName);
+    EXPECT_EQ(metadata->labelSnapshot(), "Service test");
+
+    _document->Label.setValue("Renamed service document");
+    EXPECT_EQ(metadata->documentName, _documentName);
+    EXPECT_EQ(metadata->labelSnapshot(), "Renamed service document");
+}
+
 TEST_F(DocumentCollaborationServiceTest, lifecyclePinFailureDoesNotStrandGateOrClose)
 {
     using Access = Internal::DocumentCollaborationServiceTestAccess;

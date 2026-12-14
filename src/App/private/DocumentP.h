@@ -79,6 +79,7 @@ namespace Internal
 {
 class SpreadsheetDerivedCacheOperation;
 struct CollaborationServiceLifetimeGate;
+struct DocumentFileNameState;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 // Deterministic failure injection for deferred external recompute tests.
 inline std::atomic<int> failNextDeferredExternalEnqueue {0};
@@ -295,6 +296,7 @@ struct DocumentP
     mutable std::mutex transactionHistoryMutex;
     std::thread::id collaborationOwnerThread {std::this_thread::get_id()};
     std::array<char, 1024> collaborationCommitPoisonDiagnostic {};
+    std::shared_ptr<Internal::DocumentFileNameState> fileNameState;
     std::bitset<32> StatusBits;
     unsigned int UndoMemSize {0};
     unsigned int UndoMaxStackSize {20};
