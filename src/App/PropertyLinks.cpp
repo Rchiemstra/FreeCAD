@@ -4057,12 +4057,15 @@ public:
         bool inserted;
         {
             std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-            auto ret = _DocInfoMap.try_emplace(path, std::make_shared<DocInfo>());
-            inserted = ret.second;
-            info = ret.first->second;
+            const auto position = _DocInfoMap.lower_bound(path);
+            inserted = position == _DocInfoMap.end() || position->first != path;
             if (inserted) {
-                info->myPos = ret.first;
+                info = std::make_shared<DocInfo>();
                 info->myPath = path.toUtf8().constData();
+                info->myPos = _DocInfoMap.emplace_hint(position, path, info);
+            }
+            else {
+                info = position->second;
             }
         }
         if (inserted) {
