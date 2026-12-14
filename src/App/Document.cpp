@@ -4303,6 +4303,10 @@ void Document::clearCompatibilityTransactionHistoryImpl()
         mUndoMap.clear();
         retiredUndos.splice(retiredUndos.end(), mUndoTransactions);
     }
+    // Withdraw the discarded batch before any detached owner is destroyed.
+    for (auto* transaction : retiredUndos) {
+        transaction->withdrawExpressionSnapshots();
+    }
     while (!retiredUndos.empty()) {
         discardTransactionFileState(retiredUndos.front()->getID());
         delete retiredUndos.front();
@@ -10679,6 +10683,11 @@ void PreparedLabelReferenceUpdates::clearRedos(Document& document,
         retired.splice(retired.end(), document.d->collaborationParkedRedos);
         document.mRedoMap.clear();
         document.d->collaborationParkedRedoMap.clear();
+    }
+    // Stop new expression rewrites from reaching the discarded history while
+    // clearing a peer's records or delivering deferred notifications.
+    for (auto* transaction : retired) {
+        transaction->withdrawExpressionSnapshots();
     }
     for (auto* transaction : retired) {
         const int id = transaction->getID();

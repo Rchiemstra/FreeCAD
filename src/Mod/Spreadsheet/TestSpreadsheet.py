@@ -1376,26 +1376,38 @@ class SpreadsheetCases(unittest.TestCase):
         source = self.doc.addObject("App::FeaturePython", "Source")
         source.addProperty("App::PropertyFloat", "InputValue")
         source.InputValue = 7
-        removed = self.doc.addObject("Spreadsheet::Sheet", "RemovedSheet")
+        removed_names = ("FirstRemovedSheet", "SecondRemovedSheet", "RestoredSheet")
+        for name in removed_names:
+            sheet = self.doc.addObject("Spreadsheet::Sheet", name)
+            sheet.set("A1", "=Source.InputValue")
         live = self.doc.addObject("Spreadsheet::Sheet", "LiveSheet")
-        removed.set("A1", "=Source.InputValue")
         live.set("A1", "=Source.InputValue + 1")
         self.doc.recompute()
-        self.assertEqual((removed.A1, live.A1), (7, 8))
+        self.assertEqual(live.A1, 8)
 
         self.doc.UndoMode = 1
-        self.doc.openTransaction("Remove sheet")
-        self.doc.removeObject(removed.Name)
-        self.doc.commitTransaction()
-        self.assertIsNone(self.doc.getObject("RemovedSheet"))
-        self.assertGreater(self.doc.UndoCount, 0)
+        for name in removed_names:
+            sheet = self.doc.getObject(name)
+            self.assertEqual(sheet.A1, 7)
+            self.doc.openTransaction("Edit and remove sheet")
+            sheet.set("A1", "=Source.InputValue + 2")
+            self.doc.removeObject(name)
+            self.doc.commitTransaction()
+            self.assertIsNone(self.doc.getObject(name))
+        self.assertGreaterEqual(self.doc.UndoCount, len(removed_names))
+        self.doc.undo()
+        restored = self.doc.getObject(removed_names[-1])
+        self.assertIsNotNone(restored)
+        self.assertGreater(self.doc.RedoCount, 0)
         self.doc.clearUndos()
         self.assertEqual((self.doc.UndoCount, self.doc.RedoCount), (0, 0))
 
         source.renameProperty("InputValue", "RenamedInput")
         self.doc.recompute()
         self.assertIn("RenamedInput", live.getContents("A1"))
+        self.assertIn("RenamedInput", restored.getContents("A1"))
         self.assertEqual(live.A1, 8)
+        self.assertEqual(restored.A1, 7)
 
     def testMatrix(self):
         """Test Matrix/Vector/Placement/Rotation operations"""

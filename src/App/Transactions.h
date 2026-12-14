@@ -49,7 +49,10 @@ class Property;
 class Transaction;
 class TransactionObject;
 class TransactionalObject;
-
+namespace Internal
+{
+class PreparedLabelReferenceUpdates;
+}
 
 /**
  * @brief A class that represents an atomic transaction of the document.
@@ -242,6 +245,10 @@ public:
     void mergeInto(Transaction& parent, bool retainCancelledObjects);
 
 private:
+    friend class Document;
+    friend class Internal::PreparedLabelReferenceUpdates;
+
+    void withdrawExpressionSnapshots();
     void applyImpl(Document& doc, bool forward, bool propagateErrors);
     void insertRemovalRecord(TransactionalObject& object, const TransactionalObject* before);
     static void retireDetachedObject(const TransactionalObject* object, bool deferDuringCreation);

@@ -56,17 +56,18 @@ Transaction::Transaction(int id)
     transID = id;
 }
 
-Transaction::~Transaction()
+void Transaction::withdrawExpressionSnapshots()
 {
-    auto& index = _Objects.get<0>();
-    // Expression copies may retain their original owner. Withdraw every owned
-    // copy before disposing any transaction object or detached owner, including
-    // owners belonging to other records. Keep destruction in its usual order:
-    // ordinary link copies can depend on that ordering.
-    for (const auto& entry : index) {
+    for (const auto& entry : _Objects.get<0>()) {
         entry.second->withdrawExpressionSnapshots();
     }
-    for (const auto& It : index) {
+}
+
+Transaction::~Transaction()
+{
+    // Expression copies may retain owners from other records in this transaction.
+    withdrawExpressionSnapshots();
+    for (const auto& It : _Objects.get<0>()) {
         if (It.second->status == TransactionObject::New) {
             // If an object has been removed from the document the transaction
             // status is 'New'. The 'pcNameInDocument' member serves as criterion
