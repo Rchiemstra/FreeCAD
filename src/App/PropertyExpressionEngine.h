@@ -86,6 +86,8 @@ protected:
     explicit PropertyExpressionContainer(RegistryPublication publication);
     // Copy factories publish once after the complete copy is initialized.
     void publishExpressionContainer();
+    void publishExpressionCopy(const PropertyExpressionContainer& source);
+    bool visitTransactionCopyOwner(const std::function<void(const DocumentObject&)>& visitor) const;
     // Withdrawal prevents new registry lookups; it does not lease in-flight readers.
     void withdrawExpressionContainer();
 
@@ -115,7 +117,7 @@ private:
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     friend class TransactionObject;
     // Called while a transaction snapshot is still a fully formed object.
-    static void markTransactionSnapshot(Property* property);
+    static void markTransactionSnapshot(const std::shared_ptr<Property>& property);
     static void withdrawTransactionSnapshot(Property* property);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);

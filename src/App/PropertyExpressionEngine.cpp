@@ -73,12 +73,21 @@ public:
         Token identity;
         std::optional<AttachedOwner> attachedOwner;
         bool detachedTransactionSnapshot = false;
+        std::optional<std::weak_ptr<Internal::RecomputeBacklinkTarget>> copyOwner;
+        std::weak_ptr<PropertyExpressionContainer> ownedSnapshot;
     };
 
-    void insert(PropertyExpressionContainer* container)
+    void insert(PropertyExpressionContainer* container,
+                const PropertyExpressionContainer* source = nullptr)
     {
         std::lock_guard lock(mutex);
-        entries.emplace(container, Entry {container, std::make_shared<const char>(0), {}});
+        Entry entry {container, std::make_shared<const char>(0), {}, false, {}, {}};
+        if (const auto found = entries.find(source); found != entries.end()) {
+            const auto& original = found->second;
+            entry.copyOwner = original.attachedOwner
+                ? std::optional {original.attachedOwner->attachment.target} : original.copyOwner;
+        }
+        entries.emplace(container, std::move(entry));
     }
 
     void erase(PropertyExpressionContainer* container)
@@ -96,12 +105,27 @@ public:
         }
     }
 
-    void markDetachedTransactionSnapshot(PropertyExpressionContainer* container)
+    void markDetachedTransactionSnapshot(const std::shared_ptr<PropertyExpressionContainer>& copy)
     {
         std::lock_guard lock(mutex);
-        if (const auto found = entries.find(container); found != entries.end()) {
+        if (const auto found = entries.find(copy.get()); found != entries.end()) {
             found->second.detachedTransactionSnapshot = true;
+            if (found->second.copyOwner) {
+                found->second.ownedSnapshot = copy;
+            }
         }
+    }
+
+    std::shared_ptr<Internal::RecomputeBacklinkTarget> transactionCopyOwner(
+        const PropertyExpressionContainer* copy)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(copy);
+        if (found == entries.end() || !found->second.detachedTransactionSnapshot
+            || !found->second.copyOwner) {
+            return {};
+        }
+        return found->second.copyOwner->lock();
     }
 
     // New registrations participate in the next traversal. Withdrawn entries
@@ -129,7 +153,7 @@ public:
 
 private:
     std::mutex mutex;
-    std::map<PropertyExpressionContainer*, Entry> entries;
+    std::map<const PropertyExpressionContainer*, Entry> entries;
 };
 
 ExpressionContainerRegistry& expressionContainers()
@@ -137,6 +161,25 @@ ExpressionContainerRegistry& expressionContainers()
     // Containers can be destroyed during process teardown.
     static auto* registry = new ExpressionContainerRegistry;
     return *registry;
+}
+
+template<typename Callback>
+void visitExpressionContainers(const Callback& callback)
+{
+    auto& registry = expressionContainers();
+    for (const auto& entry : registry.snapshot()) {
+        if (!registry.contains(entry)) {
+            continue;
+        }
+        if (entry.detachedTransactionSnapshot && entry.copyOwner) {
+            if (const auto held = entry.ownedSnapshot.lock()) {
+                callback(*held);
+            }
+        }
+        else {
+            callback(*entry.container);
+        }
+    }
 }
 }  // namespace
 
@@ -276,6 +319,39 @@ void PropertyExpressionContainer::publishExpressionContainer()
     expressionContainers().insert(this);
 }
 
+void PropertyExpressionContainer::publishExpressionCopy(const PropertyExpressionContainer& source)
+{
+    expressionContainers().insert(this, &source);
+}
+
+bool PropertyExpressionContainer::visitTransactionCopyOwner(
+    const std::function<void(const DocumentObject&)>& visitor) const
+{
+    const auto target = expressionContainers().transactionCopyOwner(this);
+    if (!target) {
+        return false;
+    }
+    std::optional<Internal::RecomputeObjectAttachment> attachment;
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        if (target->attached) {
+            attachment.emplace(target, target->lifetimeGate, target->ownerDocument,
+                               target->attachmentId);
+        }
+    }
+    auto read = attachment ? Document::readObjectAttachment(*attachment) : nullptr;
+    if (!read) {
+        return false;
+    }
+    auto* owner = read->object();
+    std::unique_lock lock(owner->getDocument()->collaborationCommitMutex(), std::try_to_lock);
+    if (!lock.owns_lock()) {
+        throw Base::RuntimeError("Cannot rewrite expression history while its document is editing");
+    }
+    visitor(*owner);
+    return true;
+}
+
 void PropertyExpressionContainer::withdrawExpressionContainer()
 {
     expressionContainers().erase(this);
@@ -290,11 +366,11 @@ PropertyExpressionContainer::~PropertyExpressionContainer()
     expressionContainers().erase(this);
 }
 
-void PropertyExpressionContainer::markTransactionSnapshot(Property* property)
+void PropertyExpressionContainer::markTransactionSnapshot(const std::shared_ptr<Property>& property)
 {
     // History retains detached values for Paste and label/path rewrites.
     // Rebuilding dependencies during undo concerns installed properties.
-    if (auto* container = dynamic_cast<PropertyExpressionContainer*>(property);
+    if (const auto container = std::dynamic_pointer_cast<PropertyExpressionContainer>(property);
         container && !container->getContainer()) {
         expressionContainers().markDetachedTransactionSnapshot(container);
     }
@@ -314,11 +390,7 @@ void PropertyExpressionContainer::slotRelabelDocument(const App::Document& doc)
     // because document relabel is not undoable/redoable.
 
     if (doc.getOldLabel() != doc.Label.getValue()) {
-        for (const auto& entry : expressionContainers().snapshot()) {
-            if (expressionContainers().contains(entry)) {
-                entry.container->onRelabeledDocument(doc);
-            }
-        }
+        visitExpressionContainers([&](auto& container) { container.onRelabeledDocument(doc); });
     }
 }
 
@@ -330,21 +402,13 @@ void PropertyExpressionContainer::slotRenameDynamicProperty(const App::Property&
     if (!dynamic_cast<const App::DocumentObject*>(prop.getContainer())) {
         return;
     }
-    for (const auto& entry : expressionContainers().snapshot()) {
-        if (expressionContainers().contains(entry)) {
-            entry.container->onRenameDynamicProperty(prop, oldName);
-        }
-    }
+    visitExpressionContainers([&](auto& container) { container.onRenameDynamicProperty(prop, oldName); });
 }
 
 void PropertyExpressionContainer::slotMoveDynamicProperty(const App::Property& prop,
                                                           const App::DocumentObject& targetObj)
 {
-    for (const auto& entry : expressionContainers().snapshot()) {
-        if (expressionContainers().contains(entry)) {
-            entry.container->onMoveDynamicProperty(prop, targetObj);
-        }
-    }
+    visitExpressionContainers([&](auto& container) { container.onMoveDynamicProperty(prop, targetObj); });
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////

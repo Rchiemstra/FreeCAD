@@ -363,7 +363,7 @@ protected:
             void operator()(Property* property) const;
         };
         void captureSnapshot(const Property& original);
-        std::unique_ptr<Property, SnapshotDeleter> snapshot;
+        std::shared_ptr<Property> snapshot;
         Base::Type propertyType;
         const Property* propertyOrig = nullptr;
         // for property renaming

@@ -326,7 +326,7 @@ PropertySheet::~PropertySheet()
 App::Property* PropertySheet::Copy() const
 {
     auto copy = std::unique_ptr<PropertySheet>(new PropertySheet(*this));
-    copy->publishExpressionContainer();
+    copy->publishExpressionCopy(*this);
     return copy.release();
 }
 
@@ -1747,10 +1747,45 @@ void PropertySheet::onMoveDynamicProperty(const App::Property& prop, const App::
     renameObjectIdentifiers(paths);
 }
 
+namespace
+{
+class RenameSheetHistoryVisitor final : public App::ExpressionVisitor
+{
+public:
+    RenameSheetHistoryVisitor(const std::map<ObjectIdentifier, ObjectIdentifier>& paths,
+                              const PropertySheet& liveCells)
+        : paths(paths)
+        , context(liveCells)
+    {}
+
+    void visit(Expression& expression) override
+    {
+        renameObjectIdentifier(expression, paths, context);
+    }
+
+private:
+    const std::map<ObjectIdentifier, ObjectIdentifier>& paths;
+    const ObjectIdentifier context;
+};
+}  // namespace
+
 void PropertySheet::renameObjectIdentifiers(
     const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths
 )
 {
+    if (!getContainer() && visitTransactionCopyOwner([&](const App::DocumentObject& object) {
+            const auto* sheet = freecad_cast<const Sheet*>(&object);
+            if (!sheet) {
+                throw Base::RuntimeError("Spreadsheet history owner is not a Sheet");
+            }
+            RenameSheetHistoryVisitor visitor(paths, sheet->cells);
+            for (const auto& [address, cell] : data) {
+                cell->visit(visitor);
+            }
+        })) {
+        // Paste rebuilds the destination cells' dependencies and dirty state.
+        return;
+    }
     RenameObjectIdentifierExpressionVisitor<PropertySheet> v {*this, paths, *this};
     for (auto& c : data) {
         c.second->visit(v);

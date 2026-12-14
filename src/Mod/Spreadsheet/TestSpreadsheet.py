@@ -1292,6 +1292,50 @@ class SpreadsheetCases(unittest.TestCase):
         # Close second document
         FreeCAD.closeDocument(doc2.Name)
 
+    def testRetainedHistoryFollowsDocumentAndPropertyRenames(self):
+        source = FreeCAD.newDocument()
+        self.addCleanup(FreeCAD.closeDocument, source.Name)
+        obj = source.addObject("App::FeaturePython", "Source")
+        obj.addProperty("App::PropertyFloat", "InputValue")
+        obj.addProperty("App::PropertyFloat", "FixedValue")
+        obj.InputValue = 7
+        obj.FixedValue = 4
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
+
+        with tempfile.TemporaryDirectory() as directory:
+            source.saveAs(os.path.join(directory, "source.FCStd"))
+            self.doc.saveAs(os.path.join(directory, "formulas.FCStd"))
+            source.Label = "Sheet History Before"
+            self.doc.UndoMode = 1
+            sheet.set("A1", "=<<Sheet History Before>>#Source.InputValue + 2")
+            sheet.set("B1", "=<<Sheet History Before>>#Source.FixedValue + 1")
+            sheet.setAlias("A1", "SavedResult")
+            sheet.setStyle("A1", "bold")
+            self.doc.recompute()
+            self.assertEqual((sheet.A1, sheet.B1), (9, 5))
+
+            self.doc.openTransaction("Replace formulas")
+            sheet.set("A1", "=40")
+            sheet.set("B1", "=50")
+            self.doc.recompute()
+            self.doc.commitTransaction()
+
+            source.Label = "Sheet History Middle"
+            obj.renameProperty("InputValue", "RenamedInput")
+            source.Label = "Sheet History After"
+
+            for _ in range(2):
+                self.doc.undo()
+                self.doc.recompute()
+                self.assertIn("RenamedInput", sheet.getContents("A1"))
+                self.assertIn("Sheet History After", sheet.getContents("B1"))
+                self.assertEqual((sheet.A1, sheet.B1), (9, 5))
+                self.assertEqual(sheet.getAlias("A1"), "SavedResult")
+                self.assertIn("bold", sheet.getStyle("A1"))
+                self.doc.redo()
+                self.doc.recompute()
+                self.assertEqual((sheet.A1, sheet.B1), (40, 50))
+
     def testMatrix(self):
         """Test Matrix/Vector/Placement/Rotation operations"""
 

@@ -618,9 +618,9 @@ void TransactionObject::PropData::SnapshotDeleter::operator()(Property* property
 
 void TransactionObject::PropData::captureSnapshot(const Property& original)
 {
-    snapshot.reset(original.Copy());
+    snapshot.reset(original.Copy(), SnapshotDeleter {});
     property = snapshot.get();
-    PropertyExpressionContainer::markTransactionSnapshot(property);
+    PropertyExpressionContainer::markTransactionSnapshot(snapshot);
     propertyType = original.getTypeId();
     property->setStatusValue(original.getStatus());
 }
