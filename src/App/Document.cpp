@@ -3935,17 +3935,18 @@ void Document::_abortTransaction()
             d->activeUndoTransaction->apply(*this, false);
 
             // destroy the undo
-            Transaction* abortedTransaction = nullptr;
+            std::unique_ptr<Transaction> abortedTransaction;
             int transactionId = 0;
             {
                 std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-                abortedTransaction = d->activeUndoTransaction;
-                transactionId = abortedTransaction->getID();
+                Transaction* detachedTransaction = d->activeUndoTransaction;
+                transactionId = detachedTransaction->getID();
                 mUndoMap.erase(transactionId);
                 d->activeUndoTransaction = nullptr;
+                abortedTransaction.reset(detachedTransaction);
             }
             discardTransactionFileState(transactionId);
-            delete abortedTransaction;
+            abortedTransaction.reset();
             if (transactionFileChanges) {
                 d->fileChangeTokens.model.transactional = transactionFileChanges->before.model;
                 d->fileChangeTokens.appearance.transactional =
