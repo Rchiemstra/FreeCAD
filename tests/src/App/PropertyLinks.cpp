@@ -2303,3 +2303,26 @@ TEST_F(PropertyLinksReferenceRegistryTest, ClosingOneOwnerPreservesOtherLinksThr
         {firstTarget, "Face1"}, {secondTarget, "Face2"}};
     EXPECT_TRUE(std::ranges::is_permutation(pairs, expectedPairs));
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, SavingNewSourceResolvesPendingExternalLink)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("xlink_pending_save_source");
+    auto* target = source.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "PendingSource"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_STREQ(link->getObjectName(), "Target");
+
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_EQ(link->getDocument(), source.document);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
+}
