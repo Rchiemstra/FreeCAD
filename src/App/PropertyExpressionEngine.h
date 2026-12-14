@@ -81,6 +81,12 @@ public:
     virtual void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) = 0;
 
 protected:
+    enum class RegistryPublication { Immediate, Deferred };
+
+    explicit PropertyExpressionContainer(RegistryPublication publication);
+    // Copy factories publish once after the complete copy is initialized.
+    void publishExpressionContainer();
+
     /**
      * @brief Handle document relabeling.
      *
@@ -332,6 +338,9 @@ protected:
     void hasSetValue() override;
 
 private:
+    explicit PropertyExpressionEngine(RegistryPublication publication);
+    static std::unique_ptr<PropertyExpressionEngine> createUnpublishedCopy();
+
     using Edge = std::pair<int, int>;
 // Note: use std::map instead of unordered_map to keep the binding order stable
 #if defined(FC_OS_MACOSX) || defined(FC_OS_BSD) || defined(_LIBCPP_VERSION)

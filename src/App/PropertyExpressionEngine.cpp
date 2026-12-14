@@ -177,6 +177,10 @@ std::optional<AttachedExpressionRead> AttachedExpressionRead::admit(
 }  // namespace App::Internal
 
 PropertyExpressionContainer::PropertyExpressionContainer()
+    : PropertyExpressionContainer(RegistryPublication::Immediate)
+{}
+
+PropertyExpressionContainer::PropertyExpressionContainer(RegistryPublication publication)
 {
     static const bool hooksRegistered = [] {
         // Roll back earlier connections if a later connection fails.
@@ -252,6 +256,13 @@ PropertyExpressionContainer::PropertyExpressionContainer()
         return true;
     }();
     (void)hooksRegistered;
+    if (publication == RegistryPublication::Immediate) {
+        publishExpressionContainer();
+    }
+}
+
+void PropertyExpressionContainer::publishExpressionContainer()
+{
     expressionContainers().insert(this);
 }
 
@@ -533,7 +544,12 @@ void PropertyExpressionContainer::publishAttachedOwner(
 }
 
 PropertyExpressionEngine::PropertyExpressionEngine()
-    : validator(0)
+    : PropertyExpressionEngine(RegistryPublication::Immediate)
+{}
+
+PropertyExpressionEngine::PropertyExpressionEngine(RegistryPublication publication)
+    : PropertyExpressionContainer(publication)
+    , validator(0)
 {
     static const auto undoConnection = GetApplication().signalUndoDocument.connect(
         [](const Document& source) {
@@ -604,9 +620,15 @@ unsigned int PropertyExpressionEngine::getMemSize() const
     return 0;
 }
 
+std::unique_ptr<PropertyExpressionEngine> PropertyExpressionEngine::createUnpublishedCopy()
+{
+    return std::unique_ptr<PropertyExpressionEngine>(
+        new PropertyExpressionEngine(RegistryPublication::Deferred));
+}
+
 Property* PropertyExpressionEngine::Copy() const
 {
-    auto engine = std::make_unique<PropertyExpressionEngine>();
+    auto engine = createUnpublishedCopy();
 
     for (const auto& it : expressions) {
         ExpressionInfo info;
@@ -619,6 +641,7 @@ Property* PropertyExpressionEngine::Copy() const
     engine->validator = validator;
     Private::copyExternalSources(*this, *engine);
 
+    engine->publishExpressionContainer();
     return engine.release();
 }
 
@@ -1488,7 +1511,7 @@ Property* PropertyExpressionEngine::CopyOnImportExternal(
             continue;
         }
         if (!engine) {
-            engine = std::make_unique<PropertyExpressionEngine>();
+            engine = createUnpublishedCopy();
             for (auto it2 = expressions.begin(); it2 != it; ++it2) {
                 engine->expressions[it2->first] =
                     ExpressionInfo(std::shared_ptr<Expression>(it2->second.expression->copy()));
@@ -1503,6 +1526,7 @@ Property* PropertyExpressionEngine::CopyOnImportExternal(
         return nullptr;
     }
     engine->validator = validator;
+    engine->publishExpressionContainer();
     return engine.release();
 }
 
@@ -1523,7 +1547,7 @@ Property* PropertyExpressionEngine::CopyOnLabelChange(App::DocumentObject* obj,
             continue;
         }
         if (!engine) {
-            engine = std::make_unique<PropertyExpressionEngine>();
+            engine = createUnpublishedCopy();
             for (auto it2 = expressions.begin(); it2 != it; ++it2) {
                 ExpressionInfo info;
                 if (it2->second.expression) {
@@ -1541,6 +1565,7 @@ Property* PropertyExpressionEngine::CopyOnLabelChange(App::DocumentObject* obj,
         return nullptr;
     }
     engine->validator = validator;
+    engine->publishExpressionContainer();
     return engine.release();
 }
 
@@ -1561,7 +1586,7 @@ Property* PropertyExpressionEngine::CopyOnLinkReplace(const App::DocumentObject*
             continue;
         }
         if (!engine) {
-            engine = std::make_unique<PropertyExpressionEngine>();
+            engine = createUnpublishedCopy();
             for (auto it2 = expressions.begin(); it2 != it; ++it2) {
                 ExpressionInfo info;
                 if (it2->second.expression) {
@@ -1579,6 +1604,7 @@ Property* PropertyExpressionEngine::CopyOnLinkReplace(const App::DocumentObject*
         return nullptr;
     }
     engine->validator = validator;
+    engine->publishExpressionContainer();
     return engine.release();
 }
 
