@@ -362,6 +362,7 @@ protected:
         {
             void operator()(Property* property) const;
         };
+        void captureSnapshot(const Property& original);
         std::unique_ptr<Property, SnapshotDeleter> snapshot;
         Base::Type propertyType;
         const Property* propertyOrig = nullptr;

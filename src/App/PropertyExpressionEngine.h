@@ -115,6 +115,7 @@ private:
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     friend class TransactionObject;
     // Called while a transaction snapshot is still a fully formed object.
+    static void markTransactionSnapshot(Property* property);
     static void withdrawTransactionSnapshot(Property* property);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);

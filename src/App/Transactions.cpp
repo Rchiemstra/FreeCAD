@@ -616,6 +616,15 @@ void TransactionObject::PropData::SnapshotDeleter::operator()(Property* property
     delete property;
 }
 
+void TransactionObject::PropData::captureSnapshot(const Property& original)
+{
+    snapshot.reset(original.Copy());
+    property = snapshot.get();
+    PropertyExpressionContainer::markTransactionSnapshot(property);
+    propertyType = original.getTypeId();
+    property->setStatusValue(original.getStatus());
+}
+
 void TransactionObject::applyDel(Document& /*Doc*/, TransactionalObject* /*pcObj*/)
 {}
 
@@ -885,10 +894,7 @@ void TransactionObject::setProperty(const Property* pcProp)
         static_cast<DynamicProperty::PropData&>(data) =
             pcProp->getContainer()->getDynamicPropertyData(pcProp);
         data.propertyOrig = pcProp;
-        data.snapshot.reset(pcProp->Copy());
-        data.property = data.snapshot.get();
-        data.propertyType = pcProp->getTypeId();
-        data.property->setStatusValue(pcProp->getStatus());
+        data.captureSnapshot(*pcProp);
     }
 }
 
@@ -922,10 +928,7 @@ void TransactionObject::arrangeMoveProperty(const Property* pcProp,
     }
 
     // the source information
-    data.snapshot.reset(pcProp->Copy());
-    data.property = data.snapshot.get();
-    data.propertyType = pcProp->getTypeId();
-    data.property->setStatusValue(pcProp->getStatus());
+    data.captureSnapshot(*pcProp);
     data.source = pcProp->getContainer();
 
     // the target information
@@ -960,10 +963,7 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         data.property = nullptr;
     }
     else {
-        data.snapshot.reset(pcProp->Copy());
-        data.property = data.snapshot.get();
-        data.propertyType = pcProp->getTypeId();
-        data.property->setStatusValue(pcProp->getStatus());
+        data.captureSnapshot(*pcProp);
     }
 }
 
