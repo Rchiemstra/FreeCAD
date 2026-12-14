@@ -376,6 +376,18 @@ class DocumentBasicCases(unittest.TestCase):
             self.assertTrue(False)
         del L2
 
+    def testSubObjectListReturnsNestedPath(self):
+        root = self.Doc.addObject("App::Part", "RootPart")
+        nested = self.Doc.addObject("App::Part", "NestedPart")
+        child = self.Doc.addObject("App::FeaturePython", "ChildFeature")
+        root.addObject(nested)
+        nested.addObject(child)
+        self.Doc.recompute()
+
+        self.assertEqual(root.getSubObjectList(""), [root])
+        path = f"{nested.Name}.{child.Name}."
+        self.assertEqual(root.getSubObjectList(path), [root, nested, child])
+
     def testSubObject(self):
         obj = self.Doc.addObject("App::Origin", "Origin")
         self.Doc.recompute()

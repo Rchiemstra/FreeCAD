@@ -737,8 +737,24 @@ PyObject* DocumentObjectPy::getSubObjectList(PyObject* args)
     Py::List res;
     PY_TRY
     {
-        for (auto o : getDocumentObjectPtr()->getSubObjectList(subname)) {
-            res.append(Py::asObject(o->getPyObject()));
+        auto* root = getDocumentObjectPtr();
+        const auto rootRead = App::DocumentObject::retainAttachedObject(root);
+        const auto objects = root->getSubObjectList(subname);
+
+        // The root comes from this Python wrapper. Further path entries must
+        // be attached, and must stay admitted through wrapper conversion.
+        std::vector<std::shared_ptr<App::DocumentObject>> reads;
+        reads.reserve(objects.size() - 1);
+        for (size_t i = 1; i < objects.size(); ++i) {
+            auto read = App::DocumentObject::retainAttachedObject(objects[i]);
+            if (!read) {
+                throw Base::RuntimeError("An object in the subobject path is no longer available");
+            }
+            reads.push_back(std::move(read));
+        }
+        res.append(Py::asObject(root->getPyObject()));
+        for (const auto& read : reads) {
+            res.append(Py::asObject(read->getPyObject()));
         }
         return Py::new_reference_to(res);
     }
