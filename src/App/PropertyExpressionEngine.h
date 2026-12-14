@@ -87,6 +87,7 @@ protected:
     // Copy factories publish once after the complete copy is initialized.
     void publishExpressionContainer();
     void publishExpressionCopy(const PropertyExpressionContainer& source);
+    // History retirement also handles the rewrite because the copy is no longer replayable.
     bool visitTransactionCopyOwner(const std::function<void(const DocumentObject&)>& visitor) const;
     // Withdrawal prevents new registry lookups; it does not lease in-flight readers.
     void withdrawExpressionContainer();

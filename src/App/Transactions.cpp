@@ -270,6 +270,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                             ++entry;
                             continue;
                         }
+                        nested->withdrawExpressionSnapshots();
                         if (object->isDerivedFrom<DocumentObject>()) {
                             // #0003323: suppress backlink teardown through
                             // dangling peers.
@@ -597,7 +598,10 @@ TYPESYSTEM_SOURCE_ABSTRACT(App::TransactionObject, Base::Persistence)
 
 TransactionObject::TransactionObject() = default;
 
-TransactionObject::~TransactionObject() = default;
+TransactionObject::~TransactionObject()
+{
+    withdrawExpressionSnapshots();
+}
 
 void TransactionObject::withdrawExpressionSnapshots()
 {
@@ -618,11 +622,23 @@ void TransactionObject::PropData::SnapshotDeleter::operator()(Property* property
 
 void TransactionObject::PropData::captureSnapshot(const Property& original)
 {
-    snapshot.reset(original.Copy(), SnapshotDeleter {});
+    std::shared_ptr<Property> copy(original.Copy(), SnapshotDeleter {});
+    retireSnapshot();
+    snapshot = std::move(copy);
     property = snapshot.get();
     PropertyExpressionContainer::markTransactionSnapshot(snapshot);
     propertyType = original.getTypeId();
     property->setStatusValue(original.getStatus());
+}
+
+void TransactionObject::PropData::retireSnapshot()
+{
+    if (snapshot) {
+        // A registry traversal can still hold a shared reference after the
+        // transaction stops owning the copy. Withdraw it at that boundary.
+        PropertyExpressionContainer::withdrawTransactionSnapshot(snapshot.get());
+        snapshot.reset();
+    }
 }
 
 void TransactionObject::applyDel(Document& /*Doc*/, TransactionalObject* /*pcObj*/)
@@ -953,7 +969,7 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         return;
     }
     if (data.property) {
-        data.snapshot.reset();
+        data.retireSnapshot();
         data.property = nullptr;
     }
     data.propertyOrig = pcProp;

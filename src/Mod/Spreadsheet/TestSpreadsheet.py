@@ -1336,6 +1336,16 @@ class SpreadsheetCases(unittest.TestCase):
                 self.doc.recompute()
                 self.assertEqual((sheet.A1, sheet.B1), (40, 50))
 
+            self.doc.undo()
+            self.doc.clearUndos()
+            self.assertEqual((self.doc.UndoCount, self.doc.RedoCount), (0, 0))
+            source.Label = "Sheet History Cleared"
+            obj.renameProperty("RenamedInput", "FinalInput")
+            self.doc.recompute()
+            self.assertIn("FinalInput", sheet.getContents("A1"))
+            self.assertIn("Sheet History Cleared", sheet.getContents("B1"))
+            self.assertEqual((sheet.A1, sheet.B1), (9, 5))
+
     def testMatrix(self):
         """Test Matrix/Vector/Placement/Rotation operations"""
 

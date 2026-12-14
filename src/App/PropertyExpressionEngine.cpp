@@ -77,6 +77,12 @@ public:
         std::weak_ptr<PropertyExpressionContainer> ownedSnapshot;
     };
 
+    struct TransactionCopyOwner
+    {
+        std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
+        bool withdrawn = false;
+    };
+
     void insert(PropertyExpressionContainer* container,
                 const PropertyExpressionContainer* source = nullptr)
     {
@@ -116,16 +122,18 @@ public:
         }
     }
 
-    std::shared_ptr<Internal::RecomputeBacklinkTarget> transactionCopyOwner(
+    TransactionCopyOwner transactionCopyOwner(
         const PropertyExpressionContainer* copy)
     {
         std::lock_guard lock(mutex);
         const auto found = entries.find(copy);
-        if (found == entries.end() || !found->second.detachedTransactionSnapshot
-            || !found->second.copyOwner) {
+        if (found == entries.end()) {
+            return {{}, true};
+        }
+        if (!found->second.detachedTransactionSnapshot || !found->second.copyOwner) {
             return {};
         }
-        return found->second.copyOwner->lock();
+        return {found->second.copyOwner->lock()};
     }
 
     // New registrations participate in the next traversal. Withdrawn entries
@@ -327,7 +335,12 @@ void PropertyExpressionContainer::publishExpressionCopy(const PropertyExpression
 bool PropertyExpressionContainer::visitTransactionCopyOwner(
     const std::function<void(const DocumentObject&)>& visitor) const
 {
-    const auto target = expressionContainers().transactionCopyOwner(this);
+    const auto [target, withdrawn] = expressionContainers().transactionCopyOwner(this);
+    if (withdrawn) {
+        // A rewrite traversal may still own the snapshot after history retires it.
+        // No subsequent replay can see this copy.
+        return true;
+    }
     if (!target) {
         return false;
     }
