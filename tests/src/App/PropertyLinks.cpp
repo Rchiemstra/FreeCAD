@@ -1862,7 +1862,19 @@ TEST_F(PropertyLinksReferenceRegistryTest, LocalXLinkReplacementAndHiddenEnumera
         _ownerA->addDynamicProperty("App::PropertyXLink", "LocalLink"));
     ASSERT_NE(link, nullptr);
 
-    link->setValue(first, "Face1");
+    bool retainedDuringNotification = false;
+    {
+        fastsignals::scoped_connection observer = _ownerA->signalBeforeChange.connect(
+            [&](const App::DocumentObject&, const App::Property& property) {
+                if (&property == link) {
+                    retainedDuringNotification =
+                        _doc->collaborationService().closeAdmissionActive();
+                }
+            });
+        link->setValue(first, "Face1");
+    }
+    EXPECT_TRUE(retainedDuringNotification);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
     link->setValue(first, "Face1");
     EXPECT_EQ(link->getValue(), first);
     EXPECT_STREQ(link->getSubName(), "Face1");
@@ -2114,7 +2126,10 @@ TEST_F(PropertyLinksReferenceRegistryTest, ResolveOpenExternalDocumentByFilename
     ASSERT_NE(target, nullptr);
     const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
     ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
-    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    ASSERT_TRUE(QDir(directory.path()).mkdir(QStringLiteral("nested")));
+    const std::string sourceAlias = "nested/../source.FCStd";
+    const auto ownerPath = directory.filePath(QStringLiteral("owner.FCStd")).toStdString();
+    ASSERT_TRUE(_doc->saveAs(ownerPath.c_str()));
     auto* link = dynamic_cast<App::PropertyXLink*>(
         _ownerA->addDynamicProperty("App::PropertyXLink", "ExternalByFilename"));
     ASSERT_NE(link, nullptr);
@@ -2128,17 +2143,18 @@ TEST_F(PropertyLinksReferenceRegistryTest, ResolveOpenExternalDocumentByFilename
                         foreign.document->collaborationService().closeAdmissionActive();
                 }
             });
-        link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"});
+        link->setValue(std::string(sourceAlias), std::string("Target"), {"Face1"});
     }
     EXPECT_TRUE(retainedDuringNotification);
     EXPECT_FALSE(foreign.document->collaborationService().closeAdmissionActive());
     EXPECT_EQ(link->getValue(), target);
+    EXPECT_EQ(link->getDocument(), foreign.document);
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
     link->setValue(std::string(sourcePath), std::string("Target"), {"Face2"});
     EXPECT_EQ(link->getValue(), target);
     EXPECT_STREQ(link->getSubName(), "Face2");
-    link->setValue(std::string(sourcePath), std::string("Target"), {"Face2"});
+    link->setValue(std::string(sourceAlias), std::string("Target"), {"Face2"});
     EXPECT_EQ(link->getValue(), target);
     EXPECT_STREQ(link->getSubName(), "Face2");
 }

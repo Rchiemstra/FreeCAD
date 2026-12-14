@@ -1204,6 +1204,38 @@ TEST_F(DocumentCollaborationServiceTest, registeredOwnerLaneProducesValueOnlyObj
     EXPECT_EQ(second.document, identity);
 }
 
+TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithoutLane)
+{
+    auto document = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument("RawLocalXLink", "Raw"),
+        [](Document* raw) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*raw);
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*raw);
+        });
+    ASSERT_EQ(document->executionLane(), nullptr);
+    auto* target = document->addObject<FeatureTest>("Target");
+    auto* owner = document->addObject<FeatureTest>("Owner");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(owner, nullptr);
+    auto* link = dynamic_cast<PropertyXLink*>(
+        owner->addDynamicProperty("App::PropertyXLink", "LocalLink"));
+    ASSERT_NE(link, nullptr);
+
+    bool retainedDuringNotification = false;
+    fastsignals::scoped_connection observer = owner->signalBeforeChange.connect(
+        [&](const DocumentObject&, const Property& property) {
+            if (&property == link) {
+                retainedDuringNotification = document->collaborationService().closeAdmissionActive();
+            }
+        });
+    link->setValue(target, "Face1");
+
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(retainedDuringNotification);
+    EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
+}
+
 TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReopeningOwner)
 {
     tests::TempDirectory files {"fc_xlink_resolution"};

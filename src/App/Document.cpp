@@ -9963,8 +9963,10 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string
 std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
     const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected)
 {
-    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
-        attachment.lifetimeGate.lock());
+    // A local document may be initialized before it starts an execution lane.
+    auto gate = attachment.ownerDocument == this ? collaborationService().lifetimeGate()
+                                                 : attachment.lifetimeGate.lock();
+    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(std::move(gate));
     auto* document = pin->document();
     if (!document || document != attachment.ownerDocument) {
         throw Base::RuntimeError("Linked document is closing");

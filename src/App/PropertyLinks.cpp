@@ -4711,48 +4711,37 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
     }
 
     auto* ownerDocument = owner->getDocument();
-    if (targetAttachment && targetAttachment->ownerDocument != ownerDocument) {
-        target.read = Document::readAttachedXLinkObject(*targetAttachment, lValue);
+    if (targetAttachment) {
+        target.read = ownerDocument->readAttachedXLinkObject(*targetAttachment, lValue);
         if (!target.read) {
             throw Base::RuntimeError("Linked object is no longer available");
         }
     }
     auto* targetDocument = target.read ? target.read->object()->getDocument() : ownerDocument;
     const bool foreign = targetDocument != ownerDocument;
-    std::string name;
-    if (foreign) {
-        name = target.read->object()->getNameInDocument();
-    }
+    // The target stays attached through the property's notification callbacks.
+    std::string name = target.read ? target.read->object()->getNameInDocument() : "";
 
     auto attachment = prepareXLinkAttachment(
         *this, lValue ? lValue->_recomputeBacklinkTarget : nullptr);
     aboutToSetValue();
 
     DocInfoPtr info;
-    if (lValue) {
-        if (foreign) {
-            if (binding.info) {
-                binding.registerLink(*this, targetDocument);
-                info = std::move(binding.info);
+    if (foreign) {
+        if (binding.info) {
+            binding.registerLink(*this, targetDocument);
+            info = std::move(binding.info);
+        }
+        else if (!docInfo || targetDocument != docInfo->attachedDocument()) {
+            const auto filename = targetDocument->getFileNameSnapshot();
+            if (filename.empty()) {
+                throw Base::RuntimeError("Linked document not saved");
             }
-            else if (!docInfo || targetDocument != docInfo->attachedDocument()) {
-                const auto filename = targetDocument->getFileNameSnapshot();
-                if (filename.empty()) {
-                    throw Base::RuntimeError("Linked document not saved");
-                }
-                FC_LOG("xlink set to new document " << targetDocument->getName());
-                info = DocInfo::get(filename.c_str(), ownerDocument, this, name.c_str(), targetDocument);
-            }
-            else {
-                info = docInfo;
-            }
+            FC_LOG("xlink set to new document " << targetDocument->getName());
+            info = DocInfo::get(filename.c_str(), ownerDocument, this, name.c_str(), targetDocument);
         }
         else {
-            const auto* targetName = lValue->getNameInDocument();
-            if (!targetName || !lValue->getDocument()) {
-                throw Base::ValueError("Invalid linked object");
-            }
-            name = targetName;
+            info = docInfo;
         }
     }
 
