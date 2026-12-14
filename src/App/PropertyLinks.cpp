@@ -3996,13 +3996,16 @@ public:
         DocInfoPtr info;
         std::string relativePath;
 
-        void registerLink(PropertyXLink& link)
+        void registerLink(PropertyXLink& link, const Document* expectedDocument = nullptr)
         {
             auto* owner = freecad_cast<DocumentObject*>(link.getContainer());
             auto* ownerDocument = owner ? owner->getDocument() : nullptr;
             std::lock_guard lock(xlinkRegistryMutex);
             if (info->myPos == _DocInfoMap.end()) {
                 throw Base::RuntimeError("Linked document registration is no longer available");
+            }
+            if (expectedDocument && info->pcDoc != expectedDocument) {
+                throw Base::RuntimeError("Linked document changed during assignment");
             }
             if (!info->pcDoc || info->pcDoc != ownerDocument) {
                 info->links.insert(&link);
@@ -4018,7 +4021,7 @@ public:
                           App::Document* knownDocument = nullptr)
     {
         auto binding = resolve(filename, pDoc, l, objName, knownDocument);
-        binding.registerLink(*l);
+        binding.registerLink(*l, knownDocument);
         return std::move(binding.info);
     }
 
@@ -4729,10 +4732,7 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
     if (lValue) {
         if (foreign) {
             if (binding.info) {
-                if (binding.info->attachedDocument() != targetDocument) {
-                    throw Base::RuntimeError("Linked document changed during assignment");
-                }
-                binding.registerLink(*this);
+                binding.registerLink(*this, targetDocument);
                 info = std::move(binding.info);
             }
             else if (!docInfo || targetDocument != docInfo->attachedDocument()) {
@@ -4778,8 +4778,8 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
     }
     _pcLink = lValue;
     publishXLinkAttachment(*this, std::move(attachment));
-    if (docInfo && docInfo->pcDoc) {
-        stamp = docInfo->pcDoc->LastModifiedDate.getValue();
+    if (foreign) {
+        stamp = targetDocument->LastModifiedDate.getValue();
     }
     objectName = std::move(name);
     setSubValuesNoNotify(std::move(subs), std::move(shadows));
@@ -4825,7 +4825,7 @@ void PropertyXLink::setValue(std::string&& filename,
     setFlag(LinkDetached, false);
     aboutToSetValue();
     if (binding.info) {
-        binding.registerLink(*this);
+        binding.registerLink(*this, targetAccess ? targetAccess->document() : nullptr);
     }
 
     if (_pcLink && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
