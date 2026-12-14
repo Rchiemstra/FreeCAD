@@ -8084,12 +8084,10 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
         while (!objs.empty()) {
             auto objF = objs.front();
             objs.pop_front();
-            if (!objF || !(admit ? admit(objF) : objF->isAttachedToDocument())) {
+            if (!objF || outLists.contains(objF)) {
                 continue;
             }
-
-            auto it = outLists.find(objF);
-            if (it != outLists.end()) {
+            if (!(admit ? admit(objF) : objF->isAttachedToDocument())) {
                 continue;
             }
 
@@ -8120,10 +8118,11 @@ static void buildDependencyList(const std::vector<DocumentObject*>& objectArray,
 
     if (objectMap && depList) {
         for (const auto& [key, objects] : outLists) {
+            const auto from = objectMap->at(key);
             for (auto obj : objects) {
                 const auto vertex = objectMap->find(obj);
                 if (vertex != objectMap->end()) {
-                    add_edge(objectMap->at(key), vertex->second, *depList);
+                    add_edge(from, vertex->second, *depList);
                 }
             }
         }

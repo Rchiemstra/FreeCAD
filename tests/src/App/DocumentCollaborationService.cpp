@@ -6332,6 +6332,8 @@ TEST_F(DeferredExternalRecomputeTest, asyncRecomputeWithForeignInputAndLocalPrer
         _sourceObject->addDynamicProperty("App::PropertyXLink", "LocalDependency"));
     ASSERT_NE(inward, nullptr);
     inward->setValue(prerequisite);
+    // The local prerequisite also appears through the foreign expression path.
+    consumer->Source1.setValue(prerequisite);
     consumer->setExpression(
         ObjectIdentifier(consumer->Float),
         std::shared_ptr<Expression>(Expression::parse(
