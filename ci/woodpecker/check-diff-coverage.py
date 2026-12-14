@@ -1446,10 +1446,10 @@ def registered_suites(init: Path) -> list[str]:
 
 
 def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
-    """(suite, needs a GUI) for every instrumented module library without its own test program.
+    """(suite, needs a GUI) for instrumented modules that need functional coverage.
 
-    Nothing else would execute the changed code of such a library. The suites of
-    the other modules run in the unit, integration and e2e steps.
+    Assembly's native GUI runners use _Exit to skip Qt teardown, which also
+    skips saving gcov counters. Its registered GUI suites write coverage on exit.
     """
     suites: list[tuple[str, bool]] = []
     for output in sorted(linked_outputs):
@@ -1459,7 +1459,9 @@ def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, 
         module, stem = library.parts[1], library.stem
         gui = stem.endswith("Gui")
         programs = {stem} if gui else {stem, stem.removesuffix("App"), module}
-        if any((tree / "tests" / f"{name}_tests_run").is_file() for name in programs):
+        if stem != "AssemblyGui" and any(
+            (tree / "tests" / f"{name}_tests_run").is_file() for name in programs
+        ):
             continue
         init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
         suites += [(name, gui) for name in registered_suites(init)]

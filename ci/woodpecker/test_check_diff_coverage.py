@@ -873,7 +873,7 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
 
-    def test_functional_suites_cover_libraries_without_a_test_program(self):
+    def test_functional_suites_cover_libraries_without_native_counters(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
             (tree / "tests").mkdir()
@@ -881,6 +881,7 @@ class ToolSmokeTests(unittest.TestCase):
                 (tree / "tests" / f"{name}_tests_run").write_text("", encoding="utf-8")
             for module, name, text in (
                 ("Assembly", "Init.py", "FreeCAD.__unit_test__ += ['TestAssemblyWorkbench']\n"),
+                ("Assembly", "InitGui.py", "FreeCAD.__unit_test__ += ['TestAssemblyGui']\n"),
                 ("Material", "Init.py", "FreeCAD.__unit_test__ += ['TestMaterialsApp']\n"),
                 ("Part", "Init.py", "FreeCAD.__unit_test__ += ['TestPartApp']\n"),
                 ("Part", "InitGui.py",
@@ -899,7 +900,8 @@ class ToolSmokeTests(unittest.TestCase):
                     "Mod/Assembly/AssemblyGui.so",
                     "Mod/Material/Materials.so",
                 ]),
-                [("TestPartApp", False), ("TestPartGui", True), ("TestPartPreview", True)],
+                [("TestAssemblyGui", True), ("TestPartApp", False), ("TestPartGui", True),
+                 ("TestPartPreview", True)],
             )
 
     def test_a_gui_suite_gets_a_display_and_a_home_of_its_own(self):
