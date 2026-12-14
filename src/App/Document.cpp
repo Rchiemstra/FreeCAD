@@ -10667,38 +10667,54 @@ bool PreparedLabelReferenceUpdates::hasUnrestoredChanges(const Document& documen
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
                                                std::list<Transaction*>* deferred) noexcept
 {
-    // Detach first: recursive group invalidation may come back to this member.
-    // No allocations or public transaction callbacks after durable commitment.
-    std::list<Transaction*> retired;
-    {
-        std::lock_guard<std::mutex> historyLock(document.d->transactionHistoryMutex);
-        retired.splice(retired.end(), document.mRedoTransactions);
-        retired.splice(retired.end(), document.d->collaborationParkedRedos);
-        document.mRedoMap.clear();
-        document.d->collaborationParkedRedoMap.clear();
-    }
-    // Stop new expression rewrites from reaching the discarded history while
-    // clearing a peer's records or delivering deferred notifications.
-    for (auto* transaction : retired) {
-        transaction->withdrawExpressionSnapshots();
-    }
-    for (auto* transaction : retired) {
-        const int id = transaction->getID();
-        const auto found = document.d->historyGroups.find(id);
-        if (found != document.d->historyGroups.end()) {
-            const auto group = found->second;
-            for (const auto& member : *group) {
-                auto* peer = member.document;
-                if (peer && peer != &document && GetApplication().getDocumentName(peer)
-                    && peer->collaborationRevisions().documentIdentity() == member.identity) {
-                    clearRedos(*peer, deferred);
+    // Withdraw the snapshots of the entire discarded redo group before
+    // destroying any of its transactions.
+    std::list<Transaction*> retiringHere;
+    auto& retirements = deferred ? *deferred : retiringHere;
+
+    const auto collect = [&](auto&& recurse, Document& doc) -> void {
+        // Detach first: recursive group invalidation may come back to this member.
+        // No allocations or public transaction callbacks after durable commitment.
+        std::list<Transaction*> retired;
+        {
+            std::lock_guard<std::mutex> historyLock(doc.d->transactionHistoryMutex);
+            retired.splice(retired.end(), doc.mRedoTransactions);
+            retired.splice(retired.end(), doc.d->collaborationParkedRedos);
+            doc.mRedoMap.clear();
+            doc.d->collaborationParkedRedoMap.clear();
+        }
+        // Stop new expression rewrites from reaching the discarded history while
+        // clearing a peer's records or delivering deferred notifications.
+        for (auto* transaction : retired) {
+            transaction->withdrawExpressionSnapshots();
+        }
+        for (auto it = retired.begin(); it != retired.end();) {
+            const auto current = it++;
+            auto* transaction = *current;
+            const int id = transaction->getID();
+            const auto found = doc.d->historyGroups.find(id);
+            if (found != doc.d->historyGroups.end()) {
+                const auto group = found->second;
+                for (const auto& member : *group) {
+                    auto* peer = member.document;
+                    if (peer && peer != &doc && GetApplication().getDocumentName(peer)
+                        && peer->collaborationRevisions().documentIdentity() == member.identity) {
+                        recurse(recurse, *peer);
+                    }
                 }
             }
+            doc.discardTransactionFileState(id);
+            if (!deferred) {
+                // Keep the immediate path's depth-first retirement order.
+                retirements.splice(retirements.end(), retired, current);
+            }
         }
-        document.discardTransactionFileState(id);
-        if (!deferred) { delete transaction; }
+        retirements.splice(retirements.end(), retired);
+    };
+    collect(collect, document);
+    for (auto* transaction : retiringHere) {
+        delete transaction;
     }
-    if (deferred) { deferred->splice(deferred->end(), retired); }
 }
 
 void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
