@@ -267,20 +267,23 @@ ExpressionContainerRegistry& expressionContainers()
     static auto* registry = new ExpressionContainerRegistry;
     return *registry;
 }
+}  // namespace
 
 template<typename Callback>
-void visitExpressionContainers(const Callback& callback)
+void PropertyExpressionContainer::visitExpressionContainers(const Callback& callback)
 {
     auto& registry = expressionContainers();
     const std::weak_ptr<Internal::CollaborationServiceLifetimeGate> emptyGate;
     for (const auto& entry : registry.snapshot()) {
-        // Keep a registered owner's document alive through its callback.
-        // Attachment admission for the object itself is a separate lifetime.
+        // Keep an attached embedded property alive through its owner. A
+        // detached owner's document can still be pinned for a history rewrite.
         const auto& ownerGate = entry.attachedOwner ? entry.attachedOwner->attachment.lifetimeGate
                                                    : emptyGate;
         const auto gate = ownerGate.lock();
-        const auto documentPin = gate ? propertyLinkPinLifetimeGate(gate) : nullptr;
-        if (!documentPin && !sameWeakOwner(ownerGate, emptyGate)) {
+        const auto objectRead = gate ? Document::readObjectAttachment(entry.attachedOwner->attachment)
+                                     : nullptr;
+        const auto documentPin = gate && !objectRead ? propertyLinkPinLifetimeGate(gate) : nullptr;
+        if (!objectRead && !documentPin && !sameWeakOwner(ownerGate, emptyGate)) {
             continue;
         }
         const auto target = registry.readRewriteTarget(entry);
@@ -289,7 +292,6 @@ void visitExpressionContainers(const Callback& callback)
         }
     }
 }
-}  // namespace
 
 namespace App::Internal
 {

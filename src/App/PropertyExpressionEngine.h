@@ -126,6 +126,8 @@ private:
     friend class TransactionObject;
     static std::shared_ptr<Property> copyTransactionSnapshot(const Property& original);
     static void withdrawTransactionSnapshot(Property* property);
+    template<typename Callback>
+    static void visitExpressionContainers(const Callback& callback);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);
     static void slotMoveDynamicProperty(const App::Property& prop,
