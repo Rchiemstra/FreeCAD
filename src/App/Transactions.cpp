@@ -535,8 +535,9 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
             delete first;
         }
         else {
-            pos->second->status = TransactionObject::New;
             pos->second->_NameInDocument = detachWithSavedName(*Obj);
+            // Publish the removal after detachment and name preparation succeed.
+            pos->second->status = TransactionObject::New;
             // move item at the end to make sure the order of removal is kept
             auto& seq = _Objects.get<0>();
             seq.relocate(seq.end(), _Objects.project<0>(pos));
