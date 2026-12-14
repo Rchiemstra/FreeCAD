@@ -502,15 +502,17 @@ App::DocumentObject* SubShapeBinder::getSubObject(
     App::GetApplication().checkLinkDepth(depth);
     std::string name(subname, dot - subname);
     for (auto& l : Support.getSubListValues()) {
-        auto obj = l.getValue();
-        if (!obj || !obj->isAttachedToDocument()) {
+        auto support = App::DocumentObject::retainAttachedObject(l.getValue());
+        if (!support) {
             continue;
         }
+        auto* obj = support.get();
         for (auto& sub : l.getSubValues()) {
-            auto sobj = obj->getSubObject(sub.c_str());
-            if (!sobj || !sobj->isAttachedToDocument()) {
+            auto resolved = App::DocumentObject::retainAttachedObject(obj->getSubObject(sub.c_str()));
+            if (!resolved) {
                 continue;
             }
+            auto* sobj = resolved.get();
             if (subname[0] == '$') {
                 if (sobj->Label.getStrValue() != name.c_str() + 1) {
                     continue;

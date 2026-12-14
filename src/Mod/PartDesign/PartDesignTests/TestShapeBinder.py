@@ -65,6 +65,22 @@ class TestSubShapeBinder(unittest.TestCase):
     def tearDown(self):
         FreeCAD.closeDocument("PartDesignTestSubShapeBinder")
 
+    def testSupportedNestedSubobjectResolvesByNameAndLabel(self):
+        group = self.Doc.addObject("App::Part", "Container")
+        source = self.Doc.addObject("Part::Feature", "Source")
+        source.Label = "Source Display"
+        source.Shape = Part.makeBox(2, 3, 4)
+        group.addObject(source)
+        binder = self.Doc.addObject("PartDesign::SubShapeBinder", "Binder")
+        binder.Support = [(group, ["Source."])]
+        self.Doc.recompute()
+
+        self.assertEqual(binder.getSubObject("Source.", 1), source)
+        self.assertEqual(binder.getSubObject("$Source Display.", 1), source)
+        self.assertEqual(binder.getSubObject("Source.Face1", 1), source)
+        self.assertFalse(binder.Shape.isNull())
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+
     def testRelativeBinderRestoresNestedContextAfterReopen(self):
         doc = self.Doc
         outer = doc.addObject("App::Part", "Outer")
