@@ -3027,14 +3027,18 @@ public:
                             const std::function<bool(const Document&)>& mutationBoundary,
                             bool replay = false)
     {
-        for (auto* dependent : externalSourceDependentDocuments(source, replay)) {
+        for (const auto& [identity, gate] : externalSourceDependentLifetimes(source, replay)) {
+            auto pin = std::make_unique<LifecyclePin>(gate);
+            auto* dependent = pin->document();
+            if (!dependent || dependent != identity) {
+                throw Base::RuntimeError("External source dependent document is closing");
+            }
             if (replay && std::ranges::find(replayParticipants, dependent) != replayParticipants.end()) {
                 continue; // The group already owns its pin, lock and barrier.
             }
-            pins.push_back(std::make_unique<LifecyclePin>(
-                dependent->collaborationService()));
+            pins.push_back(std::move(pin));
             locks.emplace_back(commitMutex(*dependent), std::try_to_lock);
-            if (!*pins.back() || !locks.back().owns_lock()
+            if (!locks.back().owns_lock()
                 || dependent->collaborationIdentity().state != DocumentLifecycleState::Live
                 || dependent->testStatus(Document::Recomputing)
                 || dependent->testStatus(Document::Restoring)

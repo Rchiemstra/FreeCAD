@@ -4103,6 +4103,9 @@ public:
 
     using LifecyclePin = DocumentCollaborationService::LifecyclePin;
 
+    static void addRetiredExpressionDependents(
+        const Document& source, ExternalSourceDependentLifetimes& dependents);
+
     std::unique_ptr<LifecyclePin> pinAttachedDocument() const
     {
         std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
@@ -5477,10 +5480,10 @@ PropertyXLink::getDocumentInList(App::Document* doc)
     return ret;
 }
 
-std::set<Document*> App::externalSourceDependentDocuments(
+ExternalSourceDependentLifetimes App::externalSourceDependentLifetimes(
     const Document& source, bool includeRetiredExpressions)
 {
-    std::set<Document*> dependents;
+    ExternalSourceDependentLifetimes dependents;
     {
         std::scoped_lock lock(xlinkRegistryMutex, Internal::recomputeBacklinkMutex());
         for (const auto& entry : _DocInfoMap) {
@@ -5490,37 +5493,59 @@ std::set<Document*> App::externalSourceDependentDocuments(
             for (const auto& registration : entry.second->links) {
                 const auto owner = registration.second.lock();
                 if (owner && owner->attached && owner->ownerDocument != &source) {
-                    dependents.insert(owner->ownerDocument);
+                    dependents.try_emplace(owner->ownerDocument, owner->lifetimeGate.lock());
                 }
             }
         }
     }
     if (includeRetiredExpressions) {
-        for (auto* document : GetApplication().getDocuments()) {
-            if (document == &source) {
-                continue;
-            }
-            for (auto* owner : document->getObjects()) {
-                std::vector<Property*> properties;
-                owner->getPropertyList(properties);
-                for (auto* property : properties) {
-                    auto* container = dynamic_cast<PropertyExpressionContainer*>(property);
-                    if (!container) {
+        DocInfo::addRetiredExpressionDependents(source, dependents);
+    }
+    return dependents;
+}
+
+void DocInfo::addRetiredExpressionDependents(
+    const Document& source, ExternalSourceDependentLifetimes& dependents)
+{
+    const auto refersToSource = [&](Document& document) {
+        for (auto* owner : document.getObjects()) {
+            std::vector<Property*> properties;
+            owner->getPropertyList(properties);
+            for (auto* property : properties) {
+                auto* container = dynamic_cast<PropertyExpressionContainer*>(property);
+                if (!container) {
+                    continue;
+                }
+                for (const auto& binding : container->getExpressions()) {
+                    if (!binding.second) {
                         continue;
                     }
-                    for (const auto& binding : container->getExpressions()) {
-                        if (!binding.second) {
-                            continue;
-                        }
-                        for (const auto& identifier : binding.second->getIdentifiers()) {
-                            if (identifier.first.getDocument() == &source) {
-                                dependents.insert(document);
-                            }
+                    for (const auto& identifier : binding.second->getIdentifiers()) {
+                        if (identifier.first.getDocument() == &source) {
+                            return true;
                         }
                     }
                 }
             }
         }
+        return false;
+    };
+    for (const auto& gate : GetApplication().activeCollaborationServiceLifetimeGates()) {
+        const LifecyclePin pin(gate);
+        auto* document = pin.document();
+        if (document && document != &source && !dependents.contains(document)
+            && refersToSource(*document)) {
+            dependents.emplace(document, gate);
+        }
+    }
+}
+
+std::set<Document*> App::externalSourceDependentDocuments(
+    const Document& source, bool includeRetiredExpressions)
+{
+    std::set<Document*> dependents;
+    for (const auto& entry : externalSourceDependentLifetimes(source, includeRetiredExpressions)) {
+        dependents.insert(entry.first);
     }
     return dependents;
 }
