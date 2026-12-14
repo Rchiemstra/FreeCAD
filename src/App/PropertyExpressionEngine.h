@@ -86,6 +86,8 @@ protected:
     explicit PropertyExpressionContainer(RegistryPublication publication);
     // Copy factories publish once after the complete copy is initialized.
     void publishExpressionContainer();
+    // Withdrawal prevents new registry lookups; it does not lease in-flight readers.
+    void withdrawExpressionContainer();
 
     /**
      * @brief Handle document relabeling.

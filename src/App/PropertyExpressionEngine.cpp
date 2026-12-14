@@ -266,6 +266,11 @@ void PropertyExpressionContainer::publishExpressionContainer()
     expressionContainers().insert(this);
 }
 
+void PropertyExpressionContainer::withdrawExpressionContainer()
+{
+    expressionContainers().erase(this);
+}
+
 PropertyExpressionContainer::~PropertyExpressionContainer()
 {
     // Transaction-owned snapshots are withdrawn before derived teardown;
@@ -609,6 +614,8 @@ PropertyExpressionEngine::PropertyExpressionEngine(RegistryPublication publicati
 
 PropertyExpressionEngine::~PropertyExpressionEngine()
 {
+    // Withdraw before this implementation starts dismantling its state.
+    withdrawExpressionContainer();
     // Unregister before the derived expressions container is destroyed.
     unregisterLabelReferences();
     unregisterElementReference();

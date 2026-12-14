@@ -315,6 +315,8 @@ PropertySheet::PropertySheet(const PropertySheet& other)
 
 PropertySheet::~PropertySheet()
 {
+    // Withdraw before this implementation starts dismantling its state.
+    withdrawExpressionContainer();
     // Unregister before the derived cell/expression state is destroyed.
     unregisterLabelReferences();
     unregisterElementReference();
