@@ -2371,6 +2371,16 @@ TEST_F(PropertyLinksReferenceRegistryTest, PartialSourceReloadRetainsExternalLin
     EXPECT_STREQ(link->getSubName(), "Face1");
     link->setValue(nullptr);
     EXPECT_EQ(link->getValue(), nullptr);
+
+    // Bind an existing object that was omitted by the partial load.
+    ASSERT_EQ(source.document->getObject("Unrelated"), nullptr);
+    auto* pendingLink = dynamic_cast<App::PropertyXLink*>(
+        reopenedOwner->addDynamicProperty("App::PropertyXLink", "PendingExternal"));
+    ASSERT_NE(pendingLink, nullptr);
+    pendingLink->setValue(std::string(sourcePath), std::string("Unrelated"), {"Face3"});
+    EXPECT_EQ(pendingLink->getValue(), nullptr);
+    EXPECT_STREQ(pendingLink->getObjectName(), "Unrelated");
+
     link->setValue(std::string(sourcePath), std::string("Target"), {"Face2"});
     EXPECT_EQ(link->getValue(), partialTarget);
     EXPECT_STREQ(link->getSubName(), "Face2");
@@ -2380,9 +2390,12 @@ TEST_F(PropertyLinksReferenceRegistryTest, PartialSourceReloadRetainsExternalLin
     source.document = fullSource;
     source.name = source.document->getName();
     EXPECT_FALSE(source.document->testStatus(App::Document::PartialDoc));
-    EXPECT_NE(source.document->getObject("Unrelated"), nullptr);
     ASSERT_NE(source.document->getObject("Target"), nullptr);
     ASSERT_EQ(link->getValue(), source.document->getObject("Target"));
     EXPECT_STREQ(link->getSubName(), "Face2");
     EXPECT_TRUE(link->getValue()->getInListEx(false).contains(reopenedOwner));
+    ASSERT_NE(source.document->getObject("Unrelated"), nullptr);
+    ASSERT_EQ(pendingLink->getValue(), source.document->getObject("Unrelated"));
+    EXPECT_STREQ(pendingLink->getSubName(), "Face3");
+    EXPECT_TRUE(pendingLink->getValue()->getInListEx(false).contains(reopenedOwner));
 }
