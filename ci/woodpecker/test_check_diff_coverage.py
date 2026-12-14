@@ -938,6 +938,48 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "no C\\+\\+ compiler"):
                     gate.build_library_redirect(Path(tmp_name))
 
+    def test_native_test_coverage_is_saved_before_immediate_exit(self):
+        compiler = shutil.which("g++")
+        if sys.platform != "linux" or compiler is None:
+            self.skipTest("GCC and the Linux runtime loader are required")
+        headers = _SCRIPT.resolve().parents[2] / "tests/src/Mod/Assembly/Gui"
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            (root / "fixture.cpp").write_text(
+                'extern "C" int fixture() { return 7; }\n', encoding="utf-8"
+            )
+            (root / "test.cpp").write_text(
+                '#include "TestCoverage.h"\n#include <cstdlib>\n'
+                'extern "C" int fixture();\n'
+                'int main() { const int result = fixture(); '
+                'AssemblyGui::Test::saveCoverage(); std::_Exit(result); }\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [compiler, "--coverage", "-fPIC", "-shared", "fixture.cpp", "-o", "libfixture.so"],
+                cwd=root,
+                check=True,
+            )
+            subprocess.run(
+                [compiler, "-I", str(headers), "test.cpp", "-L.", "-lfixture",
+                 "-Wl,-rpath,$ORIGIN", "-o", "native-test"],
+                cwd=root,
+                check=True,
+            )
+            env = dict(os.environ, GCOV_PREFIX=str(root / "counters"))
+            command = [str(root / "native-test")]
+            self.assertEqual(subprocess.run(command, env=env).returncode, 7)
+            self.assertFalse(list((root / "counters").rglob("*.gcda")))
+
+            shim = gate.build_library_redirect(root)
+            preloaded = gate.coverage_run_environment(root, root, shim)
+            preloaded["GCOV_PREFIX"] = env["GCOV_PREFIX"]
+            self.assertEqual(subprocess.run(command, env=preloaded).returncode, 7)
+            self.assertEqual(
+                [path.name for path in (root / "counters").rglob("*.gcda")],
+                ["libfixture.so-fixture.gcda"],
+            )
+
     def test_inline_python_does_not_start_coverage(self):
         old = sys.argv
         sys.argv = ["-c"]

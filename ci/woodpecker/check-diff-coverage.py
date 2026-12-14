@@ -1365,6 +1365,16 @@ _REDIRECT_SOURCE = r"""
 #include <dlfcn.h>
 #include <unistd.h>
 
+#ifdef FC_DIFFCOV_GCOV_DUMP
+extern "C" void __gcov_dump();
+
+// Native Assembly GUI runners skip Qt teardown with _Exit.
+extern "C" void fcSaveNativeTestCoverage()
+{
+    __gcov_dump();
+}
+#endif
+
 extern "C" void* dlopen(const char* name, int flags) noexcept
 {
     using Open = void* (*)(const char*, int);
@@ -1388,14 +1398,16 @@ extern "C" void* dlopen(const char* name, int flags) noexcept
 
 def build_library_redirect(private: Path) -> Path:
     """Compile the shim that sends dlopen() of a relinked library to its instrumented copy."""
-    compiler = _which(("c++", "g++", "clang++"))
+    gcc = _which(("g++",))
+    compiler = gcc or _which(("c++", "clang++"))
     if compiler is None:
         raise RuntimeError("no C++ compiler found for the library redirect")
     source = private / "redirect.cpp"
     source.write_text(_REDIRECT_SOURCE, encoding="utf-8")
     shim = private / "redirect.so"
+    native_coverage = ["-DFC_DIFFCOV_GCOV_DUMP", "-lgcov"] if gcc else []
     _run([compiler, "-std=c++17", "-D_GNU_SOURCE", "-O1", "-fPIC", "-shared",
-          "-o", str(shim), str(source), "-ldl"], cwd=private)
+          "-o", str(shim), str(source), "-ldl", *native_coverage], cwd=private)
     return shim
 
 
@@ -1448,8 +1460,8 @@ def registered_suites(init: Path) -> list[str]:
 def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
     """(suite, needs a GUI) for instrumented modules that need functional coverage.
 
-    Assembly's native GUI runners use _Exit to skip Qt teardown, which also
-    skips saving gcov counters. Its registered GUI suites write coverage on exit.
+    Run Assembly's registered GUI suites alongside its native GUI tests
+    so the public commands and the native test fixtures both contribute coverage.
     """
     suites: list[tuple[str, bool]] = []
     for output in sorted(linked_outputs):
