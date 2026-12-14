@@ -1310,3 +1310,31 @@ TEST_F(DerivedExternalExpressionTest, sourceTransactionDefersPreparationUntilCom
     ASSERT_TRUE(result.committed()) << result.message;
     EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
 }
+
+TEST_F(DerivedExternalExpressionTest, fullReloadRestoresPreparationAfterPartialSourceLoad)
+{
+    ASSERT_NE(_source->addObject<App::FeatureTest>("Unrelated"), nullptr);
+    static_cast<void>(_source->recompute());
+    ASSERT_TRUE(_source->save());
+    const auto sourcePath = (_directory / "qa_hole.FCStd").string();
+
+    _source->restore(sourcePath.c_str(), false, {"Dims", "SourceColumn"});
+    ASSERT_TRUE(_source->testStatus(App::Document::PartialDoc));
+    ASSERT_NE(_source->getObject("SourceColumn"), nullptr);
+    ASSERT_EQ(_source->getObject("Unrelated"), nullptr);
+    expectPreparationRefusal();
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
+
+    _source->restore(sourcePath.c_str());
+    ASSERT_FALSE(_source->testStatus(App::Document::PartialDoc));
+    ASSERT_NE(_source->getObject("Unrelated"), nullptr);
+    static_cast<void>(_source->recompute());
+    static_cast<void>(_driven->recompute());
+
+    auto preparation = prepare();
+    ASSERT_TRUE(preparation.detachedTask);
+    auto operation = preparation.detachedTask(std::stop_token {});
+    const auto result = apply(*operation);
+    ASSERT_TRUE(result.committed()) << result.message;
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
+}
