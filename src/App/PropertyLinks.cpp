@@ -4695,9 +4695,10 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
 
     // Filename lookup already holds the exact target. Keep that read through
     // the assignment, including the notification, instead of admitting it twice.
-    const auto targetAttachment = target.read ? std::nullopt
-                                              : Internal::recomputeObjectAttachment(lValue);
-    if (lValue && !target.read && !targetAttachment) {
+    const bool needsAdmission = lValue && !target.read;
+    const auto targetAttachment = needsAdmission ? Internal::recomputeObjectAttachment(lValue)
+                                                 : std::nullopt;
+    if (needsAdmission && !targetAttachment) {
         throw Base::ValueError("Invalid object");
     }
 
