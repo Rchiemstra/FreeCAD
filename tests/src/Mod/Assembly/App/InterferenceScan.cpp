@@ -5607,3 +5607,47 @@ TEST_F(InterferenceScanTest, badClearanceSheetsAvoidHostLeafCollection)
     EXPECT_EQ(stats.structuralOccurrenceTraversalPasses, 0);
     EXPECT_EQ(stats.leafShapeExtractions, 0);
 }
+
+TEST_F(InterferenceScanTest, selectedPairFromNestedRootPreservesSelectionOrder)
+{
+    auto* inner = _doc->addObject<App::Part>("NestedRoot");
+    auto* first = _doc->addObject<App::Part>("FirstComponent");
+    auto* second = _doc->addObject<App::Part>("SecondComponent");
+    auto* firstBox = makeBox(_doc, "FirstBox", Base::Vector3d(), 10, 10, 10);
+    auto* secondBox = makeBox(_doc, "SecondBox", Base::Vector3d(20, 0, 0), 10, 10, 10);
+    ASSERT_TRUE(inner && first && second && firstBox && secondBox);
+    first->addObject(firstBox);
+    second->addObject(secondBox);
+    inner->addObject(first);
+    inner->addObject(second);
+    _assembly->addObject(inner);
+    _doc->recompute();
+
+    using Assembly::InterferenceSelectionHandle;
+    for (const auto& handles : {
+             std::vector<InterferenceSelectionHandle> {
+                 {inner, "FirstComponent.FirstBox.Face1"},
+                 {inner, "SecondComponent.SecondBox.Face2"}},
+             std::vector<InterferenceSelectionHandle> {
+                 {inner, "SecondComponent.SecondBox.Face2"},
+                 {inner, "FirstComponent.FirstBox.Face1"}}}) {
+        auto* host = Assembly::resolveInterferenceHostFromHandles(handles, nullptr);
+        ASSERT_EQ(host, inner);
+        const auto scope = Assembly::resolveInterferenceSelectionScope(host, handles);
+        EXPECT_EQ(scope.mode, Assembly::InterferenceScanScopeMode::SelectedPair);
+        EXPECT_EQ(scope.subelementHandleCount, 2);
+        EXPECT_EQ(scope.distinctOccurrenceCount, 2);
+        const std::vector<std::string> prefixes {
+            scope.first.occurrencePrefix, scope.second.occurrencePrefix};
+        EXPECT_TRUE(std::ranges::is_permutation(
+            prefixes, std::vector<std::string> {"FirstComponent.", "SecondComponent."}));
+        EXPECT_EQ(scope.first.occurrencePrefix,
+                  handles.front().subName.starts_with("FirstComponent")
+                      ? "FirstComponent." : "SecondComponent.");
+        const auto request = Assembly::resolveInterferenceSelectedPairRequest(handles, nullptr);
+        ASSERT_TRUE(request.valid());
+        EXPECT_EQ(request.host, inner);
+        EXPECT_EQ(request.first.occurrencePrefix, scope.first.occurrencePrefix);
+        EXPECT_EQ(request.second.occurrencePrefix, scope.second.occurrencePrefix);
+    }
+}
