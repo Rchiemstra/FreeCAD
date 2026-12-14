@@ -7996,12 +7996,8 @@ public:
         if (attachment->ownerDocument == &owner) {
             return true;
         }
-        auto source = foreignDocuments.find(attachment->ownerDocument);
-        if (source == foreignDocuments.end()) {
-            auto read = std::make_unique<ForeignDocument>(*attachment);
-            source = foreignDocuments.emplace(attachment->ownerDocument, std::move(read)).first;
-        }
-        auto& admitted = *source->second;
+        auto& admitted =
+            foreignDocuments.try_emplace(attachment->ownerDocument, *attachment).first->second;
         std::unique_ptr<XLinkObjectRead> read;
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
@@ -8019,7 +8015,7 @@ public:
 
 private:
     const Document& owner;
-    std::unordered_map<const Document*, std::unique_ptr<ForeignDocument>> foreignDocuments;
+    std::unordered_map<const Document*, ForeignDocument> foreignDocuments;
     std::unordered_map<const DocumentObject*, std::unique_ptr<XLinkObjectRead>> foreignObjects;
 };
 
