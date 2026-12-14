@@ -1721,8 +1721,9 @@ void PropertyString::setValue(const char* newValue)
     }
     aboutToSetValue();
     if (auto* document = freecad_cast<Document*>(getContainer());
-        document && (this == &document->FileName || this == &document->TransientDir)) {
-        document->storeFileNameProperty(*this, _cValue, newValueStr);
+        document && (this == &document->Label || this == &document->FileName
+                     || this == &document->TransientDir)) {
+        document->storeDocumentStringProperty(*this, _cValue, newValueStr);
     }
     else {
         _cValue = newValueStr;

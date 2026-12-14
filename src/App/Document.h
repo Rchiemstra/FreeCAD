@@ -2288,9 +2288,9 @@ private:
     std::list<Transaction*> mRedoTransactions;
     std::map<int, Transaction*> mRedoMap;
 
-    void storeFileNameProperty(const PropertyString& property,
-                               std::string& value,
-                               std::string& replacement);
+    void storeDocumentStringProperty(const PropertyString& property,
+                                     std::string& value,
+                                     std::string& replacement);
 
     struct DocumentP* d;
 

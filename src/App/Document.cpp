@@ -4689,7 +4689,8 @@ Document::Document(const char* documentName, const char* documentLabel)
     bool pythonWrapperCreated = false;
     ConstructionDirectory directory(this);
     try {
-    d->fileNameState = std::make_shared<Internal::DocumentFileNameState>(myName);
+    d->fileNameState = std::make_shared<Internal::DocumentFileNameState>(
+        myName, documentLabel ? documentLabel : "");
     d->collaborationService.reset(new DocumentCollaborationService(*this));
     d->collaborationService->lifetimeGate()->fileNameState = d->fileNameState;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
@@ -7479,16 +7480,23 @@ std::string Document::getFileNameSnapshot() const
     return d->fileNameState->snapshot();
 }
 
-void Document::storeFileNameProperty(const PropertyString& property,
-                                     std::string& value,
-                                     std::string& replacement)
+void Document::storeDocumentStringProperty(const PropertyString& property,
+                                           std::string& value,
+                                           std::string& replacement)
 {
-    // Allocate before storing either value, then publish the same path to the model and gate.
     auto snapshot = replacement;
     auto& state = *d->fileNameState;
     std::lock_guard lock(state.mutex);
     value.swap(replacement);
-    (&property == &FileName ? state.fileName : state.transientDir).swap(snapshot);
+    if (&property == &Label) {
+        state.documentLabel.swap(snapshot);
+    }
+    else if (&property == &FileName) {
+        state.fileName.swap(snapshot);
+    }
+    else {
+        state.transientDir.swap(snapshot);
+    }
 }
 
 bool Document::parkTransactionForNestedCommit()

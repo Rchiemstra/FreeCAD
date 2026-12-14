@@ -51,8 +51,9 @@ class PreparedLabelReferenceUpdates;
 // Readable independently of the model, including while its lifetime gate is sealed.
 struct DocumentFileNameState
 {
-    explicit DocumentFileNameState(std::string name)
+    DocumentFileNameState(std::string name, std::string label)
         : documentName(std::move(name))
+        , documentLabel(std::move(label))
     {}
 
     [[nodiscard]] std::string snapshot() const
@@ -61,8 +62,15 @@ struct DocumentFileNameState
         return useTransientDir ? transientDir : fileName;
     }
 
+    [[nodiscard]] std::string labelSnapshot() const
+    {
+        std::lock_guard lock(mutex);
+        return documentLabel;
+    }
+
     const std::string documentName;
     mutable std::mutex mutex;
+    std::string documentLabel;
     std::string fileName;
     std::string transientDir;
     bool useTransientDir {false};
