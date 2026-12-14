@@ -11,6 +11,8 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 class TestCoreGuiPropertyUses(unittest.TestCase):
     def setUp(self):
+        Gui.activateWorkbench("TestWorkbench")
+        Gui.updateGui()
         self.doc = App.newDocument("CoreGuiPropertyUses")
         self.addCleanup(App.closeDocument, self.doc.Name)
         self.addCleanup(Gui.Selection.clearSelection)
