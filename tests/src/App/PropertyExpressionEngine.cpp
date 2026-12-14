@@ -57,6 +57,26 @@ bool executedFailureSince(App::Document& document, App::DocumentRecomputeId id,
 }
 }
 
+namespace App::ExpressionHistoryTest
+{
+class CopyObservingExpressionEngine : public App::PropertyExpressionEngine
+{
+    TYPESYSTEM_HEADER_WITH_OVERRIDE();
+
+public:
+    App::Property* Copy() const override
+    {
+        ++copyCount;
+        return App::PropertyExpressionEngine::Copy();
+    }
+
+    mutable unsigned copyCount = 0;
+};
+}
+
+TYPESYSTEM_SOURCE(App::ExpressionHistoryTest::CopyObservingExpressionEngine,
+                  App::PropertyExpressionEngine)
+
 class PropertyExpressionEngineTest: public ::testing::Test
 {
 protected:
@@ -212,6 +232,38 @@ TEST_F(CrossDocumentExpressionRecomputeTest, runtimeLinkDiscoveryFollowsOwnerAtt
 
     ASSERT_TRUE(_driven->undo());
     EXPECT_EQ(App::externalSourceDependentDocuments(*_source), std::set {_driven});
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, derivedExpressionEngineKeepsVirtualHistoryCopy)
+{
+    using App::ExpressionHistoryTest::CopyObservingExpressionEngine;
+
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    if (CopyObservingExpressionEngine::getClassTypeId().isBad()) {
+        CopyObservingExpressionEngine::init();
+    }
+    auto* engine = dynamic_cast<CopyObservingExpressionEngine*>(
+        _drivenObject->addDynamicProperty(
+            CopyObservingExpressionEngine::getClassTypeId().getName(), "ObservedExpressions"));
+    ASSERT_NE(engine, nullptr);
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "1")));
+    _driven->clearUndos();
+
+    const auto copies = engine->copyCount;
+    ASSERT_NE(_driven->openTransaction("Change expression"), 0);
+    engine->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "2")));
+    _driven->commitTransaction();
+    EXPECT_GT(engine->copyCount, copies);
+
+    ASSERT_TRUE(_driven->undo());
+    ASSERT_EQ(engine->getExpressions().size(), 1U);
+    EXPECT_EQ(engine->getExpressions().begin()->second->toString(), "1");
+    ASSERT_TRUE(_driven->redo());
+    ASSERT_EQ(engine->getExpressions().size(), 1U);
+    EXPECT_EQ(engine->getExpressions().begin()->second->toString(), "2");
 }
 
 // Dynamic expression containers are independently owned properties. Their

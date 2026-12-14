@@ -612,23 +612,14 @@ void TransactionObject::withdrawExpressionSnapshots()
     }
 }
 
-void TransactionObject::PropData::SnapshotDeleter::operator()(Property* property) const
-{
-    // Transaction records own these copies; borrowed live properties never
-    // enter this deleter. Withdraw before the most-derived destructor runs.
-    PropertyExpressionContainer::withdrawTransactionSnapshot(property);
-    delete property;
-}
 
 void TransactionObject::PropData::captureSnapshot(const Property& original)
 {
-    std::shared_ptr<Property> copy(original.Copy(), SnapshotDeleter {});
+    auto copy = PropertyExpressionContainer::copyTransactionSnapshot(original);
     retireSnapshot();
     snapshot = std::move(copy);
     property = snapshot.get();
-    PropertyExpressionContainer::markTransactionSnapshot(snapshot);
     propertyType = original.getTypeId();
-    property->setStatusValue(original.getStatus());
 }
 
 void TransactionObject::PropData::retireSnapshot()

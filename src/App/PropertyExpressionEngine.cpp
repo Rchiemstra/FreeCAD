@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <typeinfo>
 #include <boost/graph/topological_sort.hpp>
 #include <boost/unordered/unordered_map.hpp>
 #include <boost_graph_adjacency_list.hpp>
@@ -75,6 +76,13 @@ public:
         bool detachedTransactionSnapshot = false;
         std::optional<std::weak_ptr<Internal::RecomputeBacklinkTarget>> copyOwner;
         std::weak_ptr<PropertyExpressionContainer> ownedSnapshot;
+        Internal::ExpressionTransactionCopyFactory copyFactory = nullptr;
+    };
+
+    struct CopyFactoryRegistration
+    {
+        Internal::ExpressionTransactionCopyFactory factory;
+        Token identity;
     };
 
     struct TransactionCopyOwner
@@ -89,11 +97,41 @@ public:
         std::lock_guard lock(mutex);
         Entry entry {container, std::make_shared<const char>(0), {}, false, {}, {}};
         if (const auto found = entries.find(source); found != entries.end()) {
-            const auto& original = found->second;
-            entry.copyOwner = original.attachedOwner
-                ? std::optional {original.attachedOwner->attachment.target} : original.copyOwner;
+            entry.copyOwner = originalCopyOwner(found->second);
         }
         entries.emplace(container, std::move(entry));
+    }
+
+    void setCopyFactory(PropertyExpressionContainer* container,
+                        Internal::ExpressionTransactionCopyFactory factory)
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = entries.find(container); found != entries.end()) {
+            found->second.copyFactory = factory;
+        }
+    }
+
+    std::optional<CopyFactoryRegistration> copyFactory(const PropertyExpressionContainer* source)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(source);
+        if (found == entries.end() || !found->second.copyFactory) {
+            return std::nullopt;
+        }
+        return CopyFactoryRegistration {found->second.copyFactory, found->second.identity};
+    }
+
+    void publishTransactionSnapshot(const PropertyExpressionContainer* source,
+                                    const Token& identity,
+                                    const std::shared_ptr<PropertyExpressionContainer>& copy)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(source);
+        if (found == entries.end() || found->second.identity != identity) {
+            throw Base::RuntimeError("Cannot retain expression history after its source was withdrawn");
+        }
+        entries.emplace(copy.get(), Entry {copy.get(), std::make_shared<const char>(0), {}, true,
+                                          originalCopyOwner(found->second), copy});
     }
 
     void erase(PropertyExpressionContainer* container)
@@ -116,9 +154,7 @@ public:
         std::lock_guard lock(mutex);
         if (const auto found = entries.find(copy.get()); found != entries.end()) {
             found->second.detachedTransactionSnapshot = true;
-            if (found->second.copyOwner) {
-                found->second.ownedSnapshot = copy;
-            }
+            found->second.ownedSnapshot = copy;
         }
     }
 
@@ -160,6 +196,15 @@ public:
     }
 
 private:
+    static std::optional<std::weak_ptr<Internal::RecomputeBacklinkTarget>> originalCopyOwner(
+        const Entry& source)
+    {
+        if (source.attachedOwner) {
+            return source.attachedOwner->attachment.target;
+        }
+        return source.copyOwner;
+    }
+
     std::mutex mutex;
     std::map<const PropertyExpressionContainer*, Entry> entries;
 };
@@ -179,7 +224,7 @@ void visitExpressionContainers(const Callback& callback)
         if (!registry.contains(entry)) {
             continue;
         }
-        if (entry.detachedTransactionSnapshot && entry.copyOwner) {
+        if (entry.detachedTransactionSnapshot) {
             if (const auto held = entry.ownedSnapshot.lock()) {
                 callback(*held);
             }
@@ -332,6 +377,12 @@ void PropertyExpressionContainer::publishExpressionCopy(const PropertyExpression
     expressionContainers().insert(this, &source);
 }
 
+void PropertyExpressionContainer::setTransactionCopyFactory(
+    Internal::ExpressionTransactionCopyFactory factory)
+{
+    expressionContainers().setCopyFactory(this, factory);
+}
+
 bool PropertyExpressionContainer::visitTransactionCopyOwner(
     const std::function<void(const DocumentObject&)>& visitor) const
 {
@@ -379,14 +430,35 @@ PropertyExpressionContainer::~PropertyExpressionContainer()
     expressionContainers().erase(this);
 }
 
-void PropertyExpressionContainer::markTransactionSnapshot(const std::shared_ptr<Property>& property)
+std::shared_ptr<Property> PropertyExpressionContainer::copyTransactionSnapshot(
+    const Property& original)
 {
-    // History retains detached values for Paste and label/path rewrites.
-    // Rebuilding dependencies during undo concerns installed properties.
-    if (const auto container = std::dynamic_pointer_cast<PropertyExpressionContainer>(property);
-        container && !container->getContainer()) {
-        expressionContainers().markDetachedTransactionSnapshot(container);
+    auto& registry = expressionContainers();
+    const auto* source = dynamic_cast<const PropertyExpressionContainer*>(&original);
+    const auto registration = source ? registry.copyFactory(source) : std::nullopt;
+    auto* unpublished = registration ? registration->factory(*source) : nullptr;
+
+    // Withdraw the copy before the most-derived destructor runs, even if a
+    // rewrite traversal outlives the transaction's ownership.
+    std::shared_ptr<Property> snapshot(unpublished ? unpublished : original.Copy(),
+                                       [](Property* copy) {
+                                           withdrawTransactionSnapshot(copy);
+                                           delete copy;
+                                       });
+    snapshot->setStatusValue(original.getStatus());
+
+    if (unpublished) {
+        // The registry can discover the built-in clone only after shared ownership.
+        registry.publishTransactionSnapshot(
+            source, registration->identity,
+            std::shared_ptr<PropertyExpressionContainer>(snapshot, unpublished));
     }
+    else if (const auto copy = std::dynamic_pointer_cast<PropertyExpressionContainer>(snapshot);
+             copy && !copy->getContainer()) {
+        // Extension properties keep their virtual Copy path and publication semantics.
+        registry.markDetachedTransactionSnapshot(copy);
+    }
+    return snapshot;
 }
 
 void PropertyExpressionContainer::withdrawTransactionSnapshot(Property* property)
@@ -647,7 +719,15 @@ void PropertyExpressionContainer::publishAttachedOwner(
 
 PropertyExpressionEngine::PropertyExpressionEngine()
     : PropertyExpressionEngine(RegistryPublication::Immediate)
-{}
+{
+    setTransactionCopyFactory([](const PropertyExpressionContainer& source)
+                                  -> PropertyExpressionContainer* {
+        if (typeid(source) != typeid(PropertyExpressionEngine)) {
+            return nullptr;
+        }
+        return static_cast<const PropertyExpressionEngine&>(source).copyUnpublished().release();
+    });
+}
 
 PropertyExpressionEngine::PropertyExpressionEngine(RegistryPublication publication)
     : PropertyExpressionContainer(publication)
@@ -731,7 +811,7 @@ std::unique_ptr<PropertyExpressionEngine> PropertyExpressionEngine::createUnpubl
         new PropertyExpressionEngine(RegistryPublication::Deferred));
 }
 
-Property* PropertyExpressionEngine::Copy() const
+std::unique_ptr<PropertyExpressionEngine> PropertyExpressionEngine::copyUnpublished() const
 {
     auto engine = createUnpublishedCopy();
 
@@ -745,7 +825,12 @@ Property* PropertyExpressionEngine::Copy() const
 
     engine->validator = validator;
     Private::copyExternalSources(*this, *engine);
+    return engine;
+}
 
+Property* PropertyExpressionEngine::Copy() const
+{
+    auto engine = copyUnpublished();
     engine->publishExpressionContainer();
     return engine.release();
 }

@@ -42,7 +42,13 @@ class XMLReader;
 
 namespace App
 {
-namespace Internal { struct RecomputeObjectAttachment; }
+class PropertyExpressionContainer;
+namespace Internal
+{
+struct RecomputeObjectAttachment;
+using ExpressionTransactionCopyFactory = PropertyExpressionContainer* (*)(
+    const PropertyExpressionContainer&);
+}  // namespace Internal
 
 class DocumentObject;
 class DocumentObjectExecReturn;
@@ -87,6 +93,7 @@ protected:
     // Copy factories publish once after the complete copy is initialized.
     void publishExpressionContainer();
     void publishExpressionCopy(const PropertyExpressionContainer& source);
+    void setTransactionCopyFactory(Internal::ExpressionTransactionCopyFactory factory);
     // History retirement also handles the rewrite because the copy is no longer replayable.
     bool visitTransactionCopyOwner(const std::function<void(const DocumentObject&)>& visitor) const;
     // Withdrawal prevents new registry lookups; it does not lease in-flight readers.
@@ -117,8 +124,7 @@ private:
     friend class Document;
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     friend class TransactionObject;
-    // Called while a transaction snapshot is still a fully formed object.
-    static void markTransactionSnapshot(const std::shared_ptr<Property>& property);
+    static std::shared_ptr<Property> copyTransactionSnapshot(const Property& original);
     static void withdrawTransactionSnapshot(Property* property);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);
@@ -346,6 +352,7 @@ protected:
 private:
     explicit PropertyExpressionEngine(RegistryPublication publication);
     static std::unique_ptr<PropertyExpressionEngine> createUnpublishedCopy();
+    std::unique_ptr<PropertyExpressionEngine> copyUnpublished() const;
 
     using Edge = std::pair<int, int>;
 // Note: use std::map instead of unordered_map to keep the binding order stable

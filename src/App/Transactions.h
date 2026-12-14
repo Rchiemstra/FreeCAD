@@ -358,10 +358,6 @@ protected:
         // properties (for example during a rename). Only this member owns a
         // transaction copy. Map node transfers carry the ownership with the
         // record, while the inherited pointer remains the replay view.
-        struct SnapshotDeleter
-        {
-            void operator()(Property* property) const;
-        };
         void captureSnapshot(const Property& original);
         void retireSnapshot();
         std::shared_ptr<Property> snapshot;

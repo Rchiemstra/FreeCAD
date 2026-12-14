@@ -23,6 +23,7 @@
  ***************************************************************************/
 
 #include <algorithm>
+#include <typeinfo>
 
 #include <boost/range/adaptor/map.hpp>
 #include <boost/range/algorithm/copy.hpp>
@@ -284,7 +285,15 @@ Cell* PropertySheet::createCell(CellAddress address)
 
 PropertySheet::PropertySheet(Sheet* _owner)
     : owner(_owner)
-{}
+{
+    setTransactionCopyFactory([](const App::PropertyExpressionContainer& source)
+                                  -> App::PropertyExpressionContainer* {
+        if (typeid(source) != typeid(PropertySheet)) {
+            return nullptr;
+        }
+        return new PropertySheet(static_cast<const PropertySheet&>(source));
+    });
+}
 
 PropertySheet::PropertySheet(const PropertySheet& other)
     : PropertyExpressionContainer(RegistryPublication::Deferred)
