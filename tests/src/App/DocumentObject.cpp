@@ -170,9 +170,13 @@ TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
     auto* source = _doc->addObject<App::FeatureTest>("Source");
     auto* local = _doc->addObject<App::FeatureTest>("LocalConsumer");
     auto* remote = foreign->addObject<App::FeatureTest>("RemoteConsumer");
+    auto* unrelated = _doc->addObject<App::FeatureTest>("Unrelated");
     ASSERT_NE(source, nullptr);
     ASSERT_NE(local, nullptr);
     ASSERT_NE(remote, nullptr);
+    ASSERT_NE(unrelated, nullptr);
+    const auto unrelatedAttachment = Internal::recomputeObjectAttachment(unrelated);
+    ASSERT_TRUE(unrelatedAttachment);
     source->Label.setValue("Reference Source Label");
     _doc->Label.setValue("Property Uses Document Label");
     EXPECT_TRUE(DocumentObject::getPropertyUses(nullptr).empty());
@@ -204,6 +208,10 @@ TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
         EXPECT_EQ(result, expected);
         EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
         EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        const auto token = unrelatedAttachment->target.lock();
+        ASSERT_TRUE(token);
+        EXPECT_EQ(token->xlinkReaders, 0U);
     });
     EXPECT_TRUE(visited);
     EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());

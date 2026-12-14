@@ -119,7 +119,7 @@ struct ObjectIdentifier::ReadScope::State
         return object;
     }
 
-    std::vector<DocumentObject*> readDocumentObjects(const Document* document)
+    std::vector<DocumentObject*> readDocumentObjectsByLabel(const Document* document, const char* label)
     {
         if (!documents.contains(document)) {
             return {};
@@ -137,9 +137,10 @@ struct ObjectIdentifier::ReadScope::State
             }
         }
         std::vector<DocumentObject*> result;
-        result.reserve(attachments.size());
         for (const auto& [object, attachment] : attachments) {
-            if (keepObject(object, attachment)) {
+            auto read = Document::readObjectAttachment(attachment);
+            if (read && read->object() == object && strcmp(object->Label.getValue(), label) == 0) {
+                objects.try_emplace(object, std::move(read));
                 result.push_back(object);
             }
         }
@@ -903,12 +904,8 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
                                                          const String& name,
                                                          std::bitset<32>& flags)
 {
-    DocumentObject* objectById = nullptr;
-    DocumentObject* objectByLabel = nullptr;
-
     if (!name.isRealString()) {
-        // No object found with matching label, try using name directly
-        objectById = ReadScope::current
+        auto* objectById = ReadScope::current
             ? ReadScope::current->state->readObjectByName(doc, static_cast<const char*>(name))
             : doc->getObject(static_cast<const char*>(name));
 
@@ -921,39 +918,27 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
         }
     }
 
-    const auto docObjects = ReadScope::current
-        ? ReadScope::current->state->readDocumentObjects(doc)
+    DocumentObject* objectByLabel = nullptr;
+    const auto* label = static_cast<const char*>(name);
+    const auto* scope = ReadScope::current;
+    const auto docObjects = scope
+        ? scope->state->readDocumentObjectsByLabel(doc, label)
         : doc->getObjects();
     for (auto docObject : docObjects) {
-        if (strcmp(docObject->Label.getValue(), static_cast<const char*>(name)) == 0) {
-            // Found object with matching label
-            if (objectByLabel) {
-                FC_WARN("duplicate object label " << doc->getName() << '#'
-                                                  << static_cast<const char*>(name));
-                return nullptr;
-            }
-            objectByLabel = docObject;
+        if (!scope && strcmp(docObject->Label.getValue(), label) != 0) {
+            continue;
         }
+        if (objectByLabel) {
+            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
+            return nullptr;
+        }
+        objectByLabel = docObject;
     }
 
-    if (!objectByLabel && !objectById) {  // Not found at all
-        return nullptr;
-    }
-    if (!objectByLabel) {  // Found by name
-        flags.set(ResolveByIdentifier);
-        return objectById;
-    }
-    if (!objectById) {  // Found by label
+    if (objectByLabel) {
         flags.set(ResolveByLabel);
-        return objectByLabel;
     }
-    if (objectByLabel == objectById) {  // Found by both name and label, same object
-        flags.set(ResolveByIdentifier);
-        flags.set(ResolveByLabel);
-        return objectByLabel;
-    }
-    flags.set(ResolveAmbiguous);
-    return nullptr;  // Found by both name and label, two different objects
+    return objectByLabel;
 }
 
 void ObjectIdentifier::resolve(ResolveResults& results) const
