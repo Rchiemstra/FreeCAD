@@ -1944,16 +1944,12 @@ void retireBacklinkPair(Internal::RecomputeBacklinkTarget& target,
 using PairedBacklinkTargets =
     std::unordered_map<const PropertyLinkBase*, std::weak_ptr<Internal::RecomputeBacklinkTarget>>;
 
-PairedBacklinkTargets*& pairedBacklinkTargets()
-{
-    static PairedBacklinkTargets* targets = nullptr;
-    return targets;
-}
+constinit PairedBacklinkTargets* pairedBacklinkTargets = nullptr;
 
 void bindPairedBacklinkTarget(const PropertyLinkBase& source,
                               const std::shared_ptr<Internal::RecomputeBacklinkTarget>& target)
 {
-    auto*& targets = pairedBacklinkTargets();
+    auto*& targets = pairedBacklinkTargets;
     if (!targets) {
         targets = new PairedBacklinkTargets;
     }
@@ -2078,7 +2074,7 @@ void App::DocumentObject::_addBackLinkPair(
 bool App::DocumentObject::_retireBackLinkPair(const PropertyLinkBase& source) noexcept
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto* targets = pairedBacklinkTargets();
+    auto* targets = pairedBacklinkTargets;
     if (!targets) {
         return false;
     }

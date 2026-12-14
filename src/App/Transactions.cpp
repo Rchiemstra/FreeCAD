@@ -999,12 +999,7 @@ void TransactionDocumentObject::applyDel(Document& Doc, TransactionalObject* pcO
             auto list = obj->getOutList();
             const auto& sources = obj->getOutListSources();
             for (std::size_t i = 0; i < list.size(); ++i) {
-                if (sources[i]) {
-                    list[i]->_removeBackLink(obj, sources[i]);
-                }
-                else {
-                    list[i]->_removeBackLink(obj);
-                }
+                list[i]->_removeBackLink(obj, sources[i]);
             }
         }
 
@@ -1013,12 +1008,7 @@ void TransactionDocumentObject::applyDel(Document& Doc, TransactionalObject* pcO
             const auto& sources = obj->getOutListPropSources();
             for (std::size_t i = 0; i < list.size(); ++i) {
                 const auto& [fromObj, fromProp, toObj, toProp] = list[i];
-                if (sources[i]) {
-                    toObj->_removeBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str(), sources[i]);
-                }
-                else {
-                    toObj->_removeBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str());
-                }
+                toObj->_removeBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str(), sources[i]);
             }
         }
 
@@ -1038,12 +1028,7 @@ void TransactionDocumentObject::applyNew(Document& Doc, TransactionalObject* pcO
             auto list = obj->getOutList();
             const auto& sources = obj->getOutListSources();
             for (std::size_t i = 0; i < list.size(); ++i) {
-                if (sources[i]) {
-                    list[i]->_addBackLink(obj, sources[i]);
-                }
-                else {
-                    list[i]->_addBackLink(obj);
-                }
+                list[i]->_addBackLink(obj, sources[i]);
             }
         }
 
@@ -1052,12 +1037,7 @@ void TransactionDocumentObject::applyNew(Document& Doc, TransactionalObject* pcO
             const auto& sources = obj->getOutListPropSources();
             for (std::size_t i = 0; i < list.size(); ++i) {
                 const auto& [fromObj, fromProp, toObj, toProp] = list[i];
-                if (sources[i]) {
-                    toObj->_addBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str(), sources[i]);
-                }
-                else {
-                    toObj->_addBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str());
-                }
+                toObj->_addBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str(), sources[i]);
             }
         }
     }

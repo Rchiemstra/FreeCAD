@@ -1867,6 +1867,98 @@ TEST_F(PropertyLinksReferenceRegistryTest, ChangingACompoundTargetRetiresOnlyIts
     EXPECT_EQ(_ownerC->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, UnresolvedXLinkNameWithdrawsOnlyVisibleBacklinks)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("NamedTarget");
+    ASSERT_NE(target, nullptr);
+    auto* visible = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "VisibleExternal"));
+    auto* hidden = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "HiddenExternal"));
+    ASSERT_NE(visible, nullptr);
+    ASSERT_NE(hidden, nullptr);
+    hidden->setScope(App::LinkScope::Hidden);
+    visible->setValue(target, "Face1");
+    hidden->setValue(target, "Face2");
+    const auto visibleEdges = target->getInListProp();
+    ASSERT_EQ(visibleEdges.size(), 1U);
+    ASSERT_EQ(target->getInList(), std::vector<App::DocumentObject*> {_ownerA});
+
+    hidden->setValue(std::string(), std::string("MissingHidden"), {"Face2"});
+    EXPECT_EQ(hidden->getValue(), nullptr);
+    EXPECT_STREQ(hidden->getObjectName(), "MissingHidden");
+    EXPECT_EQ(target->getInList(), std::vector<App::DocumentObject*> {_ownerA});
+    EXPECT_EQ(target->getInListProp(), visibleEdges);
+
+    visible->setValue(std::string(), std::string("MissingVisible"), {"Face1"});
+    EXPECT_EQ(visible->getValue(), nullptr);
+    EXPECT_STREQ(visible->getObjectName(), "MissingVisible");
+    EXPECT_TRUE(target->getInList().empty());
+    EXPECT_TRUE(target->getInListProp().empty());
+
+    visible->setValue(std::string(), std::string("NamedTarget"), {"Face3"});
+    EXPECT_EQ(visible->getValue(), target);
+    EXPECT_STREQ(visible->getSubName(), "Face3");
+    EXPECT_EQ(target->getInList(), std::vector<App::DocumentObject*> {_ownerA});
+    EXPECT_EQ(target->getInListProp(), visibleEdges);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, NamedExternalRebindingAndCompoundEnumeration)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("named_external_source");
+    ASSERT_NE(source.document, nullptr);
+    auto* foreign = source.document->addObject<App::FeatureTest>("ForeignTarget");
+    auto* local = _doc->addObject<App::FeatureTest>("LocalTarget");
+    ASSERT_NE(foreign, nullptr);
+    ASSERT_NE(local, nullptr);
+    const auto path = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(path.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "NamedLink"));
+    auto* compound = dynamic_cast<App::PropertyXLinkList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkList", "NamedList"));
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(compound, nullptr);
+
+    link->setValue(std::string {}, std::string {"LocalTarget"}, std::vector<std::string> {});
+    ASSERT_EQ(link->getValue(), local);
+    EXPECT_EQ(local->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+    link->setValue(std::string {path}, std::string {"ForeignTarget"},
+                   std::vector<std::string> {"Face1"});
+    ASSERT_EQ(link->getValue(), foreign);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(local->getInList().empty());
+    EXPECT_EQ(foreign->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+    compound->append(foreign);
+    compound->append(nullptr);
+    compound->append(local);
+    std::vector<App::DocumentObject*> objects;
+    compound->getLinks(objects);
+    EXPECT_EQ(objects, (std::vector<App::DocumentObject*> {foreign, local}));
+    std::vector<std::string> subs;
+    objects.clear();
+    compound->getLinks(objects, false, &subs);
+    EXPECT_EQ(objects, (std::vector<App::DocumentObject*> {foreign, local}));
+    EXPECT_EQ(subs, (std::vector<std::string> {"", ""}));
+    auto* hidden = dynamic_cast<App::PropertyXLinkList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkList", "HiddenList"));
+    ASSERT_NE(hidden, nullptr);
+    hidden->setScope(App::LinkScope::Hidden);
+    hidden->append(foreign);
+    hidden->append(local);
+    objects.clear();
+    hidden->getLinks(objects);
+    EXPECT_TRUE(objects.empty());
+    hidden->getLinks(objects, true);
+    EXPECT_EQ(objects, (std::vector<App::DocumentObject*> {foreign, local}));
+    link->setValue(std::string {}, std::string {}, std::vector<std::string> {});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_EQ(foreign->getInList(), (std::vector<App::DocumentObject*> {_ownerA, _ownerA}));
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterExcludesOwnerDocumentClose)
 {
     auto* owner = _doc->addObject<App::FeatureTest>("CloseOwner");

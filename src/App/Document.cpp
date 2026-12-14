@@ -9411,6 +9411,13 @@ void Document::removeObject(const DocumentObject* object)
     }
 }
 
+static void requireInactiveLinkSetter(const DocumentObject* object)
+{
+    if (Internal::PropertyLinkSetterScope::owns(object)) {
+        throw Base::RuntimeError("cannot remove an object while its link setter is active");
+    }
+}
+
 /// Remove an object out of the document
 void Document::removeObject(const char* sName)
 {
@@ -9425,9 +9432,7 @@ void Document::removeObject(const char* sName)
         return;
     }
 
-    if (Internal::PropertyLinkSetterScope::owns(pos->second)) {
-        throw Base::RuntimeError("cannot remove an object while its link setter is active");
-    }
+    requireInactiveLinkSetter(pos->second);
 
     if (pos->second->testStatus(ObjectStatus::Remove)) {
         FC_LOG("Avoid recursive deletion of " << pos->second->getFullName());
@@ -9449,9 +9454,7 @@ void Document::removeObject(const char* sName)
 }
 void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions options)
 {
-    if (Internal::PropertyLinkSetterScope::owns(pcObject)) {
-        throw Base::RuntimeError("cannot remove an object while its link setter is active");
-    }
+    requireInactiveLinkSetter(pcObject);
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "_removeObject");
     if (!options.testFlag(RemoveObjectOption::MayRemoveWhileRecomputing) && testStatus(Document::Recomputing)) {
