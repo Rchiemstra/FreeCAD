@@ -1908,6 +1908,32 @@ TEST_F(DocumentCollaborationBoundaryTest, creationObserverRemovalUnderUndoRetire
     EXPECT_EQ(document()->getActiveObject(), existing);
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, createAndRemoveInOneTransactionKeepsOnlySurvivingEdit)
+{
+    auto* existing = document()->addObject<App::FeatureTest>("ExistingFeature");
+    ASSERT_NE(existing, nullptr);
+    existing->Integer.setValue(7);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("Edit with temporary feature"), 0);
+
+    auto* temporary = document()->addObject<App::FeatureTest>("TemporaryFeature");
+    ASSERT_NE(temporary, nullptr);
+    const auto temporaryId = temporary->getID();
+    document()->removeObject("TemporaryFeature");
+    EXPECT_EQ(document()->getObject("TemporaryFeature"), nullptr);
+    EXPECT_EQ(document()->getObjectByID(temporaryId), nullptr);
+    existing->Integer.setValue(8);
+    document()->commitTransaction();
+
+    ASSERT_TRUE(document()->undo());
+    EXPECT_EQ(existing->Integer.getValue(), 7);
+    EXPECT_EQ(document()->getObject("TemporaryFeature"), nullptr);
+    ASSERT_TRUE(document()->redo());
+    EXPECT_EQ(existing->Integer.getValue(), 8);
+    EXPECT_EQ(document()->getObject("TemporaryFeature"), nullptr);
+    EXPECT_EQ(document()->getObjectByID(temporaryId), nullptr);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, creationObserverOpenedTransactionRetainsRemovedObjectForUndo)
 {
     auto* existing = document()->addObject("App::FeatureTest", "ObserverActiveObject");

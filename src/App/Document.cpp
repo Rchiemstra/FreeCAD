@@ -9775,13 +9775,14 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         d->objectNameManager.removeExactName(pos->first);
         unregisterLabel(pcObject->Label.getStrValue());
 
-        // When the open transaction recorded this creation itself, removing
-        // the object in the same notification is net zero: cancel that record
-        // so undo cannot resurrect it. A transaction opened by the observer
-        // does not own the creation, so the removal is recorded normally and
-        // the transaction retains the detached object for undo.
+        // A creation and removal in the same transaction cancel each other.
+        // Drop the creation record without destroying the object. The document
+        // still owns it until removal from the model and its indexes is complete.
+        // During deferred delivery, this path is only for a queued creation
+        // that is discarded with the removal or an active creation notification.
         const bool creationRecordedByTransaction =
-            creationPending && !d->rollback && d->activeUndoTransaction
+            (creationPending || transientObject || !d->collaborationCommitNotificationBarrier)
+            && !d->rollback && d->activeUndoTransaction
             && d->activeUndoTransaction->isObjectNew(pcObject);
         // During transaction replay the object being restored is still owned by
         // the transaction being applied: its New record is what
@@ -9789,7 +9790,7 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         // applyChn pass operate on. Keep it alive detached and let that
         // transaction's destructor delete it after the replay finishes.
         const bool replayRetainsCreation =
-            creationRecordedByTransaction && d->undoing;
+            creationPending && creationRecordedByTransaction && d->undoing;
 
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {
@@ -9812,11 +9813,11 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
                 tobedestroyed.reset(pos->second);
             }
         }
-        else if ((options.testFlag(RemoveObjectOption::MayDestroyOutOfTransaction) && !d->rollback && !d->activeUndoTransaction)
-            || (options.testFlag(RemoveObjectOption::DestroyOnRollback) && d->rollback)) {
-            // if not saved in undo -> delete object later
-            std::unique_ptr<DocumentObject> delobj(pos->second);
-            tobedestroyed.swap(delobj);
+        else if (creationRecordedByTransaction
+                 || (options.testFlag(RemoveObjectOption::MayDestroyOutOfTransaction)
+                     && !d->rollback && !d->activeUndoTransaction)
+                 || (options.testFlag(RemoveObjectOption::DestroyOnRollback) && d->rollback)) {
+            tobedestroyed.reset(pos->second);
             tobedestroyed->setStatus(ObjectStatus::Destroy, true);
         }
 
