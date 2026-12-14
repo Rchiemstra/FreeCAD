@@ -2399,3 +2399,40 @@ TEST_F(PropertyLinksReferenceRegistryTest, PartialSourceReloadRetainsExternalLin
     EXPECT_STREQ(pendingLink->getSubName(), "Face3");
     EXPECT_TRUE(pendingLink->getValue()->getInListEx(false).contains(reopenedOwner));
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, MissingTargetOnSourceOpenCanBeRebound)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument source("xlink_open_missing_source");
+    ASSERT_NE(source.document, nullptr);
+    ASSERT_NE(source.document->addObject<App::FeatureTest>("Existing"), nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    ASSERT_TRUE(app.closeDocument(source.name.c_str()));
+    source.document = nullptr;
+
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "External"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(std::string(sourcePath), std::string("NewTarget"), {"Face1"});
+    EXPECT_EQ(link->getValue(), nullptr);
+    source.document = app.openDocument(sourcePath.c_str());
+    ASSERT_NE(source.document, nullptr);
+    source.name = source.document->getName();
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_EQ(link->getDocument(), source.document);
+    std::string message;
+    EXPECT_EQ(link->checkRestore(&message), 2);
+    EXPECT_NE(message.find("NewTarget"), std::string::npos);
+
+    auto* target = source.document->addObject<App::FeatureTest>("NewTarget");
+    ASSERT_NE(target, nullptr);
+    link->setValue(std::string(sourcePath), std::string("NewTarget"), {"Face1"});
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_EQ(link->checkRestore(), 0);
+    EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
+}
