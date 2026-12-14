@@ -2272,6 +2272,8 @@ private:
         Document& document;
     };
 
+    // Caller holds recomputeBacklinkMutex().
+    void requireReadableXLinkObjectsLocked() const;
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
     [[nodiscard]] static std::unique_ptr<XLinkObjectRead> readAttachedXLinkObject(
         const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected);

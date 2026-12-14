@@ -9934,6 +9934,13 @@ Document::XLinkObjectClear::~XLinkObjectClear()
     document.d->clearingXLinkObjects = false;
 }
 
+void Document::requireReadableXLinkObjectsLocked() const
+{
+    if (d->clearingXLinkObjects) {
+        throw Base::RuntimeError("Linked document objects are being replaced");
+    }
+}
+
 std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string_view name)
 {
     auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(collaborationService()).lock());
@@ -9941,9 +9948,7 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string
         throw Base::RuntimeError("Linked document is closing");
     }
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    if (d->clearingXLinkObjects) {
-        throw Base::RuntimeError("Linked document objects are being replaced");
-    }
+    requireReadableXLinkObjectsLocked();
     const auto it = d->xlinkTargets.find(name);
     if (it == d->xlinkTargets.end()) {
         return {};
@@ -9965,9 +9970,7 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
         throw Base::RuntimeError("Linked document is closing");
     }
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    if (document->d->clearingXLinkObjects) {
-        throw Base::RuntimeError("Linked document objects are being replaced");
-    }
+    document->requireReadableXLinkObjectsLocked();
     auto target = Internal::resolveRecomputeAttachmentLocked(attachment, *document, expected);
     if (!target) {
         return {};
