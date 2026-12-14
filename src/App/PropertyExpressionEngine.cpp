@@ -98,6 +98,12 @@ public:
         bool withdrawn = false;
     };
 
+    struct RewriteTarget
+    {
+        std::shared_ptr<PropertyExpressionContainer> snapshot;
+        PropertyExpressionContainer* container = nullptr;
+    };
+
     void insert(PropertyExpressionContainer* container,
                 const PropertyExpressionContainer* source = nullptr,
                 Internal::ExpressionTransactionCopyFactory factory = nullptr)
@@ -194,6 +200,24 @@ public:
             && (view == View::All || !it->second.detachedTransactionSnapshot);
     }
 
+    RewriteTarget readRewriteTarget(const Entry& entry)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(entry.container);
+        if (found == entries.end() || found->second.identity != entry.identity) {
+            return {};
+        }
+        const auto& current = found->second;
+        if (!current.detachedTransactionSnapshot) {
+            return {{}, current.container};
+        }
+        // A retired registration must not acquire a new shared read, even if
+        // a previously admitted callback still keeps the copy alive.
+        auto snapshot = current.ownedSnapshot.lock();
+        auto* container = snapshot.get();
+        return {std::move(snapshot), container};
+    }
+
 private:
     static std::optional<CopyOwner> originalCopyOwner(const Entry& source)
     {
@@ -220,16 +244,9 @@ void visitExpressionContainers(const Callback& callback)
 {
     auto& registry = expressionContainers();
     for (const auto& entry : registry.snapshot()) {
-        if (!registry.contains(entry)) {
-            continue;
-        }
-        if (entry.detachedTransactionSnapshot) {
-            if (const auto held = entry.ownedSnapshot.lock()) {
-                callback(*held);
-            }
-        }
-        else {
-            callback(*entry.container);
+        const auto target = registry.readRewriteTarget(entry);
+        if (target.container) {
+            callback(*target.container);
         }
     }
 }
