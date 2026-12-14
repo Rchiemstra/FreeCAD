@@ -173,12 +173,15 @@ TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
     ASSERT_NE(source, nullptr);
     ASSERT_NE(local, nullptr);
     ASSERT_NE(remote, nullptr);
+    source->Label.setValue("Reference Source Label");
+    _doc->Label.setValue("Property Uses Document Label");
     EXPECT_TRUE(DocumentObject::getPropertyUses(nullptr).empty());
     EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
 
     const auto localDistance = ObjectIdentifier::parse(local, "Distance");
     const auto localSubpath = ObjectIdentifier::parse(local, "Placement.Base.x");
     const auto remoteDistance = ObjectIdentifier::parse(remote, "Distance");
+    const auto remoteSubpath = ObjectIdentifier::parse(remote, "Placement.Base.x");
     local->setExpression(localDistance,
         std::shared_ptr<Expression>(Expression::parse(local, "Source.Distance")));
     local->setExpression(localSubpath,
@@ -186,11 +189,14 @@ TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
     const auto remoteReference = _docName + "#Source.Distance";
     remote->setExpression(remoteDistance,
         std::shared_ptr<Expression>(Expression::parse(remote, remoteReference.c_str())));
+    remote->setExpression(remoteSubpath, std::shared_ptr<Expression>(Expression::parse(
+        remote, "<<Property Uses Document Label>>#<<Reference Source Label>>.Distance")));
 
     const auto uses = DocumentObject::getPropertyUses(&source->Distance);
-    const std::set<ObjectIdentifier> expected {localDistance, localSubpath, remoteDistance};
+    const std::set<ObjectIdentifier> expected {
+        localDistance, localSubpath, remoteDistance, remoteSubpath};
     EXPECT_EQ(uses, expected);
-    ASSERT_EQ(uses.size(), 3U);
+    ASSERT_EQ(uses.size(), 4U);
     bool visited = false;
     DocumentObject::visitPropertyUses(&source->Distance, [&](const auto* owner, const auto& result) {
         visited = true;
@@ -216,11 +222,16 @@ TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
             EXPECT_EQ(use.getOwner(), remote);
             EXPECT_EQ(use.getProperty(), &remote->Distance);
         }
+        else if (use == remoteSubpath) {
+            EXPECT_EQ(use.getOwner(), remote);
+            EXPECT_EQ(use.getProperty(), &remote->Placement);
+        }
     }
     EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Placement).empty());
     local->clearExpression(localDistance);
     local->clearExpression(localSubpath);
     remote->clearExpression(remoteDistance);
+    remote->clearExpression(remoteSubpath);
     EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
 }
 
