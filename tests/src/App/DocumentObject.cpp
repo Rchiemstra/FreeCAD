@@ -7,9 +7,20 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentObjectGroup.h>
+#include <App/Expression.h>
+#include <App/FeatureTest.h>
+#include <App/Link.h>
+#include <App/ObjectIdentifier.h>
+#include <App/Part.h>
+#include <App/PropertyLinks.h>
 #include <App/GeoFeatureGroupExtension.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Interpreter.h>
+#include <QScopeGuard>
+#include <QTemporaryDir>
 
 using namespace App;
 
@@ -39,6 +50,504 @@ protected:
     App::Document* _doc {};
     // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 };
+
+namespace
+{
+class GroupWithObservedWrapper final : public DocumentObjectGroup
+{
+public:
+    PyObject* getPyObject() override
+    {
+        sawDocumentAdmission = getDocument()->collaborationService().closeAdmissionActive();
+        const auto attachment = Internal::recomputeObjectAttachment(this);
+        if (attachment) {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            if (const auto token = attachment->target.lock()) {
+                sawObjectAdmission = token->xlinkReaders != 0;
+            }
+        }
+        return DocumentObjectGroup::getPyObject();
+    }
+
+    bool sawDocumentAdmission {false};
+    bool sawObjectAdmission {false};
+};
+
+void expectPythonParent(DocumentObject& child, DocumentObject* parent)
+{
+    Base::PyGILStateLocker lock;
+    const Py::Object childWrapper(child.getPyObject(), true);
+    const auto parentWrapper = parent ? Py::Object(parent->getPyObject(), true) : Py::None();
+    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
+    ASSERT_NE(result, nullptr);
+    const Py::Object returned(result, true);
+    EXPECT_EQ(returned.ptr(), parentWrapper.ptr());
+}
+}  // namespace
+
+TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
+{
+    auto& application = App::GetApplication();
+    const auto firstName = application.getUniqueDocumentName("DocumentLookupFirst");
+    const auto secondName = application.getUniqueDocumentName("DocumentLookupSecond");
+    auto* first = application.newDocument(firstName.c_str());
+    auto* second = application.newDocument(secondName.c_str());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const auto closeDocuments = qScopeGuard([&] {
+        if (application.getDocument(secondName.c_str())) {
+            application.closeDocument(secondName.c_str());
+        }
+        if (application.getDocument(firstName.c_str())) {
+            application.closeDocument(firstName.c_str());
+        }
+    });
+
+    auto* owner = _doc->addObject<App::FeatureTest>("LookupOwner");
+    ASSERT_NE(owner, nullptr);
+    const ObjectIdentifier identifier(owner);
+    const auto lookup = [&](std::string value, bool quoted, bool forced, bool* ambiguous) {
+        ObjectIdentifier::ReadScope scope;
+        auto* document = identifier.getDocument(
+            ObjectIdentifier::String(std::move(value), quoted, forced), ambiguous);
+        if (document) {
+            EXPECT_TRUE(document->collaborationService().closeAdmissionActive());
+        }
+        return document;
+    };
+    bool ambiguous = false;
+    first->Label.setValue("First Lookup Label");
+    second->Label.setValue("Second Lookup Label");
+    EXPECT_EQ(lookup(firstName, false, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup("First Lookup Label", true, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    first->Label.setValue("Relabeled Lookup Document");
+    EXPECT_EQ(lookup("First Lookup Label", true, false, &ambiguous), nullptr);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup("Relabeled Lookup Document", true, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    second->Label.setValue("Relabeled Lookup Document");
+    ASSERT_STREQ(first->Label.getValue(), second->Label.getValue());
+    EXPECT_EQ(lookup("Relabeled Lookup Document", true, false, &ambiguous), nullptr);
+    EXPECT_TRUE(ambiguous);
+    ambiguous = false;
+    EXPECT_EQ(lookup(firstName, false, true, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    second->Label.setValue(firstName.c_str());
+    ambiguous = false;
+    EXPECT_EQ(lookup(firstName, false, false, &ambiguous), nullptr);
+    EXPECT_TRUE(ambiguous);
+    ambiguous = false;
+    EXPECT_EQ(lookup(firstName, false, true, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup(firstName, true, false, &ambiguous), second);
+    EXPECT_FALSE(ambiguous);
+}
+
+TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("PropertyUsesForeign");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        if (application.getDocument(foreignName.c_str())) {
+            application.closeDocument(foreignName.c_str());
+        }
+    });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("local.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+
+    auto* source = _doc->addObject<App::FeatureTest>("Source");
+    auto* local = _doc->addObject<App::FeatureTest>("LocalConsumer");
+    auto* remote = foreign->addObject<App::FeatureTest>("RemoteConsumer");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(local, nullptr);
+    ASSERT_NE(remote, nullptr);
+    EXPECT_TRUE(DocumentObject::getPropertyUses(nullptr).empty());
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
+
+    const auto localDistance = ObjectIdentifier::parse(local, "Distance");
+    const auto localSubpath = ObjectIdentifier::parse(local, "Placement.Base.x");
+    const auto remoteDistance = ObjectIdentifier::parse(remote, "Distance");
+    local->setExpression(localDistance,
+        std::shared_ptr<Expression>(Expression::parse(local, "Source.Distance")));
+    local->setExpression(localSubpath,
+        std::shared_ptr<Expression>(Expression::parse(local, "Source.Distance")));
+    const auto remoteReference = _docName + "#Source.Distance";
+    remote->setExpression(remoteDistance,
+        std::shared_ptr<Expression>(Expression::parse(remote, remoteReference.c_str())));
+
+    const auto uses = DocumentObject::getPropertyUses(&source->Distance);
+    const std::set<ObjectIdentifier> expected {localDistance, localSubpath, remoteDistance};
+    EXPECT_EQ(uses, expected);
+    ASSERT_EQ(uses.size(), 3U);
+    bool visited = false;
+    DocumentObject::visitPropertyUses(&source->Distance, [&](const auto* owner, const auto& result) {
+        visited = true;
+        EXPECT_EQ(owner, source);
+        EXPECT_EQ(result, expected);
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
+    });
+    EXPECT_TRUE(visited);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(foreign->collaborationService().closeAdmissionActive());
+    for (const auto& use : uses) {
+        if (use == localSubpath) {
+            EXPECT_EQ(use.getOwner(), local);
+            EXPECT_EQ(use.getProperty(), &local->Placement);
+            EXPECT_EQ(use.toString(), localSubpath.toString());
+        }
+        else if (use == localDistance) {
+            EXPECT_EQ(use.getOwner(), local);
+            EXPECT_EQ(use.getProperty(), &local->Distance);
+        }
+        else if (use == remoteDistance) {
+            EXPECT_EQ(use.getOwner(), remote);
+            EXPECT_EQ(use.getProperty(), &remote->Distance);
+        }
+    }
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Placement).empty());
+    local->clearExpression(localDistance);
+    local->clearExpression(localSubpath);
+    remote->clearExpression(remoteDistance);
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
+}
+
+TEST_F(DocumentObjectTest, firstParentWrapperKeepsTheParentAdmitted)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto ownedGroup = std::make_unique<GroupWithObservedWrapper>();
+    auto* group = ownedGroup.get();
+    ASSERT_NE(child, nullptr);
+    ASSERT_TRUE(_doc->addObject(group, "ObservedGroup"));
+    ownedGroup.release();
+    ASSERT_FALSE(group->addObject(child).empty());
+
+    Base::PyGILStateLocker lock;
+    const Py::Object childWrapper(child->getPyObject(), true);
+    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
+    ASSERT_NE(result, nullptr);
+    const Py::Object parent(result, true);
+    EXPECT_NE(parent.ptr(), Py_None);
+    EXPECT_TRUE(group->sawDocumentAdmission);
+    EXPECT_TRUE(group->sawObjectAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)
+{
+    auto* child = _doc->addObject("App::FeatureTest", "Child");
+    auto* first = _doc->addObject<App::DocumentObjectGroup>("FirstGroup");
+    auto* second = _doc->addObject<App::DocumentObjectGroup>("SecondGroup");
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    EXPECT_FALSE(child->getFirstParentName());
+    expectPythonParent(*child, nullptr);
+    auto* link = freecad_cast<App::PropertyLink*>(
+        first->addDynamicProperty("App::PropertyLink", "Reference"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(child);
+    ASSERT_FALSE(second->addObject(child).empty());
+    auto [keys, complete] = child->getFirstParentKeys();
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(keys.size(), 2);
+    EXPECT_EQ(keys[0].first, child);
+    EXPECT_EQ(keys[1].first, first);
+    EXPECT_FALSE(keys[1].second.owner_before(first->getIncarnation()));
+    EXPECT_FALSE(first->getIncarnation().owner_before(keys[1].second));
+    EXPECT_EQ(child->getFirstParentKeys(first).first.size(), 1);
+    EXPECT_TRUE(child->getFirstParentKeys(child).first.empty());
+    ASSERT_TRUE(child->getFirstParentName());
+    EXPECT_EQ(*child->getFirstParentName(), "FirstGroup");
+    expectPythonParent(*child, first);
+    link->setValue(nullptr);
+    ASSERT_TRUE(child->getFirstParentName());
+    EXPECT_EQ(*child->getFirstParentName(), "SecondGroup");
+    expectPythonParent(*child, second);
+    auto [secondKeys, secondComplete] = child->getFirstParentKeys();
+    ASSERT_TRUE(secondComplete);
+    ASSERT_EQ(secondKeys.size(), 2);
+    EXPECT_EQ(secondKeys.back().first, second);
+    second->removeObject(child);
+    EXPECT_FALSE(child->getFirstParentName());
+    expectPythonParent(*child, nullptr);
+}
+
+TEST_F(DocumentObjectTest, firstParentNameIncludesGroupsFromAnotherDocument)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("ForeignGroups");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        if (application.getDocument(foreignName.c_str())) {
+            application.closeDocument(foreignName.c_str());
+        }
+    });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("local.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+
+    auto* child = _doc->addObject<App::DocumentObject>("Child");
+    auto* localGroup = _doc->addObject<App::DocumentObjectGroup>("LocalGroup");
+    auto* foreignPart = foreign->addObject<App::Part>("ForeignPart");
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(localGroup, nullptr);
+    ASSERT_NE(foreignPart, nullptr);
+    auto* link = freecad_cast<App::PropertyXLink*>(
+        foreignPart->addDynamicProperty("App::PropertyXLink", "Reference"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(child);
+    ASSERT_FALSE(localGroup->addObject(child).empty());
+    EXPECT_EQ(child->getFirstParentName(), "ForeignPart");
+    expectPythonParent(*child, foreignPart);
+    auto [keys, complete] = child->getFirstParentKeys();
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(keys.size(), 2);
+    EXPECT_EQ(keys.back().first, foreignPart);
+    EXPECT_EQ(child->getFirstParentKeys(foreignPart).first.size(), 1);
+
+    ASSERT_TRUE(application.closeDocument(foreignName.c_str()));
+    EXPECT_EQ(child->getFirstParentName(), "LocalGroup");
+    expectPythonParent(*child, localGroup);
+}
+
+TEST_F(DocumentObjectTest, recursiveParentsIncludeForeignLinksAndOrderedPaths)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("ForeignParents");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        if (application.getDocument(foreignName.c_str())) {
+            application.closeDocument(foreignName.c_str());
+        }
+    });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("local.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* inner = _doc->addObject<App::Part>("Inner");
+    auto* outer = _doc->addObject<App::Part>("Outer");
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(outer, nullptr);
+    ASSERT_FALSE(inner->addObject(child).empty());
+    ASSERT_FALSE(outer->addObject(inner).empty());
+    auto parents = child->getParents();
+    ASSERT_EQ(parents.size(), 1);
+    EXPECT_EQ(parents[0].first, outer);
+    EXPECT_EQ(parents[0].second, "Inner.Child.");
+
+    auto* linked = foreign->addObject<App::Link>("ForeignLink");
+    ASSERT_NE(linked, nullptr);
+    linked->LinkedObject.setValue(inner);
+    parents = child->getParents();
+    EXPECT_THAT(parents, testing::UnorderedElementsAre(
+        testing::Pair(outer, "Inner.Child."), testing::Pair(linked, "Child.")));
+
+    std::vector<std::string> labels;
+    child->visitParents(0, [&](const auto& paths) {
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
+        for (const auto& [parent, path] : paths) {
+            labels.push_back(parent->Label.getStrValue());
+        }
+    });
+    EXPECT_THAT(labels, testing::UnorderedElementsAre("Outer", "ForeignLink"));
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(foreign->collaborationService().closeAdmissionActive());
+
+    Base::PyGILStateLocker lock;
+    const Py::Object wrapper(child->getPyObject(), true);
+    const Py::Object result(PyObject_GetAttrString(wrapper.ptr(), "Parents"), true);
+    ASSERT_TRUE(PyList_Check(result.ptr()));
+    ASSERT_EQ(PyList_Size(result.ptr()), static_cast<Py_ssize_t>(parents.size()));
+    for (Py_ssize_t i = 0; i < PyList_Size(result.ptr()); ++i) {
+        auto* tuple = PyList_GetItem(result.ptr(), i);
+        ASSERT_TRUE(PyTuple_Check(tuple));
+        ASSERT_EQ(PyTuple_Size(tuple), 2);
+        const Py::Object parentWrapper(parents[i].first->getPyObject(), true);
+        EXPECT_EQ(PyTuple_GetItem(tuple, 0), parentWrapper.ptr());
+        ASSERT_TRUE(PyUnicode_Check(PyTuple_GetItem(tuple, 1)));
+        EXPECT_STREQ(PyUnicode_AsUTF8(PyTuple_GetItem(tuple, 1)), parents[i].second.c_str());
+    }
+}
+
+TEST_F(DocumentObjectTest, moveKeepsSharedInputAndMovesUnsharedInput)
+{
+    auto& application = App::GetApplication();
+    const auto destinationName = application.getUniqueDocumentName("MoveDestination");
+    auto* destination = application.newDocument(destinationName.c_str());
+    ASSERT_NE(destination, nullptr);
+    const auto closeDestination = qScopeGuard([&] {
+        application.closeDocument(destinationName.c_str());
+    });
+
+    auto* moving = _doc->addObject<DocumentObject>("Moving");
+    auto* remaining = _doc->addObject<DocumentObject>("Remaining");
+    auto* shared = _doc->addObject<DocumentObject>("SharedInput");
+    auto* exclusive = _doc->addObject<DocumentObject>("ExclusiveInput");
+    ASSERT_NE(moving, nullptr);
+    ASSERT_NE(remaining, nullptr);
+    ASSERT_NE(shared, nullptr);
+    ASSERT_NE(exclusive, nullptr);
+    auto* movingShared = freecad_cast<App::PropertyLink*>(
+        moving->addDynamicProperty("App::PropertyLink", "Shared"));
+    auto* movingExclusive = freecad_cast<App::PropertyLink*>(
+        moving->addDynamicProperty("App::PropertyLink", "Exclusive"));
+    auto* remainingShared = freecad_cast<App::PropertyLink*>(
+        remaining->addDynamicProperty("App::PropertyLink", "Shared"));
+    ASSERT_NE(movingShared, nullptr);
+    ASSERT_NE(movingExclusive, nullptr);
+    ASSERT_NE(remainingShared, nullptr);
+    movingShared->setValue(shared);
+    movingExclusive->setValue(exclusive);
+    remainingShared->setValue(shared);
+
+    auto* result = destination->moveObject(moving, true);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->getDocument(), destination);
+    EXPECT_EQ(_doc->getObject("Moving"), nullptr);
+    EXPECT_EQ(_doc->getObject("ExclusiveInput"), nullptr);
+    EXPECT_EQ(_doc->getObject("SharedInput"), shared);
+    EXPECT_EQ(remainingShared->getValue(), shared);
+    auto* copiedShared = destination->getObject("SharedInput");
+    auto* copiedExclusive = destination->getObject("ExclusiveInput");
+    ASSERT_NE(copiedShared, nullptr);
+    ASSERT_NE(copiedExclusive, nullptr);
+    EXPECT_NE(copiedShared, shared);
+    auto* resultShared = freecad_cast<App::PropertyLink*>(result->getPropertyByName("Shared"));
+    auto* resultExclusive = freecad_cast<App::PropertyLink*>(result->getPropertyByName("Exclusive"));
+    ASSERT_NE(resultShared, nullptr);
+    ASSERT_NE(resultExclusive, nullptr);
+    EXPECT_EQ(resultShared->getValue(), copiedShared);
+    EXPECT_EQ(resultExclusive->getValue(), copiedExclusive);
+}
+
+TEST_F(DocumentObjectTest, dependencyDocumentVisitorAdmitsDistinctTransitiveDocuments)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("ForeignDependencies");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] { application.closeDocument(foreignName.c_str()); });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("local.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+
+    auto* root = _doc->addObject<App::Part>("Root");
+    auto* link = _doc->addObject<App::Link>("Instance");
+    auto* foreignPart = foreign->addObject<App::Part>("ForeignPart");
+    auto* child = foreign->addObject<DocumentObject>("Child");
+    ASSERT_NE(root, nullptr);
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(foreignPart, nullptr);
+    ASSERT_NE(child, nullptr);
+    ASSERT_FALSE(foreignPart->addObject(child).empty());
+    link->LinkedObject.setValue(foreignPart);
+    ASSERT_FALSE(root->addObject(link).empty());
+
+    int calls = 0;
+    DocumentObject::visitDependencyDocuments(root, [&](const auto& documents) {
+        ++calls;
+        EXPECT_THAT(documents, testing::ElementsAre(_doc, foreign));
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
+    });
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(foreign->collaborationService().closeAdmissionActive());
+
+    DocumentObject detached;
+    DocumentObject::visitDependencyDocuments(&detached, [&](const auto&) {
+        ADD_FAILURE() << "Detached dependency root was visited";
+    });
+}
+
+TEST_F(DocumentObjectTest, attachedObjectVisitorKeepsObjectAndDocumentAdmitted)
+{
+    auto* object = _doc->addObject<DocumentObject>("Selection");
+    ASSERT_NE(object, nullptr);
+    const auto attachment = Internal::recomputeObjectAttachment(object);
+    ASSERT_TRUE(attachment);
+    std::string name;
+    DocumentObject::visitAttachedObject(object, [&](const DocumentObject& attached) {
+        EXPECT_EQ(&attached, object);
+        name = attached.getNameInDocument();
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        const auto token = attachment->target.lock();
+        ASSERT_TRUE(token);
+        EXPECT_GT(token->xlinkReaders, 0);
+    });
+    EXPECT_EQ(name, "Selection");
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+
+    DocumentObject detached;
+    DocumentObject::visitAttachedObject(&detached, [&](const DocumentObject&) {
+        ADD_FAILURE() << "Detached selection was visited";
+    });
+    DocumentObject::visitAttachedObject(nullptr, [&](const DocumentObject&) {
+        ADD_FAILURE() << "Null selection was visited";
+    });
+}
+
+TEST_F(DocumentObjectTest, attachedParentVisitorKeepsRootAndParentsAdmitted)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* parent = _doc->addObject<App::Part>("Parent");
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(parent, nullptr);
+    ASSERT_FALSE(parent->addObject(child).empty());
+    const auto childAttachment = Internal::recomputeObjectAttachment(child);
+    const auto parentAttachment = Internal::recomputeObjectAttachment(parent);
+    ASSERT_TRUE(childAttachment);
+    ASSERT_TRUE(parentAttachment);
+    int calls = 0;
+    DocumentObject::visitAttachedParents(child, 0, [&](const DocumentObject& root, auto&& paths) {
+        ++calls;
+        EXPECT_EQ(&root, child);
+        ASSERT_EQ(paths.size(), 1U);
+        EXPECT_EQ(paths.front().first, parent);
+        EXPECT_EQ(paths.front().second, "Child.");
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        const auto childToken = childAttachment->target.lock();
+        const auto parentToken = parentAttachment->target.lock();
+        ASSERT_TRUE(childToken);
+        ASSERT_TRUE(parentToken);
+        EXPECT_GT(childToken->xlinkReaders, 0);
+        EXPECT_GT(parentToken->xlinkReaders, 0);
+    });
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+
+    DocumentObject detached;
+    DocumentObject::visitAttachedParents(&detached, 0,
+        [&](const DocumentObject&, auto&&) { ADD_FAILURE() << "Detached root was visited"; });
+    DocumentObject::visitAttachedParents(nullptr, 0,
+        [&](const DocumentObject&, auto&&) { ADD_FAILURE() << "Null root was visited"; });
+    int detachedCalls = 0;
+    detached.visitParents(0, [&](auto&& paths) {
+        ++detachedCalls;
+        EXPECT_TRUE(paths.empty());
+    });
+    EXPECT_EQ(detachedCalls, 1);
+}
 
 
 TEST_F(DocumentObjectTest, getSubObjectList)

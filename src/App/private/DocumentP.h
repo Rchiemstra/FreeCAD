@@ -79,6 +79,8 @@ namespace Internal
 {
 class SpreadsheetDerivedCacheOperation;
 struct CollaborationServiceLifetimeGate;
+struct DocumentFileNameState;
+struct RecomputeBacklinkTarget;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 // Deterministic failure injection for deferred external recompute tests.
 inline std::atomic<int> failNextDeferredExternalEnqueue {0};
@@ -202,6 +204,10 @@ struct DocumentP
     std::vector<DocumentObject*> objectArray;
     std::unordered_set<App::DocumentObject*> touchedObjs;
     std::unordered_map<std::string, DocumentObject*> objectMap;
+    // Published with the attachment token, under recomputeBacklinkMutex.
+    std::map<std::string, std::weak_ptr<Internal::RecomputeBacklinkTarget>, std::less<>> xlinkTargets;
+    std::size_t xlinkObjectReaders {0};
+    bool clearingXLinkObjects {false};
     Base::UniqueNameManager objectNameManager;
     Base::UniqueNameManager objectLabelManager;
     std::unordered_map<long, DocumentObject*> objectIdMap;
@@ -295,6 +301,7 @@ struct DocumentP
     mutable std::mutex transactionHistoryMutex;
     std::thread::id collaborationOwnerThread {std::this_thread::get_id()};
     std::array<char, 1024> collaborationCommitPoisonDiagnostic {};
+    std::shared_ptr<Internal::DocumentFileNameState> fileNameState;
     std::bitset<32> StatusBits;
     unsigned int UndoMemSize {0};
     unsigned int UndoMaxStackSize {20};

@@ -29,6 +29,7 @@
 #include <QtCore/qtextstream.h>
 
 #include <deque>
+#include <functional>
 #include <list>
 #include <vector>
 #include <list>
@@ -71,6 +72,7 @@ class GeometryJobManager;
 class CollaborationRegistry;
 class ApplicationDirectories;
 class ApplicationObserver;
+class ApplicationPy;
 class Property;
 class AutoTransaction;
 class ExtensionContainer;
@@ -1051,7 +1053,7 @@ private:
     std::unique_ptr<CollaborationRegistry> _collaborationRegistry;
     std::unique_ptr<PreparedEditExecutor> _preparedEditExecutor;
     std::unique_ptr<GeometryJobManager> _geometryJobManager;
-    std::mutex _collaborationServiceLifetimeMutex;
+    mutable std::mutex _collaborationServiceLifetimeMutex;
     std::unordered_map<const DocumentCollaborationService*,
                        std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
         _collaborationServiceLifetimeGates;
@@ -1077,15 +1079,18 @@ private:
     [[nodiscard]] std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
     collaborationServiceLifetimeGate(const DocumentCollaborationService& service);
     [[nodiscard]] std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
-    activeCollaborationServiceLifetimeGates();
+    activeCollaborationServiceLifetimeGates() const;
+    friend class ApplicationPy;
+    friend class DocumentObject;
+    friend class ObjectIdentifier;
+    void visitLinksTo(
+        const DocumentObject* object, int options, int maxCount,
+        const std::function<void(const std::set<DocumentObject*>&)>& visitor) const;
     void unregisterCollaborationServiceLifetime(const DocumentCollaborationService* service);
 
     bool _isRestoring{false};
     bool _allowPartial{false};
     bool _isClosingAll{false};
-
-    // for estimate max link depth
-    int _objCount{-1};
 
     friend class AutoTransaction;
     friend class Document;

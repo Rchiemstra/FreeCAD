@@ -57,6 +57,7 @@
 #include <cmath>
 #include <cctype>
 #include <limits>
+#include <optional>
 #include <Standard_Failure.hxx>
 #include <Standard_Version.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
@@ -1347,17 +1348,16 @@ std::vector<InterferenceLeaf> collectInterferenceLeaves(
     return leaves;
 }
 
-bool resolveInterferenceComponentOccurrence(
+namespace
+{
+
+bool resolveAdmittedComponentOccurrence(
     const App::DocumentObject* root,
     App::DocumentObject* selObj,
     const std::string& subName,
     InterferenceComponentOccurrence& out
 )
 {
-    out = {};
-    if (!isInterferenceRoot(root) || !selObj || !root->isAttachedToDocument()) {
-        return false;
-    }
 
     const std::string normalizedSub = normalizeInterferenceSubName(selObj, subName);
     auto names = Base::Tools::splitSubName(normalizedSub);
@@ -1608,6 +1608,28 @@ bool resolveInterferenceComponentOccurrence(
     return false;
 }
 
+
+}  // namespace
+
+bool resolveInterferenceComponentOccurrence(
+    const App::DocumentObject* root,
+    App::DocumentObject* selObj,
+    const std::string& subName,
+    InterferenceComponentOccurrence& out
+)
+{
+    out = {};
+    bool resolved = false;
+    App::DocumentObject::visitAttachedObject(root, [&](const App::DocumentObject& attachedRoot) {
+        if (!isInterferenceRoot(&attachedRoot)) {
+            return;
+        }
+        App::DocumentObject::visitAttachedObject(selObj, [&](const App::DocumentObject&) {
+            resolved = resolveAdmittedComponentOccurrence(&attachedRoot, selObj, subName, out);
+        });
+    });
+    return resolved;
+}
 
 std::vector<InterferenceLeaf> reposeInterferenceLeaves(
     const App::DocumentObject* root,
@@ -2123,96 +2145,123 @@ std::string normalizeInterferenceSubName(App::DocumentObject* obj, const std::st
     return candidate.empty() ? subName : candidate;
 }
 
-App::DocumentObject* resolveInterferenceHostFromHandles(
-    const std::vector<InterferenceSelectionHandle>& handles,
-    App::DocumentObject* editModeAssemblyOrNull
+namespace
+{
+
+std::vector<const InterferenceSelectionHandle*> selectionEndpoints(
+    const std::vector<InterferenceSelectionHandle>& handles
 )
 {
-    // Every whole-object or subelement selection with a live object is an endpoint.
     std::vector<const InterferenceSelectionHandle*> endpoints;
     endpoints.reserve(handles.size());
     for (const auto& handle : handles) {
-        if (!handle.object || !handle.object->isAttachedToDocument()) {
-            continue;
+        if (handle.object && handle.object->isAttachedToDocument()) {
+            endpoints.push_back(&handle);
         }
-        endpoints.push_back(&handle);
     }
+    return endpoints;
+}
 
-    auto candidateRootsFor = [](App::DocumentObject* obj) {
-        std::vector<App::DocumentObject*> roots;
-        if (!obj || !obj->isAttachedToDocument()) {
-            return roots;
-        }
-        if (isInterferenceRoot(obj)) {
-            roots.push_back(obj);
-        }
-        for (const auto& parent : obj->getParents()) {
-            if (parent.first && isInterferenceRoot(parent.first)
-                && parent.first->isAttachedToDocument()) {
-                roots.push_back(parent.first);
-            }
-        }
-        return roots;
-    };
+struct InterferenceHostSelection
+{
+    App::DocumentObject* host = nullptr;
+    std::optional<InterferenceSelectionScope> pairScope;
+};
 
-    auto sameDocAsEdit = [&](App::DocumentObject* root) {
-        return !editModeAssemblyOrNull || !editModeAssemblyOrNull->getDocument()
-            || (root->getDocument() == editModeAssemblyOrNull->getDocument());
-    };
+std::vector<App::DocumentObject*> interferenceRootCandidates(
+    App::DocumentObject* endpoint,
+    const App::DocumentObject::ParentPaths& parents
+)
+{
+    std::vector<App::DocumentObject*> roots;
+    if (isInterferenceRoot(endpoint)) {
+        roots.push_back(endpoint);
+    }
+    for (const auto& [parent, path] : parents) {
+        if (isInterferenceRoot(parent)) {
+            roots.push_back(parent);
+        }
+    }
+    return roots;
+}
 
-    // Exact two endpoints: try a shared interference root (may be a common ancestor).
+InterferenceHostSelection selectInterferenceHost(
+    const std::vector<InterferenceSelectionHandle>& handles,
+    const std::vector<const InterferenceSelectionHandle*>& endpoints,
+    App::DocumentObject* editModeAssemblyOrNull
+)
+{
     if (endpoints.size() == 2) {
-        const auto& ha = *endpoints[0];
-        const auto& hb = *endpoints[1];
-        auto rootsA = candidateRootsFor(ha.object);
-        auto rootsB = candidateRootsFor(hb.object);
-
-        App::DocumentObject* bestRoot = nullptr;
+        auto* first = endpoints[0]->object;
+        auto* second = endpoints[1]->object;
+        const auto* editDocument = editModeAssemblyOrNull
+            ? editModeAssemblyOrNull->getDocument() : nullptr;
+        InterferenceHostSelection selected;
         int bestDepth = -1;
-        for (auto* root : rootsA) {
-            if (!root || !sameDocAsEdit(root)) {
-                continue;
-            }
-            if (std::find(rootsB.begin(), rootsB.end(), root) == rootsB.end()) {
-                continue;
-            }
-            const auto scope = resolveInterferenceSelectionScope(root, handles);
-            if (scope.mode != InterferenceScanScopeMode::SelectedPair
-                || scope.subelementHandleCount != 2
-                || scope.distinctOccurrenceCount != 2) {
-                continue;
-            }
-            // Prefer the deepest common root (most parents).
-            const int depth = static_cast<int>(root->getParents().size());
-            if (depth > bestDepth) {
-                bestDepth = depth;
-                bestRoot = root;
-            }
-        }
-        if (bestRoot) {
-            return bestRoot;
+        // Keep both parent results admitted throughout root ranking and pair resolution.
+        App::DocumentObject::visitAttachedParents(
+            first,
+            0,
+            [&](const App::DocumentObject&, const App::DocumentObject::ParentPaths& parentsA) {
+                App::DocumentObject::visitAttachedParents(
+                    second,
+                    0,
+                    [&](const App::DocumentObject&, const App::DocumentObject::ParentPaths& parentsB) {
+                        const auto rootsA = interferenceRootCandidates(first, parentsA);
+                        const auto rootsB = interferenceRootCandidates(second, parentsB);
+                        for (auto* root : rootsA) {
+                            if ((editDocument && root->getDocument() != editDocument)
+                                || std::find(rootsB.begin(), rootsB.end(), root) == rootsB.end()) {
+                                continue;
+                            }
+                            auto scope = resolveInterferenceSelectionScope(root, handles);
+                            if (scope.mode != InterferenceScanScopeMode::SelectedPair
+                                || scope.subelementHandleCount != 2
+                                || scope.distinctOccurrenceCount != 2) {
+                                continue;
+                            }
+                            const int depth = static_cast<int>(root->getParents().size());
+                            if (depth > bestDepth) {
+                                bestDepth = depth;
+                                selected = {root, std::move(scope)};
+                            }
+                        }
+                    });
+            });
+        if (selected.host) {
+            return selected;
         }
     }
 
     if (editModeAssemblyOrNull && isInterferenceRoot(editModeAssemblyOrNull)
         && editModeAssemblyOrNull->isAttachedToDocument()) {
-        return editModeAssemblyOrNull;
+        return {editModeAssemblyOrNull, std::nullopt};
     }
 
     // No edit-mode assembly: keep selected-root support for general scans.
     for (const auto& handle : handles) {
         if (handle.object && !handle.subName.empty() && isInterferenceRoot(handle.object)
             && handle.object->isAttachedToDocument()) {
-            return handle.object;
+            return {handle.object, std::nullopt};
         }
     }
     for (const auto& handle : handles) {
         if (handle.object && handle.subName.empty() && isInterferenceRoot(handle.object)
             && handle.object->isAttachedToDocument()) {
-            return handle.object;
+            return {handle.object, std::nullopt};
         }
     }
-    return nullptr;
+    return {};
+}
+
+}  // namespace
+
+App::DocumentObject* resolveInterferenceHostFromHandles(
+    const std::vector<InterferenceSelectionHandle>& handles,
+    App::DocumentObject* editModeAssemblyOrNull
+)
+{
+    return selectInterferenceHost(handles, selectionEndpoints(handles), editModeAssemblyOrNull).host;
 }
 
 InterferenceSelectedPairRequest resolveInterferenceSelectedPairRequest(
@@ -2220,36 +2269,23 @@ InterferenceSelectedPairRequest resolveInterferenceSelectedPairRequest(
     App::DocumentObject* editModeAssemblyOrNull
 )
 {
-    InterferenceSelectedPairRequest request;
-    // Reuse host resolution's pair gate, then require SelectedPair on that host.
-    // Do not accept an edit-mode / all-components fallback host.
-    std::vector<const InterferenceSelectionHandle*> endpoints;
-    for (const auto& handle : handles) {
-        if (!handle.object || !handle.object->isAttachedToDocument()) {
-            continue;
-        }
-        endpoints.push_back(&handle);
-    }
+    const auto endpoints = selectionEndpoints(handles);
     if (endpoints.size() != 2) {
-        return request;
+        return {};
     }
 
-    auto* host = resolveInterferenceHostFromHandles(handles, editModeAssemblyOrNull);
-    if (!host) {
-        return request;
+    auto selected = selectInterferenceHost(handles, endpoints, editModeAssemblyOrNull);
+    if (!selected.host) {
+        return {};
     }
-    // If host came from edit/all-components fallback, scope will not be SelectedPair
-    // when endpoints belong to another root — still verify explicitly.
-    const auto scope = resolveInterferenceSelectionScope(host, handles);
+    auto scope = selected.pairScope ? std::move(*selected.pairScope)
+                                    : resolveInterferenceSelectionScope(selected.host, handles);
     if (scope.mode != InterferenceScanScopeMode::SelectedPair
         || scope.subelementHandleCount != 2
         || scope.distinctOccurrenceCount != 2) {
-        return request;
+        return {};
     }
-    request.host = host;
-    request.first = scope.first;
-    request.second = scope.second;
-    return request;
+    return {selected.host, std::move(scope.first), std::move(scope.second)};
 }
 
 InterferenceSelectionScope resolveInterferenceSelectionScope(
@@ -2258,22 +2294,23 @@ InterferenceSelectionScope resolveInterferenceSelectionScope(
 )
 {
     InterferenceSelectionScope scope;
-    if (!isInterferenceRoot(root)) {
-        return scope;
-    }
-
     std::vector<InterferenceComponentOccurrence> resolved;
-    for (const auto& handle : handles) {
-        if (!handle.object || !handle.object->isAttachedToDocument()) {
-            continue;
+    App::DocumentObject::visitAttachedObject(root, [&](const App::DocumentObject& attachedRoot) {
+        if (!isInterferenceRoot(&attachedRoot)) {
+            return;
         }
-        // Whole-object and subelement picks both count as pair endpoints.
-        scope.subelementHandleCount += 1;
-        InterferenceComponentOccurrence occ;
-        if (resolveInterferenceComponentOccurrence(root, handle.object, handle.subName, occ)) {
-            resolved.push_back(std::move(occ));
+        for (const auto& handle : handles) {
+            App::DocumentObject::visitAttachedObject(handle.object, [&](const App::DocumentObject&) {
+                // Whole-object and subelement picks both count as pair endpoints.
+                ++scope.subelementHandleCount;
+                InterferenceComponentOccurrence occurrence;
+                if (resolveAdmittedComponentOccurrence(
+                        &attachedRoot, handle.object, handle.subName, occurrence)) {
+                    resolved.push_back(std::move(occurrence));
+                }
+            });
         }
-    }
+    });
 
     std::vector<InterferenceComponentOccurrence> unique;
     for (auto& occ : resolved) {

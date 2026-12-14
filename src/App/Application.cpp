@@ -41,6 +41,7 @@
 # include <boost/scope_exit.hpp>
 # include <chrono>
 #include <format>
+#include <limits>
 # include <optional>
 # include <memory>
 # include <utility>
@@ -124,6 +125,8 @@
 #include "TranslationQtBridge.h"
 #include "Services.h"
 #include "Document.h"
+#include "private/DocumentP.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "DocumentExecutionLane.h"
 #include "DocumentRevisionIndex.h"
 #include "DocumentObjectFileIncluded.h"
@@ -862,7 +865,6 @@ bool Application::closeDocument(const char* name)
         });
     }
 
-    _objCount = -1;
 
     // Trigger observers after removing the document from the internal map.
     runIrrevocableCloseStep(
@@ -1130,7 +1132,7 @@ Application::collaborationServiceLifetimeGate(
 }
 
 std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
-Application::activeCollaborationServiceLifetimeGates()
+Application::activeCollaborationServiceLifetimeGates() const
 {
     std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>> gates;
     std::lock_guard lock(_collaborationServiceLifetimeMutex);
@@ -1271,7 +1273,6 @@ std::vector<Document*> Application::openDocuments(const std::vector<std::string>
             bool isMainDoc = (pass == 0 && count < filenames.size());
 
             try {
-                _objCount = -1;
                 std::vector<std::string> objNames;
                 if (_allowPartial) {
                     auto it = _pendingDocMap.find(name);
@@ -1306,7 +1307,6 @@ std::vector<Document*> Application::openDocuments(const std::vector<std::string>
 
                 if (isMainDoc)
                     res[count] = doc;
-                _objCount = -1;
             }
             catch (const Base::Exception &e) {
                 e.reportException();
@@ -1735,14 +1735,10 @@ std::string Application::getHelpDir()
 
 int Application::checkLinkDepth(int depth, MessageOption option)
 {
-    if (_objCount < 0) {
-        _objCount = 0;
-        for (const auto &v : DocMap) {
-            _objCount += v.second->countObjects();
-        }
-    }
-
-    if (depth > _objCount + 2) {
+    constexpr auto maxObjects = static_cast<std::size_t>(std::numeric_limits<int>::max() - 2);
+    const auto count = std::min(Internal::recomputeObjectAttachmentCount(), maxObjects);
+    const int limit = static_cast<int>(count) + 2;
+    if (depth > limit) {
         const auto msg = "Link recursion limit reached. "
                 "Please check for cyclic reference.";
         switch (option) {
@@ -1756,30 +1752,103 @@ int Application::checkLinkDepth(int depth, MessageOption option)
         }
     }
 
-    return _objCount + 2;
+    return limit;
 }
 
-std::set<DocumentObject *> Application::getLinksTo(
-        const DocumentObject *obj, int options, int maxCount) const
+std::set<DocumentObject*> Application::getLinksTo(
+    const DocumentObject* object, int options, int maxCount) const
 {
-    std::set<DocumentObject *> links;
-    if(!obj) {
-        for(auto &v : DocMap) {
-            v.second->getLinksTo(links,obj,options,maxCount);
-            if(maxCount && static_cast<int>(links.size())>=maxCount)
-                break;
+    std::set<DocumentObject*> links;
+    visitLinksTo(object, options, maxCount, [&](const auto& result) { links = result; });
+    return links;
+}
+
+void Application::visitLinksTo(
+    const DocumentObject* object, int options, int maxCount,
+    const std::function<void(const std::set<DocumentObject*>&)>& visitor) const
+{
+    std::set<DocumentObject*> links;
+    std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> admitted;
+    std::unordered_map<const DocumentObject*, Internal::RecomputeObjectAttachment> captured;
+    const auto admit = [&](const DocumentObject* candidate) {
+        if (admitted.contains(candidate)) {
+            return true;
         }
-    } else {
-        std::set<Document*> docs;
-        for (const auto o : obj->getInList()) {
-            if(o && o->isAttachedToDocument() && docs.insert(o->getDocument()).second) {
-                o->getDocument()->getLinksTo(links,obj,options,maxCount);
-                if(maxCount && static_cast<int>(links.size())>=maxCount)
-                    break;
+        const auto snapshot = captured.find(candidate);
+        const auto attachment = snapshot == captured.end()
+            ? Internal::recomputeObjectAttachment(candidate)
+            : std::optional {snapshot->second};
+        if (!attachment) {
+            return false;
+        }
+        auto read = Document::readObjectAttachment(*attachment);
+        if (!read) {
+            return false;
+        }
+        admitted.emplace(candidate, std::move(read));
+        return true;
+    };
+
+    std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>> documents;
+    if (object) {
+        if (!admit(object)) {
+            visitor(links);
+            return;
+        }
+        std::set<const Document*> seen;
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        for (const auto& backlink : object->_recomputeBacklinkTarget->recomputeBacklinks) {
+            const auto token = backlink.lock();
+            if (token && token->attached && seen.insert(token->ownerDocument).second) {
+                if (auto gate = token->lifetimeGate.lock()) {
+                    documents.push_back(std::move(gate));
+                }
             }
         }
     }
-    return links;
+    else {
+        documents = activeCollaborationServiceLifetimeGates();
+        std::erase_if(documents, [](const auto& gate) { return !gate->fileNameState; });
+        std::ranges::sort(documents, {}, [](const auto& gate) -> const std::string& {
+            return gate->fileNameState->documentName;
+        });
+    }
+
+    for (const auto& gate : documents) {
+        DocumentCollaborationService::LifecyclePin pin(gate);
+        auto* document = pin.document();
+        if (!document) {
+            continue;
+        }
+        Document::ModelReadScope searchRead(
+            *document, "Link search document is busy. Retry when its edit finishes.");
+        std::vector<std::pair<std::uint64_t, DocumentObject*>> ordered;
+        {
+            std::lock_guard backlinks(Internal::recomputeBacklinkMutex());
+            ordered.reserve(document->d->xlinkTargets.size());
+            for (const auto& [name, entry] : document->d->xlinkTargets) {
+                const auto token = entry.lock();
+                if (!token || !token->attached || token->ownerDocument != document) {
+                    continue;
+                }
+                ordered.emplace_back(token->attachmentId, token->object);
+                captured.try_emplace(token->object, Internal::RecomputeObjectAttachment {
+                    token, token->lifetimeGate, document, token->attachmentId});
+            }
+        }
+        // Attachment IDs are assigned in the order objects enter the document.
+        std::ranges::sort(ordered);
+        std::vector<DocumentObject*> candidates;
+        candidates.reserve(ordered.size());
+        for (const auto& [id, candidate] : ordered) {
+            candidates.push_back(candidate);
+        }
+        document->collectLinksTo(links, object, options, maxCount, candidates, admit);
+        if (maxCount && static_cast<int>(links.size()) >= maxCount) {
+            break;
+        }
+    }
+    visitor(links);
 }
 
 bool Application::hasLinksTo(const DocumentObject *obj) const {
@@ -2190,7 +2259,6 @@ void Application::slotChangedDocument(const Document& doc, const Property& prop)
 void Application::slotNewObject(const DocumentObject& obj)
 {
     this->signalNewObject(obj);
-    _objCount = -1;
 }
 
 void Application::slotDeletedObject(const DocumentObject& obj)
@@ -2216,7 +2284,6 @@ void Application::slotDeletedObject(const DocumentObject& obj)
     else {
         this->signalDeletedObject(obj);
     }
-    _objCount = -1;
 }
 
 void Application::slotBeforeChangeObject(const DocumentObject& obj, const Property& prop)

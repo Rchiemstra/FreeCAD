@@ -222,6 +222,8 @@ class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
 class GenericIsolatedRecomputeAccess;
+struct RecomputeBacklinkTarget;
+struct RecomputeObjectAttachment;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
 class DocumentExecutionLaneTestAccess;
@@ -810,6 +812,9 @@ public:
      * content of property 'TransientDir'.
      */
     const char* getFileName() const;
+
+    /// Copy the effective filename while its storage is protected. The caller must retain the document.
+    [[nodiscard]] std::string getFileNameSnapshot() const;
     /// @}
 
     void Save(Base::Writer& writer) const override;
@@ -1743,8 +1748,11 @@ public:
     // because of transaction handling
     friend class TransactionalObject;
     friend class DocumentObject;
+    friend class ObjectIdentifier;
     friend class DynamicProperty;
+    friend class DocumentPy;
     friend class Property;
+    friend class PropertyString;
     friend class Transaction;
     friend class TransactionDocumentObject;
     friend class MergeDocuments;
@@ -2221,6 +2229,66 @@ private:
     [[nodiscard]] Base::ScopeGuard setDefiningTransaction();
 
 private:
+    friend class DocInfo;
+    friend class PropertyXLink;
+
+    class ModelReadScope
+    {
+    public:
+        ModelReadScope(Document& document, const char* busyMessage);
+        ~ModelReadScope();
+
+    private:
+        Document& document;
+        std::unique_lock<std::recursive_mutex> commitLock;
+    };
+
+    [[nodiscard]] bool recomputeSourceReadBlocked() const;
+
+    class XLinkObjectRead
+    {
+    public:
+        XLinkObjectRead(Document& document,
+                        std::shared_ptr<void> pin,
+                        std::shared_ptr<Internal::RecomputeBacklinkTarget> target);
+        ~XLinkObjectRead();
+
+        XLinkObjectRead(const XLinkObjectRead&) = delete;
+        XLinkObjectRead& operator=(const XLinkObjectRead&) = delete;
+
+        [[nodiscard]] DocumentObject* object() const noexcept;
+
+    private:
+        Document& document;
+        std::shared_ptr<void> pin;
+        std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
+    };
+
+    class XLinkObjectClear
+    {
+    public:
+        explicit XLinkObjectClear(Document& document);
+        ~XLinkObjectClear();
+
+        XLinkObjectClear(const XLinkObjectClear&) = delete;
+        XLinkObjectClear& operator=(const XLinkObjectClear&) = delete;
+
+    private:
+        Document& document;
+    };
+
+    [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
+    [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
+    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment);
+    void visitLinksTo(
+        const DocumentObject* object, int options, int maxCount,
+        const std::function<void(const std::set<DocumentObject*>&)>& visitor) const;
+    void visitRootObjects(
+        bool ignoreLinks, const std::function<void(const std::vector<DocumentObject*>&)>& visitor) const;
+    void collectLinksTo(
+        std::set<DocumentObject*>& links, const DocumentObject* object, int options, int maxCount,
+        const std::vector<DocumentObject*>& candidates,
+        const std::function<bool(const DocumentObject*)>& admit) const;
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document
@@ -2229,6 +2297,10 @@ private:
     std::map<int, Transaction*> mUndoMap;
     std::list<Transaction*> mRedoTransactions;
     std::map<int, Transaction*> mRedoMap;
+
+    void storeDocumentStringProperty(const PropertyString& property,
+                               std::string& value,
+                               std::string& replacement);
 
     struct DocumentP* d;
 

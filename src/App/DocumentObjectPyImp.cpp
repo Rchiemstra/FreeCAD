@@ -910,12 +910,7 @@ PyObject* DocumentObjectPy::getParent(PyObject* args)
     }
 
     try {
-        auto grp = getDocumentObjectPtr()->getFirstParent();
-        if (!grp) {
-            Py_INCREF(Py_None);
-            return Py_None;
-        }
-        return grp->getPyObject();
+        return getDocumentObjectPtr()->getFirstParentPyObject();
     }
     catch (const Base::Exception& e) {
         throw Py::RuntimeError(e.what());
@@ -1062,8 +1057,15 @@ PyObject* DocumentObjectPy::resolveSubElement(PyObject* args) const
 Py::List DocumentObjectPy::getParents() const
 {
     Py::List ret;
-    for (auto& v : getDocumentObjectPtr()->getParents()) {
-        ret.append(Py::TupleN(Py::Object(v.first->getPyObject(), true), Py::String(v.second)));
+    try {
+        getDocumentObjectPtr()->visitParents(0, [&](const auto& paths) {
+            for (const auto& [parent, path] : paths) {
+                ret.append(Py::TupleN(Py::Object(parent->getPyObject(), true), Py::String(path)));
+            }
+        });
+    }
+    catch (const Base::Exception& error) {
+        throw Py::RuntimeError(error.what());
     }
     return ret;
 }

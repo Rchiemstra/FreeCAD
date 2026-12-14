@@ -1130,13 +1130,14 @@ PyObject* ApplicationPy::sGetLinksTo(PyObject* /*self*/, PyObject* args)
             obj = static_cast<DocumentObjectPy*>(pyobj)->getDocumentObjectPtr();
         }
 
-        auto links = GetApplication().getLinksTo(obj, options, count);
-        Py::Tuple ret(static_cast<int>(links.size()));
-        int i = 0;
-        for (auto o : links) {
-            ret.setItem(i++, Py::Object(o->getPyObject(), true));
-        }
-
+        Py::Tuple ret;
+        GetApplication().visitLinksTo(obj, options, count, [&](const auto& links) {
+            ret = Py::Tuple(static_cast<int>(links.size()));
+            int i = 0;
+            for (auto* object : links) {
+                ret.setItem(i++, Py::Object(object->getPyObject(), true));
+            }
+        });
         return Py::new_reference_to(ret);
     }
     PY_CATCH;

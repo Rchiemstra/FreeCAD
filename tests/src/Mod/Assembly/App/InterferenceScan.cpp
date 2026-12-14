@@ -1218,6 +1218,41 @@ TEST_F(InterferenceScanTest, resolveSelectedComponentUsesFirstOccurrenceUnderRoo
     EXPECT_EQ(spoolOcc.occurrencePrefix, "AssemblySpool.");
 }
 
+TEST_F(InterferenceScanTest, selectedPairResolvesForeignSourceAndLocalComponent)
+{
+    using namespace Assembly;
+    ScopedExternalDocument external("asmSelectionSource", "Selection Source");
+    ASSERT_NE(external.doc(), nullptr);
+    auto* source = makeBox(external.doc(), "ForeignSource", Base::Vector3d(), 10, 10, 10);
+    auto* local = makeBox(_doc, "LocalComponent", Base::Vector3d(), 10, 10, 10);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(local, nullptr);
+    ScopedSavedOwnerPath ownerPath;
+    ownerPath.assign(_doc, std::string("/tmp/") + _docName + "_selection.FCStd");
+    ScopedSavedOwnerPath sourcePath;
+    sourcePath.assign(external.doc(), std::string("/tmp/") + external.name() + "_selection.FCStd");
+    ASSERT_TRUE(_doc->save());
+    ASSERT_TRUE(external.doc()->save());
+
+    auto* instance = _doc->addObject<App::Link>("ForeignInstance");
+    ASSERT_NE(instance, nullptr);
+    instance->setLink(-1, source);
+    _assembly->addObject(instance);
+    _assembly->addObject(local);
+    _doc->recompute();
+
+    InterferenceComponentOccurrence occurrence;
+    ASSERT_TRUE(resolveInterferenceComponentOccurrence(_assembly, source, "Face1", occurrence));
+    EXPECT_EQ(occurrence.component, instance);
+    EXPECT_EQ(occurrence.occurrencePrefix, "ForeignInstance.");
+
+    const auto scope = resolveInterferenceSelectionScope(_assembly, {{source, "Face1"}, {local, "Face2"}});
+    ASSERT_EQ(scope.mode, InterferenceScanScopeMode::SelectedPair);
+    EXPECT_EQ(scope.subelementHandleCount, 2);
+    EXPECT_EQ(scope.first.occurrencePrefix, "ForeignInstance.");
+    EXPECT_EQ(scope.second.occurrencePrefix, "LocalComponent.");
+}
+
 TEST_F(InterferenceScanTest, ordinaryGroupPathPrefixAndPenetration)
 {
     auto* folder = freecad_cast<App::DocumentObjectGroup*>(

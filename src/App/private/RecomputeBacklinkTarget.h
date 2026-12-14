@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include <App/DepEdge.h>
@@ -45,17 +47,43 @@ struct RecomputeBacklinkTarget
         attachmentId = 0;
     }
     bool attached {false};
+    bool xlinkRetiring {false};
+    std::size_t xlinkReaders {0};
+    // Mirrors the source object's GroupExtension classification; updated
+    // under recomputeBacklinkMutex when extensions are registered or replaced.
+    bool hasGroupExtension {false};
+    // Borrowed from a document map key or an active deletion notification.
+    // Copy under recomputeBacklinkMutex before the referenced storage is retired.
+    const std::string* nameInDocument {nullptr};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};
     std::vector<DocumentObject*> inList;
     std::vector<DepEdge> inListProp;
     std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputeBacklinks;
+    // One immutable source-type value per direct backlink, including duplicates.
+    std::vector<std::uint8_t> inListSourceIsLink;
     std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputePropertyBacklinks;
 };
 
 // Protects the backlink vectors, their parallel tokens, and `attached`.
 // Never dereference a document or run observers while holding this mutex.
 AppExport std::mutex& recomputeBacklinkMutex() noexcept;
+
+struct RecomputeObjectAttachment
+{
+    std::weak_ptr<RecomputeBacklinkTarget> target;
+    std::weak_ptr<CollaborationServiceLifetimeGate> lifetimeGate;
+    const Document* ownerDocument;
+    std::uint64_t incarnation;
+};
+
+// Register and withdraw under the backlink mutex. A lookup makes a value
+// snapshot from an opaque address and must precede any endpoint dereference.
+void publishRecomputeObjectAttachment(const std::shared_ptr<RecomputeBacklinkTarget>& target);
+void withdrawRecomputeObjectAttachment(const RecomputeBacklinkTarget& target) noexcept;
+std::optional<RecomputeObjectAttachment>
+recomputeObjectAttachment(const DocumentObject* object);
+std::size_t recomputeObjectAttachmentCount();
 
 // Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
 // first adjacency read, so a writer can observe that it is excluded.

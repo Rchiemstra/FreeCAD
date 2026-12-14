@@ -146,7 +146,9 @@ void ViewProviderHole::updateData(const App::Property* prop)
     }
 
     if (prop == &pcHole->Threaded || prop == &pcHole->CosmeticThread || prop == &pcHole->ModelThread) {
-        if (pcHole->getParents().empty()) {
+        bool hasParents = false;
+        pcHole->visitParents(0, [&](const auto& parents) { hasParents = !parents.empty(); });
+        if (!hasParents) {
             return;
         }
         updateOverlay();
