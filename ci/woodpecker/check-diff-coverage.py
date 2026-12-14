@@ -1015,6 +1015,11 @@ def _needs_freecad(repo_root: Path, name: str, seen: set[str] | None = None) -> 
         tree = ast.parse(path.read_bytes())
     except (OSError, SyntaxError, ValueError):
         return False
+    # Workbench entrypoints execute with FreeCAD, FreeCADGui and Workbench
+    # injected by the application, so they need not import those names.
+    parts = Path(name).parts
+    if len(parts) == 4 and parts[:2] == ("src", "Mod") and parts[3] == "InitGui.py":
+        return True
     bases = (repo_root / _python_package_root(name), path.parent)
     for node in tree.body:
         if isinstance(node, ast.Import):
