@@ -1179,6 +1179,7 @@ public:
     friend class PropertyXLink;
     friend class ExtensionContainer;
     friend class DocumentObjectPy;
+    void visitInListRecursive(const std::function<void(DocumentObject&)>& visitor) const;
     friend class Transaction;
     friend class ObjectExecution;
     friend class Internal::DocumentStructuralCompatibilityTestAccess;

@@ -817,6 +817,54 @@ std::vector<App::DocumentObject*> DocumentObject::getInListRecursive() const
 }
 
 
+namespace
+{
+// Caller holds the backlink mutex. The callback returns whether to traverse this parent.
+template<typename Visitor>
+void walkAttachedBacklinksLocked(
+    const std::shared_ptr<Internal::RecomputeBacklinkTarget>& root, const Visitor& visit)
+{
+    std::stack<std::shared_ptr<Internal::RecomputeBacklinkTarget>> pending;
+    pending.push(root);
+    while (!pending.empty()) {
+        auto token = std::move(pending.top());
+        pending.pop();
+        for (std::size_t index = 0; index < token->inList.size(); ++index) {
+            auto target = token->recomputeBacklinks[index].lock();
+            if (target && target->attached && visit(token->inList[index], target)) {
+                pending.push(std::move(target));
+            }
+        }
+    }
+}
+}  // namespace
+
+void DocumentObject::visitInListRecursive(const std::function<void(DocumentObject&)>& visitor) const
+{
+    std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> parents;
+    {
+        std::unordered_set<DocumentObject*> seen;
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+            hook(*this);
+        }
+        walkAttachedBacklinksLocked(_recomputeBacklinkTarget, [&](auto* object, const auto& target) {
+            if (!seen.insert(object).second) {
+                return false;
+            }
+            parents.emplace_back(object, Internal::RecomputeObjectAttachment {
+                target, target->lifetimeGate, target->ownerDocument, target->attachmentId});
+            return true;
+        });
+    }
+    for (const auto& [object, attachment] : parents) {
+        auto read = Document::readObjectAttachment(attachment);
+        if (read && read->object() == object) {
+            visitor(*object);
+        }
+    }
+}
+
 // More efficient algorithm to find the recursive inList of an object,
 // including possible external parents.  One shortcoming of this algorithm is
 // it does not detect cyclic reference, althgouth it won't crash either.
@@ -839,26 +887,15 @@ void DocumentObject::getInListEx(std::set<App::DocumentObject*>& inSet,
         return;
     }
 
-    std::stack<std::shared_ptr<Internal::RecomputeBacklinkTarget>> pendings;
-    pendings.push(_recomputeBacklinkTarget);
-    while (!pendings.empty()) {
-        const auto token = pendings.top();
-        pendings.pop();
-        for (std::size_t index = 0; index < token->inList.size(); ++index) {
-            auto target = token->recomputeBacklinks[index].lock();
-            if (!target || !target->attached) {
-                continue;
-            }
-            auto* object = token->inList[index];
-            if (!inSet.insert(object).second) {
-                continue;
-            }
-            pendings.push(std::move(target));
-            if (inList) {
-                inList->push_back(object);
-            }
+    walkAttachedBacklinksLocked(_recomputeBacklinkTarget, [&](auto* object, const auto&) {
+        if (!inSet.insert(object).second) {
+            return false;
         }
-    }
+        if (inList) {
+            inList->push_back(object);
+        }
+        return true;
+    });
 }
 
 // Fully mimics getInListExProp(std::set<App::DocumentObject*>& inSet, bool

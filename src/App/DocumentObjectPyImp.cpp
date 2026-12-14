@@ -371,11 +371,9 @@ Py::List DocumentObjectPy::getInListRecursive() const
 {
     Py::List ret;
     try {
-        std::vector<DocumentObject*> list = getDocumentObjectPtr()->getInListRecursive();
-
-        for (auto It : list) {
-            ret.append(Py::Object(It->getPyObject(), true));
-        }
+        getDocumentObjectPtr()->visitInListRecursive([&](DocumentObject& object) {
+            ret.append(Py::Object(object.getPyObject(), true));
+        });
     }
     catch (const Base::Exception& e) {
         throw Py::IndexError(e.what());
