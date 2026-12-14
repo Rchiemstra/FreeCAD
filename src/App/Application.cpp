@@ -1848,6 +1848,11 @@ void Application::visitLinksTo(
             break;
         }
     }
+    // Search candidates outside the result do not need to be held through
+    // callbacks that may run GUI or Python observers.
+    std::erase_if(admitted, [&](const auto& entry) {
+        return entry.first != object && !links.contains(entry.second->object());
+    });
     visitor(links);
 }
 

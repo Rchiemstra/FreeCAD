@@ -341,6 +341,13 @@ TEST_F(LinkTest, getLinksToVisitsEachBacklinkDocumentInFirstSeenOrder)
     EXPECT_TRUE(firstProbe->sawAdmission);
     EXPECT_TRUE(secondProbe->sawAdmission);
     EXPECT_TRUE(application.getLinksTo(nullptr, App::GetLinkedObject).contains(target));
+    application.visitLinksTo(target, 0, 1, [&](const auto& links) {
+        EXPECT_EQ(links, (std::set<App::DocumentObject*> {otherDocumentLink}));
+        EXPECT_TRUE(hasLinkSearchAdmission(*target));
+        EXPECT_TRUE(hasLinkSearchAdmission(*otherDocumentLink));
+        EXPECT_FALSE(hasLinkSearchAdmission(*secondProbe));
+    });
+
 
     Base::PyGILStateLocker lock;
     auto* module = PyImport_ImportModule("FreeCAD");

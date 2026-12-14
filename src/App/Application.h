@@ -898,6 +898,13 @@ public:
     std::set<DocumentObject*> getLinksTo(
             const DocumentObject *, int options, int maxCount=0) const;
 
+    /// Visit links with the results and the queried object retained through the callback.
+    /// Search locks are released before the callback. Object removal and document close
+    /// can be refused while the retained objects are in use.
+    void visitLinksTo(
+        const DocumentObject* object, int options, int maxCount,
+        const std::function<void(const std::set<DocumentObject*>&)>& visitor) const;
+
     /// Check if there is any link to the given object
     bool hasLinksTo(const DocumentObject *obj) const;
     /// @}
@@ -1083,9 +1090,6 @@ private:
     friend class ApplicationPy;
     friend class DocumentObject;
     friend class ObjectIdentifier;
-    void visitLinksTo(
-        const DocumentObject* object, int options, int maxCount,
-        const std::function<void(const std::set<DocumentObject*>&)>& visitor) const;
     void unregisterCollaborationServiceLifetime(const DocumentCollaborationService* service);
 
     bool _isRestoring{false};
