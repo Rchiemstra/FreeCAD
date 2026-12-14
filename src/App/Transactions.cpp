@@ -706,6 +706,15 @@ void TransactionObject::applyChnImpl(Document& Doc, TransactionalObject* pcObj, 
 {
     if (status == New || status == Chn) {
         if (auto* object = freecad_cast<DocumentObject*>(pcObj)) {
+            // An observer can remove a restored object before the property
+            // replay pass. Its history record still owns it until retirement.
+            if (status == New
+                && (!object->isAttachedToDocument() || object->getDocument() != &Doc)) {
+                if (propagateErrors) {
+                    throw Base::RuntimeError("Could not restore a transaction object to its document");
+                }
+                return;
+            }
             if (Document* document = object->getDocument()) {
                 for (auto& entry : _PropChangeMap) {
                     const Property* original = entry.second.propertyOrig;
@@ -1063,7 +1072,9 @@ void TransactionDocumentObject::applyNew(Document& Doc, TransactionalObject* pcO
 {
     if (status == New) {
         DocumentObject* obj = static_cast<DocumentObject*>(pcObj);
-        Doc._addObject(obj, _NameInDocument.c_str());
+        if (!Doc._addObject(obj, _NameInDocument.c_str())) {
+            return;
+        }
 
         // make sure the backlinks of all linked objects are updated
         {

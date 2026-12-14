@@ -9781,11 +9781,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
             (creationPending || transientObject || !d->collaborationCommitNotificationBarrier)
             && !d->rollback && d->activeUndoTransaction
             && d->activeUndoTransaction->isObjectNew(pcObject);
-        // During transaction replay the object being restored is still owned by
-        // the transaction being applied: its New record is what
-        // TransactionDocumentObject::applyNew backlink updates and the later
-        // applyChn pass operate on. Keep it alive detached and let that
-        // transaction's destructor delete it after the replay finishes.
+        // The transaction being applied still owns the object it restored.
+        // Keep it alive detached until that transaction retires its New record
+        // after replay finishes.
         const bool replayRetainsCreation =
             creationPending && creationRecordedByTransaction && d->undoing;
 
