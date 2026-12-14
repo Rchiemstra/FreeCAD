@@ -1303,8 +1303,9 @@ class SpreadsheetCases(unittest.TestCase):
         sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
 
         with tempfile.TemporaryDirectory() as directory:
+            formulas_path = os.path.join(directory, "formulas.FCStd")
             source.saveAs(os.path.join(directory, "source.FCStd"))
-            self.doc.saveAs(os.path.join(directory, "formulas.FCStd"))
+            self.doc.saveAs(formulas_path)
             source.Label = "Sheet History Before"
             self.doc.UndoMode = 1
             sheet.set("A1", "=<<Sheet History Before>>#Source.InputValue + 2")
@@ -1323,6 +1324,10 @@ class SpreadsheetCases(unittest.TestCase):
             self.doc.openTransaction("Remove sheet")
             self.doc.removeObject(sheet.Name)
             self.doc.commitTransaction()
+            self.assertIsNone(self.doc.getObject("Spreadsheet"))
+            self.doc.undo()
+            self.assertEqual(self.doc.getObject("Spreadsheet"), sheet)
+            self.doc.redo()
             self.assertIsNone(self.doc.getObject("Spreadsheet"))
             self.doc.undo()
             self.assertEqual(self.doc.getObject("Spreadsheet"), sheet)
@@ -1352,6 +1357,19 @@ class SpreadsheetCases(unittest.TestCase):
             self.assertIn("FinalInput", sheet.getContents("A1"))
             self.assertIn("Sheet History Cleared", sheet.getContents("B1"))
             self.assertEqual((sheet.A1, sheet.B1), (9, 5))
+
+            source.save()
+            self.doc.save()
+            FreeCAD.closeDocument(self.doc.Name)
+            self.doc = FreeCAD.openDocument(formulas_path)
+            self.doc.recompute()
+            reopened = self.doc.getObject("Spreadsheet")
+            self.assertIsNotNone(reopened)
+            self.assertIn("FinalInput", reopened.getContents("A1"))
+            self.assertIn("Sheet History Cleared", reopened.getContents("B1"))
+            self.assertEqual((reopened.A1, reopened.B1), (9, 5))
+            self.assertEqual(reopened.getAlias("A1"), "SavedResult")
+            self.assertIn("bold", reopened.getStyle("A1"))
 
     def testClearingSheetRemovalHistoryKeepsLiveFormulas(self):
         source = self.doc.addObject("App::FeaturePython", "Source")
