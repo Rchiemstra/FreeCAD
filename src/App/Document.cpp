@@ -9901,10 +9901,11 @@ void Document::breakDependency(DocumentObject* pcObject, const bool clear) // NO
     PropertyLinkBase::breakLinks(pcObject, d->objectArray, clear);
 }
 
-void Document::withdrawClosingHistorySnapshots()
+void Document::withdrawClosingExpressionRegistrations()
 {
-    // Close has drained document access. Stop admitting expression rewrites
-    // before notifying observers, while the history records still own their data.
+    // Close has drained document access. Withdraw published owners and history
+    // snapshots before observers run, while their objects and records are alive.
+    PropertyExpressionContainer::withdrawDocumentOwners(*this);
     std::lock_guard lock(d->transactionHistoryMutex);
     const auto withdraw = [](Transaction* transaction) {
         if (transaction) {

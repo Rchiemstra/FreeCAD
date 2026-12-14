@@ -145,6 +145,15 @@ public:
         entries.erase(container);
     }
 
+    void withdrawDocumentOwners(const Document& document)
+    {
+        std::lock_guard lock(mutex);
+        std::erase_if(entries, [&](const auto& registration) {
+            const auto& owner = registration.second.attachedOwner;
+            return owner && owner->attachment.ownerDocument == &document;
+        });
+    }
+
     void publishOwner(PropertyExpressionContainer* container,
                       const AttachedOwner& owner)
     {
@@ -437,6 +446,11 @@ bool PropertyExpressionContainer::visitTransactionCopyOwner(
 void PropertyExpressionContainer::withdrawExpressionContainer()
 {
     expressionContainers().erase(this);
+}
+
+void PropertyExpressionContainer::withdrawDocumentOwners(const Document& document)
+{
+    expressionContainers().withdrawDocumentOwners(document);
 }
 
 PropertyExpressionContainer::~PropertyExpressionContainer()

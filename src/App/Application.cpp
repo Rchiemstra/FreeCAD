@@ -823,8 +823,8 @@ bool Application::closeDocument(const char* name)
         runIrrevocableCloseStep("post-drain hook", hook);
     }
 
-    runIrrevocableCloseStep("withdraw document history snapshots", [&] {
-        pos->second->withdrawClosingHistorySnapshots();
+    runIrrevocableCloseStep("withdraw document expression registrations", [&] {
+        pos->second->withdrawClosingExpressionRegistrations();
     });
 
     Base::ConsoleRefreshDisabler disabler;

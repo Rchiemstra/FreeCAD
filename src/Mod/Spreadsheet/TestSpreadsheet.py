@@ -1376,6 +1376,10 @@ class SpreadsheetCases(unittest.TestCase):
             self.assertEqual((reopened.A1, reopened.B1), (9, 5))
             self.assertEqual(reopened.getAlias("A1"), "SavedResult")
             self.assertIn("bold", reopened.getStyle("A1"))
+            source.Label = "Sheet History Reopened"
+            self.doc.recompute()
+            self.assertIn("Sheet History Reopened", reopened.getContents("B1"))
+            self.assertEqual(reopened.B1, 5)
 
     def testClearingSheetRemovalHistoryKeepsLiveFormulas(self):
         source = self.doc.addObject("App::FeaturePython", "Source")
@@ -1406,6 +1410,12 @@ class SpreadsheetCases(unittest.TestCase):
         self.assertGreater(self.doc.RedoCount, 0)
         self.doc.clearUndos()
         self.assertEqual((self.doc.UndoCount, self.doc.RedoCount), (0, 0))
+
+        other = FreeCAD.newDocument()
+        try:
+            other.addObject("Spreadsheet::Sheet", "ClosingSheet").set("A1", "=2")
+        finally:
+            FreeCAD.closeDocument(other.Name)
 
         source.renameProperty("InputValue", "RenamedInput")
         self.doc.recompute()

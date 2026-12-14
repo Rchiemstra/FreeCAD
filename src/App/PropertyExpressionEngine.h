@@ -121,6 +121,7 @@ protected:
 
 private:
     friend class Document;
+    static void withdrawDocumentOwners(const Document& document);
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     friend class TransactionObject;
     static std::shared_ptr<Property> copyTransactionSnapshot(const Property& original);
