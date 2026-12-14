@@ -2457,3 +2457,55 @@ TEST_F(PropertyLinksReferenceRegistryTest, MissingTargetOnSourceOpenCanBeRebound
     EXPECT_EQ(link->checkRestore(), 0);
     EXPECT_TRUE(target->getInListEx(false).contains(_ownerA));
 }
+
+TEST_F(PropertyLinksReferenceRegistryTest, ReopeningOwnerRestoresTwoLinksToSameSource)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& app = App::GetApplication();
+    ForeignDocument source("xlink_two_restored_source");
+    ForeignDocument owner("xlink_two_restored_owner");
+    ASSERT_NE(source.document, nullptr);
+    ASSERT_NE(owner.document, nullptr);
+    auto* firstTarget = source.document->addObject<App::FeatureTest>("First");
+    auto* secondTarget = source.document->addObject<App::FeatureTest>("Second");
+    auto* object = owner.document->addObject<App::FeatureTest>("Owner");
+    ASSERT_TRUE(firstTarget && secondTarget && object);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    const auto ownerPath = directory.filePath(QStringLiteral("owner.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(owner.document->saveAs(ownerPath.c_str()));
+    auto* first = dynamic_cast<App::PropertyXLink*>(
+        object->addDynamicProperty("App::PropertyXLink", "FirstExternal"));
+    auto* second = dynamic_cast<App::PropertyXLink*>(
+        object->addDynamicProperty("App::PropertyXLink", "SecondExternal"));
+    ASSERT_TRUE(first && second);
+    first->setValue(firstTarget, "Face1");
+    second->setValue(secondTarget, "Face2");
+    ASSERT_TRUE(owner.document->save());
+    ASSERT_TRUE(app.closeDocument(owner.name.c_str()));
+    owner.document = nullptr;
+    ASSERT_TRUE(app.closeDocument(source.name.c_str()));
+    source.document = nullptr;
+
+    owner.document = app.openDocument(ownerPath.c_str());
+    ASSERT_NE(owner.document, nullptr);
+    owner.name = owner.document->getName();
+    auto* reopenedOwner = owner.document->getObject("Owner");
+    ASSERT_NE(reopenedOwner, nullptr);
+    first = dynamic_cast<App::PropertyXLink*>(reopenedOwner->getPropertyByName("FirstExternal"));
+    second = dynamic_cast<App::PropertyXLink*>(reopenedOwner->getPropertyByName("SecondExternal"));
+    ASSERT_TRUE(first && second);
+    ASSERT_NE(first->getValue(), nullptr);
+    ASSERT_NE(second->getValue(), nullptr);
+    source.document = first->getValue()->getDocument();
+    ASSERT_NE(source.document, nullptr);
+    source.name = source.document->getName();
+    EXPECT_EQ(source.document->getFileNameSnapshot(), sourcePath);
+    EXPECT_EQ(first->getValue(), source.document->getObject("First"));
+    EXPECT_EQ(second->getValue(), source.document->getObject("Second"));
+    EXPECT_STREQ(first->getSubName(), "Face1");
+    EXPECT_STREQ(second->getSubName(), "Face2");
+    EXPECT_TRUE(first->getValue()->getInListEx(false).contains(reopenedOwner));
+    EXPECT_TRUE(second->getValue()->getInListEx(false).contains(reopenedOwner));
+}
