@@ -8619,3 +8619,36 @@ TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitReleasesGILForForeignLea
     EXPECT_TRUE(acquiredBeforeRelease);
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
 }
+
+TEST_F(DeferredExternalRecomputeTest, isolatedPlanFiltersSingleSubLinksByVisibilityAndDocument)
+{
+    auto* prerequisite = _driven->addObject<FeatureTest>("LocalPrerequisite");
+    auto* hiddenTarget = _driven->addObject<FeatureTest>("HiddenTarget");
+    auto* consumer = _driven->addObject<FeatureTest>("SubConsumer");
+    ASSERT_TRUE(prerequisite && hiddenTarget && consumer);
+    auto* local = dynamic_cast<PropertyXLinkSub*>(
+        consumer->addDynamicProperty("App::PropertyXLinkSub", "LocalSub"));
+    auto* external = dynamic_cast<PropertyXLinkSub*>(
+        consumer->addDynamicProperty("App::PropertyXLinkSub", "ExternalSub"));
+    auto* hidden = dynamic_cast<PropertyXLinkSubHidden*>(
+        consumer->addDynamicProperty("App::PropertyXLinkSubHidden", "HiddenSub"));
+    ASSERT_TRUE(local && external && hidden);
+    local->setValue(prerequisite, "Face1");
+    external->setValue(_sourceObject, "Face2");
+    hidden->setValue(hiddenTarget, "Face3");
+
+    ScopedRecomputeMode mode;
+    for (bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        mode.set(fineGrained);
+        const auto plan = Internal::makeGenericIsolatedRecomputeRequest(
+            *_driven, {consumer, hiddenTarget, prerequisite}, "single sublink plan", "plan:");
+        const auto node = std::ranges::find(plan.features, "SubConsumer",
+                                            &DocumentRecomputeFeatureRequest::featureId);
+        ASSERT_NE(node, plan.features.end());
+        EXPECT_EQ(node->dependencies, (std::vector<std::string> {"LocalPrerequisite"}));
+        EXPECT_EQ(local->getValue(), prerequisite);
+        EXPECT_EQ(external->getValue(), _sourceObject);
+        EXPECT_EQ(hidden->getValue(), hiddenTarget);
+    }
+}
