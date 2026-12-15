@@ -2972,7 +2972,15 @@ void Document::setStatus(const Status pos, const bool on) // NOLINT
         return;
     }
     enforceAtomicPresentationMutationTarget(*this);
-    d->StatusBits.set(static_cast<size_t>(pos), on);
+    if (pos == TempDoc) {
+        auto& state = *d->fileNameState;
+        std::lock_guard lock(state.mutex);
+        d->StatusBits.set(static_cast<size_t>(pos), on);
+        state.useTransientDir = on;
+    }
+    else {
+        d->StatusBits.set(static_cast<size_t>(pos), on);
+    }
 }
 
 // bool _has_cycle_dfs(const DependencyList & g, vertex_t u, default_color_type * color)
@@ -4671,7 +4679,10 @@ Document::Document(const char* documentName, const char* documentLabel)
     bool pythonWrapperCreated = false;
     ConstructionDirectory directory(this);
     try {
+    d->fileNameState = std::make_shared<Internal::DocumentFileNameState>(
+        myName, documentLabel ? documentLabel : "");
     d->collaborationService.reset(new DocumentCollaborationService(*this));
+    d->collaborationService->lifetimeGate()->fileNameState = d->fileNameState;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
     if (Internal::constructionTestHook)
         Internal::constructionTestHook(*this, 1, nullptr, Internal::constructionTestContext);
@@ -7450,6 +7461,30 @@ const char* Document::getProgramVersion() const
 const char* Document::getFileName() const
 {
     return testStatus(TempDoc) ? TransientDir.getValue() : FileName.getValue();
+}
+
+std::string Document::getFileNameSnapshot() const
+{
+    return d->fileNameState->snapshot();
+}
+
+void Document::storeDocumentStringProperty(const PropertyString& property,
+                                           std::string& value,
+                                           std::string& replacement)
+{
+    auto snapshot = replacement;
+    auto& state = *d->fileNameState;
+    std::lock_guard lock(state.mutex);
+    value.swap(replacement);
+    if (&property == &Label) {
+        state.documentLabel.swap(snapshot);
+    }
+    else if (&property == &FileName) {
+        state.fileName.swap(snapshot);
+    }
+    else {
+        state.transientDir.swap(snapshot);
+    }
 }
 
 bool Document::parkTransactionForNestedCommit()
