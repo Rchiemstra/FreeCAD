@@ -1411,6 +1411,46 @@ TEST_F(DocumentCollaborationServiceTest, lifecyclePinRequiresTheExpectedDocument
     EXPECT_FALSE(service.closeAdmissionActive());
 }
 
+TEST_F(DocumentCollaborationServiceTest, filenameXLinkCanRetryAfterPinAllocationFails)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    tests::TempDirectory files {"fc_xlink_pin_failure"};
+    const auto sourcePath = Base::FileInfo::pathToString(files.path() / "Source.FCStd");
+    const auto ownerPath = Base::FileInfo::pathToString(files.path() / "Owner.FCStd");
+    ASSERT_TRUE(_document->saveAs(sourcePath.c_str()));
+
+    auto& application = GetApplication();
+    const auto ownerName = application.getUniqueDocumentName("XLinkRetryOwner");
+    auto* ownerDocument = application.newDocument(ownerName.c_str(), "XLink retry");
+    ASSERT_NE(ownerDocument, nullptr);
+    const Base::ScopeGuard closeOwner([&] { application.closeDocument(ownerName.c_str()); });
+    auto* holder = ownerDocument->addObject<FeatureTest>("Holder");
+    auto* localTarget = ownerDocument->addObject<FeatureTest>("LocalTarget");
+    ASSERT_NE(holder, nullptr);
+    ASSERT_NE(localTarget, nullptr);
+    ASSERT_TRUE(ownerDocument->saveAs(ownerPath.c_str()));
+
+    auto* link = dynamic_cast<PropertyXLink*>(
+        holder->addDynamicProperty("App::PropertyXLink", "Reference"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(localTarget);
+    ASSERT_EQ(link->getValue(), localTarget);
+
+    {
+        const Base::ScopeGuard clearFault([&] { Access::failNextLifecycleOwnerInsert(false); });
+        Access::failNextLifecycleOwnerInsert(true);
+        EXPECT_THROW(link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"}),
+                     std::bad_alloc);
+    }
+    EXPECT_EQ(link->getValue(), localTarget);
+    EXPECT_FALSE(_document->collaborationService().closeAdmissionActive());
+
+    ASSERT_NO_THROW(link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"}));
+    EXPECT_EQ(link->getValue(), _target);
+    EXPECT_EQ(link->getDocument(), _document);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+}
+
 TEST_F(DocumentCollaborationServiceTest, lifecyclePinFailureDoesNotStrandGateOrClose)
 {
     using Access = Internal::DocumentCollaborationServiceTestAccess;
