@@ -2516,12 +2516,11 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     std::unordered_map<const DocumentObject*, std::string_view> namesByObject;
     namesByObject.reserve(features.size());
     for (auto* object : features) {
-        if (!liveMembers.contains(object) || object->getDocument() != &document
-            || !object->isAttachedToDocument()) {
-            throw std::invalid_argument(
-                "generic recompute plan contains a detached or cross-document feature");
-        }
-        const char* name = object->getNameInDocument();
+        const char* name =
+            liveMembers.contains(object) && object->getDocument() == &document
+                && object->isAttachedToDocument()
+            ? object->getNameInDocument()
+            : nullptr;
         if (!name) {
             throw std::invalid_argument(
                 "generic recompute plan contains a detached or cross-document feature");
