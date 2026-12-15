@@ -4095,6 +4095,18 @@ public:
 
     using LifecyclePin = DocumentCollaborationService::LifecyclePin;
 
+private:
+    static std::unique_ptr<LifecyclePin> requireLiveDocument(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
+    {
+        auto access = std::make_unique<LifecyclePin>(gate);
+        if (!access->document()) {
+            throw Base::RuntimeError("Linked document is closing");
+        }
+        return access;
+    }
+
+public:
     std::unique_ptr<LifecyclePin> pinAttachedDocument() const
     {
         std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
@@ -4106,10 +4118,7 @@ public:
             gate = documentGate.lock();
         }
 
-        auto access = std::make_unique<LifecyclePin>(gate);
-        if (!access->document()) {
-            throw Base::RuntimeError("Linked document is closing");
-        }
+        auto access = requireLiveDocument(gate);
         {
             std::lock_guard lock(xlinkRegistryMutex);
             if (documentGate.lock() != gate || pcDoc != access->document()) {
@@ -4132,10 +4141,7 @@ public:
         if (!match) {
             return {};
         }
-        auto access = std::make_unique<LifecyclePin>(match);
-        if (!access->document()) {
-            throw Base::RuntimeError("Linked document is closing");
-        }
+        auto access = requireLiveDocument(match);
         if (getFullPath(match->fileNameState->snapshot().c_str()) != path) {
             throw Base::RuntimeError("Linked document path changed during lookup");
         }
