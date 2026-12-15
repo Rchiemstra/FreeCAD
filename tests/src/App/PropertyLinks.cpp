@@ -41,6 +41,7 @@
 #include "App/GeoFeature.h"
 #include "App/MergeDocuments.h"
 #include "App/PropertyLinks.h"
+#include "App/private/RecomputeBacklinkTarget.h"
 #include "src/App/InitApplication.h"
 
 namespace PropertyLinksReferenceRegistry
@@ -614,6 +615,43 @@ protected:
     App::FeatureTest* _ownerB {nullptr};
     App::FeatureTest* _ownerC {nullptr};
 };
+
+TEST_F(PropertyLinksReferenceRegistryTest, ValidatesAttachmentMetadata)
+{
+    using App::Internal::RecomputeBacklinkTarget;
+    using App::Internal::RecomputeObjectAttachment;
+    using App::Internal::resolveRecomputeAttachmentLocked;
+
+    auto token = std::make_shared<RecomputeBacklinkTarget>();
+    token->ownerDocument = _doc;
+    token->object = _ownerA;
+    token->attached = true;
+    token->attachmentId = 42;
+
+    RecomputeObjectAttachment attachment {token, {}, _doc, token->attachmentId};
+    std::lock_guard lock(App::Internal::recomputeBacklinkMutex());
+    EXPECT_EQ(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerA), token);
+    EXPECT_FALSE(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerB));
+
+    auto missing = attachment;
+    missing.target.reset();
+    EXPECT_FALSE(resolveRecomputeAttachmentLocked(missing, *_doc, _ownerA));
+
+    auto previous = attachment;
+    --previous.incarnation;
+    EXPECT_FALSE(resolveRecomputeAttachmentLocked(previous, *_doc, _ownerA));
+
+    token->ownerDocument = nullptr;
+    EXPECT_FALSE(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerA));
+    token->ownerDocument = _doc;
+
+    token->attached = false;
+    EXPECT_FALSE(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerA));
+
+    token->attached = true;
+    token->xlinkRetiring = true;
+    EXPECT_EQ(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerA), token);
+}
 
 TEST_F(PropertyLinksReferenceRegistryTest, GetElementReferencesReturnsSnapshotAcrossUnregistration)
 {

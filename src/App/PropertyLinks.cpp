@@ -115,11 +115,7 @@ std::shared_ptr<Internal::RecomputeBacklinkTarget> findXLinkAttachmentLocked(con
     if (entry == xlinkAttachments.end()) {
         return {};
     }
-    const auto target = entry->second.target.lock();
-    if (!target || !target->attached || target->attachmentId != entry->second.incarnation) {
-        return {};
-    }
-    return target;
+    return Internal::lockRecomputeBindingLocked(entry->second.target, entry->second.incarnation);
 }
 
 DocumentObject* attachedXLinkTarget(const PropertyXLink& link)
