@@ -4118,13 +4118,18 @@ public:
         return access;
     }
 
+    static bool matchesDocumentPath(const QString& path, const std::string& filenameSnapshot)
+    {
+        return getFullPath(filenameSnapshot.c_str()) == path;
+    }
+
     static std::shared_ptr<LifecyclePin> findOpenDocument(const QString& path)
     {
         std::shared_ptr<Internal::CollaborationServiceLifetimeGate> match;
         for (const auto& gate : App::GetApplication().activeCollaborationServiceLifetimeGates()) {
             const auto& fileName = gate->fileNameState;
             if (fileName && (!match || fileName->documentName < match->fileNameState->documentName)
-                && getFullPath(fileName->snapshot().c_str()) == path) {
+                && matchesDocumentPath(path, fileName->snapshot())) {
                 match = gate;
             }
         }
@@ -4132,7 +4137,7 @@ public:
             return {};
         }
         auto access = LifecyclePin::acquireForXLink(match, std::nullopt);
-        if (getFullPath(match->fileNameState->snapshot().c_str()) != path) {
+        if (!matchesDocumentPath(path, match->fileNameState->snapshot())) {
             throw Base::RuntimeError("Linked document path changed during lookup");
         }
         return access;
@@ -4334,7 +4339,7 @@ public:
             return;
         }
         QString fullpath(getFullPath());
-        if (!fullpath.isEmpty() && getFullPath(doc.getFileNameSnapshot().c_str()) == fullpath) {
+        if (!fullpath.isEmpty() && matchesDocumentPath(fullpath, doc.getFileNameSnapshot())) {
             attach(const_cast<App::Document*>(&doc));
         }
     }
