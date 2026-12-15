@@ -46,6 +46,7 @@
 #include <string>
 #include <string_view>
 #include <typeinfo>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -2506,19 +2507,25 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
     const std::unordered_set<const DocumentObject*> liveMembers(
         liveObjects.begin(), liveObjects.end());
     std::map<std::string, DocumentObject*> byName;
+    // The ordered map keeps its keys stable for the lifetime of the pointer index.
+    std::unordered_map<const DocumentObject*, std::string_view> namesByObject;
+    namesByObject.reserve(features.size());
     for (auto* object : features) {
-        if (!liveMembers.contains(object)) {
+        if (!liveMembers.contains(object) || object->getDocument() != &document
+            || !object->isAttachedToDocument()) {
             throw std::invalid_argument(
                 "generic recompute plan contains a detached or cross-document feature");
         }
-        if (object->getDocument() != &document || !object->isAttachedToDocument()
-            || !object->getNameInDocument()) {
+        const char* name = object->getNameInDocument();
+        if (!name) {
             throw std::invalid_argument(
                 "generic recompute plan contains a detached or cross-document feature");
         }
-        if (!byName.emplace(object->getNameInDocument(), object).second) {
+        const auto [it, inserted] = byName.emplace(name, object);
+        if (!inserted) {
             throw std::invalid_argument("generic recompute plan contains a duplicate feature");
         }
+        namesByObject.emplace(object, std::string_view(it->first));
     }
 
     DocumentRecomputeRequest request;
@@ -2551,9 +2558,12 @@ DocumentRecomputeRequest makeGenericIsolatedRecomputeRequest(
         node.ownerThreadExecution = ownerThreadExecution || !object->canRecomputeOnWorker();
         node.provenance = std::string(provenance);
         for (auto* dependency : planDependencies(*object, liveMembers)) {
-            if (dependency != object && dependency->getNameInDocument()
-                && byName.contains(dependency->getNameInDocument())) {
-                node.dependencies.emplace_back(dependency->getNameInDocument());
+            if (dependency == object) {
+                continue;
+            }
+            const auto it = namesByObject.find(dependency);
+            if (it != namesByObject.end()) {
+                node.dependencies.emplace_back(it->second);
             }
         }
         std::ranges::sort(node.dependencies);
