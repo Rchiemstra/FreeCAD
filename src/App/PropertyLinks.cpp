@@ -122,7 +122,7 @@ DocumentObject* attachedXLinkTarget(const PropertyXLink& link)
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     const auto target = findXLinkAttachmentLocked(link);
-    return target && !target->xlinkRetiring ? target->object : nullptr;
+    return Internal::isReadableXLinkAttachmentLocked(target.get()) ? target->object : nullptr;
 }
 
 void removeXLinkBacklinks(const PropertyLink& link, const DepEdge& edge)

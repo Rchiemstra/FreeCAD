@@ -620,6 +620,7 @@ TEST_F(PropertyLinksReferenceRegistryTest, ValidatesAttachmentMetadata)
 {
     using App::Internal::RecomputeBacklinkTarget;
     using App::Internal::RecomputeObjectAttachment;
+    using App::Internal::isReadableXLinkAttachmentLocked;
     using App::Internal::resolveRecomputeAttachmentLocked;
 
     auto token = std::make_shared<RecomputeBacklinkTarget>();
@@ -632,6 +633,8 @@ TEST_F(PropertyLinksReferenceRegistryTest, ValidatesAttachmentMetadata)
     std::lock_guard lock(App::Internal::recomputeBacklinkMutex());
     EXPECT_EQ(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerA), token);
     EXPECT_FALSE(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerB));
+    EXPECT_TRUE(isReadableXLinkAttachmentLocked(token.get()));
+    EXPECT_FALSE(isReadableXLinkAttachmentLocked(nullptr));
 
     auto missing = attachment;
     missing.target.reset();
@@ -651,6 +654,7 @@ TEST_F(PropertyLinksReferenceRegistryTest, ValidatesAttachmentMetadata)
     token->attached = true;
     token->xlinkRetiring = true;
     EXPECT_EQ(resolveRecomputeAttachmentLocked(attachment, *_doc, _ownerA), token);
+    EXPECT_FALSE(isReadableXLinkAttachmentLocked(token.get()));
 }
 
 TEST_F(PropertyLinksReferenceRegistryTest, GetElementReferencesReturnsSnapshotAcrossUnregistration)

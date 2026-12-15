@@ -164,6 +164,11 @@ std::shared_ptr<Internal::RecomputeBacklinkTarget> Internal::resolveRecomputeAtt
     return target;
 }
 
+bool App::Internal::isReadableXLinkAttachmentLocked(const RecomputeBacklinkTarget* target) noexcept
+{
+    return target != nullptr && !target->xlinkRetiring;
+}
+
 std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
 {
     return inListExAdjacencyHook;

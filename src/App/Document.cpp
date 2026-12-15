@@ -8011,7 +8011,8 @@ public:
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
             auto target = Internal::resolveRecomputeAttachmentLocked(*attachment, *admitted.document,
                                                                      object);
-            if (!target || target->xlinkRetiring || admitted.document->d->clearingXLinkObjects) {
+            if (!Internal::isReadableXLinkAttachmentLocked(target.get())
+                || admitted.document->d->clearingXLinkObjects) {
                 return false;
             }
             read = std::make_unique<XLinkObjectRead>(*admitted.document, admitted.pin,
@@ -9986,7 +9987,7 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
 std::unique_ptr<Document::XLinkObjectRead> Document::admitXLinkObjectLocked(
     const std::shared_ptr<void>& pin, std::shared_ptr<Internal::RecomputeBacklinkTarget> target)
 {
-    if (target->xlinkRetiring) {
+    if (!Internal::isReadableXLinkAttachmentLocked(target.get())) {
         throw Base::RuntimeError("Linked object is being removed");
     }
     return std::make_unique<XLinkObjectRead>(*this, pin, std::move(target));

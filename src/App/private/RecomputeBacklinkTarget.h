@@ -92,6 +92,9 @@ AppExport std::shared_ptr<RecomputeBacklinkTarget> resolveRecomputeAttachmentLoc
     const RecomputeObjectAttachment& attachment, const Document& owner,
     const DocumentObject* object) noexcept;
 
+// The caller holds recomputeBacklinkMutex and passes a resolved attachment or nullptr.
+AppExport bool isReadableXLinkAttachmentLocked(const RecomputeBacklinkTarget* target) noexcept;
+
 // Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
 // first adjacency read, so a writer can observe that it is excluded.
 using InListExAdjacencyTestHook = void (*)(const DocumentObject&);

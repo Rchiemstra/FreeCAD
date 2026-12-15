@@ -110,7 +110,7 @@ public:
         {
             std::lock_guard lock(recomputeBacklinkMutex());
             const auto target = resolveRecomputeAttachmentLocked(attachment, *_source, object);
-            return target && !target->xlinkRetiring;
+            return isReadableXLinkAttachmentLocked(target.get());
         }
 
     private:
