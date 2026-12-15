@@ -5752,14 +5752,18 @@ void validateXLinkSubListEndpoint(PropertyXLinkSubList& property, DocumentObject
     if (!value) {
         return;
     }
-    if (!value->isAttachedToDocument() || !value->getDocument()) {
+    auto* valueDocument = value->isAttachedToDocument() ? value->getDocument() : nullptr;
+    if (!valueDocument) {
         throw Base::ValueError("Invalid object");
     }
     if (value == owner) {
         throw Base::ValueError("self linking");
     }
-    if (value->getDocument() != owner->getDocument()
-        && value->getDocument()->getFileNameSnapshot().empty()) {
+    if (valueDocument == owner->getDocument()) {
+        return;
+    }
+    const auto filename = valueDocument->getFileNameSnapshot();
+    if (filename.empty()) {
         throw Base::RuntimeError("Linked document not saved");
     }
 }
