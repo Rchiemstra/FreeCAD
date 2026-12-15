@@ -1731,7 +1731,6 @@ std::vector<App::DocumentRevisionPublicationRequest> decodeLegacyPublicationEffe
 std::vector<App::DocumentObject*> collectClosure(
     const App::Document& document,
     App::DocumentObject& target,
-    const bool settledOwnerInputs = false,
     std::vector<SettledExternalInput>* externalInputs = nullptr,
     const bool validateWorkerTypes = true)
 {
@@ -1768,7 +1767,7 @@ std::vector<App::DocumentObject*> collectClosure(
         for (auto* dependency : object->getOutList()) {
             const auto inputAttachment = App::Internal::recomputeObjectAttachment(dependency);
             if (!inputAttachment || inputAttachment->ownerDocument != &document) {
-                if (settledOwnerInputs && inputAttachment && externalInputs
+                if (externalInputs && inputAttachment
                     && !object->ExpressionEngine.isTouched()) {
                     const auto nativeInputs = object->getOutListProp(
                         App::DocumentObject::OutListNoExpression);
@@ -1779,11 +1778,11 @@ std::vector<App::DocumentObject*> collectClosure(
                             read(document, inputAttachment->lifetimeGate.lock());
                         if (read.hasAttachment(*inputAttachment, dependency)) {
                             const auto& source = read.document();
-                            externalInputs->push_back({
+                            externalInputs->emplace_back(
                                 inputAttachment->lifetimeGate,
                                 source.collaborationIdentity(), dependency->getNameInDocument(),
                                 source.collaborationObjectIdentity(*dependency),
-                                sourcePublicationSequence(source)});
+                                sourcePublicationSequence(source));
                             continue;
                         }
                     }
@@ -1796,7 +1795,7 @@ std::vector<App::DocumentObject*> collectClosure(
             // unrelated external bindings into this commit. The target's
             // external native links and unsettled expression inputs still
             // fail above; the detached worker retains the full closure.
-            if (!settledOwnerInputs || dependency->isTouched()
+            if (!externalInputs || dependency->isTouched()
                 || dependency->mustRecompute()) {
                 pending.push_back(dependency);
             }
@@ -1928,8 +1927,7 @@ App::CollaborativeOperationPreparation prepareGenericRecompute(
             // Settled expression inputs may be read on the owner thread.
             // Changed bindings and unsettled external inputs remain refusals.
             try {
-                static_cast<void>(collectClosure(document, *target, /*settledOwnerInputs=*/true,
-                                                 &externalInputs,
+                static_cast<void>(collectClosure(document, *target, &externalInputs,
                                                  !venueForcedByClosure && target->canRecomputeOnWorker()));
             }
             catch (const std::invalid_argument& error) {
