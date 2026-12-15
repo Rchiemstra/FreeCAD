@@ -1066,6 +1066,19 @@ bool Document::collaborationStableReadBlocked() const noexcept
     return collaborationStableReadBoundaryBlocked() || mustExecute();
 }
 
+std::unique_lock<std::recursive_mutex> Document::tryAcquireRecomputeSourceLock()
+{
+    std::unique_lock lock(collaborationCommitMutex(), std::try_to_lock);
+    if (!lock.owns_lock()
+        || collaborationIdentity().state != DocumentLifecycleState::Live
+        || testStatus(Document::Recomputing)
+        || testStatus(Document::Restoring)
+        || testStatus(Document::Importing)) {
+        return {};
+    }
+    return lock;
+}
+
 bool Document::recomputeSourceReadBlocked() const
 {
     return collaborationStableReadBoundaryBlocked() || recomputeDependencyGraphTouched();
@@ -7969,13 +7982,8 @@ private:
             if (!document || document != attachment.ownerDocument) {
                 throw Unavailable("Dependency document is closing");
             }
-            commitLock = std::unique_lock(document->collaborationCommitMutex(), std::try_to_lock);
-            if (!commitLock.owns_lock()
-                || document->collaborationIdentity().state != DocumentLifecycleState::Live
-                || document->collaborationNestedRecomputeCaptureBlocked()
-                || document->testStatus(Document::Recomputing)
-                || document->testStatus(Document::Restoring)
-                || document->testStatus(Document::Importing)) {
+            commitLock = document->tryAcquireRecomputeSourceLock();
+            if (!commitLock.owns_lock() || document->collaborationNestedRecomputeCaptureBlocked()) {
                 throw Unavailable("Dependency document is busy. Retry recompute after it finishes.");
             }
             document->beginCollaborationStableReadCapture();

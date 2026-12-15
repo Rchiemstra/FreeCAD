@@ -2232,6 +2232,8 @@ private:
 
     class RecomputeDependencyRead;
     [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
+    // Caller holds a lifetime pin for the source document.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> tryAcquireRecomputeSourceLock();
     [[nodiscard]] bool recomputeSourceReadBlocked() const;
     [[nodiscard]] bool recomputeDependencyGraphTouched() const;
     [[nodiscard]] bool mustExecuteWithAdmission(

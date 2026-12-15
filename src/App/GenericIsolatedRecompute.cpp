@@ -74,12 +74,8 @@ public:
                 refuse();
             }
             _source = _pin.document();
-            _lock = std::unique_lock(_source->collaborationCommitMutex(), std::try_to_lock);
+            _lock = _source->tryAcquireRecomputeSourceLock();
             if (!_lock.owns_lock()
-                || _source->collaborationIdentity().state != DocumentLifecycleState::Live
-                || _source->testStatus(Document::Recomputing)
-                || _source->testStatus(Document::Restoring)
-                || _source->testStatus(Document::Importing)
                 || _source->testStatus(Document::PartialDoc)
                 || _source->recomputeSourceReadBlocked()
                 || _source->recomputeCoordinator().hasUnresolvedWork()) {
