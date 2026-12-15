@@ -270,6 +270,12 @@ DocumentCollaborationService::LifecyclePin::LifecyclePin(
 
 DocumentCollaborationService::LifecyclePin::LifecyclePin(
     std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate)
+    : LifecyclePin(std::move(gate), std::nullopt)
+{}
+
+DocumentCollaborationService::LifecyclePin::LifecyclePin(
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+    std::optional<const Document*> expectedDocument)
     : _gate(std::move(gate))
 {
     if (!_gate) {
@@ -278,6 +284,11 @@ DocumentCollaborationService::LifecyclePin::LifecyclePin(
     {
         std::lock_guard lock(_gate->mutex);
         if (_gate->sealed) {
+            return;
+        }
+        if (expectedDocument.has_value()
+            && (*expectedDocument == nullptr
+                || *expectedDocument != _gate->document)) {
             return;
         }
         _document = _gate->document;

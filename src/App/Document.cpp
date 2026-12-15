@@ -7976,10 +7976,10 @@ private:
 
         explicit ForeignDocument(const Internal::RecomputeObjectAttachment& attachment)
             : pin(std::make_shared<DocumentCollaborationService::LifecyclePin>(
-                  attachment.lifetimeGate.lock()))
+                  attachment.lifetimeGate.lock(), std::optional{attachment.ownerDocument}))
             , document(pin->document())
         {
-            if (!document || document != attachment.ownerDocument) {
+            if (!document) {
                 throw Unavailable("Dependency document is closing");
             }
             commitLock = document->tryAcquireRecomputeSourceLock();
@@ -9984,9 +9984,10 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
     // A local document may be initialized before it starts an execution lane.
     auto gate = attachment.ownerDocument == this ? collaborationService().lifetimeGate()
                                                  : attachment.lifetimeGate.lock();
-    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(std::move(gate));
+    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
+        std::move(gate), std::optional{attachment.ownerDocument});
     auto* document = pin->document();
-    if (!document || document != attachment.ownerDocument) {
+    if (!document) {
         throw Base::RuntimeError("Linked document is closing");
     }
     std::lock_guard lock(Internal::recomputeBacklinkMutex());

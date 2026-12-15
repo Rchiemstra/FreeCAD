@@ -219,6 +219,13 @@ public:
         return service.pinDocumentAccess();
     }
 
+    static DocumentCollaborationService::LifecyclePin pinDocumentAccess(
+        const DocumentCollaborationService& service, const Document* expectedDocument)
+    {
+        return DocumentCollaborationService::LifecyclePin(
+            service.lifetimeGate(), std::optional{expectedDocument});
+    }
+
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
     static void failNextLifecycleOwnerInsert(bool fail)
     {
@@ -1361,6 +1368,38 @@ TEST_F(DocumentCollaborationServiceTest, lifetimeGateMetadataTracksDocumentLabel
     _document->Label.setValue("Renamed service document");
     EXPECT_EQ(metadata->documentName, _documentName);
     EXPECT_EQ(metadata->labelSnapshot(), "Renamed service document");
+}
+
+TEST_F(DocumentCollaborationServiceTest, lifecyclePinRequiresTheExpectedDocument)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    auto& application = GetApplication();
+    const auto otherName = application.getUniqueDocumentName("DifferentPinDocument");
+    auto* other = application.newDocument(otherName.c_str());
+    ASSERT_NE(other, nullptr);
+    const Base::ScopeGuard closeOther([&] { application.closeDocument(otherName.c_str()); });
+
+    auto& service = _document->collaborationService();
+    ASSERT_FALSE(service.closeAdmissionActive());
+    {
+        const auto wrong = Access::pinDocumentAccess(service, other);
+        EXPECT_FALSE(wrong);
+        EXPECT_EQ(wrong.document(), nullptr);
+        EXPECT_FALSE(service.closeAdmissionActive());
+    }
+    {
+        const auto missing = Access::pinDocumentAccess(service, nullptr);
+        EXPECT_FALSE(missing);
+        EXPECT_EQ(missing.document(), nullptr);
+        EXPECT_FALSE(service.closeAdmissionActive());
+    }
+    {
+        const auto correct = Access::pinDocumentAccess(service, _document);
+        EXPECT_TRUE(correct);
+        EXPECT_EQ(correct.document(), _document);
+        EXPECT_TRUE(service.closeAdmissionActive());
+    }
+    EXPECT_FALSE(service.closeAdmissionActive());
 }
 
 TEST_F(DocumentCollaborationServiceTest, lifecyclePinFailureDoesNotStrandGateOrClose)
