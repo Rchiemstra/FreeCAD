@@ -1728,9 +1728,10 @@ std::vector<App::DocumentRevisionPublicationRequest> decodeLegacyPublicationEffe
     return effects;
 }
 
-bool belongsToRecomputeDocument(const App::Document& document, const App::DocumentObject* object)
+bool belongsToRecomputeDocument(
+    const App::Document& document,
+    const std::optional<App::Internal::RecomputeObjectAttachment>& attachment)
 {
-    const auto attachment = App::Internal::recomputeObjectAttachment(object);
     return attachment && attachment->ownerDocument == &document;
 }
 
@@ -1749,7 +1750,8 @@ std::vector<App::DocumentObject*> collectClosure(
         if (!seen.insert(object).second) {
             continue;
         }
-        if (!belongsToRecomputeDocument(document, object)) {
+        const auto objectAttachment = App::Internal::recomputeObjectAttachment(object);
+        if (!belongsToRecomputeDocument(document, objectAttachment)) {
             throw std::invalid_argument(
                 "generic recompute has an unresolved cross-document dependency");
         }
@@ -1771,14 +1773,14 @@ std::vector<App::DocumentObject*> collectClosure(
         closure.push_back(object);
         for (auto* dependency : object->getOutList()) {
             const auto inputAttachment = App::Internal::recomputeObjectAttachment(dependency);
-            if (!inputAttachment || inputAttachment->ownerDocument != &document) {
+            if (!belongsToRecomputeDocument(document, inputAttachment)) {
                 if (externalInputs && inputAttachment
                     && !object->ExpressionEngine.isTouched()) {
                     const auto nativeInputs = object->getOutListProp(
                         App::DocumentObject::OutListNoExpression);
-                    if (std::ranges::none_of(nativeInputs, [dependency](const auto& edge) {
-                            return edge.toObj == dependency;
-                        })) {
+                    if (std::ranges::find(
+                            nativeInputs, dependency, &App::DepEdge::toObj)
+                        == nativeInputs.end()) {
                         App::Internal::GenericIsolatedRecomputeAccess::SourceReadGuard
                             read(document, inputAttachment->lifetimeGate.lock());
                         if (read.hasAttachment(*inputAttachment, dependency)) {
@@ -1833,7 +1835,8 @@ bool closureOptsIntoWorkerExecution(const App::Document& document, App::Document
         if (!object || !seen.insert(object).second) {
             continue;
         }
-        if (!belongsToRecomputeDocument(document, object)) {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!belongsToRecomputeDocument(document, attachment)) {
             // Not this probe's call: collectClosure() rejects a cross-document
             // or detached member fail-closed, so leave that refusal to it.
             continue;
