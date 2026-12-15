@@ -322,6 +322,18 @@ DocumentCollaborationService::LifecyclePin::LifecyclePin(
     }
 }
 
+std::shared_ptr<App::DocumentCollaborationService::LifecyclePin>
+App::DocumentCollaborationService::LifecyclePin::acquireForXLink(
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+    std::optional<const Document*> expectedDocument)
+{
+    auto pin = std::make_shared<LifecyclePin>(std::move(gate), expectedDocument);
+    if (!pin->document()) {
+        throw Base::RuntimeError("Linked document is closing");
+    }
+    return pin;
+}
+
 DocumentCollaborationService::LifecyclePin::~LifecyclePin()
 {
     release();

@@ -9961,10 +9961,8 @@ void Document::requireReadableXLinkObjectsLocked() const
 
 std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string_view name)
 {
-    auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(collaborationService()).lock());
-    if (!pin) {
-        throw Base::RuntimeError("Linked document is closing");
-    }
+    auto pin = DocumentCollaborationService::LifecyclePin::acquireForXLink(
+        collaborationService().lifetimeGate(), std::optional<const Document*>{this});
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     requireReadableXLinkObjectsLocked();
     const auto it = d->xlinkTargets.find(name);
@@ -9984,12 +9982,9 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readAttachedXLinkObject(
     // A local document may be initialized before it starts an execution lane.
     auto gate = attachment.ownerDocument == this ? collaborationService().lifetimeGate()
                                                  : attachment.lifetimeGate.lock();
-    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
+    auto pin = DocumentCollaborationService::LifecyclePin::acquireForXLink(
         std::move(gate), std::optional{attachment.ownerDocument});
     auto* document = pin->document();
-    if (!document) {
-        throw Base::RuntimeError("Linked document is closing");
-    }
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     document->requireReadableXLinkObjectsLocked();
     auto target = Internal::resolveRecomputeAttachmentLocked(attachment, *document, expected);

@@ -4095,40 +4095,30 @@ public:
 
     using LifecyclePin = DocumentCollaborationService::LifecyclePin;
 
-private:
-    static std::unique_ptr<LifecyclePin> requireLiveDocument(
-        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
-    {
-        auto access = std::make_unique<LifecyclePin>(gate);
-        if (!access->document()) {
-            throw Base::RuntimeError("Linked document is closing");
-        }
-        return access;
-    }
-
-public:
-    std::unique_ptr<LifecyclePin> pinAttachedDocument() const
+    std::shared_ptr<LifecyclePin> pinAttachedDocument() const
     {
         std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+        const Document* expectedDocument;
         {
             std::lock_guard lock(xlinkRegistryMutex);
             if (!pcDoc) {
                 return {};
             }
             gate = documentGate.lock();
+            expectedDocument = pcDoc;
         }
 
-        auto access = requireLiveDocument(gate);
+        auto access = LifecyclePin::acquireForXLink(gate, std::optional{expectedDocument});
         {
             std::lock_guard lock(xlinkRegistryMutex);
-            if (documentGate.lock() != gate || pcDoc != access->document()) {
+            if (documentGate.lock() != gate || pcDoc != expectedDocument) {
                 throw Base::RuntimeError("Linked document changed during lookup");
             }
         }
         return access;
     }
 
-    static std::unique_ptr<LifecyclePin> findOpenDocument(const QString& path)
+    static std::shared_ptr<LifecyclePin> findOpenDocument(const QString& path)
     {
         std::shared_ptr<Internal::CollaborationServiceLifetimeGate> match;
         for (const auto& gate : App::GetApplication().activeCollaborationServiceLifetimeGates()) {
@@ -4141,7 +4131,7 @@ public:
         if (!match) {
             return {};
         }
-        auto access = requireLiveDocument(match);
+        auto access = LifecyclePin::acquireForXLink(match, std::nullopt);
         if (getFullPath(match->fileNameState->snapshot().c_str()) != path) {
             throw Base::RuntimeError("Linked document path changed during lookup");
         }
@@ -4811,7 +4801,7 @@ void PropertyXLink::setValue(std::string&& filename,
 
     DocumentObject* pObject = nullptr;
     DocInfo::Binding binding;
-    std::unique_ptr<DocInfo::LifecyclePin> targetAccess;
+    std::shared_ptr<DocInfo::LifecyclePin> targetAccess;
     std::unique_ptr<Document::XLinkObjectRead> targetObject;
     if (!filename.empty()) {
         owner->getDocument()->signalLinkXsetValue(filename);

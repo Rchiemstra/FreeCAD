@@ -226,6 +226,13 @@ public:
             service.lifetimeGate(), std::optional{expectedDocument});
     }
 
+    static auto acquireXLinkPin(const DocumentCollaborationService& service,
+                                const Document* expectedDocument)
+    {
+        return DocumentCollaborationService::LifecyclePin::acquireForXLink(
+            service.lifetimeGate(), std::optional{expectedDocument});
+    }
+
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
     static void failNextLifecycleOwnerInsert(bool fail)
     {
@@ -1387,6 +1394,8 @@ TEST_F(DocumentCollaborationServiceTest, lifecyclePinRequiresTheExpectedDocument
         EXPECT_EQ(wrong.document(), nullptr);
         EXPECT_FALSE(service.closeAdmissionActive());
     }
+    EXPECT_THROW(static_cast<void>(Access::acquireXLinkPin(service, other)), Base::RuntimeError);
+    EXPECT_FALSE(service.closeAdmissionActive());
     {
         const auto missing = Access::pinDocumentAccess(service, nullptr);
         EXPECT_FALSE(missing);
