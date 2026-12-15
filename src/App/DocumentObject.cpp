@@ -125,19 +125,29 @@ Internal::recomputeObjectAttachment(const DocumentObject* object)
     if (entry == attachments.end()) {
         return std::nullopt;
     }
-    const auto target = entry->second.lock();
-    if (!target || !target->attached) {
+    const auto target = lockAttachedRecomputeTargetLocked(entry->second);
+    if (!target) {
         return std::nullopt;
     }
     return RecomputeObjectAttachment {
         target, target->lifetimeGate, target->ownerDocument, target->attachmentId};
 }
 
+std::shared_ptr<Internal::RecomputeBacklinkTarget> Internal::lockAttachedRecomputeTargetLocked(
+    const std::weak_ptr<RecomputeBacklinkTarget>& binding) noexcept
+{
+    auto target = binding.lock();
+    if (!target || !target->attached) {
+        return {};
+    }
+    return target;
+}
+
 std::shared_ptr<Internal::RecomputeBacklinkTarget> Internal::lockRecomputeBindingLocked(
     const std::weak_ptr<RecomputeBacklinkTarget>& binding, std::uint64_t incarnation) noexcept
 {
-    auto target = binding.lock();
-    if (!target || !target->attached || target->attachmentId != incarnation) {
+    auto target = lockAttachedRecomputeTargetLocked(binding);
+    if (!target || target->attachmentId != incarnation) {
         return {};
     }
     return target;

@@ -9956,8 +9956,8 @@ std::unique_ptr<Document::XLinkObjectRead> Document::readXLinkObject(std::string
     if (it == d->xlinkTargets.end()) {
         return {};
     }
-    auto target = it->second.lock();
-    if (!target || !target->attached || target->ownerDocument != this) {
+    auto target = Internal::lockAttachedRecomputeTargetLocked(it->second);
+    if (!target || target->ownerDocument != this) {
         return {};
     }
     return admitXLinkObjectLocked(pin, std::move(target));

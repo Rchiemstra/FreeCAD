@@ -80,6 +80,8 @@ std::optional<RecomputeObjectAttachment>
 recomputeObjectAttachment(const DocumentObject* object);
 
 // The caller holds recomputeBacklinkMutex when reading attachment metadata.
+std::shared_ptr<RecomputeBacklinkTarget> lockAttachedRecomputeTargetLocked(
+    const std::weak_ptr<RecomputeBacklinkTarget>& binding) noexcept;
 std::shared_ptr<RecomputeBacklinkTarget> lockRecomputeBindingLocked(
     const std::weak_ptr<RecomputeBacklinkTarget>& binding, std::uint64_t incarnation) noexcept;
 
