@@ -1778,6 +1778,55 @@ TEST_F(PropertyLinksReferenceRegistryTest, ExternalLinksFollowSourceSaveAsAndReo
     EXPECT_TRUE(diagnostics.contains("deinit "));
 }
 
+TEST_F(PropertyLinksReferenceRegistryTest, ReopeningUnchangedSourceKeepsOwnerClean)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+
+    auto& app = App::GetApplication();
+    ForeignDocument source("xlink_reopen_source");
+    ForeignDocument owner("xlink_reopen_owner");
+    ASSERT_NE(source.document, nullptr);
+    ASSERT_NE(owner.document, nullptr);
+
+    auto* target = source.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    source.document->recompute();
+    const auto sourcePath = directory.filePath(QStringLiteral("Source.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(sourcePath.c_str()));
+
+    auto* reader = owner.document->addObject("App::FeaturePython", "Reader");
+    ASSERT_NE(reader, nullptr);
+    auto* reference = dynamic_cast<App::PropertyXLink*>(
+        reader->addDynamicProperty("App::PropertyXLink", "Reference"));
+    ASSERT_NE(reference, nullptr);
+    const auto ownerPath = directory.filePath(QStringLiteral("Owner.FCStd")).toStdString();
+    ASSERT_TRUE(owner.document->saveAs(ownerPath.c_str()));
+
+    reference->setValue(target);
+    owner.document->recompute();
+    EXPECT_EQ(reference->getValue(), target);
+    EXPECT_TRUE(target->getInListEx(false).contains(reader));
+    ASSERT_FALSE(reader->isTouched());
+    ASSERT_TRUE(owner.document->save());
+
+    ASSERT_TRUE(app.closeDocument(source.name.c_str()));
+    source.document = nullptr;
+    EXPECT_EQ(reference->getValue(), nullptr);
+    owner.document->recompute();
+    ASSERT_FALSE(reader->isTouched());
+
+    source.document = app.openDocument(sourcePath.c_str());
+    ASSERT_NE(source.document, nullptr);
+    source.name = source.document->getName();
+    auto* reopened = source.document->getObject("Target");
+    ASSERT_NE(reopened, nullptr);
+    ASSERT_EQ(reference->getValue(), reopened);
+    EXPECT_EQ(reference->getValue()->getDocument(), source.document);
+    EXPECT_TRUE(reopened->getInListEx(false).contains(reader));
+    EXPECT_FALSE(reader->isTouched());
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, ConflictingExternalPathPreservesTheCurrentLink)
 {
     QTemporaryDir directory;

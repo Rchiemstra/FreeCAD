@@ -1073,6 +1073,42 @@ TEST_F(DerivedExternalExpressionTest, successfulEvaluationReleasesSourceRestrict
     EXPECT_EQ(_source->getObject("AfterEvaluation"), nullptr);
 }
 
+TEST_F(DerivedExternalExpressionTest, SettledLocalInputCanKeepAnExternalNativeLink)
+{
+    auto* sourceLink = dynamic_cast<App::PropertyXLink*>(
+        profile->addDynamicProperty("App::PropertyXLink", "SourceLink"));
+    ASSERT_NE(sourceLink, nullptr);
+    sourceLink->setValue(source);
+    ASSERT_EQ(sourceLink->getValue(), source);
+
+    profile->Column.setValue("D");
+    driven->setExpression(App::ObjectIdentifier(driven->Column),
+        std::shared_ptr<App::Expression>(App::Expression::parse(
+            driven, "Profile.Column")));
+    static_cast<void>(_driven->recompute());
+
+    ASSERT_FALSE(_source->mustExecute());
+    ASSERT_FALSE(profile->mustExecute());
+    ASSERT_FALSE(_driven->mustExecute());
+    ASSERT_FALSE(driven->ExpressionEngine.isTouched());
+    ASSERT_EQ(profile->Value.getValue(), App::decodeColumn("D"));
+    ASSERT_EQ(driven->Value.getValue(), App::decodeColumn("D"));
+    ASSERT_EQ(sourceLink->getValue(), source);
+
+    auto preparation = prepare();
+    ASSERT_TRUE(preparation.detachedTask);
+    auto operation = preparation.detachedTask(std::stop_token {});
+    const auto result = apply(*operation);
+    ASSERT_TRUE(result.committed()) << result.message;
+    EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("D"));
+
+    auto* retainedLink = dynamic_cast<App::PropertyXLink*>(
+        profile->getPropertyByName("SourceLink"));
+    ASSERT_NE(retainedLink, nullptr);
+    EXPECT_EQ(retainedLink, sourceLink);
+    EXPECT_EQ(retainedLink->getValue(), source);
+}
+
 TEST_F(DerivedExternalExpressionTest, readsSettledValuesThroughTwoExternalDocuments)
 {
     auto& application = App::GetApplication();
