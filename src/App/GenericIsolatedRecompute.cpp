@@ -1728,6 +1728,12 @@ std::vector<App::DocumentRevisionPublicationRequest> decodeLegacyPublicationEffe
     return effects;
 }
 
+bool belongsToRecomputeDocument(const App::Document& document, const App::DocumentObject* object)
+{
+    const auto attachment = App::Internal::recomputeObjectAttachment(object);
+    return attachment && attachment->ownerDocument == &document;
+}
+
 std::vector<App::DocumentObject*> collectClosure(
     const App::Document& document,
     App::DocumentObject& target,
@@ -1743,8 +1749,7 @@ std::vector<App::DocumentObject*> collectClosure(
         if (!seen.insert(object).second) {
             continue;
         }
-        const auto attachment = App::Internal::recomputeObjectAttachment(object);
-        if (!attachment || attachment->ownerDocument != &document) {
+        if (!belongsToRecomputeDocument(document, object)) {
             throw std::invalid_argument(
                 "generic recompute has an unresolved cross-document dependency");
         }
@@ -1828,8 +1833,7 @@ bool closureOptsIntoWorkerExecution(const App::Document& document, App::Document
         if (!object || !seen.insert(object).second) {
             continue;
         }
-        const auto attachment = App::Internal::recomputeObjectAttachment(object);
-        if (!attachment || attachment->ownerDocument != &document) {
+        if (!belongsToRecomputeDocument(document, object)) {
             // Not this probe's call: collectClosure() rejects a cross-document
             // or detached member fail-closed, so leave that refusal to it.
             continue;
