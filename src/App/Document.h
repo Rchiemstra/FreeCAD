@@ -2259,17 +2259,22 @@ private:
         std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
     };
 
-    class XLinkObjectClear
+    class XLinkObjectTransition
     {
     public:
-        explicit XLinkObjectClear(Document& document);
-        ~XLinkObjectClear();
+        explicit XLinkObjectTransition(Document& document);
+        explicit XLinkObjectTransition(Internal::RecomputeBacklinkTarget& target);
+        ~XLinkObjectTransition();
 
-        XLinkObjectClear(const XLinkObjectClear&) = delete;
-        XLinkObjectClear& operator=(const XLinkObjectClear&) = delete;
+        XLinkObjectTransition(const XLinkObjectTransition&) = delete;
+        XLinkObjectTransition& operator=(const XLinkObjectTransition&) = delete;
 
     private:
-        Document& document;
+        XLinkObjectTransition(const std::size_t& readerCount,
+                              bool& transitionInProgress,
+                              const char* message);
+
+        bool& active;
     };
 
     // Caller holds recomputeBacklinkMutex().

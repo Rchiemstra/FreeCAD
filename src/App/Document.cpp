@@ -4231,7 +4231,7 @@ void Document::clearDocument() // NOLINT
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Restricted,
         "Document::clearDocument");
-    XLinkObjectClear xlinkClear(*this);
+    XLinkObjectTransition xlinkClear(*this);
     const auto clearPublication = documentClearPublicationRequests(*this, d->objectArray);
     d->activeObject = nullptr;
 
@@ -7159,7 +7159,7 @@ void Document::restore(const char* filename,
                        const std::vector<std::string>& objNames)
 {
     enforceAtomicPresentationMutationTarget(*this);
-    std::optional<XLinkObjectClear> xlinkClear(std::in_place, *this);
+    std::optional<XLinkObjectTransition> xlinkClear(std::in_place, *this);
     const bool previousFileChangeSuppression = d->suppressFileChangeTracking;
     d->suppressFileChangeTracking = true;
     BOOST_SCOPE_EXIT_ALL(&) {
@@ -9605,17 +9605,7 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
     }
 
     const auto retiring = pcObject->_recomputeBacklinkTarget;
-    {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        if (retiring->xlinkReaders != 0 || retiring->xlinkRetiring) {
-            throw Base::RuntimeError("Object is in use by an external link");
-        }
-        retiring->xlinkRetiring = true;
-    }
-    const Base::ScopeGuard retirement([&] {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        retiring->xlinkRetiring = false;
-    });
+    XLinkObjectTransition retirement(*retiring);
 
     // Keep every affected dependent pinned and serialized through retirement.
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
@@ -9922,20 +9912,36 @@ DocumentObject* Document::XLinkObjectRead::object() const noexcept
     return target->object;
 }
 
-Document::XLinkObjectClear::XLinkObjectClear(Document& document)
-    : document(document)
+Document::XLinkObjectTransition::XLinkObjectTransition(Document& document)
+    : XLinkObjectTransition(document.d->xlinkObjectReaders,
+                            document.d->clearingXLinkObjects,
+                            "Document objects are in use by an external link")
 {
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    if (document.d->xlinkObjectReaders != 0 || document.d->clearingXLinkObjects) {
-        throw Base::RuntimeError("Document objects are in use by an external link");
-    }
-    document.d->clearingXLinkObjects = true;
 }
 
-Document::XLinkObjectClear::~XLinkObjectClear()
+Document::XLinkObjectTransition::XLinkObjectTransition(Internal::RecomputeBacklinkTarget& target)
+    : XLinkObjectTransition(target.xlinkReaders,
+                            target.xlinkRetiring,
+                            "Object is in use by an external link")
+{
+}
+
+Document::XLinkObjectTransition::XLinkObjectTransition(const std::size_t& readerCount,
+                                                       bool& transitionInProgress,
+                                                       const char* message)
+    : active(transitionInProgress)
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    document.d->clearingXLinkObjects = false;
+    if (readerCount > 0 || active) {
+        throw Base::RuntimeError(message);
+    }
+    active = true;
+}
+
+Document::XLinkObjectTransition::~XLinkObjectTransition()
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    active = false;
 }
 
 void Document::requireReadableXLinkObjectsLocked() const
