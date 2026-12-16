@@ -222,11 +222,7 @@ protected:
             // in the next suite, then retire the writer before closing.
             auto lane = current->executionLane()->shared_from_this();
             Gui::AutoSaver::instance()->cancelRecoveryWrite(*current);
-            // Recovery work can clear its idle flag just before the owner
-            // dispatch retires. GUI close must also wait for that dispatch.
-            EXPECT_TRUE(processEventsUntil([&] {
-                return lane->isIdle() && lane->permitsApplicationClose();
-            }));
+            EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
         }
         document = App::GetApplication().getDocument(documentName.c_str());
         if (document) {

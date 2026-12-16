@@ -5994,11 +5994,10 @@ TEST_P(RedoMutationRegressionTest, nativeMutationRespectsGroupedRedoMembership)
     const auto [grouped, kind] = GetParam();
     auto* doc = grouped ? documents.back() : _document;
     auto* object = static_cast<FeatureTest*>(doc->getObject(grouped ? "Dependent" : "Target"));
-    const auto history = _document->collaborationService().commitCompatibilityMutation({}, [&] {
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation({}, [&] {
         if (grouped) { _target->Label.setValue("After"); }
         else { static_cast<FeatureTest*>(_target)->String.setValue("History"); }
-    });
-    ASSERT_TRUE(history.committed()) << history.message;
+    }).committed());
     ASSERT_TRUE(_document->undo());
     ASSERT_GT(doc->getAvailableRedos(), 0u);
     {
@@ -6048,11 +6047,10 @@ TEST_P(FailedMetadataRedoRegressionTest, unrestoredDocumentMetadataDiscardsRedo)
 {
     const auto [grouped, label] = GetParam();
     auto* doc = grouped ? documents.back() : _document;
-    const auto history = _document->collaborationService().commitCompatibilityMutation({}, [&] {
+    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation({}, [&] {
         if (grouped) { _target->Label.setValue("After"); }
         else { static_cast<FeatureTest*>(_target)->String.setValue("History"); }
-    });
-    ASSERT_TRUE(history.committed()) << history.message;
+    }).committed());
     ASSERT_TRUE(_document->undo());
     auto& property = label ? doc->Label : doc->Comment;
     const auto result = doc->collaborationService().commitCompatibilityMutation({}, [&] {
