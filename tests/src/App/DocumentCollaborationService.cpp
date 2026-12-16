@@ -6446,6 +6446,20 @@ TEST_F(DeferredExternalRecomputeTest, asyncRecomputeWithForeignInputAndLocalPrer
         mode.set(fineGrained);
         prerequisite->touch();
         consumer->touch();
+        {
+            // Refuse the plan while its foreign input is recomputing, then let the caller retry.
+            _source->executionLane()->dispatchToOwner(
+                [&] { _source->setStatus(Document::Recomputing, true); });
+            const Base::ScopeGuard clearStatus([&] {
+                _source->executionLane()->dispatchToOwner(
+                    [&] { _source->setStatus(Document::Recomputing, false); });
+            });
+            std::unique_ptr<RecomputeHandle> unexpected;
+            EXPECT_THROW(unexpected = _driven->recomputeAsync({consumer}, true), Base::RuntimeError);
+            if (unexpected) {
+                static_cast<void>(unexpected->wait(tests::scaledTimeout(std::chrono::seconds(30))));
+            }
+        }
         auto handle = _driven->recomputeAsync({consumer}, true);
         const auto snapshot = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
         ASSERT_EQ(snapshot.state, DocumentRecomputeState::Completed) << snapshot.diagnostic;
