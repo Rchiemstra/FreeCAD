@@ -5,12 +5,19 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <thread>
+
+#include <QTemporaryDir>
+#include <QScopeGuard>
 
 #include <src/App/InitApplication.h>
 
 #include <App/Application.h>
+#include <App/DocumentCollaborationService.h>
+#include <App/private/RecomputeBacklinkTarget.h>
+#include <Base/Interpreter.h>
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/Link.h>
@@ -213,6 +220,352 @@ static App::Link* addLink(App::Document* doc)
     auto* link = dynamic_cast<App::Link*>(obj);
     EXPECT_NE(link, nullptr);
     return link;
+}
+
+namespace
+{
+bool hasLinkSearchAdmission(const App::DocumentObject& object)
+{
+    auto* document = object.getDocument();
+    const auto attachment = App::Internal::recomputeObjectAttachment(&object);
+    if (!document || !attachment || !document->collaborationService().closeAdmissionActive()) {
+        return false;
+    }
+    std::lock_guard lock(App::Internal::recomputeBacklinkMutex());
+    const auto token = attachment->target.lock();
+    return token && token->xlinkReaders != 0;
+}
+
+class LinkSearchScanProbe: public App::DocumentObject
+{
+public:
+    App::DocumentObject* getLinkedObject(bool, Base::Matrix4D*, bool, int) const override
+    {
+        ++scans;
+        sawAdmission = hasLinkSearchAdmission(*this);
+        return const_cast<LinkSearchScanProbe*>(this);
+    }
+
+    mutable unsigned int scans {0};
+    mutable bool sawAdmission {false};
+};
+
+class LinkSearchResultProbe final : public App::Link
+{
+public:
+    PyObject* getPyObject() override
+    {
+        sawAdmission = hasLinkSearchAdmission(*this);
+        return App::Link::getPyObject();
+    }
+
+    bool sawAdmission {false};
+};
+}  // namespace
+
+TEST_F(LinkTest, getLinksToVisitsEachBacklinkDocumentInFirstSeenOrder)
+{
+    auto& application = App::GetApplication();
+    struct ScopedDocument
+    {
+        App::Application& application;
+        std::string name;
+        App::Document* document;
+
+        ~ScopedDocument()
+        {
+            if (application.getDocument(name.c_str())) {
+                application.closeDocument(name.c_str());
+            }
+        }
+    };
+
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto firstName = application.getUniqueDocumentName("linkSearchFirst");
+    ScopedDocument first {application, firstName, application.newDocument(firstName.c_str())};
+    ASSERT_NE(first.document, nullptr);
+    const auto secondName = application.getUniqueDocumentName("linkSearchSecond");
+    ScopedDocument second {application, secondName, application.newDocument(secondName.c_str())};
+    ASSERT_NE(second.document, nullptr);
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("target.FCStd")).toStdString());
+    first.document->FileName.setValue(directory.filePath(QStringLiteral("first.FCStd")).toStdString());
+    second.document->FileName.setValue(directory.filePath(QStringLiteral("second.FCStd")).toStdString());
+
+    auto firstProbeOwner = std::make_unique<LinkSearchScanProbe>();
+    auto* firstProbe = firstProbeOwner.get();
+    ASSERT_TRUE(first.document->addObject(firstProbe, "ScanProbe"));
+    firstProbeOwner.release();
+    auto secondProbeOwner = std::make_unique<LinkSearchScanProbe>();
+    auto* secondProbe = secondProbeOwner.get();
+    ASSERT_TRUE(second.document->addObject(secondProbe, "ScanProbe"));
+    secondProbeOwner.release();
+
+    auto* target = _doc->addObject<App::DocumentObject>("Target");
+    auto* firstCreated = addLink(first.document);
+    auto* firstBacklink = addLink(first.document);
+    auto resultProbe = std::make_unique<LinkSearchResultProbe>();
+    auto* otherDocumentLink = resultProbe.get();
+    ASSERT_TRUE(second.document->addObject(otherDocumentLink, "ResultProbe"));
+    resultProbe.release();
+    auto* otherDocumentFirstBacklink = addLink(second.document);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(firstCreated, nullptr);
+    ASSERT_NE(firstBacklink, nullptr);
+    ASSERT_NE(otherDocumentLink, nullptr);
+    ASSERT_NE(otherDocumentFirstBacklink, nullptr);
+
+    // Visit the later-created document first, and interleave its backlinks
+    // with the other document's. Within a document, scanning follows object
+    // creation order rather than the order in which backlinks were added.
+    otherDocumentFirstBacklink->LinkedObject.setValue(target);
+    firstBacklink->LinkedObject.setValue(target);
+    otherDocumentLink->LinkedObject.setValue(target);
+    firstCreated->LinkedObject.setValue(target);
+    firstProbe->scans = 0;
+    secondProbe->scans = 0;
+
+    EXPECT_EQ(application.getLinksTo(target, 0, 1),
+              (std::set<App::DocumentObject*> {otherDocumentLink}));
+    EXPECT_EQ(firstProbe->scans, 0u);
+    EXPECT_EQ(secondProbe->scans, 1u);
+    EXPECT_EQ(application.getLinksTo(target, 0, 2),
+              (std::set<App::DocumentObject*> {otherDocumentLink, otherDocumentFirstBacklink}));
+    EXPECT_EQ(firstProbe->scans, 0u);
+    EXPECT_EQ(secondProbe->scans, 2u);
+    EXPECT_EQ(application.getLinksTo(target, 0, 0),
+              (std::set<App::DocumentObject*> {
+                  firstCreated, firstBacklink, otherDocumentLink, otherDocumentFirstBacklink}));
+    EXPECT_EQ(firstProbe->scans, 1u);
+    EXPECT_EQ(secondProbe->scans, 3u);
+    EXPECT_TRUE(firstProbe->sawAdmission);
+    EXPECT_TRUE(secondProbe->sawAdmission);
+    EXPECT_TRUE(application.getLinksTo(nullptr, App::GetLinkedObject).contains(target));
+    application.visitLinksTo(target, 0, 1, [&](const auto& links) {
+        EXPECT_EQ(links, (std::set<App::DocumentObject*> {otherDocumentLink}));
+        EXPECT_TRUE(hasLinkSearchAdmission(*target));
+        EXPECT_TRUE(hasLinkSearchAdmission(*otherDocumentLink));
+        EXPECT_FALSE(hasLinkSearchAdmission(*secondProbe));
+    });
+
+
+    Base::PyGILStateLocker lock;
+    auto* module = PyImport_ImportModule("FreeCAD");
+    ASSERT_NE(module, nullptr);
+    const Py::Object app(module, true);
+    const Py::Object targetWrapper(target->getPyObject(), true);
+    auto* result = PyObject_CallMethod(app.ptr(), "getLinksTo", "Oii", targetWrapper.ptr(), 0, 1);
+    ASSERT_NE(result, nullptr);
+    const Py::Tuple resultWrappers(result, true);
+    EXPECT_EQ(resultWrappers.size(), 1);
+    EXPECT_TRUE(otherDocumentLink->sawAdmission);
+    EXPECT_FALSE(second.document->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(LinkTest, documentLinksToRetainsResultsDuringPythonConversion)
+{
+    auto* target = _doc->addObject<App::DocumentObject>("Target");
+    auto probeOwner = std::make_unique<LinkSearchResultProbe>();
+    auto* link = probeOwner.get();
+    ASSERT_TRUE(_doc->addObject(link, "LinkProbe"));
+    probeOwner.release();
+    ASSERT_NE(target, nullptr);
+    link->LinkedObject.setValue(target);
+    auto* second = addLink(_doc);
+    ASSERT_NE(second, nullptr);
+    second->LinkedObject.setValue(target);
+
+    Base::PyGILStateLocker lock;
+    const Py::Object document(_doc->getPyObject(), true);
+    const Py::Object targetWrapper(target->getPyObject(), true);
+    auto* result = PyObject_CallMethod(document.ptr(), "getLinksTo", "Oii",
+                                       targetWrapper.ptr(), 0, 1);
+    ASSERT_NE(result, nullptr);
+    const Py::Tuple returned(result, true);
+    ASSERT_EQ(returned.size(), 1);
+    EXPECT_TRUE(link->sawAdmission);
+    const Py::Object linkWrapper(link->getPyObject(), true);
+    EXPECT_EQ(returned[0].ptr(), linkWrapper.ptr());
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    auto* linkedResult = PyObject_CallMethod(document.ptr(), "getLinksTo", "Oii",
+                                             targetWrapper.ptr(), App::GetLinkedObject, 0);
+    ASSERT_NE(linkedResult, nullptr);
+    const Py::Tuple linked(linkedResult, true);
+    ASSERT_EQ(linked.size(), 1);
+    EXPECT_EQ(linked[0].ptr(), targetWrapper.ptr());
+}
+
+TEST_F(LinkTest, applicationLinkSearchHandlesRecursiveAndExternalOptions)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("LinkOptionsForeign");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] { application.closeDocument(foreignName.c_str()); });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+    auto* target = _doc->addObject<App::DocumentObject>("Target");
+    auto* local = addLink(_doc);
+    auto* outer = addLink(_doc);
+    auto* remote = addLink(foreign);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(local, nullptr);
+    ASSERT_NE(outer, nullptr);
+    ASSERT_NE(remote, nullptr);
+    EXPECT_FALSE(application.hasLinksTo(target));
+    local->LinkedObject.setValue(target);
+    outer->LinkedObject.setValue(local);
+    remote->LinkedObject.setValue(target);
+    EXPECT_TRUE(application.hasLinksTo(target));
+    EXPECT_EQ(application.getLinksTo(target, App::GetLinkRecursive, 1),
+              (std::set<App::DocumentObject*> {local}));
+    EXPECT_EQ(application.getLinksTo(target, App::GetLinkRecursive, 0),
+              (std::set<App::DocumentObject*> {local, outer, remote}));
+    EXPECT_EQ(application.getLinksTo(target, App::GetLinkExternal, 0),
+              (std::set<App::DocumentObject*> {remote}));
+    EXPECT_EQ(application.getLinksTo(target, App::GetLinkArrayElement, 0),
+              (std::set<App::DocumentObject*> {local, remote}));
+}
+
+TEST_F(LinkTest, documentLinkSearchWithoutTargetFindsAllLinks)
+{
+    auto* first = _doc->addObject<App::DocumentObject>("FirstTarget");
+    auto* second = _doc->addObject<App::DocumentObject>("SecondTarget");
+    auto* firstLink = addLink(_doc);
+    auto* secondLink = addLink(_doc);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(firstLink, nullptr);
+    ASSERT_NE(secondLink, nullptr);
+    firstLink->LinkedObject.setValue(first);
+    secondLink->LinkedObject.setValue(second);
+    Base::PyGILStateLocker lock;
+    const Py::Object document(_doc->getPyObject(), true);
+    const Py::Object firstWrapper(firstLink->getPyObject(), true);
+    const Py::Object secondWrapper(secondLink->getPyObject(), true);
+    const Py::Object all(PyObject_CallMethod(document.ptr(), "getLinksTo", nullptr), true);
+    ASSERT_TRUE(PyTuple_Check(all.ptr()));
+    ASSERT_EQ(PyTuple_Size(all.ptr()), 2);
+    EXPECT_EQ(PySequence_Contains(all.ptr(), firstWrapper.ptr()), 1);
+    EXPECT_EQ(PySequence_Contains(all.ptr(), secondWrapper.ptr()), 1);
+}
+
+TEST_F(LinkTest, savedDocumentLinkSearchRestoresLocalAndExternalLinks)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    const auto foreignPath = directory.filePath(QStringLiteral("foreign.FCStd")).toStdString();
+    auto foreignName = application.getUniqueDocumentName("SavedLinkForeign");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        if (application.getDocument(foreignName.c_str())) {
+            application.closeDocument(foreignName.c_str());
+        }
+    });
+
+    auto* target = _doc->addObject<App::DocumentObject>("Target");
+    auto* local = addLink(_doc);
+    auto* outer = addLink(_doc);
+    ASSERT_TRUE(target && local && outer);
+    const std::string localName = local->getNameInDocument();
+    const std::string outerName = outer->getNameInDocument();
+    local->LinkedObject.setValue(target);
+    outer->LinkedObject.setValue(local);
+    ASSERT_TRUE(_doc->saveAs(sourcePath.c_str()));
+    ASSERT_TRUE(foreign->saveAs(foreignPath.c_str()));
+    auto* remote = addLink(foreign);
+    ASSERT_NE(remote, nullptr);
+    const std::string remoteName = remote->getNameInDocument();
+    remote->LinkedObject.setValue(target);
+    ASSERT_TRUE(foreign->save());
+
+    ASSERT_TRUE(application.closeDocument(foreignName.c_str()));
+    ASSERT_TRUE(application.closeDocument(_docName.c_str()));
+    _doc = application.openDocument(sourcePath.c_str());
+    ASSERT_NE(_doc, nullptr);
+    _docName = _doc->getName();
+    foreign = application.openDocument(foreignPath.c_str());
+    ASSERT_NE(foreign, nullptr);
+    foreignName = foreign->getName();
+    target = _doc->getObject("Target");
+    auto* reopenedLocal = _doc->getObject(localName.c_str());
+    auto* reopenedOuter = _doc->getObject(outerName.c_str());
+    auto* reopenedRemote = foreign->getObject(remoteName.c_str());
+    ASSERT_TRUE(target && reopenedLocal && reopenedOuter && reopenedRemote);
+
+    Base::PyGILStateLocker lock;
+    const Py::Object localDocument(_doc->getPyObject(), true);
+    const Py::Object foreignDocument(foreign->getPyObject(), true);
+    const Py::Object targetWrapper(target->getPyObject(), true);
+    const Py::Object localWrapper(reopenedLocal->getPyObject(), true);
+    const Py::Object outerWrapper(reopenedOuter->getPyObject(), true);
+    const Py::Object remoteWrapper(reopenedRemote->getPyObject(), true);
+    const auto search = [](const Py::Object& document, PyObject* object, int options, int maximum) {
+        const Py::Object links(PyObject_CallMethod(document.ptr(), "getLinksTo", "Oii",
+                                                  object, options, maximum), true);
+        std::set<PyObject*> result;
+        if (!PyTuple_Check(links.ptr())) {
+            ADD_FAILURE() << "getLinksTo did not return a tuple";
+            return result;
+        }
+        for (Py_ssize_t i = 0; i < PyTuple_Size(links.ptr()); ++i) {
+            result.insert(PyTuple_GetItem(links.ptr(), i));
+        }
+        return result;
+    };
+    EXPECT_EQ(search(localDocument, targetWrapper.ptr(), 0, 0), (std::set<PyObject*> {localWrapper.ptr()}));
+    EXPECT_EQ(search(localDocument, targetWrapper.ptr(), App::GetLinkRecursive, 0),
+              (std::set<PyObject*> {localWrapper.ptr(), outerWrapper.ptr()}));
+    EXPECT_EQ(search(localDocument, targetWrapper.ptr(), App::GetLinkRecursive, 1),
+              (std::set<PyObject*> {localWrapper.ptr()}));
+    EXPECT_TRUE(search(localDocument, targetWrapper.ptr(), App::GetLinkExternal, 0).empty());
+    EXPECT_EQ(search(foreignDocument, targetWrapper.ptr(), App::GetLinkExternal, 0),
+              (std::set<PyObject*> {remoteWrapper.ptr()}));
+    EXPECT_EQ(search(foreignDocument, targetWrapper.ptr(), App::GetLinkedObject, 0),
+              (std::set<PyObject*> {targetWrapper.ptr()}));
+    EXPECT_EQ(search(localDocument, Py_None, App::GetLinkArrayElement, 0),
+              (std::set<PyObject*> {localWrapper.ptr(), outerWrapper.ptr()}));
+}
+
+TEST_F(LinkTest, documentRootWrappersRetainObjectsDuringConversion)
+{
+    auto probeOwner = std::make_unique<LinkSearchResultProbe>();
+    auto* root = probeOwner.get();
+    ASSERT_TRUE(_doc->addObject(root, "RootProbe"));
+    probeOwner.release();
+    Base::PyGILStateLocker lock;
+    const Py::Object document(_doc->getPyObject(), true);
+    const Py::Object rootWrapper(root->getPyObject(), true);
+    root->sawAdmission = false;
+    const Py::Object initial(PyObject_GetAttrString(document.ptr(), "RootObjects"), true);
+    ASSERT_TRUE(PyList_Check(initial.ptr()));
+    ASSERT_EQ(PyList_Size(initial.ptr()), 1);
+    EXPECT_EQ(PyList_GetItem(initial.ptr(), 0), rootWrapper.ptr());
+    EXPECT_TRUE(root->sawAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+
+    auto* link = addLink(_doc);
+    ASSERT_NE(link, nullptr);
+    link->LinkedObject.setValue(root);
+    const Py::Object linkWrapper(link->getPyObject(), true);
+    const Py::Object ordinary(PyObject_GetAttrString(document.ptr(), "RootObjects"), true);
+    ASSERT_TRUE(PyList_Check(ordinary.ptr()));
+    ASSERT_EQ(PyList_Size(ordinary.ptr()), 1);
+    EXPECT_EQ(PyList_GetItem(ordinary.ptr(), 0), linkWrapper.ptr());
+
+    root->sawAdmission = false;
+    const Py::Object ignoring(PyObject_GetAttrString(document.ptr(), "RootObjectsIgnoreLinks"), true);
+    ASSERT_TRUE(PyList_Check(ignoring.ptr()));
+    ASSERT_EQ(PyList_Size(ignoring.ptr()), 2);
+    EXPECT_EQ(PyList_GetItem(ignoring.ptr(), 0), rootWrapper.ptr());
+    EXPECT_EQ(PyList_GetItem(ignoring.ptr(), 1), linkWrapper.ptr());
+    EXPECT_TRUE(root->sawAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
 }
 
 // -- getScaleVector --

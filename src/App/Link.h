@@ -24,6 +24,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <boost/preprocessor/seq/for_each.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -697,6 +699,11 @@ public:
     bool isLinkMutated() const;
 
 protected:
+    friend class Document;
+    DocumentObject* getTrueLinkedObject(
+        bool recurse, Base::Matrix4D* mat, int depth, bool noElement,
+        const std::function<bool(const DocumentObject*)>& admit) const;
+
     void
     _handleChangedPropertyName(Base::XMLReader& reader, const char* TypeName, const char* PropName);
 

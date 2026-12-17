@@ -1189,7 +1189,7 @@ DocumentObject* LinkBaseExtension::getContainer()
 
 DocumentObject* LinkBaseExtension::getLink(int depth) const
 {
-    if (!GetApplication().checkLinkDepth(depth, MessageOption::Error)) {
+    if (depth != 0 && !GetApplication().checkLinkDepth(depth, MessageOption::Error)) {
         return nullptr;
     }
     if (getLinkedObjectProperty()) {
@@ -1704,6 +1704,13 @@ DocumentObject* LinkBaseExtension::getTrueLinkedObject(bool recurse,
                                                        int depth,
                                                        bool noElement) const
 {
+    return getTrueLinkedObject(recurse, mat, depth, noElement, {});
+}
+
+DocumentObject* LinkBaseExtension::getTrueLinkedObject(
+    bool recurse, Base::Matrix4D* mat, int depth, bool noElement,
+    const std::function<bool(const DocumentObject*)>& admit) const
+{
     if (noElement) {
         auto element = freecad_cast<const LinkElement*>(getContainer());
         if (element && !element->canDelete()) {
@@ -1712,19 +1719,22 @@ DocumentObject* LinkBaseExtension::getTrueLinkedObject(bool recurse,
     }
 
     auto ret = getLink(depth);
-    if (!ret) {
+    if (!ret || (admit && !admit(ret))) {
         return nullptr;
     }
     bool transform = linkTransform();
     const char* subname = getSubName();
     if (subname || (mat && transform)) {
         ret = ret->getSubObject(subname, nullptr, mat, transform, depth + 1);
+        if (ret && admit && !admit(ret)) {
+            return nullptr;
+        }
         transform = false;
     }
     if (ret && recurse) {
         ret = ret->getLinkedObject(recurse, mat, transform, depth + 1);
     }
-    if (ret && !ret->isAttachedToDocument()) {
+    if (ret && ((admit && !admit(ret)) || !ret->isAttachedToDocument())) {
         return nullptr;
     }
     return ret;

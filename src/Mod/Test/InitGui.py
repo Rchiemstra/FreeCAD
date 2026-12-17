@@ -96,6 +96,8 @@ FreeCAD.__unit_test__ += [
     "Workbench",
     "Menu",
     "GuiDocument",
+    "TestCoreGuiLinkSelection",
+    "TestCoreGuiPropertyUses",
     "TestExpressionDiagnosticsGui",
     "TestQuarterViewGui",
     "TestGraphicsViewWrapping",

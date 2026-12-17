@@ -40,6 +40,9 @@
 #include "ObjectIdentifier.h"
 #include "Application.h"
 #include "Document.h"
+#include "DocumentCollaborationService.h"
+#include "private/DocumentP.h"
+#include "private/RecomputeBacklinkTarget.h"
 #include "ExpressionParser.h"
 #include "Link.h"
 #include "Property.h"
@@ -49,6 +52,122 @@
 FC_LOG_LEVEL_INIT("Expression", true, true)
 
 using namespace App;
+
+struct ObjectIdentifier::ReadScope::State
+{
+    struct DocumentRead
+    {
+        std::shared_ptr<DocumentCollaborationService::LifecyclePin> pin;
+        std::unique_ptr<Document::ModelReadScope> model;
+    };
+
+    // Keep document reads in place until the admitted objects are released.
+    std::unordered_map<const Document*, DocumentRead> documents;
+    std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> objects;
+
+    Document* readDocument(const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
+    {
+        if (!gate) {
+            return nullptr;
+        }
+        auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(gate);
+        auto* document = pin->document();
+        if (document && !documents.contains(document)) {
+            documents.emplace(document, DocumentRead {
+                std::move(pin), std::make_unique<Document::ModelReadScope>(
+                    *document, "An expression document is busy. Retry when its edit finishes.")});
+        }
+        return document;
+    }
+
+    bool keepObject(const DocumentObject* object, const Internal::RecomputeObjectAttachment& attachment)
+    {
+        if (objects.contains(object)) {
+            return true;
+        }
+        if (!readDocument(attachment.lifetimeGate.lock())) {
+            return false;
+        }
+        auto read = Document::readObjectAttachment(attachment, object);
+        if (!read) {
+            return false;
+        }
+        objects.emplace(object, std::move(read));
+        return true;
+    }
+
+    bool readObject(const DocumentObject* object)
+    {
+        if (objects.contains(object)) {
+            return true;
+        }
+        const auto attachment = Internal::recomputeObjectAttachment(object);
+        return attachment && keepObject(object, *attachment);
+    }
+
+    DocumentObject* readObjectByName(const Document* document, const char* name)
+    {
+        if (!documents.contains(document)) {
+            return nullptr;
+        }
+        auto read = const_cast<Document*>(document)->readXLinkObject(name);
+        if (!read) {
+            return nullptr;
+        }
+        auto* object = read->object();
+        objects.try_emplace(object, std::move(read));
+        return object;
+    }
+
+    std::pair<DocumentObject*, bool> readDocumentObjectByLabel(const Document* document, const char* label)
+    {
+        if (!documents.contains(document)) {
+            return {nullptr, false};
+        }
+        std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> attachments;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            attachments.reserve(document->d->xlinkTargets.size());
+            for (const auto& [name, entry] : document->d->xlinkTargets) {
+                if (const auto token = Internal::lockAttachedRecomputeTargetLocked(entry);
+                    token && token->ownerDocument == document) {
+                    attachments.emplace_back(token->object, Internal::RecomputeObjectAttachment {
+                        token, token->lifetimeGate, document, token->attachmentId});
+                }
+            }
+        }
+        std::unique_ptr<Document::XLinkObjectRead> match;
+        for (const auto& [object, attachment] : attachments) {
+            auto read = Document::readObjectAttachment(attachment, object);
+            if (read && strcmp(object->Label.getValue(), label) == 0) {
+                if (match) {
+                    return {nullptr, true};
+                }
+                match = std::move(read);
+            }
+        }
+        if (!match) {
+            return {nullptr, false};
+        }
+        auto* object = match->object();
+        objects.try_emplace(object, std::move(match));
+        return {object, false};
+    }
+};
+
+thread_local ObjectIdentifier::ReadScope* ObjectIdentifier::ReadScope::current = nullptr;
+
+ObjectIdentifier::ReadScope::ReadScope()
+    : previous(current)
+    , state(std::make_unique<State>())
+{
+    current = this;
+}
+
+ObjectIdentifier::ReadScope::~ReadScope()
+{
+    current = previous;
+}
 using namespace Base;
 
 std::string App::quote(const std::string& input, bool toPython)
@@ -792,12 +911,10 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
                                                          const String& name,
                                                          std::bitset<32>& flags)
 {
-    DocumentObject* objectById = nullptr;
-    DocumentObject* objectByLabel = nullptr;
-
     if (!name.isRealString()) {
-        // No object found with matching label, try using name directly
-        objectById = doc->getObject(static_cast<const char*>(name));
+        auto* objectById = ReadScope::current
+            ? ReadScope::current->state->readObjectByName(doc, static_cast<const char*>(name))
+            : doc->getObject(static_cast<const char*>(name));
 
         if (objectById) {
             flags.set(ResolveByIdentifier);
@@ -808,42 +925,40 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
         }
     }
 
-    std::vector<DocumentObject*> docObjects = doc->getObjects();
-    for (auto docObject : docObjects) {
-        if (strcmp(docObject->Label.getValue(), static_cast<const char*>(name)) == 0) {
-            // Found object with matching label
-            if (objectByLabel) {
-                FC_WARN("duplicate object label " << doc->getName() << '#'
-                                                  << static_cast<const char*>(name));
-                return nullptr;
-            }
-            objectByLabel = docObject;
+    DocumentObject* objectByLabel = nullptr;
+    const auto* label = static_cast<const char*>(name);
+    const auto* scope = ReadScope::current;
+    if (scope) {
+        const auto [object, ambiguous] = scope->state->readDocumentObjectByLabel(doc, label);
+        if (ambiguous) {
+            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
+            return nullptr;
         }
+        if (object) {
+            flags.set(ResolveByLabel);
+        }
+        return object;
+    }
+    for (auto docObject : doc->getObjects()) {
+        if (strcmp(docObject->Label.getValue(), label) != 0) {
+            continue;
+        }
+        if (objectByLabel) {
+            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
+            return nullptr;
+        }
+        objectByLabel = docObject;
     }
 
-    if (!objectByLabel && !objectById) {  // Not found at all
-        return nullptr;
-    }
-    if (!objectByLabel) {  // Found by name
-        flags.set(ResolveByIdentifier);
-        return objectById;
-    }
-    if (!objectById) {  // Found by label
+    if (objectByLabel) {
         flags.set(ResolveByLabel);
-        return objectByLabel;
     }
-    if (objectByLabel == objectById) {  // Found by both name and label, same object
-        flags.set(ResolveByIdentifier);
-        flags.set(ResolveByLabel);
-        return objectByLabel;
-    }
-    flags.set(ResolveAmbiguous);
-    return nullptr;  // Found by both name and label, two different objects
+    return objectByLabel;
 }
 
 void ObjectIdentifier::resolve(ResolveResults& results) const
 {
-    if (!owner) {
+    if (!owner || (ReadScope::current && !ReadScope::current->state->readObject(owner))) {
         return;
     }
 
@@ -959,7 +1074,8 @@ void ObjectIdentifier::resolve(ResolveResults& results) const
                 results.resolvedDocumentObjectName =
                     String(owner->getNameInDocument(), false, true);
                 results.resolvedDocumentObject =
-                    owner->getDocument()->getObject(owner->getNameInDocument());
+                    ReadScope::current ? const_cast<DocumentObject*>(owner)
+                                       : owner->getDocument()->getObject(owner->getNameInDocument());
                 results.propertyIndex = 0;
                 results.propertyName = components[results.propertyIndex].name.getString();
                 results.getProperty(*this);
@@ -973,8 +1089,47 @@ void ObjectIdentifier::resolve(ResolveResults& results) const
 
 Document* ObjectIdentifier::getDocument(String name, bool* ambiguous) const
 {
+    auto* scope = ReadScope::current;
     if (name.getString().empty()) {
+        if (scope && owner && !scope->state->readObject(owner)) {
+            return nullptr;
+        }
         name = getDocumentName();
+    }
+
+    if (scope) {
+        const auto& text = name.getString();
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> byName;
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> byLabel;
+        for (const auto& gate : App::GetApplication().activeCollaborationServiceLifetimeGates()) {
+            const auto& metadata = gate->fileNameState;
+            if (!metadata) {
+                continue;
+            }
+            if (!name.isRealString() && metadata->documentName == text) {
+                if (name.isForceIdentifier()) {
+                    return scope->state->readDocument(gate);
+                }
+                byName = gate;
+            }
+            if ((!name.isForceIdentifier() || name.isRealString())
+                && metadata->labelSnapshot() == text) {
+                if (byLabel) {
+                    if (ambiguous) {
+                        *ambiguous = true;
+                    }
+                    return nullptr;
+                }
+                byLabel = gate;
+            }
+        }
+        if (byName && byLabel && byName != byLabel) {
+            if (ambiguous) {
+                *ambiguous = true;
+            }
+            return nullptr;
+        }
+        return scope->state->readDocument(byName ? byName : byLabel);
     }
 
     App::Document* docById = nullptr;
@@ -1224,12 +1379,16 @@ Property* ObjectIdentifier::resolveProperty(const App::DocumentObject* obj,
                                             App::DocumentObject*& sobj,
                                             int& ptype) const
 {
-    if (obj && !subObjectName.getString().empty()) {
-        sobj = obj->getSubObject(subObjectName.toString().c_str());
-        obj = sobj;
-    }
-    if (!obj) {
+    auto* scope = ReadScope::current;
+    if (!obj || (scope && !scope->state->readObject(obj))) {
         return nullptr;
+    }
+    if (!subObjectName.getString().empty()) {
+        sobj = obj->getSubObject(subObjectName.toString().c_str());
+        if (!sobj || (scope && !scope->state->readObject(sobj))) {
+            return nullptr;
+        }
+        obj = sobj;
     }
 
     static std::unordered_map<const char*, int, CStringHasher, CStringHasher> _props = {

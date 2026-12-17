@@ -23,6 +23,8 @@
 
 import unittest
 import math
+import os
+import tempfile
 
 import FreeCAD
 from FreeCAD import Base
@@ -62,6 +64,82 @@ class TestSubShapeBinder(unittest.TestCase):
 
     def tearDown(self):
         FreeCAD.closeDocument("PartDesignTestSubShapeBinder")
+
+    def testSupportedNestedSubobjectResolvesByNameAndLabel(self):
+        group = self.Doc.addObject("App::Part", "Container")
+        source = self.Doc.addObject("Part::Feature", "Source")
+        source.Label = "Source Display"
+        source.Shape = Part.makeBox(2, 3, 4)
+        group.addObject(source)
+        binder = self.Doc.addObject("PartDesign::SubShapeBinder", "Binder")
+        binder.Support = [(group, ["Source."])]
+        self.Doc.recompute()
+
+        self.assertEqual(binder.getSubObject("Source.", 1), source)
+        self.assertEqual(binder.getSubObject("$Source Display.", 1), source)
+        self.assertEqual(binder.getSubObject("Source.Face1", 1), source)
+        self.assertFalse(binder.Shape.isNull())
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+
+    def testRelativeBinderRestoresNestedContextAfterReopen(self):
+        doc = self.Doc
+        outer = doc.addObject("App::Part", "Outer")
+        body = doc.addObject("PartDesign::Body", "Body")
+        outer.addObject(body)
+        outer.Placement.Base = FreeCAD.Vector(10, 0, 0)
+        body.Placement.Base = FreeCAD.Vector(0, 3, 0)
+        source = doc.addObject("Part::Feature", "Source")
+        source.Shape = Part.makeBox(2, 3, 4)
+        source.Placement.Base = FreeCAD.Vector(4, 0, 0)
+        binder = body.newObject("PartDesign::SubShapeBinder", "Binder")
+        binder.Support = [(source, [""])]
+        doc.recompute()
+        self.assertEqual(binder.Context, (outer, "Body.Binder."))
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -6)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "PartDesignTestSubShapeBinder.FCStd")
+            doc.saveAs(path)
+            FreeCAD.closeDocument(doc.Name)
+            self.Doc = doc = FreeCAD.openDocument(path)
+            outer = doc.getObject("Outer")
+            binder = doc.getObject("Binder")
+            self.assertTrue(binder.Relative)
+            self.assertEqual(binder.Context, (outer, "Body.Binder."))
+            self.assertFalse(binder.Shape.isNull())
+            self.assertAlmostEqual(binder.Shape.Volume, 24)
+            self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -6)
+            outer.Placement.Base = FreeCAD.Vector(12, 0, 0)
+            doc.recompute()
+            self.assertEqual(binder.Context, (outer, "Body.Binder."))
+            self.assertAlmostEqual(binder.Shape.Volume, 24)
+            self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -8)
+
+    def testRelativeBinderTracksNestedParentPlacement(self):
+        doc = self.Doc
+        outer = doc.addObject("App::Part", "Outer")
+        body = doc.addObject("PartDesign::Body", "Body")
+        outer.addObject(body)
+        outer.Placement.Base = FreeCAD.Vector(10, 0, 0)
+        body.Placement.Base = FreeCAD.Vector(0, 3, 0)
+        source = doc.addObject("Part::Feature", "Source")
+        source.Shape = Part.makeBox(2, 3, 4)
+        source.Placement.Base = FreeCAD.Vector(4, 0, 0)
+        binder = body.newObject("PartDesign::SubShapeBinder", "Binder")
+        binder.Support = [(source, [""])]
+        doc.recompute()
+
+        self.assertTrue(binder.Relative)
+        self.assertEqual(binder.Context, (outer, "Body.Binder."))
+        self.assertFalse(binder.Shape.isNull())
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -6)
+        self.assertAlmostEqual(binder.Shape.BoundBox.YMin, -3)
+
+        outer.Placement.Base = FreeCAD.Vector(12, 0, 0)
+        doc.recompute()
+        self.assertEqual(binder.Context, (outer, "Body.Binder."))
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -8)
 
     def testOffsetBinder(self):
         # See PR 7445

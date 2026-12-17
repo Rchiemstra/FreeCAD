@@ -36,8 +36,10 @@
 #include <Base/Placement.h>
 
 #include <bitset>
+#include <functional>
 #include <unordered_map>
 #include <memory>
+#include <optional>
 #include <map>
 #include <set>
 #include <string>
@@ -514,6 +516,7 @@ public:
         OutListNoExpression = 1, ///< Do not include links from the expression engine.
         OutListNoHidden = 2, ///< Do not hide any link (i.e. include links with LinkScopeHidden).
         OutListNoXLinked = 4, ///< Do not include links from PropertyXLink properties.
+        OutListNoCache = 8, ///< Read current links instead of reusing the cached object list.
     };
 
     /**
@@ -596,6 +599,12 @@ public:
      */
     std::vector<App::DocumentObject*> getOutListRecursive() const;
 
+    /** Visit the root document followed by its distinct outgoing dependency documents.
+     * Each document remains admitted during the callback. Skip an unavailable root.
+     */
+    static void visitDependencyDocuments(
+        const DocumentObject* root, const std::function<void(const std::vector<Document*>&)>& visitor);
+
     /// Clear the internal OutList cache.
     void clearOutListCache() const;
 
@@ -621,6 +630,12 @@ public:
      * @return A reference to the list of objects that depend on this object.
      */
     const std::vector<App::DocumentObject*>& getInList() const;
+
+    /** Whether any direct backlink exists, including foreign backlinks. */
+    bool hasInList() const;
+
+    /// True if every direct backlink source is an App::Link (also true when empty).
+    bool hasOnlyLinkInList() const;
 
     /**
      * @brief Get a list of dependency edges that link to this object.
@@ -980,6 +995,8 @@ public:
      */
     virtual std::vector<std::string> getSubObjects(int reason = 0) const;
 
+    using ParentPaths = std::vector<std::pair<DocumentObject*, std::string>>;
+
     /**
      * @brief Get the parent objects and the subnames of this object.
      *
@@ -994,7 +1011,41 @@ public:
      * @return A vector of pairs containing parent DocumentObjects and their subnames.
      * @throws Base::RuntimeError If the search triggers a cycle in the dependencies in the InList.
      */
-    std::vector<std::pair<App::DocumentObject*, std::string>> getParents(int depth = 0) const;
+    ParentPaths getParents(int depth = 0) const;
+
+    /**
+     * Read parent paths while the objects and their documents are admitted.
+     * Copy values needed after the callback, and defer mutations until it returns.
+     */
+    void visitParents(int depth, const std::function<void(ParentPaths&&)>& visitor) const;
+
+    /** Retain the current attachment of an object for a short operation.
+     * Use visitAttachedObject when reading model state under the commit lock.
+     */
+    [[nodiscard]] static std::shared_ptr<DocumentObject> retainAttachedObject(
+        const DocumentObject* object);
+
+    /** Read an attached object while its attachment and model are admitted.
+     * An unavailable object is skipped. Copy values needed after the callback.
+     */
+    static void visitAttachedObject(
+        const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor);
+
+    /** Post work for two exact attached incarnations once the first object's owner lane is idle.
+     * Returns false if no lane dispatch is needed, allowing the caller's inline path.
+     * Unavailable attachments are skipped; the callback holds both lifetime admissions.
+     */
+    static bool postAttachedPairToOwner(
+        const DocumentObject* object, const DocumentObject* other,
+        const std::function<void(DocumentObject&, const DocumentObject&)>& callback);
+
+    /** Admit the attached root before reading it; skip the visitor if unavailable.
+     * The root and returned parents remain admitted throughout the callback.
+     * Copy values needed afterward and defer mutations until the callback returns.
+     */
+    static void visitAttachedParents(
+        const DocumentObject* object, int depth,
+        const std::function<void(const DocumentObject&, ParentPaths&&)>& visitor);
 
     /**
      * @brief Get the first parent object of this object that is a group.
@@ -1006,6 +1057,24 @@ public:
      * parent exists.
      */
      App::DocumentObject* getFirstParent() const;
+
+    /** Return a new Python reference to the first group parent. Requires the GIL. */
+    [[nodiscard]] PyObject* getFirstParentPyObject() const;
+
+    /** Copy the internal name of the first parent group. Unnamed groups yield no name. */
+    std::optional<std::string> getFirstParentName() const;
+
+    /** Snapshot pointer identities from this object to (but excluding) stop.
+     * The first group parent from another document is included as a terminal
+     * identity. Pointers are lookup keys only and must not be dereferenced.
+     * The second result is false if a cycle prevented completion.
+     */
+    using Incarnation = std::weak_ptr<const Internal::RecomputeBacklinkTarget>;
+    using ParentKey = std::pair<const DocumentObject*, Incarnation>;
+    Incarnation getIncarnation() const { return _recomputeBacklinkTarget; }
+
+    std::pair<std::vector<ParentKey>, bool>
+    getFirstParentKeys(const DocumentObject* stop = nullptr) const;
 
     /**
       * @brief Get the linked object with an optional transformation.
@@ -1105,9 +1174,13 @@ public:
         (void)newLabel;
     }
 
+    friend class Application;
     friend class Document;
     friend class DocInfo;
     friend class PropertyXLink;
+    friend class ExtensionContainer;
+    friend class DocumentObjectPy;
+    void visitInList(bool recursive, const std::function<void(DocumentObject&)>& visitor) const;
     friend class Transaction;
     friend class TransactionObject;
     friend class ObjectExecution;
@@ -1459,6 +1532,11 @@ public:
      * property.
      */
     static std::set<ObjectIdentifier> getPropertyUses(const App::Property* prop);
+
+    /** Visits property uses while their expression owners remain admitted. */
+    static void visitPropertyUses(
+        const Property* prop,
+        const std::function<void(const DocumentObject*, const std::set<ObjectIdentifier>&)>& visitor);
 
 protected:
     /// Recompute only this object.

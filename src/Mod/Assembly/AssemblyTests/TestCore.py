@@ -1878,6 +1878,44 @@ class TestCore(AssemblyTestBase):
         self._check_pattern_array_joint("Point")
 
 
+@unittest.skipUnless(App.GuiUp, "requires the FreeCAD GUI")
+class TestAssemblyTaskWatchersGui(unittest.TestCase):
+    def test_create_and_activate_choices_follow_the_document(self):
+        import FreeCADGui as Gui
+
+        self.addCleanup(Gui.activateWorkbench, Gui.activeWorkbench().name())
+        if App.ActiveDocument is not None:
+            self.addCleanup(App.setActiveDocument, App.ActiveDocument.Name)
+        Gui.activateWorkbench("AssemblyWorkbench")
+        watchers = []
+        with patch.object(Gui, "Control", SimpleNamespace(addTaskWatcher=watchers.extend)):
+            Gui.activeWorkbench().setWatchers()
+
+        create = next(w for w in watchers if "Assembly_CreateAssembly" in w.commands)
+        activate = next(w for w in watchers if "Assembly_ActivateAssembly" in w.commands)
+
+        def choices():
+            return create.shouldShow(), activate.shouldShow()
+
+        with patch.object(App, "ActiveDocument", None):
+            self.assertEqual(choices(), (True, False))
+
+        doc = App.newDocument("AssemblyTaskWatchers")
+        self.addCleanup(close_document_by_name, doc.Name)
+        doc.addObject("Part::Box", "Box")
+        self.assertEqual(choices(), (True, False))
+
+        assembly = doc.addObject("Assembly::AssemblyObject", "Assembly")
+        assembly.newObject("Assembly::JointGroup", "Joints")
+        doc.recompute()
+        self.assertEqual(choices(), (False, True))
+
+        gui_doc = Gui.getDocument(doc.Name)
+        self.addCleanup(gui_doc.resetEdit)
+        gui_doc.setEdit(assembly)
+        self.assertEqual(choices(), (False, False))
+
+
 @unittest.skipUnless(App.GuiUp, "requires a native GUI document publication")
 class TestCoreGui(AssemblyTestBase):
     def test_api_joint_provider_is_attached_after_native_gui_publication(self):

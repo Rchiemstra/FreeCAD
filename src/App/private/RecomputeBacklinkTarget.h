@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <App/DepEdge.h>
@@ -54,11 +55,19 @@ struct RecomputeBacklinkTarget
     const Document* detachedHistoryDocument {nullptr};
     bool xlinkRetiring {false};
     std::size_t xlinkReaders {0};
+    // Mirrors the source object's GroupExtension classification; updated
+    // under recomputeBacklinkMutex when extensions are registered or replaced.
+    bool hasGroupExtension {false};
+    // Borrowed from a document map key or an active deletion notification.
+    // Copy under recomputeBacklinkMutex before the referenced storage is retired.
+    const std::string* nameInDocument {nullptr};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};
     std::vector<DocumentObject*> inList;
     std::vector<DepEdge> inListProp;
     std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputeBacklinks;
+    // One immutable source-type value per direct backlink, including duplicates.
+    std::vector<std::uint8_t> inListSourceIsLink;
     std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputePropertyBacklinks;
 };
 
@@ -96,6 +105,7 @@ AppExport std::shared_ptr<RecomputeBacklinkTarget> resolveRecomputeAttachmentLoc
 
 // The caller holds recomputeBacklinkMutex and passes a resolved attachment or nullptr.
 AppExport bool isReadableXLinkAttachmentLocked(const RecomputeBacklinkTarget* target) noexcept;
+std::size_t recomputeObjectAttachmentCount();
 
 // Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
 // first adjacency read, so a writer can observe that it is excluded.

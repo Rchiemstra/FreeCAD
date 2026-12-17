@@ -23,6 +23,7 @@
  ***************************************************************************/
 
 #include <map>
+#include <mutex>
 #include <vector>
 #include <string>
 
@@ -33,6 +34,9 @@
 
 #include "Extension.h"
 #include "ExtensionContainer.h"
+#include "DocumentObject.h"
+#include "GroupExtension.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 
 using namespace App;
@@ -59,17 +63,35 @@ void ExtensionContainer::registerExtension(Base::Type extension, Extension* ext)
             "ExtensionContainer::registerExtension: Extension has not this as base object");
     }
 
-    // no duplicate extensions (including base classes)
-    if (hasExtension(extension)) {
-        for (const auto& entry : _extensions) {
-            if (entry.first == extension || entry.first.isDerivedFrom(extension)) {
-                _extensions.erase(entry.first);
-                break;
+    auto* object = dynamic_cast<DocumentObject*>(this);
+    const auto refreshGroupClassification = [&] {
+        if (object) {
+            const bool hasGroup = hasExtension(GroupExtension::getExtensionClassTypeId(), true);
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            object->_recomputeBacklinkTarget->hasGroupExtension = hasGroup;
+        }
+    };
+
+    try {
+        // no duplicate extensions (including base classes)
+        if (hasExtension(extension)) {
+            for (const auto& entry : _extensions) {
+                if (entry.first == extension || entry.first.isDerivedFrom(extension)) {
+                    _extensions.erase(entry.first);
+                    break;
+                }
             }
         }
-    }
 
-    _extensions[extension] = ext;
+        _extensions[extension] = ext;
+    }
+    catch (...) {
+        // A replacement may have erased its old entry before insertion failed.
+        // Keep the token consistent with the map's actual surviving state.
+        refreshGroupClassification();
+        throw;
+    }
+    refreshGroupClassification();
 }
 
 bool ExtensionContainer::hasExtension(Base::Type type, bool derived) const

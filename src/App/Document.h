@@ -1751,7 +1751,9 @@ public:
     // because of transaction handling
     friend class TransactionalObject;
     friend class DocumentObject;
+    friend class ObjectIdentifier;
     friend class DynamicProperty;
+    friend class DocumentPy;
     friend class Property;
     friend class PropertyString;
     friend class Transaction;
@@ -2250,6 +2252,18 @@ private:
         const std::vector<DocumentObject*>& objects, int options,
         const std::function<bool(const DocumentObject*)>& admit);
 
+    class ModelReadScope
+    {
+    public:
+        ModelReadScope(Document& document, const char* busyMessage);
+        ~ModelReadScope();
+
+    private:
+        Document& document;
+        std::unique_lock<std::recursive_mutex> commitLock;
+    };
+
+
     class XLinkObjectRead
     {
     public:
@@ -2290,13 +2304,28 @@ private:
     // Caller holds recomputeBacklinkMutex().
     void requireReadableXLinkObjectsLocked() const;
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
-    [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
-    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment);
     void withdrawClosingExpressionRegistrations();
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readAttachedXLinkObject(
         const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected);
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> admitXLinkObjectLocked(
         const std::shared_ptr<void>& pin, std::shared_ptr<Internal::RecomputeBacklinkTarget> target);
+
+    class LinkSearchReads;
+
+    [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
+    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
+                         const DocumentObject* expected = nullptr);
+    [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
+    readAttachedObject(const DocumentObject* object);
+    void visitLinksTo(
+        const DocumentObject* object, int options, int maxCount,
+        const std::function<void(const std::set<DocumentObject*>&)>& visitor) const;
+    void visitRootObjects(
+        bool ignoreLinks, const std::function<void(const std::vector<DocumentObject*>&)>& visitor) const;
+    void collectLinksTo(
+        std::set<DocumentObject*>& links, const DocumentObject* object, int options, int maxCount,
+        const std::vector<DocumentObject*>& candidates,
+        const std::function<bool(const DocumentObject*)>& admit) const;
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document
