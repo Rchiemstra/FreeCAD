@@ -46,6 +46,10 @@ struct RecomputeBacklinkTarget
         objectId = 0;
         attachmentId = 0;
     }
+    // Call while holding recomputeBacklinkMutex.
+    void removeBacklinkLocked(const DocumentObject* source);
+    void removePropertyBacklinkLocked(const DepEdge& edge);
+
     bool attached {false};
     bool xlinkRetiring {false};
     std::size_t xlinkReaders {0};
@@ -83,6 +87,22 @@ void publishRecomputeObjectAttachment(const std::shared_ptr<RecomputeBacklinkTar
 void withdrawRecomputeObjectAttachment(const RecomputeBacklinkTarget& target) noexcept;
 std::optional<RecomputeObjectAttachment>
 recomputeObjectAttachment(const DocumentObject* object);
+
+// The caller holds recomputeBacklinkMutex when reading attachment metadata.
+std::shared_ptr<RecomputeBacklinkTarget> lockAttachedRecomputeTargetLocked(
+    const std::weak_ptr<RecomputeBacklinkTarget>& binding) noexcept;
+std::shared_ptr<RecomputeBacklinkTarget> lockRecomputeBindingLocked(
+    const std::weak_ptr<RecomputeBacklinkTarget>& binding, std::uint64_t incarnation) noexcept;
+
+// The caller holds recomputeBacklinkMutex and retains the expected document.
+// A retiring target can still have this identity. Callers decide whether to
+// report that state or skip it.
+AppExport std::shared_ptr<RecomputeBacklinkTarget> resolveRecomputeAttachmentLocked(
+    const RecomputeObjectAttachment& attachment, const Document& owner,
+    const DocumentObject* object) noexcept;
+
+// The caller holds recomputeBacklinkMutex and passes a resolved attachment or nullptr.
+AppExport bool isReadableXLinkAttachmentLocked(const RecomputeBacklinkTarget* target) noexcept;
 std::size_t recomputeObjectAttachmentCount();
 
 // Test seams. The hooks run while recomputeBacklinkMutex() is held, at the

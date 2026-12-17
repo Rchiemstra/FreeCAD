@@ -299,6 +299,12 @@ private:
     public:
         explicit LifecyclePin(const DocumentCollaborationService& service);
         explicit LifecyclePin(std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate);
+        LifecyclePin(std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+                     std::optional<const Document*> expectedDocument);
+
+        [[nodiscard]] static std::shared_ptr<LifecyclePin> acquireForXLink(
+            std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+            std::optional<const Document*> expectedDocument);
         [[nodiscard]] Document* document() const noexcept
         {
             return _pinned ? const_cast<Document*>(_document) : nullptr;

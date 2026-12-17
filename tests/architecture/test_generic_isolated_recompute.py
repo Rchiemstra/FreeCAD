@@ -664,8 +664,35 @@ def test_worker_boundary_has_no_parent_authority_and_featurepython_is_explicit_o
     assert "DocumentObject*" not in worker_registry
 
     closure = _compact(_body(generic, "collectClosure"))
-    assert "object->getDocument()!=&document" in closure
-    assert "dependency->getDocument()!=&document" in closure
+    helper_body = _compact(_body(generic, "belongsToRecomputeDocument"))
+    assert helper_body == "returnattachment&&attachment->ownerDocument==&document;"
+
+    object_attachment = closure.index(
+        "constautoobjectAttachment=App::Internal::recomputeObjectAttachment(object);"
+    )
+    local_object = closure.index(
+        "if(!belongsToRecomputeDocument(document,objectAttachment)){throwstd::invalid_argument(",
+        object_attachment,
+    )
+    assert object_attachment < local_object < closure.index("object->")
+
+    dependency_attachment = closure.index(
+        "constautoinputAttachment=App::Internal::recomputeObjectAttachment(dependency);"
+    )
+    foreign_dependency = closure.index(
+        "if(!belongsToRecomputeDocument(document,inputAttachment)){",
+        dependency_attachment,
+    )
+    source_read = closure.index(
+        "SourceReadGuardread(document,inputAttachment->lifetimeGate.lock());",
+        foreign_dependency,
+    )
+    exact_attachment = closure.index(
+        "if(read.hasAttachment(*inputAttachment,dependency)){", source_read
+    )
+    assert dependency_attachment < foreign_dependency < source_read < exact_attachment
+    assert exact_attachment < closure.index("dependency->")
+    assert "dependency->getDocument()" not in closure
     assert "!object->canRecomputeOnWorker()" in closure
 
     python_opt_in = _compact(_body(_read(PYTHON_FEATURE_HEADER), "canRecomputeOnWorker"))

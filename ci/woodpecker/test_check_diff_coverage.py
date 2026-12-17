@@ -1382,6 +1382,52 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             self.root, self.build, {str(plain.relative_to(self.root))}, self.root / "unused/coverage.json"), {})
         self.assertFalse((self.root / "unused").exists())
 
+    def test_injected_workbench_entrypoints_select_embedded_coverage(self):
+        expected_copies = {}
+        for entrypoint in ("Init.py", "InitGui.py"):
+            name = f"src/Mod/Draft/{entrypoint}"
+            built = self.init.with_name(entrypoint)
+            built.write_text("FreeCAD.__unit_test__ += ['TestDraftGui']\n", encoding="utf-8")
+            (self.root / name).write_bytes(built.read_bytes())
+            expected_copies[built.resolve()] = name
+
+        self.assertEqual(
+            gate.freecad_python_targets(self.root, self.build, set(expected_copies.values())),
+            (expected_copies, ["TestDraftGui"]),
+        )
+
+    def test_injected_workbench_entrypoint_uses_embedded_coverage(self):
+        _needs_pytest(self)
+        if shutil.which("xvfb-run") is None:
+            self.skipTest("xvfb-run is not installed")
+        name = "src/Mod/Draft/InitGui.py"
+        source = self.root / name
+        source.write_text(
+            "class DraftWorkbench(Workbench):\n"
+            "    def Activated(self):\n"
+            "        return True\n"
+            "Gui.addWorkbench(DraftWorkbench())\n"
+            "FreeCAD.__unit_test__ += ['TestDraftGui']\n",
+            encoding="utf-8",
+        )
+        self.init.write_bytes(source.read_bytes())
+        self.program.write_text(
+            f"#!{sys.executable} -E\n"
+            "import os, runpy, sys, types\n"
+            "app = types.SimpleNamespace(__unit_test__=[])\n"
+            "gui = types.SimpleNamespace(addWorkbench=lambda workbench: workbench.Activated())\n"
+            f"runpy.run_path({str(self.init)!r}, init_globals={{'Workbench': object, 'Gui': gui, 'FreeCAD': app}})\n"
+            "print('Ran 1 test in 0.1s\\n\\nOK', flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        self.program.chmod(0o755)
+        covered = gate.run_freecad_python_coverage(
+            self.root, self.build, {name}, self.root / "coverage/workbench.json")
+        self.assertGreater(covered[name][1].count, 0)
+        self.assertGreater(covered[name][3].count, 0)
+        self.assertGreater(covered[name][4].count, 0)
+
     def test_missing_suite_or_stale_build_copy_fails_closed(self):
         self.built.write_text("stale build copy\n")
         with self.assertRaisesRegex(RuntimeError, "build copy does not match"):

@@ -84,6 +84,13 @@ for `.FCStd` files, and an MCP server. Measured against `main`: **175 commits,
 | `freecad-mcp` | MCP server submodule for driving FreeCAD from an agent — see its own [README](tools/mcp/freecad-mcp/README.md) | [tools/mcp/freecad-mcp](tools/mcp/freecad-mcp) |
 | Build and launch scripts | `build_freecad.py`, `start_freecad.py`, and Windows release launchers | [build_freecad.py](build_freecad.py), [start_freecad.py](start_freecad.py) |
 
+Run `python3 start_freecad.py --build` to build and launch with the locked
+Pixi environment. Pixi is required for this workflow. For an explicitly
+system-managed native build, use `python3 build_freecad.py --no-pixi` with
+system Git, CMake, and dependencies. Launch the resulting executable
+with `python3 start_freecad.py --freecad PATH`, using the path reported by the
+build script.
+
 To launch FreeCAD for Codex, with `uv` on `PATH`, run:
 
 ```bash
