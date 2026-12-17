@@ -2277,7 +2277,9 @@ void Internal::RecomputeBacklinkTarget::removeBacklinkLocked(const DocumentObjec
     // Several properties on the same object can link to the same target.
     const auto it = std::ranges::find(inList, source);
     if (it != inList.end()) {
-        recomputeBacklinks.erase(recomputeBacklinks.begin() + (it - inList.begin()));
+        const auto index = it - inList.begin();
+        recomputeBacklinks.erase(recomputeBacklinks.begin() + index);
+        inListSourceIsLink.erase(inListSourceIsLink.begin() + index);
         inList.erase(it);
     }
 }
