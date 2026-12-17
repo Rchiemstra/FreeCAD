@@ -1018,7 +1018,7 @@ def _needs_freecad(repo_root: Path, name: str, seen: set[str] | None = None) -> 
     # Workbench entrypoints execute with FreeCAD, FreeCADGui and Workbench
     # injected by the application, so they need not import those names.
     parts = Path(name).parts
-    if len(parts) == 4 and parts[:2] == ("src", "Mod") and parts[3] == "InitGui.py":
+    if len(parts) == 4 and parts[:2] == ("src", "Mod") and parts[3] in {"Init.py", "InitGui.py"}:
         return True
     bases = (repo_root / _python_package_root(name), path.parent)
     for node in tree.body:

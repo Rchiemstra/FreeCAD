@@ -1286,6 +1286,20 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             self.root, self.build, {str(plain.relative_to(self.root))}, self.root / "unused/coverage.json"), {})
         self.assertFalse((self.root / "unused").exists())
 
+    def test_injected_workbench_entrypoints_select_embedded_coverage(self):
+        expected_copies = {}
+        for entrypoint in ("Init.py", "InitGui.py"):
+            name = f"src/Mod/Draft/{entrypoint}"
+            built = self.init.with_name(entrypoint)
+            built.write_text("FreeCAD.__unit_test__ += ['TestDraftGui']\n", encoding="utf-8")
+            (self.root / name).write_bytes(built.read_bytes())
+            expected_copies[built.resolve()] = name
+
+        self.assertEqual(
+            gate.freecad_python_targets(self.root, self.build, set(expected_copies.values())),
+            (expected_copies, ["TestDraftGui"]),
+        )
+
     def test_injected_workbench_entrypoint_uses_embedded_coverage(self):
         _needs_pytest(self)
         if shutil.which("xvfb-run") is None:
@@ -1312,10 +1326,6 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.program.chmod(0o755)
-        self.assertTrue(gate._needs_freecad(self.root, name))
-        copies, suites = gate.freecad_python_targets(self.root, self.build, {name})
-        self.assertEqual(copies, {self.init.resolve(): name})
-        self.assertEqual(suites, ["TestDraftGui"])
         covered = gate.run_freecad_python_coverage(
             self.root, self.build, {name}, self.root / "coverage/workbench.json")
         self.assertGreater(covered[name][1].count, 0)
