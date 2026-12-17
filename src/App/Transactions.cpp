@@ -240,27 +240,28 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                     // deferred replay the nested removal record must keep
                     // owning the detached object until GUI cleanup finishes.
                     // Ordinary merges still destroy it here.
-                    const auto* object = entry->first;
                     parentIndex.erase(parentPos);
                     delete target;
-                    if (!object->isAttachedToDocument()) {
+                    if (nested->_detachedObject && !nested->_detachedObject->isAttachedToDocument()) {
                         if (retainCancelledObjects) {
                             ++entry;
                             continue;
                         }
                         nested->withdrawExpressionSnapshots();
-                        static_cast<void>(nested->_detachedObject.release());
-                        retireDetachedObject(object, /*deferDuringCreation=*/false);
+                        retireDetachedObject(
+                            nested->releaseDetachedObject(), /*deferDuringCreation=*/false);
                     }
                     else {
-                        static_cast<void>(nested->_detachedObject.release());
+                        static_cast<void>(nested->releaseDetachedObject());
                     }
                 }
                 else {
                     assert(target->status == TransactionObject::Chn);
                     target->status = TransactionObject::New;
                     target->_NameInDocument = std::move(nested->_NameInDocument);
-                    target->_detachedObject = std::move(nested->_detachedObject);
+                    if (nested->_detachedObject) {
+                        target->claimDetachedObject(*nested->_detachedObject);
+                    }
                 }
                 break;
 
@@ -273,7 +274,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                 // cannot happen.
                 assert(target->status == TransactionObject::New);
                 if (target->status == TransactionObject::New) {
-                    static_cast<void>(target->_detachedObject.release());
+                    static_cast<void>(target->releaseDetachedObject());
                     parentIndex.erase(parentPos);
                     delete target;
                 }
@@ -399,7 +400,7 @@ void Transaction::applyImpl(Document& Doc, bool forward, bool propagateErrors)
                 // A creation observer can remove the object again. Its
                 // removal record keeps custody when it finishes detached.
                 if (record._detachedObject && record._detachedObject->isAttachedToDocument()) {
-                    static_cast<void>(record._detachedObject.release());
+                    static_cast<void>(record.releaseDetachedObject());
                 }
             });
             record.applyNew(Doc, const_cast<TransactionalObject*>(info.first));
@@ -484,7 +485,7 @@ void Transaction::insertRemovalRecord(TransactionalObject& object, const Transac
     const auto position = anchor != index.end() && anchor->second->status == TransactionObject::New
         ? _Objects.project<0>(anchor) : order.end();
     if (order.insert(position, std::move(node)).inserted) {
-        record->_detachedObject.reset(&object);
+        record->claimDetachedObject(object);
         record.release();
     }
 }
@@ -541,9 +542,7 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
             // move item at the end to make sure the order of removal is kept
             auto& seq = _Objects.get<0>();
             seq.relocate(seq.end(), _Objects.project<0>(pos));
-            if (!pos->second->_detachedObject) {
-                pos->second->_detachedObject.reset(Obj);
-            }
+            pos->second->claimDetachedObject(*Obj);
         }
     }
     else {
@@ -571,7 +570,7 @@ void Transaction::addObjectDel(const TransactionalObject* Obj)
     // is it created in this transaction ?
     if (pos != index.end() && pos->second->status == TransactionObject::New) {
         // Reattachment returns custody of the object to the document.
-        static_cast<void>(pos->second->_detachedObject.release());
+        static_cast<void>(pos->second->releaseDetachedObject());
         delete pos->second;
         index.erase(pos);
     }
@@ -631,8 +630,32 @@ TransactionObject::~TransactionObject()
     _detachedObject.reset();
 }
 
+void TransactionObject::claimDetachedObject(const TransactionalObject& object)
+{
+    if (auto* previous = object._detachedTransactionOwner) {
+        if (previous == this) {
+            return;
+        }
+        static_cast<void>(previous->releaseDetachedObject());
+    }
+    assert(!_detachedObject);
+    _detachedObject.reset(&object);
+    object._detachedTransactionOwner = this;
+}
+
+const TransactionalObject* TransactionObject::releaseDetachedObject() noexcept
+{
+    auto* object = _detachedObject.release();
+    if (object) {
+        assert(object->_detachedTransactionOwner == this);
+        object->_detachedTransactionOwner = nullptr;
+    }
+    return object;
+}
+
 void TransactionObject::RetireDetachedObject::operator()(const TransactionalObject* object) const
 {
+    object->_detachedTransactionOwner = nullptr;
     if (!object->isAttachedToDocument()) {
         Transaction::retireDetachedObject(object, /*deferDuringCreation=*/true);
     }

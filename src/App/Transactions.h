@@ -353,6 +353,9 @@ public:
     friend class Transaction;
 
 private:
+    void claimDetachedObject(const TransactionalObject& object);
+    const TransactionalObject* releaseDetachedObject() noexcept;
+
     struct RetireDetachedObject
     {
         void operator()(const TransactionalObject* object) const;

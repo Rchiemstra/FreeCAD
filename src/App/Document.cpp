@@ -9798,11 +9798,12 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
             (creationPending || transientObject || !d->collaborationCommitNotificationBarrier)
             && !d->rollback && d->activeUndoTransaction
             && d->activeUndoTransaction->isObjectNew(pcObject);
-        // The transaction being applied still owns the object it restored.
-        // Keep it alive detached until that transaction retires its New record
-        // after replay finishes.
-        const bool replayRetainsCreation =
-            creationPending && creationRecordedByTransaction && d->undoing;
+        // A replay record can keep a restored object through an observer's
+        // second removal. In rollback there is no inverse creation record to
+        // cancel, so consult the exact retirement claim as well.
+        const bool replayRetainsCreation = creationPending
+            && ((creationRecordedByTransaction && d->undoing)
+                || (isPerformingTransaction() && pcObject->_detachedTransactionOwner));
 
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {

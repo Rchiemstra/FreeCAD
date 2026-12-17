@@ -68,6 +68,14 @@ protected:
      * @param[in] prop the property that is about to be changed.
      */
     void onBeforeChangeProperty(Document* doc, const Property* prop);
+
+private:
+    friend class Document;
+    friend class TransactionObject;
+
+    // Native transaction operations transfer this claim before recording a
+    // new removal of an object that is still in replay.
+    mutable TransactionObject* _detachedTransactionOwner = nullptr;
 };
 
 }  // namespace App
