@@ -141,6 +141,27 @@ class TestSubShapeBinder(unittest.TestCase):
         self.assertAlmostEqual(binder.Shape.Volume, 24)
         self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -8)
 
+    def testRelativeBinderKeepsPlacementForContainerSupport(self):
+        doc = self.Doc
+        outer = doc.addObject("App::Part", "Outer")
+        outer.Placement.Base = FreeCAD.Vector(10, 0, 0)
+        body = doc.addObject("PartDesign::Body", "Body")
+        outer.addObject(body)
+        body.Placement.Base = FreeCAD.Vector(2, 0, 0)
+        source = doc.addObject("Part::Feature", "Source")
+        outer.addObject(source)
+        source.Shape = Part.makeBox(2, 3, 4)
+        source.Placement.Base = FreeCAD.Vector(4, 0, 0)
+        binder = body.newObject("PartDesign::SubShapeBinder", "Binder")
+        # A selection through the containing part cannot be made relative to itself.
+        binder.Support = [(outer, ["Source."])]
+        doc.recompute()
+
+        self.assertTrue(binder.Relative)
+        self.assertEqual(binder.Context, (outer, "Body.Binder."))
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, 14)
+
     def testOffsetBinder(self):
         # See PR 7445
         body = self.Doc.addObject("PartDesign::Body", "Body")
