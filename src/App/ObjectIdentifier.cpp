@@ -41,6 +41,8 @@
 #include "Application.h"
 #include "Document.h"
 #include "DocumentCollaborationService.h"
+#include "DocumentWouldBlock.h"
+#include "Transactions.h"
 #include "private/DocumentP.h"
 #include "private/RecomputeBacklinkTarget.h"
 #include "ExpressionParser.h"
@@ -64,6 +66,7 @@ struct ObjectIdentifier::ReadScope::State
     // Keep document reads in place until the admitted objects are released.
     std::unordered_map<const Document*, DocumentRead> documents;
     std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> objects;
+    const DocumentObject* detachedOwner = nullptr;
 
     Document* readDocument(const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
     {
@@ -73,6 +76,13 @@ struct ObjectIdentifier::ReadScope::State
         auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(gate);
         auto* document = pin->document();
         if (document && !documents.contains(document)) {
+            std::unique_lock<std::recursive_mutex> lock;
+            if (detachedOwner) {
+                lock = std::unique_lock(document->collaborationCommitMutex(), std::try_to_lock);
+                if (!lock.owns_lock()) {
+                    throw DocumentWouldBlock("An expression document is busy. Retry when its edit finishes.");
+                }
+            }
             documents.emplace(document, DocumentRead {
                 std::move(pin), std::make_unique<Document::ModelReadScope>(
                     *document, "An expression document is busy. Retry when its edit finishes.")});
@@ -98,6 +108,9 @@ struct ObjectIdentifier::ReadScope::State
 
     bool readObject(const DocumentObject* object)
     {
+        if (object && object == detachedOwner) {
+            return Internal::DetachedHistoryObjectRead::reads(object);
+        }
         if (objects.contains(object)) {
             return true;
         }
@@ -164,6 +177,24 @@ ObjectIdentifier::ReadScope::ReadScope()
     current = this;
 }
 
+ObjectIdentifier::ReadScope::ReadScope(const DocumentObject& detachedOwner)
+    : ReadScope()
+{
+    if (!Internal::DetachedHistoryObjectRead::reads(&detachedOwner)) {
+        throw Base::RuntimeError("An expression history owner is not admitted");
+    }
+    auto* document = detachedOwner.getDocument();
+    if (!document || !state->readDocument(document->collaborationService().lifetimeGate())) {
+        throw DocumentWouldBlock("The expression history document is closing");
+    }
+    state->detachedOwner = &detachedOwner;
+}
+
+bool ObjectIdentifier::ReadScope::admit(const DocumentObject& object)
+{
+    return state->readObject(&object);
+}
+
 ObjectIdentifier::ReadScope::~ReadScope()
 {
     current = previous;
@@ -228,7 +259,7 @@ ObjectIdentifier::ObjectIdentifier(const App::PropertyContainer* _owner,
         }
         owner = const_cast<DocumentObject*>(docObj);
 
-        if (!property.empty()) {
+        if (!property.empty() && !Internal::DetachedHistoryObjectRead::reads(docObj)) {
             setDocumentObjectName(docObj);
         }
     }
@@ -963,6 +994,10 @@ void ObjectIdentifier::resolve(ResolveResults& results) const
     }
 
     bool docAmbiguous = false;
+    const auto ownerName = [&] {
+        const auto* name = owner->getNameInDocument();
+        return String(name ? name : "", false, true);
+    };
 
     /* Document name specified? */
     if (!documentName.getString().empty()) {
@@ -1019,7 +1054,7 @@ void ObjectIdentifier::resolve(ResolveResults& results) const
         if (components.size() == 1 || (components.size() > 1 && !components[0].isSimple())) {
             /* Yes -- then this must be a property, so we get the document object's name from the
              * owner */
-            results.resolvedDocumentObjectName = String(owner->getNameInDocument(), false, true);
+            results.resolvedDocumentObjectName = ownerName();
             results.resolvedDocumentObject = owner;
             results.propertyName = components[0].name.getString();
             results.propertyIndex = 0;
@@ -1059,7 +1094,7 @@ void ObjectIdentifier::resolve(ResolveResults& results) const
                         results.resolvedDocumentName =
                             String(results.resolvedDocument->getName(), false, true);
                         results.resolvedDocumentObjectName =
-                            String(owner->getNameInDocument(), false, true);
+                            ownerName();
                         results.resolvedDocumentObject = owner;
                         results.resolvedSubObject = sobj;
                         results.propertyIndex = 0;
@@ -1072,7 +1107,7 @@ void ObjectIdentifier::resolve(ResolveResults& results) const
                 results.resolvedDocumentName =
                     String(results.resolvedDocument->getName(), false, true);
                 results.resolvedDocumentObjectName =
-                    String(owner->getNameInDocument(), false, true);
+                    ownerName();
                 results.resolvedDocumentObject =
                     ReadScope::current ? const_cast<DocumentObject*>(owner)
                                        : owner->getDocument()->getObject(owner->getNameInDocument());
@@ -1384,6 +1419,14 @@ Property* ObjectIdentifier::resolveProperty(const App::DocumentObject* obj,
         return nullptr;
     }
     if (!subObjectName.getString().empty()) {
+        if (scope && scope->state->detachedOwner) {
+            // Extension subobject lookup may follow links before it returns the resolved object.
+            for (const auto& gate : App::GetApplication().activeCollaborationServiceLifetimeGates()) {
+                if (!scope->state->readDocument(gate)) {
+                    throw DocumentWouldBlock("A subobject expression document is closing");
+                }
+            }
+        }
         sobj = obj->getSubObject(subObjectName.toString().c_str());
         if (!sobj || (scope && !scope->state->readObject(sobj))) {
             return nullptr;
@@ -2051,7 +2094,12 @@ void ObjectIdentifier::resolveAmbiguity(const ResolveResults& result)
 
     String subname = subObjectName;
     if (result.resolvedDocumentObject == owner) {
-        setDocumentObjectName(owner, false, std::move(subname));
+        if (Internal::DetachedHistoryObjectRead::reads(owner)) {
+            setDocumentObjectName(String(), false, std::move(subname));
+        }
+        else {
+            setDocumentObjectName(owner, false, std::move(subname));
+        }
     }
     else if (result.flags.test(ResolveByIdentifier)) {
         setDocumentObjectName(result.resolvedDocumentObject, true, std::move(subname));

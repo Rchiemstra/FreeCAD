@@ -1807,6 +1807,27 @@ void PropertySheet::renameObjectIdentifiers(
     }
 }
 
+void PropertySheet::rewriteRetainedObjectIdentifiers(
+    const std::map<ObjectIdentifier, ObjectIdentifier>& paths, const App::DocumentObject& owner)
+{
+    const ObjectIdentifier context(&owner);
+    std::vector<std::pair<Cell*, App::ExpressionPtr>> rewrites;
+    for (const auto& [address, cell] : data) {
+        if (const auto* expression = cell->getExpression()) {
+            auto replacement = expression->copy();
+            App::RenameRetainedExpressionVisitor visitor(paths, context);
+            replacement->visit(visitor);
+            if (visitor.changed()) {
+                rewrites.emplace_back(cell, std::move(replacement));
+            }
+        }
+    }
+    // History replay rebuilds dependencies and restores cell formatting from the snapshot.
+    for (auto& [cell, replacement] : rewrites) {
+        cell->expression = std::move(replacement);
+    }
+}
+
 void PropertySheet::deletedDocumentObject(const App::DocumentObject* docObj)
 {
     (void)docObj;

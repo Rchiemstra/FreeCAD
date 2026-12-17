@@ -38,6 +38,7 @@
 #include "DocumentObject.h"
 #include "Property.h"
 #include "PropertyExpressionEngine.h"
+#include "private/DocumentP.h"
 #include "private/RecomputeBacklinkTarget.h"
 
 
@@ -120,9 +121,14 @@ public:
 
     ~PendingHistoryRewrite()
     {
-        if (gate) {
-            std::lock_guard lock(gate->mutex);
-            --gate->pendingHistoryRewrites;
+        release();
+    }
+
+    void release() noexcept
+    {
+        if (const auto lifetime = std::exchange(gate, {})) {
+            std::lock_guard lock(lifetime->mutex);
+            --lifetime->pendingHistoryRewrites;
         }
     }
 
@@ -138,13 +144,38 @@ private:
 
 Internal::HistoryReplayAdmission::HistoryReplayAdmission(Document& document, Mode mode)
 {
+    if (mode == Mode::Compatibility) {
+        document.retryDetachedHistoryRewrites(true);
+    }
     const auto lifetime = document.collaborationService().lifetimeGate();
     if (!lifetime) {
         return;
     }
-    std::lock_guard lock(lifetime->mutex);
+    std::unique_lock lock(lifetime->mutex);
     const auto thread = std::this_thread::get_id();
-    if ((mode == Mode::Compatibility && (lifetime->sealed || lifetime->pendingHistoryRewrites != 0))
+    if (mode == Mode::Compatibility && lifetime->pendingHistoryRewrites != 0) {
+        const bool canRequest = !lifetime->sealed && !document.isCollaborationOwnerThread();
+        lock.unlock();
+        if (canRequest) {
+            const auto lane = DocumentExecutionLane::find(document.collaborationIdentity().instanceId);
+            if (lane) {
+                try {
+                    static_cast<void>(lane->postToOwner([lifetime, expected = &document] {
+                        const DocumentCollaborationService::LifecyclePin pin(lifetime,
+                            std::optional<const Document*>{expected});
+                        if (auto* owner = pin.document()) {
+                            owner->retryDetachedHistoryRewrites(true);
+                        }
+                    }));
+                }
+                catch (const DocumentWouldBlock&) {
+                    // Closing the owner will discard its retained history.
+                }
+            }
+        }
+        return;
+    }
+    if ((mode == Mode::Compatibility && lifetime->sealed)
         || (lifetime->historyReplayDepth != 0 && lifetime->historyReplayThread != thread)) {
         return;
     }
@@ -172,16 +203,12 @@ std::optional<std::future<bool>> Internal::DetachedHistoryObjectRead::post(
     std::weak_ptr<RecomputeBacklinkTarget> target,
     std::shared_ptr<CollaborationServiceLifetimeGate> gate,
     const Document* expectedDocument,
-    std::function<void(const DocumentObject&)> visitor)
+    std::function<void(const DocumentObject&)> visitor, Timing timing)
 {
     const DocumentCollaborationService::LifecyclePin pin(gate, std::optional{expectedDocument});
     auto* document = pin.document();
     auto* lane = document ? document->executionLane() : nullptr;
     if (!lane) {
-        return std::nullopt;
-    }
-    std::unique_lock commit(document->collaborationCommitMutex(), std::try_to_lock);
-    if (!commit.owns_lock()) {
         return std::nullopt;
     }
     std::uint64_t custodyId;
@@ -194,20 +221,50 @@ std::optional<std::future<bool>> Internal::DetachedHistoryObjectRead::post(
         }
         custodyId = owner->historyCustodyId;
     }
-    PendingHistoryRewrite pending(gate);
-    if (!pending) {
+    auto pending = std::make_shared<PendingHistoryRewrite>(gate);
+    if (!*pending) {
         return std::nullopt;
     }
-    commit.unlock();
-    try {
-        return lane->postToOwner([target = std::move(target), gate = std::move(gate),
-                                  expectedDocument, custodyId, visitor = std::move(visitor),
-                                  pending = std::move(pending)] {
-            // Lane completion destroys the reservation before setting the result.
-            static_cast<void>(pending);
+    auto completion = std::make_shared<std::promise<bool>>();
+    auto result = completion->get_future();
+    auto attempt = [target = std::move(target), gate, expectedDocument, custodyId,
+                    visitor = std::move(visitor), pending = std::move(pending),
+                    completion = std::move(completion), reportedBusy = false]() mutable {
+        try {
             const auto owner = target.lock();
-            return owner && visitOwner(owner, gate, expectedDocument, visitor, custodyId);
-        });
+            const bool applied = owner && visitOwner(owner, gate, expectedDocument, visitor, custodyId);
+            pending->release();
+            completion->set_value(applied);
+        }
+        catch (const DocumentWouldBlock& error) {
+            if (!reportedBusy) {
+                FC_LOG("Deferred expression history rewrite. Retry history after the edit finishes: "
+                       << error.what());
+                reportedBusy = true;
+            }
+            return false;
+        }
+        catch (...) {
+            pending->release();
+            completion->set_exception(std::current_exception());
+            FC_ERR("Could not apply a queued expression history rewrite");
+        }
+        return true;
+    };
+    try {
+        static_cast<void>(lane->postToOwner(
+            [gate = std::move(gate), expectedDocument, timing, attempt = std::move(attempt)]() mutable {
+                const DocumentCollaborationService::LifecyclePin queuedPin(gate,
+                    std::optional{expectedDocument});
+                auto* ownerDocument = queuedPin.document();
+                if (!ownerDocument || !ownerDocument->isCollaborationOwnerThread()) {
+                    return;
+                }
+                ownerDocument->d->detachedHistoryRewrites.emplace_back(
+                    timing == Timing::Eager, std::move(attempt));
+                ownerDocument->retryDetachedHistoryRewrites(false);
+            }));
+        return result;
     }
     catch (const DocumentWouldBlock&) {
         return std::nullopt;
@@ -243,6 +300,9 @@ bool Internal::DetachedHistoryObjectRead::visitOwner(
     std::unique_lock commit(document->collaborationCommitMutex(), std::try_to_lock);
     if (!commit.owns_lock() || document->isPerformingTransaction()
         || document->testStatus(Document::Restoring)) {
+        if (custodyId) {
+            throw DocumentWouldBlock("The expression history document is editing");
+        }
         return false;
     }
 

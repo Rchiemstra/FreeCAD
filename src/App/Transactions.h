@@ -90,11 +90,12 @@ public:
                       const std::function<void(const DocumentObject&)>& visitor);
     // Own the pending admission until the owner runs the callback or the lane
     // drops the work. The caller must pass a visitor with owned input values.
+    enum class Timing { Eager, BeforeReplay };
     [[nodiscard]] static std::optional<std::future<bool>> post(
         std::weak_ptr<RecomputeBacklinkTarget> target,
         std::shared_ptr<CollaborationServiceLifetimeGate> gate,
         const Document* expectedDocument,
-        std::function<void(const DocumentObject&)> visitor);
+        std::function<void(const DocumentObject&)> visitor, Timing timing = Timing::Eager);
     [[nodiscard]] static bool reads(const DocumentObject* object) noexcept;
 
 private:

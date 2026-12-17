@@ -287,6 +287,8 @@ struct DocumentP
     std::atomic<unsigned int> collaborationStableNotificationDepth {0};
     std::atomic<unsigned int> collaborationRecomputeTeardownDepth {0};
     std::recursive_mutex collaborationCommitMutex;
+    std::list<std::pair<bool, std::function<bool()>>> detachedHistoryRewrites;
+    bool retryingDetachedHistoryRewrites {false};
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
     // against concurrent getMutationReadiness() -> mustExecute() readers (shared lock)
     // without contending on collaborationCommitMutex or refusing concurrent readers.

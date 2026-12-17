@@ -1481,6 +1481,52 @@ TEST_F(DocumentCollaborationServiceTest, requiredRollbackKeepsOnlySurvivingQueue
     EXPECT_FALSE(invalidated->get());
 }
 
+TEST_F(DocumentCollaborationServiceTest, busyHistoryRewriteRetainsFifoOrderUntilReplayRetriesIt)
+{
+    using Internal::DetachedHistoryObjectRead;
+    auto* lane = _document->executionLane();
+    const auto enabled = std::make_shared<std::atomic<bool>>(false);
+    const auto order = std::make_shared<std::vector<int>>();
+    auto [first, second] = lane->dispatchToOwner([&] {
+        _document->setMaxUndoStackSize(10);
+        const auto attachment = Internal::recomputeObjectAttachment(_target);
+        _document->openTransaction("retain a rewrite owner");
+        _document->removeObject("Target");
+        _document->commitTransaction();
+        if (!attachment) {
+            ADD_FAILURE() << "missing object attachment";
+            return std::pair<std::optional<std::future<bool>>, std::optional<std::future<bool>>>();
+        }
+        const auto post = [&](auto visitor) {
+            return DetachedHistoryObjectRead::post(attachment->target, attachment->lifetimeGate.lock(),
+                                                   _document, std::move(visitor));
+        };
+        auto first = post([enabled, order](const DocumentObject&) {
+            if (!enabled->load()) {
+                throw DocumentWouldBlock("expression source is busy");
+            }
+            order->push_back(1);
+        });
+        auto second = post([order](const DocumentObject&) { order->push_back(2); });
+        return std::pair(std::move(first), std::move(second));
+    });
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+
+    lane->dispatchToOwner([&] {
+        EXPECT_EQ(first->wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        EXPECT_EQ(second->wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        EXPECT_TRUE(order->empty());
+        EXPECT_FALSE(_document->undo(_document->getTransactionID(true)));
+        enabled->store(true);
+        EXPECT_TRUE(_document->undo(_document->getTransactionID(true)));
+        EXPECT_EQ(_document->getObject("Target"), _target);
+    });
+    EXPECT_TRUE(first->get());
+    EXPECT_TRUE(second->get());
+    EXPECT_EQ(*order, (std::vector<int> {1, 2}));
+}
+
 TEST_F(DocumentCollaborationServiceTest, closeReleasesQueuedHistoryRewrite)
 {
     using Internal::DetachedHistoryObjectRead;

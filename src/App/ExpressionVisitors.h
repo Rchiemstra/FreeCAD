@@ -60,6 +60,28 @@ private:
     const ObjectIdentifier owner; /**< Owner of expression */
 };
 
+class RenameRetainedExpressionVisitor final: public ExpressionVisitor
+{
+public:
+    RenameRetainedExpressionVisitor(const std::map<ObjectIdentifier, ObjectIdentifier>& paths,
+                                    ObjectIdentifier context)
+        : paths(paths)
+        , context(std::move(context))
+    {}
+
+    void visit(Expression& expression) override
+    {
+        modified |= renameObjectIdentifier(expression, paths, context);
+    }
+
+    int changed() const override { return modified; }
+
+private:
+    const std::map<ObjectIdentifier, ObjectIdentifier>& paths;
+    const ObjectIdentifier context;
+    bool modified = false;
+};
+
 template<class P>
 class UpdateElementReferenceExpressionVisitor: public ExpressionModifier<P>
 {

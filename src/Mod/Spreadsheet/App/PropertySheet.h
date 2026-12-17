@@ -236,7 +236,11 @@ public:
 
     void invalidateDependants(const App::DocumentObject* docObj);
 
-    void renameObjectIdentifiers(const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths);
+    void renameObjectIdentifiers(
+        const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths) override;
+    void rewriteRetainedObjectIdentifiers(
+        const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths,
+        const App::DocumentObject& owner) override;
 
     void deletedDocumentObject(const App::DocumentObject* docObj);
 

@@ -1328,6 +1328,7 @@ class SpreadsheetCases(unittest.TestCase):
             self.doc.commitTransaction()
             self.assertIsNone(self.doc.getObject(sheet_name))
             source.Label = "Sheet History Removed"
+            obj.renameProperty("InputValue", "RenamedInput")
             self.doc.undo()
             self.assertEqual(self.doc.getObject(sheet_name), sheet)
             self.doc.recompute()
@@ -1339,7 +1340,6 @@ class SpreadsheetCases(unittest.TestCase):
             self.assertEqual(self.doc.getObject(sheet_name), sheet)
 
             source.Label = "Sheet History Middle"
-            obj.renameProperty("InputValue", "RenamedInput")
             source.Label = "Sheet History After"
 
             for _ in range(2):
@@ -1380,6 +1380,50 @@ class SpreadsheetCases(unittest.TestCase):
             self.doc.recompute()
             self.assertIn("Sheet History Reopened", reopened.getContents("B1"))
             self.assertEqual(reopened.B1, 5)
+
+    def testDetachedHistoryFollowsOrderedForeignPropertyMove(self):
+        source = FreeCAD.newDocument("MoveOrigin")
+        destination = FreeCAD.newDocument("MoveDestination")
+        self.addCleanup(FreeCAD.closeDocument, source.Name)
+        self.addCleanup(FreeCAD.closeDocument, destination.Name)
+        origin = source.addObject("App::FeaturePython", "Origin")
+        target = destination.addObject("App::FeaturePython", "Target")
+        origin.addProperty("App::PropertyFloat", "InputValue")
+        origin.InputValue = 7
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Calculator")
+
+        with tempfile.TemporaryDirectory() as directory:
+            for doc in (source, destination, self.doc):
+                doc.saveAs(os.path.join(directory, doc.Name + ".FCStd"))
+            source.Label = "Move Origin"
+            origin.Label = "Origin channel"
+            sheet.set("A1", f"={source.Name}#Origin.InputValue + 2")
+            sheet.set("A2", "=<<Move Origin>>#<<Origin channel>>.InputValue + 3")
+            sheet.set("A3", "=sum(A1:A2)")
+            self.doc.recompute()
+            self.assertEqual((sheet.A1, sheet.A2, sheet.A3), (9, 10, 19))
+
+            self.doc.UndoMode = 1
+            self.doc.openTransaction("Replace formulas")
+            sheet.set("A1", "=40")
+            sheet.set("A2", "=50")
+            self.doc.recompute()
+            self.doc.commitTransaction()
+            self.doc.openTransaction("Remove sheet")
+            self.doc.removeObject("Calculator")
+            self.doc.commitTransaction()
+            self.assertIsNone(self.doc.getObject("Calculator"))
+
+            origin.moveProperty("InputValue", target)
+            target.renameProperty("InputValue", "MovedInput")
+            target.MovedInput = 10
+            self.doc.undo()
+            self.assertEqual(self.doc.getObject("Calculator"), sheet)
+            self.doc.undo()
+            self.doc.recompute()
+            self.assertEqual((sheet.A1, sheet.A2, sheet.A3), (12, 13, 25))
+            for cell in ("A1", "A2"):
+                self.assertIn(f"{destination.Name}#Target.MovedInput", sheet.getContents(cell))
 
     def testClearingSheetRemovalHistoryKeepsLiveFormulas(self):
         source = self.doc.addObject("App::FeaturePython", "Source")

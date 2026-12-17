@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <set>
 
@@ -119,6 +120,10 @@ protected:
     virtual void onRenameDynamicProperty(const App::Property& prop, const char* oldName) = 0;
     virtual void onMoveDynamicProperty(const App::Property& prop,
                                        const App::DocumentObject& targetObj) = 0;
+    virtual void renameObjectIdentifiers(
+        const std::map<ObjectIdentifier, ObjectIdentifier>& paths) = 0;
+    virtual void rewriteRetainedObjectIdentifiers(
+        const std::map<ObjectIdentifier, ObjectIdentifier>& paths, const DocumentObject& owner) = 0;
 
     static std::map<ObjectIdentifier, ObjectIdentifier>
     renamedPropertyIdentifiers(const Property& property, const char* oldName);
@@ -127,6 +132,23 @@ protected:
 
 private:
     friend class Document;
+    friend class DocumentObject;
+    class MovePublication
+    {
+    public:
+        enum class State { Pending, Completed, Failed };
+        MovePublication();
+        ~MovePublication();
+        MovePublication(const MovePublication&) = delete;
+        MovePublication& operator=(const MovePublication&) = delete;
+        void complete() noexcept;
+        static std::shared_ptr<const std::atomic<State>> active();
+
+    private:
+        static thread_local MovePublication* current;
+        MovePublication* previous;
+        std::shared_ptr<std::atomic<State>> state;
+    };
     static void withdrawDocumentOwners(const Document& document);
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     friend class Transaction;
@@ -135,12 +157,16 @@ private:
     friend class TransactionObject;
     static std::shared_ptr<Property> copyTransactionSnapshot(const Property& original);
     static void withdrawTransactionSnapshot(Property* property);
-    template<typename Callback>
-    static void visitExpressionContainers(const Callback& callback);
+    template<typename Callback, typename ForeignDetachedCallback>
+    static void visitExpressionContainers(const Callback& callback,
+                                          const ForeignDetachedCallback& foreignDetached);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);
     static void slotMoveDynamicProperty(const App::Property& prop,
                                         const App::DocumentObject& targetObj);
+    static void rewriteDynamicPropertyPaths(const DocumentObject& source, const char* oldName,
+        const DocumentObject& destination, const char* newName,
+        std::shared_ptr<const std::atomic<MovePublication::State>> move = {});
 };
 
 
@@ -329,7 +355,9 @@ public:
      * @param[in] paths A map with the current and new object identifiers.
      */
     void
-    renameObjectIdentifiers(const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths);
+    renameObjectIdentifiers(const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths) override;
+    void rewriteRetainedObjectIdentifiers(
+        const std::map<ObjectIdentifier, ObjectIdentifier>& paths, const DocumentObject& owner) override;
 
     /**
      * @brief Create a canonical object identifier of the given object \a p.

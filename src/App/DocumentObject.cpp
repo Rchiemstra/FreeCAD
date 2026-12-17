@@ -1465,6 +1465,7 @@ Property* DocumentObject::moveDynamicProperty(Property* prop,
                                              << targetObj->getFullName());
     }
 
+    PropertyExpressionContainer::MovePublication publication;
     // Phases 2, 3, and 4
     arrangeMoveProperty(prop, newProp, targetObj);
 
@@ -1474,6 +1475,7 @@ Property* DocumentObject::moveDynamicProperty(Property* prop,
                   "Failed to remove property " << propertyName << " from container "
                                                 << prop->getContainer()->getFullName());
     }
+    publication.complete();
 
     return newProp;
 }

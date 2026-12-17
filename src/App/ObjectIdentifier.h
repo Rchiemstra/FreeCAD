@@ -134,9 +134,12 @@ public:
     {
     public:
         ReadScope();
+        explicit ReadScope(const DocumentObject& detachedOwner);
         ~ReadScope();
         ReadScope(const ReadScope&) = delete;
         ReadScope& operator=(const ReadScope&) = delete;
+
+        [[nodiscard]] bool admit(const DocumentObject& object);
 
     private:
         friend class ObjectIdentifier;

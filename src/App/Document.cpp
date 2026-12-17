@@ -3090,6 +3090,22 @@ private:
 };
 }
 
+void Document::retryDetachedHistoryRewrites(bool beforeReplay)
+{
+    if (!isCollaborationOwnerThread() || d->retryingDetachedHistoryRewrites) {
+        return;
+    }
+    Base::FlagToggler<bool> retrying(d->retryingDetachedHistoryRewrites);
+    auto& rewrites = d->detachedHistoryRewrites;
+    while (!rewrites.empty()) {
+        const auto& [eager, apply] = rewrites.front();
+        if (!(eager || beforeReplay) || !apply()) {
+            break;
+        }
+        rewrites.pop_front();
+    }
+}
+
 bool Document::undo(const int id)
 {
     if (d->executionLane && !isCollaborationOwnerThread()) {
