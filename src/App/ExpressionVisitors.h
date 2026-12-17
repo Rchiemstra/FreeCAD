@@ -112,8 +112,12 @@ class RelabelDocumentExpressionVisitor: public ExpressionVisitor
 {
 public:
     explicit RelabelDocumentExpressionVisitor(const App::Document& doc)
-        : oldLabel(doc.getOldLabel())
-        , newLabel(doc.Label.getStrValue())
+        : RelabelDocumentExpressionVisitor(doc.getOldLabel(), doc.Label.getStrValue())
+    {}
+
+    RelabelDocumentExpressionVisitor(const std::string& oldLabel, const std::string& newLabel)
+        : oldLabel(oldLabel)
+        , newLabel(newLabel)
     {}
 
     void visit(Expression& node) override

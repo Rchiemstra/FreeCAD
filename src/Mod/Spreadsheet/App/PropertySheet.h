@@ -60,6 +60,8 @@ public:
     std::map<App::ObjectIdentifier, const App::Expression*> getExpressions() const override;
     void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) override;
     void onRelabeledDocument(const App::Document& doc) override;
+    bool relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                            const std::string& newLabel) override;
     void onRenameDynamicProperty(const App::Property& prop, const char* oldName) override;
     void onMoveDynamicProperty(const App::Property& prop, const App::DocumentObject& targetObj) override;
 

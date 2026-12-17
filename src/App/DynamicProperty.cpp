@@ -43,9 +43,11 @@
 #include "Document.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "DocumentObject.h"
+#include "DocumentWouldBlock.h"
 #include "MutationClassification.h"
 #include "Property.h"
 #include "PropertyContainer.h"
+#include "PropertyExpressionEngine.h"
 
 
 FC_LOG_LEVEL_INIT("Property", true, true)
@@ -176,6 +178,7 @@ struct DynamicProperty::Impl {
                             CStringHasher>,
         bmi::hashed_unique<bmi::member<PropData, Property*, &PropData::property>>>>
     props;
+    std::map<Property*, std::shared_ptr<PropertyExpressionContainer::DynamicLifetime>> expressionLives;
 };
 
 
@@ -190,7 +193,17 @@ void DynamicProperty::clear()
 {
     auto& index = impl->props.get<0>();
     for (auto& v : index) {
-        delete v.property;
+        const auto owned = impl->expressionLives.find(v.property);
+        if (owned == impl->expressionLives.end()) {
+            delete v.property;
+            continue;
+        }
+        static_cast<PropertyExpressionContainer*>(v.property)->withdrawExpressionContainer();
+        if (owned->second.use_count() > 1) {
+            v.property->myName = nullptr;
+        }
+        owned->second->clearedProperty = v.property;
+        impl->expressionLives.erase(owned);
     }
     index.clear();
 }
@@ -374,10 +387,24 @@ Property* DynamicProperty::addDynamicProperty(
                                                << type);
     }
 
-    Property* pcProperty = static_cast<Property*>(propInstance);
+    std::unique_ptr<Property> property(static_cast<Property*>(propInstance));
+    auto* pcProperty = property.get();
+    auto* expressions = dynamic_cast<PropertyExpressionContainer*>(pcProperty);
+    const auto lifetime = expressions && dynamic_cast<DocumentObject*>(&pc)
+        ? std::make_shared<PropertyExpressionContainer::DynamicLifetime>() : nullptr;
 
     auto res = impl->props.get<0>()
                    .emplace(pcProperty, name.c_str(), nullptr, group, doc, attr, ro, hidden);
+    if (lifetime) {
+        try {
+            impl->expressionLives.emplace(pcProperty, lifetime);
+        }
+        catch (...) {
+            impl->props.get<0>().erase(res.first);
+            throw;
+        }
+    }
+    property.release();
 
     pcProperty->setContainer(&pc);
     pcProperty->myName = res.first->name.c_str();
@@ -391,6 +418,9 @@ Property* DynamicProperty::addDynamicProperty(
 
     pcProperty->syncType(attr);
     pcProperty->StatusBits.set((size_t)Property::PropDynamic);
+    if (lifetime) {
+        expressions->publishDynamicLifetime(lifetime);
+    }
 
     publishStructuralPropertyMutation(pc, name.c_str());
     if (auto* document = documentFromPropertyContainer(&pc)) {
@@ -466,6 +496,15 @@ bool DynamicProperty::removeDynamicPropertyImpl(
     if (it != index.end()) {
         auto* gateContainer = it->property->getContainer();
         auto* gateDocument = documentFromPropertyContainer(gateContainer);
+        std::unique_lock<std::recursive_mutex> commit;
+        const auto position = impl->expressionLives.find(it->property);
+        const auto lifetime = position != impl->expressionLives.end() ? position->second : nullptr;
+        if (lifetime && gateDocument) {
+            commit = std::unique_lock(gateDocument->collaborationCommitMutex(), std::try_to_lock);
+            if (!commit.owns_lock()) {
+                throw DocumentWouldBlock("Cannot remove an expression property while its document is editing");
+            }
+        }
         if (gateContainer) {
             enforceStructuralPropertyMutation(*gateContainer, name);
         }
@@ -544,7 +583,18 @@ bool DynamicProperty::removeDynamicPropertyImpl(
         // Handle possible recursive calls of removeDynamicProperty
         bool removed = false;
         if (prop->myName) {
-            if (!notificationDeferred) {
+            if (lifetime) {
+                static_cast<PropertyExpressionContainer*>(prop)->withdrawExpressionContainer();
+                if (notificationDeferred) {
+                    lifetime->deferredName = retainedName;
+                    lifetime->deferredProperty = retainedProperty;
+                }
+                else {
+                    lifetime->cleanerProperty = prop;
+                }
+                impl->expressionLives.erase(prop);
+            }
+            else if (!notificationDeferred) {
                 Property::destroy(prop);
             }
             index.erase(it);

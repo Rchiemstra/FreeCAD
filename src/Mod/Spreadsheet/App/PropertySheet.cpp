@@ -1730,10 +1730,17 @@ void PropertySheet::onRemoveDep(App::DocumentObject* obj)
 
 void PropertySheet::onRelabeledDocument(const App::Document& doc)
 {
-    RelabelDocumentExpressionVisitor v(doc);
+    relabelRetainedDocumentExpressions(doc.getOldLabel(), doc.Label.getStrValue());
+}
+
+bool PropertySheet::relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                                      const std::string& newLabel)
+{
+    RelabelDocumentExpressionVisitor v(oldLabel, newLabel);
     for (auto& c : data) {
         c.second->visit(v);
     }
+    return true;
 }
 
 void PropertySheet::onRenameDynamicProperty(const App::Property& prop, const char* oldName)

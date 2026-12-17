@@ -108,6 +108,8 @@ protected:
      * @param[in] doc The document that was relabeled.
      */
     virtual void onRelabeledDocument(const App::Document& doc) = 0;
+    virtual bool relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                                    const std::string& newLabel);
 
     /**
      * @brief Handle dynamic property renaming.
@@ -133,6 +135,15 @@ protected:
 private:
     friend class Document;
     friend class DocumentObject;
+    friend class DynamicProperty;
+    struct DynamicLifetime
+    {
+        ~DynamicLifetime();
+        Property* cleanerProperty = nullptr;
+        Property* clearedProperty = nullptr;
+        std::shared_ptr<std::string> deferredName;
+        std::shared_ptr<Property> deferredProperty;
+    };
     class MovePublication
     {
     public:
@@ -151,6 +162,7 @@ private:
     };
     static void withdrawDocumentOwners(const Document& document);
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
+    void publishDynamicLifetime(const std::shared_ptr<DynamicLifetime>& lifetime);
     friend class Transaction;
     static void withdrawEmbeddedOwner(
         const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner);
@@ -233,6 +245,8 @@ public:
     std::map<App::ObjectIdentifier, const App::Expression*> getExpressions() const override;
     void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) override;
     void onRelabeledDocument(const App::Document& doc) override;
+    bool relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                            const std::string& newLabel) override;
     void onRenameDynamicProperty(const App::Property& prop, const char* oldName) override;
     void onMoveDynamicProperty(const App::Property& prop,
                                const App::DocumentObject& targetObj) override;

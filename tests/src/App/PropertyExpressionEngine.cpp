@@ -346,6 +346,43 @@ TEST_F(CrossDocumentExpressionRecomputeTest, openSourceDocumentDrivesTheDependen
     EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 9.0);
 }
 
+TEST_F(CrossDocumentExpressionRecomputeTest, lateDynamicEngineKeepsRenameAndRemovalNotifications)
+{
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    auto* input = _sourceObject->addDynamicProperty("App::PropertyFloat", "DynamicInput");
+    ASSERT_NE(input, nullptr);
+    auto* engine = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->addDynamicProperty("App::PropertyExpressionEngine", "ExtraExpressions"));
+    ASSERT_NE(engine, nullptr);
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(App::Expression::parse(
+        _drivenObject, std::string(_source->getName()) + "#Dims.DynamicInput")));
+
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "RenamedInput"));
+    ASSERT_NE(engine->getExpressions().at(path)->toString().find("RenamedInput"), std::string::npos);
+    int removals = 0;
+    fastsignals::scoped_connection observer(App::GetApplication().signalRemoveDynamicProperty.connect(
+        [&](const App::Property& property) {
+            if (&property == engine) {
+                ++removals;
+                EXPECT_EQ(property.getContainer(), _drivenObject);
+                EXPECT_NE(engine->getExpressions().at(path)->toString().find("RenamedInput"),
+                          std::string::npos);
+            }
+        }));
+    ASSERT_TRUE(_drivenObject->removeDynamicProperty("ExtraExpressions"));
+    EXPECT_EQ(removals, 1);
+    EXPECT_EQ(_drivenObject->getPropertyByName("ExtraExpressions"), nullptr);
+
+    auto* replacement = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->addDynamicProperty("App::PropertyExpressionEngine", "ExtraExpressions"));
+    ASSERT_NE(replacement, nullptr);
+    replacement->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "42")));
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "FinalInput"));
+    EXPECT_EQ(replacement->getExpressions().at(path)->toString(), "42");
+}
+
 TEST_F(CrossDocumentExpressionRecomputeTest, sourceDestructionClearsBothPrimedCaches)
 {
     static_cast<void>(_source->recompute());
