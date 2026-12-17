@@ -23,11 +23,13 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
 #include <atomic>
 #include <stack>
 #include <memory>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <vector>
 #include <string>
 
@@ -78,10 +80,94 @@ std::mutex& Internal::recomputeBacklinkMutex() noexcept
 
 namespace
 {
+auto& recomputeObjectAttachments()
+{
+    // Like the backlink mutex, this must outlive objects destroyed during
+    // application shutdown.
+    static auto* attachments = new std::unordered_map<
+        const App::DocumentObject*, std::weak_ptr<Internal::RecomputeBacklinkTarget>>;
+    return *attachments;
+}
+
+// Only the attachment record is inspected. A foreign endpoint may be
+// withdrawing while the local owner enumerates its outgoing dependencies.
+bool excludeFromLocalOutList(const DocumentObject* target, const Document* owner)
+{
+    if (!target) {
+        return false;
+    }
+    const auto attachment = Internal::recomputeObjectAttachment(target);
+    return !attachment || attachment->ownerDocument != owner;
+}
+
 std::atomic<Internal::InListExAdjacencyTestHook> inListExAdjacencyHook {nullptr};
 std::atomic<Internal::InListExPropAdjacencyTestHook> inListExPropAdjacencyHook {nullptr};
 std::atomic<Internal::DocumentObjectPointerTestHook> documentObjectGetDocumentHook {nullptr};
 }  // namespace
+
+void Internal::publishRecomputeObjectAttachment(
+    const std::shared_ptr<RecomputeBacklinkTarget>& target)
+{
+    recomputeObjectAttachments().insert_or_assign(target->object, target);
+}
+
+void Internal::withdrawRecomputeObjectAttachment(const RecomputeBacklinkTarget& target) noexcept
+{
+    recomputeObjectAttachments().erase(target.object);
+}
+
+std::optional<Internal::RecomputeObjectAttachment>
+Internal::recomputeObjectAttachment(const DocumentObject* object)
+{
+    std::lock_guard lock(recomputeBacklinkMutex());
+    const auto& attachments = recomputeObjectAttachments();
+    const auto entry = attachments.find(object);
+    if (entry == attachments.end()) {
+        return std::nullopt;
+    }
+    const auto target = lockAttachedRecomputeTargetLocked(entry->second);
+    if (!target) {
+        return std::nullopt;
+    }
+    return RecomputeObjectAttachment {
+        target, target->lifetimeGate, target->ownerDocument, target->attachmentId};
+}
+
+std::shared_ptr<Internal::RecomputeBacklinkTarget> Internal::lockAttachedRecomputeTargetLocked(
+    const std::weak_ptr<RecomputeBacklinkTarget>& binding) noexcept
+{
+    auto target = binding.lock();
+    if (!target || !target->attached) {
+        return {};
+    }
+    return target;
+}
+
+std::shared_ptr<Internal::RecomputeBacklinkTarget> Internal::lockRecomputeBindingLocked(
+    const std::weak_ptr<RecomputeBacklinkTarget>& binding, std::uint64_t incarnation) noexcept
+{
+    auto target = lockAttachedRecomputeTargetLocked(binding);
+    if (!target || target->attachmentId != incarnation) {
+        return {};
+    }
+    return target;
+}
+
+std::shared_ptr<Internal::RecomputeBacklinkTarget> Internal::resolveRecomputeAttachmentLocked(
+    const RecomputeObjectAttachment& attachment, const Document& owner,
+    const DocumentObject* object) noexcept
+{
+    auto target = lockRecomputeBindingLocked(attachment.target, attachment.incarnation);
+    if (!target || target->ownerDocument != &owner || target->object != object) {
+        return {};
+    }
+    return target;
+}
+
+bool App::Internal::isReadableXLinkAttachmentLocked(const RecomputeBacklinkTarget* target) noexcept
+{
+    return target != nullptr && !target->xlinkRetiring;
+}
 
 std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
 {
@@ -125,6 +211,7 @@ DocumentObject::~DocumentObject()
 {
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
@@ -560,6 +647,7 @@ const char* DocumentObject::detachFromDocument()
 {
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
@@ -623,15 +711,12 @@ void DocumentObject::getOutListProp(int options, std::vector<DepEdge>& res)
     }
 
     if (options & OutListNoXLinked) {
-        for (auto it = res.begin() + size; it != res.end();) {
-            auto& [objFrom, propFrom, objTo, propTo] = *it;
-            if (objTo && objTo->getDocument() != getDocument()) {
-                it = res.erase(it);
-            }
-            else {
-                ++it;
-            }
-        }
+        const auto* owner = getDocument();
+        const auto newEnd = std::remove_if(
+            res.begin() + size, res.end(), [owner](const DepEdge& edge) {
+                return excludeFromLocalOutList(edge.toObj, owner);
+            });
+        res.erase(newEnd, res.end());
     }
 }
 
@@ -673,15 +758,12 @@ void DocumentObject::getOutList(int options, std::vector<DocumentObject*>& res) 
     }
 
     if (options & OutListNoXLinked) {
-        for (auto it = res.begin() + size; it != res.end();) {
-            auto obj = *it;
-            if (obj && obj->getDocument() != getDocument()) {
-                it = res.erase(it);
-            }
-            else {
-                ++it;
-            }
-        }
+        const auto* owner = getDocument();
+        const auto newEnd = std::remove_if(
+            res.begin() + size, res.end(), [owner](const DocumentObject* object) {
+                return excludeFromLocalOutList(object, owner);
+            });
+        res.erase(newEnd, res.end());
     }
 }
 
@@ -1867,18 +1949,20 @@ void DocumentObject::unsetupObject()
     }
 }
 
+void Internal::RecomputeBacklinkTarget::removeBacklinkLocked(const DocumentObject* source)
+{
+    // Several properties on the same object can link to the same target.
+    const auto it = std::ranges::find(inList, source);
+    if (it != inList.end()) {
+        recomputeBacklinks.erase(recomputeBacklinks.begin() + (it - inList.begin()));
+        inList.erase(it);
+    }
+}
+
 void App::DocumentObject::_removeBackLink(DocumentObject* rmvObj)
 {
-    // do not use erase-remove idom, as this erases ALL entries that match. we only want to remove a
-    // single one.
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto& links = _recomputeBacklinkTarget->inList;
-    auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
-    auto it = std::ranges::find(links, rmvObj);
-    if (it != links.end()) {
-        backlinks.erase(backlinks.begin() + (it - links.begin()));
-        links.erase(it);
-    }
+    _recomputeBacklinkTarget->removeBacklinkLocked(rmvObj);
 }
 
 void App::DocumentObject::_addBackLink(DocumentObject* newObj)
@@ -1896,18 +1980,21 @@ void App::DocumentObject::_addBackLink(DocumentObject* newObj)
     backlinks.emplace_back(newObj ? newObj->_recomputeBacklinkTarget : nullptr);
 }
 
-// Fully mimics _removeBackLink()
+void Internal::RecomputeBacklinkTarget::removePropertyBacklinkLocked(const DepEdge& edge)
+{
+    const auto it = std::ranges::find(inListProp, edge);
+    if (it != inListProp.end()) {
+        recomputePropertyBacklinks.erase(
+            recomputePropertyBacklinks.begin() + (it - inListProp.begin()));
+        inListProp.erase(it);
+    }
+}
+
 void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
 {
     DepEdge key(obj, objProp, this, myProp ? myProp : "");
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto& links = _recomputeBacklinkTarget->inListProp;
-    auto& backlinks = _recomputeBacklinkTarget->recomputePropertyBacklinks;
-    auto it = std::ranges::find(links, key);
-    if (it != links.end()) {
-        backlinks.erase(backlinks.begin() + (it - links.begin()));
-        links.erase(it);
-    }
+    _recomputeBacklinkTarget->removePropertyBacklinkLocked(key);
 }
 
 // Fully mimics _addBackLink()

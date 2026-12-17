@@ -38,6 +38,7 @@ namespace App
 class Document;
 class DocumentPy;
 class Application;
+class DocInfo;
 class DocumentRecomputeCoordinator;
 struct RecoverySnapshotSaveOptions;
 
@@ -271,6 +272,7 @@ private:
     friend class Application;
     friend class Internal::PreparedLabelReferenceUpdates;
     friend class Document;
+    friend class DocInfo;
     friend class DocumentPy;
     // The lane's Edit command opens and closes its undo transaction here, so
     // the private native controls stay behind the coordinator.
@@ -296,6 +298,12 @@ private:
     public:
         explicit LifecyclePin(const DocumentCollaborationService& service);
         explicit LifecyclePin(std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate);
+        LifecyclePin(std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+                     std::optional<const Document*> expectedDocument);
+
+        [[nodiscard]] static std::shared_ptr<LifecyclePin> acquireForXLink(
+            std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate,
+            std::optional<const Document*> expectedDocument);
         [[nodiscard]] Document* document() const noexcept
         {
             return _pinned ? const_cast<Document*>(_document) : nullptr;
