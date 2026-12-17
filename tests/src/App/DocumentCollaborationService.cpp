@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <Base/Console.h>
@@ -261,6 +262,11 @@ public:
 class DocumentStructuralCompatibilityTestAccess
 {
 public:
+    static auto readXLinkObject(Document& document, const char* name)
+    {
+        return document.readXLinkObject(name);
+    }
+
     static bool hasXLinkReader(const DocumentObject& object)
     {
         std::lock_guard lock(recomputeBacklinkMutex());
@@ -1248,6 +1254,41 @@ TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithou
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(retainedDuringNotification);
     EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentCollaborationServiceTest, xlinkReaderRefusesRemovalClearAndRestoreUntilReleased)
+{
+    tests::TempDirectory files {"fc_xlink_transition"};
+    const auto path = Base::FileInfo::pathToString(files.path() / "Target.FCStd");
+    ASSERT_TRUE(_document->saveAs(path.c_str()));
+    _target->Label.setValue("Unsaved");
+
+    {
+        // Hold the same object read guard used during foreign dependency planning.
+        const auto read = Internal::DocumentStructuralCompatibilityTestAccess::readXLinkObject(
+            *_document, "Target");
+        ASSERT_TRUE(read);
+        const auto refusesWith = [](const char* message) {
+            return testing::Throws<Base::RuntimeError>(
+                testing::Property(&Base::Exception::what, testing::StrEq(message)));
+        };
+        const char* documentInUse = "Document objects are in use by an external link";
+        ASSERT_THAT([&] { _document->removeObject("Target"); },
+                    refusesWith("Object is in use by an external link"));
+        ASSERT_THAT([&] { _document->clearDocument(); }, refusesWith(documentInUse));
+        ASSERT_THAT([&] { _document->restore(path.c_str()); }, refusesWith(documentInUse));
+        ASSERT_EQ(_document->getObject("Target"), _target);
+        EXPECT_STREQ(_target->Label.getValue(), "Unsaved");
+    }
+
+    ASSERT_NO_THROW(_document->removeObject("Target"));
+    EXPECT_EQ(_document->getObject("Target"), nullptr);
+    ASSERT_NO_THROW(_document->restore(path.c_str()));
+    const auto* restored = _document->getObject("Target");
+    ASSERT_NE(restored, nullptr);
+    EXPECT_STREQ(restored->Label.getValue(), "Before");
+    ASSERT_NO_THROW(_document->clearDocument());
+    EXPECT_TRUE(_document->getObjects().empty());
 }
 
 TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReopeningOwner)
