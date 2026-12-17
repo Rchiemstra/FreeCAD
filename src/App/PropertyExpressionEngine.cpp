@@ -1841,7 +1841,6 @@ Property* PropertyExpressionEngine::CopyOnImportExternal(
         return nullptr;
     }
     engine->validator = validator;
-    engine->publishExpressionContainer();
     return engine.release();
 }
 
@@ -1880,7 +1879,6 @@ Property* PropertyExpressionEngine::CopyOnLabelChange(App::DocumentObject* obj,
         return nullptr;
     }
     engine->validator = validator;
-    engine->publishExpressionContainer();
     return engine.release();
 }
 
@@ -1919,7 +1917,6 @@ Property* PropertyExpressionEngine::CopyOnLinkReplace(const App::DocumentObject*
         return nullptr;
     }
     engine->validator = validator;
-    engine->publishExpressionContainer();
     return engine.release();
 }
 

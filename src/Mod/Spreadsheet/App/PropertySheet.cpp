@@ -2094,7 +2094,6 @@ Property* PropertySheet::CopyOnImportExternal(const std::map<std::string, std::s
     for (auto& change : changed) {
         copy->data[change.first]->setExpression(std::move(change.second));
     }
-    copy->publishExpressionContainer();
     return copy.release();
 }
 
@@ -2123,7 +2122,6 @@ Property* PropertySheet::CopyOnLabelChange(
     for (auto& change : changed) {
         copy->data[change.first]->setExpression(std::move(change.second));
     }
-    copy->publishExpressionContainer();
     return copy.release();
 }
 
@@ -2152,7 +2150,6 @@ Property* PropertySheet::CopyOnLinkReplace(
     for (auto& change : changed) {
         copy->data[change.first]->setExpression(std::move(change.second));
     }
-    copy->publishExpressionContainer();
     return copy.release();
 }
 
