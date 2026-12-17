@@ -664,16 +664,23 @@ def test_worker_boundary_has_no_parent_authority_and_featurepython_is_explicit_o
     assert "DocumentObject*" not in worker_registry
 
     closure = _compact(_body(generic, "collectClosure"))
-    object_attachment = closure.index("recomputeObjectAttachment(object);")
+    helper_body = _compact(_body(generic, "belongsToRecomputeDocument"))
+    assert helper_body == "returnattachment&&attachment->ownerDocument==&document;"
+
+    object_attachment = closure.index(
+        "constautoobjectAttachment=App::Internal::recomputeObjectAttachment(object);"
+    )
     local_object = closure.index(
-        "if(!attachment||attachment->ownerDocument!=&document){throwstd::invalid_argument();}",
+        "if(!belongsToRecomputeDocument(document,objectAttachment)){throwstd::invalid_argument(",
         object_attachment,
     )
     assert object_attachment < local_object < closure.index("object->")
 
-    dependency_attachment = closure.index("recomputeObjectAttachment(dependency);")
+    dependency_attachment = closure.index(
+        "constautoinputAttachment=App::Internal::recomputeObjectAttachment(dependency);"
+    )
     foreign_dependency = closure.index(
-        "if(!inputAttachment||inputAttachment->ownerDocument!=&document){",
+        "if(!belongsToRecomputeDocument(document,inputAttachment)){",
         dependency_attachment,
     )
     source_read = closure.index(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <Base/Console.h>
@@ -219,6 +220,20 @@ public:
         return service.pinDocumentAccess();
     }
 
+    static DocumentCollaborationService::LifecyclePin pinDocumentAccess(
+        const DocumentCollaborationService& service, const Document* expectedDocument)
+    {
+        return DocumentCollaborationService::LifecyclePin(
+            service.lifetimeGate(), std::optional{expectedDocument});
+    }
+
+    static auto acquireXLinkPin(const DocumentCollaborationService& service,
+                                const Document* expectedDocument)
+    {
+        return DocumentCollaborationService::LifecyclePin::acquireForXLink(
+            service.lifetimeGate(), std::optional{expectedDocument});
+    }
+
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
     static void failNextLifecycleOwnerInsert(bool fail)
     {
@@ -247,6 +262,11 @@ public:
 class DocumentStructuralCompatibilityTestAccess
 {
 public:
+    static auto readXLinkObject(Document& document, const char* name)
+    {
+        return document.readXLinkObject(name);
+    }
+
     static bool hasXLinkReader(const DocumentObject& object)
     {
         std::lock_guard lock(recomputeBacklinkMutex());
@@ -1204,6 +1224,73 @@ TEST_F(DocumentCollaborationServiceTest, registeredOwnerLaneProducesValueOnlyObj
     EXPECT_EQ(second.document, identity);
 }
 
+TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithoutLane)
+{
+    auto document = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument("RawLocalXLink", "Raw"),
+        [](Document* raw) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*raw);
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*raw);
+        });
+    ASSERT_EQ(document->executionLane(), nullptr);
+    auto* target = document->addObject<FeatureTest>("Target");
+    auto* owner = document->addObject<FeatureTest>("Owner");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(owner, nullptr);
+    auto* link = dynamic_cast<PropertyXLink*>(
+        owner->addDynamicProperty("App::PropertyXLink", "LocalLink"));
+    ASSERT_NE(link, nullptr);
+
+    bool retainedDuringNotification = false;
+    fastsignals::scoped_connection observer = owner->signalBeforeChange.connect(
+        [&](const DocumentObject&, const Property& property) {
+            if (&property == link) {
+                retainedDuringNotification = document->collaborationService().closeAdmissionActive();
+            }
+        });
+    link->setValue(target, "Face1");
+
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(retainedDuringNotification);
+    EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentCollaborationServiceTest, xlinkReaderRefusesRemovalClearAndRestoreUntilReleased)
+{
+    tests::TempDirectory files {"fc_xlink_transition"};
+    const auto path = Base::FileInfo::pathToString(files.path() / "Target.FCStd");
+    ASSERT_TRUE(_document->saveAs(path.c_str()));
+    _target->Label.setValue("Unsaved");
+
+    {
+        // Hold the same object read guard used during foreign dependency planning.
+        const auto read = Internal::DocumentStructuralCompatibilityTestAccess::readXLinkObject(
+            *_document, "Target");
+        ASSERT_TRUE(read);
+        const auto refusesWith = [](const char* message) {
+            return testing::Throws<Base::RuntimeError>(
+                testing::Property(&Base::Exception::what, testing::StrEq(message)));
+        };
+        const char* documentInUse = "Document objects are in use by an external link";
+        ASSERT_THAT([&] { _document->removeObject("Target"); },
+                    refusesWith("Object is in use by an external link"));
+        ASSERT_THAT([&] { _document->clearDocument(); }, refusesWith(documentInUse));
+        ASSERT_THAT([&] { _document->restore(path.c_str()); }, refusesWith(documentInUse));
+        ASSERT_EQ(_document->getObject("Target"), _target);
+        EXPECT_STREQ(_target->Label.getValue(), "Unsaved");
+    }
+
+    ASSERT_NO_THROW(_document->removeObject("Target"));
+    EXPECT_EQ(_document->getObject("Target"), nullptr);
+    ASSERT_NO_THROW(_document->restore(path.c_str()));
+    const auto* restored = _document->getObject("Target");
+    ASSERT_NE(restored, nullptr);
+    EXPECT_STREQ(restored->Label.getValue(), "Before");
+    ASSERT_NO_THROW(_document->clearDocument());
+    EXPECT_TRUE(_document->getObjects().empty());
+}
+
 TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReopeningOwner)
 {
     tests::TempDirectory files {"fc_xlink_resolution"};
@@ -1314,6 +1401,95 @@ TEST_F(DocumentCollaborationServiceTest, filenameXLinkResolvesAfterPasteAndReope
     ASSERT_NE(restoredLink, nullptr);
     EXPECT_EQ(restoredLink->getValue(), _target);
     EXPECT_EQ(linkedTargets(*restoredLink), std::vector<DocumentObject*> {_target});
+}
+
+TEST_F(DocumentCollaborationServiceTest, lifetimeGateMetadataTracksDocumentLabel)
+{
+    const auto gate = Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        _document->collaborationService());
+    ASSERT_TRUE(gate);
+    const auto metadata = gate->fileNameState;
+    ASSERT_TRUE(metadata);
+    EXPECT_EQ(metadata->documentName, _documentName);
+    EXPECT_EQ(metadata->labelSnapshot(), "Service test");
+
+    _document->Label.setValue("Renamed service document");
+    EXPECT_EQ(metadata->documentName, _documentName);
+    EXPECT_EQ(metadata->labelSnapshot(), "Renamed service document");
+}
+
+TEST_F(DocumentCollaborationServiceTest, lifecyclePinRequiresTheExpectedDocument)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    auto& application = GetApplication();
+    const auto otherName = application.getUniqueDocumentName("DifferentPinDocument");
+    auto* other = application.newDocument(otherName.c_str());
+    ASSERT_NE(other, nullptr);
+    const Base::ScopeGuard closeOther([&] { application.closeDocument(otherName.c_str()); });
+
+    auto& service = _document->collaborationService();
+    ASSERT_FALSE(service.closeAdmissionActive());
+    {
+        const auto wrong = Access::pinDocumentAccess(service, other);
+        EXPECT_FALSE(wrong);
+        EXPECT_EQ(wrong.document(), nullptr);
+        EXPECT_FALSE(service.closeAdmissionActive());
+    }
+    EXPECT_THROW(static_cast<void>(Access::acquireXLinkPin(service, other)), Base::RuntimeError);
+    EXPECT_FALSE(service.closeAdmissionActive());
+    {
+        const auto missing = Access::pinDocumentAccess(service, nullptr);
+        EXPECT_FALSE(missing);
+        EXPECT_EQ(missing.document(), nullptr);
+        EXPECT_FALSE(service.closeAdmissionActive());
+    }
+    {
+        const auto correct = Access::pinDocumentAccess(service, _document);
+        EXPECT_TRUE(correct);
+        EXPECT_EQ(correct.document(), _document);
+        EXPECT_TRUE(service.closeAdmissionActive());
+    }
+    EXPECT_FALSE(service.closeAdmissionActive());
+}
+
+TEST_F(DocumentCollaborationServiceTest, filenameXLinkCanRetryAfterPinAllocationFails)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    tests::TempDirectory files {"fc_xlink_pin_failure"};
+    const auto sourcePath = Base::FileInfo::pathToString(files.path() / "Source.FCStd");
+    const auto ownerPath = Base::FileInfo::pathToString(files.path() / "Owner.FCStd");
+    ASSERT_TRUE(_document->saveAs(sourcePath.c_str()));
+
+    auto& application = GetApplication();
+    const auto ownerName = application.getUniqueDocumentName("XLinkRetryOwner");
+    auto* ownerDocument = application.newDocument(ownerName.c_str(), "XLink retry");
+    ASSERT_NE(ownerDocument, nullptr);
+    const Base::ScopeGuard closeOwner([&] { application.closeDocument(ownerName.c_str()); });
+    auto* holder = ownerDocument->addObject<FeatureTest>("Holder");
+    auto* localTarget = ownerDocument->addObject<FeatureTest>("LocalTarget");
+    ASSERT_NE(holder, nullptr);
+    ASSERT_NE(localTarget, nullptr);
+    ASSERT_TRUE(ownerDocument->saveAs(ownerPath.c_str()));
+
+    auto* link = dynamic_cast<PropertyXLink*>(
+        holder->addDynamicProperty("App::PropertyXLink", "Reference"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(localTarget);
+    ASSERT_EQ(link->getValue(), localTarget);
+
+    {
+        const Base::ScopeGuard clearFault([&] { Access::failNextLifecycleOwnerInsert(false); });
+        Access::failNextLifecycleOwnerInsert(true);
+        EXPECT_THROW(link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"}),
+                     std::bad_alloc);
+    }
+    EXPECT_EQ(link->getValue(), localTarget);
+    EXPECT_FALSE(_document->collaborationService().closeAdmissionActive());
+
+    ASSERT_NO_THROW(link->setValue(std::string(sourcePath), std::string("Target"), {"Face1"}));
+    EXPECT_EQ(link->getValue(), _target);
+    EXPECT_EQ(link->getDocument(), _document);
+    EXPECT_STREQ(link->getSubName(), "Face1");
 }
 
 TEST_F(DocumentCollaborationServiceTest, lifecyclePinFailureDoesNotStrandGateOrClose)
@@ -6284,6 +6460,8 @@ TEST_F(DeferredExternalRecomputeTest, sortedDependenciesFollowAnExternalLinkBack
         EXPECT_EQ(Document::getDependencyList({consumer}, sorted), full);
         EXPECT_EQ(Document::getDependencyList({consumer}, sorted | Document::DepNoXLinked),
                   localOnly);
+        EXPECT_TRUE(std::ranges::is_permutation(Document::getDependencyList({consumer}, 0), full));
+        EXPECT_EQ(Document::getDependencyList({consumer}, Document::DepNoXLinked), localOnly);
     }
 }
 
@@ -6296,6 +6474,8 @@ TEST_F(DeferredExternalRecomputeTest, asyncRecomputeWithForeignInputAndLocalPrer
         _sourceObject->addDynamicProperty("App::PropertyXLink", "LocalDependency"));
     ASSERT_NE(inward, nullptr);
     inward->setValue(prerequisite);
+    // The local prerequisite also appears through the foreign expression path.
+    consumer->Source1.setValue(prerequisite);
     consumer->setExpression(
         ObjectIdentifier(consumer->Float),
         std::shared_ptr<Expression>(Expression::parse(
@@ -6307,6 +6487,20 @@ TEST_F(DeferredExternalRecomputeTest, asyncRecomputeWithForeignInputAndLocalPrer
         mode.set(fineGrained);
         prerequisite->touch();
         consumer->touch();
+        {
+            // Refuse the plan while its foreign input is recomputing, then let the caller retry.
+            _source->executionLane()->dispatchToOwner(
+                [&] { _source->setStatus(Document::Recomputing, true); });
+            const Base::ScopeGuard clearStatus([&] {
+                _source->executionLane()->dispatchToOwner(
+                    [&] { _source->setStatus(Document::Recomputing, false); });
+            });
+            std::unique_ptr<RecomputeHandle> unexpected;
+            EXPECT_THROW(unexpected = _driven->recomputeAsync({consumer}, true), Base::RuntimeError);
+            if (unexpected) {
+                static_cast<void>(unexpected->wait(tests::scaledTimeout(std::chrono::seconds(30))));
+            }
+        }
         auto handle = _driven->recomputeAsync({consumer}, true);
         const auto snapshot = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
         ASSERT_EQ(snapshot.state, DocumentRecomputeState::Completed) << snapshot.diagnostic;
@@ -6318,6 +6512,72 @@ TEST_F(DeferredExternalRecomputeTest, asyncRecomputeWithForeignInputAndLocalPrer
             EXPECT_EQ(planned->state, DocumentRecomputeFeatureState::Committed) << name;
         }
         EXPECT_DOUBLE_EQ(consumer->Float.getValue(), 6.0);
+    }
+}
+
+TEST_F(DeferredExternalRecomputeTest, asyncRecomputeRetriesAfterForeignDocumentWork)
+{
+    auto* prerequisite = _source->addObject<FeatureTest>("ForeignPrerequisite");
+    ASSERT_NE(prerequisite, nullptr);
+    _sourceObject->Source1.setValue(prerequisite);
+    static_cast<void>(_source->recompute());
+
+    ScopedRecomputeMode mode;
+    for (bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        mode.set(fineGrained);
+        for (auto status : {Document::Recomputing, Document::Restoring, Document::Importing}) {
+            SCOPED_TRACE(status);
+            _source->executionLane()->dispatchToOwner([&] { _source->setStatus(status, true); });
+            const Base::ScopeGuard clearStatus([&] {
+                _source->executionLane()->dispatchToOwner(
+                    [&] { _source->setStatus(status, false); });
+            });
+            EXPECT_THROW(static_cast<void>(_driven->recomputeAsync({_drivenObject}, true)),
+                         Base::RuntimeError);
+            EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+        }
+
+        const auto handle = _driven->recomputeAsync({_drivenObject}, true);
+        const auto result = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
+        ASSERT_EQ(result.state, DocumentRecomputeState::Completed) << result.diagnostic;
+        ASSERT_EQ(result.features.size(), 1U);
+        EXPECT_EQ(result.features.front().featureId, "DrivenObj");
+        EXPECT_EQ(result.features.front().state, DocumentRecomputeFeatureState::Committed);
+        EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+    }
+}
+
+TEST_F(DeferredExternalRecomputeTest, asyncRecomputeTraversesSharedForeignPrerequisite)
+{
+    auto* prerequisite = _source->addObject<FeatureTest>("ForeignPrerequisite");
+    auto* second = _source->addObject<FeatureTest>("SecondForeignInput");
+    ASSERT_TRUE(prerequisite && second);
+    _sourceObject->Source1.setValue(prerequisite);
+    second->Source1.setValue(prerequisite);
+    auto* firstLink = dynamic_cast<PropertyXLink*>(
+        _drivenObject->addDynamicProperty("App::PropertyXLink", "FirstForeignInput"));
+    auto* secondLink = dynamic_cast<PropertyXLink*>(
+        _drivenObject->addDynamicProperty("App::PropertyXLink", "SecondForeignInput"));
+    ASSERT_TRUE(firstLink && secondLink);
+    firstLink->setValue(_sourceObject);
+    secondLink->setValue(second);
+    static_cast<void>(_source->recompute());
+
+    ScopedRecomputeMode mode;
+    for (bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        mode.set(fineGrained);
+        _drivenObject->touch();
+        const auto handle = _driven->recomputeAsync({_drivenObject}, true);
+        const auto result = handle->wait(tests::scaledTimeout(std::chrono::seconds(30)));
+        ASSERT_EQ(result.state, DocumentRecomputeState::Completed) << result.diagnostic;
+        ASSERT_EQ(result.features.size(), 1U);
+        EXPECT_EQ(result.features.front().featureId, "DrivenObj");
+        EXPECT_EQ(result.features.front().state, DocumentRecomputeFeatureState::Committed);
+        EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+        EXPECT_EQ(firstLink->getValue(), _sourceObject);
+        EXPECT_EQ(secondLink->getValue(), second);
     }
 }
 
@@ -8548,4 +8808,37 @@ TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitReleasesGILForForeignLea
     EXPECT_TRUE(waiting);
     EXPECT_TRUE(acquiredBeforeRelease);
     EXPECT_FALSE(_source->getMutationReadiness().poisoned);
+}
+
+TEST_F(DeferredExternalRecomputeTest, isolatedPlanFiltersSingleSubLinksByVisibilityAndDocument)
+{
+    auto* prerequisite = _driven->addObject<FeatureTest>("LocalPrerequisite");
+    auto* hiddenTarget = _driven->addObject<FeatureTest>("HiddenTarget");
+    auto* consumer = _driven->addObject<FeatureTest>("SubConsumer");
+    ASSERT_TRUE(prerequisite && hiddenTarget && consumer);
+    auto* local = dynamic_cast<PropertyXLinkSub*>(
+        consumer->addDynamicProperty("App::PropertyXLinkSub", "LocalSub"));
+    auto* external = dynamic_cast<PropertyXLinkSub*>(
+        consumer->addDynamicProperty("App::PropertyXLinkSub", "ExternalSub"));
+    auto* hidden = dynamic_cast<PropertyXLinkSubHidden*>(
+        consumer->addDynamicProperty("App::PropertyXLinkSubHidden", "HiddenSub"));
+    ASSERT_TRUE(local && external && hidden);
+    local->setValue(prerequisite, "Face1");
+    external->setValue(_sourceObject, "Face2");
+    hidden->setValue(hiddenTarget, "Face3");
+
+    ScopedRecomputeMode mode;
+    for (bool fineGrained : {false, true}) {
+        SCOPED_TRACE(fineGrained);
+        mode.set(fineGrained);
+        const auto plan = Internal::makeGenericIsolatedRecomputeRequest(
+            *_driven, {consumer, hiddenTarget, prerequisite}, "single sublink plan", "plan:");
+        const auto node = std::ranges::find(plan.features, "SubConsumer",
+                                            &DocumentRecomputeFeatureRequest::featureId);
+        ASSERT_NE(node, plan.features.end());
+        EXPECT_EQ(node->dependencies, (std::vector<std::string> {"LocalPrerequisite"}));
+        EXPECT_EQ(local->getValue(), prerequisite);
+        EXPECT_EQ(external->getValue(), _sourceObject);
+        EXPECT_EQ(hidden->getValue(), hiddenTarget);
+    }
 }

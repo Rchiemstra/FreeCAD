@@ -2237,6 +2237,8 @@ private:
 
     class RecomputeDependencyRead;
     [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
+    // Caller holds a lifetime pin for the source document.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> tryAcquireRecomputeSourceLock();
     [[nodiscard]] bool recomputeSourceReadBlocked() const;
     [[nodiscard]] bool recomputeDependencyGraphTouched() const;
     [[nodiscard]] bool mustExecuteWithAdmission(
@@ -2264,23 +2266,34 @@ private:
         std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
     };
 
-    class XLinkObjectClear
+    class XLinkObjectTransition
     {
     public:
-        explicit XLinkObjectClear(Document& document);
-        ~XLinkObjectClear();
+        explicit XLinkObjectTransition(Document& document);
+        explicit XLinkObjectTransition(Internal::RecomputeBacklinkTarget& target);
+        ~XLinkObjectTransition();
 
-        XLinkObjectClear(const XLinkObjectClear&) = delete;
-        XLinkObjectClear& operator=(const XLinkObjectClear&) = delete;
+        XLinkObjectTransition(const XLinkObjectTransition&) = delete;
+        XLinkObjectTransition& operator=(const XLinkObjectTransition&) = delete;
 
     private:
-        Document& document;
+        XLinkObjectTransition(const std::size_t& readerCount,
+                              bool& transitionInProgress,
+                              const char* message);
+
+        bool& active;
     };
 
+    // Caller holds recomputeBacklinkMutex().
+    void requireReadableXLinkObjectsLocked() const;
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
     [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
     readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment);
     void withdrawClosingExpressionRegistrations();
+    [[nodiscard]] std::unique_ptr<XLinkObjectRead> readAttachedXLinkObject(
+        const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected);
+    [[nodiscard]] std::unique_ptr<XLinkObjectRead> admitXLinkObjectLocked(
+        const std::shared_ptr<void>& pin, std::shared_ptr<Internal::RecomputeBacklinkTarget> target);
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document
@@ -2290,9 +2303,9 @@ private:
     std::list<Transaction*> mRedoTransactions;
     std::map<int, Transaction*> mRedoMap;
 
-    void storeFileNameProperty(const PropertyString& property,
-                               std::string& value,
-                               std::string& replacement);
+    void storeDocumentStringProperty(const PropertyString& property,
+                                     std::string& value,
+                                     std::string& replacement);
 
     struct DocumentP* d;
 

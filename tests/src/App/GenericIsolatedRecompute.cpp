@@ -589,6 +589,43 @@ TEST_F(GenericIsolatedRecomputeTest,
     }
 }
 
+TEST_F(GenericIsolatedRecomputeTest, dependencyQuerySkipsAnEmptyRoot)
+{
+    auto* source = _document->addObject<App::FeatureTest>("Source");
+    auto* dependent = _document->addObject<App::FeatureTest>("Dependent");
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(dependent, nullptr);
+    dependent->Source1.setValue(source);
+
+    EXPECT_EQ(App::Document::getDependencyList({nullptr, dependent}, App::Document::DepSort),
+              (std::vector<App::DocumentObject*> {source, dependent}));
+}
+
+TEST_F(GenericIsolatedRecomputeTest, planOmitsLocalSelfEdge)
+{
+    auto* feature = _document->addObject<App::FeatureTest>("Self");
+    ASSERT_NE(feature, nullptr);
+
+    feature->Source1.setValue(feature);
+
+    const auto request = App::Internal::makeGenericIsolatedRecomputeRequest(
+        *_document, {feature}, "test plan", "test:");
+
+    feature->Source1.setValue(nullptr);
+    ASSERT_EQ(request.features.size(), 1U);
+    EXPECT_TRUE(node(request, "Self").dependencies.empty());
+}
+
+TEST_F(GenericIsolatedRecomputeTest, planRejectsDuplicateFeatures)
+{
+    auto* feature = _document->addObject<App::FeatureTest>("Feature");
+    ASSERT_NE(feature, nullptr);
+
+    EXPECT_THROW(static_cast<void>(App::Internal::makeGenericIsolatedRecomputeRequest(
+                     *_document, {feature, feature}, "duplicate input test", "duplicate:")),
+                 std::invalid_argument);
+}
+
 TEST_F(GenericIsolatedRecomputeTest,
        expressionDependenciesAreIncludedInBothPlanModes)
 {
