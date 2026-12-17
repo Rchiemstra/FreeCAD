@@ -3084,6 +3084,9 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
     if (id != 0 && !mUndoMap.contains(id)) {
         return false;
     }
+    if (collaborationLifecycleMutationBlocked()) {
+        return false;
+    }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
         [](Document& dependent) -> std::recursive_mutex& {
@@ -3176,6 +3179,9 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
     ensureCollaborationTransactionControlAllowed();
     enforceAtomicPresentationMutationTarget(*this);
     if (id != 0 && !mRedoMap.contains(id)) {
+        return false;
+    }
+    if (collaborationLifecycleMutationBlocked()) {
         return false;
     }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(

@@ -262,6 +262,12 @@ public:
 class DocumentStructuralCompatibilityTestAccess
 {
 public:
+    static auto stableRead(Document& document)
+    {
+        document.beginCollaborationStableReadCapture();
+        return Base::ScopeGuard([&document] { document.finishCollaborationStableReadCapture(); });
+    }
+
     static auto readXLinkObject(Document& document, const char* name)
     {
         return document.readXLinkObject(name);
@@ -1254,6 +1260,42 @@ TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithou
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(retainedDuringNotification);
     EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentCollaborationServiceTest, stableReadLeavesDirectUndoAndRedoAvailable)
+{
+    using Access = Internal::DocumentStructuralCompatibilityTestAccess;
+    _document->executionLane()->dispatchToOwner([this] {
+        _document->setMaxUndoStackSize(10);
+        _document->clearUndos();
+        auto* target = static_cast<FeatureTest*>(_target);
+        const auto initial = target->Integer.getValue();
+        ASSERT_NE(_document->openTransaction("stable read history"), 0);
+        target->Integer.setValue(initial + 1);
+        _document->commitTransaction();
+
+        const int undoId = _document->getTransactionID(true);
+        ASSERT_NE(undoId, 0);
+        {
+            const auto stableRead = Access::stableRead(*_document);
+            EXPECT_FALSE(_document->undo(undoId));
+            EXPECT_EQ(_document->getTransactionID(true), undoId);
+            EXPECT_EQ(target->Integer.getValue(), initial + 1);
+        }
+        ASSERT_TRUE(_document->undo(undoId));
+        EXPECT_EQ(target->Integer.getValue(), initial);
+
+        const int redoId = _document->getTransactionID(false);
+        ASSERT_NE(redoId, 0);
+        {
+            const auto stableRead = Access::stableRead(*_document);
+            EXPECT_FALSE(_document->redo(redoId));
+            EXPECT_EQ(_document->getTransactionID(false), redoId);
+            EXPECT_EQ(target->Integer.getValue(), initial);
+        }
+        ASSERT_TRUE(_document->redo(redoId));
+        EXPECT_EQ(target->Integer.getValue(), initial + 1);
+    });
 }
 
 TEST_F(DocumentCollaborationServiceTest, xlinkReaderRefusesRemovalClearAndRestoreUntilReleased)
