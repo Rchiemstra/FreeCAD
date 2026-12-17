@@ -23,6 +23,8 @@
  ****************************************************************************/
 
 
+#include <deque>
+
 #include <Base/Interpreter.h>
 
 #include "AutoTransaction.h"
@@ -183,22 +185,19 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         return false;
     }
     currentlyClosingID = id;
+    const auto finishClosing = Base::ScopeGuard([&] { currentlyClosingID = 0; });
 
     std::vector<Document*> docsToPoke;
+    std::deque<Internal::HistoryReplayAdmission> replayAdmissions;
     for (auto& docNameAndDoc : DocMap) {
         if (docNameAndDoc.second->getBookedTransactionID() != id) {
             continue;
         }
-        const auto* document = docNameAndDoc.second;
+        auto* document = docNameAndDoc.second;
         if (document->isTransactionLocked() || document->transacting()
-            || (abort && document->collaborationLifecycleMutationBlocked())) {
+            || (abort && (document->collaborationLifecycleMutationBlocked()
+                          || !replayAdmissions.emplace_back(*document)))) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
-            currentlyClosingID = 0;
-            return false;
-        }
-        if(docNameAndDoc.second->transacting()) {
-            FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
-            currentlyClosingID = 0;
             return false;
         }
         docsToPoke.push_back(docNameAndDoc.second);
@@ -211,7 +210,6 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         FC_WARN("cannot commit transaction " << id
                                                << " across multiple documents without a typed "
                                                   "atomic adapter");
-        currentlyClosingID = 0;
         return false;
     }
 
@@ -231,8 +229,8 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
         }
     }
+    // Let signalCloseTransaction observers see the transaction as closed.
     currentlyClosingID = 0;
-
     return true;
 }
 bool Application::commitTransaction(int tid)

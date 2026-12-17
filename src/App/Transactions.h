@@ -27,7 +27,9 @@
 #pragma once
 
 #include <functional>
+#include <future>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <Base/Factory.h>
 #include <Base/Persistence.h>
@@ -57,6 +59,22 @@ class PreparedLabelReferenceUpdates;
 struct CollaborationServiceLifetimeGate;
 struct RecomputeBacklinkTarget;
 
+// Replay acquires this before changing any transaction stack. The same
+// thread can enter recursively for a range or a coordinated group.
+class HistoryReplayAdmission final
+{
+public:
+    explicit HistoryReplayAdmission(Document& document);
+    ~HistoryReplayAdmission();
+    HistoryReplayAdmission(const HistoryReplayAdmission&) = delete;
+    HistoryReplayAdmission& operator=(const HistoryReplayAdmission&) = delete;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return bool(gate); }
+
+private:
+    std::shared_ptr<CollaborationServiceLifetimeGate> gate;
+};
+
 // A detached object remains under its native owner's control for the entire
 // synchronous callback. The outermost read can accept a pending retirement.
 class AppExport DetachedHistoryObjectRead final
@@ -66,6 +84,13 @@ public:
                       const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
                       const Document* expectedDocument,
                       const std::function<void(const DocumentObject&)>& visitor);
+    // Own the pending admission until the owner runs the callback or the lane
+    // drops the work. The caller must pass a visitor with owned input values.
+    [[nodiscard]] static std::optional<std::future<bool>> post(
+        std::weak_ptr<RecomputeBacklinkTarget> target,
+        std::shared_ptr<CollaborationServiceLifetimeGate> gate,
+        const Document* expectedDocument,
+        std::function<void(const DocumentObject&)> visitor);
     [[nodiscard]] static bool reads(const DocumentObject* object) noexcept;
 
 private:

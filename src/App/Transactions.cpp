@@ -34,6 +34,7 @@
 #include "Transactions.h"
 #include "Document.h"
 #include "DocumentCollaborationService.h"
+#include "DocumentExecutionLane.h"
 #include "DocumentObject.h"
 #include "Property.h"
 #include "PropertyExpressionEngine.h"
@@ -103,6 +104,99 @@ void Transaction::retireDetachedObject(const TransactionalObject* object)
 namespace
 {
 thread_local const DocumentObject* detachedHistoryReadObject = nullptr;
+
+class PendingHistoryRewrite final
+{
+public:
+    explicit PendingHistoryRewrite(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& lifetime)
+    {
+        std::lock_guard lock(lifetime->mutex);
+        if (!lifetime->sealed && lifetime->historyReplayDepth == 0) {
+            gate = lifetime;
+            ++gate->pendingHistoryRewrites;
+        }
+    }
+
+    ~PendingHistoryRewrite()
+    {
+        if (gate) {
+            std::lock_guard lock(gate->mutex);
+            --gate->pendingHistoryRewrites;
+        }
+    }
+
+    PendingHistoryRewrite(const PendingHistoryRewrite&) = delete;
+    PendingHistoryRewrite& operator=(const PendingHistoryRewrite&) = delete;
+    PendingHistoryRewrite(PendingHistoryRewrite&&) noexcept = default;
+    explicit operator bool() const noexcept { return bool(gate); }
+
+private:
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+};
+}
+
+Internal::HistoryReplayAdmission::HistoryReplayAdmission(Document& document)
+{
+    const auto lifetime = document.collaborationService().lifetimeGate();
+    if (!lifetime) {
+        return;
+    }
+    std::lock_guard lock(lifetime->mutex);
+    const auto thread = std::this_thread::get_id();
+    if (lifetime->sealed || lifetime->pendingHistoryRewrites != 0
+        || (lifetime->historyReplayDepth != 0 && lifetime->historyReplayThread != thread)) {
+        return;
+    }
+    gate = lifetime;
+    gate->historyReplayThread = thread;
+    ++gate->historyReplayDepth;
+}
+
+Internal::HistoryReplayAdmission::~HistoryReplayAdmission()
+{
+    if (gate) {
+        std::lock_guard lock(gate->mutex);
+        if (--gate->historyReplayDepth == 0) {
+            gate->historyReplayThread = {};
+        }
+    }
+}
+
+std::optional<std::future<bool>> Internal::DetachedHistoryObjectRead::post(
+    std::weak_ptr<RecomputeBacklinkTarget> target,
+    std::shared_ptr<CollaborationServiceLifetimeGate> gate,
+    const Document* expectedDocument,
+    std::function<void(const DocumentObject&)> visitor)
+{
+    const DocumentCollaborationService::LifecyclePin pin(gate, std::optional{expectedDocument});
+    auto* document = pin.document();
+    auto* lane = document ? document->executionLane() : nullptr;
+    if (!lane || target.expired()) {
+        return std::nullopt;
+    }
+    std::unique_lock commit(document->collaborationCommitMutex(), std::try_to_lock);
+    if (!commit.owns_lock()) {
+        return std::nullopt;
+    }
+    PendingHistoryRewrite pending(gate);
+    if (!pending) {
+        return std::nullopt;
+    }
+    commit.unlock();
+    try {
+        return lane->postToOwner([target = std::move(target), gate = std::move(gate),
+                                  expectedDocument, visitor = std::move(visitor),
+                                  pending = std::move(pending)] {
+            // Lane completion destroys the reservation before setting the result.
+            static_cast<void>(pending);
+            const auto owner = target.lock();
+            return owner && visit(owner, gate, expectedDocument, visitor);
+        });
+    }
+    catch (const DocumentWouldBlock&) {
+        return std::nullopt;
+    }
 }
 
 bool Internal::DetachedHistoryObjectRead::reads(const DocumentObject* object) noexcept

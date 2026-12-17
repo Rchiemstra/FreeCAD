@@ -47,6 +47,7 @@ namespace Internal
 class DetachedHistoryObjectRead;
 class DocumentCollaborationServiceTestAccess;
 class GenericIsolatedRecomputeAccess;
+class HistoryReplayAdmission;
 class PreparedLabelReferenceUpdates;
 
 // Readable independently of the model, including while its lifetime gate is sealed.
@@ -83,6 +84,9 @@ struct CollaborationServiceLifetimeGate
     std::condition_variable changed;
     std::size_t activeAccesses {0};
     std::unordered_map<std::thread::id, std::size_t> accessOwners;
+    std::size_t pendingHistoryRewrites {0};
+    std::thread::id historyReplayThread;
+    std::size_t historyReplayDepth {0};
     bool sealed {false};
     // Only dereference after acquiring an unsealed lifecycle admission.
     Document* document {nullptr};
@@ -282,6 +286,7 @@ private:
     friend class Internal::DocumentCollaborationServiceTestAccess;
     friend class Internal::DetachedHistoryObjectRead;
     friend class Internal::GenericIsolatedRecomputeAccess;
+    friend class Internal::HistoryReplayAdmission;
     friend std::weak_ptr<Internal::CollaborationServiceLifetimeGate>
     propertyLinkLifetimeGate(const DocumentCollaborationService&);
     friend std::shared_ptr<void> propertyLinkPinLifetimeGate(

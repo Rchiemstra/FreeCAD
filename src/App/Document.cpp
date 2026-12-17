@@ -3087,6 +3087,10 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
     if (collaborationLifecycleMutationBlocked()) {
         return false;
     }
+    const Internal::HistoryReplayAdmission replay(*this);
+    if (!replay) {
+        return false;
+    }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
         [](Document& dependent) -> std::recursive_mutex& {
@@ -3182,6 +3186,10 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
         return false;
     }
     if (collaborationLifecycleMutationBlocked()) {
+        return false;
+    }
+    const Internal::HistoryReplayAdmission replay(*this);
+    if (!replay) {
         return false;
     }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
@@ -3934,6 +3942,10 @@ void Document::_abortTransaction()
 {
     ensureCollaborationTransactionControlAllowed();
     if (collaborationLifecycleMutationBlocked()) {
+        return;
+    }
+    const Internal::HistoryReplayAdmission replay(*this);
+    if (!replay) {
         return;
     }
     if (isPerformingTransaction() || d->committing) {
@@ -11259,6 +11271,7 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         participants.clear();
         return replayOne(source, transactionId);
     }
+    std::deque<HistoryReplayAdmission> replayAdmissions;
     for (auto& entry : participants) {
         auto& document = *entry.document;
         if (document.collaborationIdentity().state != DocumentLifecycleState::Live
@@ -11271,6 +11284,9 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
             || document.recomputeCoordinator().hasPendingWork()
             || document.testStatus(Document::Restoring)) {
             throw Base::RuntimeError("grouped history participant has active work; retry after it ends");
+        }
+        if (!replayAdmissions.emplace_back(document)) {
+            return false;
         }
     }
     for (const auto& entry : participants) {
