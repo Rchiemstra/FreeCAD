@@ -66,6 +66,7 @@ public:
                       const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
                       const Document* expectedDocument,
                       const std::function<void(const DocumentObject&)>& visitor);
+    [[nodiscard]] static bool reads(const DocumentObject* object) noexcept;
 
 private:
     friend class App::Transaction;

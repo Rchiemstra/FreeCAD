@@ -100,6 +100,16 @@ void Transaction::retireDetachedObject(const TransactionalObject* object)
     delete object;
 }
 
+namespace
+{
+thread_local const DocumentObject* detachedHistoryReadObject = nullptr;
+}
+
+bool Internal::DetachedHistoryObjectRead::reads(const DocumentObject* object) noexcept
+{
+    return object && object == detachedHistoryReadObject;
+}
+
 bool Internal::DetachedHistoryObjectRead::visit(
     const std::shared_ptr<RecomputeBacklinkTarget>& target,
     const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
@@ -135,6 +145,8 @@ bool Internal::DetachedHistoryObjectRead::visit(
             read.outermostObject = object;
         }
     }
+    const auto* previous = std::exchange(detachedHistoryReadObject, object);
+    const Base::ScopeGuard restoreObject([&] { detachedHistoryReadObject = previous; });
     visitor(*object);
     return true;
 }

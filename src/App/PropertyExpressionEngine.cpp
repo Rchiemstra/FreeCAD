@@ -331,21 +331,31 @@ void PropertyExpressionContainer::visitExpressionContainers(const Callback& call
     auto& registry = expressionContainers();
     const std::weak_ptr<Internal::CollaborationServiceLifetimeGate> emptyGate;
     for (const auto& entry : registry.snapshot()) {
-        // Keep an attached embedded property alive through its owner. A
-        // detached owner's document can still be pinned for a history rewrite.
+        // Keep an attached embedded property alive through its owner.
         const auto& ownerGate = entry.attachedOwner ? entry.attachedOwner->attachment.lifetimeGate
                                                    : emptyGate;
         const auto gate = ownerGate.lock();
         const auto objectRead = gate ? Document::readObjectAttachment(entry.attachedOwner->attachment)
                                      : nullptr;
+        const auto rewrite = [&] {
+            const auto target = registry.readRewriteTarget(entry);
+            if (target.container) {
+                callback(*target.container);
+            }
+        };
+        if (!objectRead && gate) {
+            const auto& attachment = entry.attachedOwner->attachment;
+            const auto token = attachment.target.lock();
+            if (token && Internal::DetachedHistoryObjectRead::visit(
+                    token, gate, attachment.ownerDocument, [&](const DocumentObject&) { rewrite(); })) {
+                continue;
+            }
+        }
         const auto documentPin = gate && !objectRead ? propertyLinkPinLifetimeGate(gate) : nullptr;
         if (!objectRead && !documentPin && !sameWeakOwner(ownerGate, emptyGate)) {
             continue;
         }
-        const auto target = registry.readRewriteTarget(entry);
-        if (target.container) {
-            callback(*target.container);
-        }
+        rewrite();
     }
 }
 

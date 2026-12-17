@@ -37,6 +37,7 @@
 #include <App/ExpressionParser.h>
 #include <App/ExpressionVisitors.h>
 #include <App/Property.h>
+#include <App/Transactions.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Reader.h>
@@ -1763,9 +1764,9 @@ class RenameSheetHistoryVisitor final : public App::ExpressionVisitor
 {
 public:
     RenameSheetHistoryVisitor(const std::map<ObjectIdentifier, ObjectIdentifier>& paths,
-                              const PropertySheet& liveCells)
+                              ObjectIdentifier ownerContext)
         : paths(paths)
-        , context(liveCells)
+        , context(std::move(ownerContext))
     {}
 
     void visit(Expression& expression) override
@@ -1783,16 +1784,27 @@ void PropertySheet::renameObjectIdentifiers(
     const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths
 )
 {
-    if (!getContainer() && visitTransactionCopyOwner([&](const App::DocumentObject& object) {
-            const auto* sheet = freecad_cast<const Sheet*>(&object);
-            if (!sheet) {
-                throw Base::RuntimeError("Spreadsheet history owner is not a Sheet");
-            }
-            RenameSheetHistoryVisitor visitor(paths, sheet->cells);
-            for (const auto& [address, cell] : data) {
-                cell->visit(visitor);
-            }
-        })) {
+    using App::Internal::DetachedHistoryObjectRead;
+    const auto rewriteHistory = [&](const App::DocumentObject& object) {
+        const auto* sheet = freecad_cast<const Sheet*>(&object);
+        if (!sheet) {
+            throw Base::RuntimeError("Spreadsheet history owner is not a Sheet");
+        }
+        // A detached Sheet has no registered object name. Resolving a relative
+        // reference needs its owner context, not a path to the live Cells property.
+        auto context = DetachedHistoryObjectRead::reads(sheet)
+            ? ObjectIdentifier(sheet)
+            : ObjectIdentifier(sheet->cells);
+        RenameSheetHistoryVisitor visitor(paths, std::move(context));
+        for (const auto& [address, cell] : data) {
+            cell->visit(visitor);
+        }
+    };
+    if (DetachedHistoryObjectRead::reads(owner)) {
+        rewriteHistory(*owner);
+        return;
+    }
+    if (!getContainer() && visitTransactionCopyOwner(rewriteHistory)) {
         // Paste rebuilds the destination cells' dependencies and dirty state.
         return;
     }
