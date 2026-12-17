@@ -67,24 +67,9 @@ Transaction::~Transaction()
 {
     // Expression copies may retain owners from other records in this transaction.
     withdrawExpressionSnapshots();
-    for (const auto& It : _Objects.get<0>()) {
-        if (It.second->status == TransactionObject::New) {
-            // If an object has been removed from the document the transaction
-            // status is 'New'. The 'pcNameInDocument' member serves as criterion
-            // to check whether the object is part of the document or not.
-            // Note, it's possible that the transaction status is 'New' while the
-            // object is (again) part of the document. This usually happens when
-            // a previous removal is undone.
-            // Thus, if the object has been removed, i.e. the status is 'New' and
-            // is still not part of the document the object must be destroyed not
-            // to cause a memory leak. This usually is the case when the removal
-            // of an object is not undone or when an addition is undone.
-
-            if (!It.first->isAttachedToDocument()) {
-                retireDetachedObject(It.first, /*deferDuringCreation=*/true);
-            }
-        }
-        delete It.second;
+    for (const auto& entry : _Objects.get<0>()) {
+        entry.second->_detachedObject.reset();
+        delete entry.second;
     }
 }
 
@@ -264,13 +249,18 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                             continue;
                         }
                         nested->withdrawExpressionSnapshots();
+                        static_cast<void>(nested->_detachedObject.release());
                         retireDetachedObject(object, /*deferDuringCreation=*/false);
+                    }
+                    else {
+                        static_cast<void>(nested->_detachedObject.release());
                     }
                 }
                 else {
                     assert(target->status == TransactionObject::Chn);
                     target->status = TransactionObject::New;
                     target->_NameInDocument = std::move(nested->_NameInDocument);
+                    target->_detachedObject = std::move(nested->_detachedObject);
                 }
                 break;
 
@@ -283,6 +273,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                 // cannot happen.
                 assert(target->status == TransactionObject::New);
                 if (target->status == TransactionObject::New) {
+                    static_cast<void>(target->_detachedObject.release());
                     parentIndex.erase(parentPos);
                     delete target;
                 }
@@ -403,7 +394,15 @@ void Transaction::applyImpl(Document& Doc, bool forward, bool propagateErrors)
             info.second->applyDel(Doc, const_cast<TransactionalObject*>(info.first));
         }
         for (auto& info : index) {
-            info.second->applyNew(Doc, const_cast<TransactionalObject*>(info.first));
+            auto& record = *info.second;
+            const Base::ScopeGuard releaseRestoredObject([&] {
+                // A creation observer can remove the object again. Its
+                // removal record keeps custody when it finishes detached.
+                if (record._detachedObject && record._detachedObject->isAttachedToDocument()) {
+                    static_cast<void>(record._detachedObject.release());
+                }
+            });
+            record.applyNew(Doc, const_cast<TransactionalObject*>(info.first));
         }
         for (auto& info : index) {
             if (propagateErrors) {
@@ -485,6 +484,7 @@ void Transaction::insertRemovalRecord(TransactionalObject& object, const Transac
     const auto position = anchor != index.end() && anchor->second->status == TransactionObject::New
         ? _Objects.project<0>(anchor) : order.end();
     if (order.insert(position, std::move(node)).inserted) {
+        record->_detachedObject.reset(&object);
         record.release();
     }
 }
@@ -541,6 +541,9 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
             // move item at the end to make sure the order of removal is kept
             auto& seq = _Objects.get<0>();
             seq.relocate(seq.end(), _Objects.project<0>(pos));
+            if (!pos->second->_detachedObject) {
+                pos->second->_detachedObject.reset(Obj);
+            }
         }
     }
     else {
@@ -567,7 +570,8 @@ void Transaction::addObjectDel(const TransactionalObject* Obj)
 
     // is it created in this transaction ?
     if (pos != index.end() && pos->second->status == TransactionObject::New) {
-        // remove completely from transaction
+        // Reattachment returns custody of the object to the document.
+        static_cast<void>(pos->second->_detachedObject.release());
         delete pos->second;
         index.erase(pos);
     }
@@ -624,6 +628,14 @@ TransactionObject::TransactionObject() = default;
 TransactionObject::~TransactionObject()
 {
     withdrawExpressionSnapshots();
+    _detachedObject.reset();
+}
+
+void TransactionObject::RetireDetachedObject::operator()(const TransactionalObject* object) const
+{
+    if (!object->isAttachedToDocument()) {
+        Transaction::retireDetachedObject(object, /*deferDuringCreation=*/true);
+    }
 }
 
 void TransactionObject::withdrawExpressionSnapshots()

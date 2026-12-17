@@ -246,6 +246,7 @@ public:
 
 private:
     friend class Document;
+    friend class TransactionObject;
     friend class Internal::PreparedLabelReferenceUpdates;
 
     void withdrawExpressionSnapshots();
@@ -350,6 +351,15 @@ public:
     void Restore(Base::XMLReader& reader) override;
 
     friend class Transaction;
+
+private:
+    struct RetireDetachedObject
+    {
+        void operator()(const TransactionalObject* object) const;
+    };
+
+    // The removal record owns the object until retirement or reattachment.
+    std::unique_ptr<const TransactionalObject, RetireDetachedObject> _detachedObject;
 
 protected:
     /// The status of the transaction object.
