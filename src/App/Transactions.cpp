@@ -73,17 +73,15 @@ Transaction::~Transaction()
     }
 }
 
-void Transaction::retireDetachedObject(const TransactionalObject* object, bool deferDuringCreation)
+void Transaction::retireDetachedObject(const TransactionalObject* object)
 {
     if (object->isDerivedFrom<DocumentObject>()) {
         auto* documentObject = const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object));
         PropertyExpressionContainer::withdrawEmbeddedOwner(documentObject->_recomputeBacklinkTarget);
-        if (deferDuringCreation) {
-            auto* document = documentObject->getDocument();
-            // The outermost creation notification still owns its reference.
-            if (document && document->retainRetiredObjectDuringCreationNotification(documentObject)) {
-                return;
-            }
+        auto* document = documentObject->getDocument();
+        // The outermost creation notification still owns its reference.
+        if (document && document->retainRetiredObjectDuringCreationNotification(documentObject)) {
+            return;
         }
         // #0003323: link destructors must skip backlinks through already retired peers.
         documentObject->setStatus(ObjectStatus::Destroy, true);
@@ -239,7 +237,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                     // it again: remove the parent's undo action. During
                     // deferred replay the nested removal record must keep
                     // owning the detached object until GUI cleanup finishes.
-                    // Ordinary merges still destroy it here.
+                    // Retire it here once any active creation notification has returned.
                     parentIndex.erase(parentPos);
                     delete target;
                     if (nested->_detachedObject && !nested->_detachedObject->isAttachedToDocument()) {
@@ -248,8 +246,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                             continue;
                         }
                         nested->withdrawExpressionSnapshots();
-                        retireDetachedObject(
-                            nested->releaseDetachedObject(), /*deferDuringCreation=*/false);
+                        retireDetachedObject(nested->releaseDetachedObject());
                     }
                     else {
                         static_cast<void>(nested->releaseDetachedObject());
@@ -657,7 +654,7 @@ void TransactionObject::RetireDetachedObject::operator()(const TransactionalObje
 {
     object->_detachedTransactionOwner = nullptr;
     if (!object->isAttachedToDocument()) {
-        Transaction::retireDetachedObject(object, /*deferDuringCreation=*/true);
+        Transaction::retireDetachedObject(object);
     }
 }
 

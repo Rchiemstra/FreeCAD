@@ -252,7 +252,7 @@ private:
     void withdrawExpressionSnapshots();
     void applyImpl(Document& doc, bool forward, bool propagateErrors);
     void insertRemovalRecord(TransactionalObject& object, const TransactionalObject* before);
-    static void retireDetachedObject(const TransactionalObject* object, bool deferDuringCreation);
+    static void retireDetachedObject(const TransactionalObject* object);
 
     void changeProperty(TransactionalObject* Obj,
                         std::function<void(TransactionObject* to)> changeFunc);
