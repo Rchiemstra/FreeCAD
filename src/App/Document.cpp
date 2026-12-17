@@ -3022,6 +3022,19 @@ namespace
 {
 thread_local std::vector<Document*> replayParticipants;
 thread_local bool historyReplayActive = false;
+
+bool historyReplayBlocked(const Document& document, const DocumentP& state, bool groupedReplay)
+{
+    const auto depth = state.collaborationLifecycleMutationBlockDepth.load(std::memory_order_acquire);
+    if (depth == 0) {
+        return false;
+    }
+    // Grouped replay owns one notification barrier on every admitted document.
+    return depth != 1 || !groupedReplay || !state.collaborationCommitNotificationBarrier
+        || !state.collaborationTransactionControlGranted
+        || std::ranges::find(replayParticipants, &document) == replayParticipants.end();
+}
+
 // Hold admission through the complete replay, including dependency rebuilding
 // in signalUndoDocument. Refuse before replay can remove backlinks, invoke
 // callbacks, create an inverse transaction, or consume a history entry.
@@ -3074,7 +3087,7 @@ bool Document::undo(const int id)
     return collaborationService().undoCompatibilityTransaction(id);
 }
 
-bool Document::undoCompatibilityTransactionImpl(const int id)
+bool Document::undoCompatibilityTransactionImpl(const int id, bool groupedReplay)
 {
     // Replay must not throw across Qt.
     ensureCollaborationTransactionControlAllowed();
@@ -3084,7 +3097,7 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
     if (id != 0 && !mUndoMap.contains(id)) {
         return false;
     }
-    if (collaborationLifecycleMutationBlocked()) {
+    if (historyReplayBlocked(*this, *d, groupedReplay)) {
         return false;
     }
     const Internal::HistoryReplayAdmission replay(*this);
@@ -3178,14 +3191,14 @@ bool Document::redo(const int id)
     return collaborationService().redoCompatibilityTransaction(id);
 }
 
-bool Document::redoCompatibilityTransactionImpl(const int id)
+bool Document::redoCompatibilityTransactionImpl(const int id, bool groupedReplay)
 {
     ensureCollaborationTransactionControlAllowed();
     enforceAtomicPresentationMutationTarget(*this);
     if (id != 0 && !mRedoMap.contains(id)) {
         return false;
     }
-    if (collaborationLifecycleMutationBlocked()) {
+    if (historyReplayBlocked(*this, *d, groupedReplay)) {
         return false;
     }
     const Internal::HistoryReplayAdmission replay(*this);
@@ -11197,9 +11210,9 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
     enforceAtomicPresentationMutationTarget(source);
     const bool wasReplaying = std::exchange(historyReplayActive, true);
     const auto replayGuard = Base::ScopeGuard([&] { historyReplayActive = wasReplaying; });
-    const auto replayOne = [undo](Document& document, int id) {
-        return undo ? document.undoCompatibilityTransactionImpl(id)
-                    : document.redoCompatibilityTransactionImpl(id);
+    const auto replayOne = [undo](Document& document, int id, bool groupedReplay = false) {
+        return undo ? document.undoCompatibilityTransactionImpl(id, groupedReplay)
+                    : document.redoCompatibilityTransactionImpl(id, groupedReplay);
     };
     const int id = transactionId ? transactionId : source.getTransactionID(undo);
     if (!id) { return false; }
@@ -11364,7 +11377,7 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         for (auto& entry : participants) {
             Base::FlagToggler<bool> grant(entry.document->d->collaborationTransactionControlGranted, false);
             for (int i = 0; i < entry.steps; ++i) {
-                if (!replayOne(*entry.document, 0)) {
+                if (!replayOne(*entry.document, 0, true)) {
                     throw Base::RuntimeError("grouped history replay refused");
                 }
                 ++entry.completed;
@@ -11380,8 +11393,8 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
             try {
                 Base::FlagToggler<bool> grant(it->document->d->collaborationTransactionControlGranted, false);
                 while (it->completed > 0) {
-                    const bool ok = undo ? it->document->redoCompatibilityTransactionImpl(0)
-                                         : it->document->undoCompatibilityTransactionImpl(0);
+                    const bool ok = undo ? it->document->redoCompatibilityTransactionImpl(0, true)
+                                         : it->document->undoCompatibilityTransactionImpl(0, true);
                     if (!ok) { restored = false; break; }
                     --it->completed;
                 }

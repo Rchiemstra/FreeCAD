@@ -2167,8 +2167,8 @@ private:
     [[nodiscard]] int setActiveCompatibilityTransactionImpl(TransactionName name, int tid);
     void commitCompatibilityTransactionImpl();
     void abortCompatibilityTransactionImpl() const;
-    [[nodiscard]] bool undoCompatibilityTransactionImpl(int id);
-    [[nodiscard]] bool redoCompatibilityTransactionImpl(int id);
+    [[nodiscard]] bool undoCompatibilityTransactionImpl(int id, bool groupedReplay = false);
+    [[nodiscard]] bool redoCompatibilityTransactionImpl(int id, bool groupedReplay = false);
     void clearCompatibilityTransactionHistoryImpl();
     void retireOldestUndoIfOverLimit();
     [[nodiscard]] bool commitApplicationTransactionThroughCoordinator();
