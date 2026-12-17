@@ -642,6 +642,18 @@ class ShellHookTests(unittest.TestCase):
         self.assertIn("Running GUI tests for module: TestPartGui", res.stdout)
         self.assertIn("log-gate: PASS", res.stdout)
 
+    def test_e2e_hook_fails_when_qt_svg_plugin_is_missing(self):
+        warning = "Qt SVG image format not supported; missing Qt SVG plugin?"
+        out = (
+            f"{warning}\n"
+            "Running GUI tests for module: TestPartGui\n"
+            "Ran 1 test in 0.1s\n\nOK\n"
+        )
+        res = self.run_e2e_hook(out, runner_rc=0)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn(f"FAIL: [{checker.UNATTRIBUTED_MODULE}] new error signature", res.stderr)
+        self.assertIn(warning, res.stderr)
+
     def test_e2e_hook_fails_on_baselined_coin_error_even_when_runner_exits_zero(self):
         out = (
             "Running GUI tests for module: TestPartGui\n"
