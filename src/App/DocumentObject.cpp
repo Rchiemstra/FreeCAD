@@ -870,8 +870,8 @@ void walkAttachedBacklinksLocked(
         auto token = std::move(pending.top());
         pending.pop();
         for (std::size_t index = 0; index < token->inList.size(); ++index) {
-            auto target = token->recomputeBacklinks[index].lock();
-            if (target && target->attached && visit(token->inList[index], target)) {
+            auto target = Internal::lockAttachedRecomputeTargetLocked(token->recomputeBacklinks[index]);
+            if (target && visit(token->inList[index], target)) {
                 pending.push(std::move(target));
             }
         }
@@ -2009,8 +2009,7 @@ void DocumentObject::visitAttachedParents(
             }
             name = *binding.nameInDocument + ".";
             for (const auto& backlink : binding.recomputeBacklinks) {
-                const auto token = backlink.lock();
-                if (token && token->attached) {
+                if (const auto token = Internal::lockAttachedRecomputeTargetLocked(backlink)) {
                     parents.emplace_back(token->object, Internal::RecomputeObjectAttachment {
                         token, token->lifetimeGate, token->ownerDocument, token->attachmentId});
                 }
@@ -2756,8 +2755,7 @@ void DocumentObject::visitPropertyUses(
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         for (const auto& backlink : owner->_recomputeBacklinkTarget->recomputeBacklinks) {
-            const auto token = backlink.lock();
-            if (token && token->attached) {
+            if (const auto token = Internal::lockAttachedRecomputeTargetLocked(backlink)) {
                 sources.emplace_back(token->object, Internal::RecomputeObjectAttachment {
                     token, token->lifetimeGate, token->ownerDocument, token->attachmentId});
             }
