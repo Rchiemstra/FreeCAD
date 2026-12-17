@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import sys
@@ -21,6 +22,35 @@ import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[2]
+GUI_READY = b"FREECAD_LAUNCHER_SMOKE_READY"
+
+
+def _wait_for_readiness(process, output, timeout: float) -> str:
+    deadline = time.monotonic() + timeout
+    built = None
+    gui_ready = mcp_ready = False
+    pending = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while not (built and gui_ready and mcp_ready):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                raise TimeoutError("build/start timed out waiting for the GUI and MCP")
+            chunk = os.read(process.stdout.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("launcher output closed before the GUI and MCP were ready")
+            output.write(chunk)
+            output.flush()
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                line = line.rstrip(b"\r")
+                if line.startswith(b"Built executable: "):
+                    built = os.fsdecode(line.removeprefix(b"Built executable: "))
+                elif line == GUI_READY:
+                    gui_ready = True
+                elif line.startswith(b"MCP RPC server is ready on localhost:"):
+                    mcp_ready = True
+    return built
 
 
 def main() -> int:
@@ -51,6 +81,7 @@ def main() -> int:
         marker = profile / "runtime.json"
         quit_request = profile / "quit"
         macro = profile / "LauncherSmoke.FCMacro"
+        ready_line = b"\n" + GUI_READY + b"\n"
         macro.write_text(
             "import json, os\n"
             "from pathlib import Path\n"
@@ -69,6 +100,7 @@ def main() -> int:
             "smoke_timer = QtCore.QTimer(Gui.getMainWindow())\n"
             "smoke_timer.timeout.connect(smoke_maybe_quit)\n"
             "smoke_timer.start(200)\n"
+            f"QtCore.QTimer.singleShot(0, lambda: os.write(1, {ready_line!r}))\n"
             "QtCore.QTimer.singleShot(120000, Gui.getMainWindow().close)\n",
             encoding="utf-8",
         )
@@ -97,22 +129,11 @@ def main() -> int:
         command.append(str(macro))
         process = None
         try:
-            with args.log.open("w", encoding="utf-8") as output:
-                process = subprocess.Popen(command, cwd=REPO, env=environment, stdout=output,
+            with args.log.open("wb") as output:
+                process = subprocess.Popen(command, cwd=REPO, env=environment, stdout=subprocess.PIPE,
                                            stderr=subprocess.STDOUT, start_new_session=True)
-                deadline = time.monotonic() + args.timeout
-                while "MCP RPC server is ready" not in args.log.read_text(encoding="utf-8", errors="replace"):
-                    if process.poll() is not None:
-                        raise RuntimeError(f"launcher exited before readiness: {process.returncode}")
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("build/start timed out")
-                    time.sleep(0.5)
+                built = _wait_for_readiness(process, output, args.timeout)
                 runtime = json.loads(marker.read_text(encoding="utf-8"))
-                lines = args.log.read_text(encoding="utf-8", errors="replace").splitlines()
-                built = next(
-                    line.removeprefix("Built executable: ") for line in lines
-                    if line.startswith("Built executable: ")
-                )
                 if Path(runtime["executable"]).resolve() != Path(built).resolve():
                     raise RuntimeError("GUI executable does not match the reported build result")
                 expected_plugins = launcher._qt_plugin_env(REPO / ".pixi/envs/default").get("QT_PLUGIN_PATH")
@@ -125,7 +146,9 @@ def main() -> int:
                 if not client.call("ping") or launcher._mcp_rpc_process_id(client) != runtime["pid"]:
                     raise RuntimeError("MCP did not respond from the GUI process started by this test")
                 quit_request.touch()
-                if process.wait(timeout=45) != 0:
+                tail, _ = process.communicate(timeout=45)
+                output.write(tail)
+                if process.returncode != 0:
                     raise RuntimeError(f"FreeCAD did not shut down cleanly: {process.returncode}")
             report = {"config": args.config, "status": "passed", "runtime": runtime, "log": str(args.log)}
             args.log.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
