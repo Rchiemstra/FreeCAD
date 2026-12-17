@@ -219,6 +219,7 @@ struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
 struct AttachedExpressionRead;
+class DetachedHistoryObjectRead;
 class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
@@ -2232,6 +2233,7 @@ private:
     friend class DocInfo;
     friend class PropertyXLink;
     friend struct Internal::AttachedExpressionRead;
+    friend class Internal::DetachedHistoryObjectRead;
     friend class PropertyExpressionEngine;
     friend class PropertyExpressionContainer;
 

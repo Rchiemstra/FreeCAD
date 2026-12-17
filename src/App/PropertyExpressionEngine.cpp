@@ -34,6 +34,7 @@
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
+#include <App/Transactions.h>
 #include <Base/Reader.h>
 #include <Base/Tools.h>
 #include <Base/Writer.h>
@@ -519,7 +520,8 @@ bool PropertyExpressionContainer::visitTransactionCopyOwner(
     }
     auto read = attachment ? Document::readObjectAttachment(*attachment) : nullptr;
     if (!read) {
-        return false;
+        return Internal::DetachedHistoryObjectRead::visit(
+            target, documentGate, originalOwner->document, visitor);
     }
     auto* owner = read->object();
     std::unique_lock lock(owner->getDocument()->collaborationCommitMutex(), std::try_to_lock);

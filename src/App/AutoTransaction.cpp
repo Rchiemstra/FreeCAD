@@ -189,7 +189,9 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         if (docNameAndDoc.second->getBookedTransactionID() != id) {
             continue;
         }
-        if(docNameAndDoc.second->isTransactionLocked() || docNameAndDoc.second->transacting()) {
+        const auto* document = docNameAndDoc.second;
+        if (document->isTransactionLocked() || document->transacting()
+            || (abort && document->collaborationLifecycleMutationBlocked())) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
             currentlyClosingID = 0;
             return false;

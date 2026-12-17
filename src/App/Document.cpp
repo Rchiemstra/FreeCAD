@@ -3933,6 +3933,9 @@ void Document::abortCompatibilityTransactionImpl() const
 void Document::_abortTransaction()
 {
     ensureCollaborationTransactionControlAllowed();
+    if (collaborationLifecycleMutationBlocked()) {
+        return;
+    }
     if (isPerformingTransaction() || d->committing) {
         if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
             FC_WARN("Cannot abort transaction while transacting");
@@ -9807,9 +9810,11 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         // A replay record can keep a restored object through an observer's
         // second removal. In rollback there is no inverse creation record to
         // cancel, so consult the exact retirement claim as well.
-        const bool replayRetainsCreation = creationPending
-            && ((creationRecordedByTransaction && d->undoing)
-                || (isPerformingTransaction() && pcObject->_detachedTransactionOwner));
+        const bool replayRetainsCreation = creationPending && [&] {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            return (creationRecordedByTransaction && d->undoing)
+                || (isPerformingTransaction() && pcObject->_detachedTransactionOwner);
+        }();
 
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {

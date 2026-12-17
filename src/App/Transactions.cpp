@@ -33,9 +33,11 @@
 
 #include "Transactions.h"
 #include "Document.h"
+#include "DocumentCollaborationService.h"
 #include "DocumentObject.h"
 #include "Property.h"
 #include "PropertyExpressionEngine.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 
 FC_LOG_LEVEL_INIT("App", true, true)
@@ -78,6 +80,15 @@ void Transaction::retireDetachedObject(const TransactionalObject* object)
     if (object->isDerivedFrom<DocumentObject>()) {
         auto* documentObject = const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object));
         PropertyExpressionContainer::withdrawEmbeddedOwner(documentObject->_recomputeBacklinkTarget);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            // The read stays on the native owner thread. Hand it the final
+            // retirement so a reentrant history clear can release this record.
+            if (auto* read = object->_detachedHistoryRead) {
+                read->retireOnExit = true;
+                return;
+            }
+        }
         auto* document = documentObject->getDocument();
         // The outermost creation notification still owns its reference.
         if (document && document->retainRetiredObjectDuringCreationNotification(documentObject)) {
@@ -87,6 +98,60 @@ void Transaction::retireDetachedObject(const TransactionalObject* object)
         documentObject->setStatus(ObjectStatus::Destroy, true);
     }
     delete object;
+}
+
+bool Internal::DetachedHistoryObjectRead::visit(
+    const std::shared_ptr<RecomputeBacklinkTarget>& target,
+    const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+    const Document* expectedDocument,
+    const std::function<void(const DocumentObject&)>& visitor)
+{
+    const DocumentCollaborationService::LifecyclePin pin(gate, std::optional{expectedDocument});
+    auto* document = pin.document();
+    if (!document || !document->isCollaborationOwnerThread()) {
+        return false;
+    }
+    std::unique_lock commit(document->collaborationCommitMutex(), std::try_to_lock);
+    if (!commit.owns_lock() || document->isPerformingTransaction()
+        || document->testStatus(Document::Restoring)) {
+        return false;
+    }
+
+    DetachedHistoryObjectRead read;
+    document->beginCollaborationStableReadCapture();
+    const Base::ScopeGuard finishRead([&] { document->finishCollaborationStableReadCapture(); });
+    const DocumentObject* object;
+    {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        if (!target->detachedHistoryOwned || target->attached || target->xlinkRetiring) {
+            return false;
+        }
+        object = target->object;
+        if (object->getDocument() != document) {
+            return false;
+        }
+        if (!object->_detachedHistoryRead) {
+            object->_detachedHistoryRead = &read;
+            read.outermostObject = object;
+        }
+    }
+    visitor(*object);
+    return true;
+}
+
+Internal::DetachedHistoryObjectRead::~DetachedHistoryObjectRead()
+{
+    if (!outermostObject) {
+        return;
+    }
+    {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        assert(outermostObject->_detachedHistoryRead == this);
+        outermostObject->_detachedHistoryRead = nullptr;
+    }
+    if (retireOnExit) {
+        Transaction::retireDetachedObject(outermostObject);
+    }
 }
 
 static std::atomic<int> _TransactionID;
@@ -385,6 +450,15 @@ void Transaction::applyChecked(Document& Doc, bool forward)
 
 void Transaction::applyImpl(Document& Doc, bool forward, bool propagateErrors)
 {
+    if (Doc.collaborationLifecycleMutationBlocked()) {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        for (const auto& entry : _Objects.get<0>()) {
+            const auto* detached = entry.second->_detachedObject.get();
+            if (detached && detached->_detachedHistoryRead) {
+                throw Base::RuntimeError("Cannot replay while a detached history object is being read");
+            }
+        }
+    }
     std::string errMsg;
     try {
         auto& index = _Objects.get<0>();
@@ -627,32 +701,47 @@ TransactionObject::~TransactionObject()
     _detachedObject.reset();
 }
 
+void TransactionObject::publishDetachedOwnerLocked(const TransactionalObject& object,
+                                                        TransactionObject* owner)
+{
+    object._detachedTransactionOwner = owner;
+    if (const auto* feature = freecad_cast<const DocumentObject*>(&object)) {
+        feature->_recomputeBacklinkTarget->detachedHistoryOwned = owner != nullptr;
+    }
+}
+
 void TransactionObject::claimDetachedObject(const TransactionalObject& object)
 {
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
     if (auto* previous = object._detachedTransactionOwner) {
         if (previous == this) {
             return;
         }
-        static_cast<void>(previous->releaseDetachedObject());
+        assert(previous->_detachedObject.get() == &object);
+        static_cast<void>(previous->_detachedObject.release());
     }
     assert(!_detachedObject);
     _detachedObject.reset(&object);
-    object._detachedTransactionOwner = this;
+    publishDetachedOwnerLocked(object, this);
 }
 
 const TransactionalObject* TransactionObject::releaseDetachedObject() noexcept
 {
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto* object = _detachedObject.release();
     if (object) {
         assert(object->_detachedTransactionOwner == this);
-        object->_detachedTransactionOwner = nullptr;
+        publishDetachedOwnerLocked(*object, nullptr);
     }
     return object;
 }
 
 void TransactionObject::RetireDetachedObject::operator()(const TransactionalObject* object) const
 {
-    object->_detachedTransactionOwner = nullptr;
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        publishDetachedOwnerLocked(*object, nullptr);
+    }
     if (!object->isAttachedToDocument()) {
         Transaction::retireDetachedObject(object);
     }

@@ -31,7 +31,12 @@ namespace App
 {
 
 class Document;
+class Transaction;
 class TransactionObject;
+namespace Internal
+{
+class DetachedHistoryObjectRead;
+}
 
 /**
  * @brief Base class of transactional objects.
@@ -71,11 +76,14 @@ protected:
 
 private:
     friend class Document;
+    friend class Transaction;
     friend class TransactionObject;
+    friend class Internal::DetachedHistoryObjectRead;
 
-    // Native transaction operations transfer this claim before recording a
-    // new removal of an object that is still in replay.
+    // Both fields are protected by the recompute backlink mutex. A native
+    // removal transfers the claim before publishing its new history record.
     mutable TransactionObject* _detachedTransactionOwner = nullptr;
+    mutable Internal::DetachedHistoryObjectRead* _detachedHistoryRead = nullptr;
 };
 
 }  // namespace App

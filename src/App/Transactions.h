@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <Base/Factory.h>
@@ -45,6 +46,7 @@ namespace App
 {
 
 class Document;
+class DocumentObject;
 class Property;
 class Transaction;
 class TransactionObject;
@@ -52,6 +54,29 @@ class TransactionalObject;
 namespace Internal
 {
 class PreparedLabelReferenceUpdates;
+struct CollaborationServiceLifetimeGate;
+struct RecomputeBacklinkTarget;
+
+// A detached object remains under its native owner's control for the entire
+// synchronous callback. The outermost read can accept a pending retirement.
+class AppExport DetachedHistoryObjectRead final
+{
+public:
+    static bool visit(const std::shared_ptr<RecomputeBacklinkTarget>& target,
+                      const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+                      const Document* expectedDocument,
+                      const std::function<void(const DocumentObject&)>& visitor);
+
+private:
+    friend class App::Transaction;
+    DetachedHistoryObjectRead() = default;
+    ~DetachedHistoryObjectRead();
+    DetachedHistoryObjectRead(const DetachedHistoryObjectRead&) = delete;
+    DetachedHistoryObjectRead& operator=(const DetachedHistoryObjectRead&) = delete;
+
+    const TransactionalObject* outermostObject = nullptr;
+    bool retireOnExit = false;
+};
 }
 
 /**
@@ -247,6 +272,7 @@ public:
 private:
     friend class Document;
     friend class TransactionObject;
+    friend class Internal::DetachedHistoryObjectRead;
     friend class Internal::PreparedLabelReferenceUpdates;
 
     void withdrawExpressionSnapshots();
@@ -353,6 +379,8 @@ public:
     friend class Transaction;
 
 private:
+    // The backlink mutex also guards the attachment token seen by readers.
+    static void publishDetachedOwnerLocked(const TransactionalObject& object, TransactionObject* owner);
     void claimDetachedObject(const TransactionalObject& object);
     const TransactionalObject* releaseDetachedObject() noexcept;
 

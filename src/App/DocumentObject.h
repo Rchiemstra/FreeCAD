@@ -1109,6 +1109,7 @@ public:
     friend class DocInfo;
     friend class PropertyXLink;
     friend class Transaction;
+    friend class TransactionObject;
     friend class ObjectExecution;
     friend class Internal::DocumentStructuralCompatibilityTestAccess;
 
