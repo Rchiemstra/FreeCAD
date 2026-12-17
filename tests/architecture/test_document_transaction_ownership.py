@@ -336,7 +336,7 @@ def test_application_close_routes_document_bridges_to_dcc_terminals() -> None:
     )
     _assert_body_calls(
         close_body,
-        "doc->abortApplicationTransactionThroughCoordinator()",
+        "doc->abortApplicationTransactionThroughCoordinator(*admission++)",
         "Application::closeActiveTransaction",
     )
 
