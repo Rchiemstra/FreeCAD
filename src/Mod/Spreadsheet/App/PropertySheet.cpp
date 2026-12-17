@@ -23,6 +23,7 @@
  ***************************************************************************/
 
 #include <algorithm>
+#include <typeinfo>
 
 #include <boost/range/adaptor/map.hpp>
 #include <boost/range/algorithm/copy.hpp>
@@ -36,6 +37,7 @@
 #include <App/ExpressionParser.h>
 #include <App/ExpressionVisitors.h>
 #include <App/Property.h>
+#include <App/Transactions.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Reader.h>
@@ -283,11 +285,21 @@ Cell* PropertySheet::createCell(CellAddress address)
 }
 
 PropertySheet::PropertySheet(Sheet* _owner)
-    : owner(_owner)
-{}
+    : PropertyExpressionContainer(RegistryPublication::Deferred)
+    , owner(_owner)
+{
+    publishExpressionContainer([](const App::PropertyExpressionContainer& source)
+                                  -> App::PropertyExpressionContainer* {
+        if (typeid(source) != typeid(PropertySheet)) {
+            return nullptr;
+        }
+        return new PropertySheet(static_cast<const PropertySheet&>(source));
+    });
+}
 
 PropertySheet::PropertySheet(const PropertySheet& other)
-    : dirty(other.dirty)
+    : PropertyExpressionContainer(RegistryPublication::Deferred)
+    , dirty(other.dirty)
     , mergedCells(other.mergedCells)
     , owner(other.owner)
     , propertyNameToCellMap(other.propertyNameToCellMap)
@@ -298,17 +310,24 @@ PropertySheet::PropertySheet(const PropertySheet& other)
     , revAliasProp(other.revAliasProp)
     , updateCount(other.updateCount)
 {
-    std::map<CellAddress, Cell*>::const_iterator i = other.data.begin();
-
-    /* Copy cells */
-    while (i != other.data.end()) {
-        data[i->first] = new Cell(this, *i->second);
-        ++i;
+    // If construction fails, the property destructor does not run. Keep
+    // each copied cell owned until the complete cell map has been built.
+    std::vector<std::unique_ptr<Cell>> copiedCells;
+    copiedCells.reserve(other.data.size());
+    for (const auto& [address, cell] : other.data) {
+        auto copy = std::make_unique<Cell>(this, *cell);
+        data.emplace(address, copy.get());
+        copiedCells.push_back(std::move(copy));
+    }
+    for (auto& cell : copiedCells) {
+        cell.release();
     }
 }
 
 PropertySheet::~PropertySheet()
 {
+    // Withdraw before this implementation starts dismantling its state.
+    withdrawExpressionContainer();
     // Unregister before the derived cell/expression state is destroyed.
     unregisterLabelReferences();
     unregisterElementReference();
@@ -317,7 +336,9 @@ PropertySheet::~PropertySheet()
 
 App::Property* PropertySheet::Copy() const
 {
-    return new PropertySheet(*this);
+    auto copy = std::unique_ptr<PropertySheet>(new PropertySheet(*this));
+    copy->publishExpressionCopy(*this);
+    return copy.release();
 }
 
 void PropertySheet::Paste(const Property& from)
@@ -1737,10 +1758,56 @@ void PropertySheet::onMoveDynamicProperty(const App::Property& prop, const App::
     renameObjectIdentifiers(paths);
 }
 
+namespace
+{
+class RenameSheetHistoryVisitor final : public App::ExpressionVisitor
+{
+public:
+    RenameSheetHistoryVisitor(const std::map<ObjectIdentifier, ObjectIdentifier>& paths,
+                              ObjectIdentifier ownerContext)
+        : paths(paths)
+        , context(std::move(ownerContext))
+    {}
+
+    void visit(Expression& expression) override
+    {
+        renameObjectIdentifier(expression, paths, context);
+    }
+
+private:
+    const std::map<ObjectIdentifier, ObjectIdentifier>& paths;
+    const ObjectIdentifier context;
+};
+}  // namespace
+
 void PropertySheet::renameObjectIdentifiers(
     const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths
 )
 {
+    using App::Internal::DetachedHistoryObjectRead;
+    const auto rewriteHistory = [&](const App::DocumentObject& object) {
+        const auto* sheet = freecad_cast<const Sheet*>(&object);
+        if (!sheet) {
+            throw Base::RuntimeError("Spreadsheet history owner is not a Sheet");
+        }
+        // A detached Sheet has no registered object name. Resolving a relative
+        // reference needs its owner context, not a path to the live Cells property.
+        auto context = DetachedHistoryObjectRead::reads(sheet)
+            ? ObjectIdentifier(sheet)
+            : ObjectIdentifier(sheet->cells);
+        RenameSheetHistoryVisitor visitor(paths, std::move(context));
+        for (const auto& [address, cell] : data) {
+            cell->visit(visitor);
+        }
+    };
+    if (DetachedHistoryObjectRead::reads(owner)) {
+        rewriteHistory(*owner);
+        return;
+    }
+    if (!getContainer() && visitTransactionCopyOwner(rewriteHistory)) {
+        // Paste rebuilds the destination cells' dependencies and dirty state.
+        return;
+    }
     RenameObjectIdentifierExpressionVisitor<PropertySheet> v {*this, paths, *this};
     for (auto& c : data) {
         c.second->visit(v);
@@ -1811,7 +1878,11 @@ void PropertySheet::recomputeDependencies(CellAddress key)
 
 void PropertySheet::hasSetValue()
 {
-    if (updateCount == 0 || !owner || !owner->isAttachedToDocument() || owner->isRestoring()
+    // A detached copy keeps the original owner for expression bookkeeping,
+    // but it is never that owner's canonical cells property. Check the
+    // container before consulting the borrowed owner.
+    if (updateCount == 0 || !owner || getContainer() != owner
+        || !owner->isAttachedToDocument() || owner->isRestoring()
         || this != &owner->cells || testFlag(LinkDetached)) {
         PropertyExpressionContainer::hasSetValue();
         return;

@@ -1909,6 +1909,32 @@ TEST_F(DocumentCollaborationBoundaryTest, creationObserverRemovalUnderUndoRetire
     EXPECT_EQ(document()->getActiveObject(), existing);
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, createAndRemoveInOneTransactionKeepsOnlySurvivingEdit)
+{
+    auto* existing = document()->addObject<App::FeatureTest>("ExistingFeature");
+    ASSERT_NE(existing, nullptr);
+    existing->Integer.setValue(7);
+    document()->clearUndos();
+    ASSERT_NE(document()->openTransaction("Edit with temporary feature"), 0);
+
+    auto* temporary = document()->addObject<App::FeatureTest>("TemporaryFeature");
+    ASSERT_NE(temporary, nullptr);
+    const auto temporaryId = temporary->getID();
+    document()->removeObject("TemporaryFeature");
+    EXPECT_EQ(document()->getObject("TemporaryFeature"), nullptr);
+    EXPECT_EQ(document()->getObjectByID(temporaryId), nullptr);
+    existing->Integer.setValue(8);
+    document()->commitTransaction();
+
+    ASSERT_TRUE(document()->undo());
+    EXPECT_EQ(existing->Integer.getValue(), 7);
+    EXPECT_EQ(document()->getObject("TemporaryFeature"), nullptr);
+    ASSERT_TRUE(document()->redo());
+    EXPECT_EQ(existing->Integer.getValue(), 8);
+    EXPECT_EQ(document()->getObject("TemporaryFeature"), nullptr);
+    EXPECT_EQ(document()->getObjectByID(temporaryId), nullptr);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, creationObserverOpenedTransactionRetainsRemovedObjectForUndo)
 {
     auto* existing = document()->addObject("App::FeatureTest", "ObserverActiveObject");
@@ -2208,6 +2234,43 @@ TEST_F(DocumentCollaborationBoundaryTest, ordinaryUndoObserverRemovalKeepsReplay
     document()->commitTransaction();
     ASSERT_TRUE(document()->undo()) << "ordinary undo must still work after replay retirement";
     EXPECT_EQ(document()->getObject("UndoReplayAftercare"), later);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, removingAnObjectAgainAfterUndoRetiresItOnce)
+{
+    const std::string objectName = "RestoredRemovalProbe";
+    int destructions = 0;
+    auto probe = std::make_unique<DestructionCountProbeFeature>();
+    probe->destructions = &destructions;
+    auto* raw = probe.get();
+    const Base::ScopeGuard stopTracking([&] {
+        if (destructions == 0) {
+            raw->destructions = nullptr;
+        }
+    });
+
+    document()->addObject(raw, objectName.c_str());
+    probe.release();
+    document()->clearUndos();
+
+    ASSERT_NE(document()->openTransaction("first removal"), 0);
+    document()->removeObject(objectName.c_str());
+    document()->commitTransaction();
+    ASSERT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    ASSERT_EQ(destructions, 0);
+
+    ASSERT_TRUE(document()->undo());
+    ASSERT_EQ(document()->getObject(objectName.c_str()), raw);
+    ASSERT_EQ(destructions, 0);
+
+    ASSERT_NE(document()->openTransaction("second removal"), 0);
+    document()->removeObject(objectName.c_str());
+    document()->commitTransaction();
+    ASSERT_EQ(document()->getObject(objectName.c_str()), nullptr);
+    ASSERT_EQ(destructions, 0);
+
+    document()->clearUndos();
+    EXPECT_EQ(destructions, 1);
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, cancelObjectNewOnlyDropsCreationRecords)

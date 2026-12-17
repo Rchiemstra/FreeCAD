@@ -51,6 +51,7 @@ struct RecomputeBacklinkTarget
     void removePropertyBacklinkLocked(const DepEdge& edge);
 
     bool attached {false};
+    bool detachedHistoryOwned {false};
     bool xlinkRetiring {false};
     std::size_t xlinkReaders {0};
     // Mirrors the source object's GroupExtension classification; updated

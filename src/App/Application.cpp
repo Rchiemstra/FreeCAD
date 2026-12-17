@@ -827,6 +827,10 @@ bool Application::closeDocument(const char* name)
         runIrrevocableCloseStep("post-drain hook", hook);
     }
 
+    runIrrevocableCloseStep("withdraw document expression registrations", [&] {
+        pos->second->withdrawClosingExpressionRegistrations();
+    });
+
     Base::ConsoleRefreshDisabler disabler;
 
     // Trigger observers before removing the document from the internal map.

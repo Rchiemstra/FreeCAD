@@ -218,6 +218,8 @@ struct CollaborationDeferredExternalRecompute;
 struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
+struct AttachedExpressionRead;
+class DetachedHistoryObjectRead;
 class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
@@ -2170,6 +2172,7 @@ private:
     [[nodiscard]] bool undoCompatibilityTransactionImpl(int id);
     [[nodiscard]] bool redoCompatibilityTransactionImpl(int id);
     void clearCompatibilityTransactionHistoryImpl();
+    void retireOldestUndoIfOverLimit();
     [[nodiscard]] bool commitApplicationTransactionThroughCoordinator();
     void abortApplicationTransactionThroughCoordinator();
     void lockTransactionInternal();
@@ -2231,6 +2234,10 @@ private:
 private:
     friend class DocInfo;
     friend class PropertyXLink;
+    friend struct Internal::AttachedExpressionRead;
+    friend class Internal::DetachedHistoryObjectRead;
+    friend class PropertyExpressionEngine;
+    friend class PropertyExpressionContainer;
 
     class RecomputeDependencyRead;
     [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
@@ -2296,6 +2303,7 @@ private:
     // Caller holds recomputeBacklinkMutex().
     void requireReadableXLinkObjectsLocked() const;
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
+    void withdrawClosingExpressionRegistrations();
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readAttachedXLinkObject(
         const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected);
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> admitXLinkObjectLocked(

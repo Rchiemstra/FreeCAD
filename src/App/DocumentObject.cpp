@@ -221,6 +221,7 @@ DocumentObject::~DocumentObject()
         Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->nameInDocument = nullptr;
+        _recomputeBacklinkTarget->detachedHistoryOwned = false;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
     }

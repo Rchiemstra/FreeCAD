@@ -125,6 +125,7 @@ Sheet::Sheet()
 
 Sheet::~Sheet()
 {
+    cells.withdrawExpressionContainer();
     try {
         clearAll();
     }

@@ -90,16 +90,18 @@ class RelabelDocumentExpressionVisitor: public ExpressionVisitor
 {
 public:
     explicit RelabelDocumentExpressionVisitor(const App::Document& doc)
-        : doc(doc)
+        : oldLabel(doc.getOldLabel())
+        , newLabel(doc.Label.getStrValue())
     {}
 
     void visit(Expression& node) override
     {
-        this->relabeledDocument(node, doc.getOldLabel(), doc.Label.getStrValue());
+        this->relabeledDocument(node, oldLabel, newLabel);
     }
 
 private:
-    const App::Document& doc;
+    const std::string oldLabel;
+    const std::string newLabel;
 };
 
 template<class P>

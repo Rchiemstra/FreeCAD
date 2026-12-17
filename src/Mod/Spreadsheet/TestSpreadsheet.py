@@ -1292,6 +1292,138 @@ class SpreadsheetCases(unittest.TestCase):
         # Close second document
         FreeCAD.closeDocument(doc2.Name)
 
+    def testRetainedHistoryFollowsDocumentAndPropertyRenames(self):
+        source = FreeCAD.newDocument()
+        self.addCleanup(FreeCAD.closeDocument, source.Name)
+        obj = source.addObject("App::FeaturePython", "Source")
+        obj.addProperty("App::PropertyFloat", "InputValue")
+        obj.addProperty("App::PropertyFloat", "FixedValue")
+        obj.InputValue = 7
+        obj.FixedValue = 4
+        sheet_name = "SpreadsheetWithRetainedHistory"
+        sheet = self.doc.addObject("Spreadsheet::Sheet", sheet_name)
+
+        with tempfile.TemporaryDirectory() as directory:
+            formulas_path = os.path.join(directory, "formulas.FCStd")
+            source.saveAs(os.path.join(directory, "source.FCStd"))
+            self.doc.saveAs(formulas_path)
+            source.Label = "Sheet History Before"
+            self.doc.UndoMode = 1
+            sheet.set("A1", "=<<Sheet History Before>>#Source.InputValue + 2")
+            sheet.set("B1", "=<<Sheet History Before>>#Source.FixedValue + 1")
+            sheet.set("C1", "=<<Sheet History Before>>#Source.FixedValue + 2")
+            sheet.setAlias("A1", "SavedResult")
+            sheet.setStyle("A1", "bold")
+            self.doc.recompute()
+            self.assertEqual((sheet.A1, sheet.B1), (9, 5))
+
+            self.doc.openTransaction("Replace formulas")
+            sheet.set("A1", "=40")
+            sheet.set("B1", "=50")
+            self.doc.recompute()
+            self.doc.commitTransaction()
+
+            self.doc.openTransaction("Remove sheet")
+            self.doc.removeObject(sheet.Name)
+            self.doc.commitTransaction()
+            self.assertIsNone(self.doc.getObject(sheet_name))
+            source.Label = "Sheet History Removed"
+            self.doc.undo()
+            self.assertEqual(self.doc.getObject(sheet_name), sheet)
+            self.doc.recompute()
+            self.assertIn("Sheet History Removed", sheet.getContents("C1"))
+            self.assertEqual(sheet.C1, 6)
+            self.doc.redo()
+            self.assertIsNone(self.doc.getObject(sheet_name))
+            self.doc.undo()
+            self.assertEqual(self.doc.getObject(sheet_name), sheet)
+
+            source.Label = "Sheet History Middle"
+            obj.renameProperty("InputValue", "RenamedInput")
+            source.Label = "Sheet History After"
+
+            for _ in range(2):
+                self.doc.undo()
+                self.doc.recompute()
+                self.assertIn("RenamedInput", sheet.getContents("A1"))
+                self.assertIn("Sheet History After", sheet.getContents("B1"))
+                self.assertEqual((sheet.A1, sheet.B1), (9, 5))
+                self.assertEqual(sheet.getAlias("A1"), "SavedResult")
+                self.assertIn("bold", sheet.getStyle("A1"))
+                self.doc.redo()
+                self.doc.recompute()
+                self.assertEqual((sheet.A1, sheet.B1), (40, 50))
+
+            self.doc.undo()
+            self.doc.clearUndos()
+            self.assertEqual((self.doc.UndoCount, self.doc.RedoCount), (0, 0))
+            source.Label = "Sheet History Cleared"
+            obj.renameProperty("RenamedInput", "FinalInput")
+            self.doc.recompute()
+            self.assertIn("FinalInput", sheet.getContents("A1"))
+            self.assertIn("Sheet History Cleared", sheet.getContents("B1"))
+            self.assertEqual((sheet.A1, sheet.B1), (9, 5))
+
+            source.save()
+            self.doc.save()
+            FreeCAD.closeDocument(self.doc.Name)
+            self.doc = FreeCAD.openDocument(formulas_path)
+            self.doc.recompute()
+            reopened = self.doc.getObject(sheet_name)
+            self.assertIsNotNone(reopened)
+            self.assertIn("FinalInput", reopened.getContents("A1"))
+            self.assertIn("Sheet History Cleared", reopened.getContents("B1"))
+            self.assertEqual((reopened.A1, reopened.B1), (9, 5))
+            self.assertEqual(reopened.getAlias("A1"), "SavedResult")
+            self.assertIn("bold", reopened.getStyle("A1"))
+            source.Label = "Sheet History Reopened"
+            self.doc.recompute()
+            self.assertIn("Sheet History Reopened", reopened.getContents("B1"))
+            self.assertEqual(reopened.B1, 5)
+
+    def testClearingSheetRemovalHistoryKeepsLiveFormulas(self):
+        source = self.doc.addObject("App::FeaturePython", "Source")
+        source.addProperty("App::PropertyFloat", "InputValue")
+        source.InputValue = 7
+        removed_names = ("FirstRemovedSheet", "SecondRemovedSheet", "RestoredSheet")
+        for name in removed_names:
+            sheet = self.doc.addObject("Spreadsheet::Sheet", name)
+            sheet.set("A1", "=Source.InputValue")
+        live = self.doc.addObject("Spreadsheet::Sheet", "LiveSheet")
+        live.set("A1", "=Source.InputValue + 1")
+        self.doc.recompute()
+        self.assertEqual(live.A1, 8)
+
+        self.doc.UndoMode = 1
+        for name in removed_names:
+            sheet = self.doc.getObject(name)
+            self.assertEqual(sheet.A1, 7)
+            self.doc.openTransaction("Edit and remove sheet")
+            sheet.set("A1", "=Source.InputValue + 2")
+            self.doc.removeObject(name)
+            self.doc.commitTransaction()
+            self.assertIsNone(self.doc.getObject(name))
+        self.assertGreaterEqual(self.doc.UndoCount, len(removed_names))
+        self.doc.undo()
+        restored = self.doc.getObject(removed_names[-1])
+        self.assertIsNotNone(restored)
+        self.assertGreater(self.doc.RedoCount, 0)
+        self.doc.clearUndos()
+        self.assertEqual((self.doc.UndoCount, self.doc.RedoCount), (0, 0))
+
+        other = FreeCAD.newDocument()
+        try:
+            other.addObject("Spreadsheet::Sheet", "ClosingSheet").set("A1", "=2")
+        finally:
+            FreeCAD.closeDocument(other.Name)
+
+        source.renameProperty("InputValue", "RenamedInput")
+        self.doc.recompute()
+        self.assertIn("RenamedInput", live.getContents("A1"))
+        self.assertIn("RenamedInput", restored.getContents("A1"))
+        self.assertEqual(live.A1, 8)
+        self.assertEqual(restored.A1, 7)
+
     def testMatrix(self):
         """Test Matrix/Vector/Placement/Rotation operations"""
 

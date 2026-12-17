@@ -386,6 +386,9 @@ public:
    */
   virtual void visitProperties(const std::function<void(Property*)>& visitor) const;
 
+  // Visit class-embedded properties only, excluding dynamic and extension properties.
+  void visitEmbeddedProperties(const std::function<void(Property*)>& visitor) const;
+
   /**
    * @brief Get a list of properties with their names.
    *

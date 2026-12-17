@@ -79,6 +79,30 @@ private:
 };
 
 
+TEST_F(DocumentTest, undoLimitRetainsNewestTransactionsInOrder)
+{
+    auto* document = doc();
+    auto* object = document->addObject<App::FeatureTest>("UndoLimitFeature");
+    ASSERT_NE(object, nullptr);
+    document->setMaxUndoStackSize(2);
+    for (int value = 1; value <= 3; ++value) {
+        document->openTransaction("Change integer");
+        object->Integer.setValue(value);
+        document->commitTransaction();
+    }
+
+    EXPECT_EQ(document->getAvailableUndos(), 2);
+    ASSERT_TRUE(document->undo());
+    EXPECT_EQ(object->Integer.getValue(), 2);
+    ASSERT_TRUE(document->undo());
+    EXPECT_EQ(object->Integer.getValue(), 1);
+    EXPECT_EQ(document->getAvailableUndos(), 0);
+    ASSERT_TRUE(document->redo());
+    EXPECT_EQ(object->Integer.getValue(), 2);
+    ASSERT_TRUE(document->redo());
+    EXPECT_EQ(object->Integer.getValue(), 3);
+}
+
 TEST_F(DocumentTest, fileNameSnapshotsFollowStoresAndTemporaryStatus)
 {
     auto* document = doc();

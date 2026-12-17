@@ -51,6 +51,7 @@
 #include "DocumentObject.h"
 #include "DocumentObjectPy.h"
 #include "DocumentObserver.h"
+#include "private/PreparedLabelReferenceUpdates.h"
 #include "private/RecomputeBacklinkTarget.h"
 #include "ObjectIdentifier.h"
 #include "ElementNamingUtils.h"
@@ -556,6 +557,7 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
     {
         PropertyLinkBase* prop;
         LabelReferenceRegistration registration;
+        std::shared_ptr<CallbackGate> callbackGate;
     };
     std::vector<Candidate> candidates;
     {
@@ -571,39 +573,63 @@ PropertyLinkBase::updateLabelReferences(App::DocumentObject* obj, const char* ne
             if (!registration.mayLinkExternally && registration.ownerDoc != sourceDoc) {
                 continue;
             }
-            candidates.push_back({prop, registration});
+            candidates.push_back({prop, registration, callbackGateLocked(prop)});
         }
     }
     std::string ref("$");
     ref += obj->Label.getValue();
     ref += '.';
     for (const auto& candidate : candidates) {
+        // A withdrawn or replaced candidate cannot require admission. Check
+        // only registry metadata here; the property is still opaque.
+        const auto isCurrentCandidate = [&]() {
+            auto live = _LabelMap.find(label);
+            if (live == _LabelMap.end()) {
+                return false;
+            }
+            auto entry = live->second.find(candidate.prop);
+            if (entry == live->second.end()) {
+                return false;
+            }
+            const auto& currentGate = entry->second.ownerGate;
+            const auto& capturedGate = candidate.registration.ownerGate;
+            return entry->second.ownerDoc == candidate.registration.ownerDoc
+                && !currentGate.owner_before(capturedGate)
+                && !capturedGate.owner_before(currentGate)
+                && findCallbackGateLocked(candidate.prop) == candidate.callbackGate
+                && (entry->second.mayLinkExternally || entry->second.ownerDoc == sourceDoc);
+        };
+        {
+            std::lock_guard lock(linkReferenceMutex);
+            if (!isCurrentCandidate()) {
+                continue;
+            }
+        }
         bool skip = false;
         auto ownerPin = pinLifetimeGate(candidate.registration.ownerGate, skip);
         if (skip) {
             continue;
+        }
+        // The captured gate pins the opaque owner identity before it is used.
+        // Prepared edits retain its document admission through publication.
+        if (candidate.registration.ownerDoc && ownerPin) {
+            Internal::PreparedLabelReferenceUpdates::admitOwner(
+                *const_cast<Document*>(sourceDoc), candidate.registration.ownerDoc);
         }
         std::unique_ptr<ActiveCallback> active;
         {
             // Re-check under the registry mutex, register the callback thread,
             // then release the mutex before the property callback.
             std::lock_guard lock(linkReferenceMutex);
-            auto live = _LabelMap.find(label);
-            if (live == _LabelMap.end()) {
-                continue;
-            }
-            auto entry = live->second.find(candidate.prop);
-            if (entry == live->second.end()) {
-                continue;
-            }
-            if (!entry->second.mayLinkExternally
-                && entry->second.ownerDoc != sourceDoc) {
+            // Revalidate after admission: an address can be withdrawn and
+            // reused between the metadata check and acquiring the owner lock.
+            if (!isCurrentCandidate()) {
                 continue;
             }
             if (!candidate.prop->getContainer()) {
                 continue;
             }
-            active = std::make_unique<ActiveCallback>(callbackGateLocked(candidate.prop));
+            active = std::make_unique<ActiveCallback>(candidate.callbackGate);
         }
         std::unique_ptr<Property> copy(
             candidate.prop->CopyOnLabelChange(obj, ref, newLabel)
@@ -3954,7 +3980,9 @@ public:
     std::string myPath;
     App::Document* pcDoc {nullptr};
     std::weak_ptr<Internal::CollaborationServiceLifetimeGate> documentGate;
-    std::set<PropertyXLink*> links;
+    // A link's property pointer is for link callbacks. Readers can use
+    // its owner's token without chasing the property or its container.
+    std::map<PropertyXLink*, std::weak_ptr<Internal::RecomputeBacklinkTarget>> links;
 
     static std::string getDocPath(const char* filename,
                                   App::Document* pDoc,
@@ -4021,7 +4049,9 @@ public:
                 throw Base::RuntimeError("Linked document changed during assignment");
             }
             if (!info->pcDoc || info->pcDoc != ownerDocument) {
-                info->links.insert(&link);
+                info->links.insert_or_assign(
+                    &link, owner ? owner->_recomputeBacklinkTarget
+                                 : std::weak_ptr<Internal::RecomputeBacklinkTarget>{});
             }
             link.filePath = std::move(relativePath);
         }
@@ -4094,6 +4124,9 @@ public:
     }
 
     using LifecyclePin = DocumentCollaborationService::LifecyclePin;
+
+    static void addRetiredExpressionDependents(
+        const Document& source, ExternalSourceDependentLifetimes& dependents);
 
     std::shared_ptr<LifecyclePin> pinAttachedDocument() const
     {
@@ -4297,10 +4330,15 @@ public:
         }
     }
 
-    std::set<PropertyXLink*> snapshotLinks() const
+    std::vector<PropertyXLink*> snapshotLinks() const
     {
-        std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        return links;
+        std::lock_guard lock(xlinkRegistryMutex);
+        std::vector<PropertyXLink*> result;
+        result.reserve(links.size());
+        for (const auto& registration : links) {
+            result.push_back(registration.first);
+        }
+        return result;
     }
 
     void remove(PropertyXLink* l)
@@ -4377,7 +4415,7 @@ public:
         if (path.isEmpty() || path != docPath) {
             FC_LOG("document '" << doc.getName() << "' path changed");
             auto me = shared_from_this();
-            std::set<PropertyXLink*> tmp;
+            decltype(links) tmp;
             bool inserted;
             {
                 std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
@@ -4398,7 +4436,8 @@ public:
                 slotDeleteDocument(doc);
                 return;
             }
-            for (auto link : tmp) {
+            for (const auto& registration : tmp) {
+                auto* link = registration.first;
                 auto owner = static_cast<DocumentObject*>(link->getContainer());
                 // adjust file path for each PropertyXLink
                 DocInfo::get(filename.c_str(), owner->getDocument(), link, link->objectName.c_str());
@@ -4474,8 +4513,8 @@ public:
     bool hasXLink(const App::Document* doc) const
     {
         std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        for (auto link : links) {
-            auto obj = dynamic_cast<DocumentObject*>(link->getContainer());
+        for (const auto& registration : links) {
+            auto obj = dynamic_cast<DocumentObject*>(registration.first->getContainer());
             if (obj && obj->getDocument() == doc) {
                 return true;
             }
@@ -5397,7 +5436,8 @@ PropertyXLink::getDocumentOutList(App::Document* doc)
     std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
     std::map<App::Document*, std::set<App::Document*>> ret;
     for (auto& v : _DocInfoMap) {
-        for (auto link : v.second->links) {
+        for (const auto& registration : v.second->links) {
+            auto* link = registration.first;
             if (!v.second->pcDoc || link->getScope() == LinkScope::Hidden
                 || link->testStatus(Property::PropTransient)
                 || link->testStatus(Property::Transient)
@@ -5427,7 +5467,8 @@ PropertyXLink::getDocumentInList(App::Document* doc)
             continue;
         }
         auto& docs = ret[v.second->pcDoc];
-        for (auto link : v.second->links) {
+        for (const auto& registration : v.second->links) {
+            auto* link = registration.first;
             if (link->getScope() == LinkScope::Hidden || link->testStatus(Property::PropTransient)
                 || link->testStatus(Property::Transient)
                 || link->testStatus(Property::PropNoPersist)) {
@@ -5442,51 +5483,72 @@ PropertyXLink::getDocumentInList(App::Document* doc)
     return ret;
 }
 
-std::set<Document*> App::externalSourceDependentDocuments(
+ExternalSourceDependentLifetimes App::externalSourceDependentLifetimes(
     const Document& source, bool includeRetiredExpressions)
 {
-    std::set<Document*> dependents;
+    ExternalSourceDependentLifetimes dependents;
     {
-        std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
-        for (auto& entry : _DocInfoMap) {
+        std::scoped_lock lock(xlinkRegistryMutex, Internal::recomputeBacklinkMutex());
+        for (const auto& entry : _DocInfoMap) {
             if (entry.second->pcDoc != &source) {
                 continue;
             }
-            for (auto* link : entry.second->links) {
-                auto* owner = dynamic_cast<DocumentObject*>(link->getContainer());
-                if (owner && owner->DocumentObject::isAttachedToDocument()
-                    && owner->getDocument() != &source) {
-                    dependents.insert(owner->getDocument());
+            for (const auto& registration : entry.second->links) {
+                const auto owner = registration.second.lock();
+                if (owner && owner->attached && owner->ownerDocument != &source) {
+                    dependents.try_emplace(owner->ownerDocument, owner->lifetimeGate.lock());
                 }
             }
         }
     }
     if (includeRetiredExpressions) {
-        for (auto* document : GetApplication().getDocuments()) {
-            if (document == &source) {
-                continue;
-            }
-            for (auto* owner : document->getObjects()) {
-                std::vector<Property*> properties;
-                owner->getPropertyList(properties);
-                for (auto* property : properties) {
-                    auto* container = dynamic_cast<PropertyExpressionContainer*>(property);
-                    if (!container) {
+        DocInfo::addRetiredExpressionDependents(source, dependents);
+    }
+    return dependents;
+}
+
+void DocInfo::addRetiredExpressionDependents(
+    const Document& source, ExternalSourceDependentLifetimes& dependents)
+{
+    const auto refersToSource = [&](Document& document) {
+        for (auto* owner : document.getObjects()) {
+            std::vector<Property*> properties;
+            owner->getPropertyList(properties);
+            for (auto* property : properties) {
+                auto* container = dynamic_cast<PropertyExpressionContainer*>(property);
+                if (!container) {
+                    continue;
+                }
+                for (const auto& binding : container->getExpressions()) {
+                    if (!binding.second) {
                         continue;
                     }
-                    for (const auto& binding : container->getExpressions()) {
-                        if (!binding.second) {
-                            continue;
-                        }
-                        for (const auto& identifier : binding.second->getIdentifiers()) {
-                            if (identifier.first.getDocument() == &source) {
-                                dependents.insert(document);
-                            }
+                    for (const auto& identifier : binding.second->getIdentifiers()) {
+                        if (identifier.first.getDocument() == &source) {
+                            return true;
                         }
                     }
                 }
             }
         }
+        return false;
+    };
+    for (const auto& gate : GetApplication().activeCollaborationServiceLifetimeGates()) {
+        const LifecyclePin pin(gate);
+        auto* document = pin.document();
+        if (document && document != &source && !dependents.contains(document)
+            && refersToSource(*document)) {
+            dependents.emplace(document, gate);
+        }
+    }
+}
+
+std::set<Document*> App::externalSourceDependentDocuments(
+    const Document& source, bool includeRetiredExpressions)
+{
+    std::set<Document*> dependents;
+    for (const auto& entry : externalSourceDependentLifetimes(source, includeRetiredExpressions)) {
+        dependents.insert(entry.first);
     }
     return dependents;
 }

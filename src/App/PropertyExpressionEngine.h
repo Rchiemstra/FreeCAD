@@ -42,6 +42,14 @@ class XMLReader;
 
 namespace App
 {
+class PropertyExpressionContainer;
+namespace Internal
+{
+struct RecomputeObjectAttachment;
+struct RecomputeBacklinkTarget;
+using ExpressionTransactionCopyFactory = PropertyExpressionContainer* (*)(
+    const PropertyExpressionContainer&);
+}  // namespace Internal
 
 class DocumentObject;
 class DocumentObjectExecReturn;
@@ -80,6 +88,17 @@ public:
     virtual void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) = 0;
 
 protected:
+    enum class RegistryPublication { Immediate, Deferred };
+
+    explicit PropertyExpressionContainer(RegistryPublication publication);
+    // Publish initialized state and its history copy factory together.
+    void publishExpressionContainer(Internal::ExpressionTransactionCopyFactory factory = nullptr);
+    void publishExpressionCopy(const PropertyExpressionContainer& source);
+    // History retirement also handles the rewrite because the copy is no longer replayable.
+    bool visitTransactionCopyOwner(const std::function<void(const DocumentObject&)>& visitor) const;
+    // Withdrawal prevents new registry lookups; it does not lease in-flight readers.
+    void withdrawExpressionContainer();
+
     /**
      * @brief Handle document relabeling.
      *
@@ -102,6 +121,17 @@ protected:
                                        const App::DocumentObject& targetObj) = 0;
 
 private:
+    friend class Document;
+    static void withdrawDocumentOwners(const Document& document);
+    void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
+    friend class Transaction;
+    static void withdrawEmbeddedOwner(
+        const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner);
+    friend class TransactionObject;
+    static std::shared_ptr<Property> copyTransactionSnapshot(const Property& original);
+    static void withdrawTransactionSnapshot(Property* property);
+    template<typename Callback>
+    static void visitExpressionContainers(const Callback& callback);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);
     static void slotMoveDynamicProperty(const App::Property& prop,
@@ -326,6 +356,10 @@ protected:
     void hasSetValue() override;
 
 private:
+    explicit PropertyExpressionEngine(RegistryPublication publication);
+    static std::unique_ptr<PropertyExpressionEngine> createUnpublishedCopy();
+    std::unique_ptr<PropertyExpressionEngine> copyUnpublished() const;
+
     using Edge = std::pair<int, int>;
 // Note: use std::map instead of unordered_map to keep the binding order stable
 #if defined(FC_OS_MACOSX) || defined(FC_OS_BSD) || defined(_LIBCPP_VERSION)

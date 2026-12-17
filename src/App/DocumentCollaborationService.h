@@ -44,6 +44,7 @@ struct RecoverySnapshotSaveOptions;
 
 namespace Internal
 {
+class DetachedHistoryObjectRead;
 class DocumentCollaborationServiceTestAccess;
 class GenericIsolatedRecomputeAccess;
 class PreparedLabelReferenceUpdates;
@@ -280,6 +281,7 @@ private:
     friend class DocumentExecutionLane;
     friend class RecomputeHandle;
     friend class Internal::DocumentCollaborationServiceTestAccess;
+    friend class Internal::DetachedHistoryObjectRead;
     friend class Internal::GenericIsolatedRecomputeAccess;
     friend std::weak_ptr<Internal::CollaborationServiceLifetimeGate>
     propertyLinkLifetimeGate(const DocumentCollaborationService&);

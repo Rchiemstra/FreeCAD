@@ -25,6 +25,7 @@
 #include "App/PropertyUnits.h"
 #include "App/RecoveryAdmission.h"
 #include "App/RecomputeHandle.h"
+#include "App/Transactions.h"
 #include "App/private/CollaborativeOperationRegistryInternal.h"
 #include "App/private/DocumentP.h"
 #include "App/private/MainThreadSignalTestHooks.h"
@@ -262,6 +263,12 @@ public:
 class DocumentStructuralCompatibilityTestAccess
 {
 public:
+    static auto stableRead(Document& document)
+    {
+        document.beginCollaborationStableReadCapture();
+        return Base::ScopeGuard([&document] { document.finishCollaborationStableReadCapture(); });
+    }
+
     static auto readXLinkObject(Document& document, const char* name)
     {
         return document.readXLinkObject(name);
@@ -1254,6 +1261,81 @@ TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithou
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(retainedDuringNotification);
     EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentCollaborationServiceTest, stableReadLeavesDirectUndoAndRedoAvailable)
+{
+    using Access = Internal::DocumentStructuralCompatibilityTestAccess;
+    _document->executionLane()->dispatchToOwner([this] {
+        _document->setMaxUndoStackSize(10);
+        _document->clearUndos();
+        auto* target = static_cast<FeatureTest*>(_target);
+        const auto initial = target->Integer.getValue();
+        ASSERT_NE(_document->openTransaction("stable read history"), 0);
+        target->Integer.setValue(initial + 1);
+        _document->commitTransaction();
+
+        const int undoId = _document->getTransactionID(true);
+        ASSERT_NE(undoId, 0);
+        {
+            const auto stableRead = Access::stableRead(*_document);
+            EXPECT_FALSE(_document->undo(undoId));
+            EXPECT_EQ(_document->getTransactionID(true), undoId);
+            EXPECT_EQ(target->Integer.getValue(), initial + 1);
+        }
+        ASSERT_TRUE(_document->undo(undoId));
+        EXPECT_EQ(target->Integer.getValue(), initial);
+
+        const int redoId = _document->getTransactionID(false);
+        ASSERT_NE(redoId, 0);
+        {
+            const auto stableRead = Access::stableRead(*_document);
+            EXPECT_FALSE(_document->redo(redoId));
+            EXPECT_EQ(_document->getTransactionID(false), redoId);
+            EXPECT_EQ(target->Integer.getValue(), initial);
+        }
+        ASSERT_TRUE(_document->redo(redoId));
+        EXPECT_EQ(target->Integer.getValue(), initial + 1);
+    });
+}
+
+TEST_F(DocumentCollaborationServiceTest, nativeHistoryReadRetainsTheObjectThroughHistoryClear)
+{
+    using Internal::DetachedHistoryObjectRead;
+    auto* lane = _document->executionLane();
+    auto [target, gate] = lane->dispatchToOwner([this] {
+        const auto attachment = Internal::recomputeObjectAttachment(_target);
+        auto token = attachment ? attachment->target.lock() : nullptr;
+        auto lifetime = attachment ? attachment->lifetimeGate.lock() : nullptr;
+        const std::string name = _target->getNameInDocument();
+        _document->setMaxUndoStackSize(10);
+        _document->clearUndos();
+        _document->openTransaction("remove an object for undo");
+        _document->removeObject(name.c_str());
+        _document->commitTransaction();
+        EXPECT_EQ(_document->getObject(name.c_str()), nullptr);
+        return std::pair(std::move(token), std::move(lifetime));
+    });
+    ASSERT_TRUE(target);
+    ASSERT_TRUE(gate);
+    const auto unexpectedVisitor = [](const DocumentObject&) { ADD_FAILURE(); };
+    EXPECT_FALSE(DetachedHistoryObjectRead::visit(target, gate, _document, unexpectedVisitor));
+
+    lane->dispatchToOwner([&] {
+        const int undoId = _document->getTransactionID(true);
+        ASSERT_NE(undoId, 0);
+        EXPECT_TRUE(DetachedHistoryObjectRead::visit(
+            target, gate, _document, [&](const DocumentObject& owner) {
+                EXPECT_EQ(&owner, _target);
+                EXPECT_FALSE(_document->undo(undoId));
+                EXPECT_EQ(_document->getTransactionID(true), undoId);
+                _document->clearUndos();
+                EXPECT_STREQ(owner.Label.getValue(), "Before");
+                EXPECT_EQ(_document->getAvailableUndos(), 0);
+            }));
+        EXPECT_FALSE(DetachedHistoryObjectRead::visit(target, gate, _document, unexpectedVisitor));
+        _target = nullptr;
+    });
 }
 
 TEST_F(DocumentCollaborationServiceTest, xlinkReaderRefusesRemovalClearAndRestoreUntilReleased)

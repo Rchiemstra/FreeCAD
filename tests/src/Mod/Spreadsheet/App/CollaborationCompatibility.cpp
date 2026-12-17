@@ -1736,3 +1736,49 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, cellHistoryRetiresAddressMappi
         }
     }
 }
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, relabelUpdatesFormulaInCellUndoHistory)
+{
+    ScopedTemporaryDirectory files("spreadsheet-history-relabel-");
+    const auto sourceName = App::GetApplication().getUniqueDocumentName("spreadsheetHistorySource");
+    auto* source = App::GetApplication().newDocument(sourceName.c_str());
+    ASSERT_NE(source, nullptr);
+    Base::ScopeGuard closeSource([&] { App::GetApplication().closeDocument(sourceName.c_str()); });
+    auto* input = source->addObject<App::FeatureTest>("Input");
+    ASSERT_NE(input, nullptr);
+    input->Integer.setValue(7);
+
+    ASSERT_TRUE(source->saveAs((files.path / "source.FCStd").string().c_str()));
+    ASSERT_TRUE(_document->saveAs((files.path / "driven.FCStd").string().c_str()));
+    source->Label.setValue("Spreadsheet History Before");
+    _sheet->setCell("A1", "=<<Spreadsheet History Before>>#Input.Integer + 2");
+    ASSERT_TRUE(_document->recompute());
+    const auto cellValue = [&] {
+        const auto* value = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A1"));
+        EXPECT_NE(value, nullptr);
+        return value ? value->getValue() : 0L;
+    };
+    ASSERT_EQ(cellValue(), 9);
+
+    _document->openTransaction("Replace formula");
+    _sheet->setCell("A1", "=4");
+    ASSERT_TRUE(_document->recompute());
+    _document->commitTransaction();
+    ASSERT_EQ(cellValue(), 4);
+    source->Label.setValue("Spreadsheet History After");
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        ASSERT_TRUE(_document->undo());
+        ASSERT_TRUE(_document->recompute());
+        const auto* cell = _sheet->getCell(App::CellAddress("A1"));
+        ASSERT_NE(cell, nullptr);
+        std::string formula;
+        ASSERT_TRUE(cell->getStringContent(formula));
+        EXPECT_EQ(formula, "=<<Spreadsheet History After>>#Input.Integer + 2");
+        EXPECT_EQ(cellValue(), 9);
+
+        ASSERT_TRUE(_document->redo());
+        ASSERT_TRUE(_document->recompute());
+        EXPECT_EQ(cellValue(), 4);
+    }
+}

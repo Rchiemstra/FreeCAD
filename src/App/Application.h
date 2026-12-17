@@ -83,6 +83,7 @@ struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
 class DocumentCollaborationServiceTestAccess;
+class PreparedLabelReferenceUpdates;
 struct CollaborationServiceLifetimeGate;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
 using DocumentConstructionTestHook = void (*)(Document&, int, const char*, void*);
@@ -1102,6 +1103,7 @@ private:
     friend class DocInfo;
     friend class DocumentCollaborationService;
     friend class Internal::DocumentCollaborationServiceTestAccess;
+    friend class Internal::PreparedLabelReferenceUpdates;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
     friend std::size_t Internal::documentConstructionLifetimeCountForTesting();
     friend std::shared_ptr<Internal::CollaborationServiceLifetimeGate> Internal::documentConstructionGateForTesting(Document&);
