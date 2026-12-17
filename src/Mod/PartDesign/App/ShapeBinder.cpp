@@ -31,6 +31,7 @@
 #include <BRepBuilderAPI_MakeVertex.hxx>
 
 
+#include <format>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -612,9 +613,9 @@ std::optional<Base::Matrix4D> readRelativeBinderTransform(const SubShapeBinder& 
             auto* resolved = attachedParent.resolveRelativeLink(resolvedSub, link, linkSub);
             if (!resolved) {
                 if (!link) {
-                    FC_WARN(binder.getFullName() << " cannot resolve relative link of "
-                            << attachedParent.getFullName() << '.' << parentSub << " -> "
-                            << attachedSupport.getFullName());
+                    FC_WARN(std::format("{} cannot resolve relative link of {}.{} -> {}",
+                                        binder.getFullName(), attachedParent.getFullName(),
+                                        parentSub, attachedSupport.getFullName()));
                 }
                 return;
             }
@@ -624,8 +625,9 @@ std::optional<Base::Matrix4D> readRelativeBinderTransform(const SubShapeBinder& 
                     result = matrix;
                 }
                 else {
-                    FC_LOG(binder.getFullName() << " skip invalid parent "
-                           << attachedResolved.getFullName() << '.' << resolvedSub);
+                    FC_LOG(std::format("{} skip invalid parent {}.{}",
+                                       binder.getFullName(), attachedResolved.getFullName(),
+                                       resolvedSub));
                 }
             });
         });
