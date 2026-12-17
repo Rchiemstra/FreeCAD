@@ -1738,24 +1738,12 @@ void PropertySheet::onRelabeledDocument(const App::Document& doc)
 
 void PropertySheet::onRenameDynamicProperty(const App::Property& prop, const char* oldName)
 {
-    ObjectIdentifier oldNameId = ObjectIdentifier(prop.getContainer(), std::string(oldName));
-    ObjectIdentifier newNameId = ObjectIdentifier(prop);
-    const std::map<ObjectIdentifier, ObjectIdentifier> paths = {
-        {oldNameId, newNameId},
-    };
-
-    renameObjectIdentifiers(paths);
+    renameObjectIdentifiers(renamedPropertyIdentifiers(prop, oldName));
 }
 
 void PropertySheet::onMoveDynamicProperty(const App::Property& prop, const App::DocumentObject& targetObj)
 {
-    ObjectIdentifier oldNameId = ObjectIdentifier(prop);
-    ObjectIdentifier newNameId = ObjectIdentifier(&targetObj, std::string(prop.getName()));
-    const std::map<ObjectIdentifier, ObjectIdentifier> paths = {
-        {oldNameId, newNameId},
-    };
-
-    renameObjectIdentifiers(paths);
+    renameObjectIdentifiers(movedPropertyIdentifiers(prop, targetObj));
 }
 
 namespace

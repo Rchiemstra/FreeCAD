@@ -120,6 +120,11 @@ protected:
     virtual void onMoveDynamicProperty(const App::Property& prop,
                                        const App::DocumentObject& targetObj) = 0;
 
+    static std::map<ObjectIdentifier, ObjectIdentifier>
+    renamedPropertyIdentifiers(const Property& property, const char* oldName);
+    static std::map<ObjectIdentifier, ObjectIdentifier>
+    movedPropertyIdentifiers(const Property& property, const DocumentObject& destination);
+
 private:
     friend class Document;
     static void withdrawDocumentOwners(const Document& document);

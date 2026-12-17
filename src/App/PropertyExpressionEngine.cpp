@@ -62,6 +62,48 @@ bool sameWeakOwner(const std::weak_ptr<T>& left, const std::weak_ptr<T>& right)
     return !left.owner_before(right) && !right.owner_before(left);
 }
 
+struct DynamicPropertyPath
+{
+    std::weak_ptr<Internal::RecomputeBacklinkTarget> object;
+    std::uint64_t incarnation;
+    std::string name;
+
+    static DynamicPropertyPath capture(const DocumentObject& owner, std::string name)
+    {
+        const auto attachment = Internal::recomputeObjectAttachment(&owner);
+        if (!attachment) {
+            throw Base::RuntimeError("Dynamic property owner is not attached to its document");
+        }
+        return {attachment->target, attachment->incarnation, std::move(name)};
+    }
+
+    // The caller supplies an admitted owner. The path alone cannot keep an
+    // object alive or resolve to a replacement with the same name.
+    ObjectIdentifier bind(const DocumentObject& owner) const
+    {
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            const auto target = Internal::lockRecomputeBindingLocked(object, incarnation);
+            if (!target || target->object != &owner) {
+                throw Base::RuntimeError("Dynamic property owner attachment changed");
+            }
+        }
+        return ObjectIdentifier(&owner, name);
+    }
+};
+
+const DocumentObject& dynamicPropertyOwner(const Property& property)
+{
+    const auto* owner = freecad_cast<const DocumentObject*>(property.getContainer());
+    if (!owner) {
+        throw Base::TypeError("Property must be owned by a document object.");
+    }
+    if (!property.hasName()) {
+        throw Base::RuntimeError("Property must have a name.");
+    }
+    return *owner;
+}
+
 // This synchronizes registry metadata only. A snapshot does not lease an
 // object: callers still need the existing owner/admission lifetime guarantees
 // while inspecting a container or invoking a callback.
@@ -631,6 +673,25 @@ void PropertyExpressionContainer::slotMoveDynamicProperty(const App::Property& p
                                                           const App::DocumentObject& targetObj)
 {
     visitExpressionContainers([&](auto& container) { container.onMoveDynamicProperty(prop, targetObj); });
+}
+
+std::map<ObjectIdentifier, ObjectIdentifier>
+PropertyExpressionContainer::renamedPropertyIdentifiers(const Property& property, const char* oldName)
+{
+    const auto& owner = dynamicPropertyOwner(property);
+    auto from = DynamicPropertyPath::capture(owner, oldName);
+    auto to = from;
+    to.name = property.getName();
+    return {{from.bind(owner), to.bind(owner)}};
+}
+
+std::map<ObjectIdentifier, ObjectIdentifier> PropertyExpressionContainer::movedPropertyIdentifiers(
+    const Property& property, const DocumentObject& destination)
+{
+    const auto& source = dynamicPropertyOwner(property);
+    const auto from = DynamicPropertyPath::capture(source, property.getName());
+    const auto to = DynamicPropertyPath::capture(destination, from.name);
+    return {{from.bind(source), to.bind(destination)}};
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -1969,25 +2030,13 @@ void PropertyExpressionEngine::onRelabeledDocument(const App::Document& doc)
 
 void PropertyExpressionEngine::onRenameDynamicProperty(const App::Property& prop, const char* oldName)
 {
-    ObjectIdentifier oldNameId = ObjectIdentifier(prop.getContainer(), std::string(oldName));
-    ObjectIdentifier newNameId = ObjectIdentifier(prop);
-    const std::map<ObjectIdentifier, ObjectIdentifier> paths = {
-        {oldNameId, newNameId},
-    };
-
-    renameObjectIdentifiers(paths);
+    renameObjectIdentifiers(renamedPropertyIdentifiers(prop, oldName));
 }
 
 void PropertyExpressionEngine::onMoveDynamicProperty(const App::Property& prop,
                                                      const DocumentObject& targetObj)
 {
-    ObjectIdentifier oldNameId = ObjectIdentifier(prop);
-    ObjectIdentifier newNameId = ObjectIdentifier(&targetObj, std::string(prop.getName()));
-    const std::map<ObjectIdentifier, ObjectIdentifier> paths = {
-        {oldNameId, newNameId},
-    };
-
-    renameObjectIdentifiers(paths);
+    renameObjectIdentifiers(movedPropertyIdentifiers(prop, targetObj));
 }
 
 void PropertyExpressionEngine::getLinksTo(std::vector<App::ObjectIdentifier>& identifiers,
