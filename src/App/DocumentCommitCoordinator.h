@@ -22,6 +22,7 @@ struct TransactionName;
 enum class CollaborationCompatibilityRecomputePolicy;
 namespace Internal
 {
+class HistoryReplayAdmission;
 class DocumentCommitCoordinatorTestAccess;
 }
 
@@ -103,7 +104,7 @@ private:
     [[nodiscard]] bool redoCompatibilityTransaction(int transactionId);
     void clearCompatibilityTransactionHistory();
     [[nodiscard]] bool commitApplicationTransaction();
-    void abortApplicationTransaction();
+    void abortApplicationTransaction(Internal::HistoryReplayAdmission* applicationAdmission);
     [[nodiscard]] int openNativeCommitTransaction(std::string name,
                                                   bool retainUndoHistory);
     [[nodiscard]] bool commitNativeCommitTransaction(bool retainUndoHistory);

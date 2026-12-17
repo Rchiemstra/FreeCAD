@@ -50,7 +50,8 @@ struct RecomputeBacklinkTarget
     void removePropertyBacklinkLocked(const DepEdge& edge);
 
     bool attached {false};
-    bool detachedHistoryOwned {false};
+    std::uint64_t historyCustodyId {0};
+    const Document* detachedHistoryDocument {nullptr};
     bool xlinkRetiring {false};
     std::size_t xlinkReaders {0};
     Document* ownerDocument {nullptr};

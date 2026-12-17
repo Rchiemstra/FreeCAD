@@ -340,7 +340,7 @@ private:
     [[nodiscard]] bool redoCompatibilityTransaction(int transactionId);
     void clearCompatibilityTransactionHistory();
     [[nodiscard]] bool commitApplicationTransaction();
-    void abortApplicationTransaction();
+    void abortApplicationTransaction(Internal::HistoryReplayAdmission* applicationAdmission = nullptr);
 
     [[nodiscard]] LifecyclePin pinDocumentAccess() const;
     [[nodiscard]] std::shared_ptr<Internal::CollaborationServiceLifetimeGate>

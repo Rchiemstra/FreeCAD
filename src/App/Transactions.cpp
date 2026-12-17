@@ -136,7 +136,7 @@ private:
 };
 }
 
-Internal::HistoryReplayAdmission::HistoryReplayAdmission(Document& document)
+Internal::HistoryReplayAdmission::HistoryReplayAdmission(Document& document, Mode mode)
 {
     const auto lifetime = document.collaborationService().lifetimeGate();
     if (!lifetime) {
@@ -144,7 +144,7 @@ Internal::HistoryReplayAdmission::HistoryReplayAdmission(Document& document)
     }
     std::lock_guard lock(lifetime->mutex);
     const auto thread = std::this_thread::get_id();
-    if (lifetime->sealed || lifetime->pendingHistoryRewrites != 0
+    if ((mode == Mode::Compatibility && (lifetime->sealed || lifetime->pendingHistoryRewrites != 0))
         || (lifetime->historyReplayDepth != 0 && lifetime->historyReplayThread != thread)) {
         return;
     }
@@ -155,10 +155,15 @@ Internal::HistoryReplayAdmission::HistoryReplayAdmission(Document& document)
 
 Internal::HistoryReplayAdmission::~HistoryReplayAdmission()
 {
-    if (gate) {
-        std::lock_guard lock(gate->mutex);
-        if (--gate->historyReplayDepth == 0) {
-            gate->historyReplayThread = {};
+    release();
+}
+
+void Internal::HistoryReplayAdmission::release() noexcept
+{
+    if (const auto lifetime = std::exchange(gate, {})) {
+        std::lock_guard lock(lifetime->mutex);
+        if (--lifetime->historyReplayDepth == 0) {
+            lifetime->historyReplayThread = {};
         }
     }
 }
@@ -172,12 +177,22 @@ std::optional<std::future<bool>> Internal::DetachedHistoryObjectRead::post(
     const DocumentCollaborationService::LifecyclePin pin(gate, std::optional{expectedDocument});
     auto* document = pin.document();
     auto* lane = document ? document->executionLane() : nullptr;
-    if (!lane || target.expired()) {
+    if (!lane) {
         return std::nullopt;
     }
     std::unique_lock commit(document->collaborationCommitMutex(), std::try_to_lock);
     if (!commit.owns_lock()) {
         return std::nullopt;
+    }
+    std::uint64_t custodyId;
+    {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        const auto owner = target.lock();
+        if (!owner || owner->detachedHistoryDocument != document || owner->attached
+            || owner->xlinkRetiring) {
+            return std::nullopt;
+        }
+        custodyId = owner->historyCustodyId;
     }
     PendingHistoryRewrite pending(gate);
     if (!pending) {
@@ -186,12 +201,12 @@ std::optional<std::future<bool>> Internal::DetachedHistoryObjectRead::post(
     commit.unlock();
     try {
         return lane->postToOwner([target = std::move(target), gate = std::move(gate),
-                                  expectedDocument, visitor = std::move(visitor),
+                                  expectedDocument, custodyId, visitor = std::move(visitor),
                                   pending = std::move(pending)] {
             // Lane completion destroys the reservation before setting the result.
             static_cast<void>(pending);
             const auto owner = target.lock();
-            return owner && visit(owner, gate, expectedDocument, visitor);
+            return owner && visitOwner(owner, gate, expectedDocument, visitor, custodyId);
         });
     }
     catch (const DocumentWouldBlock&) {
@@ -210,6 +225,16 @@ bool Internal::DetachedHistoryObjectRead::visit(
     const Document* expectedDocument,
     const std::function<void(const DocumentObject&)>& visitor)
 {
+    return visitOwner(target, gate, expectedDocument, visitor, std::nullopt);
+}
+
+bool Internal::DetachedHistoryObjectRead::visitOwner(
+    const std::shared_ptr<RecomputeBacklinkTarget>& target,
+    const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+    const Document* expectedDocument,
+    const std::function<void(const DocumentObject&)>& visitor,
+    std::optional<std::uint64_t> custodyId)
+{
     const DocumentCollaborationService::LifecyclePin pin(gate, std::optional{expectedDocument});
     auto* document = pin.document();
     if (!document || !document->isCollaborationOwnerThread()) {
@@ -227,7 +252,8 @@ bool Internal::DetachedHistoryObjectRead::visit(
     const DocumentObject* object;
     {
         std::lock_guard lock(recomputeBacklinkMutex());
-        if (!target->detachedHistoryOwned || target->attached || target->xlinkRetiring) {
+        if (target->detachedHistoryDocument != document || target->attached || target->xlinkRetiring
+            || (custodyId && target->historyCustodyId != *custodyId)) {
             return false;
         }
         object = target->object;
@@ -812,7 +838,9 @@ void TransactionObject::publishDetachedOwnerLocked(const TransactionalObject& ob
 {
     object._detachedTransactionOwner = owner;
     if (const auto* feature = freecad_cast<const DocumentObject*>(&object)) {
-        feature->_recomputeBacklinkTarget->detachedHistoryOwned = owner != nullptr;
+        auto& target = *feature->_recomputeBacklinkTarget;
+        target.detachedHistoryDocument = owner ? feature->_pDoc : nullptr;
+        ++target.historyCustodyId;
     }
 }
 

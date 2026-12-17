@@ -214,6 +214,16 @@ public:
         return service.commitAtomicCompatibilityTransaction();
     }
 
+    static int openEditTransaction(DocumentCollaborationService& service)
+    {
+        return service.openMutationTransaction("native Edit", 0);
+    }
+
+    static void rollbackFailedEdit(DocumentCollaborationService& service)
+    {
+        service.abortApplicationTransaction();
+    }
+
     static DocumentCollaborationService::LifecyclePin pinDocumentAccess(
         const DocumentCollaborationService& service
     )
@@ -1406,18 +1416,69 @@ TEST_F(DocumentCollaborationServiceTest, queuedHistoryRewriteCannotBeOvertakenBy
     ASSERT_TRUE(abortWait);
     EXPECT_TRUE(abortWait->get());
 
-    auto retiredWait = lane->dispatchToOwner([&] {
+    auto stableWait = lane->dispatchToOwner([&] {
+        std::optional<std::future<bool>> pending;
+        fastsignals::scoped_connection stable(_document->signalBecameStable.connect(
+            [&](const Document&) { pending = post(); }));
         EXPECT_TRUE(GetApplication().abortTransaction(_document->getBookedTransactionID()));
         EXPECT_EQ(target->Integer.getValue(), 1);
+        return pending;
+    });
+    ASSERT_TRUE(stableWait);
+    EXPECT_TRUE(stableWait->get());
+
+    auto retiredWait = lane->dispatchToOwner([&] {
         auto pending = post();
         _document->clearUndos();
         return pending;
     });
     ASSERT_TRUE(retiredWait);
     EXPECT_FALSE(retiredWait->get());
-    EXPECT_EQ(visits->load(), 3);
+    EXPECT_EQ(visits->load(), 4);
     std::lock_guard lock(gate->mutex);
     EXPECT_EQ(gate->pendingHistoryRewrites, 0);
+}
+
+TEST_F(DocumentCollaborationServiceTest, requiredRollbackKeepsOnlySurvivingQueuedHistoryRewrites)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    using Internal::DetachedHistoryObjectRead;
+    auto [surviving, invalidated] = _document->executionLane()->dispatchToOwner([&] {
+        _document->setMaxUndoStackSize(10);
+        auto* retained = _document->addObject<FeatureTest>("RetainedBeforeEdit");
+        const auto retainedBinding = Internal::recomputeObjectAttachment(retained);
+        const auto restoredBinding = Internal::recomputeObjectAttachment(_target);
+        _document->openTransaction("retain an owner before edit");
+        _document->removeObject("RetainedBeforeEdit");
+        _document->commitTransaction();
+
+        auto& service = _document->collaborationService();
+        EXPECT_NE(Access::openEditTransaction(service), App::NullTransaction);
+        _document->removeObject("Target");
+        const auto queue = [&](const auto& binding, auto visitor) {
+            if (!binding) {
+                ADD_FAILURE() << "missing object attachment";
+                return std::optional<std::future<bool>>();
+            }
+            return DetachedHistoryObjectRead::post(binding->target, binding->lifetimeGate.lock(),
+                                                   _document, std::move(visitor));
+        };
+        auto surviving = queue(retainedBinding, [](const DocumentObject& owner) {
+            EXPECT_TRUE(DetachedHistoryObjectRead::reads(&owner));
+        });
+        auto invalidated = queue(restoredBinding, [](const DocumentObject&) {
+            ADD_FAILURE() << "rewrite used history custody that rollback replaced";
+        });
+        Access::rollbackFailedEdit(service);
+        EXPECT_FALSE(_document->hasPendingTransaction());
+        EXPECT_EQ(_document->getObject("Target"), _target);
+        EXPECT_EQ(_document->getObject("RetainedBeforeEdit"), nullptr);
+        return std::pair(std::move(surviving), std::move(invalidated));
+    });
+    ASSERT_TRUE(surviving);
+    EXPECT_TRUE(surviving->get());
+    ASSERT_TRUE(invalidated);
+    EXPECT_FALSE(invalidated->get());
 }
 
 TEST_F(DocumentCollaborationServiceTest, closeReleasesQueuedHistoryRewrite)

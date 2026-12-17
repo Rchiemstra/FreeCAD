@@ -220,6 +220,7 @@ namespace Internal
 {
 struct AttachedExpressionRead;
 class DetachedHistoryObjectRead;
+class HistoryReplayAdmission;
 class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
@@ -1982,7 +1983,7 @@ protected:
      * This method is internally called by Application to abort the running
      * transaction.
      */
-    void _abortTransaction();
+    void _abortTransaction(Internal::HistoryReplayAdmission* applicationAdmission);
 
 private:
     void beginCollaborationAtomicPresentationAuditImpl(
@@ -2172,7 +2173,7 @@ private:
     void clearCompatibilityTransactionHistoryImpl();
     void retireOldestUndoIfOverLimit();
     [[nodiscard]] bool commitApplicationTransactionThroughCoordinator();
-    void abortApplicationTransactionThroughCoordinator();
+    void abortApplicationTransactionThroughCoordinator(Internal::HistoryReplayAdmission& admission);
     void lockTransactionInternal();
     void unlockTransactionInternal();
     /** The id openCollaborationCommitTransaction() should open its transaction

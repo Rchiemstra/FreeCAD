@@ -501,9 +501,10 @@ bool DocumentCollaborationService::commitApplicationTransaction()
     return _coordinator.commitApplicationTransaction();
 }
 
-void DocumentCollaborationService::abortApplicationTransaction()
+void DocumentCollaborationService::abortApplicationTransaction(
+    Internal::HistoryReplayAdmission* applicationAdmission)
 {
-    _coordinator.abortApplicationTransaction();
+    _coordinator.abortApplicationTransaction(applicationAdmission);
 }
 
 EditSession DocumentCollaborationService::beginEditSession(std::string actorId)

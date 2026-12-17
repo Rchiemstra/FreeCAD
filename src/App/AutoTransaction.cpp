@@ -221,9 +221,10 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
 
     TransactionSignaller signaller(abort, false);
 
+    auto admission = replayAdmissions.begin();
     for (auto& doc : docsToPoke) {
         if (abort) {
-            doc->abortApplicationTransactionThroughCoordinator();
+            doc->abortApplicationTransactionThroughCoordinator(*admission++);
         }
         else {
             static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());

@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
@@ -64,12 +65,15 @@ struct RecomputeBacklinkTarget;
 class HistoryReplayAdmission final
 {
 public:
-    explicit HistoryReplayAdmission(Document& document);
+    enum class Mode { Compatibility, RequiredRollback };
+
+    explicit HistoryReplayAdmission(Document& document, Mode mode = Mode::Compatibility);
     ~HistoryReplayAdmission();
     HistoryReplayAdmission(const HistoryReplayAdmission&) = delete;
     HistoryReplayAdmission& operator=(const HistoryReplayAdmission&) = delete;
 
     [[nodiscard]] explicit operator bool() const noexcept { return bool(gate); }
+    void release() noexcept;
 
 private:
     std::shared_ptr<CollaborationServiceLifetimeGate> gate;
@@ -95,6 +99,11 @@ public:
 
 private:
     friend class App::Transaction;
+    static bool visitOwner(const std::shared_ptr<RecomputeBacklinkTarget>& target,
+                           const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+                           const Document* expectedDocument,
+                           const std::function<void(const DocumentObject&)>& visitor,
+                           std::optional<std::uint64_t> custodyId);
     DetachedHistoryObjectRead() = default;
     ~DetachedHistoryObjectRead();
     DetachedHistoryObjectRead(const DetachedHistoryObjectRead&) = delete;

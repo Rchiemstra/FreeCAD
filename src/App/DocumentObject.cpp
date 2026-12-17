@@ -213,7 +213,7 @@ DocumentObject::~DocumentObject()
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
-        _recomputeBacklinkTarget->detachedHistoryOwned = false;
+        _recomputeBacklinkTarget->detachedHistoryDocument = nullptr;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
     }

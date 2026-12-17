@@ -3100,7 +3100,7 @@ bool Document::undoCompatibilityTransactionImpl(const int id, bool groupedReplay
     if (historyReplayBlocked(*this, *d, groupedReplay)) {
         return false;
     }
-    const Internal::HistoryReplayAdmission replay(*this);
+    Internal::HistoryReplayAdmission replay(*this);
     if (!replay) {
         return false;
     }
@@ -3172,6 +3172,7 @@ bool Document::undoCompatibilityTransactionImpl(const int id, bool groupedReplay
     }
 
     restoreTransactionFileState(mRedoTransactions.back()->getID(), false);
+    replay.release();
     if (d->collaborationCommitNotificationBarrier) {
         d->collaborationDeferredNotifications.push_back({CollaborationDeferredNotificationKind::Undo});
     }
@@ -3201,7 +3202,7 @@ bool Document::redoCompatibilityTransactionImpl(const int id, bool groupedReplay
     if (historyReplayBlocked(*this, *d, groupedReplay)) {
         return false;
     }
-    const Internal::HistoryReplayAdmission replay(*this);
+    Internal::HistoryReplayAdmission replay(*this);
     if (!replay) {
         return false;
     }
@@ -3270,6 +3271,7 @@ bool Document::redoCompatibilityTransactionImpl(const int id, bool groupedReplay
     }
 
     restoreTransactionFileState(mUndoTransactions.back()->getID(), true);
+    replay.release();
     if (d->collaborationCommitNotificationBarrier) {
         d->collaborationDeferredNotifications.push_back({CollaborationDeferredNotificationKind::Redo});
     }
@@ -3951,15 +3953,20 @@ void Document::abortCompatibilityTransactionImpl() const
     }
 }
 
-void Document::_abortTransaction()
+void Document::_abortTransaction(Internal::HistoryReplayAdmission* applicationAdmission)
 {
     ensureCollaborationTransactionControlAllowed();
     if (collaborationLifecycleMutationBlocked()) {
         return;
     }
-    const Internal::HistoryReplayAdmission replay(*this);
-    if (!replay) {
-        return;
+    std::optional<Internal::HistoryReplayAdmission> requiredAdmission;
+    if (!applicationAdmission) {
+        using Admission = Internal::HistoryReplayAdmission;
+        requiredAdmission.emplace(*this, Admission::Mode::RequiredRollback);
+        if (!*requiredAdmission) {
+            return;
+        }
+        applicationAdmission = &*requiredAdmission;
     }
     if (isPerformingTransaction() || d->committing) {
         if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
@@ -4013,6 +4020,7 @@ void Document::_abortTransaction()
         }
         aborted = true;
     }
+    applicationAdmission->release();
     if (aborted) {
         if (d->collaborationCommitNotificationBarrier) {
             d->collaborationDeferredNotifications.push_back(
@@ -4055,6 +4063,12 @@ CollaborationRollbackResult Document::rollbackCollaborationTransaction() noexcep
 
     if (!d->activeUndoTransaction) {
         d->bookedTransaction = 0;
+        return result;
+    }
+    using Admission = Internal::HistoryReplayAdmission;
+    const Admission replay(*this, Admission::Mode::RequiredRollback);
+    if (!replay) {
+        appendDiagnostic("collaboration rollback cannot overlap another history replay");
         return result;
     }
 
@@ -4384,9 +4398,9 @@ bool Document::commitApplicationTransactionThroughCoordinator()
     return collaborationService().commitApplicationTransaction();
 }
 
-void Document::abortApplicationTransactionThroughCoordinator()
+void Document::abortApplicationTransactionThroughCoordinator(Internal::HistoryReplayAdmission& admission)
 {
-    collaborationService().abortApplicationTransaction();
+    collaborationService().abortApplicationTransaction(&admission);
 }
 
 int Document::getAvailableUndos(const int id) const
@@ -11337,6 +11351,7 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
                 entry.lock.unlock();
             }
         }
+        replayAdmissions.clear();
         for (auto& entry : participants) {
             if (entry.barrier) {
                 entry.document->finishCollaborationCommitNotificationBarrier(committed);
