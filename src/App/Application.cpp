@@ -965,14 +965,15 @@ DocumentIdentity Application::advanceDocumentCollaborationEpoch(
     return advancedIdentity;
 }
 
-void Application::closeAllDocuments()
+bool Application::closeAllDocuments()
 {
-    Base::FlagToggler<bool> flag(_isClosingAll);
     for (const auto& entry : DocMap) {
         if (entry.second && entry.second->propertyMutationFrameActive()) {
-            return;
+            return false;
         }
     }
+    // Do not stop lanes until the batch passes the mutation-frame check.
+    Base::FlagToggler<bool> flag(_isClosingAll);
     for (const auto& entry : DocMap) {
         if (entry.second && entry.second->executionLane()) {
             entry.second->executionLane()->requestShutdown(
@@ -982,9 +983,10 @@ void Application::closeAllDocuments()
     std::map<std::string,Document*>::iterator pos;
     while ((pos = DocMap.begin()) != DocMap.end()) {
         if (!closeDocument(pos->first.c_str())) {
-            break;
+            return false;
         }
     }
+    return true;
 }
 
 Document* Application::getDocument(const char *Name) const

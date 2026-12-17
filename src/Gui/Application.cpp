@@ -711,18 +711,13 @@ void Application::initStyleParameterManager()
     Base::registerServiceImplementation(d->styleParameterManager);
 }
 
-void Application::reinstallMainThreadSignalHooks()
-{
-    App::MainThreadSignalConfig::setHooks(&qtIsMainThread, &qtInvokeOnMain);
-    App::MainThreadSignalConfig::setServiceHook(&qtServiceMarshalledTasks);
-}
-
 // clang-format off
 Application::Application(bool GUIenabled)
 {
     // App::GetApplication().Attach(this);
     if (GUIenabled) {
-        reinstallMainThreadSignalHooks();
+        App::MainThreadSignalConfig::setHooks(&qtIsMainThread, &qtInvokeOnMain);
+        App::MainThreadSignalConfig::setServiceHook(&qtServiceMarshalledTasks);
         installDocumentPresentationBoundaryHook();
 
         // NOLINTBEGIN
@@ -2477,6 +2472,11 @@ void Application::tryClose(QCloseEvent* e)
     }
 
     if (e->isAccepted()) {
+        const bool wasClosing = d->isClosing;
+        auto restoreCloseState = qScopeGuard([&] {
+            d->isClosing = wasClosing;
+            e->ignore();
+        });
         d->isClosing = true;
 
         std::map<const App::Document*, Gui::Document*>::iterator It;
@@ -2489,7 +2489,9 @@ void Application::tryClose(QCloseEvent* e)
             itp = d->passive.begin();
         }
 
-        App::GetApplication().closeAllDocuments();
+        if (App::GetApplication().closeAllDocuments()) {
+            restoreCloseState.dismiss();
+        }
     }
 }
 
@@ -3377,7 +3379,11 @@ void Application::runApplication()
     mw.setProperty("QuitOnClosed", true);
 
     // Destroy deferred views while their GUI and Python owners are still alive.
-    auto shutdownGuard = qScopeGuard([&app]() { app.shutdown(); });
+    auto shutdownGuard = qScopeGuard([&app]() {
+        if (!app.shutdown()) {
+            Base::Console().error("GUI shutdown did not close all documents\n");
+        }
+    });
 
     // https://forum.freecad.org/viewtopic.php?f=3&t=15540
     // Needs to be set after app is created to override platform defaults (qt commit a2aa1f81a81)
@@ -3407,14 +3413,36 @@ void Application::runApplication()
     runEventLoop(mainApp);
 
     Base::Console().log("Finish: Event loop left\n");
+    shutdownGuard.dismiss();
+    if (!app.shutdown()) {
+        throw Base::RuntimeError("GUI shutdown did not close all documents");
+    }
 }
 
-void Application::shutdown()
+bool Application::shutdown() noexcept
 {
-    AutoSaver::shutdownRecoveryWrites();
-    d->isClosing = true;
-    App::GetApplication().closeAllDocuments();
-    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    try {
+        AutoSaver::shutdownRecoveryWrites();
+        const bool wasClosing = d->isClosing;
+        auto restoreCloseState = qScopeGuard([&] { d->isClosing = wasClosing; });
+        d->isClosing = true;
+        if (!App::GetApplication().closeAllDocuments()) {
+            return false;
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        restoreCloseState.dismiss();
+        return true;
+    }
+    catch (const Base::Exception& e) {
+        e.reportException();
+    }
+    catch (const std::exception& e) {
+        Base::Console().error("GUI shutdown failed: {}\n", e.what());
+    }
+    catch (...) {
+        Base::Console().error("GUI shutdown failed with an unknown exception\n");
+    }
+    return false;
 }
 
 void Application::init3DMouse(MainWindow* mainWindow, QApplication* qtApp)

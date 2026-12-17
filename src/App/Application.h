@@ -305,8 +305,8 @@ public:
     /// Set the active document.
     void setActiveDocument(const char* Name);
 
-    /// Close all documents (without saving)
-    void closeAllDocuments();
+    /// Close without saving. Return false if a document prevents completion.
+    [[nodiscard]] bool closeAllDocuments();
 
     /**
      * @brief Add a pending document to open together with the current opening

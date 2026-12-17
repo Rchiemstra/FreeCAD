@@ -310,10 +310,6 @@ public:
     static void initApplication();
     static void initTypes();
     static void initOpenInventor();
-    /// Seat the GUI-thread signal hooks again. The constructor installs them
-    /// once; tests that clear the hooks while this singleton is still alive
-    /// call this to restore the production dispatcher.
-    static void reinstallMainThreadSignalHooks();
     static void runInitGuiScript();
     static void runApplication();
     void tryClose(QCloseEvent* e);
@@ -395,7 +391,7 @@ private:
     /// workbench python dictionary
     PyObject* _pcWorkbenchDictionary;
     NavlibInterface* pNavlibInterface;
-    void shutdown();
+    bool shutdown() noexcept;
     static void init3DMouse(MainWindow* mainWindow, QApplication* qtApp);
 
     friend class ApplicationPy;

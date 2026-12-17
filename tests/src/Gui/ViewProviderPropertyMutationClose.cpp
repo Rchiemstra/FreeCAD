@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QCloseEvent>
 
 #include <sstream>
 #include <string>
@@ -15,24 +16,17 @@
 #include <App/MainThreadSignal.h>
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
-#include <App/private/MainThreadSignalTestHooks.h>
 #include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
 #include <Gui/DocumentExecutionIngress.h>
+#include <Gui/MainWindow.h>
 #include <Gui/ViewProviderDocumentObject.h>
 #include <src/App/InitApplication.h>
 
 namespace
 {
-
-// Earlier Gui suites clear MainThreadSignal hooks in TearDown while
-// Gui::Application::Instance stays alive. This suite then skips construction
-// and isGuiThread() is false for the rest of the process. Put the production
-// hooks back for these tests only, and restore whatever was installed before.
-App::Test::MainThreadSignalHooks previousMainThreadHooks {};
-bool restoredClearedMainThreadHooks = false;
 
 class ViewProviderPropertyMutationCloseGuard: public ::testing::Test
 {
@@ -50,19 +44,6 @@ protected:
             Gui::Application::initApplication();
             Gui::Application::initOpenInventor();
             new Gui::Application(true);
-        }
-        if (!App::MainThreadSignalConfig::hasHooks()) {
-            previousMainThreadHooks = App::Test::exchangeMainThreadSignalHooks({});
-            Gui::Application::reinstallMainThreadSignalHooks();
-            restoredClearedMainThreadHooks = true;
-        }
-    }
-
-    static void TearDownTestSuite()
-    {
-        if (restoredClearedMainThreadHooks) {
-            static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previousMainThreadHooks));
-            restoredClearedMainThreadHooks = false;
         }
     }
 
@@ -215,6 +196,25 @@ TEST_F(ViewProviderPropertyMutationCloseGuard, AppendDynamicPropertyObserverCann
           "assert vp.DynFromObserver == 3\n";
     runPython(script);
     expectDocumentSurvivedThenClose();
+}
+
+TEST_F(ViewProviderPropertyMutationCloseGuard, ApplicationCloseVetoLeavesDocumentOpen)
+{
+    if (!Gui::MainWindow::getInstance()) {
+        new Gui::MainWindow;
+    }
+    _guiDocument->markSkipSaveOnClose();
+    auto* app = Gui::Application::Instance;
+    ASSERT_TRUE(Gui::MainWindow::getInstance()->closeAllDocuments(false));
+    ASSERT_FALSE(app->isClosing());
+
+    const App::Document::PropertyMutationFrameGuard frame(*_document);
+    QCloseEvent event;
+    app->tryClose(&event);
+
+    EXPECT_FALSE(event.isAccepted());
+    EXPECT_FALSE(app->isClosing());
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _document);
 }
 
 TEST_F(ViewProviderPropertyMutationCloseGuard, PropertySignalChangedCannotCloseDocument)

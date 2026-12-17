@@ -435,7 +435,7 @@ TEST_F(
                 verifyRefused("Document::signalBeforeChangeObject");
                 if (!closeAllTested) {
                     closeAllTested = true;
-                    App::GetApplication().closeAllDocuments();
+                    EXPECT_FALSE(App::GetApplication().closeAllDocuments());
                     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
                     ASSERT_NE(_doc->executionLane(), nullptr);
                     EXPECT_FALSE(_doc->executionLane()->shutdownRequested());
@@ -1125,7 +1125,7 @@ TEST_F(PropertyMutationCloseGuardTest, BlockingInvokeRefusesSynchronousClose)
 
 TEST_F(PropertyMutationCloseGuardTest, CloseAllDocumentsClosesDocsWithoutMutationFrames)
 {
-    App::GetApplication().closeAllDocuments();
+    EXPECT_TRUE(App::GetApplication().closeAllDocuments());
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
     _doc = nullptr;
 }
@@ -1150,8 +1150,31 @@ TEST_F(PropertyMutationCloseGuardTest, ApplicationCloseRefusesActiveMutationFram
 {
     App::Document::PropertyMutationFrameGuard guard(*_doc);
     EXPECT_FALSE(App::GetApplication().closeDocument(_docName.c_str()));
-    App::GetApplication().closeAllDocuments();
+    EXPECT_FALSE(App::GetApplication().closeAllDocuments());
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+}
+
+TEST_F(PropertyMutationCloseGuardTest, CloseAllRefusesForeignFrameBeforeStoppingLanes)
+{
+    auto* lane = _doc->executionLane();
+    ASSERT_NE(lane, nullptr);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future();
+    std::jthread worker([&] {
+        App::Document::PropertyMutationFrameGuard guard(*_doc);
+        entered.set_value();
+        released.wait();
+    });
+    entered.get_future().wait();
+
+    EXPECT_FALSE(App::GetApplication().closeAllDocuments());
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    EXPECT_FALSE(lane->shutdownRequested());
+
+    release.set_value();
+    worker.join();
+    EXPECT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
 }
 
 }  // namespace

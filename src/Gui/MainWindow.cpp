@@ -1281,11 +1281,7 @@ bool MainWindow::closeAllDocuments(bool close)
         }
     }
 
-    if (close) {
-        App::GetApplication().closeAllDocuments();
-    }
-
-    return true;
+    return !close || App::GetApplication().closeAllDocuments();
 }
 
 void MainWindow::activateNextWindow()

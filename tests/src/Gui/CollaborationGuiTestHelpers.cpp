@@ -421,11 +421,7 @@ bool closeAllDocumentsWithoutBlockingGui(const bool close)
         }
     }
 
-    if (close) {
-        App::GetApplication().closeAllDocuments();
-    }
-
-    return true;
+    return !close || App::GetApplication().closeAllDocuments();
 }
 
 void recomputeWithoutBlockingGui(App::Document& document, const char* coalescingKey)

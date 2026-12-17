@@ -177,8 +177,9 @@ void GUIApplication::commitData(QSessionManager& manager)
     else {
         // no user interaction allowed, thus close all documents and
         // the main window
-        App::GetApplication().closeAllDocuments();
-        Gui::getMainWindow()->close();
+        if (!App::GetApplication().closeAllDocuments() || !Gui::getMainWindow()->close()) {
+            manager.cancel();
+        }
     }
 }
 
