@@ -1508,11 +1508,14 @@ def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, 
         module, stem = library.parts[1], library.stem
         gui = stem.endswith("Gui")
         programs = {stem} if gui else {stem, stem.removesuffix("App"), module}
+        init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
         if stem != "AssemblyGui" and any(
             (tree / "tests" / f"{name}_tests_run").is_file() for name in programs
         ):
+            if (output == "Mod/PartDesign/_PartDesign.so"
+                    and "TestPartDesignApp" in registered_suites(init)):
+                suites.append(("PartDesignTests.TestShapeBinder.TestSubShapeBinder", False))
             continue
-        init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
         suites += [(name, gui) for name in registered_suites(init)]
     return list(dict.fromkeys(suites))
 

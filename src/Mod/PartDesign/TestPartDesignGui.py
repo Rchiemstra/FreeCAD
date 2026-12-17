@@ -409,6 +409,37 @@ class TestSubShapeBinder(unittest.TestCase):
 
         self.assertEqual(packed_color, color)
 
+    def testSynchronizeFrozenBinderInNestedBody(self):
+        doc = self.Doc
+        outer = doc.addObject("App::Part", "Outer")
+        outer.Placement.Base = App.Vector(10, 0, 0)
+        body = doc.addObject("PartDesign::Body", "Body")
+        outer.addObject(body)
+        source = doc.addObject("Part::Feature", "Source")
+        source.Shape = Part.makeBox(2, 3, 4)
+        source.Placement.Base = App.Vector(4, 0, 0)
+        binder = body.newObject("PartDesign::SubShapeBinder", "Binder")
+        binder.Support = [(source, [""])]
+        recompute_document(doc)
+
+        binder.BindMode = "Frozen"
+        source.Shape = Part.makeBox(5, 3, 4)
+        source.Placement.Base = App.Vector(4, 0, 0)
+        recompute_document(doc)
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+
+        FreeCADGui.Selection.clearSelection()
+        try:
+            FreeCADGui.Selection.addSelection(outer, "Body.Binder.")
+            # Edit mode 0 invokes the binder's Synchronize action.
+            FreeCADGui.activeDocument().setEdit(binder.Name, 0)
+        finally:
+            FreeCADGui.Selection.clearSelection()
+
+        self.assertEqual(binder.Context, (outer, "Body.Binder."))
+        self.assertAlmostEqual(binder.Shape.Volume, 60)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -6)
+
 
 class TestDatumPlane(unittest.TestCase):
     def setUp(self):

@@ -956,6 +956,20 @@ class ToolSmokeTests(unittest.TestCase):
                  ("TestPartPreview", True)],
             )
 
+    def test_native_partdesign_coverage_also_runs_python_binder_cases(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "PartDesign" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['TestPartDesignApp']\n")
+            output = "Mod/PartDesign/_PartDesign.so"
+            self.assertEqual(gate.functional_suites(tree, [output]), [("TestPartDesignApp", False)])
+            (tree / "tests").mkdir()
+            (tree / "tests" / "PartDesign_tests_run").touch()
+            self.assertEqual(gate.functional_suites(tree, [output]), [
+                ("PartDesignTests.TestShapeBinder.TestSubShapeBinder", False),
+            ])
+
     def test_a_gui_suite_gets_a_display_and_a_home_of_its_own(self):
         calls = []
 
