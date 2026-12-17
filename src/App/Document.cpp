@@ -7903,13 +7903,9 @@ bool Document::LinkSearchReads::admit(const DocumentObject* object)
         return true;
     }
     const auto snapshot = captured.find(object);
-    const auto attachment = snapshot == captured.end()
-        ? Internal::recomputeObjectAttachment(object)
-        : std::optional {snapshot->second};
-    if (!attachment) {
-        return false;
-    }
-    auto read = Document::readObjectAttachment(*attachment);
+    auto read = snapshot == captured.end()
+        ? Document::readAttachedObject(object)
+        : Document::readObjectAttachment(snapshot->second);
     if (!read) {
         return false;
     }
@@ -10113,7 +10109,15 @@ std::unique_ptr<Document::XLinkObjectRead> Document::admitXLinkObjectLocked(
 }
 
 std::unique_ptr<Document::XLinkObjectRead>
-Document::readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment)
+Document::readAttachedObject(const DocumentObject* object)
+{
+    const auto attachment = Internal::recomputeObjectAttachment(object);
+    return attachment ? readObjectAttachment(*attachment) : nullptr;
+}
+
+std::unique_ptr<Document::XLinkObjectRead>
+Document::readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
+                               const DocumentObject* expected)
 {
     auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
         attachment.lifetimeGate.lock());
@@ -10124,7 +10128,7 @@ Document::readObjectAttachment(const Internal::RecomputeObjectAttachment& attach
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto target = Internal::lockRecomputeBindingLocked(attachment.target, attachment.incarnation);
     if (!Internal::isReadableXLinkAttachmentLocked(target.get())
-        || target->ownerDocument != document
+        || target->ownerDocument != document || (expected && target->object != expected)
         || document->d->clearingXLinkObjects) {
         return {};
     }
@@ -10541,8 +10545,7 @@ void Document::visitRootObjects(
             if (!attachment) {
                 continue;
             }
-            auto objectRead = readObjectAttachment(*attachment);
-            if (objectRead && objectRead->object() == object) {
+            if (auto objectRead = readObjectAttachment(*attachment, object)) {
                 roots.push_back(object);
                 admitted.push_back(std::move(objectRead));
             }

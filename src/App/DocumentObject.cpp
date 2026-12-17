@@ -899,8 +899,7 @@ void DocumentObject::visitInList(const bool recursive,
         });
     }
     for (const auto& [object, attachment] : parents) {
-        auto read = Document::readObjectAttachment(attachment);
-        if (read && read->object() == object) {
+        if (auto read = Document::readObjectAttachment(attachment, object)) {
             visitor(*object);
         }
     }
@@ -1041,11 +1040,7 @@ void DocumentObject::visitDependencyDocuments(
         if (admitted.contains(object)) {
             return true;
         }
-        const auto attachment = Internal::recomputeObjectAttachment(object);
-        if (!attachment) {
-            return false;
-        }
-        auto read = Document::readObjectAttachment(*attachment);
+        auto read = Document::readAttachedObject(object);
         if (!read) {
             return false;
         }
@@ -1913,11 +1908,7 @@ void DocumentObject::visitParents(int depth, const std::function<void(ParentPath
 
 std::shared_ptr<DocumentObject> DocumentObject::retainAttachedObject(const DocumentObject* object)
 {
-    const auto attachment = Internal::recomputeObjectAttachment(object);
-    if (!attachment) {
-        return {};
-    }
-    auto read = Document::readObjectAttachment(*attachment);
+    auto read = Document::readAttachedObject(object);
     if (!read) {
         return {};
     }
@@ -1928,11 +1919,7 @@ std::shared_ptr<DocumentObject> DocumentObject::retainAttachedObject(const Docum
 void DocumentObject::visitAttachedObject(
     const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor)
 {
-    const auto attachment = Internal::recomputeObjectAttachment(object);
-    if (!attachment) {
-        return;
-    }
-    auto read = Document::readObjectAttachment(*attachment);
+    auto read = Document::readAttachedObject(object);
     if (!read) {
         return;
     }
@@ -1950,8 +1937,8 @@ bool DocumentObject::postAttachedPairToOwner(
     if (!ownerAttachment) {
         return false;
     }
-    auto ownerRead = Document::readObjectAttachment(*ownerAttachment);
-    if (!ownerRead || ownerRead->object() != object) {
+    auto ownerRead = Document::readObjectAttachment(*ownerAttachment, object);
+    if (!ownerRead) {
         return true;
     }
     auto* lane = ownerRead->object()->getDocument()->executionLane();
@@ -1994,8 +1981,8 @@ void DocumentObject::visitAttachedParents(
         if (admitted.contains(object)) {
             return true;
         }
-        auto read = Document::readObjectAttachment(attachment);
-        if (!read || read->object() != object) {
+        auto read = Document::readObjectAttachment(attachment, object);
+        if (!read) {
             return false;
         }
         admitted.emplace(object, std::move(read));
@@ -2748,8 +2735,8 @@ void DocumentObject::visitPropertyUses(
         if (objects.contains(object)) {
             return true;
         }
-        auto read = Document::readObjectAttachment(attachment);
-        if (!read || read->object() != object) {
+        auto read = Document::readObjectAttachment(attachment, object);
+        if (!read) {
             return false;
         }
         auto* document = read->object()->getDocument();

@@ -2304,7 +2304,10 @@ private:
     class LinkSearchReads;
 
     [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
-    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment);
+    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
+                         const DocumentObject* expected = nullptr);
+    [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
+    readAttachedObject(const DocumentObject* object);
     void visitLinksTo(
         const DocumentObject* object, int options, int maxCount,
         const std::function<void(const std::set<DocumentObject*>&)>& visitor) const;

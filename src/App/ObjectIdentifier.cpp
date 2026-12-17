@@ -88,8 +88,8 @@ struct ObjectIdentifier::ReadScope::State
         if (!readDocument(attachment.lifetimeGate.lock())) {
             return false;
         }
-        auto read = Document::readObjectAttachment(attachment);
-        if (!read || read->object() != object) {
+        auto read = Document::readObjectAttachment(attachment, object);
+        if (!read) {
             return false;
         }
         objects.emplace(object, std::move(read));
@@ -129,8 +129,8 @@ struct ObjectIdentifier::ReadScope::State
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
             attachments.reserve(document->d->xlinkTargets.size());
             for (const auto& [name, entry] : document->d->xlinkTargets) {
-                if (const auto token = entry.lock(); token && token->attached
-                    && token->ownerDocument == document) {
+                if (const auto token = Internal::lockAttachedRecomputeTargetLocked(entry);
+                    token && token->ownerDocument == document) {
                     attachments.emplace_back(token->object, Internal::RecomputeObjectAttachment {
                         token, token->lifetimeGate, document, token->attachmentId});
                 }
@@ -138,8 +138,8 @@ struct ObjectIdentifier::ReadScope::State
         }
         std::unique_ptr<Document::XLinkObjectRead> match;
         for (const auto& [object, attachment] : attachments) {
-            auto read = Document::readObjectAttachment(attachment);
-            if (read && read->object() == object && strcmp(object->Label.getValue(), label) == 0) {
+            auto read = Document::readObjectAttachment(attachment, object);
+            if (read && strcmp(object->Label.getValue(), label) == 0) {
                 if (match) {
                     return {nullptr, true};
                 }
