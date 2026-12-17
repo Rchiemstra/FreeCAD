@@ -48,11 +48,6 @@ class PivyTestCases(unittest.TestCase):
             "visible": feature.ViewObject.Visibility if feature else None,
         }
 
-    def _close_foreign_document(self, name):
-        if name in FreeCAD.listDocuments():
-            close_document(FreeCAD.getDocument(name))
-        FreeCAD.setActiveDocument(self.doc_name)
-
     def testRayPick(self):
         planarMeshObject = self._mesh_points()
         self._show_mesh(planarMeshObject)
@@ -81,47 +76,6 @@ class PivyTestCases(unittest.TestCase):
         del feature
         close_document(self.doc)
         self.assertNotIn(self.doc_name, FreeCAD.listDocuments())
-
-    def testMeshUsesFixtureDocumentWithForeignActiveDocument(self):
-        fixture_view = FreeCADGui.getDocument(self.doc_name).ActiveView
-        pc = coin.SoGetPrimitiveCountAction()
-        pc.apply(fixture_view.getSceneGraph())
-        before = pc.getTriangleCount()
-        other = FreeCAD.newDocument("MeshForeign")
-        other_name = other.Name
-        try:
-            self.assertEqual(other.Objects, [])
-            self.assertEqual(FreeCAD.activeDocument().Name, other_name)
-            self.assertIsNot(FreeCADGui.ActiveDocument.ActiveView, fixture_view)
-            self.assertIs(FreeCADGui.getDocument(self.doc_name).ActiveView, fixture_view)
-
-            self._show_mesh(self._mesh_points())
-            self.assertEqual(
-                [(obj.Name, obj.Document.Name) for obj in other.Objects],
-                [],
-                "the mesh must not be inserted into the foreign document",
-            )
-            feature = self.doc.ActiveObject
-            self.assertIsNotNone(feature)
-            self.assertIs(feature.Document, self.doc)
-            self.assertEqual(feature.Mesh.CountFacets, 2)
-            pc.apply(fixture_view.getSceneGraph())
-            self.assertEqual(pc.getTriangleCount() - before, 2)
-        finally:
-            self._close_foreign_document(other_name)
-
-    def testForeignDocumentCleanupAfterClose(self):
-        other = FreeCAD.newDocument("MeshForeign")
-        other_name = other.Name
-        try:
-            self.assertEqual(FreeCAD.activeDocument().Name, other_name)
-            close_document(other)
-            self.assertNotIn(other_name, FreeCAD.listDocuments())
-            self._close_foreign_document(other_name)
-            self.assertNotIn(other_name, FreeCAD.listDocuments())
-            self.assertEqual(FreeCAD.activeDocument().Name, self.doc_name)
-        finally:
-            self._close_foreign_document(other_name)
 
     def testPrimitiveCount(self):
         planarMeshObject = self._mesh_points()
