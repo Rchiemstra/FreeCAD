@@ -21,9 +21,7 @@ class LabelReferenceUpdatesTestAccess;
 class RetiredRedoBatch final
 {
 public:
-    using BeforeDelete = void (*)(void*, Transaction&) noexcept;
-    RetiredRedoBatch(void* context = nullptr, BeforeDelete beforeDelete = nullptr) noexcept
-        : context(context), beforeDelete(beforeDelete) {}
+    RetiredRedoBatch() noexcept = default;
     RetiredRedoBatch(RetiredRedoBatch&&) noexcept = default;
     RetiredRedoBatch(const RetiredRedoBatch&) = delete;
     RetiredRedoBatch& operator=(const RetiredRedoBatch&) = delete;
@@ -32,8 +30,6 @@ public:
     std::list<Transaction*>& records() noexcept { return transactions; }
 private:
     std::list<Transaction*> transactions;
-    void* context;
-    BeforeDelete beforeDelete;
 };
 // Native Label reference effects join the prepared operation's rollback and
 // publication boundary. Only the coordinator can establish this context.

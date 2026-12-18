@@ -133,9 +133,6 @@ void App::Internal::RetiredRedoBatch::retire() noexcept
     while (!transactions.empty()) {
         std::unique_ptr<Transaction> transaction(transactions.front());
         transactions.pop_front();
-        if (beforeDelete) {
-            beforeDelete(context, *transaction);
-        }
     }
 }
 
@@ -2250,15 +2247,12 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // A failed operation keeps redo only after a complete rollback; document
     // metadata and sticky dirty state are outside the native transaction.
     // Successful edits retire the branch only after model commitment.
-    Internal::RetiredRedoBatch retiredRedos(this, [](void* owner, Transaction& transaction) noexcept {
-        static_cast<Document*>(owner)->discardTransactionFileState(transaction.getID());
-    });
+    Internal::RetiredRedoBatch retiredRedos;
     if (d->collaborationRedoHistoryParked) {
         if ((committed && d->collaborationHistoryChanged)
             || Internal::PreparedLabelReferenceUpdates::hasUnrestoredChanges(*this)) {
+            // Retire both live and parked branches with their own document metadata.
             Internal::PreparedLabelReferenceUpdates::clearRedos(*this, &retiredRedos);
-            retiredRedos.records().splice(retiredRedos.records().end(), d->collaborationParkedRedos);
-            d->collaborationParkedRedoMap.clear();
         }
         else {
             std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
