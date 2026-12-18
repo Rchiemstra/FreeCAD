@@ -180,6 +180,7 @@ private:
                                         const App::DocumentObject& targetObj);
     static void rewriteDynamicPropertyPaths(const DocumentObject& source, const char* oldName,
         const DocumentObject& destination, const char* newName,
+        const std::function<void(PropertyExpressionContainer&)>& synchronousRewrite,
         std::shared_ptr<const std::atomic<MovePublication::State>> move = {});
 };
 

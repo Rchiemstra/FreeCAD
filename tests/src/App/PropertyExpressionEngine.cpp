@@ -72,7 +72,22 @@ public:
         return App::PropertyExpressionEngine::Copy();
     }
 
+    void onRenameDynamicProperty(const App::Property& property, const char* oldName) override
+    {
+        ++renameCount;
+        App::PropertyExpressionEngine::onRenameDynamicProperty(property, oldName);
+    }
+
+    void onMoveDynamicProperty(const App::Property& property,
+                               const App::DocumentObject& destination) override
+    {
+        ++moveCount;
+        App::PropertyExpressionEngine::onMoveDynamicProperty(property, destination);
+    }
+
     mutable unsigned copyCount = 0;
+    unsigned renameCount = 0;
+    unsigned moveCount = 0;
 };
 }
 
@@ -266,6 +281,39 @@ TEST_F(CrossDocumentExpressionRecomputeTest, derivedExpressionEngineKeepsVirtual
     ASSERT_TRUE(_driven->redo());
     ASSERT_EQ(engine->getExpressions().size(), 1U);
     EXPECT_EQ(engine->getExpressions().begin()->second->toString(), "2");
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, derivedEngineReceivesVirtualPropertySignals)
+{
+    using App::ExpressionHistoryTest::CopyObservingExpressionEngine;
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    if (CopyObservingExpressionEngine::getClassTypeId().isBad()) {
+        CopyObservingExpressionEngine::init();
+    }
+    auto* engine = dynamic_cast<CopyObservingExpressionEngine*>(
+        _drivenObject->addDynamicProperty(
+            CopyObservingExpressionEngine::getClassTypeId().getName(), "ObservedExpressions"));
+    ASSERT_NE(engine, nullptr);
+    auto* input = _sourceObject->addDynamicProperty("App::PropertyFloat", "InputValue");
+    ASSERT_NE(input, nullptr);
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(App::Expression::parse(
+        _drivenObject, _sourceName + "#Dims.InputValue")));
+
+    const auto renames = engine->renameCount;
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "RenamedInput"));
+    EXPECT_EQ(engine->renameCount, renames + 1);
+    EXPECT_NE(engine->getExpressions().at(path)->toString().find("RenamedInput"), std::string::npos);
+
+    auto* destination = _source->addObject<App::FeatureTest>("MovedOwner");
+    ASSERT_NE(destination, nullptr);
+    const auto moves = engine->moveCount;
+    auto* moved = _sourceObject->moveDynamicProperty(input, destination);
+    ASSERT_NE(moved, nullptr);
+    EXPECT_EQ(engine->moveCount, moves + 1);
+    const auto identifiers = engine->getExpressions().at(path)->getIdentifiers();
+    ASSERT_EQ(identifiers.size(), 1U);
+    EXPECT_EQ(identifiers.begin()->first.getProperty(), moved);
 }
 
 // Dynamic expression containers are independently owned properties. Their

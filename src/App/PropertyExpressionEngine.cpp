@@ -739,14 +739,16 @@ void PropertyExpressionContainer::slotRenameDynamicProperty(const App::Property&
         return;
     }
     const auto& owner = dynamicPropertyOwner(prop);
-    rewriteDynamicPropertyPaths(owner, oldName, owner, prop.getName());
+    rewriteDynamicPropertyPaths(owner, oldName, owner, prop.getName(),
+        [&](auto& container) { container.onRenameDynamicProperty(prop, oldName); });
 }
 
 void PropertyExpressionContainer::slotMoveDynamicProperty(const App::Property& prop,
                                                           const App::DocumentObject& targetObj)
 {
-    rewriteDynamicPropertyPaths(dynamicPropertyOwner(prop), prop.getName(), targetObj,
-                                prop.getName(), MovePublication::active());
+    rewriteDynamicPropertyPaths(dynamicPropertyOwner(prop), prop.getName(), targetObj, prop.getName(),
+        [&](auto& container) { container.onMoveDynamicProperty(prop, targetObj); },
+        MovePublication::active());
 }
 
 thread_local PropertyExpressionContainer::MovePublication*
@@ -779,17 +781,19 @@ PropertyExpressionContainer::MovePublication::active()
 
 void PropertyExpressionContainer::rewriteDynamicPropertyPaths(
     const DocumentObject& source, const char* oldName, const DocumentObject& destination,
-    const char* newName, std::shared_ptr<const std::atomic<MovePublication::State>> move)
+    const char* newName,
+    const std::function<void(PropertyExpressionContainer&)>& synchronousRewrite,
+    std::shared_ptr<const std::atomic<MovePublication::State>> move)
 {
     const auto from = DynamicPropertyPath::capture(source, oldName);
     auto to = &source == &destination ? from : DynamicPropertyPath::capture(destination, newName);
     to.name = newName;
-    const std::map<ObjectIdentifier, ObjectIdentifier> paths {
-        {from.bind(source), to.bind(destination)}};
     const auto originalLabel = ObjectIdentifier::ReadScope::captureDocumentLabel(
         from.attachment.lifetimeGate.lock());
 
-    visitExpressionContainers([&](auto& container) { container.renameObjectIdentifiers(paths); },
+    // Preserve the extension's original notification while the source signal
+    // owns its property arguments. Deferred history work uses captured values.
+    visitExpressionContainers(synchronousRewrite,
         [from, to, move, originalLabel](auto& container, const DocumentObject& owner) {
             if (move) {
                 const auto state = move->load(std::memory_order_acquire);
