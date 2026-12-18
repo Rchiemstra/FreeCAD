@@ -1479,13 +1479,19 @@ def registered_suites(init: Path) -> list[str]:
     ]
 
 
-def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
+def functional_suites(
+    tree: Path, linked_outputs: list[str], changed: set[str] | None = None,
+) -> list[tuple[str, bool]]:
     """(suite, needs a GUI) for instrumented core and module libraries.
 
     Run registered public workflows alongside native fixtures.
     """
     suites: list[tuple[str, bool]] = []
     if "lib/libFreeCADApp.so" in linked_outputs:
+        history_changed = bool(changed and changed & {
+            "src/App/Document.cpp", "src/App/Document.h",
+            "src/App/Transactions.cpp", "src/App/Transactions.h",
+        })
         registered = registered_suites(tree / "Mod" / "Test" / "Init.py")
         if "Document" in registered:
             document_cases = (
@@ -1493,7 +1499,18 @@ def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, 
                 "DocumentGroupCases",
                 "DocumentExpressionCases",
             )
+            if history_changed:
+                document_cases += ("UndoRedoCases",)
             suites.extend((f"Document.{case}", False) for case in document_cases)
+        if history_changed and (tree / "bin" / "FreeCAD").is_file():
+            if "GuiDocument" not in registered_suites(tree / "Mod" / "Test" / "InitGui.py"):
+                raise RuntimeError("transaction GUI coverage suite is not registered: GuiDocument")
+            replay_cases = (
+                "testNonStructuralCompatibilityUndoKeepsViewProvider",
+                "testStructuralCompatibilityRemovalUndoKeepsOneViewProvider",
+                "testFailedStructuralCompatibilityRemovalKeepsViewProvider",
+            )
+            suites.extend((f"GuiDocument.TestGuiDocument.{case}", True) for case in replay_cases)
     if "lib/libFreeCADGui.so" in linked_outputs:
         registered = registered_suites(tree / "Mod" / "Test" / "InitGui.py")
         for core_suite in ("TestCoreGuiLinkSelection", "TestCoreGuiPropertyUses"):
@@ -1729,7 +1746,7 @@ def run_cpp_coverage(
     env = coverage_run_environment(build_dir, lib_dir, build_library_redirect(private))
     tree = run_tree(build_dir, lib_dir, private, linked_outputs)
     binaries = relevant_test_binaries(tree, edges, linked_outputs, set(object_map))
-    suites = functional_suites(tree, linked_outputs)
+    suites = functional_suites(tree, linked_outputs, changed)
     if not binaries and not suites:
         binaries = binaries_to_run(tree, lib_dir, linked_outputs)
     def run_binary(binary: Path) -> int:

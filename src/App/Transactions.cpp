@@ -33,8 +33,13 @@
 
 #include "Transactions.h"
 #include "Document.h"
+#include "DocumentCollaborationService.h"
+#include "DocumentExecutionLane.h"
 #include "DocumentObject.h"
 #include "Property.h"
+#include "PropertyExpressionEngine.h"
+#include "private/DocumentP.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 
 FC_LOG_LEVEL_INIT("App", true, true)
@@ -55,53 +60,289 @@ Transaction::Transaction(int id)
     transID = id;
 }
 
+void Transaction::withdrawExpressionSnapshots()
+{
+    for (const auto& entry : _Objects.get<0>()) {
+        entry.second->withdrawExpressionSnapshots();
+    }
+}
+
 Transaction::~Transaction()
 {
-    auto& index = _Objects.get<0>();
-    for (const auto& It : index) {
-        if (It.second->status == TransactionObject::New) {
-            // If an object has been removed from the document the transaction
-            // status is 'New'. The 'pcNameInDocument' member serves as criterion
-            // to check whether the object is part of the document or not.
-            // Note, it's possible that the transaction status is 'New' while the
-            // object is (again) part of the document. This usually happens when
-            // a previous removal is undone.
-            // Thus, if the object has been removed, i.e. the status is 'New' and
-            // is still not part of the document the object must be destroyed not
-            // to cause a memory leak. This usually is the case when the removal
-            // of an object is not undone or when an addition is undone.
+    // Expression copies may retain owners from other records in this transaction.
+    withdrawExpressionSnapshots();
+    for (const auto& entry : _Objects.get<0>()) {
+        entry.second->_detachedObject.reset();
+        delete entry.second;
+    }
+}
 
-            if (!It.first->isAttachedToDocument()) {
-                bool retained = false;
-                if (It.first->isDerivedFrom<DocumentObject>()) {
-                    const DocumentObject* obj = static_cast<const DocumentObject*>(It.first);
-                    auto* mutableObj = const_cast<DocumentObject*>(obj);
-                    if (Document* document = mutableObj->getDocument();
-                        document
-                        && document->retainRetiredObjectDuringCreationNotification(mutableObj)) {
-                        // A creation notification still owns the reference its
-                        // observers were given. The document destroys it when
-                        // the outermost notification returns.
-                        retained = true;
-                    }
-                    else {
-                        // #0003323: Crash when clearing transaction list
-                        // It can happen that when clearing the transaction list several objects
-                        // are destroyed with dependencies which can lead to dangling pointers.
-                        // When setting the 'Destroy' flag of an object the destructors of link
-                        // properties don't ry to remove backlinks, i.e. they don't try to access
-                        // possible dangling pointers.
-                        // An alternative solution is to call breakDependency inside
-                        // Document::_removeObject. Make this change in v0.18.
-                        mutableObj->setStatus(ObjectStatus::Destroy, true);
-                    }
+void Transaction::retireDetachedObject(const TransactionalObject* object)
+{
+    if (object->isDerivedFrom<DocumentObject>()) {
+        auto* documentObject = const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object));
+        PropertyExpressionContainer::withdrawEmbeddedOwner(documentObject->_recomputeBacklinkTarget);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            // The read stays on the native owner thread. Hand it the final
+            // retirement so a reentrant history clear can release this record.
+            if (auto* read = object->_detachedHistoryRead) {
+                read->retireOnExit = true;
+                return;
+            }
+        }
+        auto* document = documentObject->getDocument();
+        // The outermost creation notification still owns its reference.
+        if (document && document->retainRetiredObjectDuringCreationNotification(documentObject)) {
+            return;
+        }
+        // #0003323: link destructors must skip backlinks through already retired peers.
+        documentObject->setStatus(ObjectStatus::Destroy, true);
+    }
+    delete object;
+}
+
+namespace
+{
+thread_local const DocumentObject* detachedHistoryReadObject = nullptr;
+
+class PendingHistoryRewrite final
+{
+public:
+    explicit PendingHistoryRewrite(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& lifetime)
+    {
+        std::lock_guard lock(lifetime->mutex);
+        if (!lifetime->sealed && lifetime->historyReplayDepth == 0) {
+            gate = lifetime;
+            ++gate->pendingHistoryRewrites;
+        }
+    }
+
+    ~PendingHistoryRewrite()
+    {
+        release();
+    }
+
+    void release() noexcept
+    {
+        if (const auto lifetime = std::exchange(gate, {})) {
+            std::lock_guard lock(lifetime->mutex);
+            --lifetime->pendingHistoryRewrites;
+        }
+    }
+
+    PendingHistoryRewrite(const PendingHistoryRewrite&) = delete;
+    PendingHistoryRewrite& operator=(const PendingHistoryRewrite&) = delete;
+    PendingHistoryRewrite(PendingHistoryRewrite&&) noexcept = default;
+    explicit operator bool() const noexcept { return bool(gate); }
+
+private:
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+};
+}
+
+Internal::HistoryReplayAdmission::HistoryReplayAdmission(Document& document, Mode mode)
+{
+    if (mode == Mode::Compatibility) {
+        document.retryDetachedHistoryRewrites(true);
+    }
+    const auto lifetime = document.collaborationService().lifetimeGate();
+    if (!lifetime) {
+        return;
+    }
+    std::unique_lock lock(lifetime->mutex);
+    const auto thread = std::this_thread::get_id();
+    if (mode == Mode::Compatibility && lifetime->pendingHistoryRewrites != 0) {
+        const bool canRequest = !lifetime->sealed && !document.isCollaborationOwnerThread();
+        lock.unlock();
+        if (canRequest) {
+            const auto lane = DocumentExecutionLane::find(document.collaborationIdentity().instanceId);
+            if (lane) {
+                try {
+                    static_cast<void>(lane->postToOwner([lifetime, expected = &document] {
+                        const DocumentCollaborationService::LifecyclePin pin(lifetime,
+                            std::optional<const Document*>{expected});
+                        if (auto* owner = pin.document()) {
+                            owner->retryDetachedHistoryRewrites(true);
+                        }
+                    }));
                 }
-                if (!retained) {
-                    delete It.first;
+                catch (const DocumentWouldBlock&) {
+                    // Closing the owner will discard its retained history.
                 }
             }
         }
-        delete It.second;
+        return;
+    }
+    if ((mode == Mode::Compatibility && lifetime->sealed)
+        || (lifetime->historyReplayDepth != 0 && lifetime->historyReplayThread != thread)) {
+        return;
+    }
+    gate = lifetime;
+    gate->historyReplayThread = thread;
+    ++gate->historyReplayDepth;
+}
+
+Internal::HistoryReplayAdmission::~HistoryReplayAdmission()
+{
+    release();
+}
+
+void Internal::HistoryReplayAdmission::release() noexcept
+{
+    if (const auto lifetime = std::exchange(gate, {})) {
+        std::lock_guard lock(lifetime->mutex);
+        if (--lifetime->historyReplayDepth == 0) {
+            lifetime->historyReplayThread = {};
+        }
+    }
+}
+
+std::optional<std::future<bool>> Internal::DetachedHistoryObjectRead::post(
+    std::weak_ptr<RecomputeBacklinkTarget> target,
+    std::shared_ptr<CollaborationServiceLifetimeGate> gate,
+    const Document* expectedDocument,
+    std::function<void(const DocumentObject&)> visitor, Timing timing)
+{
+    const DocumentCollaborationService::LifecyclePin pin(gate, std::optional{expectedDocument});
+    auto* document = pin.document();
+    auto* lane = document ? document->executionLane() : nullptr;
+    if (!lane) {
+        return std::nullopt;
+    }
+    std::uint64_t custodyId;
+    {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        const auto owner = target.lock();
+        if (!owner || owner->detachedHistoryDocument != document || owner->attached
+            || owner->xlinkRetiring) {
+            return std::nullopt;
+        }
+        custodyId = owner->historyCustodyId;
+    }
+    auto pending = std::make_shared<PendingHistoryRewrite>(gate);
+    if (!*pending) {
+        return std::nullopt;
+    }
+    auto completion = std::make_shared<std::promise<bool>>();
+    auto result = completion->get_future();
+    auto attempt = [target = std::move(target), gate, expectedDocument, custodyId,
+                    visitor = std::move(visitor), pending = std::move(pending),
+                    completion = std::move(completion), reportedBusy = false]() mutable {
+        try {
+            const auto owner = target.lock();
+            const bool applied = owner && visitOwner(owner, gate, expectedDocument, visitor, custodyId);
+            pending->release();
+            completion->set_value(applied);
+        }
+        catch (const DocumentWouldBlock& error) {
+            if (!reportedBusy) {
+                FC_LOG("Deferred expression history rewrite. Retry history after the edit finishes: "
+                       << error.what());
+                reportedBusy = true;
+            }
+            return false;
+        }
+        catch (...) {
+            pending->release();
+            completion->set_exception(std::current_exception());
+            FC_ERR("Could not apply a queued expression history rewrite");
+        }
+        return true;
+    };
+    try {
+        static_cast<void>(lane->postToOwner(
+            [gate = std::move(gate), expectedDocument, timing, attempt = std::move(attempt)]() mutable {
+                const DocumentCollaborationService::LifecyclePin queuedPin(gate,
+                    std::optional{expectedDocument});
+                auto* ownerDocument = queuedPin.document();
+                if (!ownerDocument || !ownerDocument->isCollaborationOwnerThread()) {
+                    return;
+                }
+                ownerDocument->d->detachedHistoryRewrites.emplace_back(
+                    timing == Timing::Eager, std::move(attempt));
+                ownerDocument->retryDetachedHistoryRewrites(false);
+            }));
+        return result;
+    }
+    catch (const DocumentWouldBlock&) {
+        return std::nullopt;
+    }
+}
+
+bool Internal::DetachedHistoryObjectRead::reads(const DocumentObject* object) noexcept
+{
+    return object && object == detachedHistoryReadObject;
+}
+
+bool Internal::DetachedHistoryObjectRead::visit(
+    const std::shared_ptr<RecomputeBacklinkTarget>& target,
+    const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+    const Document* expectedDocument,
+    const std::function<void(const DocumentObject&)>& visitor)
+{
+    return visitOwner(target, gate, expectedDocument, visitor, std::nullopt);
+}
+
+bool Internal::DetachedHistoryObjectRead::visitOwner(
+    const std::shared_ptr<RecomputeBacklinkTarget>& target,
+    const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+    const Document* expectedDocument,
+    const std::function<void(const DocumentObject&)>& visitor,
+    std::optional<std::uint64_t> custodyId)
+{
+    const DocumentCollaborationService::LifecyclePin pin(gate, std::optional{expectedDocument});
+    auto* document = pin.document();
+    if (!document || !document->isCollaborationOwnerThread()) {
+        return false;
+    }
+    std::unique_lock commit(document->collaborationCommitMutex(), std::try_to_lock);
+    if (!commit.owns_lock() || document->isPerformingTransaction()
+        || document->testStatus(Document::Restoring)) {
+        if (custodyId) {
+            throw DocumentWouldBlock("The expression history document is editing");
+        }
+        return false;
+    }
+
+    DetachedHistoryObjectRead read;
+    document->beginCollaborationStableReadCapture();
+    const Base::ScopeGuard finishRead([&] { document->finishCollaborationStableReadCapture(); });
+    const DocumentObject* object;
+    {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        if (target->detachedHistoryDocument != document || target->attached || target->xlinkRetiring
+            || (custodyId && target->historyCustodyId != *custodyId)) {
+            return false;
+        }
+        object = target->object;
+        if (object->getDocument() != document) {
+            return false;
+        }
+        if (!object->_detachedHistoryRead) {
+            object->_detachedHistoryRead = &read;
+            read.outermostObject = object;
+        }
+    }
+    const auto* previous = std::exchange(detachedHistoryReadObject, object);
+    const Base::ScopeGuard restoreObject([&] { detachedHistoryReadObject = previous; });
+    visitor(*object);
+    return true;
+}
+
+Internal::DetachedHistoryObjectRead::~DetachedHistoryObjectRead()
+{
+    if (!outermostObject) {
+        return;
+    }
+    {
+        std::lock_guard lock(recomputeBacklinkMutex());
+        assert(outermostObject->_detachedHistoryRead == this);
+        outermostObject->_detachedHistoryRead = nullptr;
+    }
+    if (retireOnExit) {
+        Transaction::retireDetachedObject(outermostObject);
     }
 }
 
@@ -253,28 +494,28 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                     // it again: remove the parent's undo action. During
                     // deferred replay the nested removal record must keep
                     // owning the detached object until GUI cleanup finishes.
-                    // Ordinary merges still destroy it here.
-                    const auto* object = entry->first;
+                    // Retire it here once any active creation notification has returned.
                     parentIndex.erase(parentPos);
                     delete target;
-                    if (!object->isAttachedToDocument()) {
+                    if (nested->_detachedObject && !nested->_detachedObject->isAttachedToDocument()) {
                         if (retainCancelledObjects) {
                             ++entry;
                             continue;
                         }
-                        if (object->isDerivedFrom<DocumentObject>()) {
-                            // #0003323: suppress backlink teardown through
-                            // dangling peers.
-                            const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object))
-                                ->setStatus(ObjectStatus::Destroy, true);
-                        }
-                        delete object;
+                        nested->withdrawExpressionSnapshots();
+                        retireDetachedObject(nested->releaseDetachedObject());
+                    }
+                    else {
+                        static_cast<void>(nested->releaseDetachedObject());
                     }
                 }
                 else {
                     assert(target->status == TransactionObject::Chn);
                     target->status = TransactionObject::New;
                     target->_NameInDocument = std::move(nested->_NameInDocument);
+                    if (nested->_detachedObject) {
+                        target->claimDetachedObject(*nested->_detachedObject);
+                    }
                 }
                 break;
 
@@ -287,6 +528,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                 // cannot happen.
                 assert(target->status == TransactionObject::New);
                 if (target->status == TransactionObject::New) {
+                    static_cast<void>(target->releaseDetachedObject());
                     parentIndex.erase(parentPos);
                     delete target;
                 }
@@ -400,6 +642,15 @@ void Transaction::applyChecked(Document& Doc, bool forward)
 
 void Transaction::applyImpl(Document& Doc, bool forward, bool propagateErrors)
 {
+    if (Doc.collaborationLifecycleMutationBlocked()) {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        for (const auto& entry : _Objects.get<0>()) {
+            const auto* detached = entry.second->_detachedObject.get();
+            if (detached && detached->_detachedHistoryRead) {
+                throw Base::RuntimeError("Cannot replay while a detached history object is being read");
+            }
+        }
+    }
     std::string errMsg;
     try {
         auto& index = _Objects.get<0>();
@@ -407,7 +658,15 @@ void Transaction::applyImpl(Document& Doc, bool forward, bool propagateErrors)
             info.second->applyDel(Doc, const_cast<TransactionalObject*>(info.first));
         }
         for (auto& info : index) {
-            info.second->applyNew(Doc, const_cast<TransactionalObject*>(info.first));
+            auto& record = *info.second;
+            const Base::ScopeGuard releaseRestoredObject([&] {
+                // A creation observer can remove the object again. Its
+                // removal record keeps custody when it finishes detached.
+                if (record._detachedObject && record._detachedObject->isAttachedToDocument()) {
+                    static_cast<void>(record.releaseDetachedObject());
+                }
+            });
+            record.applyNew(Doc, const_cast<TransactionalObject*>(info.first));
         }
         for (auto& info : index) {
             if (propagateErrors) {
@@ -444,6 +703,56 @@ void Transaction::applyImpl(Document& Doc, bool forward, bool propagateErrors)
     }
 }
 
+namespace
+{
+std::string detachWithSavedName(TransactionalObject& object)
+{
+    std::string name;
+    if (const auto* documentObject = freecad_cast<const DocumentObject*>(&object)) {
+        if (const auto* attachedName = documentObject->getNameInDocument()) {
+            name = attachedName;
+        }
+    }
+    const auto* detachedName = object.detachFromDocument();
+    if (!detachedName) {
+        name.clear();
+    }
+    else if (name != detachedName) {
+        name = detachedName;
+    }
+    return name;
+}
+}  // namespace
+
+void Transaction::insertRemovalRecord(TransactionalObject& object, const TransactionalObject* before)
+{
+    std::unique_ptr<TransactionObject> record(
+        TransactionFactory::instance().createTransaction(object.getTypeId()));
+    if (!record) {
+        return;
+    }
+
+    // Allocate the node and make room in the index before detaching the object.
+    // Extract the record before calling virtual code so it remains private.
+    auto& order = _Objects.get<0>();
+    const auto entry = order.insert(order.end(), Info {&object, record.get()});
+    if (!entry.second) {
+        return;
+    }
+    auto node = order.extract(entry.first);
+    record->_NameInDocument = detachWithSavedName(object);
+    record->status = TransactionObject::New;
+
+    auto& index = _Objects.get<1>();
+    const auto anchor = before ? index.find(before) : index.end();
+    const auto position = anchor != index.end() && anchor->second->status == TransactionObject::New
+        ? _Objects.project<0>(anchor) : order.end();
+    if (order.insert(position, std::move(node)).inserted) {
+        record->claimDetachedObject(object);
+        record.release();
+    }
+}
+
 void Transaction::addObjectNewBefore(TransactionalObject* Obj, const TransactionalObject* before)
 {
     auto& index = _Objects.get<1>();
@@ -473,19 +782,7 @@ void Transaction::addObjectNewBefore(TransactionalObject* Obj, const Transaction
         return;
     }
 
-    auto* transactionObject = TransactionFactory::instance().createTransaction(Obj->getTypeId());
-    if (!transactionObject) {
-        return;
-    }
-    transactionObject->status = TransactionObject::New;
-    transactionObject->_NameInDocument = Obj->detachFromDocument();
-    auto& sequence = _Objects.get<0>();
-    const auto inserted = sequence.insert(
-        _Objects.project<0>(anchor),
-        Info {Obj, transactionObject});
-    if (!inserted.second) {
-        delete transactionObject;
-    }
+    insertRemovalRecord(*Obj, before);
 }
 
 void Transaction::addObjectNew(TransactionalObject* Obj)
@@ -502,17 +799,17 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
             delete first;
         }
         else {
+            pos->second->_NameInDocument = detachWithSavedName(*Obj);
+            // Publish the removal after detachment and name preparation succeed.
             pos->second->status = TransactionObject::New;
-            pos->second->_NameInDocument = Obj->detachFromDocument();
             // move item at the end to make sure the order of removal is kept
             auto& seq = _Objects.get<0>();
             seq.relocate(seq.end(), _Objects.project<0>(pos));
+            pos->second->claimDetachedObject(*Obj);
         }
     }
-    else if (auto To = TransactionFactory::instance().createTransaction(Obj->getTypeId())) {
-        To->status = TransactionObject::New;
-        To->_NameInDocument = Obj->detachFromDocument();
-        index.emplace(Obj, To);
+    else {
+        insertRemovalRecord(*Obj, nullptr);
     }
 }
 
@@ -535,7 +832,8 @@ void Transaction::addObjectDel(const TransactionalObject* Obj)
 
     // is it created in this transaction ?
     if (pos != index.end() && pos->second->status == TransactionObject::New) {
-        // remove completely from transaction
+        // Reattachment returns custody of the object to the document.
+        static_cast<void>(pos->second->releaseDetachedObject());
         delete pos->second;
         index.erase(pos);
     }
@@ -591,14 +889,84 @@ TransactionObject::TransactionObject() = default;
 
 TransactionObject::~TransactionObject()
 {
-    for (auto& v : _PropChangeMap) {
-        auto& data = v.second;
-        // If nameOrig is used, it means it is a transaction of a rename
-        // operation.  This operation does not interact with v.second.property,
-        // so it should not be deleted in that case.
-	if (data.nameOrig.empty()) {
-	    delete v.second.property;
-	}
+    withdrawExpressionSnapshots();
+    _detachedObject.reset();
+}
+
+void TransactionObject::publishDetachedOwnerLocked(const TransactionalObject& object,
+                                                        TransactionObject* owner)
+{
+    object._detachedTransactionOwner = owner;
+    if (const auto* feature = freecad_cast<const DocumentObject*>(&object)) {
+        auto& target = *feature->_recomputeBacklinkTarget;
+        target.detachedHistoryDocument = owner ? feature->_pDoc : nullptr;
+        ++target.historyCustodyId;
+    }
+}
+
+void TransactionObject::claimDetachedObject(const TransactionalObject& object)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (auto* previous = object._detachedTransactionOwner) {
+        if (previous == this) {
+            return;
+        }
+        assert(previous->_detachedObject.get() == &object);
+        static_cast<void>(previous->_detachedObject.release());
+    }
+    assert(!_detachedObject);
+    _detachedObject.reset(&object);
+    publishDetachedOwnerLocked(object, this);
+}
+
+const TransactionalObject* TransactionObject::releaseDetachedObject() noexcept
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    auto* object = _detachedObject.release();
+    if (object) {
+        assert(object->_detachedTransactionOwner == this);
+        publishDetachedOwnerLocked(*object, nullptr);
+    }
+    return object;
+}
+
+void TransactionObject::RetireDetachedObject::operator()(const TransactionalObject* object) const
+{
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        publishDetachedOwnerLocked(*object, nullptr);
+    }
+    if (!object->isAttachedToDocument()) {
+        Transaction::retireDetachedObject(object);
+    }
+}
+
+void TransactionObject::withdrawExpressionSnapshots()
+{
+    for (const auto& [id, data] : _PropChangeMap) {
+        if (data.snapshot) {
+            PropertyExpressionContainer::withdrawTransactionSnapshot(data.snapshot.get());
+        }
+    }
+}
+
+
+void TransactionObject::PropData::captureSnapshot(const Property& original)
+{
+    auto copy = PropertyExpressionContainer::copyTransactionSnapshot(original);
+    retireSnapshot();
+    snapshot = std::move(copy);
+    property = snapshot.get();
+    propertyType = original.getTypeId();
+}
+
+void TransactionObject::PropData::retireSnapshot()
+{
+    if (snapshot) {
+        // A registry traversal can still hold a shared reference after the
+        // transaction stops owning the copy. Withdraw it at that boundary.
+        PropertyExpressionContainer::withdrawTransactionSnapshot(snapshot.get());
+        snapshot.reset();
     }
 }
 
@@ -655,6 +1023,15 @@ void TransactionObject::applyChnImpl(Document& Doc, TransactionalObject* pcObj, 
 {
     if (status == New || status == Chn) {
         if (auto* object = freecad_cast<DocumentObject*>(pcObj)) {
+            // An observer can remove a restored object before the property
+            // replay pass. Its history record still owns it until retirement.
+            if (status == New
+                && (!object->isAttachedToDocument() || object->getDocument() != &Doc)) {
+                if (propagateErrors) {
+                    throw Base::RuntimeError("Could not restore a transaction object to its document");
+                }
+                return;
+            }
             if (Document* document = object->getDocument()) {
                 for (auto& entry : _PropChangeMap) {
                     const Property* original = entry.second.propertyOrig;
@@ -871,9 +1248,7 @@ void TransactionObject::setProperty(const Property* pcProp)
         static_cast<DynamicProperty::PropData&>(data) =
             pcProp->getContainer()->getDynamicPropertyData(pcProp);
         data.propertyOrig = pcProp;
-        data.property = pcProp->Copy();
-        data.propertyType = pcProp->getTypeId();
-        data.property->setStatusValue(pcProp->getStatus());
+        data.captureSnapshot(*pcProp);
     }
 }
 
@@ -907,9 +1282,7 @@ void TransactionObject::arrangeMoveProperty(const Property* pcProp,
     }
 
     // the source information
-    data.property = pcProp->Copy();
-    data.propertyType = pcProp->getTypeId();
-    data.property->setStatusValue(pcProp->getStatus());
+    data.captureSnapshot(*pcProp);
     data.source = pcProp->getContainer();
 
     // the target information
@@ -934,7 +1307,7 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         return;
     }
     if (data.property) {
-        delete data.property;
+        data.retireSnapshot();
         data.property = nullptr;
     }
     data.propertyOrig = pcProp;
@@ -944,9 +1317,7 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         data.property = nullptr;
     }
     else {
-        data.property = pcProp->Copy();
-        data.propertyType = pcProp->getTypeId();
-        data.property->setStatusValue(pcProp->getStatus());
+        data.captureSnapshot(*pcProp);
     }
 }
 
@@ -1018,7 +1389,9 @@ void TransactionDocumentObject::applyNew(Document& Doc, TransactionalObject* pcO
 {
     if (status == New) {
         DocumentObject* obj = static_cast<DocumentObject*>(pcObj);
-        Doc._addObject(obj, _NameInDocument.c_str());
+        if (!Doc._addObject(obj, _NameInDocument.c_str())) {
+            return;
+        }
 
         // make sure the backlinks of all linked objects are updated
         {

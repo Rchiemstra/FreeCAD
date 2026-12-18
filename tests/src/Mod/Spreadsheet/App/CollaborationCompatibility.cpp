@@ -1736,3 +1736,242 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, cellHistoryRetiresAddressMappi
         }
     }
 }
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, relabelUpdatesFormulaInCellUndoHistory)
+{
+    ScopedTemporaryDirectory files("spreadsheet-history-relabel-");
+    const auto sourceName = App::GetApplication().getUniqueDocumentName("spreadsheetHistorySource");
+    auto* source = App::GetApplication().newDocument(sourceName.c_str());
+    ASSERT_NE(source, nullptr);
+    Base::ScopeGuard closeSource([&] { App::GetApplication().closeDocument(sourceName.c_str()); });
+    auto* input = source->addObject<App::FeatureTest>("Input");
+    ASSERT_NE(input, nullptr);
+    input->Integer.setValue(7);
+
+    ASSERT_TRUE(source->saveAs((files.path / "source.FCStd").string().c_str()));
+    ASSERT_TRUE(_document->saveAs((files.path / "driven.FCStd").string().c_str()));
+    source->Label.setValue("Spreadsheet History Before");
+    _sheet->setCell("A1", "=<<Spreadsheet History Before>>#Input.Integer + 2");
+    ASSERT_TRUE(_document->recompute());
+    const auto cellValue = [&] {
+        const auto* value = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A1"));
+        EXPECT_NE(value, nullptr);
+        return value ? value->getValue() : 0L;
+    };
+    ASSERT_EQ(cellValue(), 9);
+
+    _document->openTransaction("Replace formula");
+    _sheet->setCell("A1", "=4");
+    ASSERT_TRUE(_document->recompute());
+    _document->commitTransaction();
+    ASSERT_EQ(cellValue(), 4);
+    source->Label.setValue("Spreadsheet History After");
+
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        ASSERT_TRUE(_document->undo());
+        ASSERT_TRUE(_document->recompute());
+        const auto* cell = _sheet->getCell(App::CellAddress("A1"));
+        ASSERT_NE(cell, nullptr);
+        std::string formula;
+        ASSERT_TRUE(cell->getStringContent(formula));
+        EXPECT_EQ(formula, "=<<Spreadsheet History After>>#Input.Integer + 2");
+        EXPECT_EQ(cellValue(), 9);
+
+        ASSERT_TRUE(_document->redo());
+        ASSERT_TRUE(_document->recompute());
+        EXPECT_EQ(cellValue(), 4);
+    }
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, propertyRenameUpdatesFormulaInCellUndoHistory)
+{
+    ScopedTemporaryDirectory files("spreadsheet-history-property-rename-");
+    auto& application = App::GetApplication();
+    const auto sourceName = application.getUniqueDocumentName("spreadsheetRenameSource");
+    auto* source = application.newDocument(sourceName.c_str());
+    ASSERT_NE(source, nullptr);
+    const Base::ScopeGuard closeSource([&] { application.closeDocument(sourceName.c_str()); });
+    auto* input = source->addObject<App::FeatureTest>("Input");
+    ASSERT_NE(input, nullptr);
+    auto* value = freecad_cast<App::PropertyInteger*>(
+        input->addDynamicProperty("App::PropertyInteger", "InputValue"));
+    ASSERT_NE(value, nullptr);
+    value->setValue(7);
+    ASSERT_TRUE(source->saveAs((files.path / "source.FCStd").string().c_str()));
+    ASSERT_TRUE(_document->saveAs((files.path / "driven.FCStd").string().c_str()));
+
+    const auto expectValue = [&](long expected) {
+        const auto* cellValue = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A1"));
+        ASSERT_NE(cellValue, nullptr);
+        EXPECT_EQ(cellValue->getValue(), expected);
+    };
+    const auto original = "=" + sourceName + "#Input.InputValue + 2";
+    _sheet->setCell("A1", original.c_str());
+    ASSERT_TRUE(_document->recompute());
+    expectValue(9);
+
+    _document->openTransaction("Replace formula");
+    _sheet->setCell("A1", "=4");
+    ASSERT_TRUE(_document->recompute());
+    _document->commitTransaction();
+    expectValue(4);
+    ASSERT_TRUE(input->renameDynamicProperty(value, "RenamedInput"));
+
+    const auto expected = "=" + sourceName + "#Input.RenamedInput + 2";
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        ASSERT_TRUE(_document->undo());
+        ASSERT_TRUE(_document->recompute());
+        const auto* cell = _sheet->getCell(App::CellAddress("A1"));
+        ASSERT_NE(cell, nullptr);
+        std::string formula;
+        ASSERT_TRUE(cell->getStringContent(formula));
+        EXPECT_EQ(formula, expected);
+        expectValue(9);
+
+        ASSERT_TRUE(_document->redo());
+        ASSERT_TRUE(_document->recompute());
+        expectValue(4);
+    }
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, explicitSourceMoveKeepsOtherSameLabelReference)
+{
+    ScopedTemporaryDirectory files("spreadsheet-move-shared-label-");
+    auto& application = App::GetApplication();
+    const auto sourceName = application.getUniqueDocumentName("spreadsheetUniqueSource");
+    const auto otherName = application.getUniqueDocumentName("spreadsheetOtherSource");
+    const auto targetName = application.getUniqueDocumentName("spreadsheetUniqueTarget");
+    auto* source = application.newDocument(sourceName.c_str());
+    auto* other = application.newDocument(otherName.c_str());
+    auto* target = application.newDocument(targetName.c_str());
+    ASSERT_TRUE(source && other && target);
+    const Base::ScopeGuard close([&] {
+        application.closeDocument(targetName.c_str());
+        application.closeDocument(otherName.c_str());
+        application.closeDocument(sourceName.c_str());
+    });
+    auto* origin = source->addObject<App::FeatureTest>("Origin");
+    auto* unrelated = other->addObject<App::FeatureTest>("Other");
+    auto* destination = target->addObject<App::FeatureTest>("Target");
+    ASSERT_TRUE(origin && unrelated && destination);
+    auto* input = freecad_cast<App::PropertyInteger*>(
+        origin->addDynamicProperty("App::PropertyInteger", "InputValue"));
+    auto* otherInput = freecad_cast<App::PropertyInteger*>(
+        unrelated->addDynamicProperty("App::PropertyInteger", "InputValue"));
+    ASSERT_TRUE(input && otherInput);
+    input->setValue(7);
+    otherInput->setValue(40);
+    ASSERT_TRUE(source->saveAs((files.path / "source.FCStd").string().c_str()));
+    ASSERT_TRUE(other->saveAs((files.path / "other.FCStd").string().c_str()));
+    ASSERT_TRUE(target->saveAs((files.path / "target.FCStd").string().c_str()));
+    ASSERT_TRUE(_document->saveAs((files.path / "driven.FCStd").string().c_str()));
+    source->Label.setValue("Shared Spreadsheet source label");
+    other->Label.setValue(source->Label.getValue());
+    ASSERT_STREQ(source->Label.getValue(), other->Label.getValue());
+    const auto firstFormula = "=" + sourceName + "#Origin.InputValue + 2";
+    const auto otherFormula = "=" + otherName + "#Other.InputValue + 1";
+    _sheet->setCell("A1", firstFormula.c_str());
+    _sheet->setCell("A2", otherFormula.c_str());
+    ASSERT_TRUE(_document->recompute());
+
+    const auto expect = [&](const char* address, long value, const std::string& reference) {
+        const auto* cellValue = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName(address));
+        ASSERT_NE(cellValue, nullptr);
+        EXPECT_EQ(cellValue->getValue(), value);
+        const auto* cell = _sheet->getCell(App::CellAddress(address));
+        ASSERT_NE(cell, nullptr);
+        std::string formula;
+        ASSERT_TRUE(cell->getStringContent(formula));
+        EXPECT_NE(formula.find(reference), std::string::npos) << formula;
+    };
+    expect("A1", 9, sourceName + "#Origin.InputValue");
+    expect("A2", 41, otherName + "#Other.InputValue");
+    auto* moved = freecad_cast<App::PropertyInteger*>(origin->moveDynamicProperty(input, destination));
+    ASSERT_NE(moved, nullptr);
+    ASSERT_TRUE(destination->renameDynamicProperty(moved, "MovedValue"));
+    moved->setValue(10);
+    ASSERT_TRUE(_document->recompute());
+    expect("A1", 12, targetName + "#Target.MovedValue");
+    expect("A2", 41, otherName + "#Other.InputValue");
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, detachedSheetReplaysForeignMoveThenRename)
+{
+    ScopedTemporaryDirectory files("spreadsheet-history-move-");
+    auto& application = App::GetApplication();
+    const auto sourceName = application.getUniqueDocumentName("spreadsheetMoveOrigin");
+    auto* source = application.newDocument(sourceName.c_str());
+    ASSERT_NE(source, nullptr);
+    const Base::ScopeGuard closeSource([&] { application.closeDocument(sourceName.c_str()); });
+    const auto destinationName = application.getUniqueDocumentName("spreadsheetMoveDestination");
+    auto* destination = application.newDocument(destinationName.c_str());
+    ASSERT_NE(destination, nullptr);
+    const Base::ScopeGuard closeDestination([&] { application.closeDocument(destinationName.c_str()); });
+    auto* origin = source->addObject<App::FeatureTest>("Origin");
+    auto* target = destination->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(origin, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* input = freecad_cast<App::PropertyFloat*>(
+        origin->addDynamicProperty("App::PropertyFloat", "InputValue"));
+    ASSERT_NE(input, nullptr);
+    input->setValue(7);
+    origin->Integer.setValue(5);
+    ASSERT_TRUE(source->saveAs((files.path / "origin.FCStd").string().c_str()));
+    ASSERT_TRUE(destination->saveAs((files.path / "destination.FCStd").string().c_str()));
+    ASSERT_TRUE(_document->saveAs((files.path / "driven.FCStd").string().c_str()));
+    origin->Label.setValue("Origin channel");
+    source->Label.setValue("Move origin channel");
+
+    const auto direct = "=" + sourceName + "#Origin.InputValue + 2";
+    _sheet->setCell("A1", direct.c_str());
+    _sheet->setCell("A2", "=<<Move origin channel>>#<<Origin channel>>.InputValue + 3");
+    _sheet->setCell("A3", "=sum(A1:A2)");
+    _sheet->setCell("A4", "=<<Move origin channel>>#<<Origin channel>>.Integer + 1");
+    ASSERT_TRUE(_document->recompute());
+    const auto expectValue = [&](const char* address, long value) {
+        const auto* cell = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName(address));
+        ASSERT_NE(cell, nullptr) << address;
+        EXPECT_EQ(cell->getValue(), value) << address;
+    };
+    expectValue("A1", 9);
+    expectValue("A2", 10);
+    expectValue("A3", 19);
+    expectValue("A4", 6);
+
+    ASSERT_NE(_document->openTransaction("Replace formulas"), 0);
+    _sheet->setCell("A1", "=40");
+    _sheet->setCell("A2", "=50");
+    ASSERT_TRUE(_document->recompute());
+    _document->commitTransaction();
+    ASSERT_NE(_document->openTransaction("Remove sheet"), 0);
+    _document->removeObject("Sheet");
+    _document->commitTransaction();
+    ASSERT_EQ(_document->getObject("Sheet"), nullptr);
+
+    auto* moved = freecad_cast<App::PropertyFloat*>(origin->moveDynamicProperty(input, target));
+    ASSERT_NE(moved, nullptr);
+    ASSERT_TRUE(target->renameDynamicProperty(moved, "MovedInput"));
+    moved->setValue(10);
+    source->Label.setValue("Move origin after relabel");
+    ASSERT_TRUE(_document->undo());
+    ASSERT_EQ(_document->getObject("Sheet"), _sheet);
+    ASSERT_TRUE(_document->undo());
+    ASSERT_TRUE(_document->recompute());
+    expectValue("A1", 12);
+    expectValue("A2", 13);
+    expectValue("A3", 25);
+    expectValue("A4", 6);
+    for (const char* address : {"A1", "A2"}) {
+        const auto* cell = _sheet->getCell(App::CellAddress(address));
+        ASSERT_NE(cell, nullptr);
+        std::string formula;
+        ASSERT_TRUE(cell->getStringContent(formula));
+        EXPECT_NE(formula.find(destinationName + "#Target.MovedInput"), std::string::npos) << formula;
+    }
+    const auto* relabeledCell = _sheet->getCell(App::CellAddress("A4"));
+    ASSERT_NE(relabeledCell, nullptr);
+    std::string formula;
+    ASSERT_TRUE(relabeledCell->getStringContent(formula));
+    EXPECT_NE(formula.find("<<Move origin after relabel>>"), std::string::npos) << formula;
+
+}

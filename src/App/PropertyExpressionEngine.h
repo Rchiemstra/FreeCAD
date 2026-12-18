@@ -24,6 +24,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <set>
 
@@ -42,6 +43,14 @@ class XMLReader;
 
 namespace App
 {
+class PropertyExpressionContainer;
+namespace Internal
+{
+struct RecomputeObjectAttachment;
+struct RecomputeBacklinkTarget;
+using ExpressionTransactionCopyFactory = PropertyExpressionContainer* (*)(
+    const PropertyExpressionContainer&);
+}  // namespace Internal
 
 class DocumentObject;
 class DocumentObjectExecReturn;
@@ -80,6 +89,17 @@ public:
     virtual void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) = 0;
 
 protected:
+    enum class RegistryPublication { Immediate, Deferred };
+
+    explicit PropertyExpressionContainer(RegistryPublication publication);
+    // Publish initialized state and its history copy factory together.
+    void publishExpressionContainer(Internal::ExpressionTransactionCopyFactory factory = nullptr);
+    void publishExpressionCopy(const PropertyExpressionContainer& source);
+    // History retirement also handles the rewrite because the copy is no longer replayable.
+    bool visitTransactionCopyOwner(const std::function<void(const DocumentObject&)>& visitor) const;
+    // Withdrawal prevents new registry lookups; it does not lease in-flight readers.
+    void withdrawExpressionContainer();
+
     /**
      * @brief Handle document relabeling.
      *
@@ -88,6 +108,8 @@ protected:
      * @param[in] doc The document that was relabeled.
      */
     virtual void onRelabeledDocument(const App::Document& doc) = 0;
+    virtual bool relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                                    const std::string& newLabel);
 
     /**
      * @brief Handle dynamic property renaming.
@@ -100,12 +122,66 @@ protected:
     virtual void onRenameDynamicProperty(const App::Property& prop, const char* oldName) = 0;
     virtual void onMoveDynamicProperty(const App::Property& prop,
                                        const App::DocumentObject& targetObj) = 0;
+    virtual void renameObjectIdentifiers(
+        const std::map<ObjectIdentifier, ObjectIdentifier>& paths) = 0;
+    virtual void rewriteRetainedObjectIdentifiers(
+        const std::map<ObjectIdentifier, ObjectIdentifier>& paths, const DocumentObject& owner) = 0;
+
+    static std::map<ObjectIdentifier, ObjectIdentifier>
+    renamedPropertyIdentifiers(const Property& property, const char* oldName);
+    static std::map<ObjectIdentifier, ObjectIdentifier>
+    movedPropertyIdentifiers(const Property& property, const DocumentObject& destination);
 
 private:
+    friend class Document;
+    friend class DocumentObject;
+    friend class DynamicProperty;
+    struct DynamicLifetime
+    {
+        ~DynamicLifetime();
+        Property* cleanerProperty = nullptr;
+        Property* clearedProperty = nullptr;
+        std::shared_ptr<std::string> deferredName;
+        std::shared_ptr<Property> deferredProperty;
+    };
+    class MovePublication
+    {
+    public:
+        enum class State { Pending, Completed, Failed };
+        MovePublication();
+        ~MovePublication();
+        MovePublication(const MovePublication&) = delete;
+        MovePublication& operator=(const MovePublication&) = delete;
+        void complete() noexcept;
+        static std::shared_ptr<const std::atomic<State>> active();
+
+    private:
+        static thread_local MovePublication* current;
+        MovePublication* previous;
+        std::shared_ptr<std::atomic<State>> state;
+    };
+    static void rebuildUndoDependencies(const Document& source,
+                                        const std::vector<const Document*>& dependents);
+    static void withdrawDocumentOwners(const Document& document);
+    void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
+    void publishDynamicLifetime(const std::shared_ptr<DynamicLifetime>& lifetime);
+    friend class Transaction;
+    static void withdrawEmbeddedOwner(
+        const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner);
+    friend class TransactionObject;
+    static std::shared_ptr<Property> copyTransactionSnapshot(const Property& original);
+    static void withdrawTransactionSnapshot(Property* property);
+    template<typename Callback, typename ForeignDetachedCallback>
+    static void visitExpressionContainers(const Callback& callback,
+                                          const ForeignDetachedCallback& foreignDetached);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);
     static void slotMoveDynamicProperty(const App::Property& prop,
                                         const App::DocumentObject& targetObj);
+    static void rewriteDynamicPropertyPaths(const DocumentObject& source, const char* oldName,
+        const DocumentObject& destination, const char* newName,
+        const std::function<void(PropertyExpressionContainer&)>& synchronousRewrite,
+        std::shared_ptr<const std::atomic<MovePublication::State>> move = {});
 };
 
 
@@ -172,6 +248,8 @@ public:
     std::map<App::ObjectIdentifier, const App::Expression*> getExpressions() const override;
     void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) override;
     void onRelabeledDocument(const App::Document& doc) override;
+    bool relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                            const std::string& newLabel) override;
     void onRenameDynamicProperty(const App::Property& prop, const char* oldName) override;
     void onMoveDynamicProperty(const App::Property& prop,
                                const App::DocumentObject& targetObj) override;
@@ -294,7 +372,9 @@ public:
      * @param[in] paths A map with the current and new object identifiers.
      */
     void
-    renameObjectIdentifiers(const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths);
+    renameObjectIdentifiers(const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths) override;
+    void rewriteRetainedObjectIdentifiers(
+        const std::map<ObjectIdentifier, ObjectIdentifier>& paths, const DocumentObject& owner) override;
 
     /**
      * @brief Create a canonical object identifier of the given object \a p.
@@ -326,6 +406,10 @@ protected:
     void hasSetValue() override;
 
 private:
+    explicit PropertyExpressionEngine(RegistryPublication publication);
+    static std::unique_ptr<PropertyExpressionEngine> createUnpublishedCopy();
+    std::unique_ptr<PropertyExpressionEngine> copyUnpublished() const;
+
     using Edge = std::pair<int, int>;
 // Note: use std::map instead of unordered_map to keep the binding order stable
 #if defined(FC_OS_MACOSX) || defined(FC_OS_BSD) || defined(_LIBCPP_VERSION)
@@ -378,6 +462,7 @@ private:
     std::unique_ptr<Private> pimpl;
 
     friend class AtomicPropertyChange;
+    friend class PropertyExpressionContainer;
 };
 
 }  // namespace App

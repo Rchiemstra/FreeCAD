@@ -2379,6 +2379,25 @@ class DocumentExpressionCases(unittest.TestCase):
         FreeCAD.closeDocument(self.Doc.Name)
         self.Doc = FreeCAD.openDocument(SaveName)
 
+    def testPlacementComponentWithMatchingObjectName(self):
+        obj = self.Doc.addObject("App::FeaturePython", "Parameters")
+        obj.addProperty("App::PropertyPlacement", "Placement")
+        obj.addProperty("App::PropertyLength", "Result")
+        obj.Placement = FreeCAD.Placement(FreeCAD.Vector(7, 0, 0), FreeCAD.Rotation())
+        named = self.Doc.addObject("App::FeaturePython", "Placement")
+        self.assertEqual(named.Name, "Placement")
+        obj.setExpression("Result", "Placement.Base.x")
+        self.Doc.recompute()
+        self.assertEqual(obj.Result.Value, 7)
+        obj.Placement = FreeCAD.Placement(FreeCAD.Vector(11, 0, 0), FreeCAD.Rotation())
+        self.Doc.recompute()
+        self.assertEqual(obj.Result.Value, 11)
+
+        named.addProperty("App::PropertyVectorDistance", "Base")
+        named.Base = FreeCAD.Vector(23, 0, 0)
+        self.assertEqual(obj.evalExpression("Placement.Base.x").Value, 23)
+        self.assertEqual(obj.evalExpression(".Placement.Base.x").Value, 11)
+
     def testCyclicDependencyOnPlacement(self):
         obj = self.Doc.addObject("App::FeaturePython", "Python")
         obj.addProperty("App::PropertyPlacement", "Placement")

@@ -287,6 +287,8 @@ struct DocumentP
     std::atomic<unsigned int> collaborationStableNotificationDepth {0};
     std::atomic<unsigned int> collaborationRecomputeTeardownDepth {0};
     std::recursive_mutex collaborationCommitMutex;
+    std::list<std::pair<bool, std::function<bool()>>> detachedHistoryRewrites;
+    bool retryingDetachedHistoryRewrites {false};
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
     // against concurrent getMutationReadiness() -> mustExecute() readers (shared lock)
     // without contending on collaborationCommitMutex or refusing concurrent readers.
@@ -315,10 +317,12 @@ struct DocumentP
     // returns, so observers that already hold the reference keep reading a live
     // object. Nested additions of the same object, such as an undo restoring
     // it, must not drop the outer pin early.
-    std::unordered_map<const DocumentObject*, unsigned int>
-        objectsDeliveringCreationNotifications;
-    std::unordered_map<const DocumentObject*, std::unique_ptr<DocumentObject>>
-        creationNotificationRetirements;
+    struct CreationNotification
+    {
+        unsigned int depth = 0;
+        std::unique_ptr<DocumentObject> retired;
+    };
+    std::unordered_map<const DocumentObject*, CreationNotification> creationNotifications;
     // Id and name that the next transaction will take
     // as soon as there is a change to the document
     int bookedTransaction {0};
@@ -365,13 +369,13 @@ struct DocumentP
     // as a grant; the removal handoff is a private, consumed stack value.
     const Internal::SpreadsheetCellClearOperation* collaborationSpreadsheetCellClear {nullptr};
     std::list<Transaction*> collaborationPreparedUndoSlot;
-    // Membership outlives any one participant's transaction record. Resolve
-    // addresses through the live application map before dereferencing, then
-    // check instance identity so a reused address cannot join an old group.
+    // Membership outlives any one participant's transaction record. Retain the
+    // document identity for matching and a gate for admitting a live member.
     struct HistoryGroupMember
     {
         Document* document;
         DocumentRevisionIdentityBinding identity;
+        std::weak_ptr<Internal::CollaborationServiceLifetimeGate> lifetime;
     };
     using HistoryGroup = std::vector<HistoryGroupMember>;
     std::map<int, std::shared_ptr<const HistoryGroup>> historyGroups;

@@ -16,6 +16,21 @@ class Transaction;
 namespace Internal
 {
 class LabelReferenceUpdatesTestAccess;
+
+// Owns detached redo records and transfers their list nodes without allocation.
+class RetiredRedoBatch final
+{
+public:
+    RetiredRedoBatch() noexcept = default;
+    RetiredRedoBatch(RetiredRedoBatch&&) noexcept = default;
+    RetiredRedoBatch(const RetiredRedoBatch&) = delete;
+    RetiredRedoBatch& operator=(const RetiredRedoBatch&) = delete;
+    ~RetiredRedoBatch();
+    void retire() noexcept;
+    std::list<Transaction*>& records() noexcept { return transactions; }
+private:
+    std::list<Transaction*> transactions;
+};
 // Native Label reference effects join the prepared operation's rollback and
 // publication boundary. Only the coordinator can establish this context.
 class AppExport PreparedLabelReferenceUpdates final
@@ -28,6 +43,8 @@ public:
     bool rollback() noexcept;
     void finish(bool committed) noexcept;
     static void admit(Document& source, Property& property);
+    // The caller must hold a lifecycle pin for owner before passing its identity.
+    static void admitOwner(Document& source, const Document* owner, bool hasUpdates = false);
     static void activate(Document& source);
     static void preserveRedo(Document& document);
     static void noteMutation(Document& document);
@@ -35,7 +52,7 @@ public:
     static bool presentationRefreshOnCallingThread() noexcept;
     static void invalidateRedos(Document& document);
     static void clearRedos(Document& document,
-                           std::list<Transaction*>* deferred = nullptr) noexcept;
+                           RetiredRedoBatch* deferred = nullptr) noexcept;
     static void failed(Document& source) noexcept;
     bool failed() const noexcept;
     class ReplayMode final
@@ -56,11 +73,15 @@ public:
 private:
     friend class App::DocumentCommitCoordinator;
     friend class App::Document;
+    friend class App::Property;
     friend class LabelReferenceUpdatesTestAccess;
     static std::atomic<void (*)(Document&)> finalizationTestHook;
     static std::atomic<void (*)()> rewriteTestHook;
     PreparedLabelReferenceUpdates(Document& source, bool retainUndoHistory);
     struct State;
+    static void admitRedoInvalidation(Document& document, const Property* property);
+    static void clearRedos(Document& document, RetiredRedoBatch* deferred,
+                           const State* admission) noexcept;
     std::unique_ptr<State> state;
 };
 

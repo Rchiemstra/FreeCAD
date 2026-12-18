@@ -60,6 +60,28 @@ private:
     const ObjectIdentifier owner; /**< Owner of expression */
 };
 
+class RenameRetainedExpressionVisitor final: public ExpressionVisitor
+{
+public:
+    RenameRetainedExpressionVisitor(const std::map<ObjectIdentifier, ObjectIdentifier>& paths,
+                                    ObjectIdentifier context)
+        : paths(paths)
+        , context(std::move(context))
+    {}
+
+    void visit(Expression& expression) override
+    {
+        modified |= renameObjectIdentifier(expression, paths, context);
+    }
+
+    int changed() const override { return modified; }
+
+private:
+    const std::map<ObjectIdentifier, ObjectIdentifier>& paths;
+    const ObjectIdentifier context;
+    bool modified = false;
+};
+
 template<class P>
 class UpdateElementReferenceExpressionVisitor: public ExpressionModifier<P>
 {
@@ -89,17 +111,19 @@ private:
 class RelabelDocumentExpressionVisitor: public ExpressionVisitor
 {
 public:
-    explicit RelabelDocumentExpressionVisitor(const App::Document& doc)
-        : doc(doc)
+    RelabelDocumentExpressionVisitor(const std::string& oldLabel, const std::string& newLabel)
+        : oldLabel(oldLabel)
+        , newLabel(newLabel)
     {}
 
     void visit(Expression& node) override
     {
-        this->relabeledDocument(node, doc.getOldLabel(), doc.Label.getStrValue());
+        this->relabeledDocument(node, oldLabel, newLabel);
     }
 
 private:
-    const App::Document& doc;
+    const std::string oldLabel;
+    const std::string newLabel;
 };
 
 template<class P>

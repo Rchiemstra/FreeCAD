@@ -106,6 +106,11 @@ void PropertyContainer::getPropertyList(std::vector<Property*> &List) const
     getPropertyData().getPropertyList(this,List);
 }
 
+void PropertyContainer::visitEmbeddedProperties(const std::function<void(Property*)>& visitor) const
+{
+    getPropertyData().visitProperties(this, visitor);
+}
+
 void PropertyContainer::visitProperties(const std::function<void(Property *)>& visitor) const
 {
     dynamicProps.visitProperties(visitor);

@@ -1176,11 +1176,13 @@ public:
 
     friend class Application;
     friend class Document;
+    friend class DocInfo;
     friend class PropertyXLink;
     friend class ExtensionContainer;
     friend class DocumentObjectPy;
     void visitInList(bool recursive, const std::function<void(DocumentObject&)>& visitor) const;
     friend class Transaction;
+    friend class TransactionObject;
     friend class ObjectExecution;
     friend class Internal::DocumentStructuralCompatibilityTestAccess;
 

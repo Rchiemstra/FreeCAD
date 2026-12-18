@@ -23,14 +23,19 @@
  ***************************************************************************/
 
 #include <algorithm>
+#include <mutex>
+#include <typeinfo>
 #include <boost/graph/topological_sort.hpp>
 #include <boost/unordered/unordered_map.hpp>
 #include <boost_graph_adjacency_list.hpp>
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
+#include <App/DocumentWouldBlock.h>
+#include <App/Transactions.h>
 #include <Base/Reader.h>
 #include <Base/Tools.h>
 #include <Base/Writer.h>
@@ -38,6 +43,7 @@
 
 #include "PropertyExpressionEngine.h"
 #include "ExpressionVisitors.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 
 FC_LOG_LEVEL_INIT("App", true);
@@ -49,80 +55,679 @@ namespace sp = std::placeholders;
 
 TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyExpressionContainer, App::PropertyXLinkContainer)
 
-static std::set<PropertyExpressionContainer*> _ExprContainers;
-
-PropertyExpressionContainer::PropertyExpressionContainer()
+namespace
 {
-    static bool inited;
-    if (!inited) {
-        inited = true;
-        GetApplication().signalRelabelDocument.connect(
-            PropertyExpressionContainer::slotRelabelDocument);
-        GetApplication().signalRenameDynamicProperty.connect(
-            PropertyExpressionContainer::slotRenameDynamicProperty);
-        GetApplication().signalMoveDynamicProperty.connect(
-            PropertyExpressionContainer::slotMoveDynamicProperty);
-        GetApplication().signalUndoDocument.connect([](const Document& source) {
-            // Engines rebuild their property-specific and hidden edges below.
-            // Other expression containers (notably Spreadsheet Cells) need
-            // the same restoration, with their own runtime dependency hooks.
-            for (auto* container : _ExprContainers) {
-                if (dynamic_cast<PropertyExpressionEngine*>(container)) {
-                    continue;
-                }
-                auto* owner = dynamic_cast<DocumentObject*>(container->getContainer());
-                if (!owner || !owner->isAttachedToDocument()
-                    || owner->getDocument() == &source) {
-                    continue;
-                }
-                const auto expressions = container->getExpressions();
-                bool affected = false;
-                for (const auto& binding : expressions) {
-                    if (!binding.second) {
-                        continue;
-                    }
-                    for (const auto& identifier : binding.second->getIdentifiers()) {
-                        affected |= identifier.first.getDocument() == &source;
-                    }
-                }
-                if (affected) {
-                    std::map<DocumentObject*, bool> deps;
-                    std::vector<std::string> labels;
-                    for (const auto& binding : expressions) {
-                        if (binding.second) {
-                            binding.second->getDepObjects(deps, &labels);
-                        }
-                    }
-                    container->registerLabelReferences(std::move(labels));
-                    container->updateDeps(std::move(deps));
-                    owner->clearOutListCache();
-                    container->StatusBits.set(Property::Touched);
-                }
+template<typename T>
+bool sameWeakOwner(const std::weak_ptr<T>& left, const std::weak_ptr<T>& right)
+{
+    return !left.owner_before(right) && !right.owner_before(left);
+}
+
+struct DynamicPropertyPath
+{
+    Internal::RecomputeObjectAttachment attachment;
+    std::string name;
+
+    static DynamicPropertyPath capture(const DocumentObject& owner, std::string name)
+    {
+        const auto attachment = Internal::recomputeObjectAttachment(&owner);
+        if (!attachment) {
+            throw Base::RuntimeError("Dynamic property owner is not attached to its document");
+        }
+        return {*attachment, std::move(name)};
+    }
+
+    // The caller supplies an admitted owner. The path alone cannot keep an
+    // object alive or resolve to a replacement with the same name.
+    ObjectIdentifier bind(const DocumentObject& owner) const
+    {
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            const auto target = Internal::lockRecomputeBindingLocked(attachment.target,
+                                                                    attachment.incarnation);
+            if (!target || target->object != &owner) {
+                throw Base::RuntimeError("Dynamic property owner attachment changed");
             }
+        }
+        return ObjectIdentifier(&owner, name);
+    }
+};
+
+const DocumentObject& dynamicPropertyOwner(const Property& property)
+{
+    const auto* owner = freecad_cast<const DocumentObject*>(property.getContainer());
+    if (!owner) {
+        throw Base::TypeError("Property must be owned by a document object.");
+    }
+    if (!property.hasName()) {
+        throw Base::RuntimeError("Property must have a name.");
+    }
+    return *owner;
+}
+
+// This synchronizes registry metadata only. A snapshot does not lease an
+// object: callers still need the existing owner/admission lifetime guarantees
+// while inspecting a container or invoking a callback.
+class ExpressionContainerRegistry
+{
+    using OwnerIndex = std::multimap<std::weak_ptr<Internal::RecomputeBacklinkTarget>,
+                                     PropertyExpressionContainer*, std::owner_less<void>>;
+
+public:
+    enum class View { All, Runtime };
+    using Token = std::shared_ptr<const char>;
+    struct AttachedOwner
+    {
+        Internal::RecomputeObjectAttachment attachment;
+        bool isEngine;
+    };
+
+    struct CopyOwner
+    {
+        std::weak_ptr<Internal::RecomputeBacklinkTarget> object;
+        std::weak_ptr<Internal::CollaborationServiceLifetimeGate> documentGate;
+        const Document* document;
+    };
+
+    struct Entry
+    {
+        PropertyExpressionContainer* container;
+        Token identity;
+        std::optional<AttachedOwner> attachedOwner;
+        bool detachedTransactionSnapshot = false;
+        std::optional<CopyOwner> copyOwner;
+        std::weak_ptr<PropertyExpressionContainer> ownedSnapshot;
+        Internal::ExpressionTransactionCopyFactory copyFactory = nullptr;
+        std::weak_ptr<void> dynamicLifetime;
+    };
+
+    struct CopyFactoryRegistration
+    {
+        Internal::ExpressionTransactionCopyFactory factory;
+        Token identity;
+    };
+
+    struct TransactionCopyOwner
+    {
+        std::optional<CopyOwner> owner;
+        bool withdrawn = false;
+    };
+
+    struct RewriteTarget
+    {
+        std::shared_ptr<void> lifetime;
+        PropertyExpressionContainer* container = nullptr;
+    };
+
+    void insert(PropertyExpressionContainer* container,
+                const PropertyExpressionContainer* source = nullptr,
+                Internal::ExpressionTransactionCopyFactory factory = nullptr)
+    {
+        std::lock_guard lock(mutex);
+        Entry entry {container, std::make_shared<const char>(0), {}, false, {}, {}, factory, {}};
+        if (const auto found = entries.find(source); found != entries.end()) {
+            entry.copyOwner = originalCopyOwner(found->second);
+        }
+        // Prepare the index node before the container is published. Attachment
+        // can then publish its owner without allocating after document insertion.
+        auto ownerNode = owners.extract(owners.emplace(OwnerIndex::key_type {}, container));
+        entries.emplace(container, Registration {std::move(entry), std::move(ownerNode)});
+    }
+
+    std::optional<CopyFactoryRegistration> copyFactory(const PropertyExpressionContainer* source)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(source);
+        if (found == entries.end() || !found->second.copyFactory) {
+            return std::nullopt;
+        }
+        return CopyFactoryRegistration {found->second.copyFactory, found->second.identity};
+    }
+
+    void publishTransactionSnapshot(const PropertyExpressionContainer* source,
+                                    const Token& identity,
+                                    const std::shared_ptr<PropertyExpressionContainer>& copy)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(source);
+        if (found == entries.end() || found->second.identity != identity) {
+            throw Base::RuntimeError("Cannot retain expression history after its source was withdrawn");
+        }
+        entries.emplace(copy.get(), Registration {
+            Entry {copy.get(), std::make_shared<const char>(0), {}, true,
+                   originalCopyOwner(found->second), copy, nullptr, {}}, {}});
+    }
+
+    void erase(PropertyExpressionContainer* container)
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = entries.find(container); found != entries.end()) {
+            static_cast<void>(extractOwner(found->second));
+            entries.erase(found);
+        }
+    }
+
+    void withdrawDocumentOwners(const Document& document)
+    {
+        std::lock_guard lock(mutex);
+        std::erase_if(entries, [&](const auto& registration) {
+            const auto& owner = registration.second.attachedOwner;
+            if (!owner || owner->attachment.ownerDocument != &document) {
+                return false;
+            }
+            static_cast<void>(extractOwner(registration.second));
+            return true;
         });
     }
-    _ExprContainers.insert(this);
+
+    void withdrawEmbeddedOwner(const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner)
+    {
+        std::lock_guard lock(mutex);
+        const auto [first, last] = owners.equal_range(owner);
+        for (auto it = first; it != last; ++it) {
+            entries.erase(it->second);
+        }
+        owners.erase(first, last);
+    }
+
+    void publishOwner(PropertyExpressionContainer* container,
+                      const AttachedOwner& owner)
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = entries.find(container); found != entries.end()) {
+            auto& entry = found->second;
+            if (!entry.attachedOwner
+                || !sameWeakOwner(entry.attachedOwner->attachment.target, owner.attachment.target)) {
+                auto node = entry.attachedOwner ? extractOwner(entry) : std::move(entry.unlinkedOwner);
+                if (!node) {
+                    return;
+                }
+                node.key() = owner.attachment.target;
+                owners.insert(std::move(node));
+            }
+            entry.attachedOwner = owner;
+        }
+    }
+
+    void publishDynamicLifetime(PropertyExpressionContainer* container,
+                                const std::shared_ptr<void>& lifetime)
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = entries.find(container); found != entries.end()) {
+            found->second.dynamicLifetime = lifetime;
+        }
+    }
+
+    void markDetachedTransactionSnapshot(const PropertyExpressionContainer* source,
+                                         const std::shared_ptr<PropertyExpressionContainer>& copy)
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = entries.find(copy.get()); found != entries.end()) {
+            found->second.detachedTransactionSnapshot = true;
+            found->second.ownedSnapshot = copy;
+            if (const auto original = entries.find(source); original != entries.end()) {
+                found->second.copyOwner = originalCopyOwner(original->second);
+            }
+        }
+    }
+
+    TransactionCopyOwner transactionCopyOwner(
+        const PropertyExpressionContainer* copy)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(copy);
+        if (found == entries.end()) {
+            return {{}, true};
+        }
+        if (!found->second.detachedTransactionSnapshot || !found->second.copyOwner) {
+            return {};
+        }
+        return {found->second.copyOwner};
+    }
+
+    // New registrations participate in the next traversal. Withdrawn entries
+    // are checked against their original identity before each callback.
+    std::vector<Entry> snapshot(View view = View::All)
+    {
+        std::lock_guard lock(mutex);
+        std::vector<Entry> result;
+        result.reserve(entries.size());
+        for (const auto& [container, entry] : entries) {
+            if (view == View::All || !entry.detachedTransactionSnapshot) {
+                result.push_back(entry);
+            }
+        }
+        return result;
+    }
+
+    bool contains(const Entry& entry, View view = View::All)
+    {
+        std::lock_guard lock(mutex);
+        auto it = entries.find(entry.container);
+        return it != entries.end() && it->second.identity == entry.identity
+            && (view == View::All || !it->second.detachedTransactionSnapshot);
+    }
+
+    RewriteTarget readRewriteTarget(const Entry& entry)
+    {
+        std::lock_guard lock(mutex);
+        const auto found = entries.find(entry.container);
+        if (found == entries.end() || found->second.identity != entry.identity) {
+            return {};
+        }
+        const auto& current = found->second;
+        if (!current.detachedTransactionSnapshot) {
+            if (!current.attachedOwner || !entry.attachedOwner) {
+                return {};
+            }
+            const auto& expected = entry.attachedOwner->attachment;
+            const auto& actual = current.attachedOwner->attachment;
+            if (actual.ownerDocument != expected.ownerDocument
+                || actual.incarnation != expected.incarnation
+                || !sameWeakOwner(actual.target, expected.target)
+                || !sameWeakOwner(actual.lifetimeGate, expected.lifetimeGate)) {
+                return {};
+            }
+            auto lifetime = current.dynamicLifetime.lock();
+            if (!lifetime && !sameWeakOwner(current.dynamicLifetime, std::weak_ptr<void>{})) {
+                return {};
+            }
+            return {std::move(lifetime), current.container};
+        }
+        // A retired registration must not acquire a new shared read, even if
+        // a previously admitted callback still keeps the copy alive.
+        auto snapshot = current.ownedSnapshot.lock();
+        auto* container = snapshot.get();
+        return {std::move(snapshot), container};
+    }
+
+private:
+    struct Registration: Entry
+    {
+        OwnerIndex::node_type unlinkedOwner;
+    };
+
+    OwnerIndex::node_type extractOwner(const Entry& entry)
+    {
+        if (entry.attachedOwner) {
+            const auto [first, last] = owners.equal_range(entry.attachedOwner->attachment.target);
+            for (auto it = first; it != last; ++it) {
+                if (it->second == entry.container) {
+                    return owners.extract(it);
+                }
+            }
+        }
+        return {};
+    }
+
+    static std::optional<CopyOwner> originalCopyOwner(const Entry& source)
+    {
+        if (source.attachedOwner) {
+            const auto& attachment = source.attachedOwner->attachment;
+            return CopyOwner {attachment.target, attachment.lifetimeGate, attachment.ownerDocument};
+        }
+        return source.copyOwner;
+    }
+
+    std::mutex mutex;
+    std::map<const PropertyExpressionContainer*, Registration> entries;
+    // Index published embedded owners so retirement can withdraw their
+    // registrations without calling into the object or allocating memory.
+    OwnerIndex owners;
+};
+
+ExpressionContainerRegistry& expressionContainers()
+{
+    // Containers can be destroyed during process teardown.
+    static auto* registry = new ExpressionContainerRegistry;
+    return *registry;
+}
+}  // namespace
+
+
+namespace App::Internal
+{
+// Only published attached owners can use this admission. The registry token
+// is metadata, not a lease; never hold its mutex while acquiring either lock.
+struct AttachedExpressionRead
+{
+    std::unique_ptr<Document::XLinkObjectRead> read;
+    std::unique_lock<std::recursive_mutex> lock;
+    DocumentObject* owner = nullptr;
+    ExpressionContainerRegistry::RewriteTarget target;
+    static std::optional<AttachedExpressionRead> admit(
+        const ExpressionContainerRegistry::Entry& entry);
+};
+
+std::optional<AttachedExpressionRead> AttachedExpressionRead::admit(
+    const ExpressionContainerRegistry::Entry& entry)
+{
+    const auto& attachment = entry.attachedOwner->attachment;
+    auto read = Document::readObjectAttachment(attachment);
+    if (!read) {
+        return std::nullopt;
+    }
+    auto* owner = read->object();
+    std::unique_lock lock(owner->getDocument()->collaborationCommitMutex(), std::try_to_lock);
+    if (!lock.owns_lock()) {
+        throw Base::RuntimeError(
+            "Cannot rebuild expression dependencies while a document is editing");
+    }
+    auto target = expressionContainers().readRewriteTarget(entry);
+    if (!target.container) {
+        return std::nullopt;
+    }
+    if (!target.lifetime && &owner->ExpressionEngine != target.container) {
+        bool embedded = false;
+        owner->visitEmbeddedProperties([&](Property* property) {
+            embedded |= property == target.container;
+        });
+        if (!embedded) {
+            return std::nullopt;
+        }
+    }
+    return AttachedExpressionRead {std::move(read), std::move(lock), owner, std::move(target)};
+}
+}  // namespace App::Internal
+
+void PropertyExpressionContainer::rebuildUndoDependencies(
+    const Document& source, const std::vector<const Document*>& dependents)
+{
+    if (dependents.empty()) {
+        return;
+    }
+    // Undo restores runtime edges before releasing the exact foreign owners
+    // admitted for this replay. A document outside that set is irrelevant.
+    for (const auto& entry : expressionContainers().snapshot(ExpressionContainerRegistry::View::Runtime)) {
+        if (!entry.attachedOwner
+            || std::ranges::find(dependents, entry.attachedOwner->attachment.ownerDocument)
+                == dependents.end()) {
+            continue;
+        }
+        const auto admitted = Internal::AttachedExpressionRead::admit(entry);
+        if (!admitted) {
+            continue;
+        }
+        auto& container = *admitted->target.container;
+        const auto expressions = container.getExpressions();
+        const bool affected = std::ranges::any_of(expressions, [&](const auto& binding) {
+            return binding.second && std::ranges::any_of(
+                binding.second->getIdentifiers(), [&](const auto& identifier) {
+                    return identifier.first.getDocument() == &source;
+                });
+        });
+        if (!affected) {
+            continue;
+        }
+        if (entry.attachedOwner->isEngine) {
+            static_cast<PropertyExpressionEngine&>(container).rebuildDependencies();
+        }
+        else {
+            std::map<DocumentObject*, bool> deps;
+            std::vector<std::string> labels;
+            for (const auto& binding : expressions) {
+                if (binding.second) {
+                    binding.second->getDepObjects(deps, &labels);
+                }
+            }
+            container.registerLabelReferences(std::move(labels));
+            container.updateDeps(std::move(deps));
+        }
+        admitted->owner->clearOutListCache();
+        container.StatusBits.set(Property::Touched);
+    }
+}
+
+// A registered transaction copy may follow the same object through reattachment.
+static std::optional<Internal::RecomputeObjectAttachment> currentCopyAttachment(
+    const ExpressionContainerRegistry::CopyOwner& owner,
+    const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto token = owner.object.lock();
+    if (token && token->attached && token->ownerDocument == owner.document
+        && token->lifetimeGate.lock() == gate) {
+        return Internal::RecomputeObjectAttachment {token, gate, owner.document, token->attachmentId};
+    }
+    return std::nullopt;
+}
+
+template<typename Callback, typename ForeignDetachedCallback>
+void PropertyExpressionContainer::visitExpressionContainers(const Callback& callback,
+                                                            const ForeignDetachedCallback& foreignDetached)
+{
+    auto& registry = expressionContainers();
+    for (const auto& entry : registry.snapshot()) {
+        if (entry.attachedOwner) {
+            if (const auto admitted = Internal::AttachedExpressionRead::admit(entry)) {
+                callback(*admitted->target.container);
+                continue;
+            }
+        }
+        const auto historyOwner = entry.attachedOwner
+            ? std::optional(ExpressionContainerRegistry::CopyOwner {
+                entry.attachedOwner->attachment.target, entry.attachedOwner->attachment.lifetimeGate,
+                entry.attachedOwner->attachment.ownerDocument})
+            : entry.copyOwner;
+        if (!historyOwner) {
+            continue;
+        }
+        const auto token = historyOwner->object.lock();
+        const auto gate = historyOwner->documentGate.lock();
+        if (!token || !gate) {
+            continue;
+        }
+        const auto rewrite = [&] {
+            const auto target = registry.readRewriteTarget(entry);
+            if (target.container) {
+                callback(*target.container);
+            }
+        };
+        if (entry.detachedTransactionSnapshot) {
+            if (const auto attachment = currentCopyAttachment(*historyOwner, gate)) {
+                if (const auto read = Document::readObjectAttachment(*attachment)) {
+                    std::unique_lock lock(read->object()->getDocument()->collaborationCommitMutex(),
+                                          std::try_to_lock);
+                    if (!lock.owns_lock()) {
+                        throw Base::RuntimeError("Cannot rewrite expression history while its document is editing");
+                    }
+                    rewrite();
+                }
+                continue;
+            }
+        }
+        bool detached = false;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            detached = token->detachedHistoryDocument == historyOwner->document && !token->attached;
+        }
+        if (detached && !Internal::DetachedHistoryObjectRead::visit(
+                token, gate, historyOwner->document, [&](const DocumentObject&) { rewrite(); })) {
+            if (!registry.contains(entry)) {
+                continue;
+            }
+            const auto queued = Internal::DetachedHistoryObjectRead::post(
+                historyOwner->object, gate, historyOwner->document,
+                [entry, foreignDetached](const DocumentObject& owner) {
+                    const auto target = expressionContainers().readRewriteTarget(entry);
+                    if (target.container) {
+                        foreignDetached(*target.container, owner);
+                    }
+                }, Internal::DetachedHistoryObjectRead::Timing::BeforeReplay);
+            if (!queued && registry.contains(entry)) {
+                throw Base::RuntimeError("Cannot queue a retained expression rewrite while its document is editing");
+            }
+        }
+    }
+}
+
+PropertyExpressionContainer::PropertyExpressionContainer()
+    : PropertyExpressionContainer(RegistryPublication::Immediate)
+{}
+
+PropertyExpressionContainer::PropertyExpressionContainer(RegistryPublication publication)
+{
+    static const bool hooksRegistered = [] {
+        // Roll back earlier connections if a later connection fails.
+        fastsignals::scoped_connection relabel(GetApplication().signalRelabelDocument.connect(
+            PropertyExpressionContainer::slotRelabelDocument));
+        fastsignals::scoped_connection rename(GetApplication().signalRenameDynamicProperty.connect(
+            PropertyExpressionContainer::slotRenameDynamicProperty));
+        fastsignals::scoped_connection move(GetApplication().signalMoveDynamicProperty.connect(
+            PropertyExpressionContainer::slotMoveDynamicProperty));
+        // Ordinary connections do not disconnect when their handles are destroyed.
+        relabel.release();
+        rename.release();
+        move.release();
+        return true;
+    }();
+    (void)hooksRegistered;
+    if (publication == RegistryPublication::Immediate) {
+        publishExpressionContainer();
+    }
+}
+
+void PropertyExpressionContainer::publishExpressionContainer(
+    Internal::ExpressionTransactionCopyFactory factory)
+{
+    expressionContainers().insert(this, nullptr, factory);
+}
+
+void PropertyExpressionContainer::publishExpressionCopy(const PropertyExpressionContainer& source)
+{
+    expressionContainers().insert(this, &source);
+}
+
+bool PropertyExpressionContainer::visitTransactionCopyOwner(
+    const std::function<void(const DocumentObject&)>& visitor) const
+{
+    const auto [originalOwner, withdrawn] = expressionContainers().transactionCopyOwner(this);
+    if (withdrawn) {
+        // A rewrite traversal may still own the snapshot after history retires it.
+        // No subsequent replay can see this copy.
+        return true;
+    }
+    if (!originalOwner) {
+        return false;
+    }
+    const auto target = originalOwner->object.lock();
+    const auto documentGate = originalOwner->documentGate.lock();
+    if (!target || !documentGate) {
+        return false;
+    }
+    const auto attachment = currentCopyAttachment(*originalOwner, documentGate);
+    auto read = attachment ? Document::readObjectAttachment(*attachment) : nullptr;
+    if (!read) {
+        return Internal::DetachedHistoryObjectRead::visit(
+            target, documentGate, originalOwner->document, visitor);
+    }
+    auto* owner = read->object();
+    std::unique_lock lock(owner->getDocument()->collaborationCommitMutex(), std::try_to_lock);
+    if (!lock.owns_lock()) {
+        throw Base::RuntimeError("Cannot rewrite expression history while its document is editing");
+    }
+    visitor(*owner);
+    return true;
+}
+
+void PropertyExpressionContainer::withdrawExpressionContainer()
+{
+    expressionContainers().erase(this);
+}
+
+void PropertyExpressionContainer::withdrawDocumentOwners(const Document& document)
+{
+    expressionContainers().withdrawDocumentOwners(document);
+}
+
+void PropertyExpressionContainer::withdrawEmbeddedOwner(
+    const std::shared_ptr<Internal::RecomputeBacklinkTarget>& owner)
+{
+    expressionContainers().withdrawEmbeddedOwner(owner);
 }
 
 PropertyExpressionContainer::~PropertyExpressionContainer()
 {
-    // Unregister before the derived expression/link state is destroyed.
+    // Transaction-owned snapshots are withdrawn before derived teardown;
+    // other containers still require their owners to serialize destruction.
     unregisterLabelReferences();
     unregisterElementReference();
-    _ExprContainers.erase(this);
+    expressionContainers().erase(this);
+}
+
+std::shared_ptr<Property> PropertyExpressionContainer::copyTransactionSnapshot(
+    const Property& original)
+{
+    auto& registry = expressionContainers();
+    const auto* source = dynamic_cast<const PropertyExpressionContainer*>(&original);
+    const auto registration = source ? registry.copyFactory(source) : std::nullopt;
+    auto* unpublished = registration ? registration->factory(*source) : nullptr;
+
+    // Withdraw the copy before the most-derived destructor runs, even if a
+    // rewrite traversal outlives the transaction's ownership.
+    std::shared_ptr<Property> snapshot(unpublished ? unpublished : original.Copy(),
+                                       [](Property* copy) {
+                                           withdrawTransactionSnapshot(copy);
+                                           delete copy;
+                                       });
+    snapshot->setStatusValue(original.getStatus());
+
+    if (unpublished) {
+        // The registry can discover the built-in clone only after shared ownership.
+        registry.publishTransactionSnapshot(
+            source, registration->identity,
+            std::shared_ptr<PropertyExpressionContainer>(snapshot, unpublished));
+    }
+    else if (const auto copy = std::dynamic_pointer_cast<PropertyExpressionContainer>(snapshot);
+             copy && !copy->getContainer()) {
+        // Extension properties keep their virtual Copy path and publication semantics.
+        registry.markDetachedTransactionSnapshot(source, copy);
+    }
+    return snapshot;
+}
+
+void PropertyExpressionContainer::withdrawTransactionSnapshot(Property* property)
+{
+    if (auto* container = dynamic_cast<PropertyExpressionContainer*>(property)) {
+        expressionContainers().erase(container);
+    }
 }
 
 void PropertyExpressionContainer::slotRelabelDocument(const App::Document& doc)
 {
-    // For use a private _ExprContainers to track all living
-    // PropertyExpressionContainer including those inside undo/redo stack,
+    // Track living PropertyExpressionContainers including those inside the
+    // undo/redo stack,
     // because document relabel is not undoable/redoable.
 
-    if (doc.getOldLabel() != doc.Label.getValue()) {
-        for (auto prop : _ExprContainers) {
-            prop->onRelabeledDocument(doc);
-        }
+    const auto oldLabel = doc.getOldLabel();
+    const auto newLabel = doc.Label.getStrValue();
+    if (oldLabel != newLabel) {
+        auto* source = const_cast<Document*>(&doc);
+        const auto sourceGate = propertyLinkLifetimeGate(source->collaborationService());
+        const auto relabel = [oldLabel, newLabel, source, sourceGate](auto& container, const DocumentObject&) {
+            if (container.relabelRetainedDocumentExpressions(oldLabel, newLabel)) {
+                return;
+            }
+            const auto admitted = propertyLinkPinLifetimeGate(sourceGate.lock());
+            if (!admitted) {
+                return;
+            }
+            std::unique_lock lock(source->collaborationCommitMutex(), std::try_to_lock);
+            if (!lock.owns_lock()) {
+                throw DocumentWouldBlock("The relabeled expression document is editing");
+            }
+            if (source->getOldLabel() == oldLabel && source->Label.getStrValue() == newLabel) {
+                container.onRelabeledDocument(*source);
+            }
+        };
+        visitExpressionContainers([&](auto& container) { container.onRelabeledDocument(doc); }, relabel);
     }
+}
+
+bool PropertyExpressionContainer::relabelRetainedDocumentExpressions(const std::string&,
+                                                                     const std::string&)
+{
+    return false;
 }
 
 void PropertyExpressionContainer::slotRenameDynamicProperty(const App::Property& prop, const char* oldName)
@@ -133,17 +738,104 @@ void PropertyExpressionContainer::slotRenameDynamicProperty(const App::Property&
     if (!dynamic_cast<const App::DocumentObject*>(prop.getContainer())) {
         return;
     }
-    for (auto container : _ExprContainers) {
-        container->onRenameDynamicProperty(prop, oldName);
-    }
+    const auto& owner = dynamicPropertyOwner(prop);
+    rewriteDynamicPropertyPaths(owner, oldName, owner, prop.getName(),
+        [&](auto& container) { container.onRenameDynamicProperty(prop, oldName); });
 }
 
 void PropertyExpressionContainer::slotMoveDynamicProperty(const App::Property& prop,
                                                           const App::DocumentObject& targetObj)
 {
-    for (auto container : _ExprContainers) {
-        container->onMoveDynamicProperty(prop, targetObj);
-    }
+    rewriteDynamicPropertyPaths(dynamicPropertyOwner(prop), prop.getName(), targetObj, prop.getName(),
+        [&](auto& container) { container.onMoveDynamicProperty(prop, targetObj); },
+        MovePublication::active());
+}
+
+thread_local PropertyExpressionContainer::MovePublication*
+    PropertyExpressionContainer::MovePublication::current = nullptr;
+
+PropertyExpressionContainer::MovePublication::MovePublication()
+    : previous(current)
+    , state(std::make_shared<std::atomic<State>>(State::Pending))
+{
+    current = this;
+}
+
+PropertyExpressionContainer::MovePublication::~MovePublication()
+{
+    auto expected = State::Pending;
+    state->compare_exchange_strong(expected, State::Failed);
+    current = previous;
+}
+
+void PropertyExpressionContainer::MovePublication::complete() noexcept
+{
+    state->store(State::Completed, std::memory_order_release);
+}
+
+std::shared_ptr<const std::atomic<PropertyExpressionContainer::MovePublication::State>>
+PropertyExpressionContainer::MovePublication::active()
+{
+    return current ? current->state : nullptr;
+}
+
+void PropertyExpressionContainer::rewriteDynamicPropertyPaths(
+    const DocumentObject& source, const char* oldName, const DocumentObject& destination,
+    const char* newName,
+    const std::function<void(PropertyExpressionContainer&)>& synchronousRewrite,
+    std::shared_ptr<const std::atomic<MovePublication::State>> move)
+{
+    const auto from = DynamicPropertyPath::capture(source, oldName);
+    auto to = &source == &destination ? from : DynamicPropertyPath::capture(destination, newName);
+    to.name = newName;
+    const auto originalLabel = ObjectIdentifier::ReadScope::captureDocumentLabel(
+        from.attachment.lifetimeGate.lock());
+
+    // Preserve the extension's original notification while the source signal
+    // owns its property arguments. Deferred history work uses captured values.
+    visitExpressionContainers(synchronousRewrite,
+        [from, to, move, originalLabel](auto& container, const DocumentObject& owner) {
+            if (move) {
+                const auto state = move->load(std::memory_order_acquire);
+                if (state == MovePublication::State::Failed) {
+                    return;
+                }
+                if (state == MovePublication::State::Pending) {
+                    throw DocumentWouldBlock("The source dynamic property move is still open");
+                }
+            }
+            ObjectIdentifier::ReadScope scope(owner);
+            const auto oldOwner = Document::readObjectAttachment(from.attachment);
+            const auto newOwner = Document::readObjectAttachment(to.attachment);
+            if (!oldOwner || !newOwner || !scope.admit(*oldOwner->object())
+                || !scope.admit(*newOwner->object())) {
+                throw Base::RuntimeError("Dynamic property owner attachment changed");
+            }
+            if (originalLabel) {
+                scope.admitDocumentLabel(*originalLabel);
+            }
+            container.rewriteRetainedObjectIdentifiers({
+                {from.bind(*oldOwner->object()), to.bind(*newOwner->object())}}, owner);
+        });
+}
+
+std::map<ObjectIdentifier, ObjectIdentifier>
+PropertyExpressionContainer::renamedPropertyIdentifiers(const Property& property, const char* oldName)
+{
+    const auto& owner = dynamicPropertyOwner(property);
+    auto from = DynamicPropertyPath::capture(owner, oldName);
+    auto to = from;
+    to.name = property.getName();
+    return {{from.bind(owner), to.bind(owner)}};
+}
+
+std::map<ObjectIdentifier, ObjectIdentifier> PropertyExpressionContainer::movedPropertyIdentifiers(
+    const Property& property, const DocumentObject& destination)
+{
+    const auto& source = dynamicPropertyOwner(property);
+    const auto from = DynamicPropertyPath::capture(source, property.getName());
+    const auto to = DynamicPropertyPath::capture(destination, from.name);
+    return {{from.bind(source), to.bind(destination)}};
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -360,45 +1052,51 @@ struct PropertyExpressionEngine::Private
 TYPESYSTEM_SOURCE(App::PropertyExpressionEngine, App::PropertyExpressionContainer)
 
 
-PropertyExpressionEngine::PropertyExpressionEngine()
-    : validator(0)
+void PropertyExpressionContainer::publishAttachedOwner(
+    const Internal::RecomputeObjectAttachment& owner)
 {
-    static const auto undoConnection = GetApplication().signalUndoDocument.connect(
-        [](const Document& source) {
-            // Source deletion retains foreign expression text, but retires its
-            // runtime graph. Undo reattaches the source before this signal. The
-            // replay admission keeps these owners pinned and locked; rebuild
-            // only runtime state, without foreign property mutation callbacks.
-            for (auto* container : _ExprContainers) {
-                auto* engine = dynamic_cast<PropertyExpressionEngine*>(container);
-                auto* owner = engine
-                    ? dynamic_cast<DocumentObject*>(engine->getContainer()) : nullptr;
-                if (!owner || !owner->isAttachedToDocument()
-                    || owner->getDocument() == &source) {
-                    continue;
-                }
-                bool affected = false;
-                for (const auto& binding : engine->expressions) {
-                    if (!binding.second.expression) {
-                        continue;
-                    }
-                    for (const auto& identifier : binding.second.expression->getIdentifiers()) {
-                        if (identifier.first.getDocument() == &source) {
-                            affected = true;
-                        }
-                    }
-                }
-                if (affected) {
-                    engine->rebuildDependencies();
-                    owner->clearOutListCache();
-                    engine->StatusBits.set(Property::Touched);
-                }
-            }
-        });
+    expressionContainers().publishOwner(
+        this, {owner, dynamic_cast<PropertyExpressionEngine*>(this) != nullptr});
 }
+
+PropertyExpressionContainer::DynamicLifetime::~DynamicLifetime()
+{
+    Property::destroy(cleanerProperty);
+    delete clearedProperty;
+}
+
+void PropertyExpressionContainer::publishDynamicLifetime(
+    const std::shared_ptr<DynamicLifetime>& lifetime)
+{
+    expressionContainers().publishDynamicLifetime(this, lifetime);
+    if (const auto* owner = dynamic_cast<const DocumentObject*>(getContainer())) {
+        if (const auto attachment = Internal::recomputeObjectAttachment(owner)) {
+            publishAttachedOwner(*attachment);
+        }
+    }
+}
+
+PropertyExpressionEngine::PropertyExpressionEngine()
+    : PropertyExpressionEngine(RegistryPublication::Deferred)
+{
+    publishExpressionContainer([](const PropertyExpressionContainer& source)
+                                  -> PropertyExpressionContainer* {
+        if (typeid(source) != typeid(PropertyExpressionEngine)) {
+            return nullptr;
+        }
+        return static_cast<const PropertyExpressionEngine&>(source).copyUnpublished().release();
+    });
+}
+
+PropertyExpressionEngine::PropertyExpressionEngine(RegistryPublication publication)
+    : PropertyExpressionContainer(publication)
+    , validator(0)
+{}
 
 PropertyExpressionEngine::~PropertyExpressionEngine()
 {
+    // Withdraw before this implementation starts dismantling its state.
+    withdrawExpressionContainer();
     // Unregister before the derived expressions container is destroyed.
     unregisterLabelReferences();
     unregisterElementReference();
@@ -410,9 +1108,15 @@ unsigned int PropertyExpressionEngine::getMemSize() const
     return 0;
 }
 
-Property* PropertyExpressionEngine::Copy() const
+std::unique_ptr<PropertyExpressionEngine> PropertyExpressionEngine::createUnpublishedCopy()
 {
-    PropertyExpressionEngine* engine = new PropertyExpressionEngine();
+    return std::unique_ptr<PropertyExpressionEngine>(
+        new PropertyExpressionEngine(RegistryPublication::Deferred));
+}
+
+std::unique_ptr<PropertyExpressionEngine> PropertyExpressionEngine::copyUnpublished() const
+{
+    auto engine = createUnpublishedCopy();
 
     for (const auto& it : expressions) {
         ExpressionInfo info;
@@ -424,8 +1128,14 @@ Property* PropertyExpressionEngine::Copy() const
 
     engine->validator = validator;
     Private::copyExternalSources(*this, *engine);
-
     return engine;
+}
+
+Property* PropertyExpressionEngine::Copy() const
+{
+    auto engine = copyUnpublished();
+    engine->publishExpressionContainer();
+    return engine.release();
 }
 
 void PropertyExpressionEngine::hasSetValue()
@@ -1169,6 +1879,25 @@ void PropertyExpressionEngine::renameObjectIdentifiers(
     }
 }
 
+void PropertyExpressionEngine::rewriteRetainedObjectIdentifiers(
+    const std::map<ObjectIdentifier, ObjectIdentifier>& paths, const DocumentObject&)
+{
+    std::vector<std::pair<ExpressionInfo*, std::shared_ptr<Expression>>> rewrites;
+    for (auto& [identifier, info] : expressions) {
+        if (info.expression) {
+            std::shared_ptr<Expression> replacement(info.expression->copy());
+            RenameRetainedExpressionVisitor visitor(paths, identifier);
+            replacement->visit(visitor);
+            if (visitor.changed()) {
+                rewrites.emplace_back(&info, std::move(replacement));
+            }
+        }
+    }
+    for (auto& [info, replacement] : rewrites) {
+        info->expression = std::move(replacement);
+    }
+}
+
 PyObject* PropertyExpressionEngine::getPyObject()
 {
     Py::List list;
@@ -1294,7 +2023,7 @@ Property* PropertyExpressionEngine::CopyOnImportExternal(
             continue;
         }
         if (!engine) {
-            engine = std::make_unique<PropertyExpressionEngine>();
+            engine = createUnpublishedCopy();
             for (auto it2 = expressions.begin(); it2 != it; ++it2) {
                 engine->expressions[it2->first] =
                     ExpressionInfo(std::shared_ptr<Expression>(it2->second.expression->copy()));
@@ -1329,7 +2058,7 @@ Property* PropertyExpressionEngine::CopyOnLabelChange(App::DocumentObject* obj,
             continue;
         }
         if (!engine) {
-            engine = std::make_unique<PropertyExpressionEngine>();
+            engine = createUnpublishedCopy();
             for (auto it2 = expressions.begin(); it2 != it; ++it2) {
                 ExpressionInfo info;
                 if (it2->second.expression) {
@@ -1367,7 +2096,7 @@ Property* PropertyExpressionEngine::CopyOnLinkReplace(const App::DocumentObject*
             continue;
         }
         if (!engine) {
-            engine = std::make_unique<PropertyExpressionEngine>();
+            engine = createUnpublishedCopy();
             for (auto it2 = expressions.begin(); it2 != it; ++it2) {
                 ExpressionInfo info;
                 if (it2->second.expression) {
@@ -1415,35 +2144,30 @@ void PropertyExpressionEngine::setExpressions(
 
 void PropertyExpressionEngine::onRelabeledDocument(const App::Document& doc)
 {
-    RelabelDocumentExpressionVisitor v(doc);
+    relabelRetainedDocumentExpressions(doc.getOldLabel(), doc.Label.getStrValue());
+}
+
+bool PropertyExpressionEngine::relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                                                 const std::string& newLabel)
+{
+    RelabelDocumentExpressionVisitor v(oldLabel, newLabel);
     for (auto& e : expressions) {
         if (e.second.expression) {
             e.second.expression->visit(v);
         }
     }
+    return true;
 }
 
 void PropertyExpressionEngine::onRenameDynamicProperty(const App::Property& prop, const char* oldName)
 {
-    ObjectIdentifier oldNameId = ObjectIdentifier(prop.getContainer(), std::string(oldName));
-    ObjectIdentifier newNameId = ObjectIdentifier(prop);
-    const std::map<ObjectIdentifier, ObjectIdentifier> paths = {
-        {oldNameId, newNameId},
-    };
-
-    renameObjectIdentifiers(paths);
+    renameObjectIdentifiers(renamedPropertyIdentifiers(prop, oldName));
 }
 
 void PropertyExpressionEngine::onMoveDynamicProperty(const App::Property& prop,
                                                      const DocumentObject& targetObj)
 {
-    ObjectIdentifier oldNameId = ObjectIdentifier(prop);
-    ObjectIdentifier newNameId = ObjectIdentifier(&targetObj, std::string(prop.getName()));
-    const std::map<ObjectIdentifier, ObjectIdentifier> paths = {
-        {oldNameId, newNameId},
-    };
-
-    renameObjectIdentifiers(paths);
+    renameObjectIdentifiers(movedPropertyIdentifiers(prop, targetObj));
 }
 
 void PropertyExpressionEngine::getLinksTo(std::vector<App::ObjectIdentifier>& identifiers,

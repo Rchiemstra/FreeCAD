@@ -128,6 +128,19 @@ FC_LOG_LEVEL_INIT("App", true, true, true)
 using Base::Console;
 using Base::streq;
 using Base::Writer;
+void App::Internal::RetiredRedoBatch::retire() noexcept
+{
+    while (!transactions.empty()) {
+        std::unique_ptr<Transaction> transaction(transactions.front());
+        transactions.pop_front();
+    }
+}
+
+App::Internal::RetiredRedoBatch::~RetiredRedoBatch()
+{
+    retire();
+}
+
 using namespace App;
 using namespace boost;
 using namespace zipios;
@@ -2234,13 +2247,12 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // A failed operation keeps redo only after a complete rollback; document
     // metadata and sticky dirty state are outside the native transaction.
     // Successful edits retire the branch only after model commitment.
-    std::list<Transaction*> retiredRedos;
+    Internal::RetiredRedoBatch retiredRedos;
     if (d->collaborationRedoHistoryParked) {
         if ((committed && d->collaborationHistoryChanged)
             || Internal::PreparedLabelReferenceUpdates::hasUnrestoredChanges(*this)) {
+            // Retire both live and parked branches with their own document metadata.
             Internal::PreparedLabelReferenceUpdates::clearRedos(*this, &retiredRedos);
-            retiredRedos.splice(retiredRedos.end(), d->collaborationParkedRedos);
-            d->collaborationParkedRedoMap.clear();
         }
         else {
             std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
@@ -2249,16 +2261,6 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
         }
         d->collaborationRedoHistoryParked = false;
     }
-    const auto deleteRetiredRedos = [this](std::list<Transaction*>* retired) noexcept {
-        for (auto* transaction : *retired) {
-            discardTransactionFileState(transaction->getID());
-            delete transaction;
-        }
-    };
-    // A deleter stored inline cannot allocate after durable commitment.
-    std::unique_ptr<std::list<Transaction*>, decltype(deleteRetiredRedos)> retiringRedoGuard(
-        &retiredRedos, deleteRetiredRedos);
-
     // The preallocated finalization slot also owns a non-history transaction
     // retired by recompute. Its removed objects must survive the entire replay:
     // deletion observers still hold Selection and view-provider pointers to them.
@@ -2684,21 +2686,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // and before the stable notification can allow the document to be closed.
     retiringTransaction.reset();
     d->collaborationReplayingNotifications.store(false, std::memory_order_release);
-    Transaction* evictedUndo = nullptr;
-    int evictedUndoId = 0;
-    {
-        std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-        if (mUndoTransactions.size() > d->UndoMaxStackSize) {
-            evictedUndo = mUndoTransactions.front();
-            evictedUndoId = evictedUndo->getID();
-            mUndoMap.erase(evictedUndoId);
-            mUndoTransactions.pop_front();
-        }
-    }
-    if (evictedUndo) {
-        discardTransactionFileState(evictedUndoId);
-        delete evictedUndo;
-    }
+    retireOldestUndoIfOverLimit();
     d->collaborationLifecycleMutationBlockDepth.fetch_sub(1, std::memory_order_release);
     emitBecameStable();
 }
@@ -3039,9 +3027,21 @@ namespace
 {
 thread_local std::vector<Document*> replayParticipants;
 thread_local bool historyReplayActive = false;
-// Hold admission through the complete replay, including dependency rebuilding
-// in signalUndoDocument. Refuse before replay can remove backlinks, invoke
-// callbacks, create an inverse transaction, or consume a history entry.
+
+bool historyReplayBlocked(const Document& document, const DocumentP& state, bool groupedReplay)
+{
+    const auto depth = state.collaborationLifecycleMutationBlockDepth.load(std::memory_order_acquire);
+    if (depth == 0) {
+        return false;
+    }
+    // Grouped replay owns one notification barrier on every admitted document.
+    return depth != 1 || !groupedReplay || !state.collaborationCommitNotificationBarrier
+        || !state.collaborationTransactionControlGranted
+        || std::ranges::find(replayParticipants, &document) == replayParticipants.end();
+}
+
+// Hold admission through replay and dependency rebuilding. Refuse before replay
+// can remove backlinks, invoke callbacks, or consume a history entry.
 template<typename LifecyclePin>
 class ExternalSourceAdmission
 {
@@ -3051,14 +3051,21 @@ public:
                             const std::function<bool(const Document&)>& mutationBoundary,
                             bool replay = false)
     {
-        for (auto* dependent : externalSourceDependentDocuments(source, replay)) {
+        for (const auto& [identity, gate] : externalSourceDependentLifetimes(source, replay)) {
+            auto pin = std::make_unique<LifecyclePin>(gate);
+            auto* dependent = pin->document();
+            if (!dependent || dependent != identity) {
+                throw Base::RuntimeError("External source dependent document is closing");
+            }
+            if (replay) {
+                dependents.push_back(dependent);
+            }
             if (replay && std::ranges::find(replayParticipants, dependent) != replayParticipants.end()) {
                 continue; // The group already owns its pin, lock and barrier.
             }
-            pins.push_back(std::make_unique<LifecyclePin>(
-                dependent->collaborationService()));
+            pins.push_back(std::move(pin));
             locks.emplace_back(commitMutex(*dependent), std::try_to_lock);
-            if (!*pins.back() || !locks.back().owns_lock()
+            if (!locks.back().owns_lock()
                 || dependent->collaborationIdentity().state != DocumentLifecycleState::Live
                 || dependent->testStatus(Document::Recomputing)
                 || dependent->testStatus(Document::Restoring)
@@ -3073,10 +3080,29 @@ public:
         }
     }
 
+    const std::vector<const Document*>& admittedDependents() const { return dependents; }
+
 private:
+    std::vector<const Document*> dependents;
     std::vector<std::unique_ptr<LifecyclePin>> pins;
     std::vector<std::unique_lock<std::recursive_mutex>> locks;
 };
+}
+
+void Document::retryDetachedHistoryRewrites(bool beforeReplay)
+{
+    if (!isCollaborationOwnerThread() || d->retryingDetachedHistoryRewrites) {
+        return;
+    }
+    Base::FlagToggler<bool> retrying(d->retryingDetachedHistoryRewrites);
+    auto& rewrites = d->detachedHistoryRewrites;
+    while (!rewrites.empty()) {
+        const auto& [eager, apply] = rewrites.front();
+        if (!(eager || beforeReplay) || !apply()) {
+            break;
+        }
+        rewrites.pop_front();
+    }
 }
 
 bool Document::undo(const int id)
@@ -3087,11 +3113,23 @@ bool Document::undo(const int id)
     return collaborationService().undoCompatibilityTransaction(id);
 }
 
-bool Document::undoCompatibilityTransactionImpl(const int id)
+bool Document::undoCompatibilityTransactionImpl(const int id, bool groupedReplay)
 {
     // Replay must not throw across Qt.
     ensureCollaborationTransactionControlAllowed();
     enforceAtomicPresentationMutationTarget(*this);
+    // A missing explicit entry cannot replay anything. Avoid discovering and
+    // admitting external dependents for this no-op request.
+    if (id != 0 && !mUndoMap.contains(id)) {
+        return false;
+    }
+    if (historyReplayBlocked(*this, *d, groupedReplay)) {
+        return false;
+    }
+    Internal::HistoryReplayAdmission replay(*this);
+    if (!replay) {
+        return false;
+    }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
         [](Document& dependent) -> std::recursive_mutex& {
@@ -3124,11 +3162,11 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
     }
     // redo
     Transaction* currentUndo = mUndoTransactions.back();
-    auto* pendingRedo = new Transaction(currentUndo->getID());
+    auto pendingRedo = std::make_unique<Transaction>(currentUndo->getID());
     pendingRedo->Name = currentUndo->Name;
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-        d->activeUndoTransaction = pendingRedo;
+        d->activeUndoTransaction = pendingRedo.release();
     }
 
     {
@@ -3137,7 +3175,7 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
         currentUndo->apply(*this, false);
 
         // save the redo and unlink the applied undo before deleting it
-        Transaction* retiredUndo = nullptr;
+        std::unique_ptr<Transaction> retiredUndo;
         {
             std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
             mRedoMap[d->activeUndoTransaction->getID()] = d->activeUndoTransaction;
@@ -3145,11 +3183,11 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
             d->activeUndoTransaction = nullptr;
             d->bookedTransaction = 0;
 
-            retiredUndo = mUndoTransactions.back();
-            mUndoMap.erase(retiredUndo->getID());
+            Transaction* appliedUndo = mUndoTransactions.back();
+            mUndoMap.erase(appliedUndo->getID());
             mUndoTransactions.pop_back();
+            retiredUndo.reset(appliedUndo);
         }
-        delete retiredUndo;
     }
 
     for (const auto& obj : d->objectArray) {
@@ -3160,6 +3198,9 @@ bool Document::undoCompatibilityTransactionImpl(const int id)
     }
 
     restoreTransactionFileState(mRedoTransactions.back()->getID(), false);
+    PropertyExpressionContainer::rebuildUndoDependencies(
+        *this, dependentAdmission.admittedDependents());
+    replay.release();
     if (d->collaborationCommitNotificationBarrier) {
         d->collaborationDeferredNotifications.push_back({CollaborationDeferredNotificationKind::Undo});
     }
@@ -3179,10 +3220,20 @@ bool Document::redo(const int id)
     return collaborationService().redoCompatibilityTransaction(id);
 }
 
-bool Document::redoCompatibilityTransactionImpl(const int id)
+bool Document::redoCompatibilityTransactionImpl(const int id, bool groupedReplay)
 {
     ensureCollaborationTransactionControlAllowed();
     enforceAtomicPresentationMutationTarget(*this);
+    if (id != 0 && !mRedoMap.contains(id)) {
+        return false;
+    }
+    if (historyReplayBlocked(*this, *d, groupedReplay)) {
+        return false;
+    }
+    Internal::HistoryReplayAdmission replay(*this);
+    if (!replay) {
+        return false;
+    }
     ExternalSourceAdmission<DocumentCollaborationService::LifecyclePin> dependentAdmission(
         *this,
         [](Document& dependent) -> std::recursive_mutex& {
@@ -3213,11 +3264,11 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
 
     // undo
     Transaction* currentRedo = mRedoTransactions.back();
-    auto* pendingUndo = new Transaction(currentRedo->getID());
+    auto pendingUndo = std::make_unique<Transaction>(currentRedo->getID());
     pendingUndo->Name = currentRedo->Name;
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-        d->activeUndoTransaction = pendingUndo;
+        d->activeUndoTransaction = pendingUndo.release();
     }
 
     // do the redo
@@ -3225,7 +3276,7 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
         Base::FlagToggler<bool> flag(d->undoing);
         currentRedo->apply(*this, true);
 
-        Transaction* retiredRedo = nullptr;
+        std::unique_ptr<Transaction> retiredRedo;
         {
             std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
             mUndoMap[d->activeUndoTransaction->getID()] = d->activeUndoTransaction;
@@ -3233,11 +3284,11 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
             d->activeUndoTransaction = nullptr;
             d->bookedTransaction = 0;
 
-            retiredRedo = mRedoTransactions.back();
-            mRedoMap.erase(retiredRedo->getID());
+            Transaction* appliedRedo = mRedoTransactions.back();
+            mRedoMap.erase(appliedRedo->getID());
             mRedoTransactions.pop_back();
+            retiredRedo.reset(appliedRedo);
         }
-        delete retiredRedo;
     }
 
     for (const auto& obj : d->objectArray) {
@@ -3248,6 +3299,7 @@ bool Document::redoCompatibilityTransactionImpl(const int id)
     }
 
     restoreTransactionFileState(mUndoTransactions.back()->getID(), true);
+    replay.release();
     if (d->collaborationCommitNotificationBarrier) {
         d->collaborationDeferredNotifications.push_back({CollaborationDeferredNotificationKind::Redo});
     }
@@ -3873,21 +3925,7 @@ bool Document::_commitTransaction(const bool notify, const bool retainUndoHistor
 
             // check the stack for the limits
             if (retainUndoHistory && !d->collaborationCommitNotificationBarrier) {
-                Transaction* evictedUndo = nullptr;
-                int evictedUndoId = 0;
-                {
-                    std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-                    if (mUndoTransactions.size() > d->UndoMaxStackSize) {
-                        evictedUndo = mUndoTransactions.front();
-                        evictedUndoId = evictedUndo->getID();
-                        mUndoMap.erase(evictedUndoId);
-                        mUndoTransactions.pop_front();
-                    }
-                }
-                if (evictedUndo) {
-                    discardTransactionFileState(evictedUndoId);
-                    delete evictedUndo;
-                }
+                retireOldestUndoIfOverLimit();
             }
             if (d->collaborationCommitNotificationBarrier) {
                 d->collaborationDeferredNotifications.push_back(
@@ -3943,9 +3981,21 @@ void Document::abortCompatibilityTransactionImpl() const
     }
 }
 
-void Document::_abortTransaction()
+void Document::_abortTransaction(Internal::HistoryReplayAdmission* applicationAdmission)
 {
     ensureCollaborationTransactionControlAllowed();
+    if (collaborationLifecycleMutationBlocked()) {
+        return;
+    }
+    std::optional<Internal::HistoryReplayAdmission> requiredAdmission;
+    if (!applicationAdmission) {
+        using Admission = Internal::HistoryReplayAdmission;
+        requiredAdmission.emplace(*this, Admission::Mode::RequiredRollback);
+        if (!*requiredAdmission) {
+            return;
+        }
+        applicationAdmission = &*requiredAdmission;
+    }
     if (isPerformingTransaction() || d->committing) {
         if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
             FC_WARN("Cannot abort transaction while transacting");
@@ -3967,17 +4017,18 @@ void Document::_abortTransaction()
             d->activeUndoTransaction->apply(*this, false);
 
             // destroy the undo
-            Transaction* abortedTransaction = nullptr;
+            std::unique_ptr<Transaction> abortedTransaction;
             int transactionId = 0;
             {
                 std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
-                abortedTransaction = d->activeUndoTransaction;
-                transactionId = abortedTransaction->getID();
+                Transaction* detachedTransaction = d->activeUndoTransaction;
+                transactionId = detachedTransaction->getID();
                 mUndoMap.erase(transactionId);
                 d->activeUndoTransaction = nullptr;
+                abortedTransaction.reset(detachedTransaction);
             }
             discardTransactionFileState(transactionId);
-            delete abortedTransaction;
+            abortedTransaction.reset();
             if (transactionFileChanges) {
                 d->fileChangeTokens.model.transactional = transactionFileChanges->before.model;
                 d->fileChangeTokens.appearance.transactional =
@@ -3997,6 +4048,7 @@ void Document::_abortTransaction()
         }
         aborted = true;
     }
+    applicationAdmission->release();
     if (aborted) {
         if (d->collaborationCommitNotificationBarrier) {
             d->collaborationDeferredNotifications.push_back(
@@ -4039,6 +4091,12 @@ CollaborationRollbackResult Document::rollbackCollaborationTransaction() noexcep
 
     if (!d->activeUndoTransaction) {
         d->bookedTransaction = 0;
+        return result;
+    }
+    using Admission = Internal::HistoryReplayAdmission;
+    const Admission replay(*this, Admission::Mode::RequiredRollback);
+    if (!replay) {
+        appendDiagnostic("collaboration rollback cannot overlap another history replay");
         return result;
     }
 
@@ -4297,6 +4355,24 @@ void Document::clearUndos()
     collaborationService().clearCompatibilityTransactionHistory();
 }
 
+void Document::retireOldestUndoIfOverLimit()
+{
+    std::unique_ptr<Transaction> retired;
+    int transactionId;
+    {
+        std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
+        if (mUndoTransactions.size() <= d->UndoMaxStackSize) {
+            return;
+        }
+        auto* oldest = mUndoTransactions.front();
+        transactionId = oldest->getID();
+        mUndoMap.erase(transactionId);
+        mUndoTransactions.pop_front();
+        retired.reset(oldest);
+    }
+    discardTransactionFileState(transactionId);
+}
+
 void Document::clearCompatibilityTransactionHistoryImpl()
 {
     ensureCollaborationTransactionControlAllowed();
@@ -4315,21 +4391,37 @@ void Document::clearCompatibilityTransactionHistoryImpl()
     // transaction. Since the document object may be also deleted when the transaction
     // is deleted we must make sure not access an object once it's destroyed. Thus, we
     // go from front to back and not the other way round.
-    std::list<Transaction*> retiredUndos;
+    // The local batch owns the detached records without allocating while they
+    // leave the document. Its fallback also retires from oldest to newest.
+    struct RetiredUndoBatch
+    {
+        std::list<Transaction*> records;
+
+        ~RetiredUndoBatch()
+        {
+            for (auto* transaction : records) {
+                transaction->withdrawExpressionSnapshots();
+            }
+            while (!records.empty()) {
+                std::unique_ptr<Transaction> transaction(records.front());
+                records.pop_front();
+            }
+        }
+    } retiredUndos;
     {
         std::lock_guard<std::mutex> historyLock(d->transactionHistoryMutex);
         mUndoMap.clear();
-        retiredUndos.splice(retiredUndos.end(), mUndoTransactions);
+        retiredUndos.records.splice(retiredUndos.records.end(), mUndoTransactions);
     }
-    while (!retiredUndos.empty()) {
-        discardTransactionFileState(retiredUndos.front()->getID());
-        delete retiredUndos.front();
-        retiredUndos.pop_front();
+    // Withdraw the discarded batch before any detached owner is destroyed.
+    for (auto* transaction : retiredUndos.records) {
+        transaction->withdrawExpressionSnapshots();
     }
-    // while (!mUndoTransactions.empty()) {
-    //     delete mUndoTransactions.back();
-    //     mUndoTransactions.pop_back();
-    // }
+    while (!retiredUndos.records.empty()) {
+        std::unique_ptr<Transaction> transaction(retiredUndos.records.front());
+        retiredUndos.records.pop_front();
+        discardTransactionFileState(transaction->getID());
+    }
 
     _clearRedos();
     d->transactionFileChanges.clear();
@@ -4340,9 +4432,9 @@ bool Document::commitApplicationTransactionThroughCoordinator()
     return collaborationService().commitApplicationTransaction();
 }
 
-void Document::abortApplicationTransactionThroughCoordinator()
+void Document::abortApplicationTransactionThroughCoordinator(Internal::HistoryReplayAdmission& admission)
 {
-    collaborationService().abortApplicationTransaction();
+    collaborationService().abortApplicationTransaction(&admission);
 }
 
 int Document::getAvailableUndos(const int id) const
@@ -4416,14 +4508,19 @@ unsigned int Document::getMaxUndoStackSize() const
 void Document::onBeforeChange(const Property* prop)
 {
     ScopedDocumentMutation::check(*this);
-    if (!d->collaborationCommitNotificationBarrier
-        && !saveBookkeepingPropertySuppressed(*d, prop)) {
-        Internal::PreparedLabelReferenceUpdates::noteMutation(*this);
+    const bool suppressBookkeepingProperty = saveBookkeepingPropertySuppressed(*d, prop);
+    if (!suppressBookkeepingProperty) {
+        if (!d->collaborationCommitNotificationBarrier) {
+            Internal::PreparedLabelReferenceUpdates::noteMutation(*this);
+        }
+        else {
+            Internal::PreparedLabelReferenceUpdates::admitRedoInvalidation(*this, prop);
+        }
     }
     if (prop == &Label) {
         oldLabel = Label.getValue();
     }
-    if (saveBookkeepingPropertySuppressed(*d, prop)) {
+    if (suppressBookkeepingProperty) {
         return;
     }
     if (d->collaborationCommitNotificationBarrier) {
@@ -9430,44 +9527,39 @@ bool Document::addObject(DocumentObject* obj, const char* name)
 
 void Document::retainObjectDuringCreationNotification(const DocumentObject* object)
 {
-    ++d->objectsDeliveringCreationNotifications[object];
+    ++d->creationNotifications[object].depth;
 }
 
 void Document::releaseObjectDuringCreationNotification(const DocumentObject* object)
 {
-    const auto found = d->objectsDeliveringCreationNotifications.find(object);
-    if (found == d->objectsDeliveringCreationNotifications.end()) {
+    const auto found = d->creationNotifications.find(object);
+    if (found == d->creationNotifications.end() || --found->second.depth != 0) {
         return;
     }
-    if (found->second > 1) {
-        --found->second;
-        return;
-    }
-    d->objectsDeliveringCreationNotifications.erase(found);
-    const auto retired = d->creationNotificationRetirements.find(object);
-    if (retired != d->creationNotificationRetirements.end()) {
-        // Keep the established backlink-teardown contract: Destroy is set
-        // immediately before the object is actually deleted.
-        retired->second->setStatus(ObjectStatus::Destroy, true);
-        d->creationNotificationRetirements.erase(retired);
+    auto retired = std::move(found->second.retired);
+    d->creationNotifications.erase(found);
+    if (retired) {
+        // Set Destroy immediately before deletion. Remove the notification
+        // state first because destruction can reenter ordinary document code.
+        retired->setStatus(ObjectStatus::Destroy, true);
     }
 }
 
 bool Document::isObjectDeliveringCreationNotification(const DocumentObject* object) const
 {
-    return d->objectsDeliveringCreationNotifications.contains(object);
+    return d->creationNotifications.contains(object);
 }
 
 bool Document::retainRetiredObjectDuringCreationNotification(DocumentObject* object)
 {
-    if (!isObjectDeliveringCreationNotification(object)) {
+    const auto found = d->creationNotifications.find(object);
+    if (found == d->creationNotifications.end()) {
         return false;
     }
-    if (!d->creationNotificationRetirements.contains(object)) {
-        d->creationNotificationRetirements.emplace(
-            object,
-            std::unique_ptr<DocumentObject>(object)
-        );
+    // Use the slot allocated before the outermost notification so the
+    // ownership transfer does not allocate after detachment.
+    if (!found->second.retired) {
+        found->second.retired.reset(object);
     }
     return true;
 }
@@ -9548,6 +9640,18 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
             token.ownerDocument = this;
             token.attached = true;
         }
+        {
+            const auto attachment = Internal::recomputeObjectAttachment(pcObject);
+            if (attachment) {
+                const auto publish = [&](Property* property) {
+                    if (auto* expressions = dynamic_cast<PropertyExpressionContainer*>(property)) {
+                        expressions->publishAttachedOwner(*attachment);
+                    }
+                };
+                pcObject->visitEmbeddedProperties(publish);
+                pcObject->dynamicProps.visitProperties(publish);
+            }
+        }
         d->collaborationInitializationSuppression.insert(pcObject);
 
         // Do no transactions if we do a rollback.
@@ -9606,9 +9710,8 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
     CloseExclusionScope closeGuard(*this);
 
     // A creation observer may remove the object it is being told about. Keep it
-    // under document ownership until these notifications return; _removeObject
-    // parks such an object in creationNotificationRetirements instead of
-    // freeing it under the observer's reference. The guard also retires the
+    // under document ownership until these notifications return. _removeObject
+    // puts it in the notification's retirement slot. The guard retires the
     // object after we have stopped using it here.
     retainObjectDuringCreationNotification(pcObject);
     const Base::ScopeGuard creationNotificationLifetime(
@@ -9737,8 +9840,7 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
 
     // The object is still inside _addObject's creation notification. Detach it
     // normally, but do not free it while observers still hold its reference.
-    const bool creationPending =
-        d->objectsDeliveringCreationNotifications.contains(pcObject);
+    const bool creationPending = isObjectDeliveringCreationNotification(pcObject);
 
     if (options.testFlag(RemoveObjectOption::PreserveChildrenVisibility)
         && !d->rollback && d->activeUndoTransaction && pcObject->hasChildElement()) {
@@ -9850,21 +9952,23 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         d->objectNameManager.removeExactName(pos->first);
         unregisterLabel(pcObject->Label.getStrValue());
 
-        // When the open transaction recorded this creation itself, removing
-        // the object in the same notification is net zero: cancel that record
-        // so undo cannot resurrect it. A transaction opened by the observer
-        // does not own the creation, so the removal is recorded normally and
-        // the transaction retains the detached object for undo.
+        // A creation and removal in the same transaction cancel each other.
+        // Drop the creation record without destroying the object. The document
+        // still owns it until removal from the model and its indexes is complete.
+        // During deferred delivery, this path is only for a queued creation
+        // that is discarded with the removal or an active creation notification.
         const bool creationRecordedByTransaction =
-            creationPending && !d->rollback && d->activeUndoTransaction
+            (creationPending || transientObject || !d->collaborationCommitNotificationBarrier)
+            && !d->rollback && d->activeUndoTransaction
             && d->activeUndoTransaction->isObjectNew(pcObject);
-        // During transaction replay the object being restored is still owned by
-        // the transaction being applied: its New record is what
-        // TransactionDocumentObject::applyNew backlink updates and the later
-        // applyChn pass operate on. Keep it alive detached and let that
-        // transaction's destructor delete it after the replay finishes.
-        const bool replayRetainsCreation =
-            creationRecordedByTransaction && d->undoing;
+        // A replay record can keep a restored object through an observer's
+        // second removal. In rollback there is no inverse creation record to
+        // cancel, so consult the exact retirement claim as well.
+        const bool replayRetainsCreation = creationPending && [&] {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            return (creationRecordedByTransaction && d->undoing)
+                || (isPerformingTransaction() && pcObject->_detachedTransactionOwner);
+        }();
 
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {
@@ -9887,12 +9991,15 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
                 tobedestroyed.reset(pos->second);
             }
         }
-        else if ((options.testFlag(RemoveObjectOption::MayDestroyOutOfTransaction) && !d->rollback && !d->activeUndoTransaction)
-            || (options.testFlag(RemoveObjectOption::DestroyOnRollback) && d->rollback)) {
-            // if not saved in undo -> delete object later
-            std::unique_ptr<DocumentObject> delobj(pos->second);
-            tobedestroyed.swap(delobj);
+        else if (creationRecordedByTransaction
+                 || (options.testFlag(RemoveObjectOption::MayDestroyOutOfTransaction)
+                     && !d->rollback && !d->activeUndoTransaction)
+                 || (options.testFlag(RemoveObjectOption::DestroyOnRollback) && d->rollback)) {
+            tobedestroyed.reset(pos->second);
             tobedestroyed->setStatus(ObjectStatus::Destroy, true);
+        }
+        if (tobedestroyed) {
+            PropertyExpressionContainer::withdrawEmbeddedOwner(tobedestroyed->_recomputeBacklinkTarget);
         }
 
         for (auto it = d->objectArray.begin(); it != d->objectArray.end(); ++it) {
@@ -9979,6 +10086,27 @@ void Document::breakDependency(DocumentObject* pcObject, const bool clear) // NO
 {
     // Nullify all dependent objects
     PropertyLinkBase::breakLinks(pcObject, d->objectArray, clear);
+}
+
+void Document::withdrawClosingExpressionRegistrations()
+{
+    // Close has drained document access. Withdraw published owners and history
+    // snapshots before observers run, while their objects and records are alive.
+    PropertyExpressionContainer::withdrawDocumentOwners(*this);
+    std::lock_guard lock(d->transactionHistoryMutex);
+    const auto withdraw = [](Transaction* transaction) {
+        if (transaction) {
+            transaction->withdrawExpressionSnapshots();
+        }
+    };
+    for (const auto* history : {&mUndoTransactions, &mRedoTransactions,
+                                &d->collaborationParkedRedos, &d->collaborationPreparedUndoSlot}) {
+        for (auto* transaction : *history) {
+            withdraw(transaction);
+        }
+    }
+    withdraw(d->activeUndoTransaction);
+    withdraw(d->parkedNestedTransaction);
 }
 
 void Document::clearObjectDependenciesForDocumentTeardown()
@@ -10686,6 +10814,7 @@ struct PreparedLabelReferenceUpdates::State
         bool suppressed {false};
         bool barrier {false};
         bool committed {false};
+        bool hasUpdates {false};
         std::optional<DocumentRevisionPublicationReservation> reservation;
         std::vector<DocumentRevisionObservation> published;
     };
@@ -10698,12 +10827,13 @@ struct PreparedLabelReferenceUpdates::State
     std::vector<std::unique_ptr<Participant>> historyAdmissions;
     struct Membership
     {
-        Document* document;
+        std::unique_ptr<DocumentCollaborationService::LifecyclePin> pin;
+        std::unique_lock<std::recursive_mutex> lock;
         int id;
         decltype(DocumentP::historyGroups)::node_type previous;
     };
     std::vector<Membership> memberships;
-    std::list<Transaction*> retiredRedos;
+    RetiredRedoBatch retiredRedos;
     bool finished {false};
     void admitRedoHistory(Document& document);
 };
@@ -10731,20 +10861,27 @@ PreparedLabelReferenceUpdates::~PreparedLabelReferenceUpdates()
 {
     rollback();
     finish(false);
-    for (auto* transaction : state->retiredRedos) { delete transaction; }
+    state->retiredRedos.retire();
     activeLabelReferenceUpdates = nullptr;
 }
 
 void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
 {
-    auto* context = activeLabelReferenceUpdates;
     auto* dependent = documentFromPropertyContainer(property.getContainer());
+    admitOwner(source, dependent, true);
+}
+
+void PreparedLabelReferenceUpdates::admitOwner(Document& source, const Document* owner,
+                                               bool hasUpdates)
+{
+    auto* context = activeLabelReferenceUpdates;
+    auto* dependent = const_cast<Document*>(owner);
     if (!context || &context->state->source != &source || !dependent) {
         return;
     }
     auto& state = *context->state;
     if (dependent == &source) {
-        state.localUpdates = true;
+        state.localUpdates |= hasUpdates;
         return;
     }
     auto found = std::find_if(state.participants.begin(), state.participants.end(),
@@ -10752,8 +10889,16 @@ void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
     if (found == state.participants.end()) {
         auto entry = std::make_unique<State::Participant>(*dependent);
         if (!entry->pin || !entry->lock.owns_lock()
-            || dependent->collaborationIdentity().state != DocumentLifecycleState::Live
-            || dependent->collaborationCommitPoisoned()
+            || dependent->collaborationIdentity().state != DocumentLifecycleState::Live) {
+            throw Base::RuntimeError("cannot update label references: dependent document '"
+                                     + std::string(dependent->getName())
+                                     + "' has active work; retry after it ends");
+        }
+        state.participants.push_back(std::move(entry));
+        found = std::prev(state.participants.end());
+    }
+    if (hasUpdates && !(*found)->hasUpdates) {
+        if (dependent->collaborationCommitPoisoned()
             || dependent->collaborationStableReadBlocked()
             || dependent->collaborationLifecycleMutationBlocked()
             || dependent->recomputeCoordinator().hasPendingWork()
@@ -10762,7 +10907,7 @@ void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
                                      + std::string(dependent->getName())
                                      + "' has active work; retry after it ends");
         }
-        state.participants.push_back(std::move(entry));
+        (*found)->hasUpdates = true;
     }
 }
 
@@ -10799,35 +10944,84 @@ bool PreparedLabelReferenceUpdates::hasUnrestoredChanges(const Document& documen
 }
 
 void PreparedLabelReferenceUpdates::clearRedos(Document& document,
-                                               std::list<Transaction*>* deferred) noexcept
+                                               RetiredRedoBatch* deferred) noexcept
 {
-    // Detach first: recursive group invalidation may come back to this member.
-    // No allocations or public transaction callbacks after durable commitment.
-    std::list<Transaction*> retired;
-    {
-        std::lock_guard<std::mutex> historyLock(document.d->transactionHistoryMutex);
-        retired.splice(retired.end(), document.mRedoTransactions);
-        retired.splice(retired.end(), document.d->collaborationParkedRedos);
-        document.mRedoMap.clear();
-        document.d->collaborationParkedRedoMap.clear();
-    }
-    for (auto* transaction : retired) {
-        const int id = transaction->getID();
-        const auto found = document.d->historyGroups.find(id);
-        if (found != document.d->historyGroups.end()) {
-            const auto group = found->second;
-            for (const auto& member : *group) {
-                auto* peer = member.document;
-                if (peer && peer != &document && GetApplication().getDocumentName(peer)
-                    && peer->collaborationRevisions().documentIdentity() == member.identity) {
-                    clearRedos(*peer, deferred);
+    const auto* context = activeLabelReferenceUpdates;
+    clearRedos(document, deferred, context ? context->state.get() : nullptr);
+}
+
+void PreparedLabelReferenceUpdates::clearRedos(Document& document,
+                                               RetiredRedoBatch* deferred,
+                                               const State* admission) noexcept
+{
+    const bool rootAdmitted = admission
+        && std::ranges::any_of(admission->historyAdmissions, [&](const auto& entry) {
+               return entry->pin.document() == &document && entry->lock.owns_lock();
+           });
+    const auto admittedPeer = [&](const DocumentP::HistoryGroupMember& member) -> Document* {
+        if (rootAdmitted) {
+            for (const auto& entry : admission->historyAdmissions) {
+                if (entry->pin.document() == member.document && entry->lock.owns_lock()) {
+                    return entry->pin.document();
                 }
             }
+            return nullptr;
         }
-        document.discardTransactionFileState(id);
-        if (!deferred) { delete transaction; }
-    }
-    if (deferred) { deferred->splice(deferred->end(), retired); }
+        // Keep the established traversal for barriers and teardown that did
+        // not run redo preflight for this root.
+        return !member.lifetime.expired() && GetApplication().getDocumentName(member.document)
+            ? member.document : nullptr;
+    };
+
+    // Withdraw the snapshots of the entire discarded redo group before
+    // destroying any of its transactions.
+    RetiredRedoBatch retiringHere;
+    auto& retirements = (deferred ? *deferred : retiringHere).records();
+
+    const auto collect = [&](auto&& recurse, Document& doc) -> void {
+        // Detach first: recursive group invalidation may come back to this member.
+        // No allocations or public transaction callbacks after durable commitment.
+        RetiredRedoBatch retiredBatch;
+        auto& retired = retiredBatch.records();
+        {
+            std::lock_guard<std::mutex> historyLock(doc.d->transactionHistoryMutex);
+            retired.splice(retired.end(), doc.mRedoTransactions);
+            retired.splice(retired.end(), doc.d->collaborationParkedRedos);
+            doc.mRedoMap.clear();
+            doc.d->collaborationParkedRedoMap.clear();
+        }
+        // Stop new expression rewrites from reaching the discarded history while
+        // clearing a peer's records or delivering deferred notifications.
+        for (auto* transaction : retired) {
+            transaction->withdrawExpressionSnapshots();
+        }
+        for (auto it = retired.begin(); it != retired.end();) {
+            const auto current = it++;
+            auto* transaction = *current;
+            const int id = transaction->getID();
+            const auto found = doc.d->historyGroups.find(id);
+            if (found != doc.d->historyGroups.end()) {
+                const auto group = found->second;
+                for (const auto& member : *group) {
+                    if (member.document == &doc) {
+                        continue;
+                    }
+                    if (auto* peer = admittedPeer(member);
+                        peer && peer->collaborationRevisions().documentIdentity() == member.identity) {
+                        recurse(recurse, *peer);
+                    }
+                }
+            }
+            doc.discardTransactionFileState(id);
+            if (!deferred) {
+                // Keep the immediate path's depth-first retirement order.
+                retirements.splice(retirements.end(), retired, current);
+            }
+        }
+        retirements.splice(retirements.end(), retired);
+    };
+    collect(collect, document);
+    retiringHere.retire();
 }
 
 void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
@@ -10853,9 +11047,19 @@ void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
                 const auto found = doc.d->historyGroups.find(transaction->getID());
                 if (found == doc.d->historyGroups.end()) { continue; }
                 for (const auto& member : *found->second) {
-                    auto* peer = member.document;
-                    if (peer && GetApplication().getDocumentName(peer)
-                        && peer->collaborationRevisions().documentIdentity() == member.identity) {
+                    if (member.document == &doc) {
+                        continue;
+                    }
+                    const auto gate = member.lifetime.lock();
+                    if (!gate) {
+                        continue;
+                    }
+                    const DocumentCollaborationService::LifecyclePin pin(gate);
+                    auto* peer = pin.document();
+                    if (!peer) {
+                        throw Base::RuntimeError("grouped redo participant is closing; retry");
+                    }
+                    if (peer->collaborationRevisions().documentIdentity() == member.identity) {
                         self(self, *peer);
                     }
                 }
@@ -10864,7 +11068,33 @@ void PreparedLabelReferenceUpdates::State::admitRedoHistory(Document& document)
         scan(doc.mRedoTransactions);
         scan(doc.d->collaborationParkedRedos);
     };
-    admitHistory(admitHistory, document);
+    const auto admittedBefore = admissions.size();
+    try {
+        admitHistory(admitHistory, document);
+    }
+    catch (...) {
+        // A later peer can refuse admission. Drop every entry acquired during
+        // this attempt so the next attempt checks the complete group again.
+        admissions.resize(admittedBefore);
+        throw;
+    }
+}
+
+void PreparedLabelReferenceUpdates::admitRedoInvalidation(Document& document,
+                                                          const Property* property)
+{
+    auto* context = activeLabelReferenceUpdates;
+    const auto& data = *document.d;
+    // Document properties survive object transaction rollback. Admit grouped
+    // redo peers before the notification can record an untracked change.
+    if (!context || !data.collaborationCommitNotificationBarrier || data.rollback || data.undoing
+        || !property || !property->isNotifyEnabled()
+        || saveBookkeepingPropertySuppressed(data, property)) {
+        return;
+    }
+    if (!document.mRedoTransactions.empty() || !data.collaborationParkedRedos.empty()) {
+        context->state->admitRedoHistory(document);
+    }
 }
 
 void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
@@ -10875,16 +11105,16 @@ void PreparedLabelReferenceUpdates::invalidateRedos(Document& document)
     if (!GetApplication().getDocumentName(&document)) {
         // Teardown has already sealed this document's service admission.
         // Any replay involving this missing member will be refused.
-        clearRedos(document);
+        clearRedos(document, nullptr, nullptr);
     }
     else if (auto* context = activeLabelReferenceUpdates) {
         context->state->admitRedoHistory(document);
-        clearRedos(document, &context->state->retiredRedos);
+        clearRedos(document, &context->state->retiredRedos, context->state.get());
     }
     else {
         State admission {document, true, false, false, {}, {}, {}, {}};
         admission.admitRedoHistory(document);
-        clearRedos(document);
+        clearRedos(document, nullptr, &admission);
     }
 }
 
@@ -10909,6 +11139,10 @@ void PreparedLabelReferenceUpdates::activate(Document& source)
         return;
     }
     auto& state = *context->state;
+    // Candidate callbacks may produce no rewrite. Keep their locks until the
+    // complete rewrite set has been admitted, but do not publish or create
+    // transactions for those documents.
+    std::erase_if(state.participants, [](const auto& entry) { return !entry->hasUpdates; });
     for (auto& entry : state.participants) {
         auto& participant = *entry;
         auto* dependent = &participant.document;
@@ -10986,20 +11220,27 @@ void PreparedLabelReferenceUpdates::prepare()
             if (!std::ranges::any_of(*group, [&](const auto& member) {
                     return member.identity == identity;
                 })) {
-                group->push_back({&document, identity});
+                group->push_back({&document, identity, document.collaborationService().lifetimeGate()});
             }
         };
         append(source);
         for (auto& entry : state->participants) { append(entry->document); }
         state->memberships.reserve(group->size());
         for (const auto& member : *group) {
-            auto* document = member.document;
-            if (!document || !GetApplication().getDocumentName(document)
-                || document->collaborationRevisions().documentIdentity() != member.identity) {
+            auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(member.lifetime.lock());
+            auto* document = pin->document();
+            if (!document) {
+                throw Base::RuntimeError("incomplete grouped history membership");
+            }
+            std::unique_lock lock(document->collaborationCommitMutex(), std::try_to_lock);
+            if (!lock.owns_lock()) {
+                throw Base::RuntimeError("grouped history membership is busy; retry");
+            }
+            if (document->collaborationRevisions().documentIdentity() != member.identity) {
                 throw Base::RuntimeError("incomplete grouped history membership");
             }
             auto previous = document->d->historyGroups.extract(id);
-            state->memberships.push_back({document, id, std::move(previous)});
+            state->memberships.push_back({std::move(pin), std::move(lock), id, std::move(previous)});
             document->d->historyGroups.emplace(id, group);
         }
     }
@@ -11067,11 +11308,12 @@ void PreparedLabelReferenceUpdates::finish(bool committed) noexcept
     }
     if (!committed) {
         for (auto& membership : state->memberships) {
-            membership.document->d->historyGroups.erase(membership.id);
+            auto& history = membership.pin->document()->d->historyGroups;
+            history.erase(membership.id);
             if (!membership.previous.empty()) {
                 // Rollback may have erased the replacement slot. Restore the
                 // preallocated node, including nested membership, without allocation.
-                membership.document->d->historyGroups.insert(std::move(membership.previous));
+                history.insert(std::move(membership.previous));
             }
         }
     }
@@ -11087,9 +11329,9 @@ void PreparedLabelReferenceUpdates::finish(bool committed) noexcept
             })))) {
         // Settle the entire branch while admission locks still cover every
         // affected member, before any observer can dispatch new work.
-        clearRedos(state->source, &state->retiredRedos);
+        clearRedos(state->source, &state->retiredRedos, state.get());
         for (auto& entry : state->participants) {
-            clearRedos(entry->document, &state->retiredRedos);
+            clearRedos(entry->document, &state->retiredRedos, state.get());
         }
     }
     for (auto& entry : state->historyAdmissions) {
@@ -11127,9 +11369,9 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
     enforceAtomicPresentationMutationTarget(source);
     const bool wasReplaying = std::exchange(historyReplayActive, true);
     const auto replayGuard = Base::ScopeGuard([&] { historyReplayActive = wasReplaying; });
-    const auto replayOne = [undo](Document& document, int id) {
-        return undo ? document.undoCompatibilityTransactionImpl(id)
-                    : document.redoCompatibilityTransactionImpl(id);
+    const auto replayOne = [undo](Document& document, int id, bool groupedReplay = false) {
+        return undo ? document.undoCompatibilityTransactionImpl(id, groupedReplay)
+                    : document.redoCompatibilityTransactionImpl(id, groupedReplay);
     };
     const int id = transactionId ? transactionId : source.getTransactionID(undo);
     if (!id) { return false; }
@@ -11152,16 +11394,6 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
     if (!group && (!grouped || !groupedReplayEnabled)) {
         return replayOne(source, transactionId);
     }
-    if (group) {
-        for (const auto& member : *group) {
-            auto* document = member.document;
-            if (!document || !GetApplication().getDocumentName(document)
-                || document->collaborationRevisions().documentIdentity() != member.identity
-                || !(undo ? document->getAvailableUndos(id) : document->getAvailableRedos(id))) {
-                throw Base::RuntimeError("incomplete grouped history; replay refused");
-            }
-        }
-    }
     struct Participant
     {
         Document* document;
@@ -11174,10 +11406,17 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         std::optional<DocumentRevisionPublicationReservation> reservation;
         std::vector<DocumentRevisionObservation> published;
     };
+    auto lifetimes = GetApplication().activeCollaborationServiceLifetimeGates();
+    // Match the application document order without reading any document before
+    // its lifetime is admitted. The registry publishes immutable internal names.
+    std::ranges::sort(lifetimes, {}, [](const auto& gate) -> const std::string& {
+        return gate->fileNameState->documentName;
+    });
     std::vector<Participant> participants;
-    for (auto* document : GetApplication().getDocuments()) {
-        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(document->collaborationService());
-        if (!*pin) {
+    for (const auto& lifetime : lifetimes) {
+        auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(lifetime);
+        auto* document = pin->document();
+        if (!document) {
             throw Base::RuntimeError("grouped history participant is closing");
         }
         std::unique_lock lock(document->collaborationCommitMutex(), std::try_to_lock);
@@ -11189,10 +11428,22 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
             participants.push_back({document, std::move(pin), std::move(lock), false, false, steps, 0, {}, {}});
         }
     }
+    if (group) {
+        for (const auto& member : *group) {
+            const auto admittedMember =
+                std::ranges::find(participants, member.document, &Participant::document);
+            if (admittedMember == participants.end()
+                || admittedMember->document->collaborationRevisions().documentIdentity()
+                    != member.identity) {
+                throw Base::RuntimeError("incomplete grouped history; replay refused");
+            }
+        }
+    }
     if (participants.size() <= 1) {
         participants.clear();
         return replayOne(source, transactionId);
     }
+    std::deque<HistoryReplayAdmission> replayAdmissions;
     for (auto& entry : participants) {
         auto& document = *entry.document;
         if (document.collaborationIdentity().state != DocumentLifecycleState::Live
@@ -11205,6 +11456,9 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
             || document.recomputeCoordinator().hasPendingWork()
             || document.testStatus(Document::Restoring)) {
             throw Base::RuntimeError("grouped history participant has active work; retry after it ends");
+        }
+        if (!replayAdmissions.emplace_back(document)) {
+            return false;
         }
     }
     for (const auto& entry : participants) {
@@ -11242,6 +11496,7 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
                 entry.lock.unlock();
             }
         }
+        replayAdmissions.clear();
         for (auto& entry : participants) {
             if (entry.barrier) {
                 entry.document->finishCollaborationCommitNotificationBarrier(committed);
@@ -11282,7 +11537,7 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
         for (auto& entry : participants) {
             Base::FlagToggler<bool> grant(entry.document->d->collaborationTransactionControlGranted, false);
             for (int i = 0; i < entry.steps; ++i) {
-                if (!replayOne(*entry.document, 0)) {
+                if (!replayOne(*entry.document, 0, true)) {
                     throw Base::RuntimeError("grouped history replay refused");
                 }
                 ++entry.completed;
@@ -11298,8 +11553,8 @@ bool App::Internal::PreparedLabelReferenceUpdates::replay(
             try {
                 Base::FlagToggler<bool> grant(it->document->d->collaborationTransactionControlGranted, false);
                 while (it->completed > 0) {
-                    const bool ok = undo ? it->document->redoCompatibilityTransactionImpl(0)
-                                         : it->document->undoCompatibilityTransactionImpl(0);
+                    const bool ok = undo ? it->document->redoCompatibilityTransactionImpl(0, true)
+                                         : it->document->undoCompatibilityTransactionImpl(0, true);
                     if (!ok) { restored = false; break; }
                     --it->completed;
                 }

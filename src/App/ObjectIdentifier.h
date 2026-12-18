@@ -29,6 +29,7 @@
 #include <climits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <limits>
 #include <set>
 #include <string>
@@ -44,6 +45,10 @@ class Object;
 }
 namespace App
 {
+namespace Internal
+{
+struct CollaborationServiceLifetimeGate;
+}
 
 using any = boost::any;
 
@@ -134,12 +139,28 @@ public:
     {
     public:
         ReadScope();
+        explicit ReadScope(const DocumentObject& detachedOwner);
         ~ReadScope();
         ReadScope(const ReadScope&) = delete;
         ReadScope& operator=(const ReadScope&) = delete;
 
+        [[nodiscard]] bool admit(const DocumentObject& object);
+
     private:
         friend class ObjectIdentifier;
+        friend class PropertyExpressionContainer;
+
+        struct OriginalDocumentLabel
+        {
+            std::weak_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+            std::string label;
+            bool unquoted;
+        };
+        // Record an unambiguous source label for an ordered retained rewrite.
+        static std::optional<OriginalDocumentLabel> captureDocumentLabel(
+            const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate);
+        void admitDocumentLabel(const OriginalDocumentLabel& original);
+
         struct State;
         static thread_local ReadScope* current;
         ReadScope* previous;

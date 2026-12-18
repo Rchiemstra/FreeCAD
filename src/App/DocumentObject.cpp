@@ -43,6 +43,7 @@
 #include "Application.h"
 #include "ElementNamingUtils.h"
 #include "Document.h"
+#include "DocumentWouldBlock.h"
 #include "DocumentExecutionLane.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
@@ -221,6 +222,7 @@ DocumentObject::~DocumentObject()
         Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
         _recomputeBacklinkTarget->nameInDocument = nullptr;
+        _recomputeBacklinkTarget->detachedHistoryDocument = nullptr;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
     }
@@ -1253,6 +1255,13 @@ bool DocumentObject::removeDynamicPropertyImpl(
     const char* name, Property& property,
     Internal::SpreadsheetCellRemovalPhysical* capability)
 {
+    std::unique_lock<std::recursive_mutex> commit;
+    if (dynamic_cast<PropertyExpressionContainer*>(&property)) {
+        commit = std::unique_lock(_pDoc->collaborationCommitMutex(), std::try_to_lock);
+        if (!commit.owns_lock()) {
+            throw DocumentWouldBlock("Cannot remove an expression property while its document is editing");
+        }
+    }
     auto* prop = &property;
     if (prop->isDerivedFrom<PropertyLinkBase>()) {
         clearOutListCache();
@@ -1464,6 +1473,7 @@ Property* DocumentObject::moveDynamicProperty(Property* prop,
                                              << targetObj->getFullName());
     }
 
+    PropertyExpressionContainer::MovePublication publication;
     // Phases 2, 3, and 4
     arrangeMoveProperty(prop, newProp, targetObj);
 
@@ -1473,6 +1483,7 @@ Property* DocumentObject::moveDynamicProperty(Property* prop,
                   "Failed to remove property " << propertyName << " from container "
                                                 << prop->getContainer()->getFullName());
     }
+    publication.complete();
 
     return newProp;
 }

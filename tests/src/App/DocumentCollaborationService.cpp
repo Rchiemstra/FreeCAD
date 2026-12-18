@@ -25,6 +25,7 @@
 #include "App/PropertyUnits.h"
 #include "App/RecoveryAdmission.h"
 #include "App/RecomputeHandle.h"
+#include "App/Transactions.h"
 #include "App/private/CollaborativeOperationRegistryInternal.h"
 #include "App/private/DocumentP.h"
 #include "App/private/MainThreadSignalTestHooks.h"
@@ -213,6 +214,16 @@ public:
         return service.commitAtomicCompatibilityTransaction();
     }
 
+    static int openEditTransaction(DocumentCollaborationService& service)
+    {
+        return service.openMutationTransaction("native Edit", 0);
+    }
+
+    static void rollbackFailedEdit(DocumentCollaborationService& service)
+    {
+        service.abortApplicationTransaction();
+    }
+
     static DocumentCollaborationService::LifecyclePin pinDocumentAccess(
         const DocumentCollaborationService& service
     )
@@ -262,6 +273,12 @@ public:
 class DocumentStructuralCompatibilityTestAccess
 {
 public:
+    static auto stableRead(Document& document)
+    {
+        document.beginCollaborationStableReadCapture();
+        return Base::ScopeGuard([&document] { document.finishCollaborationStableReadCapture(); });
+    }
+
     static auto readXLinkObject(Document& document, const char* name)
     {
         return document.readXLinkObject(name);
@@ -1254,6 +1271,295 @@ TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithou
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(retainedDuringNotification);
     EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentCollaborationServiceTest, stableReadLeavesDirectUndoAndRedoAvailable)
+{
+    using Access = Internal::DocumentStructuralCompatibilityTestAccess;
+    _document->executionLane()->dispatchToOwner([this] {
+        _document->setMaxUndoStackSize(10);
+        _document->clearUndos();
+        auto* target = static_cast<FeatureTest*>(_target);
+        const auto initial = target->Integer.getValue();
+        ASSERT_NE(_document->openTransaction("stable read history"), 0);
+        target->Integer.setValue(initial + 1);
+        _document->commitTransaction();
+
+        const int undoId = _document->getTransactionID(true);
+        ASSERT_NE(undoId, 0);
+        {
+            const auto stableRead = Access::stableRead(*_document);
+            EXPECT_FALSE(_document->undo(undoId));
+            EXPECT_EQ(_document->getTransactionID(true), undoId);
+            EXPECT_EQ(target->Integer.getValue(), initial + 1);
+        }
+        ASSERT_TRUE(_document->undo(undoId));
+        EXPECT_EQ(target->Integer.getValue(), initial);
+
+        const int redoId = _document->getTransactionID(false);
+        ASSERT_NE(redoId, 0);
+        {
+            const auto stableRead = Access::stableRead(*_document);
+            EXPECT_FALSE(_document->redo(redoId));
+            EXPECT_EQ(_document->getTransactionID(false), redoId);
+            EXPECT_EQ(target->Integer.getValue(), initial);
+        }
+        ASSERT_TRUE(_document->redo(redoId));
+        EXPECT_EQ(target->Integer.getValue(), initial + 1);
+    });
+}
+
+TEST_F(DocumentCollaborationServiceTest, nativeHistoryReadRetainsTheObjectThroughHistoryClear)
+{
+    using Internal::DetachedHistoryObjectRead;
+    auto* lane = _document->executionLane();
+    auto [target, gate] = lane->dispatchToOwner([this] {
+        const auto attachment = Internal::recomputeObjectAttachment(_target);
+        auto token = attachment ? attachment->target.lock() : nullptr;
+        auto lifetime = attachment ? attachment->lifetimeGate.lock() : nullptr;
+        const std::string name = _target->getNameInDocument();
+        _document->setMaxUndoStackSize(10);
+        _document->clearUndos();
+        _document->openTransaction("remove an object for undo");
+        _document->removeObject(name.c_str());
+        _document->commitTransaction();
+        EXPECT_EQ(_document->getObject(name.c_str()), nullptr);
+        return std::pair(std::move(token), std::move(lifetime));
+    });
+    ASSERT_TRUE(target);
+    ASSERT_TRUE(gate);
+    const auto unexpectedVisitor = [](const DocumentObject&) { ADD_FAILURE(); };
+    EXPECT_FALSE(DetachedHistoryObjectRead::visit(target, gate, _document, unexpectedVisitor));
+
+    lane->dispatchToOwner([&] {
+        const int undoId = _document->getTransactionID(true);
+        ASSERT_NE(undoId, 0);
+        EXPECT_TRUE(DetachedHistoryObjectRead::visit(
+            target, gate, _document, [&](const DocumentObject& owner) {
+                EXPECT_EQ(&owner, _target);
+                EXPECT_FALSE(_document->undo(undoId));
+                EXPECT_EQ(_document->getTransactionID(true), undoId);
+                _document->clearUndos();
+                EXPECT_STREQ(owner.Label.getValue(), "Before");
+                EXPECT_EQ(_document->getAvailableUndos(), 0);
+            }));
+        EXPECT_FALSE(DetachedHistoryObjectRead::visit(target, gate, _document, unexpectedVisitor));
+        _target = nullptr;
+    });
+}
+
+TEST_F(DocumentCollaborationServiceTest, queuedHistoryRewriteCannotBeOvertakenByReplay)
+{
+    using Internal::DetachedHistoryObjectRead;
+    auto* lane = _document->executionLane();
+    auto* target = static_cast<FeatureTest*>(_target);
+    const auto attachment = lane->dispatchToOwner([&] {
+        _document->setMaxUndoStackSize(10);
+        auto* retained = _document->addObject<FeatureTest>("RewriteOwner");
+        const auto binding = Internal::recomputeObjectAttachment(retained);
+        _document->openTransaction("retain the rewrite owner");
+        _document->removeObject("RewriteOwner");
+        _document->commitTransaction();
+        _document->openTransaction("record a separate value change");
+        target->Integer.setValue(1);
+        _document->commitTransaction();
+        return binding;
+    });
+    ASSERT_TRUE(attachment);
+    const auto gate = attachment->lifetimeGate.lock();
+    ASSERT_TRUE(gate);
+    const auto visits = std::make_shared<std::atomic<int>>(0);
+    const auto post = [&] {
+        return DetachedHistoryObjectRead::post(attachment->target, gate, _document,
+            [visits](const DocumentObject& owner) {
+                EXPECT_TRUE(DetachedHistoryObjectRead::reads(&owner));
+                ++*visits;
+            });
+    };
+
+    std::promise<void> rewritePosted;
+    auto ownerMayReplay = rewritePosted.get_future();
+    auto undoBeforeRewrite = lane->postToOwner([&, ready = std::move(ownerMayReplay)] {
+        ready.wait();
+        const auto undoId = _document->getTransactionID(true);
+        EXPECT_FALSE(_document->undo(undoId));
+        EXPECT_EQ(_document->getTransactionID(true), undoId);
+        EXPECT_EQ(target->Integer.getValue(), 1);
+    });
+    auto undoWait = post();
+    rewritePosted.set_value();
+    undoBeforeRewrite.get();
+    ASSERT_TRUE(undoWait);
+    EXPECT_TRUE(undoWait->get());
+
+    auto redoWait = lane->dispatchToOwner([&] {
+        EXPECT_TRUE(_document->undo(_document->getTransactionID(true)));
+        const auto redoId = _document->getTransactionID(false);
+        auto pending = post();
+        EXPECT_FALSE(_document->redo(redoId));
+        EXPECT_EQ(_document->getTransactionID(false), redoId);
+        return pending;
+    });
+    ASSERT_TRUE(redoWait);
+    EXPECT_TRUE(redoWait->get());
+
+    auto abortWait = lane->dispatchToOwner([&] {
+        EXPECT_TRUE(_document->redo(_document->getTransactionID(false)));
+        const auto transaction = _document->openTransaction("abort a separate value change");
+        target->Integer.setValue(2);
+        auto pending = post();
+        EXPECT_FALSE(GetApplication().abortTransaction(transaction));
+        EXPECT_EQ(_document->getBookedTransactionID(), transaction);
+        EXPECT_EQ(target->Integer.getValue(), 2);
+        return pending;
+    });
+    ASSERT_TRUE(abortWait);
+    EXPECT_TRUE(abortWait->get());
+
+    auto stableWait = lane->dispatchToOwner([&] {
+        std::optional<std::future<bool>> pending;
+        fastsignals::scoped_connection stable(_document->signalBecameStable.connect(
+            [&](const Document&) { pending = post(); }));
+        EXPECT_TRUE(GetApplication().abortTransaction(_document->getBookedTransactionID()));
+        EXPECT_EQ(target->Integer.getValue(), 1);
+        return pending;
+    });
+    ASSERT_TRUE(stableWait);
+    EXPECT_TRUE(stableWait->get());
+
+    auto retiredWait = lane->dispatchToOwner([&] {
+        auto pending = post();
+        _document->clearUndos();
+        return pending;
+    });
+    ASSERT_TRUE(retiredWait);
+    EXPECT_FALSE(retiredWait->get());
+    EXPECT_EQ(visits->load(), 4);
+    std::lock_guard lock(gate->mutex);
+    EXPECT_EQ(gate->pendingHistoryRewrites, 0);
+}
+
+TEST_F(DocumentCollaborationServiceTest, requiredRollbackKeepsOnlySurvivingQueuedHistoryRewrites)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    using Internal::DetachedHistoryObjectRead;
+    auto [surviving, invalidated] = _document->executionLane()->dispatchToOwner([&] {
+        _document->setMaxUndoStackSize(10);
+        auto* retained = _document->addObject<FeatureTest>("RetainedBeforeEdit");
+        const auto retainedBinding = Internal::recomputeObjectAttachment(retained);
+        const auto restoredBinding = Internal::recomputeObjectAttachment(_target);
+        _document->openTransaction("retain an owner before edit");
+        _document->removeObject("RetainedBeforeEdit");
+        _document->commitTransaction();
+
+        auto& service = _document->collaborationService();
+        EXPECT_NE(Access::openEditTransaction(service), App::NullTransaction);
+        _document->removeObject("Target");
+        const auto queue = [&](const auto& binding, auto visitor) {
+            if (!binding) {
+                ADD_FAILURE() << "missing object attachment";
+                return std::optional<std::future<bool>>();
+            }
+            return DetachedHistoryObjectRead::post(binding->target, binding->lifetimeGate.lock(),
+                                                   _document, std::move(visitor));
+        };
+        auto surviving = queue(retainedBinding, [](const DocumentObject& owner) {
+            EXPECT_TRUE(DetachedHistoryObjectRead::reads(&owner));
+        });
+        auto invalidated = queue(restoredBinding, [](const DocumentObject&) {
+            ADD_FAILURE() << "rewrite used history custody that rollback replaced";
+        });
+        Access::rollbackFailedEdit(service);
+        EXPECT_FALSE(_document->hasPendingTransaction());
+        EXPECT_EQ(_document->getObject("Target"), _target);
+        EXPECT_EQ(_document->getObject("RetainedBeforeEdit"), nullptr);
+        return std::pair(std::move(surviving), std::move(invalidated));
+    });
+    ASSERT_TRUE(surviving);
+    EXPECT_TRUE(surviving->get());
+    ASSERT_TRUE(invalidated);
+    EXPECT_FALSE(invalidated->get());
+}
+
+TEST_F(DocumentCollaborationServiceTest, busyHistoryRewriteRetainsFifoOrderUntilReplayRetriesIt)
+{
+    using Internal::DetachedHistoryObjectRead;
+    auto* lane = _document->executionLane();
+    const auto enabled = std::make_shared<std::atomic<bool>>(false);
+    const auto order = std::make_shared<std::vector<int>>();
+    auto [first, second] = lane->dispatchToOwner([&] {
+        _document->setMaxUndoStackSize(10);
+        const auto attachment = Internal::recomputeObjectAttachment(_target);
+        _document->openTransaction("retain a rewrite owner");
+        _document->removeObject("Target");
+        _document->commitTransaction();
+        if (!attachment) {
+            ADD_FAILURE() << "missing object attachment";
+            return std::pair<std::optional<std::future<bool>>, std::optional<std::future<bool>>>();
+        }
+        const auto post = [&](auto visitor) {
+            return DetachedHistoryObjectRead::post(attachment->target, attachment->lifetimeGate.lock(),
+                                                   _document, std::move(visitor));
+        };
+        auto first = post([enabled, order](const DocumentObject&) {
+            if (!enabled->load()) {
+                throw DocumentWouldBlock("expression source is busy");
+            }
+            order->push_back(1);
+        });
+        auto second = post([order](const DocumentObject&) { order->push_back(2); });
+        return std::pair(std::move(first), std::move(second));
+    });
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+
+    lane->dispatchToOwner([&] {
+        EXPECT_EQ(first->wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        EXPECT_EQ(second->wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+        EXPECT_TRUE(order->empty());
+        EXPECT_FALSE(_document->undo(_document->getTransactionID(true)));
+        enabled->store(true);
+        EXPECT_TRUE(_document->undo(_document->getTransactionID(true)));
+        EXPECT_EQ(_document->getObject("Target"), _target);
+    });
+    EXPECT_TRUE(first->get());
+    EXPECT_TRUE(second->get());
+    EXPECT_EQ(*order, (std::vector<int> {1, 2}));
+}
+
+TEST_F(DocumentCollaborationServiceTest, closeReleasesQueuedHistoryRewrite)
+{
+    using Internal::DetachedHistoryObjectRead;
+    auto lane = _document->executionLane()->shared_from_this();
+    const auto attachment = lane->dispatchToOwner([&] {
+        _document->setMaxUndoStackSize(10);
+        const auto binding = Internal::recomputeObjectAttachment(_target);
+        _document->openTransaction("retain an owner before close");
+        _document->removeObject("Target");
+        _document->commitTransaction();
+        return binding;
+    });
+    ASSERT_TRUE(attachment);
+    const auto gate = attachment->lifetimeGate.lock();
+    ASSERT_TRUE(gate);
+
+    auto [closed, queued] = lane->dispatchToOwner([&] {
+        auto pending = DetachedHistoryObjectRead::post(attachment->target, gate, _document,
+            [](const DocumentObject&) { ADD_FAILURE() << "rewrite ran during document close"; });
+        {
+            std::lock_guard lock(gate->mutex);
+            EXPECT_EQ(gate->pendingHistoryRewrites, 1);
+        }
+        return std::pair(GetApplication().closeDocument(_documentName.c_str()), std::move(pending));
+    });
+    ASSERT_TRUE(closed);
+    _document = nullptr;
+    _target = nullptr;
+    ASSERT_TRUE(queued);
+    ASSERT_EQ(queued->wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_THROW(queued->get(), std::future_error);
+    std::lock_guard lock(gate->mutex);
+    EXPECT_EQ(gate->pendingHistoryRewrites, 0);
 }
 
 TEST_F(DocumentCollaborationServiceTest, xlinkReaderRefusesRemovalClearAndRestoreUntilReleased)
@@ -5995,10 +6301,11 @@ TEST_P(RedoMutationRegressionTest, changedCompatibilityCommitDiscardsRedo)
     const auto [grouped, kind] = GetParam();
     auto* doc = grouped ? documents.back() : _document;
     auto* object = static_cast<FeatureTest*>(doc->getObject(grouped ? "Dependent" : "Target"));
-    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation({}, [&] {
+    const auto setup = _document->collaborationService().commitCompatibilityMutation({}, [&] {
         if (grouped) { _target->Label.setValue("After"); }
         else { static_cast<FeatureTest*>(_target)->String.setValue("History"); }
-    }).committed());
+    });
+    ASSERT_TRUE(setup.committed()) << setup.message;
     ASSERT_TRUE(_document->undo());
     ASSERT_GT(doc->getAvailableRedos(), 0u);
     const auto changed = doc->collaborationService().commitCompatibilityMutationWithPolicy(
@@ -6035,10 +6342,11 @@ TEST_P(RedoMutationRegressionTest, nativeMutationRespectsGroupedRedoMembership)
     const auto [grouped, kind] = GetParam();
     auto* doc = grouped ? documents.back() : _document;
     auto* object = static_cast<FeatureTest*>(doc->getObject(grouped ? "Dependent" : "Target"));
-    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation({}, [&] {
+    const auto setup = _document->collaborationService().commitCompatibilityMutation({}, [&] {
         if (grouped) { _target->Label.setValue("After"); }
         else { static_cast<FeatureTest*>(_target)->String.setValue("History"); }
-    }).committed());
+    });
+    ASSERT_TRUE(setup.committed()) << setup.message;
     ASSERT_TRUE(_document->undo());
     ASSERT_GT(doc->getAvailableRedos(), 0u);
     {
@@ -6088,10 +6396,11 @@ TEST_P(FailedMetadataRedoRegressionTest, unrestoredDocumentMetadataDiscardsRedo)
 {
     const auto [grouped, label] = GetParam();
     auto* doc = grouped ? documents.back() : _document;
-    ASSERT_TRUE(_document->collaborationService().commitCompatibilityMutation({}, [&] {
+    const auto setup = _document->collaborationService().commitCompatibilityMutation({}, [&] {
         if (grouped) { _target->Label.setValue("After"); }
         else { static_cast<FeatureTest*>(_target)->String.setValue("History"); }
-    }).committed());
+    });
+    ASSERT_TRUE(setup.committed()) << setup.message;
     ASSERT_TRUE(_document->undo());
     auto& property = label ? doc->Label : doc->Comment;
     const auto result = doc->collaborationService().commitCompatibilityMutation({}, [&] {

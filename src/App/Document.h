@@ -218,6 +218,9 @@ struct CollaborationDeferredExternalRecompute;
 struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
+struct AttachedExpressionRead;
+class DetachedHistoryObjectRead;
+class HistoryReplayAdmission;
 class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
@@ -1982,7 +1985,7 @@ protected:
      * This method is internally called by Application to abort the running
      * transaction.
      */
-    void _abortTransaction();
+    void _abortTransaction(Internal::HistoryReplayAdmission* applicationAdmission);
 
 private:
     void beginCollaborationAtomicPresentationAuditImpl(
@@ -2167,11 +2170,12 @@ private:
     [[nodiscard]] int setActiveCompatibilityTransactionImpl(TransactionName name, int tid);
     void commitCompatibilityTransactionImpl();
     void abortCompatibilityTransactionImpl() const;
-    [[nodiscard]] bool undoCompatibilityTransactionImpl(int id);
-    [[nodiscard]] bool redoCompatibilityTransactionImpl(int id);
+    [[nodiscard]] bool undoCompatibilityTransactionImpl(int id, bool groupedReplay = false);
+    [[nodiscard]] bool redoCompatibilityTransactionImpl(int id, bool groupedReplay = false);
     void clearCompatibilityTransactionHistoryImpl();
+    void retireOldestUndoIfOverLimit();
     [[nodiscard]] bool commitApplicationTransactionThroughCoordinator();
-    void abortApplicationTransactionThroughCoordinator();
+    void abortApplicationTransactionThroughCoordinator(Internal::HistoryReplayAdmission& admission);
     void lockTransactionInternal();
     void unlockTransactionInternal();
     /** The id openCollaborationCommitTransaction() should open its transaction
@@ -2231,8 +2235,14 @@ private:
 private:
     friend class DocInfo;
     friend class PropertyXLink;
+    friend struct Internal::AttachedExpressionRead;
+    friend class Internal::DetachedHistoryObjectRead;
+    friend class Internal::HistoryReplayAdmission;
+    friend class PropertyExpressionEngine;
+    friend class PropertyExpressionContainer;
 
     class RecomputeDependencyRead;
+    void retryDetachedHistoryRewrites(bool beforeReplay);
     [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
     // Caller holds a lifetime pin for the source document.
     [[nodiscard]] std::unique_lock<std::recursive_mutex> tryAcquireRecomputeSourceLock();
@@ -2296,6 +2306,7 @@ private:
     // Caller holds recomputeBacklinkMutex().
     void requireReadableXLinkObjectsLocked() const;
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
+    void withdrawClosingExpressionRegistrations();
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> readAttachedXLinkObject(
         const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected);
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> admitXLinkObjectLocked(

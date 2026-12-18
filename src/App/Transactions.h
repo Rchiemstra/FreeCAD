@@ -26,6 +26,11 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
+#include <future>
+#include <memory>
+#include <optional>
 #include <unordered_map>
 #include <Base/Factory.h>
 #include <Base/Persistence.h>
@@ -44,11 +49,71 @@ namespace App
 {
 
 class Document;
+class DocumentObject;
 class Property;
 class Transaction;
 class TransactionObject;
 class TransactionalObject;
+namespace Internal
+{
+class PreparedLabelReferenceUpdates;
+struct CollaborationServiceLifetimeGate;
+struct RecomputeBacklinkTarget;
 
+// Replay acquires this before changing any transaction stack. The same
+// thread can enter recursively for a range or a coordinated group.
+class HistoryReplayAdmission final
+{
+public:
+    enum class Mode { Compatibility, RequiredRollback };
+
+    explicit HistoryReplayAdmission(Document& document, Mode mode = Mode::Compatibility);
+    ~HistoryReplayAdmission();
+    HistoryReplayAdmission(const HistoryReplayAdmission&) = delete;
+    HistoryReplayAdmission& operator=(const HistoryReplayAdmission&) = delete;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return bool(gate); }
+    void release() noexcept;
+
+private:
+    std::shared_ptr<CollaborationServiceLifetimeGate> gate;
+};
+
+// A detached object remains under its native owner's control for the entire
+// synchronous callback. The outermost read can accept a pending retirement.
+class AppExport DetachedHistoryObjectRead final
+{
+public:
+    static bool visit(const std::shared_ptr<RecomputeBacklinkTarget>& target,
+                      const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+                      const Document* expectedDocument,
+                      const std::function<void(const DocumentObject&)>& visitor);
+    // Own the pending admission until the owner runs the callback or the lane
+    // drops the work. The caller must pass a visitor with owned input values.
+    enum class Timing { Eager, BeforeReplay };
+    [[nodiscard]] static std::optional<std::future<bool>> post(
+        std::weak_ptr<RecomputeBacklinkTarget> target,
+        std::shared_ptr<CollaborationServiceLifetimeGate> gate,
+        const Document* expectedDocument,
+        std::function<void(const DocumentObject&)> visitor, Timing timing = Timing::Eager);
+    [[nodiscard]] static bool reads(const DocumentObject* object) noexcept;
+
+private:
+    friend class App::Transaction;
+    static bool visitOwner(const std::shared_ptr<RecomputeBacklinkTarget>& target,
+                           const std::shared_ptr<CollaborationServiceLifetimeGate>& gate,
+                           const Document* expectedDocument,
+                           const std::function<void(const DocumentObject&)>& visitor,
+                           std::optional<std::uint64_t> custodyId);
+    DetachedHistoryObjectRead() = default;
+    ~DetachedHistoryObjectRead();
+    DetachedHistoryObjectRead(const DetachedHistoryObjectRead&) = delete;
+    DetachedHistoryObjectRead& operator=(const DetachedHistoryObjectRead&) = delete;
+
+    const TransactionalObject* outermostObject = nullptr;
+    bool retireOnExit = false;
+};
+}
 
 /**
  * @brief A class that represents an atomic transaction of the document.
@@ -241,7 +306,15 @@ public:
     void mergeInto(Transaction& parent, bool retainCancelledObjects);
 
 private:
+    friend class Document;
+    friend class TransactionObject;
+    friend class Internal::DetachedHistoryObjectRead;
+    friend class Internal::PreparedLabelReferenceUpdates;
+
+    void withdrawExpressionSnapshots();
     void applyImpl(Document& doc, bool forward, bool propagateErrors);
+    void insertRemovalRecord(TransactionalObject& object, const TransactionalObject* before);
+    static void retireDetachedObject(const TransactionalObject* object);
 
     void changeProperty(TransactionalObject* Obj,
                         std::function<void(TransactionObject* to)> changeFunc);
@@ -341,6 +414,20 @@ public:
 
     friend class Transaction;
 
+private:
+    // The backlink mutex also guards the attachment token seen by readers.
+    static void publishDetachedOwnerLocked(const TransactionalObject& object, TransactionObject* owner);
+    void claimDetachedObject(const TransactionalObject& object);
+    const TransactionalObject* releaseDetachedObject() noexcept;
+
+    struct RetireDetachedObject
+    {
+        void operator()(const TransactionalObject* object) const;
+    };
+
+    // The removal record owns the object until retirement or reattachment.
+    std::unique_ptr<const TransactionalObject, RetireDetachedObject> _detachedObject;
+
 protected:
     /// The status of the transaction object.
     enum Status
@@ -353,6 +440,13 @@ protected:
     /// Struct to maintain property information.
     struct PropData: DynamicProperty::PropData
     {
+        // DynamicProperty::PropData::property is also used for borrowed live
+        // properties (for example during a rename). Only this member owns a
+        // transaction copy. Map node transfers carry the ownership with the
+        // record, while the inherited pointer remains the replay view.
+        void captureSnapshot(const Property& original);
+        void retireSnapshot();
+        std::shared_ptr<Property> snapshot;
         Base::Type propertyType;
         const Property* propertyOrig = nullptr;
         // for property renaming
@@ -373,6 +467,7 @@ protected:
     std::string _NameInDocument;
 
 private:
+    void withdrawExpressionSnapshots();
     void applyChnImpl(Document& Doc, TransactionalObject* obj, bool propagateErrors);
 };
 

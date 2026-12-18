@@ -395,9 +395,10 @@ bool DocumentCommitCoordinator::commitApplicationTransaction()
     return _document._commitTransaction();
 }
 
-void DocumentCommitCoordinator::abortApplicationTransaction()
+void DocumentCommitCoordinator::abortApplicationTransaction(
+    Internal::HistoryReplayAdmission* applicationAdmission)
 {
-    _document._abortTransaction();
+    _document._abortTransaction(applicationAdmission);
 }
 
 int DocumentCommitCoordinator::openNativeCommitTransaction(

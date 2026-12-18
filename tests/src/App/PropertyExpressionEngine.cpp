@@ -5,8 +5,10 @@
 #include <chrono>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <thread>
 #include <string>
 
@@ -20,6 +22,7 @@
 #include "App/DocumentObject.h"
 #include "App/DocumentObjectGroup.h"
 #include "App/Expression.h"
+#include "App/ExternalSourceDependency.h"
 #include "App/FeatureTest.h"
 #include "App/GenericIsolatedRecompute.h"
 #include "App/RecomputeHandle.h"
@@ -55,6 +58,59 @@ bool executedFailureSince(App::Document& document, App::DocumentRecomputeId id,
     return false;
 }
 }
+
+namespace App::ExpressionHistoryTest
+{
+class CopyObservingExpressionEngine : public App::PropertyExpressionEngine
+{
+    TYPESYSTEM_HEADER_WITH_OVERRIDE();
+
+public:
+    App::Property* Copy() const override
+    {
+        ++copyCount;
+        return App::PropertyExpressionEngine::Copy();
+    }
+
+    void onRenameDynamicProperty(const App::Property& property, const char* oldName) override
+    {
+        ++renameCount;
+        App::PropertyExpressionEngine::onRenameDynamicProperty(property, oldName);
+    }
+
+    void onMoveDynamicProperty(const App::Property& property,
+                               const App::DocumentObject& destination) override
+    {
+        ++moveCount;
+        App::PropertyExpressionEngine::onMoveDynamicProperty(property, destination);
+    }
+
+    void onRelabeledDocument(const App::Document& document) override
+    {
+        ++relabelCount;
+        App::PropertyExpressionEngine::relabelRetainedDocumentExpressions(
+            document.getOldLabel(), document.Label.getStrValue());
+    }
+
+    bool relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                            const std::string& newLabel) override
+    {
+        if (legacyRelabel) {
+            return false;
+        }
+        return App::PropertyExpressionEngine::relabelRetainedDocumentExpressions(oldLabel, newLabel);
+    }
+
+    mutable unsigned copyCount = 0;
+    unsigned renameCount = 0;
+    unsigned moveCount = 0;
+    unsigned relabelCount = 0;
+    bool legacyRelabel = false;
+};
+}
+
+TYPESYSTEM_SOURCE(App::ExpressionHistoryTest::CopyObservingExpressionEngine,
+                  App::PropertyExpressionEngine)
 
 class PropertyExpressionEngineTest: public ::testing::Test
 {
@@ -189,6 +245,321 @@ protected:
     App::FeatureTest* _drivenObject {};
 };
 
+TEST_F(CrossDocumentExpressionRecomputeTest, copyOnLinkReplacePreservesIndependentExpression)
+{
+    auto* original = _driven->addObject<App::FeatureTest>("OriginalInput");
+    auto* replacement = _driven->addObject<App::FeatureTest>("ReplacementInput");
+    auto* independent = _driven->addObject<App::FeatureTest>("IndependentInput");
+    ASSERT_TRUE(original && replacement && independent);
+    original->Integer.setValue(7);
+    replacement->Integer.setValue(11);
+    independent->Float.setValue(13.0);
+
+    const App::ObjectIdentifier integerPath(_drivenObject->Integer);
+    const App::ObjectIdentifier floatPath(_drivenObject->Float);
+    _drivenObject->setExpression(integerPath, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "OriginalInput.Integer + 2")));
+    _drivenObject->setExpression(floatPath, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "IndependentInput.Float + 1")));
+    ASSERT_TRUE(_driven->recompute());
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 9);
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 14.0);
+
+    const auto& engine = _drivenObject->ExpressionEngine;
+    std::unique_ptr<App::Property> property(
+        engine.CopyOnLinkReplace(_drivenObject, original, replacement));
+    const auto* copy = freecad_cast<App::PropertyExpressionEngine*>(property.get());
+    ASSERT_NE(copy, nullptr);
+    const auto copiedExpressions = copy->getExpressions();
+    const auto originalExpressions = engine.getExpressions();
+    ASSERT_EQ(copiedExpressions.size(), 2U);
+    ASSERT_EQ(originalExpressions.size(), 2U);
+    EXPECT_EQ(copiedExpressions.at(integerPath)->toString(), "ReplacementInput.Integer + 2");
+    EXPECT_EQ(originalExpressions.at(integerPath)->toString(), "OriginalInput.Integer + 2");
+    EXPECT_EQ(copiedExpressions.at(floatPath)->toString(), "IndependentInput.Float + 1");
+    EXPECT_EQ(originalExpressions.at(floatPath)->toString(), "IndependentInput.Float + 1");
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 9);
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 14.0);
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, copyOnImportExternalPreservesIndependentExpression)
+{
+    // The local object represents an already imported external source.
+    auto* imported = _driven->addObject<App::FeatureTest>("ImportedDims");
+    auto* independent = _driven->addObject<App::FeatureTest>("IndependentInput");
+    ASSERT_TRUE(imported && independent);
+    imported->Float.setValue(_sourceObject->Float.getValue());
+    independent->Integer.setValue(12);
+    const App::ObjectIdentifier floatPath(_drivenObject->Float);
+    const App::ObjectIdentifier integerPath(_drivenObject->Integer);
+    _drivenObject->setExpression(integerPath, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "IndependentInput.Integer + 1")));
+    ASSERT_TRUE(_driven->recompute());
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 13);
+
+    const auto& engine = _drivenObject->ExpressionEngine;
+    const std::string sourceExpression = _sourceName + "#Dims.Float";
+    std::unique_ptr<App::Property> property(engine.CopyOnImportExternal({
+        {_sourceObject->getExportName(true), imported->getNameInDocument()}}));
+    const auto* copy = freecad_cast<App::PropertyExpressionEngine*>(property.get());
+    ASSERT_NE(copy, nullptr);
+    const auto copiedExpressions = copy->getExpressions();
+    const auto originalExpressions = engine.getExpressions();
+    ASSERT_EQ(copiedExpressions.size(), 2U);
+    ASSERT_EQ(originalExpressions.size(), 2U);
+    EXPECT_EQ(copiedExpressions.at(floatPath)->toString(), "ImportedDims.Float");
+    EXPECT_EQ(originalExpressions.at(floatPath)->toString(), sourceExpression);
+    EXPECT_EQ(copiedExpressions.at(integerPath)->toString(), "IndependentInput.Integer + 1");
+    EXPECT_EQ(originalExpressions.at(integerPath)->toString(), "IndependentInput.Integer + 1");
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 13);
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, runtimeLinkDiscoveryFollowsOwnerAttachment)
+{
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), {});
+    auto* link = static_cast<App::PropertyXLink*>(
+        _drivenObject->addDynamicProperty("App::PropertyXLink", "RuntimeSource"));
+    ASSERT_NE(link, nullptr);
+    link->setScope(App::LinkScope::Hidden);
+    link->setValue(_sourceObject);
+
+    EXPECT_EQ(App::externalSourceDependentDocuments(*_source), std::set {_driven});
+
+    const auto newPath = (_directory / "new_source.FCStd").string();
+    ASSERT_TRUE(_source->saveAs(newPath.c_str()));
+    EXPECT_EQ(App::externalSourceDependentDocuments(*_source), std::set {_driven});
+
+    ASSERT_NE(_driven->openTransaction("Remove link owner"), 0);
+    _driven->removeObject("Pad");
+    _driven->commitTransaction();
+    EXPECT_TRUE(App::externalSourceDependentDocuments(*_source).empty());
+
+    ASSERT_TRUE(_driven->undo());
+    EXPECT_EQ(App::externalSourceDependentDocuments(*_source), std::set {_driven});
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, derivedExpressionEngineKeepsVirtualHistoryCopy)
+{
+    using App::ExpressionHistoryTest::CopyObservingExpressionEngine;
+
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    if (CopyObservingExpressionEngine::getClassTypeId().isBad()) {
+        CopyObservingExpressionEngine::init();
+    }
+    auto* engine = dynamic_cast<CopyObservingExpressionEngine*>(
+        _drivenObject->addDynamicProperty(
+            CopyObservingExpressionEngine::getClassTypeId().getName(), "ObservedExpressions"));
+    ASSERT_NE(engine, nullptr);
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "1")));
+    _driven->clearUndos();
+
+    const auto copies = engine->copyCount;
+    ASSERT_NE(_driven->openTransaction("Change expression"), 0);
+    engine->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "2")));
+    _driven->commitTransaction();
+    EXPECT_GT(engine->copyCount, copies);
+
+    ASSERT_TRUE(_driven->undo());
+    ASSERT_EQ(engine->getExpressions().size(), 1U);
+    EXPECT_EQ(engine->getExpressions().begin()->second->toString(), "1");
+    ASSERT_TRUE(_driven->redo());
+    ASSERT_EQ(engine->getExpressions().size(), 1U);
+    EXPECT_EQ(engine->getExpressions().begin()->second->toString(), "2");
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, derivedEngineReceivesVirtualPropertySignals)
+{
+    using App::ExpressionHistoryTest::CopyObservingExpressionEngine;
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    if (CopyObservingExpressionEngine::getClassTypeId().isBad()) {
+        CopyObservingExpressionEngine::init();
+    }
+    auto* engine = dynamic_cast<CopyObservingExpressionEngine*>(
+        _drivenObject->addDynamicProperty(
+            CopyObservingExpressionEngine::getClassTypeId().getName(), "ObservedExpressions"));
+    ASSERT_NE(engine, nullptr);
+    auto* input = _sourceObject->addDynamicProperty("App::PropertyFloat", "InputValue");
+    ASSERT_NE(input, nullptr);
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(App::Expression::parse(
+        _drivenObject, _sourceName + "#Dims.InputValue")));
+
+    const auto renames = engine->renameCount;
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "RenamedInput"));
+    EXPECT_EQ(engine->renameCount, renames + 1);
+    EXPECT_NE(engine->getExpressions().at(path)->toString().find("RenamedInput"), std::string::npos);
+
+    auto* destination = _source->addObject<App::FeatureTest>("MovedOwner");
+    ASSERT_NE(destination, nullptr);
+    const auto moves = engine->moveCount;
+    auto* moved = _sourceObject->moveDynamicProperty(input, destination);
+    ASSERT_NE(moved, nullptr);
+    EXPECT_EQ(engine->moveCount, moves + 1);
+    const auto identifiers = engine->getExpressions().at(path)->getIdentifiers();
+    ASSERT_EQ(identifiers.size(), 1U);
+    EXPECT_EQ(identifiers.begin()->first.getProperty(), moved);
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, retainedEngineReceivesLegacyDocumentRelabel)
+{
+    using App::ExpressionHistoryTest::CopyObservingExpressionEngine;
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    _source->Label.setValue("Legacy Source Before");
+    if (CopyObservingExpressionEngine::getClassTypeId().isBad()) {
+        CopyObservingExpressionEngine::init();
+    }
+    auto* engine = dynamic_cast<CopyObservingExpressionEngine*>(
+        _drivenObject->addDynamicProperty(
+            CopyObservingExpressionEngine::getClassTypeId().getName(), "ObservedExpressions"));
+    ASSERT_NE(engine, nullptr);
+    engine->legacyRelabel = true;
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(App::Expression::parse(
+        _drivenObject, "<<Legacy Source Before>>#Dims.Float")));
+    const auto relabels = engine->relabelCount;
+    _source->Label.setValue("Legacy Source Attached");
+    ASSERT_EQ(engine->relabelCount, relabels + 1);
+    ASSERT_NE(engine->getExpressions().at(path)->toString().find("Legacy Source Attached"),
+              std::string::npos);
+
+    ASSERT_NE(_driven->openTransaction("Remove expression owner"), 0);
+    _driven->removeObject("Pad");
+    _driven->commitTransaction();
+    ASSERT_EQ(_driven->getObject("Pad"), nullptr);
+    _source->Label.setValue("Legacy Source Retained");
+    ASSERT_TRUE(_driven->undo());
+    const auto* restored = _driven->getObject("Pad");
+    ASSERT_EQ(restored, _drivenObject);
+    const auto* restoredEngine = dynamic_cast<const CopyObservingExpressionEngine*>(
+        restored->getPropertyByName("ObservedExpressions"));
+    ASSERT_NE(restoredEngine, nullptr);
+    EXPECT_EQ(restoredEngine->relabelCount, relabels + 2);
+    const auto* expression = restoredEngine->getExpressions().at(path);
+    ASSERT_NE(expression, nullptr);
+    EXPECT_NE(expression->toString().find("Legacy Source Retained"), std::string::npos);
+    const auto identifiers = expression->getIdentifiers();
+    ASSERT_EQ(identifiers.size(), 1U);
+    EXPECT_EQ(identifiers.begin()->first.getDocument(), _source);
+}
+
+// Dynamic expression containers are independently owned properties. Their
+// retained transaction copies must still follow non-undoable document labels.
+TEST_F(CrossDocumentExpressionRecomputeTest, dynamicExpressionHistoryFollowsDocumentRelabel)
+{
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    _source->Label.setValue("Dynamic History Before");
+    auto* input = _sourceObject->addDynamicProperty("App::PropertyFloat", "HistoryInput");
+    auto* labelOnlyOutput = _drivenObject->addDynamicProperty("App::PropertyFloat", "LabelOnlyOutput");
+    ASSERT_NE(input, nullptr);
+    ASSERT_NE(labelOnlyOutput, nullptr);
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    const App::ObjectIdentifier labelOnlyPath(*labelOnlyOutput);
+    _driven->clearUndos();
+    ASSERT_NE(_driven->openTransaction("Add expression property"), 0);
+    auto* engine = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->addDynamicProperty("App::PropertyExpressionEngine", "ExtraExpressions"));
+    ASSERT_NE(engine, nullptr);
+    engine->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "<<Dynamic History Before>>#Dims.HistoryInput")));
+    engine->setValue(labelOnlyPath, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "<<Dynamic History Before>>#Dims.Float")));
+    _driven->commitTransaction();
+    ASSERT_TRUE(_driven->undo());
+    EXPECT_EQ(_drivenObject->getPropertyByName("ExtraExpressions"), nullptr);
+    ASSERT_TRUE(_driven->redo());
+    engine = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->getPropertyByName("ExtraExpressions"));
+    ASSERT_NE(engine, nullptr);
+    ASSERT_EQ(engine->getExpressions().size(), 2U);
+    EXPECT_TRUE(App::externalSourceDependentDocuments(*_source, true).contains(_driven));
+
+    ASSERT_NE(_driven->openTransaction("Remove expression property"), 0);
+    ASSERT_TRUE(_drivenObject->removeDynamicProperty("ExtraExpressions"));
+    _driven->commitTransaction();
+    _source->Label.setValue("Dynamic History Middle");
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "RenamedInput"));
+    _source->Label.setValue("Dynamic History After");
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(_driven->undo());
+        engine = dynamic_cast<App::PropertyExpressionEngine*>(
+            _drivenObject->getPropertyByName("ExtraExpressions"));
+        ASSERT_NE(engine, nullptr);
+        const auto expressions = engine->getExpressions();
+        ASSERT_EQ(expressions.size(), 2U);
+        const auto* labelOnly = expressions.at(labelOnlyPath);
+        ASSERT_NE(labelOnly, nullptr);
+        const auto labelFormula = labelOnly->toString();
+        EXPECT_NE(labelFormula.find("Dynamic History After"), std::string::npos);
+        EXPECT_EQ(labelFormula.find("Dynamic History Before"), std::string::npos);
+        EXPECT_EQ(labelFormula.find("Dynamic History Middle"), std::string::npos);
+
+        const auto* renamed = expressions.at(path);
+        ASSERT_NE(renamed, nullptr);
+        const auto identifiers = renamed->getIdentifiers();
+        ASSERT_EQ(identifiers.size(), 1U);
+        EXPECT_EQ(identifiers.begin()->first.getDocument(), _source);
+        EXPECT_EQ(identifiers.begin()->first.getProperty(), input);
+        EXPECT_NE(renamed->toString().find("RenamedInput"), std::string::npos);
+        EXPECT_TRUE(App::externalSourceDependentDocuments(*_source, true).contains(_driven));
+        ASSERT_TRUE(_driven->redo());
+        EXPECT_EQ(_drivenObject->getPropertyByName("ExtraExpressions"), nullptr);
+    }
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, detachedEngineReplaysRenameBeforeSourceRelabel)
+{
+    auto* input = freecad_cast<App::PropertyFloat*>(
+        _sourceObject->addDynamicProperty("App::PropertyFloat", "HistoryInput"));
+    ASSERT_NE(input, nullptr);
+    input->setValue(7);
+    _sourceObject->Integer.setValue(5);
+    _source->Label.setValue("RetainedSourceBefore");
+    const App::ObjectIdentifier drivenFloat(_drivenObject->Float);
+    const App::ObjectIdentifier drivenInteger(_drivenObject->Integer);
+    _drivenObject->setExpression(drivenFloat, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "<<RetainedSourceBefore>>#Dims.HistoryInput")));
+    _drivenObject->setExpression(drivenInteger, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "<<RetainedSourceBefore>>#Dims.Integer")));
+    ASSERT_TRUE(_source->recompute());
+    ASSERT_TRUE(_driven->recompute());
+    ASSERT_DOUBLE_EQ(_drivenObject->Float.getValue(), 7);
+    ASSERT_EQ(_drivenObject->Integer.getValue(), 5);
+
+    ASSERT_NE(_driven->openTransaction("Replace expression"), 0);
+    _drivenObject->setExpression(drivenFloat, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "42")));
+    ASSERT_TRUE(_driven->recompute());
+    _driven->commitTransaction();
+    ASSERT_NE(_driven->openTransaction("Remove expression owner"), 0);
+    _driven->removeObject("Pad");
+    _driven->commitTransaction();
+    ASSERT_EQ(_driven->getObject("Pad"), nullptr);
+
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "RenamedInput"));
+    _source->Label.setValue("Retained Source After");
+    auto& application = App::GetApplication();
+    const auto reusedName = application.getUniqueDocumentName("RetainedSourceBefore");
+    auto* reused = application.newDocument(reusedName.c_str(), "RetainedSourceBefore");
+    ASSERT_NE(reused, nullptr);
+    const Base::ScopeGuard closeReused([&] { application.closeDocument(reusedName.c_str()); });
+    ASSERT_TRUE(_driven->undo());
+    ASSERT_EQ(_driven->getObject("Pad"), _drivenObject);
+    ASSERT_TRUE(_driven->undo());
+    ASSERT_TRUE(_driven->recompute());
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 7);
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 5);
+    const auto expressions = _drivenObject->ExpressionEngine.getExpressions();
+    ASSERT_EQ(expressions.size(), 2U);
+    EXPECT_NE(expressions.at(drivenFloat)->toString().find("RenamedInput"), std::string::npos);
+    EXPECT_NE(expressions.at(drivenInteger)->toString().find("Retained Source After"),
+              std::string::npos);
+}
+
 TEST_F(CrossDocumentExpressionRecomputeTest, openSourceDocumentDrivesTheDependentValue)
 {
     _drivenObject->touch();
@@ -201,6 +572,43 @@ TEST_F(CrossDocumentExpressionRecomputeTest, openSourceDocumentDrivesTheDependen
     EXPECT_NO_THROW(static_cast<void>(_driven->recompute()));
     EXPECT_FALSE(_drivenObject->isError());
     EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 9.0);
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, lateDynamicEngineKeepsRenameAndRemovalNotifications)
+{
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    auto* input = _sourceObject->addDynamicProperty("App::PropertyFloat", "DynamicInput");
+    ASSERT_NE(input, nullptr);
+    auto* engine = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->addDynamicProperty("App::PropertyExpressionEngine", "ExtraExpressions"));
+    ASSERT_NE(engine, nullptr);
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(App::Expression::parse(
+        _drivenObject, std::string(_source->getName()) + "#Dims.DynamicInput")));
+
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "RenamedInput"));
+    ASSERT_NE(engine->getExpressions().at(path)->toString().find("RenamedInput"), std::string::npos);
+    int removals = 0;
+    fastsignals::scoped_connection observer(App::GetApplication().signalRemoveDynamicProperty.connect(
+        [&](const App::Property& property) {
+            if (&property == engine) {
+                ++removals;
+                EXPECT_EQ(property.getContainer(), _drivenObject);
+                EXPECT_NE(engine->getExpressions().at(path)->toString().find("RenamedInput"),
+                          std::string::npos);
+            }
+        }));
+    ASSERT_TRUE(_drivenObject->removeDynamicProperty("ExtraExpressions"));
+    EXPECT_EQ(removals, 1);
+    EXPECT_EQ(_drivenObject->getPropertyByName("ExtraExpressions"), nullptr);
+
+    auto* replacement = dynamic_cast<App::PropertyExpressionEngine*>(
+        _drivenObject->addDynamicProperty("App::PropertyExpressionEngine", "ExtraExpressions"));
+    ASSERT_NE(replacement, nullptr);
+    replacement->setValue(path, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "42")));
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "FinalInput"));
+    EXPECT_EQ(replacement->getExpressions().at(path)->toString(), "42");
 }
 
 TEST_F(CrossDocumentExpressionRecomputeTest, sourceDestructionClearsBothPrimedCaches)
@@ -278,6 +686,47 @@ TEST_F(CrossDocumentExpressionRecomputeTest, deletionUndoRedoRestoresForeignDepe
     static_cast<void>(_source->recompute());
     static_cast<void>(_driven->recompute());
     EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 23.0);
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, undoRebuildsDependenciesDuringUnrelatedEdit)
+{
+    static_cast<void>(_source->recompute());
+    static_cast<void>(_driven->recompute());
+    ASSERT_NE(_source->openTransaction("Delete external source"), 0);
+    _source->removeObject("Dims");
+    _source->commitTransaction();
+    const auto transaction = _source->getTransactionID(true);
+    ASSERT_NE(transaction, 0);
+
+    auto& application = App::GetApplication();
+    const auto name = application.getUniqueDocumentName("UnrelatedEdit");
+    auto* unrelated = application.newDocument(name.c_str());
+    const auto close = Base::ScopeGuard([&] { application.closeDocument(name.c_str()); });
+    ASSERT_NE(unrelated->addObject<App::FeatureTest>("Unrelated"), nullptr);
+
+    std::promise<void> editing;
+    auto entered = editing.get_future();
+    std::promise<void> finishEdit;
+    auto finish = finishEdit.get_future();
+    auto edit = std::async(std::launch::async, [&] {
+        return unrelated->collaborationService().serializeCompatibilityCallback([&] {
+            editing.set_value();
+            finish.wait();
+        });
+    });
+    const auto release = Base::ScopeGuard([&] { finishEdit.set_value(); });
+    ASSERT_EQ(entered.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
+              std::future_status::ready);
+
+    try {
+        ASSERT_TRUE(_source->undo(transaction));
+    }
+    catch (const Base::Exception& error) {
+        FAIL() << error.what();
+    }
+    EXPECT_EQ(_source->getObject("Dims"), _sourceObject);
+    EXPECT_FALSE(_drivenObject->getOutListProp().empty());
+    EXPECT_FALSE(_sourceObject->getInListProp().empty());
 }
 
 // Spreadsheet Cells is a second PropertyExpressionContainer, independent of
@@ -438,6 +887,34 @@ TEST_P(CrossDocumentSpreadsheetLifecycleTest, sheetOnlyUndoAdmissionRetainsHisto
     ASSERT_NE(cells, nullptr);
     cells->getLinks(links, true);
     EXPECT_EQ(links, std::vector<App::DocumentObject*>({_sourceObject}));
+}
+
+TEST_P(CrossDocumentSpreadsheetLifecycleTest, missingReplayEntryDoesNotAdmitBusyDependent)
+{
+    addSheet();
+    ASSERT_NE(sheet, nullptr);
+    if (GetParam()) {
+        setCell("=hiddenref(" + _sourceName + "#Dims.Float)");
+    }
+    for (double value : {8.0, 12.0}) {
+        _source->openTransaction("Change referenced dimension");
+        _sourceObject->Float.setValue(value);
+        _source->commitTransaction();
+    }
+    ASSERT_TRUE(_source->undo());
+    static_cast<void>(_source->recompute());
+    static_cast<void>(_driven->recompute());
+    const auto undos = _source->getAvailableUndoNames();
+    const auto redos = _source->getAvailableRedoNames();
+    ASSERT_FALSE(undos.empty());
+    ASSERT_FALSE(redos.empty());
+    _driven->setStatus(App::Document::Recomputing, true);
+    const Base::ScopeGuard clearBusy([&] { _driven->setStatus(App::Document::Recomputing, false); });
+    EXPECT_FALSE(_source->undo(std::numeric_limits<int>::min()));
+    EXPECT_FALSE(_source->redo(std::numeric_limits<int>::min()));
+    EXPECT_EQ(_source->getAvailableUndoNames(), undos);
+    EXPECT_EQ(_source->getAvailableRedoNames(), redos);
+    EXPECT_DOUBLE_EQ(_sourceObject->Float.getValue(), 8.0);
 }
 
 TEST_P(CrossDocumentSpreadsheetLifecycleTest, terminalErrorDoesNotDiscardFreshDirtyCell)
