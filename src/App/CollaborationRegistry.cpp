@@ -147,43 +147,90 @@ std::optional<DocumentIdentity> CollaborationRegistry::markClosing(const Documen
 std::optional<CollaborationRegistry::PreparedDocumentClose>
 CollaborationRegistry::prepareDocumentClose(const Document& document)
 {
-    std::lock_guard<std::mutex> lock(_mutex);
-    const auto found = _byDocument.find(&document);
-    if (found == _byDocument.end() || found->second.state != DocumentLifecycleState::Live) {
-        return std::nullopt;
-    }
-    const auto instance = _byInstance.find(found->second.instanceId);
-    if (instance == _byInstance.end()) {
-        return std::nullopt;
-    }
-
+    const DocumentCloseTarget target {&document, {}};
     PreparedDocumentClose prepared;
-    prepared.closingIdentity = found->second;
-    prepared.closingIdentity.lifecycleEpoch = allocateLifecycleEpoch();
-    prepared.closingIdentity.state = DocumentLifecycleState::Closing;
-    prepared.closedEpoch = allocateLifecycleEpoch();
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!prepareDocumentClosesLocked({&target, 1}, {&prepared, 1}, false)) {
+        return std::nullopt;
+    }
+    return prepared;
+}
 
-    // Reserve the only allocation needed to retain the eventual Closed
-    // tombstone before publishing Closing. Once Closing is visible, the
-    // Application close boundary is irrevocable and completion must not be
-    // vulnerable to allocation failure.
-    if (_tombstoneCapacity != 0) {
-#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
-        if (const auto hook = _tombstonePreparationTestHook.load(
-                std::memory_order_acquire)) {
-            hook();
+std::optional<std::vector<CollaborationRegistry::PreparedDocumentClose>>
+CollaborationRegistry::prepareDocumentCloses(std::span<const DocumentCloseTarget> targets)
+{
+    // Allocate the output before taking the registry mutex or changing state.
+    std::vector<PreparedDocumentClose> prepared(targets.size());
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (!prepareDocumentClosesLocked(targets, prepared, true)) {
+        return std::nullopt;
+    }
+    return prepared;
+}
+
+bool CollaborationRegistry::prepareDocumentClosesLocked(
+    std::span<const DocumentCloseTarget> targets,
+    std::span<PreparedDocumentClose> prepared,
+    bool validateExpectedIdentity)
+{
+    // Validate the entire input before reserving any tombstones or publishing
+    // Closing. The mutex keeps identities stable through the publication below.
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto* document = targets[i].document;
+        if (!document || std::any_of(targets.begin(), targets.begin() + i,
+                [document](const auto& target) { return target.document == document; })) {
+            return false;
         }
-#endif
-        // Instance ID zero is reserved and acts as an allocation-only slot.
-        // It cannot be evicted as a Closed tombstone while another document's
-        // prepared close is still running observers.
-        _tombstoneOrder.push_back(0);
-        prepared.tombstoneQueued = true;
+        const auto found = _byDocument.find(document);
+        if (found == _byDocument.end() || found->second.state != DocumentLifecycleState::Live
+            || (validateExpectedIdentity && found->second != targets[i].expectedIdentity)) {
+            return false;
+        }
+        const auto instance = _byInstance.find(found->second.instanceId);
+        if (instance == _byInstance.end() || instance->second != found->second) {
+            return false;
+        }
+        prepared[i].closingIdentity = found->second;
+    }
+    for (auto& record : prepared) {
+        record.closingIdentity.lifecycleEpoch = allocateLifecycleEpoch();
+        record.closingIdentity.state = DocumentLifecycleState::Closing;
+        record.closedEpoch = allocateLifecycleEpoch();
     }
 
-    found->second = prepared.closingIdentity;
-    instance->second = prepared.closingIdentity;
-    return prepared;
+    std::size_t reserved = 0;
+    try {
+        if (_tombstoneCapacity != 0) {
+            for (auto& record : prepared) {
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+                if (const auto hook = _tombstonePreparationTestHook.load(
+                        std::memory_order_acquire)) {
+                    hook();
+                }
+#endif
+                // Zero reserves storage without creating an evictable tombstone.
+                _tombstoneOrder.push_back(0);
+                ++reserved;
+                record.tombstoneQueued = true;
+            }
+        }
+    }
+    catch (...) {
+        while (reserved != 0) {
+            _tombstoneOrder.pop_back();
+            --reserved;
+        }
+        throw;
+    }
+
+    // All operations after this point are non-allocating and cannot reject.
+    for (std::size_t i = 0; i < targets.size(); ++i) {
+        const auto found = _byDocument.find(targets[i].document);
+        const auto instance = _byInstance.find(prepared[i].closingIdentity.instanceId);
+        found->second = prepared[i].closingIdentity;
+        instance->second = prepared[i].closingIdentity;
+    }
+    return true;
 }
 
 std::optional<DocumentIdentity> CollaborationRegistry::completePreparedDocumentClose(

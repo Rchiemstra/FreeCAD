@@ -3180,12 +3180,22 @@ class RepositoryInventoryTests(unittest.TestCase):
     def test_thread_wait_started_found(self) -> None:
         self._assert_site("src/Gui/Assistant.cpp", 165, "thread-waits")
 
+    def _assert_gui_application_wait(self, evidence: str) -> None:
+        self.assertIn(
+            evidence,
+            {
+                finding.evidence
+                for finding in self.scanned
+                if finding.path == "src/Gui/GuiApplication.cpp" and finding.category == "thread-waits"
+            },
+        )
+
     def test_thread_wait_bytes_written_found(self) -> None:
-        self._assert_site("src/Gui/GuiApplication.cpp", 322, "thread-waits")
+        self._assert_gui_application_wait("return socket.waitForBytesWritten(timeout);")
 
     def test_thread_wait_connected_found(self) -> None:
-        for line in (240, 303):
-            self._assert_site("src/Gui/GuiApplication.cpp", line, "thread-waits")
+        self._assert_gui_application_wait("if (socket.waitForConnected(1000)) {")
+        self._assert_gui_application_wait("connected = socket.waitForConnected(timeout / 2);")
 
     def test_thread_wait_condition_wait_found(self) -> None:
         self._assert_site("src/Gui/SplashScreen.cpp", 161, "thread-waits")

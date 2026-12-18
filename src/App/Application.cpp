@@ -548,6 +548,10 @@ Document* Application::newDocument(const char * proposedName, const char * propo
         }
     }
 
+    if (_isClosingAll) {
+        throw Base::RuntimeError("Cannot create a document while closing all documents");
+    }
+
     // Determine the document's Label
     std::string label;
     if (!Base::Tools::isNullOrEmpty(proposedLabel)) {
@@ -649,182 +653,212 @@ bool Application::closeDocument(const Document* doc)
     return closeDocument(doc->getName());
 }
 
-bool Application::closeDocument(const char* name)
+struct Application::DocumentCloseAdmission
 {
-    auto pos = DocMap.find(name);
-    if (pos == DocMap.end()) {  // no such document
-        return false;
-    }
-    if (pos->second->collaborationStableNotificationActive()
-        || pos->second->collaborationPendingRemovalProcessing()
-        || pos->second->isTransactionLocked() || pos->second->isCloseExcluded()) {
-        return false;
-    }
-    if (MainThreadSignalConfig::hasHooks()
-        && MainThreadSignalConfig::isMainThread()) {
-        // Lane Close is marshalled here, and direct GUI close also comes
-        // through here. Retire only completed recovery pins before checking
-        // the lifetime gate. Queued and running IO must still reject direct
-        // close; early ingress separately cancels queued recovery work.
-        signalBeforeCloseDocumentLifecycleAdmission(*pos->second);
-    }
-    auto* collaborationService = &pos->second->collaborationService();
-    // Any pathname construction that can allocate belongs before the
-    // irrevocable Closing transition.
-    const std::string documentFileMapPath =
-        Base::FileInfo(pos->second->FileName.getValue()).filePath();
-    const auto collaborationLifetimeGate =
-        collaborationServiceLifetimeGate(*collaborationService);
-    if (!collaborationLifetimeGate) {
-        throw Base::RuntimeError(
-            "Document collaboration lifetime gate is missing during close");
-    }
-    const auto callerOwnsCollaborationAccess = [&] {
-        std::lock_guard lock(collaborationLifetimeGate->mutex);
-        return collaborationLifetimeGate->accessOwners.contains(
-            std::this_thread::get_id());
-    };
-    bool collaborationAccessGateSealed = false;
-
-    // A close requested recursively from a collaboration service call cannot
-    // drain its own lifetime admission. Reject before sealing either gate.
-    if (callerOwnsCollaborationAccess()) {
-        return false;
-    }
-
-
-    // Serialize final lifecycle admission with commit and capture admission.
-    // The identity is marked closing before this lock is released, so no new
-    // collaboration operation can enter after this point.
-    std::unique_lock serialized(pos->second->collaborationCommitMutex(),
-                                std::try_to_lock);
-    if (!serialized.owns_lock()) {
-        return false;
-    }
-    if (pos->second->collaborationStableNotificationActive()
-        || pos->second->collaborationPendingRemovalProcessing()
-        || pos->second->isTransactionLocked() || pos->second->isCloseExcluded()) {
-        return false;
-    }
-    if (callerOwnsCollaborationAccess()) {
-        return false;
-    }
-
-    auto* lane = pos->second->executionLane();
-    bool laneCloseClaimed = false;
-    if (lane) {
-        if (!lane->tryBeginApplicationClose()) {
-            return false;
-        }
-        laneCloseClaimed = true;
-    }
-    BOOST_SCOPE_EXIT_ALL(&)
+    DocumentCloseAdmission(Application& app, Document& document)
+        : document(document)
+        , service(&document.collaborationService())
+        // Resolve the pathname before publishing Closing. It can allocate.
+        , filePath(Base::FileInfo(document.FileName.getValue()).filePath())
+        , gate(app.collaborationServiceLifetimeGate(*service))
     {
-        if (laneCloseClaimed && lane) {
+        if (!gate) {
+            throw Base::RuntimeError(
+                "Document collaboration lifetime gate is missing during close");
+        }
+    }
+
+    ~DocumentCloseAdmission()
+    {
+        // Unseal before cancelApplicationClose() wakes the owner thread.
+        if (unsealOnRefusal) {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = false;
+            gate->changed.notify_all();
+        }
+        if (cancelLaneOnRefusal) {
             lane->cancelApplicationClose();
         }
-    };
+    }
 
-    // Declared after the cancel scope so a refused close unseals the gate
-    // before cancelApplicationClose() wakes the owner thread.
-    BOOST_SCOPE_EXIT_ALL(&) {
-        if (collaborationAccessGateSealed) {
-            std::lock_guard lock(collaborationLifetimeGate->mutex);
-            collaborationLifetimeGate->sealed = false;
-            collaborationLifetimeGate->changed.notify_all();
-        }
-    };
+    static bool isBlocked(const Document& document)
+    {
+        return document.collaborationStableNotificationActive()
+            || document.collaborationPendingRemovalProcessing()
+            || document.propertyMutationFrameActive() || document.isTransactionLocked()
+            || document.isCloseExcluded();
+    }
 
-    // GUI close seals after the lane claim. Headless close still seals only
-    // once Closing has been published, below.
-    if (MainThreadSignalConfig::hasHooks()
-        && MainThreadSignalConfig::isMainThread()) {
-        std::lock_guard lock(collaborationLifetimeGate->mutex);
-        if (collaborationLifetimeGate->activeAccesses != 0) {
+    bool tryClaim(bool onGuiThread)
+    {
+        // A recursive close cannot drain its own lifetime admission.
+        if (callerOwnsAccess()) {
             return false;
         }
-        collaborationLifetimeGate->sealed = true;
-        collaborationAccessGateSealed = true;
+        serialized = std::unique_lock(document.collaborationCommitMutex(), std::try_to_lock);
+        if (!serialized || isBlocked(document)) {
+            return false;
+        }
+
+        lane = document.executionLane();
+        if (lane) {
+            if (!lane->tryBeginApplicationClose()) {
+                return false;
+            }
+            cancelLaneOnRefusal = true;
+        }
+
+        // Headless close can drain admitted calls after publishing Closing.
+        // On the GUI thread they may need the event loop we are running in.
+        if (onGuiThread) {
+            std::lock_guard lock(gate->mutex);
+            if (gate->activeAccesses != 0) {
+                return false;
+            }
+            gate->sealed = true;
+            unsealOnRefusal = true;
+        }
+
+        if (document.propertyMutationFrameActive()
+            || atomicPresentationMutationAdmissionHeldFor(document)) {
+            return false;
+        }
+        enforceAtomicPresentationMutationTarget(&document);
+        return true;
     }
 
-    if (atomicPresentationMutationAdmissionHeldFor(*pos->second)) {
+    void publishClosing(
+        const CollaborationRegistry::PreparedDocumentClose& prepared,
+        bool notifyBeforeSealing = true)
+    {
+        // The registry has already published Closing. Rollback ends here.
+        cancelLaneOnRefusal = false;
+        document.setCollaborationRevisionPublicationSuppressed(true);
+        const auto& identity = prepared.closingIdentity;
+        runIrrevocableCloseStep("Closing revision binding", [&] {
+            document.collaborationRevisions().bindDocumentIdentity(
+                identity.instanceId,
+                identity.lifecycleEpoch);
+        });
+        if (notifyBeforeSealing) {
+            notifyClosingTestHook();
+        }
+        if (!unsealOnRefusal) {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = true;
+        }
+        unsealOnRefusal = false;
+    }
+
+    static void notifyClosingTestHook()
+    {
+        if (const auto hook = _postMarkCollaborationClosingTestHook.load(
+                std::memory_order_acquire)) {
+            runIrrevocableCloseStep("post-Closing hook", hook);
+        }
+    }
+
+    void releaseSerialization()
+    {
+        serialized.unlock();
+    }
+
+    void commitLane() const
+    {
+        // Drop queued dispatch outside any document serialization lock.
+        // Their captures can need Python or hold a lifetime admission.
+        if (lane) {
+            lane->commitApplicationClose();
+        }
+    }
+
+    void drainAccess() const
+    {
+        {
+            std::unique_lock lock(gate->mutex);
+            if (gate->activeAccesses != 0 && Py_IsInitialized() != 0
+                && PyGILState_Check() != 0) {
+                // Admitted calls may need Python before they can release
+                // their pins. Reacquire the GIL after dropping the gate lock.
+                lock.unlock();
+                Base::PyGILStateRelease releaseGil;
+                std::unique_lock waitLock(gate->mutex);
+                gate->changed.wait(waitLock, [&] { return gate->activeAccesses == 0; });
+            }
+            else {
+                gate->changed.wait(lock, [&] { return gate->activeAccesses == 0; });
+            }
+        }
+        if (const auto hook = _postCollaborationAccessDrainTestHook.load(
+                std::memory_order_acquire)) {
+            runIrrevocableCloseStep("post-drain hook", hook);
+        }
+    }
+
+    Document& document;
+    DocumentCollaborationService* const service;
+    const std::string filePath;
+
+private:
+    bool callerOwnsAccess() const
+    {
+        std::lock_guard lock(gate->mutex);
+        return gate->accessOwners.contains(std::this_thread::get_id());
+    }
+
+    const std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+    std::unique_lock<std::recursive_mutex> serialized;
+    DocumentExecutionLane* lane {nullptr};
+    bool cancelLaneOnRefusal {false};
+    bool unsealOnRefusal {false};
+};
+
+bool Application::closeDocument(const char* name)
+{
+    if (_isClosingAll) {
         return false;
     }
+    const auto pos = DocMap.find(name);
+    if (pos == DocMap.end() || DocumentCloseAdmission::isBlocked(*pos->second)) {
+        return false;
+    }
+    const bool onGuiThread =
+        MainThreadSignalConfig::hasHooks() && MainThreadSignalConfig::isMainThread();
+    if (onGuiThread) {
+        // Retire completed recovery pins before testing the lifetime gate.
+        signalBeforeCloseDocumentLifecycleAdmission(*pos->second);
+    }
 
-    enforceAtomicPresentationMutationTarget(pos->second);
+    DocumentCloseAdmission admission(*this, *pos->second);
+    if (!admission.tryClaim(onGuiThread)) {
+        return false;
+    }
     if (const auto hook = _preCollaborationClosingTestHook.load(std::memory_order_acquire)) {
         hook();
     }
-    const auto preparedClose = _collaborationRegistry->prepareDocumentClose(*pos->second);
+    if (admission.document.propertyMutationFrameActive()) {
+        return false;
+    }
+    const auto preparedClose = _collaborationRegistry->prepareDocumentClose(admission.document);
     if (!preparedClose) {
         throw Base::RuntimeError("Document collaboration identity is missing during close");
     }
-    // All potentially allocating tombstone work completed before Closing was
-    // published. From this point onward close is irrevocable.
-    laneCloseClaimed = false;
-    pos->second->setCollaborationRevisionPublicationSuppressed(true);
-    const auto& closingIdentity = preparedClose->closingIdentity;
-    runIrrevocableCloseStep("Closing revision binding", [&] {
-        pos->second->collaborationRevisions().bindDocumentIdentity(
-            closingIdentity.instanceId,
-            closingIdentity.lifecycleEpoch);
-    });
-    if (const auto hook = _postMarkCollaborationClosingTestHook.load(
-            std::memory_order_acquire)) {
-        runIrrevocableCloseStep("post-Closing hook", hook);
-    }
-    if (!collaborationAccessGateSealed) {
-        std::lock_guard lock(collaborationLifetimeGate->mutex);
-        // Ownership was checked while the document serialization lock was
-        // still held, immediately before publishing Closing. It cannot be acquired
-        // by this thread in between, so sealing here has no post-Closing
-        // rejection path.
-        collaborationLifetimeGate->sealed = true;
-        collaborationAccessGateSealed = true;
-    }
-    serialized.unlock();
-
-    // Close is irrevocable; drop any queued lane dispatch tasks outside both
-    // collaborationCommitMutex and lane::_mutex so pinned waiters unwind
-    // before the activeAccesses drain below (and captured destructors such as
-    // Python callables do not invert collaborationCommitMutex -> GIL).
-    if (lane) {
-        lane->commitApplicationClose();
-    }
-
-    // Do not hold the document serialization mutex, GUI lock, GIL, or any
-    // global lock while admitted service calls observe Closing and unwind.
-    // The sealed gate prevents a zero-count/new-admission race.
-    {
-        std::unique_lock lock(collaborationLifetimeGate->mutex);
-        if (collaborationLifetimeGate->activeAccesses != 0
-            && Py_IsInitialized() != 0 && PyGILState_Check() != 0) {
-            // Admitted callers may need Python before releasing their pins.
-            // Drop the gate before releasing the GIL, then reacquire the GIL
-            // only after the wait's gate lock is gone. The gate is sealed, so
-            // no new access can enter in the interval between these locks.
-            lock.unlock();
-            Base::PyGILStateRelease releaseGil;
-            {
-                std::unique_lock waitLock(collaborationLifetimeGate->mutex);
-                collaborationLifetimeGate->changed.wait(waitLock, [&] {
-                    return collaborationLifetimeGate->activeAccesses == 0;
-                });
-            }
-        }
-        else {
-            collaborationLifetimeGate->changed.wait(lock, [&] {
-                return collaborationLifetimeGate->activeAccesses == 0;
-            });
-        }
-    }
-    if (const auto hook = _postCollaborationAccessDrainTestHook.load(
-            std::memory_order_acquire)) {
-        runIrrevocableCloseStep("post-drain hook", hook);
-    }
+    admission.publishClosing(*preparedClose);
+    admission.releaseSerialization();
+    admission.commitLane();
+    admission.drainAccess();
 
     Base::ConsoleRefreshDisabler disabler;
+    finalizePreparedDocumentClose(pos, admission.filePath, *preparedClose, admission.service);
+    return true;
+}
 
+void Application::finalizePreparedDocumentClose(
+    std::map<std::string, Document*>::iterator pos,
+    const std::string& documentFileMapPath,
+    const CollaborationRegistry::PreparedDocumentClose& preparedClose,
+    const DocumentCollaborationService* collaborationService)
+{
     // Trigger observers before removing the document from the internal map.
     // Some observers might rely on this document still being there.
     runIrrevocableCloseStep("pre-delete observer notification", [&] {
@@ -847,7 +881,7 @@ bool Application::closeDocument(const char* name)
     std::optional<DocumentIdentity> closedIdentity;
     runIrrevocableCloseStep("Closed tombstone publication", [&] {
         closedIdentity = _collaborationRegistry->completePreparedDocumentClose(
-            *delDoc, *preparedClose);
+            *delDoc, preparedClose);
     });
     if (!closedIdentity) {
         reportIrrevocableCloseFailure(
@@ -874,8 +908,6 @@ bool Application::closeDocument(const char* name)
     runIrrevocableCloseStep("collaboration service unregister", [&] {
         unregisterCollaborationServiceLifetime(collaborationService);
     });
-    collaborationAccessGateSealed = false;
-    return true;
 }
 
 const CollaborationRegistry& Application::collaborationRegistry() const
@@ -968,21 +1000,90 @@ DocumentIdentity Application::advanceDocumentCollaborationEpoch(
     return advancedIdentity;
 }
 
-void Application::closeAllDocuments()
+bool Application::closeAllDocuments()
 {
+    if (_isClosingAll) {
+        return false;
+    }
+    if (DocMap.empty()) {
+        return true;
+    }
     Base::FlagToggler<bool> flag(_isClosingAll);
-    for (const auto& entry : DocMap) {
-        if (entry.second && entry.second->executionLane()) {
-            entry.second->executionLane()->requestShutdown(
-                "application closing all documents");
+    const bool onGuiThread =
+        MainThreadSignalConfig::hasHooks() && MainThreadSignalConfig::isMainThread();
+    struct CloseEntry
+    {
+        decltype(DocMap)::iterator position;
+        std::array<std::uint64_t, 6> fileChangeTokens;
+        std::unique_ptr<DocumentCloseAdmission> admission;
+    };
+    std::vector<CloseEntry> entries;
+    std::vector<CollaborationRegistry::DocumentCloseTarget> targets;
+    entries.reserve(DocMap.size());
+    targets.reserve(DocMap.size());
+
+    for (auto pos = DocMap.begin(); pos != DocMap.end(); ++pos) {
+        auto& document = *pos->second;
+        if (DocumentCloseAdmission::isBlocked(document)) {
+            return false;
+        }
+        const auto identity = _collaborationRegistry->identity(document);
+        if (!identity || identity->state != DocumentLifecycleState::Live) {
+            return false;
+        }
+        entries.push_back({pos, document.getPersistentFileChangeTokens(), {}});
+        targets.push_back({&document, *identity});
+    }
+
+    // Retire completed recovery work before taking any serialization locks.
+    // The batch flag prevents callbacks from replacing documents in the set.
+    if (onGuiThread) {
+        for (const auto& entry : entries) {
+            signalBeforeCloseDocumentLifecycleAdmission(*entry.position->second);
         }
     }
-    std::map<std::string,Document*>::iterator pos;
-    while ((pos = DocMap.begin()) != DocMap.end()) {
-        if (!closeDocument(pos->first.c_str())) {
-            break;
+    for (auto& entry : entries) {
+        auto& document = *entry.position->second;
+        entry.admission = std::make_unique<DocumentCloseAdmission>(*this, document);
+        if (!entry.admission->tryClaim(onGuiThread)
+            || entry.fileChangeTokens != document.getPersistentFileChangeTokens()) {
+            return false;
         }
     }
+
+    for (const auto& entry : entries) {
+        if (DocumentCloseAdmission::isBlocked(entry.admission->document)) {
+            return false;
+        }
+    }
+
+    // All admission work is reversible until the registry publishes Closing.
+    // A refusal above leaves every lane and document available.
+    const auto prepared = _collaborationRegistry->prepareDocumentCloses(targets);
+    if (!prepared) {
+        return false;
+    }
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        entries[i].admission->publishClosing((*prepared)[i], false);
+    }
+    for (const auto& entry : entries) {
+        entry.admission->releaseSerialization();
+    }
+    DocumentCloseAdmission::notifyClosingTestHook();
+    for (const auto& entry : entries) {
+        entry.admission->commitLane();
+    }
+    for (const auto& entry : entries) {
+        entry.admission->drainAccess();
+    }
+
+    Base::ConsoleRefreshDisabler disabler;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const auto& entry = entries[i];
+        finalizePreparedDocumentClose(
+            entry.position, entry.admission->filePath, (*prepared)[i], entry.admission->service);
+    }
+    return true;
 }
 
 Document* Application::getDocument(const char *Name) const
@@ -3621,6 +3722,23 @@ void Application::runApplication()
     }
     else {
         Base::Console().log("Unknown Run mode ({}) in main()?!?\n\n", mConfig["RunMode"]);
+    }
+}
+
+void Application::closeDocumentsForShutdown()
+{
+    bool closed;
+    try {
+        closed = GetApplication().closeAllDocuments();
+    }
+    catch (const std::exception& error) {
+        throw Base::RuntimeError(std::string("FreeCAD document shutdown failed: ") + error.what());
+    }
+    catch (...) {
+        throw Base::RuntimeError("FreeCAD document shutdown failed");
+    }
+    if (!closed) {
+        throw Base::RuntimeError("FreeCAD could not close its documents during shutdown");
     }
 }
 

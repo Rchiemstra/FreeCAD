@@ -2,7 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <functional>
+#include <memory>
+#include <thread>
 #include <iostream>
 #include <string>
 #include <utility>
@@ -15,6 +18,9 @@
 #include <QCoreApplication>
 #include <QDialog>
 #include <QEvent>
+#include <QEventLoop>
+#include <QPointer>
+#include <QScopeGuard>
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QProcess>
@@ -24,14 +30,21 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
+#include <App/DocumentExecutionLane.h>
+#include <App/RecoverySnapshot.h>
 #include <App/DocumentObject.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
+#include <Gui/AutoSaver.h>
+#include <Gui/DocumentExecutionIngress.h>
+#include <Gui/RecoveryWriteExecutor.h>
 #include <Gui/Command.h>
 #include <Gui/Document.h>
 #include <Gui/MainWindow.h>
 #include <Gui/MDIView.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 namespace
 {
@@ -1132,79 +1145,247 @@ TEST_F(CloseAllDocumentsTest, quitRepreflightsDocumentCreatedByPassiveView)
     expectModified(createdName);
 }
 
-TEST_F(CloseAllDocumentsTest, quitAcceptsStablePassiveViewSet)
+TEST_F(CloseAllDocumentsTest, quitRefusalKeepsRecoverySchedulableAndLaterCloseSucceeds)
 {
-    if (qEnvironmentVariableIsSet("FREECAD_QUIT_ISOLATION_CHILD")) {
-        bool callbackRan = false;
-        PassiveCloseCallback passive([&] { callbackRan = true; });
+    auto& recovery = Gui::AutoSaver::instance()->recoveryWrites();
+    ASSERT_TRUE(recovery.isAccepting());
+    auto* first = createDocument("CloseAdmissionFirst", false);
+    auto* later = createDocument("zzCloseAdmissionLater", false);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(later, nullptr);
+    const std::string firstName = first->getName();
+    const std::string laterName = later->getName();
+    ASSERT_LT(firstName, laterName);
+    Gui::Application::Instance->getDocument(first)->setModified(false);
+    Gui::Application::Instance->getDocument(later)->setModified(false);
+    ASSERT_TRUE(first->canWriteRecoverySnapshot());
+    const auto firstIdentity = first->collaborationIdentity();
+    const auto laterIdentity = later->collaborationIdentity();
 
+    // Keep callbacks and the worker safe even if an assertion fails.
+    const auto cleanup = qScopeGuard([&] {
+        auto* current = App::GetApplication().getDocument(firstName.c_str());
+        if (!current) {
+            return;
+        }
+        Gui::AutoSaver::instance()->cancelRecoveryWrite(*current);
+        const auto deadline = std::chrono::steady_clock::now()
+            + tests::scaledTimeout(std::chrono::seconds(10));
+        while (current->executionLane() && !current->executionLane()->isIdle()
+               && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    {
+        auto gate = App::propertyLinkLifetimeGate(later->collaborationService()).lock();
+        ASSERT_TRUE(gate);
+        auto pin = App::propertyLinkPinLifetimeGate(gate);
+        ASSERT_TRUE(pin);
         QCloseEvent event;
         Gui::Application::Instance->tryClose(&event);
+        EXPECT_FALSE(event.isAccepted());
+        EXPECT_FALSE(Gui::Application::Instance->isClosing());
+        ASSERT_EQ(App::GetApplication().getDocument(firstName.c_str()), first);
+        ASSERT_EQ(App::GetApplication().getDocument(laterName.c_str()), later);
+        EXPECT_EQ(first->collaborationIdentity(), firstIdentity);
+        EXPECT_EQ(later->collaborationIdentity(), laterIdentity);
+        ASSERT_TRUE(recovery.isAccepting());
 
-        EXPECT_TRUE(callbackRan);
-        EXPECT_TRUE(event.isAccepted());
-        EXPECT_TRUE(App::GetApplication().getDocuments().empty());
-        return;
+        struct Completion { bool finished {false}; bool written {false}; std::exception_ptr error; };
+        auto completion = std::make_shared<Completion>();
+        QEventLoop loop;
+        QPointer<QEventLoop> guardedLoop(&loop);
+        ASSERT_TRUE(Gui::scheduleRecoverySnapshotWrite(*first, {}, [completion, guardedLoop](bool written, std::exception_ptr error) {
+            completion->finished = true;
+            completion->written = written;
+            completion->error = error;
+            if (guardedLoop) {
+                guardedLoop->quit();
+            }
+        }));
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(10)), &loop, &QEventLoop::quit);
+        loop.exec();
+        ASSERT_TRUE(completion->finished);
+        EXPECT_EQ(completion->error, nullptr);
+        EXPECT_TRUE(completion->written);
     }
 
-    // A successful tryClose() leaves Gui::Application::isClosing() true for the
-    // rest of the process. Run the terminal-success scenario in a fresh child
-    // process so the shared singleton of this test process keeps its state.
+    EXPECT_TRUE(window->closeAllDocuments());
+    EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(App::GetApplication().getDocument(laterName.c_str()), nullptr);
+}
+
+TEST_F(CloseAllDocumentsTest, nonInteractiveSessionRefusalKeepsDocumentAndRecoveryAvailable)
+{
+    auto* document = createDocument("SessionCloseBusy", false);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    const auto identity = document->collaborationIdentity();
+    auto* guiDocument = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(guiDocument, nullptr);
+    // A noninteractive session must not ask about unsaved model changes.
+    modifyDocument(document);
+    auto& recovery = Gui::AutoSaver::instance()->recoveryWrites();
+    ASSERT_TRUE(recovery.isAccepting());
+    {
+        auto gate = App::propertyLinkLifetimeGate(document->collaborationService()).lock();
+        ASSERT_TRUE(gate);
+        auto pin = App::propertyLinkPinLifetimeGate(gate);
+        ASSERT_TRUE(pin);
+        SavePromptHandler noDialogs({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected dialog during noninteractive close";
+            dialog->reject();
+        });
+        EXPECT_FALSE(window->closeForNonInteractiveSession());
+        EXPECT_FALSE(Gui::Application::Instance->isClosing());
+        EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), document);
+        EXPECT_EQ(document->collaborationIdentity(), identity);
+        EXPECT_TRUE(guiDocument->isModified());
+        EXPECT_TRUE(recovery.isAccepting());
+        EXPECT_TRUE(window->isVisible());
+        EXPECT_EQ(noDialogs.prompts, 0);
+    }
+    // A later interactive close can honor the user's save decision.
+    SavePromptHandler discard([&](int, QMessageBox* box) {
+        clickPromptButton(box, QMessageBox::Discard);
+    });
+    EXPECT_TRUE(window->closeAllDocuments());
+    EXPECT_EQ(discard.prompts, 1);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+}
+
+TEST_F(CloseAllDocumentsTest, passiveViewVetoRestoresInteractiveCloseAfterSessionRefusal)
+{
+    auto* document = createDocument("SessionPassiveVeto", false);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    modifyDocument(document);
+
+    class VetoView: public Gui::MDIView
+    {
+    public:
+        VetoView() : Gui::MDIView(nullptr, nullptr) {}
+        bool canClose() override { ++calls; return false; }
+        int calls {0};
+    };
+
+    {
+        VetoView passive;
+        SavePromptHandler noDialogs({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected dialog during noninteractive close";
+            dialog->reject();
+        });
+        EXPECT_FALSE(window->closeForNonInteractiveSession());
+        EXPECT_EQ(passive.calls, 1);
+        EXPECT_EQ(noDialogs.prompts, 0);
+        EXPECT_FALSE(Gui::Application::Instance->isClosing());
+        expectModified(name);
+        EXPECT_TRUE(window->isVisible());
+    }
+
+    // The session-only mode must have been restored after refusal.
+    SavePromptHandler cancel([&](int, QMessageBox* box) {
+        clickPromptButton(box, QMessageBox::Cancel);
+    });
+    EXPECT_FALSE(window->close());
+    EXPECT_EQ(cancel.prompts, 1);
+    EXPECT_FALSE(Gui::Application::Instance->isClosing());
+    expectModified(name);
+}
+
+namespace
+{
+constexpr auto terminalCloseChild = "FREECAD_QUIT_ISOLATION_CHILD";
+
+QString terminalCloseTestName()
+{
+    const auto* test = testing::UnitTest::GetInstance()->current_test_info();
+    return QString::fromUtf8(test->test_suite_name()) + QLatin1Char('.')
+        + QString::fromUtf8(test->name());
+}
+
+bool isTerminalCloseChild()
+{
+    return qEnvironmentVariable(terminalCloseChild) == terminalCloseTestName();
+}
+
+void expectIsolatedTerminalClose()
+{
     ASSERT_FALSE(Gui::Application::Instance->isClosing());
+    QTemporaryDir userHome;
+    ASSERT_TRUE(userHome.isValid());
+    const auto name = terminalCloseTestName();
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto& key : environment.keys()) {
+        if (key.startsWith(QStringLiteral("GTEST_"))) {
+            environment.remove(key);
+        }
+    }
+    environment.insert(QString::fromLatin1(terminalCloseChild), name);
+    environment.insert(QStringLiteral("FREECAD_USER_HOME"), userHome.path());
+    environment.remove(QStringLiteral("FREECAD_USER_DATA"));
+    environment.remove(QStringLiteral("FREECAD_USER_TEMP"));
 
     QProcess child;
-    child.setProcessChannelMode(QProcess::SeparateChannels);
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    environment.insert(QStringLiteral("FREECAD_QUIT_ISOLATION_CHILD"), QStringLiteral("1"));
-    // The child must not write the parent's GTest XML evidence.
-    environment.remove(QStringLiteral("GTEST_OUTPUT"));
     child.setProcessEnvironment(environment);
-
-    const QString executable = QCoreApplication::applicationFilePath();
-    ASSERT_FALSE(executable.isEmpty());
-    const QStringList arguments {
-        QStringLiteral("--gtest_filter=CloseAllDocumentsTest.quitAcceptsStablePassiveViewSet"),
-    };
-    child.start(executable, arguments);
-    if (!child.waitForStarted(30000)) {
-        if (child.state() != QProcess::NotRunning) {
-            child.kill();
-            child.waitForFinished(10000);
-        }
-        FAIL() << "Could not start the Quit isolation child: " << child.errorString().toStdString();
-    }
-
-    bool finished = child.waitForFinished(120000);
-    if (!finished) {
-        child.kill();
-        finished = child.waitForFinished(10000);
-    }
-    if (child.state() != QProcess::NotRunning) {
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.start(QCoreApplication::applicationFilePath(),
+                {QStringLiteral("--gtest_filter=") + name, QStringLiteral("--gtest_brief=0"),
+                 QStringLiteral("--gtest_color=no")});
+    ASSERT_TRUE(child.waitForStarted(30000)) << child.errorString().toStdString();
+    if (!child.waitForFinished(120000)) {
         child.kill();
         child.waitForFinished(10000);
+        FAIL() << "Terminal close child timed out\n" << child.readAll().constData();
     }
-    const QByteArray standardOutput = child.readAllStandardOutput();
-    const QByteArray standardError = child.readAllStandardError();
-    const bool normalExit = child.exitStatus() == QProcess::NormalExit;
-    const int exitCode = child.exitCode();
-
-    // Keep the child transcript in the parent log as raw child evidence.
-    std::cout << "[quit-isolation child] finished=" << finished << " normalExit=" << normalExit
-              << " exitCode=" << exitCode << '\n'
-              << standardOutput.constData() << standardError.constData() << std::flush;
-
-    EXPECT_TRUE(finished) << "Quit isolation child did not finish within 120 s";
-    EXPECT_TRUE(normalExit) << "Quit isolation child did not exit normally";
-    EXPECT_EQ(exitCode, 0) << standardOutput.constData() << standardError.constData();
-    EXPECT_TRUE(
-        standardOutput.contains("[       OK ] CloseAllDocumentsTest.quitAcceptsStablePassiveViewSet")
-    ) << standardOutput.constData()
-      << standardError.constData();
-    EXPECT_TRUE(standardOutput.contains("[  PASSED  ] 1 test."))
-        << "The selected Quit case did not run exactly once: " << standardOutput.constData()
-        << standardError.constData();
-    EXPECT_EQ(child.state(), QProcess::NotRunning);
+    const auto output = child.readAll();
+    ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << output.constData();
+    ASSERT_EQ(child.exitCode(), 0) << output.constData();
+    EXPECT_TRUE(output.contains(QByteArray("[       OK ] ") + name.toUtf8()))
+        << output.constData();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.constData();
     EXPECT_FALSE(Gui::Application::Instance->isClosing());
+}
+}  // namespace
+
+TEST_F(CloseAllDocumentsTest, nonInteractiveSessionClosesDocumentsWithoutSaveDialog)
+{
+    if (!isTerminalCloseChild()) {
+        expectIsolatedTerminalClose();
+        return;
+    }
+    auto* document = createDocument("SessionCloseAccepted", false);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    modifyDocument(document);
+    SavePromptHandler noDialogs({}, [](QDialog* dialog) {
+        ADD_FAILURE() << "Unexpected dialog during noninteractive close";
+        dialog->reject();
+    });
+    EXPECT_TRUE(window->closeForNonInteractiveSession());
+    EXPECT_EQ(noDialogs.prompts, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    EXPECT_TRUE(Gui::Application::Instance->isClosing());
+}
+
+TEST_F(CloseAllDocumentsTest, quitAcceptsStablePassiveViewSet)
+{
+    // An accepted close leaves the GUI singleton in its terminal state.
+    if (!isTerminalCloseChild()) {
+        expectIsolatedTerminalClose();
+        return;
+    }
+    bool callbackRan = false;
+    PassiveCloseCallback passive([&] { callbackRan = true; });
+
+    QCloseEvent event;
+    Gui::Application::Instance->tryClose(&event);
+
+    EXPECT_TRUE(callbackRan);
+    EXPECT_TRUE(event.isAccepted());
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
 TEST_F(CloseAllDocumentsTest, quitCachedDecisionHonorsCloseVetoFromPassiveView)

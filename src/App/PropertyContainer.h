@@ -43,6 +43,7 @@ namespace App
 {
 class Property;
 class PropertyContainer;
+class Document;
 class DocumentObject;
 class Extension;
 
@@ -296,6 +297,12 @@ private:
  *
  * For a more high-level overview see topic @ref PropertyFramework "Property Framework".
  */
+// GUI installs its resolver only while document view providers exist. The
+// callback is never used by documentFromPropertyContainer().
+using PropertyMutationGuiResolver = Document* (*)(const PropertyContainer*) noexcept;
+AppExport void retainPropertyMutationGuiResolver(PropertyMutationGuiResolver resolver);
+AppExport void releasePropertyMutationGuiResolver(PropertyMutationGuiResolver resolver) noexcept;
+
 class AppExport PropertyContainer: public Base::Persistence
 {
 
@@ -322,6 +329,16 @@ public:
    * @return The full name of the property container.
    */
   virtual std::string getFullName() const {return {};}
+
+  /**
+   * @brief Document pinned while a property of this container is mutating.
+   *
+   * documentFromPropertyContainer() deliberately stays nullptr for GUI-owned
+   * containers so collaboration code can distinguish them from App documents.
+   * Close admission still has to keep the owning document alive across their
+   * property mutations.
+   */
+  Document* propertyMutationGuardDocument() const noexcept;
 
   /**
    * @brief Find a property by its name.

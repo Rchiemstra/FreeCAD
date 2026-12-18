@@ -54,6 +54,8 @@ add_executable(App_tests_run
         Property.h
         Property.cpp
         PropertyLinks.cpp
+        PropertyMutationCloseGuard.cpp
+        PropertyMutationFrameState.cpp
         PropertyTouchPublication.cpp
         PropertyExpressionEngine.cpp
         RecomputeHandle.cpp

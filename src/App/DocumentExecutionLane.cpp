@@ -415,6 +415,9 @@ bool DocumentExecutionLane::unpinnedOwnerDispatchBlocksForeignClose() const noex
 bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 {
     std::lock_guard lock(_mutex);
+    if (_ownerDocumentAlive && _document.propertyMutationFrameActive()) {
+        return false;
+    }
     if (_active) {
         if (_active->command.kind == DocumentCommandKind::Close
             && (isOwnerThread() || std::this_thread::get_id() == _marshalledCloseThread)) {
@@ -438,6 +441,9 @@ bool DocumentExecutionLane::permitsApplicationClose() const noexcept
 bool DocumentExecutionLane::tryBeginApplicationClose() noexcept
 {
     std::lock_guard lock(_mutex);
+    if (_ownerDocumentAlive && _document.propertyMutationFrameActive()) {
+        return false;
+    }
     if (_active) {
         if (_active->command.kind == DocumentCommandKind::Close
             && (isOwnerThread() || std::this_thread::get_id() == _marshalledCloseThread)) {
@@ -538,6 +544,14 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         outcome.result = DocumentCommandSubmitResult::Closed;
         outcome.diagnostic = _shutdownReason.empty() ? "document execution lane is closed"
                                                      : _shutdownReason;
+        return outcome;
+    }
+
+    if (command.kind == DocumentCommandKind::Close && _document.propertyMutationFrameActive()) {
+        recordBusyRejection(command.kind);
+        outcome.result = DocumentCommandSubmitResult::Busy;
+        outcome.diagnostic =
+            "document execution lane is busy: a property mutation or notification is active";
         return outcome;
     }
 

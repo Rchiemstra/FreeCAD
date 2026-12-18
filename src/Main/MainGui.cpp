@@ -344,6 +344,7 @@ int main(int argc, char** argv)
         }
         else {
             App::Application::runApplication();
+            App::Application::closeDocumentsForShutdown();
         }
     }
     catch (const Base::SystemExitException& e) {

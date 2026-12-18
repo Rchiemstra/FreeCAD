@@ -259,6 +259,11 @@ public:
 #endif
 };
 
+void setPostMarkClosingHookForTesting(void (*hook)())
+{
+    DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(hook);
+}
+
 class DocumentStructuralCompatibilityTestAccess
 {
 public:
@@ -6771,6 +6776,43 @@ struct PreClosingHookGuard
 };
 
 }  // namespace
+
+TEST_F(DocumentCollaborationServiceTest, closeRechecksPropertyFrameAfterAdmission)
+{
+    auto& application = GetApplication();
+    const auto identity = _document->collaborationIdentity();
+    PreClosingHookGuard resetHook;
+    std::optional<Document::PropertyMutationFrameGuard> frame;
+    preClosingAction = [&] { frame.emplace(*_document); };
+    Internal::DocumentCollaborationServiceTestAccess::setPreClosingHook(&runPreClosingAction);
+
+    EXPECT_FALSE(application.closeDocument(_documentName.c_str()));
+    ASSERT_TRUE(frame);
+    EXPECT_TRUE(_document->propertyMutationFrameActive());
+    ASSERT_EQ(application.getDocument(_documentName.c_str()), _document);
+    EXPECT_EQ(_document->collaborationIdentity(), identity);
+
+    Internal::DocumentCollaborationServiceTestAccess::setPreClosingHook(nullptr);
+    frame.reset();
+    EXPECT_TRUE(application.closeDocument(_documentName.c_str()));
+    EXPECT_EQ(application.getDocument(_documentName.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationServiceTest, closeRefusesActivePresentationAdmission)
+{
+    auto& application = GetApplication();
+    const auto identity = _document->collaborationIdentity();
+    {
+        beginAtomicPresentationMutationTarget(*_document);
+        Base::ScopeGuard release([&] { endAtomicPresentationMutationTarget(*_document); });
+        ASSERT_TRUE(atomicPresentationMutationAdmissionHeldFor(*_document));
+        EXPECT_FALSE(application.closeDocument(_documentName.c_str()));
+        ASSERT_EQ(application.getDocument(_documentName.c_str()), _document);
+        EXPECT_EQ(_document->collaborationIdentity(), identity);
+    }
+    EXPECT_TRUE(application.closeDocument(_documentName.c_str()));
+    EXPECT_EQ(application.getDocument(_documentName.c_str()), nullptr);
+}
 
 TEST_F(DeferredExternalRecomputeTest, rollbackDoesNotPropagateExternalRecompute)
 {
