@@ -126,6 +126,10 @@ TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
     EXPECT_EQ(lookup("First Lookup Label", true, false, &ambiguous), first);
     EXPECT_FALSE(ambiguous);
 
+    first->Label.setValue(firstName.c_str());
+    EXPECT_EQ(lookup(firstName, false, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
     first->Label.setValue("Relabeled Lookup Document");
     EXPECT_EQ(lookup("First Lookup Label", true, false, &ambiguous), nullptr);
     EXPECT_FALSE(ambiguous);
@@ -136,6 +140,7 @@ TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
     ASSERT_STREQ(first->Label.getValue(), second->Label.getValue());
     EXPECT_EQ(lookup("Relabeled Lookup Document", true, false, &ambiguous), nullptr);
     EXPECT_TRUE(ambiguous);
+    EXPECT_EQ(lookup("Relabeled Lookup Document", true, false, nullptr), nullptr);
     ambiguous = false;
     EXPECT_EQ(lookup(firstName, false, true, &ambiguous), first);
     EXPECT_FALSE(ambiguous);
@@ -144,6 +149,7 @@ TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
     ambiguous = false;
     EXPECT_EQ(lookup(firstName, false, false, &ambiguous), nullptr);
     EXPECT_TRUE(ambiguous);
+    EXPECT_EQ(lookup(firstName, false, false, nullptr), nullptr);
     ambiguous = false;
     EXPECT_EQ(lookup(firstName, false, true, &ambiguous), first);
     EXPECT_FALSE(ambiguous);
