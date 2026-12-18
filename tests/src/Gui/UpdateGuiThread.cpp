@@ -5,6 +5,7 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/MainThreadSignal.h>
+#include <App/PropertyStandard.h>
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Sequencer.h>
@@ -14,11 +15,13 @@
 #include <Gui/Document.h>
 #include <Gui/MainWindow.h>
 #include <Gui/ProgressBar.h>
+#include <Gui/ViewProvider.h>
 #include <src/App/InitApplication.h>
 
 #include "MainThreadHooks.h"
 
 #include <QApplication>
+#include <QEventLoop>
 #include <QTimer>
 #include <QtTest/QTest>
 
@@ -27,6 +30,8 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -159,6 +164,39 @@ TEST_F(UpdateGuiThreadTest, updateGuiOffMainThreadIsSilent)
     EXPECT_FALSE(eventProcessed.load());
     QApplication::processEvents();
     EXPECT_TRUE(eventProcessed.load());
+}
+
+TEST_F(UpdateGuiThreadTest, viewPropertyNotificationsRunOnGuiThread)
+{
+    // Use the application's real dispatcher and a detached provider so the
+    // probe observes thread affinity without changing live widgets.
+    hooks.reset();
+    Gui::ViewProvider provider;
+    App::PropertyBool property;
+    auto* app = Gui::Application::Instance;
+    const auto guiThread = std::this_thread::get_id();
+    std::vector<std::pair<std::thread::id, bool>> observed;
+    fastsignals::scoped_connection connection(app->signalChangedObject.connect(
+        [&](const Gui::ViewProvider& vp, const App::Property& prop) {
+            if (&vp == &provider && &prop == &property) {
+                observed.emplace_back(std::this_thread::get_id(),
+                                      app->currentNotificationIsPropertyStatusChange(vp, prop));
+            }
+        }));
+
+    QEventLoop loop;
+    std::thread worker([&] {
+        EXPECT_NO_THROW(app->notifyChangedObject(provider, property));
+        EXPECT_NO_THROW(app->notifyPropertyStatusChangedObject(provider, property));
+        QMetaObject::invokeMethod(&loop, &QEventLoop::quit, Qt::QueuedConnection);
+    });
+    loop.exec();
+    worker.join();
+
+    ASSERT_EQ(observed.size(), 2U);
+    EXPECT_EQ(observed[0], std::make_pair(guiThread, false));
+    EXPECT_EQ(observed[1], std::make_pair(guiThread, true));
+    EXPECT_FALSE(app->currentNotificationIsPropertyStatusChange(provider, property));
 }
 
 TEST_F(UpdateGuiThreadTest, progressChangesDeferPainting)

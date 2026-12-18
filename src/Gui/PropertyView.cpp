@@ -23,7 +23,6 @@
 
 #include <QEvent>
 #include <QGridLayout>
-#include <QThread>
 #include <QTimer>
 
 
@@ -234,16 +233,6 @@ void PropertyView::slotChangePropertyData(const App::Property& prop)
 
 void PropertyView::slotChangePropertyView(const Gui::ViewProvider&, const App::Property& prop)
 {
-    if (QThread::currentThread() != thread()) {
-        // View properties can be replayed on the document owner thread.
-        // Refresh the current selection on the widget thread without retaining
-        // a borrowed property from the notification.
-        QMetaObject::invokeMethod(this, [this] {
-            propertyEditorView->blockCollapseAll();
-            timer->start(ViewParams::instance()->getPropertyViewTimer());
-        }, Qt::QueuedConnection);
-        return;
-    }
     if (propertyEditorView->propOwners.contains(prop.getContainer())) {
         propertyEditorView->updateProperty(prop);
         timer->start(ViewParams::instance()->getPropertyViewTimer());
