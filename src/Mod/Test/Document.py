@@ -376,6 +376,30 @@ class DocumentBasicCases(unittest.TestCase):
             self.assertTrue(False)
         del L2
 
+    def testSharedLinkGraphSurvivesRestore(self):
+        leaf = self.Doc.addObject("App::FeaturePython", "Leaf")
+        left = self.Doc.addObject("App::FeaturePython", "Left")
+        right = self.Doc.addObject("App::FeaturePython", "Right")
+        root = self.Doc.addObject("App::FeaturePython", "Root")
+        for node in (left, right):
+            node.addProperty("App::PropertyLink", "Source")
+            node.Source = leaf
+        root.addProperty("App::PropertyLinkList", "Sources")
+        root.Sources = [left, right]
+        self.Doc.recompute()
+
+        def verify():
+            leaf = self.Doc.getObject("Leaf")
+            root = self.Doc.getObject("Root")
+            self.assertCountEqual([obj.Name for obj in leaf.InList], ["Left", "Right"])
+            self.assertCountEqual([obj.Name for obj in leaf.InListRecursive], ["Left", "Right", "Root"])
+            self.assertCountEqual([obj.Name for obj in root.OutList], ["Left", "Right"])
+            self.assertCountEqual([obj.Name for obj in root.OutListRecursive], ["Leaf", "Left", "Right"])
+
+        verify()
+        self.saveAndRestore()
+        verify()
+
     def testSubObjectListReturnsNestedPath(self):
         root = self.Doc.addObject("App::Part", "RootPart")
         nested = self.Doc.addObject("App::Part", "NestedPart")
