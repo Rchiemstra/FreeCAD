@@ -440,6 +440,34 @@ class TestSubShapeBinder(unittest.TestCase):
         self.assertAlmostEqual(binder.Shape.Volume, 60)
         self.assertAlmostEqual(binder.Shape.BoundBox.XMin, -6)
 
+    def testSynchronizeFrozenAbsoluteBinder(self):
+        doc = self.Doc
+        source = doc.addObject("Part::Feature", "Source")
+        source.Shape = Part.makeBox(2, 3, 4)
+        source.Placement.Base = App.Vector(4, 0, 0)
+        binder = doc.addObject("PartDesign::SubShapeBinder", "Binder")
+        binder.Relative = False
+        binder.Support = [(source, [""])]
+        recompute_document(doc)
+        context = binder.Context
+        xmin = binder.Shape.BoundBox.XMin
+
+        binder.BindMode = "Frozen"
+        source.Shape = Part.makeBox(5, 3, 4)
+        recompute_document(doc)
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+
+        FreeCADGui.Selection.clearSelection()
+        try:
+            FreeCADGui.Selection.addSelection(binder)
+            FreeCADGui.activeDocument().setEdit(binder.Name, 0)
+        finally:
+            FreeCADGui.Selection.clearSelection()
+
+        self.assertEqual(binder.Context, context)
+        self.assertAlmostEqual(binder.Shape.Volume, 60)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, xmin)
+
 
 class TestDatumPlane(unittest.TestCase):
     def setUp(self):
