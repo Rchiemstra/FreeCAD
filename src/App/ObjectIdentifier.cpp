@@ -927,12 +927,15 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
 
     DocumentObject* objectByLabel = nullptr;
     const auto* label = static_cast<const char*>(name);
+    const auto duplicateLabel = [&]() -> DocumentObject* {
+        FC_WARN("duplicate object label " << doc->getName() << '#' << label);
+        return nullptr;
+    };
     const auto* scope = ReadScope::current;
     if (scope) {
         const auto [object, ambiguous] = scope->state->readDocumentObjectByLabel(doc, label);
         if (ambiguous) {
-            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
-            return nullptr;
+            return duplicateLabel();
         }
         if (object) {
             flags.set(ResolveByLabel);
@@ -944,8 +947,7 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
             continue;
         }
         if (objectByLabel) {
-            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
-            return nullptr;
+            return duplicateLabel();
         }
         objectByLabel = docObject;
     }
