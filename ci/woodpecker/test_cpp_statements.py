@@ -137,6 +137,31 @@ class KindTests(unittest.TestCase):
             CODE, "-",
         )
 
+    def test_final_struct_and_elaborated_return_type(self):
+        self.assert_kinds(
+            """
+            struct Result final
+            {
+                int value {0};
+                int get() const;
+            };
+            struct Base
+            {
+                virtual struct Result result() const = 0;
+            };
+            struct Derived : Base
+            {
+                struct Result result() const final
+                {
+                    return {};
+                }
+            };
+            """,
+            DECLARATION, "-", DECLARATION, DECLARATION, "-",
+            DECLARATION, "-", DECLARATION, "-",
+            DECLARATION, "-", CODE, "-", CODE, "-", "-",
+        )
+
     def test_statements_inside_a_function(self):
         self.assert_kinds(
             """

@@ -77,6 +77,8 @@ _DIAGNOSTIC_PREFIXES = (
     r"(?<![A-Z])Q(?:Xcb\w*|OpenGL\w*|Wayland\w*|BackingStore|Painter|Widget|Object"
     r"|Layout|Window|Screen|Thread|Font\w*|Pixmap|Image|Icon"
     r"|CoreApplication|GuiApplication|Application)\s*:\s+",
+    # FreeCAD startup can warn about a missing SVG image plugin before any test runs.
+    r"\bQt SVG image format not supported; missing Qt SVG plugin\?",
     # FreeCAD unhandled C++ exceptions escaping into Qt / application event loop.
     r"Unhandled (?:Base::Exception|std::exception|unknown exception) caught in ",
     # FreeCAD GUI ControlSingleton null-document dialog errors.

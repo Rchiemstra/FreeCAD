@@ -255,6 +255,24 @@ class ModuleAttributionTests(unittest.TestCase):
 
 
 class GateSemanticsTests(unittest.TestCase):
+    def test_assembly_timer_warnings_are_rejected(self):
+        stop = "QObject::killTimer: Timers cannot be stopped from another thread"
+        start = "QObject::startTimer: Timers cannot be started from another thread"
+        baseline = checker.load_baseline(BASELINE_PATH)
+        assembly_baseline = baseline["TestAssemblyGui"]
+        self.assertNotIn(stop, assembly_baseline)
+        self.assertNotIn(start, assembly_baseline)
+        for counts in ((0, 0), (1, 0), (0, 1), (4, 8), (6, 12), (8, 16), (10, 20), (12, 24)):
+            with self.subTest(counts=counts):
+                warnings = {sig: count for sig, count in zip((stop, start), counts) if count}
+                actual = {**assembly_baseline, **warnings}
+                failures, notes = checker.evaluate(
+                    {"TestAssemblyGui": actual}, {"TestAssemblyGui"}, baseline
+                )
+                self.assertEqual({failure["signature"] for failure in failures}, set(warnings))
+                self.assertTrue(all(failure["kind"] == "new" for failure in failures))
+                self.assertFalse(notes)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -609,6 +627,18 @@ class ShellHookTests(unittest.TestCase):
         self.assertIn("Running GUI tests for module: TestPartGui", res.stdout)
         self.assertIn("log-gate: PASS", res.stdout)
 
+    def test_e2e_hook_fails_when_qt_svg_plugin_is_missing(self):
+        warning = "Qt SVG image format not supported; missing Qt SVG plugin?"
+        out = (
+            f"{warning}\n"
+            "Running GUI tests for module: TestPartGui\n"
+            "Ran 1 test in 0.1s\n\nOK\n"
+        )
+        res = self.run_e2e_hook(out, runner_rc=0)
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        self.assertIn(f"FAIL: [{checker.UNATTRIBUTED_MODULE}] new error signature", res.stderr)
+        self.assertIn(warning, res.stderr)
+
     def test_e2e_hook_fails_on_baselined_coin_error_even_when_runner_exits_zero(self):
         out = (
             "Running GUI tests for module: TestPartGui\n"
@@ -633,6 +663,23 @@ class ShellHookTests(unittest.TestCase):
         res_clean = self.run_e2e_hook("Running GUI tests for module: TestPartGui\n", runner_rc=124)
         self.assertEqual(res_clean.returncode, 124)
         self.assertIn("log-gate: PASS", res_clean.stdout)
+
+    def test_e2e_timer_warnings_and_runner_failures(self):
+        stop = "QObject::killTimer: Timers cannot be stopped from another thread"
+        start = "QObject::startTimer: Timers cannot be started from another thread"
+        for counts, runner_rc, expected_rc in (
+            ((0, 0), 0, 0), ((0, 0), 7, 7), ((1, 0), 0, 1), ((0, 1), 0, 1),
+            ((4, 8), 0, 1), ((6, 12), 0, 1), ((12, 24), 0, 1), ((4, 8), 7, 7),
+        ):
+            with self.subTest(counts=counts, runner_rc=runner_rc):
+                out = ("Running GUI tests for module: TestAssemblyGui\n"
+                       + (stop + "\n") * counts[0] + (start + "\n") * counts[1])
+                res = self.run_e2e_hook(out, runner_rc=runner_rc, baseline={})
+                self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
+                if any(counts):
+                    self.assertIn("log-gate: FAIL", res.stderr)
+                else:
+                    self.assertIn("log-gate: PASS", res.stdout)
 
     def run_integration_hook(self, output: str, rc: int, baseline: dict | None = None):
         with tempfile.TemporaryDirectory() as temp:

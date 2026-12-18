@@ -1118,6 +1118,7 @@ public:
     }
 
     friend class Document;
+    friend class PropertyXLink;
     friend class Transaction;
     friend class ObjectExecution;
     friend class Internal::DocumentStructuralCompatibilityTestAccess;

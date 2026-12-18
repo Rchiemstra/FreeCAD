@@ -1401,7 +1401,7 @@ protected:
     void unlink();
     void detach();
 
-    void restoreLink(App::DocumentObject*);
+    void restoreLink(App::DocumentObject*, const App::Document& doc);
 
     void copyTo(PropertyXLink& other,
                 App::DocumentObject* linked = nullptr,
@@ -1424,6 +1424,12 @@ protected:
     std::vector<int> _mapped;
     PropertyLinkBase* parentProp;
     mutable std::string tmpShadow;
+
+private:
+    struct ResolvedTarget;
+    void setResolvedValue(ResolvedTarget target,
+                          std::vector<std::string>&& subs,
+                          std::vector<ShadowSub>&& shadows);
 };
 
 
