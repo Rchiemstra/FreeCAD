@@ -2215,9 +2215,7 @@ InterferenceHostSelection selectInterferenceHost(
                                 continue;
                             }
                             auto scope = resolveInterferenceSelectionScope(root, handles);
-                            if (scope.mode != InterferenceScanScopeMode::SelectedPair
-                                || scope.subelementHandleCount != 2
-                                || scope.distinctOccurrenceCount != 2) {
+                            if (scope.mode != InterferenceScanScopeMode::SelectedPair) {
                                 continue;
                             }
                             const int depth = static_cast<int>(root->getParents().size());
@@ -2280,9 +2278,7 @@ InterferenceSelectedPairRequest resolveInterferenceSelectedPairRequest(
     }
     auto scope = selected.pairScope ? std::move(*selected.pairScope)
                                     : resolveInterferenceSelectionScope(selected.host, handles);
-    if (scope.mode != InterferenceScanScopeMode::SelectedPair
-        || scope.subelementHandleCount != 2
-        || scope.distinctOccurrenceCount != 2) {
+    if (scope.mode != InterferenceScanScopeMode::SelectedPair) {
         return {};
     }
     return {selected.host, std::move(scope.first), std::move(scope.second)};

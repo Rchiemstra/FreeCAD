@@ -255,49 +255,23 @@ class ModuleAttributionTests(unittest.TestCase):
 
 
 class GateSemanticsTests(unittest.TestCase):
-    def test_assembly_timer_alternative_is_an_exact_e2e_pair(self):
-        stop, start = checker.ASSEMBLY_TIMER_WARNINGS
-        baseline = {"TestAssemblyGui": {stop: 12, start: 24}}
-        for counts, expected in (
-            ((4, 8), True), ((6, 12), True), ((8, 16), True),
-            ((10, 20), True), ((12, 24), True),
-            ((2, 4), False), ((4, 12), False), ((6, 8), False),
-            ((6, 16), False), ((8, 12), False),
-            ((8, 24), False), ((12, 16), False), ((10, 16), False),
-            ((10, 24), False), ((0, 0), False), ((9, 18), False),
-            ((8, 17), False), ((13, 24), False),
-        ):
+    def test_assembly_timer_warnings_are_rejected(self):
+        stop = "QObject::killTimer: Timers cannot be stopped from another thread"
+        start = "QObject::startTimer: Timers cannot be started from another thread"
+        baseline = checker.load_baseline(BASELINE_PATH)
+        assembly_baseline = baseline["TestAssemblyGui"]
+        self.assertNotIn(stop, assembly_baseline)
+        self.assertNotIn(start, assembly_baseline)
+        for counts in ((0, 0), (1, 0), (0, 1), (4, 8), (6, 12), (8, 16), (10, 20), (12, 24)):
             with self.subTest(counts=counts):
-                observed = {"TestAssemblyGui": dict(zip((stop, start), counts))}
+                warnings = {sig: count for sig, count in zip((stop, start), counts) if count}
+                actual = {**assembly_baseline, **warnings}
                 failures, notes = checker.evaluate(
-                    observed, {"TestAssemblyGui"}, baseline, log_format="e2e"
+                    {"TestAssemblyGui": actual}, {"TestAssemblyGui"}, baseline
                 )
-                self.assertEqual(not failures and not notes, expected)
-
-        for counts in ((4, 8), (6, 12)):
-            with self.subTest(counts=counts):
-                observed = {"TestAssemblyGui": dict(zip((stop, start), counts))}
-                for log_format in ("flat", "integration", "pytest"):
-                    with self.subTest(log_format=log_format):
-                        failures, _ = checker.evaluate(
-                            observed, {"TestAssemblyGui"}, baseline, log_format=log_format
-                        )
-                        self.assertTrue(failures)
-                failures, _ = checker.evaluate(
-                    {"OtherGui": dict(zip((stop, start), counts))}, {"OtherGui"},
-                    {"OtherGui": {stop: 12, start: 24}}, log_format="e2e"
-                )
-                self.assertTrue(failures)
-                failures, _ = checker.evaluate(
-                    observed, {"TestAssemblyGui"},
-                    {"TestAssemblyGui": {stop: 11, start: 24}}, log_format="e2e"
-                )
-                self.assertTrue(failures)
-                observed["TestAssemblyGui"]["QObject::other: unexpected"] = 1
-                failures, _ = checker.evaluate(
-                    observed, {"TestAssemblyGui"}, baseline, log_format="e2e"
-                )
-                self.assertTrue(any(f["kind"] == "new" for f in failures))
+                self.assertEqual({failure["signature"] for failure in failures}, set(warnings))
+                self.assertTrue(all(failure["kind"] == "new" for failure in failures))
+                self.assertFalse(notes)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -690,21 +664,21 @@ class ShellHookTests(unittest.TestCase):
         self.assertEqual(res_clean.returncode, 124)
         self.assertIn("log-gate: PASS", res_clean.stdout)
 
-    def test_e2e_timer_pair_does_not_hide_runner_failure(self):
-        stop, start = checker.ASSEMBLY_TIMER_WARNINGS
-        baseline = {"TestAssemblyGui": {stop: 12, start: 24}}
+    def test_e2e_timer_warnings_and_runner_failures(self):
+        stop = "QObject::killTimer: Timers cannot be stopped from another thread"
+        start = "QObject::startTimer: Timers cannot be started from another thread"
         for counts, runner_rc, expected_rc in (
-            ((4, 8), 0, 0), ((6, 12), 0, 0), ((8, 16), 0, 0),
-            ((10, 20), 0, 0), ((12, 24), 0, 0),
-            ((2, 4), 0, 1), ((4, 12), 0, 1), ((8, 24), 0, 1),
-            ((8, 16), 1, 1), ((6, 12), 7, 7), ((4, 8), 7, 7),
+            ((0, 0), 0, 0), ((0, 0), 7, 7), ((1, 0), 0, 1), ((0, 1), 0, 1),
+            ((4, 8), 0, 1), ((6, 12), 0, 1), ((12, 24), 0, 1), ((4, 8), 7, 7),
         ):
             with self.subTest(counts=counts, runner_rc=runner_rc):
                 out = ("Running GUI tests for module: TestAssemblyGui\n"
                        + (stop + "\n") * counts[0] + (start + "\n") * counts[1])
-                res = self.run_e2e_hook(out, runner_rc=runner_rc, baseline=baseline)
+                res = self.run_e2e_hook(out, runner_rc=runner_rc, baseline={})
                 self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
-                if counts in ((4, 8), (6, 12), (8, 16), (10, 20)):
+                if any(counts):
+                    self.assertIn("log-gate: FAIL", res.stderr)
+                else:
                     self.assertIn("log-gate: PASS", res.stdout)
 
     def run_integration_hook(self, output: str, rc: int, baseline: dict | None = None):

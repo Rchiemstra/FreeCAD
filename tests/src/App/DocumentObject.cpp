@@ -232,6 +232,52 @@ TEST_F(DocumentObjectTest, nestedObjectIdentifierResolvesPropertyWithAndWithoutR
     }
 }
 
+TEST_F(DocumentObjectTest, localShorthandAndExplicitLookupAgree)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("LookupOwner");
+    auto* other = _doc->addObject<App::FeatureTest>("OtherLookup");
+    ASSERT_TRUE(owner && other);
+    other->Label.setValue("Other Lookup Label");
+
+    ObjectIdentifier shorthand(owner, false);
+    for (const auto* component : {"Placement", "Base", "x"}) {
+        shorthand.addComponent(ObjectIdentifier::SimpleComponent(component));
+    }
+    const auto explicitName = ObjectIdentifier::parse(owner, "OtherLookup.Distance");
+    const auto explicitLabel = ObjectIdentifier::parse(owner, "<<Other Lookup Label>>.Distance");
+
+    const auto checkLookup = [&] {
+        EXPECT_EQ(shorthand.getProperty(), &owner->Placement);
+        EXPECT_EQ(explicitName.getProperty(), &other->Distance);
+        EXPECT_EQ(explicitLabel.getProperty(), &other->Distance);
+        EXPECT_EQ(shorthand.getProperty(), &owner->Placement);
+    };
+    checkLookup();
+    {
+        ObjectIdentifier::ReadScope scope;
+        checkLookup();
+    }
+}
+
+TEST_F(DocumentObjectTest, propertyUsesReportsExpressionsWithoutOrdinaryLinks)
+{
+    auto* source = _doc->addObject<App::FeatureTest>("Source");
+    auto* consumer = _doc->addObject<App::FeatureTest>("Consumer");
+    ASSERT_TRUE(source && consumer);
+    const auto destination = ObjectIdentifier::parse(consumer, "Distance");
+    consumer->setExpression(destination,
+        std::shared_ptr<Expression>(Expression::parse(consumer, "Source.Distance")));
+    const std::set<ObjectIdentifier> expected {destination};
+    EXPECT_EQ(DocumentObject::getPropertyUses(&source->Distance), expected);
+
+    // A regular link and an expression may reference the same source object.
+    consumer->Link.setValue(source);
+    EXPECT_EQ(DocumentObject::getPropertyUses(&source->Distance), expected);
+    consumer->clearExpression(destination);
+    EXPECT_EQ(consumer->Link.getValue(), source);
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
+}
+
 TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
 {
     QTemporaryDir directory;

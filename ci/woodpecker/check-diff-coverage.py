@@ -1482,11 +1482,9 @@ def registered_suites(init: Path) -> list[str]:
 def functional_suites(
     tree: Path, linked_outputs: list[str], changed: set[str] | None = None,
 ) -> list[tuple[str, bool]]:
-    """(suite, needs a GUI) for instrumented modules that need functional coverage.
+    """(suite, needs a GUI) for instrumented core and module libraries.
 
-    Exercise the core document Python API and public GUI commands alongside the
-    native fixtures for their instrumented libraries. Spreadsheet also needs its
-    registered public cell, alias and expression workflows alongside gtests.
+    Run registered public workflows alongside native fixtures.
     """
     suites: list[tuple[str, bool]] = []
     if "lib/libFreeCADApp.so" in linked_outputs:
@@ -1525,15 +1523,7 @@ def functional_suites(
             continue
         module, stem = library.parts[1], library.stem
         gui = stem.endswith("Gui")
-        programs = {stem} if gui else {stem, stem.removesuffix("App"), module}
         init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
-        if stem not in {"AssemblyGui", "Spreadsheet"} and any(
-            (tree / "tests" / f"{name}_tests_run").is_file() for name in programs
-        ):
-            if (output == "Mod/PartDesign/_PartDesign.so"
-                    and "TestPartDesignApp" in registered_suites(init)):
-                suites.append(("PartDesignTests.TestShapeBinder.TestSubShapeBinder", False))
-            continue
         suites += [(name, gui) for name in registered_suites(init)]
     return list(dict.fromkeys(suites))
 
