@@ -25,6 +25,7 @@
 #include <QDir>
 #include <QPrinter>
 #include <QFileInfo>
+#include <exception>
 #include <map>
 #include <QIcon>
 #if defined(Q_OS_WIN)
@@ -691,7 +692,26 @@ PyObject* Gui::ApplicationPy::sExec_loop(PyObject* /*self*/, PyObject* args)
         return nullptr;
     }
 
-    qApp->exec();
+    try {
+        // Release the GIL while Qt runs the event loop so other Python threads
+        // can make progress. The destructor restores the calling thread state
+        // (also when an exception leaves exec()) before any Python API is used.
+        Base::PyGILStateRelease release;
+        qApp->exec();
+    }
+    catch (const Base::Exception& exception) {
+        Base::setPythonFrameInspectionUnsafe(false);
+        PyErr_SetString(PyExc_RuntimeError, exception.what());
+        return nullptr;
+    }
+    catch (const std::exception& exception) {
+        PyErr_SetString(PyExc_RuntimeError, exception.what());
+        return nullptr;
+    }
+    catch (...) {
+        PyErr_SetString(PyExc_RuntimeError, "Unknown C++ exception in GUI event loop");
+        return nullptr;
+    }
 
     Py_INCREF(Py_None);
     return Py_None;
