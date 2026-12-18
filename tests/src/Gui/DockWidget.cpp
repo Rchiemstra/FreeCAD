@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <memory>
 #include <thread>
@@ -112,7 +114,15 @@ TEST(FloatingDockHooksRegression, historyScrollUsesMainThread)
         );
         finished.set_value();
     });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (done.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fputs(
+                "history scroll worker did not return within 5s; aborting before test state expires\n",
+                stderr
+            );
+            std::abort();
+        }
         QApplication::processEvents();
     }
     worker.join();
