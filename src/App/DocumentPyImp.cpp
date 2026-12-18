@@ -716,6 +716,10 @@ Py::Dict preparedEditResultToPython(CollaborationPreparedEditResult result)
 
 }  // namespace
 
+PyObject* App::makeDocumentSaveOutcomePy(const DocumentSaveOutcome& outcome)
+{
+    return Py::new_reference_to(saveOutcomeToPy(outcome));
+}
 
 PyObject* DocumentPy::addProperty(PyObject* args, PyObject* kwd)
 {
@@ -2441,11 +2445,24 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
                 getDocumentPtr()->getName());
             return nullptr;
         }
-        if (DocumentWouldBlock::isGuiThread()) {
+        if (getDocumentPtr()->propertyMutationFrameActiveOnCurrentThread()
+            || (MainThreadSignalConfig::insideBlockingInvoke()
+                && getDocumentPtr()->propertyMutationFrameActive())) {
+            PyErr_SetString(
+                PyExc_RuntimeError,
+                "Cannot close document during a property mutation or notification. "
+                "Close after it returns.");
+            return nullptr;
+        }
+        if (DocumentWouldBlock::isGuiThread()
+            && !getDocumentPtr()->propertyMutationFrameActive()) {
             // Completed recovery IO can still retain its GUI lifecycle pin
             // until the executor polls completion. Cancel before Close is
             // admitted, just as synchronous Python close does. Running IO
             // retains its own pin and keeps admission Busy until it retires.
+            // An active property frame will make the lane reject Close, so
+            // leave recovery work untouched rather than lose it for a close
+            // that cannot happen.
             GetApplication().signalBeforeCloseDocumentAdmission(*getDocumentPtr());
         }
         return submitSimpleCommand(*getDocumentPtr(), DocumentCommandKind::Close);

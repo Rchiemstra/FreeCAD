@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -358,6 +359,27 @@ class EvaluateTests(unittest.TestCase):
         self.assertTrue(report.ok, report.missing)
         self.assertEqual(report.line_total, 0)
 
+    def test_final_class_declarations_need_no_measurement(self):
+        source = (
+            'class [[deprecated("Use Result")]] Widget final\n'
+            "{\n"
+            "    Widget() = default;\n"
+            "    Widget(const Widget&) = delete;\n"
+            "    int value;\n"
+            "    void run();\n"
+            "    virtual struct Result result() const final\n"
+            "    {\n"
+            "        return makeResult();\n"
+            "    }\n"
+            "};"
+        )
+        passing = self.evaluate_cpp(source, {7: 1, 9: 1})
+        self.assertTrue(passing.ok, passing.missing)
+        self.assertEqual((passing.line_covered, passing.line_total, passing.unmeasured), (2, 2, 0))
+        failing = self.evaluate_cpp(source, {7: 1, 9: 0})
+        self.assertFalse(failing.ok)
+        self.assertEqual(failing.missing, ("src/App/Widget.cpp:9 line uncovered",))
+
     def test_cpp_variable_is_skipped_only_in_a_measured_block(self):
         source = "void run()\n{\n    int value;\n    read(value);\n}"
         self.assertTrue(self.evaluate_cpp(source, {1: 1, 4: 1}).ok)
@@ -460,6 +482,31 @@ class ScoringScopeTests(unittest.TestCase):
         text = gate.format_gate(result, 85)
         self.assertIn("1 test files (3 changed lines) were run, not scored", text)
         self.assertIn("ci/test_tool.py: 3 lines", text)
+
+    def test_failed_group_reports_file_totals_before_truncated_details(self):
+        changed = {
+            "src/App/Many.cpp": set(range(1, 51)),
+            "src/App/Later.cpp": {1},
+            "src/App/Covered.cpp": {1},
+            "tests/src/App/Test.cpp": {1},
+            "ci/tool.py": {1},
+        }
+        coverage = {
+            "src/App/Many.cpp": {n: gate.LineCov(0, []) for n in range(1, 51)},
+            "src/App/Later.cpp": {1: gate.LineCov(1, [1, 0, 0])},
+            "src/App/Covered.cpp": {1: gate.LineCov(1, [])},
+            "ci/tool.py": {1: gate.LineCov(1, [])},
+        }
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        text = gate.format_gate(result, 85)
+        self.assertIn("src/App/Later.cpp: lines 1/1 (100.0%) branches 1/3 (33.3%)", text)
+        self.assertIn("src/App/Many.cpp: lines 0/50 (0.0%) branches 0/0 (n/a)", text)
+        self.assertLess(text.index("  src/App/Later.cpp:"), text.index("  src/App/Many.cpp:"))
+        self.assertNotIn("  src/App/Covered.cpp:", text)
+        self.assertNotIn("  tests/src/App/Test.cpp: lines", text)
+        self.assertNotIn("changed files with missing coverage [tooling]", text)
+        self.assertIn("... 11 more", text)
+        self.assertTrue(text.endswith("FAIL (freecad)"))
 
     def test_missing_data_is_unmeasured_in_every_group(self):
         changed = {"src/App/New.cpp": {1, 2}, "ci/tool.py": {1}}
@@ -873,7 +920,91 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
 
-    def test_functional_suites_cover_libraries_without_a_test_program(self):
+    def test_registered_functional_suites_are_kept_with_native_tests(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            (tree / "tests").mkdir()
+            for module, stem, name in (
+                ("Spreadsheet", "Spreadsheet", "TestSpreadsheet"),
+                ("Part", "Part", "TestPartApp"),
+                ("Sketcher", "Sketcher", "TestSketcherApp"),
+                ("Mesh", "Mesh", "MeshTestsApp"),
+                ("PartDesign", "PartDesign", "TestPartDesignApp"),
+                ("TechDraw", "TechDraw", "TestTechDrawApp"),
+                ("Material", "Materials", "TestMaterialsApp"),
+                ("CAM", "Path", "TestCAMApp"),
+                ("Assembly", "AssemblyApp", "TestAssemblyWorkbench"),
+            ):
+                with self.subTest(module=module):
+                    init = tree / "Mod" / module / "Init.py"
+                    init.parent.mkdir(parents=True)
+                    init.write_text(f"App.__unit_test__ += [{name!r}]\n", encoding="utf-8")
+                    output = f"Mod/{module}/{stem}.so"
+                    suite = [(name, False)]
+                    self.assertEqual(gate.functional_suites(tree, [output]), suite)
+                    (tree / "tests" / f"{module}_tests_run").touch()
+                    self.assertEqual(gate.functional_suites(tree, [output]), suite)
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
+    def test_core_app_instrumentation_selects_headless_document_cases(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['BaseTests', 'Document']\n")
+            outputs = ["lib/libFreeCADApp.so"]
+            document_cases = [
+                ("Document.DocumentBasicCases", False),
+                ("Document.DocumentGroupCases", False),
+                ("Document.DocumentExpressionCases", False),
+            ]
+            self.assertEqual(gate.functional_suites(tree, outputs), document_cases)
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
+            part_init = tree / "Mod" / "Part" / "Init.py"
+            part_init.parent.mkdir(parents=True)
+            part_init.write_text("App.__unit_test__ += ['TestPartApp']\n")
+            self.assertEqual(
+                gate.functional_suites(tree, outputs + ["Mod/Part/Part.so"]),
+                document_cases + [("TestPartApp", False)],
+            )
+            init.write_text("FreeCAD.__unit_test__ += ['BaseTests']\n")
+            self.assertEqual(gate.functional_suites(tree, outputs), [])
+
+    def test_core_transaction_coverage_selects_existing_replay_suites(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['Document']\n")
+            outputs = ["lib/libFreeCADApp.so"]
+            changed = {"src/App/Transactions.cpp"}
+            original = gate.functional_suites(tree, outputs)
+            headless = original + [("Document.UndoRedoCases", False)]
+            self.assertEqual(gate.functional_suites(tree, outputs, changed), headless)
+
+            (tree / "bin").mkdir()
+            (tree / "bin" / "FreeCAD").touch()
+            init_gui = init.with_name("InitGui.py")
+            init_gui.write_text("FreeCAD.__unit_test__ += ['GuiDocument']\n")
+            gui_cases = [
+                ("GuiDocument.TestGuiDocument.testNonStructuralCompatibilityUndoKeepsViewProvider", True),
+                ("GuiDocument.TestGuiDocument.testStructuralCompatibilityRemovalUndoKeepsOneViewProvider", True),
+                ("GuiDocument.TestGuiDocument.testFailedStructuralCompatibilityRemovalKeepsViewProvider", True),
+            ]
+            self.assertEqual(gate.functional_suites(tree, outputs, changed), headless + gui_cases)
+            self.assertEqual(
+                gate.functional_suites(tree, outputs, {"src/App/Document.h"}), headless + gui_cases
+            )
+            self.assertEqual(
+                gate.functional_suites(tree, outputs, {"src/App/Property.cpp"}), original
+            )
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"], changed), [])
+            init_gui.write_text("FreeCAD.__unit_test__ += []\n")
+            with self.assertRaisesRegex(RuntimeError, "transaction GUI coverage suite is not registered"):
+                gate.functional_suites(tree, outputs, changed)
+
+    def test_functional_suites_cover_instrumented_app_and_gui_libraries(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
             (tree / "tests").mkdir()
@@ -881,6 +1012,7 @@ class ToolSmokeTests(unittest.TestCase):
                 (tree / "tests" / f"{name}_tests_run").write_text("", encoding="utf-8")
             for module, name, text in (
                 ("Assembly", "Init.py", "FreeCAD.__unit_test__ += ['TestAssemblyWorkbench']\n"),
+                ("Assembly", "InitGui.py", "FreeCAD.__unit_test__ += ['TestAssemblyGui']\n"),
                 ("Material", "Init.py", "FreeCAD.__unit_test__ += ['TestMaterialsApp']\n"),
                 ("Part", "Init.py", "FreeCAD.__unit_test__ += ['TestPartApp']\n"),
                 ("Part", "InitGui.py",
@@ -899,7 +1031,11 @@ class ToolSmokeTests(unittest.TestCase):
                     "Mod/Assembly/AssemblyGui.so",
                     "Mod/Material/Materials.so",
                 ]),
-                [("TestPartApp", False), ("TestPartGui", True), ("TestPartPreview", True)],
+                [
+                    ("TestAssemblyWorkbench", False), ("TestAssemblyGui", True),
+                    ("TestMaterialsApp", False), ("TestPartApp", False),
+                    ("TestPartGui", True), ("TestPartPreview", True),
+                ],
             )
 
     def test_a_gui_suite_gets_a_display_and_a_home_of_its_own(self):
@@ -935,6 +1071,74 @@ class ToolSmokeTests(unittest.TestCase):
             with mock.patch.object(gate, "_which", return_value=None):
                 with self.assertRaisesRegex(RuntimeError, "no C\\+\\+ compiler"):
                     gate.build_library_redirect(Path(tmp_name))
+
+    def test_native_test_coverage_is_saved_before_immediate_exit(self):
+        compiler = shutil.which("g++")
+        if sys.platform != "linux" or compiler is None:
+            self.skipTest("GCC and the Linux runtime loader are required")
+        headers = _SCRIPT.resolve().parents[2] / "tests/src/Mod/Assembly/Gui"
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            (root / "fixture.cpp").write_text(
+                'extern "C" int fixture() { return 7; }\n', encoding="utf-8"
+            )
+            (root / "test.cpp").write_text(
+                '#include "TestCoverage.h"\n#include <cstdlib>\n'
+                'extern "C" int fixture();\n'
+                'int main() { const int result = fixture(); '
+                'AssemblyGui::Test::saveCoverage(); std::_Exit(result); }\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [compiler, "--coverage", "-fPIC", "-shared", "fixture.cpp", "-o", "libfixture.so"],
+                cwd=root,
+                check=True,
+            )
+            subprocess.run(
+                [compiler, "-I", str(headers), "test.cpp", "-L.", "-lfixture",
+                 "-Wl,-rpath,$ORIGIN", "-o", "native-test"],
+                cwd=root,
+                check=True,
+            )
+            env = dict(os.environ, GCOV_PREFIX=str(root / "counters"))
+            command = [str(root / "native-test")]
+            self.assertEqual(subprocess.run(command, env=env).returncode, 7)
+            self.assertFalse(list((root / "counters").rglob("*.gcda")))
+
+            shim = gate.build_library_redirect(root)
+            preloaded = gate.coverage_run_environment(root, root, shim)
+            preloaded["GCOV_PREFIX"] = env["GCOV_PREFIX"]
+            self.assertEqual(subprocess.run(command, env=preloaded).returncode, 7)
+            self.assertEqual(
+                [path.name for path in (root / "counters").rglob("*.gcda")],
+                ["libfixture.so-fixture.gcda"],
+            )
+
+            # A change in the runner alone instruments its executable, with
+            # no instrumented shared libraries to register coverage counters.
+            (root / "standalone.cpp").write_text(
+                '#include "TestCoverage.h"\n#include <cstdlib>\n'
+                'int main() { AssemblyGui::Test::saveCoverage(); std::_Exit(7); }\n',
+                encoding="utf-8",
+            )
+            obj = root / "instrumented-test.o"
+            compile_command = shlex.join(
+                [compiler, "-I", str(headers), "-c", "standalone.cpp", "-o", "test.o"]
+            )
+            subprocess.run(gate.compile_with_coverage(compile_command, obj), cwd=root, check=True)
+            subprocess.run(
+                [compiler, "--coverage", str(obj), "-o", "instrumented-test"],
+                cwd=root,
+                check=True,
+            )
+            preloaded["GCOV_PREFIX"] = str(root / "instrumented-counters")
+            self.assertEqual(
+                subprocess.run([str(root / "instrumented-test")], env=preloaded).returncode, 7
+            )
+            self.assertEqual(
+                {path.name for path in (root / "instrumented-counters").rglob("*.gcda")},
+                {"instrumented-test.gcda"},
+            )
 
     def test_inline_python_does_not_start_coverage(self):
         old = sys.argv
@@ -1285,6 +1489,52 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         self.assertEqual(gate.run_freecad_python_coverage(
             self.root, self.build, {str(plain.relative_to(self.root))}, self.root / "unused/coverage.json"), {})
         self.assertFalse((self.root / "unused").exists())
+
+    def test_injected_workbench_entrypoints_select_embedded_coverage(self):
+        expected_copies = {}
+        for entrypoint in ("Init.py", "InitGui.py"):
+            name = f"src/Mod/Draft/{entrypoint}"
+            built = self.init.with_name(entrypoint)
+            built.write_text("FreeCAD.__unit_test__ += ['TestDraftGui']\n", encoding="utf-8")
+            (self.root / name).write_bytes(built.read_bytes())
+            expected_copies[built.resolve()] = name
+
+        self.assertEqual(
+            gate.freecad_python_targets(self.root, self.build, set(expected_copies.values())),
+            (expected_copies, ["TestDraftGui"]),
+        )
+
+    def test_injected_workbench_entrypoint_uses_embedded_coverage(self):
+        _needs_pytest(self)
+        if shutil.which("xvfb-run") is None:
+            self.skipTest("xvfb-run is not installed")
+        name = "src/Mod/Draft/InitGui.py"
+        source = self.root / name
+        source.write_text(
+            "class DraftWorkbench(Workbench):\n"
+            "    def Activated(self):\n"
+            "        return True\n"
+            "Gui.addWorkbench(DraftWorkbench())\n"
+            "FreeCAD.__unit_test__ += ['TestDraftGui']\n",
+            encoding="utf-8",
+        )
+        self.init.write_bytes(source.read_bytes())
+        self.program.write_text(
+            f"#!{sys.executable} -E\n"
+            "import os, runpy, sys, types\n"
+            "app = types.SimpleNamespace(__unit_test__=[])\n"
+            "gui = types.SimpleNamespace(addWorkbench=lambda workbench: workbench.Activated())\n"
+            f"runpy.run_path({str(self.init)!r}, init_globals={{'Workbench': object, 'Gui': gui, 'FreeCAD': app}})\n"
+            "print('Ran 1 test in 0.1s\\n\\nOK', flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        self.program.chmod(0o755)
+        covered = gate.run_freecad_python_coverage(
+            self.root, self.build, {name}, self.root / "coverage/workbench.json")
+        self.assertGreater(covered[name][1].count, 0)
+        self.assertGreater(covered[name][3].count, 0)
+        self.assertGreater(covered[name][4].count, 0)
 
     def test_missing_suite_or_stale_build_copy_fails_closed(self):
         self.built.write_text("stale build copy\n")

@@ -104,6 +104,8 @@ class DiffCoverageBranchTests(unittest.TestCase):
             Path("/tmp/out.o"),
         )
         self.assertEqual(argv.count("--coverage"), 1)
+        self.assertEqual(argv.count("-fprofile-update=atomic"), 1)
+        self.assertEqual(argv.count("-DFC_DIFFCOV_GCOV_DUMP"), 1)
         self.assertEqual(gate.with_coverage_link("ld -o a a.o"), "ld -o a a.o --coverage")
         self.assertEqual(gate.instrumentation_targets({"notes.md", "src/App/Widget.hpp"}), {"src/App/Widget.cpp"})
         completed = gate._run("true")

@@ -46,6 +46,7 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
+#include <QScopedValueRollback>
 #include <QScreen>
 #include <QSettings>
 #include <QSignalMapper>
@@ -333,6 +334,7 @@ struct StatusBarItem
 // Pimpl class
 struct MainWindowP
 {
+    bool nonInteractiveSessionClose {false};
     DimensionWidget* sizeLabel;
     StatusBarLabel* actionLabel;
     InputHintWidget* hintLabel;
@@ -1540,7 +1542,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         }
 
         if (close) {
-            App::GetApplication().closeAllDocuments();
+            return App::GetApplication().closeAllDocuments();
         }
 
         return true;
@@ -2248,9 +2250,15 @@ MDIView* MainWindow::activeWindow() const
     return activeView;
 }
 
+bool MainWindow::closeForNonInteractiveSession()
+{
+    QScopedValueRollback<bool> sessionClose(d->nonInteractiveSessionClose, true);
+    return close();
+}
+
 void MainWindow::closeEvent(QCloseEvent* e)
 {
-    Application::Instance->tryClose(e);
+    Application::Instance->tryClose(e, !d->nonInteractiveSessionClose);
     if (e->isAccepted()) {
         // Send close event to all non-modal dialogs
         QList<QDialog*> dialogs = this->findChildren<QDialog*>();

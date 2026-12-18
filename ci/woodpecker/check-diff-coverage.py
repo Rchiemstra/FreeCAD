@@ -516,6 +516,7 @@ class GateResult:
     groups: tuple[tuple[str, Report], ...]
     tests: tuple[tuple[str, int], ...]
     ok: bool
+    files: tuple[tuple[str, tuple[tuple[str, Report], ...]], ...] = ()
 
 
 def evaluate_gate(
@@ -527,16 +528,27 @@ def evaluate_gate(
     """Score FreeCAD code and CI tooling apart; report test files unscored."""
     tests = {name: lines for name, lines in changed.items() if is_test_file(name)}
     groups = []
+    files = []
     for group in GROUPS:
         part = {
             name: lines for name, lines in changed.items()
             if name not in tests and group_of(name) == group
         }
-        groups.append((group, evaluate(part, coverage, sources, percent)))
+        report = evaluate(part, coverage, sources, percent)
+        groups.append((group, report))
+        if not report.ok:
+            per_file = [(name, evaluate({name: lines}, coverage, sources, percent))
+                        for name, lines in part.items()]
+            per_file = [(name, item) for name, item in per_file if item.missing]
+            per_file.sort(key=lambda item: (
+                -(item[1].branch_total - item[1].branch_covered),
+                -(item[1].line_total - item[1].line_covered), item[0]))
+            files.append((group, tuple(per_file)))
     return GateResult(
         tuple(groups),
         tuple((name, len(tests[name])) for name in sorted(tests)),
         all(report.ok for _, report in groups),
+        tuple(files),
     )
 
 
@@ -581,6 +593,11 @@ def format_gate(result: GateResult, percent: int = THRESHOLD_PERCENT) -> str:
     for group, report in result.groups:
         status = "PASS" if report.ok else "FAIL"
         lines.append(f"diff-line coverage [{group}]: {_summary(report, percent)} {status}")
+        per_file = dict(result.files).get(group, ())
+        if per_file:
+            lines.append(f"changed files with missing coverage [{group}]:")
+            lines.extend(_limited([f"  {name}: {_summary(item, percent)}"
+                                   for name, item in per_file]))
         lines.extend(_limited(report.missing))
     failed = [group for group, report in result.groups if not report.ok]
     lines.append("PASS" if result.ok else f"FAIL ({', '.join(failed)})")
@@ -785,12 +802,11 @@ def compile_with_coverage(command: str, output: Path) -> list[str]:
     compiler = Path(args[compiler_at]).name
     if compiler not in {"g++", "gcc", "c++", "clang++", "clang"}:
         raise ValueError(f"unsupported compiler in coverage compile: {compiler}")
-    extra = ["--coverage", "-fprofile-update=atomic"]
+    extra = ["--coverage", "-fprofile-update=atomic", "-DFC_DIFFCOV_GCOV_DUMP"]
     if compiler.startswith("clang"):
         extra = ["--coverage"]
     insert_at = compiler_at + 1
-    if args[insert_at : insert_at + len(extra)] != extra:
-        args[insert_at:insert_at] = extra
+    args[insert_at:insert_at] = [flag for flag in extra if flag not in args]
     rewritten: list[str] = []
     pending: str | None = None
     replaced_output = False
@@ -1015,6 +1031,11 @@ def _needs_freecad(repo_root: Path, name: str, seen: set[str] | None = None) -> 
         tree = ast.parse(path.read_bytes())
     except (OSError, SyntaxError, ValueError):
         return False
+    # Workbench entrypoints execute with FreeCAD, FreeCADGui and Workbench
+    # injected by the application, so they need not import those names.
+    parts = Path(name).parts
+    if len(parts) == 4 and parts[:2] == ("src", "Mod") and parts[3] in {"Init.py", "InitGui.py"}:
+        return True
     bases = (repo_root / _python_package_root(name), path.parent)
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -1365,6 +1386,16 @@ _REDIRECT_SOURCE = r"""
 #include <dlfcn.h>
 #include <unistd.h>
 
+#ifdef FC_DIFFCOV_GCOV_DUMP
+extern "C" void __gcov_dump();
+
+// Native Assembly GUI runners skip Qt teardown with _Exit.
+extern "C" void fcSaveNativeTestCoverage()
+{
+    __gcov_dump();
+}
+#endif
+
 extern "C" void* dlopen(const char* name, int flags) noexcept
 {
     using Open = void* (*)(const char*, int);
@@ -1388,14 +1419,16 @@ extern "C" void* dlopen(const char* name, int flags) noexcept
 
 def build_library_redirect(private: Path) -> Path:
     """Compile the shim that sends dlopen() of a relinked library to its instrumented copy."""
-    compiler = _which(("c++", "g++", "clang++"))
+    gcc = _which(("g++",))
+    compiler = gcc or _which(("c++", "clang++"))
     if compiler is None:
         raise RuntimeError("no C++ compiler found for the library redirect")
     source = private / "redirect.cpp"
     source.write_text(_REDIRECT_SOURCE, encoding="utf-8")
     shim = private / "redirect.so"
+    native_coverage = ["-DFC_DIFFCOV_GCOV_DUMP", "-lgcov"] if gcc else []
     _run([compiler, "-std=c++17", "-D_GNU_SOURCE", "-O1", "-fPIC", "-shared",
-          "-o", str(shim), str(source), "-ldl"], cwd=private)
+          "-o", str(shim), str(source), "-ldl", *native_coverage], cwd=private)
     return shim
 
 
@@ -1445,22 +1478,45 @@ def registered_suites(init: Path) -> list[str]:
     ]
 
 
-def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
-    """(suite, needs a GUI) for every instrumented module library without its own test program.
+def functional_suites(
+    tree: Path, linked_outputs: list[str], changed: set[str] | None = None,
+) -> list[tuple[str, bool]]:
+    """(suite, needs a GUI) for instrumented core and module libraries.
 
-    Nothing else would execute the changed code of such a library. The suites of
-    the other modules run in the unit, integration and e2e steps.
+    Run selected core document workflows and registered module suites alongside
+    the native tests.
     """
     suites: list[tuple[str, bool]] = []
+    if "lib/libFreeCADApp.so" in linked_outputs:
+        history_changed = bool(changed and changed & {
+            "src/App/Document.cpp", "src/App/Document.h",
+            "src/App/Transactions.cpp", "src/App/Transactions.h",
+        })
+        registered = registered_suites(tree / "Mod" / "Test" / "Init.py")
+        if "Document" in registered:
+            document_cases = (
+                "DocumentBasicCases",
+                "DocumentGroupCases",
+                "DocumentExpressionCases",
+            )
+            if history_changed:
+                document_cases += ("UndoRedoCases",)
+            suites.extend((f"Document.{case}", False) for case in document_cases)
+        if history_changed and (tree / "bin" / "FreeCAD").is_file():
+            if "GuiDocument" not in registered_suites(tree / "Mod" / "Test" / "InitGui.py"):
+                raise RuntimeError("transaction GUI coverage suite is not registered: GuiDocument")
+            replay_cases = (
+                "testNonStructuralCompatibilityUndoKeepsViewProvider",
+                "testStructuralCompatibilityRemovalUndoKeepsOneViewProvider",
+                "testFailedStructuralCompatibilityRemovalKeepsViewProvider",
+            )
+            suites.extend((f"GuiDocument.TestGuiDocument.{case}", True) for case in replay_cases)
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":
             continue
         module, stem = library.parts[1], library.stem
         gui = stem.endswith("Gui")
-        programs = {stem} if gui else {stem, stem.removesuffix("App"), module}
-        if any((tree / "tests" / f"{name}_tests_run").is_file() for name in programs):
-            continue
         init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
         suites += [(name, gui) for name in registered_suites(init)]
     return list(dict.fromkeys(suites))
@@ -1684,7 +1740,7 @@ def run_cpp_coverage(
     env = coverage_run_environment(build_dir, lib_dir, build_library_redirect(private))
     tree = run_tree(build_dir, lib_dir, private, linked_outputs)
     binaries = relevant_test_binaries(tree, edges, linked_outputs, set(object_map))
-    suites = functional_suites(tree, linked_outputs)
+    suites = functional_suites(tree, linked_outputs, changed)
     if not binaries and not suites:
         binaries = binaries_to_run(tree, lib_dir, linked_outputs)
     def run_binary(binary: Path) -> int:

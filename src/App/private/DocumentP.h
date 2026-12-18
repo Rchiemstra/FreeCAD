@@ -30,6 +30,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <list>
@@ -79,6 +80,8 @@ namespace Internal
 {
 class SpreadsheetDerivedCacheOperation;
 struct CollaborationServiceLifetimeGate;
+struct DocumentFileNameState;
+struct RecomputeBacklinkTarget;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 // Deterministic failure injection for deferred external recompute tests.
 inline std::atomic<int> failNextDeferredExternalEnqueue {0};
@@ -202,6 +205,10 @@ struct DocumentP
     std::vector<DocumentObject*> objectArray;
     std::unordered_set<App::DocumentObject*> touchedObjs;
     std::unordered_map<std::string, DocumentObject*> objectMap;
+    // Published with the attachment token, under recomputeBacklinkMutex.
+    std::map<std::string, std::weak_ptr<Internal::RecomputeBacklinkTarget>, std::less<>> xlinkTargets;
+    std::size_t xlinkObjectReaders {0};
+    bool clearingXLinkObjects {false};
     Base::UniqueNameManager objectNameManager;
     Base::UniqueNameManager objectLabelManager;
     std::unordered_map<long, DocumentObject*> objectIdMap;
@@ -280,6 +287,10 @@ struct DocumentP
     std::atomic<unsigned int> collaborationLifecycleMutationBlockDepth {0};
     std::atomic<unsigned int> collaborationStableNotificationDepth {0};
     std::atomic<unsigned int> collaborationRecomputeTeardownDepth {0};
+    // Shared so a stack guard can release its count even if a bug lets the
+    // owning Document die first (the guard then never dereferences Document).
+    std::shared_ptr<std::atomic<std::size_t>> propertyMutationFrameDepth =
+        std::make_shared<std::atomic<std::size_t>>(0);
     std::recursive_mutex collaborationCommitMutex;
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
     // against concurrent getMutationReadiness() -> mustExecute() readers (shared lock)
@@ -295,6 +306,7 @@ struct DocumentP
     mutable std::mutex transactionHistoryMutex;
     std::thread::id collaborationOwnerThread {std::this_thread::get_id()};
     std::array<char, 1024> collaborationCommitPoisonDiagnostic {};
+    std::shared_ptr<Internal::DocumentFileNameState> fileNameState;
     std::bitset<32> StatusBits;
     unsigned int UndoMemSize {0};
     unsigned int UndoMaxStackSize {20};

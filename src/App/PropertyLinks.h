@@ -1401,7 +1401,7 @@ protected:
     void unlink();
     void detach();
 
-    void restoreLink(App::DocumentObject*);
+    void restoreLink(App::DocumentObject*, const App::Document& doc);
 
     void copyTo(PropertyXLink& other,
                 App::DocumentObject* linked = nullptr,
@@ -1424,6 +1424,12 @@ protected:
     std::vector<int> _mapped;
     PropertyLinkBase* parentProp;
     mutable std::string tmpShadow;
+
+private:
+    struct ResolvedTarget;
+    void setResolvedValue(ResolvedTarget target,
+                          std::vector<std::string>&& subs,
+                          std::vector<ShadowSub>&& shadows);
 };
 
 
@@ -1611,7 +1617,16 @@ protected:
                          const std::vector<PropertyLinkBase::ShadowSub>& shadows) const;
 
 protected:
+    /// Detach child links before a deferred destruction, when the owning
+    /// container may already be gone.
+    void detachChildLinks();
+
     std::list<PropertyXLinkSub> _Links;
+
+private:
+    friend class DocumentObject;
+    void collectAttachedLinks(std::vector<DocumentObject*>& objects, bool all,
+                             std::vector<const PropertyLinkBase*>* sources) const;
 };
 
 
@@ -1676,6 +1691,10 @@ protected:
     void _onBreakLink(App::DocumentObject* obj);
 
 protected:
+    /// Detach child links before a deferred destruction, when the owning
+    /// container may already be gone.
+    void detachChildLinks();
+
     std::map<App::DocumentObject*, bool> _Deps;
     std::map<std::pair<std::string, App::DocumentObject*>, bool> _PropDeps;
     std::map<std::string, std::unique_ptr<PropertyXLink>> _XLinks;

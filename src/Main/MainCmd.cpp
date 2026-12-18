@@ -147,6 +147,8 @@ int main(int argc, char** argv)
     // Run phase ===========================================================
     try {
         Application::runApplication();
+        Console().log("FreeCAD terminating...\n");
+        Application::closeDocumentsForShutdown();
     }
     catch (const Base::SystemExitException& e) {
         exit(e.getExitCode());
@@ -161,16 +163,6 @@ int main(int argc, char** argv)
     }
 
     // Destruction phase ===========================================================
-    Console().log("FreeCAD terminating...\n");
-
-    try {
-        // close open documents
-        App::GetApplication().closeAllDocuments();
-    }
-    catch (...) {
-    }
-
-    // cleans up
     Application::destruct();
 
     Console().log("FreeCAD completely terminated\n");

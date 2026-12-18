@@ -175,15 +175,24 @@ void GUIApplication::commitData(QSessionManager& manager)
         }
     }
     else {
-        // no user interaction allowed, thus close all documents and
-        // the main window
-        App::GetApplication().closeAllDocuments();
-        Gui::getMainWindow()->close();
+        // Let the window check passive views before closing documents, but do
+        // not show document save dialogs when the session disallows interaction.
+        if (!Gui::getMainWindow()->closeForNonInteractiveSession()) {
+            manager.cancel();
+        }
     }
 }
 
 bool GUIApplication::event(QEvent* ev)
 {
+    // Qt can quit a hidden-window run without sending a window close event.
+    // Ask App before aboutToQuit stops recovery and the event loop exits.
+    if (ev->type() == QEvent::Quit && Application::Instance
+        && Application::hiddenMainWindow() && !App::GetApplication().closeAllDocuments()) {
+        ev->ignore();
+        return true;
+    }
+
     if (ev->type() == QEvent::FileOpen) {
         // (macOS workaround when opening FreeCAD by opening a .FCStd file in 1.0)
         // With the current implementation of the splash screen boot procedure, Qt will

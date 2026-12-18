@@ -47,6 +47,7 @@
 
 #include <Base/Observer.h>
 #include <Base/Parameter.h>
+#include "CollaborationRegistry.h"
 #include "MainThreadSignal.h"
 #include "TransactionDefs.h"
 
@@ -66,6 +67,7 @@ namespace App
 class Document;
 class DocumentObject;
 class DocumentCollaborationService;
+class DocInfo;
 class PreparedEditExecutor;
 class GeometryJobManager;
 class CollaborationRegistry;
@@ -305,8 +307,8 @@ public:
     /// Set the active document.
     void setActiveDocument(const char* Name);
 
-    /// Close all documents (without saving)
-    void closeAllDocuments();
+    /// Close all documents without saving. Refusal leaves the documents open.
+    bool closeAllDocuments();
 
     /**
      * @brief Add a pending document to open together with the current opening
@@ -770,6 +772,9 @@ public:
     /// Run the application in a specific mode.
     static void runApplication();
 
+    /// Close all documents before terminal application teardown. Throws if close fails.
+    static void closeDocumentsForShutdown();
+
     friend Application &GetApplication();
 
     /// Get the application configuration map.
@@ -989,6 +994,15 @@ private:
     App::Document* openDocumentPrivate(const char * FileName, const char *propFileName,
             const char *label, bool isMainDoc, DocumentInitFlags initFlags, std::vector<std::string> &&objNames);
 
+    struct DocumentCloseAdmission;
+
+    // Caller has committed close and drained collaboration access.
+    void finalizePreparedDocumentClose(
+        std::map<std::string, Document*>::iterator pos,
+        const std::string& documentFileMapPath,
+        const CollaborationRegistry::PreparedDocumentClose& preparedClose,
+        const DocumentCollaborationService* collaborationService);
+
     void setActiveDocumentNoSignal(App::Document* pDoc);
     void beginCollaborationTransactionSignalSuppression();
     void endCollaborationTransactionSignalSuppression();
@@ -1089,6 +1103,7 @@ private:
 
     friend class AutoTransaction;
     friend class Document;
+    friend class DocInfo;
     friend class DocumentCollaborationService;
     friend class Internal::DocumentCollaborationServiceTestAccess;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API

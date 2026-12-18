@@ -9,6 +9,8 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <span>
+#include <vector>
 #include <unordered_map>
 
 namespace App
@@ -102,6 +104,12 @@ private:
         bool tombstoneQueued {false};
     };
 
+    struct DocumentCloseTarget
+    {
+        const Document* document;
+        DocumentIdentity expectedIdentity;
+    };
+
     using IdentityByDocument = std::unordered_map<const Document*, DocumentIdentity>;
     using IdentityByInstance = std::unordered_map<DocumentInstanceId, DocumentIdentity>;
 
@@ -112,8 +120,17 @@ private:
     [[nodiscard]] std::optional<DocumentIdentity> advanceEpoch(
         const Document& document,
         DocumentLifecycleEpoch reservedEpoch);
+    // Callers must keep every target alive and exclude lifecycle changes until
+    // completion. The registry mutex serializes identity validation and the
+    // all-or-none publication of Closing within this call.
+    [[nodiscard]] std::optional<std::vector<PreparedDocumentClose>>
+    prepareDocumentCloses(std::span<const DocumentCloseTarget> targets);
     [[nodiscard]] std::optional<PreparedDocumentClose>
     prepareDocumentClose(const Document& document);
+    [[nodiscard]] bool prepareDocumentClosesLocked(
+        std::span<const DocumentCloseTarget> targets,
+        std::span<PreparedDocumentClose> prepared,
+        bool validateExpectedIdentity);
     [[nodiscard]] std::optional<DocumentIdentity> completePreparedDocumentClose(
         const Document& document,
         const PreparedDocumentClose& prepared);

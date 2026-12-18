@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include "TestCoverage.h"
+
 #include <cstdlib>
 #include <stdexcept>
 #include <QApplication>
@@ -127,6 +129,7 @@ int main(int argc, char** argv)
     }
     ::testing::InitGoogleTest(&argc, argv);
     const int result = RUN_ALL_TESTS();
+    AssemblyGui::Test::saveCoverage();
     // Avoid FreeCAD/Qt static teardown after the lifecycle assertions finish.
     _Exit(result);
 }

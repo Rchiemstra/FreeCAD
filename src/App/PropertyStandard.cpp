@@ -1686,6 +1686,9 @@ void PropertyString::setValue(const char* newValue)
         return;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(
+        getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
     std::vector<std::pair<Property*, std::unique_ptr<Property>>> propChanges;
     std::string newValueStr = newValue;
     auto obj = freecad_cast<DocumentObject*>(getContainer());
@@ -1720,7 +1723,14 @@ void PropertyString::setValue(const char* newValue)
         Internal::PreparedLabelReferenceUpdates::activate(*obj->getDocument());
     }
     aboutToSetValue();
-    _cValue = newValueStr;
+    if (auto* document = freecad_cast<Document*>(getContainer());
+        document && (this == &document->Label || this == &document->FileName
+                     || this == &document->TransientDir)) {
+        document->storeDocumentStringProperty(*this, _cValue, newValueStr);
+    }
+    else {
+        _cValue = newValueStr;
+    }
     hasSetValue();
 
     for (auto& change : propChanges) {
