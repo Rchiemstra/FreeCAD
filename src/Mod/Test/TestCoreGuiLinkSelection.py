@@ -117,12 +117,17 @@ class TestCoreGuiLinkSelection(unittest.TestCase):
             Gui.updateGui()
 
             trees = Gui.getMainWindow().findChildren(QtWidgets.QTreeWidget)
-            for tree in trees:
-                tree.expandAll()
+            show_indicator = QtWidgets.QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator
 
-            def linked_children():
+            def linked_children(expand=False):
                 def find(item):
                     if item.text(0) == link.Label:
+                        if (
+                            expand
+                            and not item.isExpanded()
+                            and item.childIndicatorPolicy() == show_indicator
+                        ):
+                            item.setExpanded(True)
                         return [item.child(i).text(0) for i in range(item.childCount())]
                     for i in range(item.childCount()):
                         result = find(item.child(i))
@@ -137,16 +142,17 @@ class TestCoreGuiLinkSelection(unittest.TestCase):
                             return result
                 return None
 
-            def wait_for(expected):
+            def wait_for(expected, *, expand=False):
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     QtWidgets.QApplication.processEvents()
-                    if linked_children() == expected:
+                    if linked_children(expand) == expected:
                         return
                     QtCore.QThread.msleep(20)
                 self.fail(f"Linked tree children: expected {expected}, got {linked_children()}")
 
-            wait_for([first.Label])
+            # The status timer can add the link item after the first GUI update.
+            wait_for([first.Label], expand=True)
             source.Children = [second]
             wait_for([second.Label])
         finally:

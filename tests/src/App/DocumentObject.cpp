@@ -181,6 +181,8 @@ TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
     };
     const auto shared = lookup("Shared Label");
     const auto missing = lookup("Missing Label");
+    EXPECT_EQ(shared.getDocumentObject(), first);
+    EXPECT_EQ(missing.getDocumentObject(), nullptr);
     {
         ObjectIdentifier::ReadScope scope;
         EXPECT_EQ(shared.getDocumentObject(), first);
@@ -197,6 +199,7 @@ TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
     }
     second->Label.setValue("Shared Label");
     ASSERT_STREQ(first->Label.getValue(), second->Label.getValue());
+    EXPECT_EQ(shared.getDocumentObject(), nullptr);
     {
         ObjectIdentifier::ReadScope scope;
         EXPECT_EQ(shared.getDocumentObject(), nullptr);
@@ -439,6 +442,7 @@ TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)
     ASSERT_NE(child, nullptr);
     ASSERT_NE(first, nullptr);
     ASSERT_NE(second, nullptr);
+    EXPECT_EQ(child->getFirstParent(), nullptr);
     EXPECT_FALSE(child->getFirstParentName());
     expectPythonParent(*child, nullptr);
     auto* link = freecad_cast<App::PropertyLink*>(
@@ -455,10 +459,12 @@ TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)
     EXPECT_FALSE(first->getIncarnation().owner_before(keys[1].second));
     EXPECT_EQ(child->getFirstParentKeys(first).first.size(), 1);
     EXPECT_TRUE(child->getFirstParentKeys(child).first.empty());
+    EXPECT_EQ(child->getFirstParent(), first);
     ASSERT_TRUE(child->getFirstParentName());
     EXPECT_EQ(*child->getFirstParentName(), "FirstGroup");
     expectPythonParent(*child, first);
     link->setValue(nullptr);
+    EXPECT_EQ(child->getFirstParent(), second);
     ASSERT_TRUE(child->getFirstParentName());
     EXPECT_EQ(*child->getFirstParentName(), "SecondGroup");
     expectPythonParent(*child, second);
@@ -467,6 +473,7 @@ TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)
     ASSERT_EQ(secondKeys.size(), 2);
     EXPECT_EQ(secondKeys.back().first, second);
     second->removeObject(child);
+    EXPECT_EQ(child->getFirstParent(), nullptr);
     EXPECT_FALSE(child->getFirstParentName());
     expectPythonParent(*child, nullptr);
 }

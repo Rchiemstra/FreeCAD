@@ -441,6 +441,14 @@ TEST_F(LinkTest, documentLinkSearchWithoutTargetFindsAllLinks)
     ASSERT_NE(secondLink, nullptr);
     firstLink->LinkedObject.setValue(first);
     secondLink->LinkedObject.setValue(second);
+
+    std::set<App::DocumentObject*> nativeResults;
+    _doc->getLinksTo(nativeResults, nullptr, 0);
+    EXPECT_EQ(nativeResults, (std::set<App::DocumentObject*> {firstLink, secondLink}));
+    nativeResults.clear();
+    _doc->getLinksTo(nativeResults, nullptr, 0, 1, {secondLink});
+    EXPECT_EQ(nativeResults, (std::set<App::DocumentObject*> {secondLink}));
+
     Base::PyGILStateLocker lock;
     const Py::Object document(_doc->getPyObject(), true);
     const Py::Object firstWrapper(firstLink->getPyObject(), true);

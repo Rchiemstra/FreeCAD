@@ -358,6 +358,27 @@ class EvaluateTests(unittest.TestCase):
         self.assertTrue(report.ok, report.missing)
         self.assertEqual(report.line_total, 0)
 
+    def test_final_class_declarations_need_no_measurement(self):
+        source = (
+            'class [[deprecated("Use Result")]] Widget final\n'
+            "{\n"
+            "    Widget() = default;\n"
+            "    Widget(const Widget&) = delete;\n"
+            "    int value;\n"
+            "    void run();\n"
+            "    virtual struct Result result() const final\n"
+            "    {\n"
+            "        return makeResult();\n"
+            "    }\n"
+            "};"
+        )
+        passing = self.evaluate_cpp(source, {7: 1, 9: 1})
+        self.assertTrue(passing.ok, passing.missing)
+        self.assertEqual((passing.line_covered, passing.line_total, passing.unmeasured), (2, 2, 0))
+        failing = self.evaluate_cpp(source, {7: 1, 9: 0})
+        self.assertFalse(failing.ok)
+        self.assertEqual(failing.missing, ("src/App/Widget.cpp:9 line uncovered",))
+
     def test_cpp_variable_is_skipped_only_in_a_measured_block(self):
         source = "void run()\n{\n    int value;\n    read(value);\n}"
         self.assertTrue(self.evaluate_cpp(source, {1: 1, 4: 1}).ok)
