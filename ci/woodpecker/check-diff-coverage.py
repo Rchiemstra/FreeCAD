@@ -1451,10 +1451,9 @@ def registered_suites(init: Path) -> list[str]:
 
 
 def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
-    """(suite, needs a GUI) for every instrumented module library without its own test program.
+    """(suite, needs a GUI) for registered suites of instrumented module libraries.
 
-    Nothing else would execute the changed code of such a library. The suites of
-    the other modules run in the unit, integration and e2e steps.
+    Run these alongside any native tests to cover the module's public workflows.
     """
     suites: list[tuple[str, bool]] = []
     for output in sorted(linked_outputs):
@@ -1463,9 +1462,6 @@ def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, 
             continue
         module, stem = library.parts[1], library.stem
         gui = stem.endswith("Gui")
-        programs = {stem} if gui else {stem, stem.removesuffix("App"), module}
-        if any((tree / "tests" / f"{name}_tests_run").is_file() for name in programs):
-            continue
         init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
         suites += [(name, gui) for name in registered_suites(init)]
     return list(dict.fromkeys(suites))
