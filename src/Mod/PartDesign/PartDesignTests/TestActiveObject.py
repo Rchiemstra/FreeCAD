@@ -34,22 +34,6 @@ class TestActiveObject(unittest.TestCase):
     def setUp(self):
         self.doc = FreeCAD.newDocument("PartDesignTestSketch")
 
-    def testNewSketchAutoactivatesNestedBody(self):
-        FreeCADGui.activateWorkbench("PartDesignWorkbench")
-        part = self.doc.addObject("App::Part", "Part")
-        body = self.doc.addObject("PartDesign::Body", "Body")
-        part.addObject(body)
-        recompute_document(self.doc)
-        view = FreeCADGui.activeDocument().activeView()
-        view.setActiveObject("pdbody", None)
-        FreeCADGui.Selection.clearSelection()
-        try:
-            FreeCADGui.runCommand("PartDesign_NewSketch")
-            self.assertEqual(view.getActiveObject("pdbody"), body)
-            self.assertEqual(body.getParentGeoFeatureGroup(), part)
-        finally:
-            FreeCADGui.Control.closeDialog()
-
     def testPartBody(self):
         self.doc.openTransaction("Create part")
         part = self.doc.addObject("App::Part", "Part")

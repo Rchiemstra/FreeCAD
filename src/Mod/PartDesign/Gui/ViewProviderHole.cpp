@@ -146,6 +146,9 @@ void ViewProviderHole::updateData(const App::Property* prop)
     }
 
     if (prop == &pcHole->Threaded || prop == &pcHole->CosmeticThread || prop == &pcHole->ModelThread) {
+        if (pcHole->getParents().empty()) {
+            return;
+        }
         updateOverlay();
         return;
     }
@@ -718,11 +721,11 @@ bool ViewProviderHole::isHoleThreadVisible() const
 void ViewProviderHole::updateOverlay()
 {
     auto* hole = getObject<PartDesign::Hole>();
+    bool isThreadVisible = isHoleThreadVisible();
     auto* bodyVp = getBodyViewProvider();
     if (!bodyVp) {
         return;
     }
-    bool isThreadVisible = isHoleThreadVisible();
     // Cleanup
     auto it = m_threadOverlays.find(hole);
     if (it != m_threadOverlays.end()) {

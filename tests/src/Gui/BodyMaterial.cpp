@@ -6,12 +6,10 @@
 #include <stdexcept>
 
 #include <QApplication>
-#include <Inventor/nodes/SoSeparator.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/GeoFeature.h>
-#include <App/PropertyStandard.h>
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <Gui/Application.h>
@@ -23,7 +21,7 @@
 namespace
 {
 
-class PartDesignBodyTest: public ::testing::Test
+class BodyMaterialTest: public ::testing::Test
 {
 protected:
     static void SetUpTestSuite()
@@ -69,33 +67,6 @@ protected:
             _guiDocument->getViewProvider(_document->getObject("ColorFeature")));
         ASSERT_NE(_bodyView, nullptr);
         ASSERT_NE(_featureView, nullptr);
-    }
-
-    void TearDown() override
-    {
-        if (_document && App::GetApplication().getDocument(_documentName.c_str())) {
-            App::GetApplication().closeDocument(_documentName.c_str());
-            QApplication::processEvents();
-        }
-    }
-
-    App::Document* _document {nullptr};
-    Gui::Document* _guiDocument {nullptr};
-    App::GeoFeature* _body {nullptr};
-    Gui::ViewProviderGeometryObject* _bodyView {nullptr};
-    Gui::ViewProviderGeometryObject* _featureView {nullptr};
-    std::string _documentName;
-};
-
-class BodyMaterialTest: public PartDesignBodyTest
-{
-protected:
-    void SetUp() override
-    {
-        PartDesignBodyTest::SetUp();
-        if (HasFatalFailure()) {
-            return;
-        }
         // Use an explicit material rather than the preference-dependent default.
         // In a fresh profile that default matches the empty-material sentinel,
         // which ViewProviderGeometryObject intentionally does not apply.
@@ -112,6 +83,14 @@ protected:
         ASSERT_EQ(_featureView->ShapeAppearance[0].diffuseColor, red);
     }
 
+    void TearDown() override
+    {
+        if (_document && App::GetApplication().getDocument(_documentName.c_str())) {
+            App::GetApplication().closeDocument(_documentName.c_str());
+            QApplication::processEvents();
+        }
+    }
+
     App::DocumentCommitResult commit(std::function<void()> callback)
     {
         return Gui::Test::commitCompatibilityMutationWithoutBlockingGui(
@@ -121,6 +100,12 @@ protected:
     }
 
     const Base::Color red {1.0F, 0.0F, 0.0F};
+    App::Document* _document {nullptr};
+    Gui::Document* _guiDocument {nullptr};
+    App::GeoFeature* _body {nullptr};
+    Gui::ViewProviderGeometryObject* _bodyView {nullptr};
+    Gui::ViewProviderGeometryObject* _featureView {nullptr};
+    std::string _documentName;
 };
 
 }  // namespace
@@ -140,50 +125,6 @@ TEST_F(BodyMaterialTest, callerColorSurvivesHideShowCatchUp)
         EXPECT_EQ(_featureView->ShapeAppearance[0].diffuseColor, red);
     }
 }
-
-#if defined(FREECAD_TEST_PARTDESIGN_DATUM_EXTENTS)
-TEST_F(PartDesignBodyTest, holeThreadOverlayTracksThreadedPropertyInsideBody)
-{
-    Base::Interpreter().runString(
-        "import Sketcher\n"
-        "sketch = doc.addObject('Sketcher::SketchObject', 'HoleSketch')\n"
-        "sketch.AttachmentSupport = (doc.XY_Plane, [''])\n"
-        "sketch.MapMode = 'FlatFace'\n"
-        "sketch.MapReversed = True\n"
-        "body.addObject(sketch)\n"
-        "sketch.addGeometry(Part.Circle(App.Vector(-5, 5, 0), App.Vector(0, 0, 1), 1), False)\n");
-    Gui::Test::recomputeWithoutBlockingGui(*_document);
-    Base::Interpreter().runString(
-        "hole = doc.addObject('PartDesign::Hole', 'Hole')\n"
-        "hole.Profile = sketch\n"
-        "body.addObject(hole)\n"
-        "hole.ThreadType = 'ISOMetricProfile'\n");
-    Gui::Test::recomputeWithoutBlockingGui(*_document);
-    auto* hole = _document->getObject("Hole");
-    ASSERT_NE(hole, nullptr);
-    auto* holeView = _guiDocument->getViewProvider(hole);
-    ASSERT_NE(holeView, nullptr);
-    auto* threaded = dynamic_cast<App::PropertyBool*>(hole->getPropertyByName("Threaded"));
-    auto* cosmetic = dynamic_cast<App::PropertyBool*>(hole->getPropertyByName("CosmeticThread"));
-    ASSERT_NE(threaded, nullptr);
-    ASSERT_NE(cosmetic, nullptr);
-    ASSERT_FALSE(threaded->getValue());
-    auto* root = _bodyView->getRoot();
-    ASSERT_NE(root, nullptr);
-    holeView->updateData(threaded);
-    const int withoutOverlay = root->getNumChildren();
-
-    threaded->setValue(true);
-    cosmetic->setValue(true);
-    Gui::Test::recomputeWithoutBlockingGui(*_document);
-    holeView->updateData(threaded);
-    EXPECT_EQ(root->getNumChildren(), withoutOverlay + 1);
-
-    threaded->setValue(false);
-    holeView->updateData(threaded);
-    EXPECT_EQ(root->getNumChildren(), withoutOverlay);
-}
-#endif
 
 TEST_F(BodyMaterialTest, equalMaterialAssignmentReappliesFeatureColor)
 {

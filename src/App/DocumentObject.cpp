@@ -43,7 +43,6 @@
 #include "Application.h"
 #include "ElementNamingUtils.h"
 #include "Document.h"
-#include "DocumentExecutionLane.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "private/RecomputeBacklinkTarget.h"
@@ -1883,48 +1882,6 @@ void DocumentObject::visitAttachedObject(
     Document::ModelReadScope modelRead(
         *attached.getDocument(), "Object document is busy. Retry when its edit finishes.");
     visitor(attached);
-}
-
-bool DocumentObject::postAttachedPairToOwner(
-    const DocumentObject* object, const DocumentObject* other,
-    const std::function<void(DocumentObject&, const DocumentObject&)>& callback)
-{
-    const auto ownerAttachment = Internal::recomputeObjectAttachment(object);
-    if (!ownerAttachment) {
-        return false;
-    }
-    auto ownerRead = Document::readObjectAttachment(*ownerAttachment, object);
-    if (!ownerRead) {
-        return true;
-    }
-    auto* lane = ownerRead->object()->getDocument()->executionLane();
-    if (!lane || lane->isOwnerThread()) {
-        return false;
-    }
-    const auto otherAttachment = Internal::recomputeObjectAttachment(other);
-    if (!otherAttachment) {
-        return true;
-    }
-    (void)lane->postToOwnerWhenIdle([ownerAttachment = *ownerAttachment,
-                                    otherAttachment = *otherAttachment, callback] {
-        try {
-            auto ownerRead = Document::readObjectAttachment(ownerAttachment);
-            auto otherRead = Document::readObjectAttachment(otherAttachment);
-            if (ownerRead && otherRead) {
-                callback(*ownerRead->object(), *otherRead->object());
-            }
-        }
-        catch (const Base::Exception& e) {
-            e.reportException();
-        }
-        catch (const std::exception& e) {
-            Base::Console().error("Deferred object update failed: {}\n", e.what());
-        }
-        catch (...) {
-            Base::Console().error("Deferred object update failed with an unknown exception\n");
-        }
-    });
-    return true;
 }
 
 void DocumentObject::visitAttachedParents(
