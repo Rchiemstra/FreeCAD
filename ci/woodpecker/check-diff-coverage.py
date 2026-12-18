@@ -1483,7 +1483,8 @@ def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, 
     """(suite, needs a GUI) for instrumented modules that need functional coverage.
 
     Exercise the core document Python API and public GUI commands alongside the
-    native fixtures for their instrumented libraries.
+    native fixtures for their instrumented libraries. Spreadsheet also needs its
+    registered public cell, alias and expression workflows alongside gtests.
     """
     suites: list[tuple[str, bool]] = []
     if "lib/libFreeCADApp.so" in linked_outputs:
@@ -1509,7 +1510,7 @@ def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, 
         gui = stem.endswith("Gui")
         programs = {stem} if gui else {stem, stem.removesuffix("App"), module}
         init = tree / "Mod" / module / ("InitGui.py" if gui else "Init.py")
-        if stem != "AssemblyGui" and any(
+        if stem not in {"AssemblyGui", "Spreadsheet"} and any(
             (tree / "tests" / f"{name}_tests_run").is_file() for name in programs
         ):
             if (output == "Mod/PartDesign/_PartDesign.so"

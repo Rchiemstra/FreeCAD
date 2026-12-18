@@ -977,6 +977,20 @@ class ToolSmokeTests(unittest.TestCase):
                  ("TestPartPreview", True)],
             )
 
+    def test_spreadsheet_coverage_keeps_registered_functional_suite(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Spreadsheet" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("App.__unit_test__ += ['TestSpreadsheet']\n")
+            output = "Mod/Spreadsheet/Spreadsheet.so"
+            suite = [("TestSpreadsheet", False)]
+            self.assertEqual(gate.functional_suites(tree, [output]), suite)
+            (tree / "tests").mkdir()
+            (tree / "tests" / "Spreadsheet_tests_run").touch()
+            self.assertEqual(gate.functional_suites(tree, [output]), suite)
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
     def test_native_partdesign_coverage_also_runs_python_binder_cases(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
