@@ -1024,6 +1024,14 @@ public:
     static void visitAttachedObject(
         const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor);
 
+    /** Post work for two exact attached incarnations once the first object's owner lane is idle.
+     * Returns false if no lane dispatch is needed, allowing the caller's inline path.
+     * Unavailable attachments are skipped; the callback holds both lifetime admissions.
+     */
+    static bool postAttachedPairToOwner(
+        const DocumentObject* object, const DocumentObject* other,
+        const std::function<void(DocumentObject&, const DocumentObject&)>& callback);
+
     /** Admit the attached root before reading it; skip the visitor if unavailable.
      * The root and returned parents remain admitted throughout the callback.
      * Copy values needed afterward and defer mutations until the callback returns.

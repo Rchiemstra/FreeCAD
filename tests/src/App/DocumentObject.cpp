@@ -8,6 +8,7 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/Expression.h>
@@ -21,6 +22,8 @@
 #include <Base/Interpreter.h>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <chrono>
+#include <future>
 
 using namespace App;
 
@@ -802,6 +805,46 @@ TEST_F(DocumentObjectTest, attachedParentVisitorKeepsRootAndParentsAdmitted)
     });
     EXPECT_EQ(detachedCalls, 1);
 }
+
+TEST_F(DocumentObjectTest, postedAttachedPairRunsOnOwnerWithBothObjectsAdmitted)
+{
+    auto* owner = _doc->addObject<DocumentObject>("Owner");
+    auto* source = _doc->addObject<DocumentObject>("Source");
+    auto* lane = _doc->executionLane();
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(lane, nullptr);
+    auto completed = std::make_shared<std::promise<void>>();
+    auto finished = completed->get_future();
+    ASSERT_TRUE(DocumentObject::postAttachedPairToOwner(owner, source,
+        [owner, source, lane, document = _doc, completed](DocumentObject& admittedOwner,
+                                                          const DocumentObject& admittedSource) {
+            EXPECT_TRUE(lane->isOwnerThread());
+            EXPECT_EQ(&admittedOwner, owner);
+            EXPECT_EQ(&admittedSource, source);
+            EXPECT_TRUE(document->collaborationService().closeAdmissionActive());
+            const auto first = Internal::recomputeObjectAttachment(&admittedOwner);
+            const auto second = Internal::recomputeObjectAttachment(&admittedSource);
+            EXPECT_TRUE(first);
+            EXPECT_TRUE(second);
+            {
+                std::lock_guard lock(Internal::recomputeBacklinkMutex());
+                if (first && second) {
+                    const auto firstToken = first->target.lock();
+                    const auto secondToken = second->target.lock();
+                    EXPECT_TRUE(firstToken && firstToken->xlinkReaders);
+                    EXPECT_TRUE(secondToken && secondToken->xlinkReaders);
+                }
+            }
+            completed->set_value();
+        }));
+    ASSERT_EQ(finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    lane->dispatchToOwner([&] {
+        EXPECT_FALSE(DocumentObject::postAttachedPairToOwner(owner, source,
+            [](DocumentObject&, const DocumentObject&) { ADD_FAILURE() << "Unexpected post"; }));
+    });
+}
+
 
 TEST_F(DocumentObjectTest, getSubObjectList)
 {
