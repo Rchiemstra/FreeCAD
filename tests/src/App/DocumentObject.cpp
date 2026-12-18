@@ -181,6 +181,8 @@ TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
     };
     const auto shared = lookup("Shared Label");
     const auto missing = lookup("Missing Label");
+    EXPECT_EQ(shared.getDocumentObject(), first);
+    EXPECT_EQ(missing.getDocumentObject(), nullptr);
     {
         ObjectIdentifier::ReadScope scope;
         EXPECT_EQ(shared.getDocumentObject(), first);
@@ -197,6 +199,7 @@ TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
     }
     second->Label.setValue("Shared Label");
     ASSERT_STREQ(first->Label.getValue(), second->Label.getValue());
+    EXPECT_EQ(shared.getDocumentObject(), nullptr);
     {
         ObjectIdentifier::ReadScope scope;
         EXPECT_EQ(shared.getDocumentObject(), nullptr);
