@@ -85,9 +85,27 @@ public:
         App::PropertyExpressionEngine::onMoveDynamicProperty(property, destination);
     }
 
+    void onRelabeledDocument(const App::Document& document) override
+    {
+        ++relabelCount;
+        App::PropertyExpressionEngine::relabelRetainedDocumentExpressions(
+            document.getOldLabel(), document.Label.getStrValue());
+    }
+
+    bool relabelRetainedDocumentExpressions(const std::string& oldLabel,
+                                            const std::string& newLabel) override
+    {
+        if (legacyRelabel) {
+            return false;
+        }
+        return App::PropertyExpressionEngine::relabelRetainedDocumentExpressions(oldLabel, newLabel);
+    }
+
     mutable unsigned copyCount = 0;
     unsigned renameCount = 0;
     unsigned moveCount = 0;
+    unsigned relabelCount = 0;
+    bool legacyRelabel = false;
 };
 }
 
@@ -314,6 +332,48 @@ TEST_F(CrossDocumentExpressionRecomputeTest, derivedEngineReceivesVirtualPropert
     const auto identifiers = engine->getExpressions().at(path)->getIdentifiers();
     ASSERT_EQ(identifiers.size(), 1U);
     EXPECT_EQ(identifiers.begin()->first.getProperty(), moved);
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, retainedEngineReceivesLegacyDocumentRelabel)
+{
+    using App::ExpressionHistoryTest::CopyObservingExpressionEngine;
+    _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), nullptr);
+    _source->Label.setValue("Legacy Source Before");
+    if (CopyObservingExpressionEngine::getClassTypeId().isBad()) {
+        CopyObservingExpressionEngine::init();
+    }
+    auto* engine = dynamic_cast<CopyObservingExpressionEngine*>(
+        _drivenObject->addDynamicProperty(
+            CopyObservingExpressionEngine::getClassTypeId().getName(), "ObservedExpressions"));
+    ASSERT_NE(engine, nullptr);
+    engine->legacyRelabel = true;
+    const App::ObjectIdentifier path(_drivenObject->Float);
+    engine->setValue(path, std::shared_ptr<App::Expression>(App::Expression::parse(
+        _drivenObject, "<<Legacy Source Before>>#Dims.Float")));
+    const auto relabels = engine->relabelCount;
+    _source->Label.setValue("Legacy Source Attached");
+    ASSERT_EQ(engine->relabelCount, relabels + 1);
+    ASSERT_NE(engine->getExpressions().at(path)->toString().find("Legacy Source Attached"),
+              std::string::npos);
+
+    ASSERT_NE(_driven->openTransaction("Remove expression owner"), 0);
+    _driven->removeObject("Pad");
+    _driven->commitTransaction();
+    ASSERT_EQ(_driven->getObject("Pad"), nullptr);
+    _source->Label.setValue("Legacy Source Retained");
+    ASSERT_TRUE(_driven->undo());
+    const auto* restored = _driven->getObject("Pad");
+    ASSERT_EQ(restored, _drivenObject);
+    const auto* restoredEngine = dynamic_cast<const CopyObservingExpressionEngine*>(
+        restored->getPropertyByName("ObservedExpressions"));
+    ASSERT_NE(restoredEngine, nullptr);
+    EXPECT_EQ(restoredEngine->relabelCount, relabels + 2);
+    const auto* expression = restoredEngine->getExpressions().at(path);
+    ASSERT_NE(expression, nullptr);
+    EXPECT_NE(expression->toString().find("Legacy Source Retained"), std::string::npos);
+    const auto identifiers = expression->getIdentifiers();
+    ASSERT_EQ(identifiers.size(), 1U);
+    EXPECT_EQ(identifiers.begin()->first.getDocument(), _source);
 }
 
 // Dynamic expression containers are independently owned properties. Their
