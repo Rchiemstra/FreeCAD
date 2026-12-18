@@ -997,12 +997,15 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
 
     DocumentObject* objectByLabel = nullptr;
     const auto* label = static_cast<const char*>(name);
+    const auto duplicateLabel = [&]() -> DocumentObject* {
+        FC_WARN("duplicate object label " << doc->getName() << '#' << label);
+        return nullptr;
+    };
     const auto* scope = ReadScope::current;
     if (scope) {
         const auto [object, ambiguous] = scope->state->readDocumentObjectByLabel(doc, label);
         if (ambiguous) {
-            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
-            return nullptr;
+            return duplicateLabel();
         }
         if (object) {
             flags.set(ResolveByLabel);
@@ -1014,8 +1017,7 @@ App::DocumentObject* ObjectIdentifier::getDocumentObject(const App::Document* do
             continue;
         }
         if (objectByLabel) {
-            FC_WARN("duplicate object label " << doc->getName() << '#' << label);
-            return nullptr;
+            return duplicateLabel();
         }
         objectByLabel = docObject;
     }
@@ -1459,7 +1461,10 @@ Property* ObjectIdentifier::resolveProperty(const App::DocumentObject* obj,
                                             int& ptype) const
 {
     auto* scope = ReadScope::current;
-    if (!obj || (scope && !scope->state->readObject(obj))) {
+    const auto admit = [scope](const DocumentObject* object) {
+        return object && (!scope || scope->state->readObject(object));
+    };
+    if (!admit(obj)) {
         return nullptr;
     }
     if (!subObjectName.getString().empty()) {
@@ -1472,7 +1477,7 @@ Property* ObjectIdentifier::resolveProperty(const App::DocumentObject* obj,
             }
         }
         sobj = obj->getSubObject(subObjectName.toString().c_str());
-        if (!sobj || (scope && !scope->state->readObject(sobj))) {
+        if (!admit(sobj)) {
             return nullptr;
         }
         obj = sobj;

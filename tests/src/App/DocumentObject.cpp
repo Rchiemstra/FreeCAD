@@ -208,6 +208,30 @@ TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
     }
 }
 
+TEST_F(DocumentObjectTest, nestedObjectIdentifierResolvesPropertyWithAndWithoutReadScope)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("Owner");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* child = _doc->addObject<App::FeatureTest>("Child");
+    ASSERT_TRUE(owner && group && child);
+    ASSERT_FALSE(group->addObject(child).empty());
+
+    const auto lookup = [&](const char* path) {
+        ObjectIdentifier id(owner, std::string("Distance"));
+        id.setDocumentObjectName(group, true, ObjectIdentifier::String(path));
+        return id;
+    };
+    const auto nested = lookup("Child.");
+    const auto missing = lookup("Missing.");
+    EXPECT_EQ(nested.getProperty(), &child->Distance);
+    EXPECT_EQ(missing.getProperty(), nullptr);
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(nested.getProperty(), &child->Distance);
+        EXPECT_EQ(missing.getProperty(), nullptr);
+    }
+}
+
 TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
 {
     QTemporaryDir directory;

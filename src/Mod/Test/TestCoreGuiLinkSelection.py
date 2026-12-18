@@ -155,5 +155,11 @@ class TestCoreGuiLinkSelection(unittest.TestCase):
             wait_for([first.Label], expand=True)
             source.Children = [second]
             wait_for([second.Label])
+
+            placement = App.Placement(App.Vector(12, 0, 0), App.Rotation())
+            source.Children = [first]
+            link.LinkPlacement = placement
+            wait_for([first.Label])
+            self.assertEqual(link.LinkPlacement.Base, placement.Base)
         finally:
             App.closeDocument(doc.Name)
