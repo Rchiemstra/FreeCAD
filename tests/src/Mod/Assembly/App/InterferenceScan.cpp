@@ -1963,6 +1963,22 @@ TEST_F(InterferenceScanTest, hostPrecedenceExactPairAndFallbacks)
     using Assembly::InterferenceSelectionHandle;
     using Assembly::InterferenceScanScopeMode;
 
+    // Each face belongs to a valid occurrence, but the two faces have no common host.
+    const std::vector<InterferenceSelectionHandle> disconnected {
+        {b1box, "Face1"},
+        {c1box, "Face1"}
+    };
+    EXPECT_EQ(Assembly::resolveInterferenceSelectionScope(rootB, {disconnected[0]})
+                  .distinctOccurrenceCount,
+              1);
+    EXPECT_EQ(Assembly::resolveInterferenceSelectionScope(rootC, {disconnected[1]})
+                  .distinctOccurrenceCount,
+              1);
+    EXPECT_EQ(Assembly::resolveInterferenceHostFromHandles(disconnected, nullptr), nullptr);
+    EXPECT_EQ(Assembly::resolveInterferenceHostFromHandles(disconnected, rootB), rootB);
+    EXPECT_FALSE(Assembly::resolveInterferenceSelectedPairRequest(disconnected, nullptr).valid());
+    EXPECT_FALSE(Assembly::resolveInterferenceSelectedPairRequest(disconnected, rootB).valid());
+
     auto expectSelectedPairActive = [](App::DocumentObject* host,
                                        const std::vector<InterferenceSelectionHandle>& handles) {
         ASSERT_NE(host, nullptr);
@@ -5644,10 +5660,22 @@ TEST_F(InterferenceScanTest, selectedPairFromNestedRootPreservesSelectionOrder)
         EXPECT_EQ(scope.first.occurrencePrefix,
                   handles.front().subName.starts_with("FirstComponent")
                       ? "FirstComponent." : "SecondComponent.");
+        // For the outer root, both faces belong to the same nested occurrence.
+        const auto outerScope = Assembly::resolveInterferenceSelectionScope(_assembly, handles);
+        EXPECT_EQ(outerScope.mode, Assembly::InterferenceScanScopeMode::AllComponents);
+        EXPECT_EQ(outerScope.subelementHandleCount, 2);
+        EXPECT_EQ(outerScope.distinctOccurrenceCount, 1);
+
         const auto request = Assembly::resolveInterferenceSelectedPairRequest(handles, nullptr);
         ASSERT_TRUE(request.valid());
         EXPECT_EQ(request.host, inner);
         EXPECT_EQ(request.first.occurrencePrefix, scope.first.occurrencePrefix);
         EXPECT_EQ(request.second.occurrencePrefix, scope.second.occurrencePrefix);
+
+        const auto editRequest = Assembly::resolveInterferenceSelectedPairRequest(handles, _assembly);
+        ASSERT_TRUE(editRequest.valid());
+        EXPECT_EQ(editRequest.host, inner);
+        EXPECT_EQ(editRequest.first.occurrencePrefix, scope.first.occurrencePrefix);
+        EXPECT_EQ(editRequest.second.occurrencePrefix, scope.second.occurrencePrefix);
     }
 }

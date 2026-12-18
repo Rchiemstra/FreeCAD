@@ -14,9 +14,7 @@
     },
     "TestAssemblyGui": {
       "Coin warning in SoGLLazyElement::sendDiffuseByIndex(): index 1 out of bounds [0, 0] in node 0x<ADDR>: <noname> (this warning will only be printed once, but there might be more errors)": 1,
-      "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 1,
-      "QObject::killTimer: Timers cannot be stopped from another thread": 12,
-      "QObject::startTimer: Timers cannot be started from another thread": 24
+      "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 1
     },
     "TestSketcherGui": {
       "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 74,

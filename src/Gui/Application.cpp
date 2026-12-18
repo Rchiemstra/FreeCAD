@@ -1928,6 +1928,16 @@ void Application::notifyChangedObjectImpl(const ViewProvider& vp,
                                           const bool delayActions,
                                           const bool propertyStatusChange)
 {
+    if (!App::MainThreadSignalConfig::isMainThread()) {
+        // Deliver GUI observers and their notification context on the GUI thread.
+        // Wait for delivery while the caller still owns the provider and property.
+        App::MainThreadSignalConfig::invoke(
+            [this, &vp, &prop, delayActions, propertyStatusChange]() {
+                notifyChangedObjectImpl(vp, prop, delayActions, propertyStatusChange);
+            },
+            true);
+        return;
+    }
     const auto emitChanged = [&]() {
         const auto* priorViewProvider = d->currentStatusNotificationViewProvider;
         const auto* priorProperty = d->currentStatusNotificationProperty;

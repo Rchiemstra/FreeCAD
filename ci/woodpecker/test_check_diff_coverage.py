@@ -946,7 +946,33 @@ class ToolSmokeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
                 gate.functional_suites(tree, ["lib/libFreeCADGui.so"])
 
-    def test_functional_suites_cover_libraries_without_native_counters(self):
+    def test_registered_functional_suites_are_kept_with_native_tests(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            (tree / "tests").mkdir()
+            for module, stem, name in (
+                ("Spreadsheet", "Spreadsheet", "TestSpreadsheet"),
+                ("Part", "Part", "TestPartApp"),
+                ("Sketcher", "Sketcher", "TestSketcherApp"),
+                ("Mesh", "Mesh", "MeshTestsApp"),
+                ("PartDesign", "PartDesign", "TestPartDesignApp"),
+                ("TechDraw", "TechDraw", "TestTechDrawApp"),
+                ("Material", "Materials", "TestMaterialsApp"),
+                ("CAM", "Path", "TestCAMApp"),
+                ("Assembly", "AssemblyApp", "TestAssemblyWorkbench"),
+            ):
+                with self.subTest(module=module):
+                    init = tree / "Mod" / module / "Init.py"
+                    init.parent.mkdir(parents=True)
+                    init.write_text(f"App.__unit_test__ += [{name!r}]\n", encoding="utf-8")
+                    output = f"Mod/{module}/{stem}.so"
+                    suite = [(name, False)]
+                    self.assertEqual(gate.functional_suites(tree, [output]), suite)
+                    (tree / "tests" / f"{module}_tests_run").touch()
+                    self.assertEqual(gate.functional_suites(tree, [output]), suite)
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
+    def test_functional_suites_cover_instrumented_app_and_gui_libraries(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
             (tree / "tests").mkdir()
@@ -973,25 +999,14 @@ class ToolSmokeTests(unittest.TestCase):
                     "Mod/Assembly/AssemblyGui.so",
                     "Mod/Material/Materials.so",
                 ]),
-                [("TestAssemblyGui", True), ("TestPartApp", False), ("TestPartGui", True),
-                 ("TestPartPreview", True)],
+                [
+                    ("TestAssemblyWorkbench", False), ("TestAssemblyGui", True),
+                    ("TestMaterialsApp", False), ("TestPartApp", False),
+                    ("TestPartGui", True), ("TestPartPreview", True),
+                ],
             )
 
-    def test_spreadsheet_coverage_keeps_registered_functional_suite(self):
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tree = Path(tmp_name)
-            init = tree / "Mod" / "Spreadsheet" / "Init.py"
-            init.parent.mkdir(parents=True)
-            init.write_text("App.__unit_test__ += ['TestSpreadsheet']\n")
-            output = "Mod/Spreadsheet/Spreadsheet.so"
-            suite = [("TestSpreadsheet", False)]
-            self.assertEqual(gate.functional_suites(tree, [output]), suite)
-            (tree / "tests").mkdir()
-            (tree / "tests" / "Spreadsheet_tests_run").touch()
-            self.assertEqual(gate.functional_suites(tree, [output]), suite)
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
-
-    def test_native_partdesign_coverage_also_runs_python_binder_cases(self):
+    def test_native_partdesign_coverage_keeps_registered_suite(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
             init = tree / "Mod" / "PartDesign" / "Init.py"
@@ -1002,7 +1017,7 @@ class ToolSmokeTests(unittest.TestCase):
             (tree / "tests").mkdir()
             (tree / "tests" / "PartDesign_tests_run").touch()
             self.assertEqual(gate.functional_suites(tree, [output]), [
-                ("PartDesignTests.TestShapeBinder.TestSubShapeBinder", False),
+                ("TestPartDesignApp", False),
             ])
 
     def test_a_gui_suite_gets_a_display_and_a_home_of_its_own(self):
