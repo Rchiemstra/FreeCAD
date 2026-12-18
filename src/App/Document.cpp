@@ -3046,9 +3046,8 @@ bool historyReplayBlocked(const Document& document, const DocumentP& state, bool
         || std::ranges::find(replayParticipants, &document) == replayParticipants.end();
 }
 
-// Hold admission through the complete replay, including dependency rebuilding
-// in signalUndoDocument. Refuse before replay can remove backlinks, invoke
-// callbacks, create an inverse transaction, or consume a history entry.
+// Hold admission through replay and dependency rebuilding. Refuse before replay
+// can remove backlinks, invoke callbacks, or consume a history entry.
 template<typename LifecyclePin>
 class ExternalSourceAdmission
 {
@@ -3063,6 +3062,9 @@ public:
             auto* dependent = pin->document();
             if (!dependent || dependent != identity) {
                 throw Base::RuntimeError("External source dependent document is closing");
+            }
+            if (replay) {
+                dependents.push_back(dependent);
             }
             if (replay && std::ranges::find(replayParticipants, dependent) != replayParticipants.end()) {
                 continue; // The group already owns its pin, lock and barrier.
@@ -3084,7 +3086,10 @@ public:
         }
     }
 
+    const std::vector<const Document*>& admittedDependents() const { return dependents; }
+
 private:
+    std::vector<const Document*> dependents;
     std::vector<std::unique_ptr<LifecyclePin>> pins;
     std::vector<std::unique_lock<std::recursive_mutex>> locks;
 };
@@ -3199,6 +3204,8 @@ bool Document::undoCompatibilityTransactionImpl(const int id, bool groupedReplay
     }
 
     restoreTransactionFileState(mRedoTransactions.back()->getID(), false);
+    PropertyExpressionContainer::rebuildUndoDependencies(
+        *this, dependentAdmission.admittedDependents());
     replay.release();
     if (d->collaborationCommitNotificationBarrier) {
         d->collaborationDeferredNotifications.push_back({CollaborationDeferredNotificationKind::Undo});

@@ -460,6 +460,47 @@ TEST_F(CrossDocumentExpressionRecomputeTest, deletionUndoRedoRestoresForeignDepe
     EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 23.0);
 }
 
+TEST_F(CrossDocumentExpressionRecomputeTest, undoRebuildsDependenciesDuringUnrelatedEdit)
+{
+    static_cast<void>(_source->recompute());
+    static_cast<void>(_driven->recompute());
+    ASSERT_NE(_source->openTransaction("Delete external source"), 0);
+    _source->removeObject("Dims");
+    _source->commitTransaction();
+    const auto transaction = _source->getTransactionID(true);
+    ASSERT_NE(transaction, 0);
+
+    auto& application = App::GetApplication();
+    const auto name = application.getUniqueDocumentName("UnrelatedEdit");
+    auto* unrelated = application.newDocument(name.c_str());
+    const auto close = Base::ScopeGuard([&] { application.closeDocument(name.c_str()); });
+    ASSERT_NE(unrelated->addObject<App::FeatureTest>("Unrelated"), nullptr);
+
+    std::promise<void> editing;
+    auto entered = editing.get_future();
+    std::promise<void> finishEdit;
+    auto finish = finishEdit.get_future();
+    auto edit = std::async(std::launch::async, [&] {
+        return unrelated->collaborationService().serializeCompatibilityCallback([&] {
+            editing.set_value();
+            finish.wait();
+        });
+    });
+    const auto release = Base::ScopeGuard([&] { finishEdit.set_value(); });
+    ASSERT_EQ(entered.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
+              std::future_status::ready);
+
+    try {
+        ASSERT_TRUE(_source->undo(transaction));
+    }
+    catch (const Base::Exception& error) {
+        FAIL() << error.what();
+    }
+    EXPECT_EQ(_source->getObject("Dims"), _sourceObject);
+    EXPECT_FALSE(_drivenObject->getOutListProp().empty());
+    EXPECT_FALSE(_sourceObject->getInListProp().empty());
+}
+
 // Spreadsheet Cells is a second PropertyExpressionContainer, independent of
 // the object's built-in ExpressionEngine. Keep both in the lifecycle repro.
 class CrossDocumentSpreadsheetLifecycleTest:

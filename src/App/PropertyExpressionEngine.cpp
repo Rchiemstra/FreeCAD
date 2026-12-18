@@ -430,6 +430,54 @@ std::optional<AttachedExpressionRead> AttachedExpressionRead::admit(
 }
 }  // namespace App::Internal
 
+void PropertyExpressionContainer::rebuildUndoDependencies(
+    const Document& source, const std::vector<const Document*>& dependents)
+{
+    if (dependents.empty()) {
+        return;
+    }
+    // Undo restores runtime edges before releasing the exact foreign owners
+    // admitted for this replay. A document outside that set is irrelevant.
+    for (const auto& entry : expressionContainers().snapshot(ExpressionContainerRegistry::View::Runtime)) {
+        if (!entry.attachedOwner
+            || std::ranges::find(dependents, entry.attachedOwner->attachment.ownerDocument)
+                == dependents.end()) {
+            continue;
+        }
+        const auto admitted = Internal::AttachedExpressionRead::admit(entry);
+        if (!admitted) {
+            continue;
+        }
+        auto& container = *admitted->target.container;
+        const auto expressions = container.getExpressions();
+        const bool affected = std::ranges::any_of(expressions, [&](const auto& binding) {
+            return binding.second && std::ranges::any_of(
+                binding.second->getIdentifiers(), [&](const auto& identifier) {
+                    return identifier.first.getDocument() == &source;
+                });
+        });
+        if (!affected) {
+            continue;
+        }
+        if (entry.attachedOwner->isEngine) {
+            static_cast<PropertyExpressionEngine&>(container).rebuildDependencies();
+        }
+        else {
+            std::map<DocumentObject*, bool> deps;
+            std::vector<std::string> labels;
+            for (const auto& binding : expressions) {
+                if (binding.second) {
+                    binding.second->getDepObjects(deps, &labels);
+                }
+            }
+            container.registerLabelReferences(std::move(labels));
+            container.updateDeps(std::move(deps));
+        }
+        admitted->owner->clearOutListCache();
+        container.StatusBits.set(Property::Touched);
+    }
+}
+
 // A registered transaction copy may follow the same object through reattachment.
 static std::optional<Internal::RecomputeObjectAttachment> currentCopyAttachment(
     const ExpressionContainerRegistry::CopyOwner& owner,
@@ -527,53 +575,10 @@ PropertyExpressionContainer::PropertyExpressionContainer(RegistryPublication pub
             PropertyExpressionContainer::slotRenameDynamicProperty));
         fastsignals::scoped_connection move(GetApplication().signalMoveDynamicProperty.connect(
             PropertyExpressionContainer::slotMoveDynamicProperty));
-        const auto onUndo = [](const Document& source) {
-            // Engines rebuild their property-specific and hidden edges below.
-            // Other expression containers (notably Spreadsheet Cells) need
-            // the same restoration, with their own runtime dependency hooks.
-            const auto runtime = ExpressionContainerRegistry::View::Runtime;
-            for (const auto& entry : expressionContainers().snapshot(runtime)) {
-                if (!entry.attachedOwner || entry.attachedOwner->isEngine
-                    || entry.attachedOwner->attachment.ownerDocument == &source) {
-                    continue;
-                }
-                const auto admitted = Internal::AttachedExpressionRead::admit(entry);
-                if (!admitted) {
-                    continue;
-                }
-                auto* container = admitted->target.container;
-                auto* owner = admitted->owner;
-                const auto expressions = container->getExpressions();
-                bool affected = false;
-                for (const auto& binding : expressions) {
-                    if (!binding.second) {
-                        continue;
-                    }
-                    for (const auto& identifier : binding.second->getIdentifiers()) {
-                        affected |= identifier.first.getDocument() == &source;
-                    }
-                }
-                if (affected) {
-                    std::map<DocumentObject*, bool> deps;
-                    std::vector<std::string> labels;
-                    for (const auto& binding : expressions) {
-                        if (binding.second) {
-                            binding.second->getDepObjects(deps, &labels);
-                        }
-                    }
-                    container->registerLabelReferences(std::move(labels));
-                    container->updateDeps(std::move(deps));
-                    owner->clearOutListCache();
-                    container->StatusBits.set(Property::Touched);
-                }
-            }
-        };
-        fastsignals::scoped_connection undo(GetApplication().signalUndoDocument.connect(onUndo));
         // Ordinary connections do not disconnect when their handles are destroyed.
         relabel.release();
         rename.release();
         move.release();
-        undo.release();
         return true;
     }();
     (void)hooksRegistered;
@@ -1086,44 +1091,7 @@ PropertyExpressionEngine::PropertyExpressionEngine()
 PropertyExpressionEngine::PropertyExpressionEngine(RegistryPublication publication)
     : PropertyExpressionContainer(publication)
     , validator(0)
-{
-    static const auto undoConnection = GetApplication().signalUndoDocument.connect(
-        [](const Document& source) {
-            // Source deletion retains foreign expression text, but retires its
-            // runtime graph. Undo reattaches the source before this signal. The
-            // replay admission keeps these owners pinned and locked; rebuild
-            // only runtime state, without foreign property mutation callbacks.
-            const auto runtime = ExpressionContainerRegistry::View::Runtime;
-            for (const auto& entry : expressionContainers().snapshot(runtime)) {
-                if (!entry.attachedOwner || !entry.attachedOwner->isEngine
-                    || entry.attachedOwner->attachment.ownerDocument == &source) {
-                    continue;
-                }
-                const auto admitted = Internal::AttachedExpressionRead::admit(entry);
-                if (!admitted) {
-                    continue;
-                }
-                auto* owner = admitted->owner;
-                auto* engine = static_cast<PropertyExpressionEngine*>(admitted->target.container);
-                bool affected = false;
-                for (const auto& binding : engine->expressions) {
-                    if (!binding.second.expression) {
-                        continue;
-                    }
-                    for (const auto& identifier : binding.second.expression->getIdentifiers()) {
-                        if (identifier.first.getDocument() == &source) {
-                            affected = true;
-                        }
-                    }
-                }
-                if (affected) {
-                    engine->rebuildDependencies();
-                    owner->clearOutListCache();
-                    engine->StatusBits.set(Property::Touched);
-                }
-            }
-        });
-}
+{}
 
 PropertyExpressionEngine::~PropertyExpressionEngine()
 {

@@ -160,6 +160,8 @@ private:
         MovePublication* previous;
         std::shared_ptr<std::atomic<State>> state;
     };
+    static void rebuildUndoDependencies(const Document& source,
+                                        const std::vector<const Document*>& dependents);
     static void withdrawDocumentOwners(const Document& document);
     void publishAttachedOwner(const Internal::RecomputeObjectAttachment& owner);
     void publishDynamicLifetime(const std::shared_ptr<DynamicLifetime>& lifetime);
@@ -459,6 +461,7 @@ private:
     std::unique_ptr<Private> pimpl;
 
     friend class AtomicPropertyChange;
+    friend class PropertyExpressionContainer;
 };
 
 }  // namespace App
