@@ -392,18 +392,15 @@ void EditDatumDialog::formEditorOpened(bool state)
 // assuming that lastParent (if provided) is visible
 bool isVisibleUpTo(App::DocumentObject* obj, Gui::Document* doc, App::DocumentObject* lastParent)
 {
-    if (!obj) {
-        return true;
-    }
-    auto [keys, complete] = obj->getFirstParentKeys(lastParent);
-    for (const auto& [key, incarnation] : keys) {
-        auto parentviewprovider = doc->getViewProvider(key, incarnation);
+    while (obj && obj != lastParent) {
+        auto parentviewprovider = doc->getViewProvider(obj);
 
         if (!parentviewprovider || !parentviewprovider->isVisible()) {
             return false;
         }
+        obj = obj->getFirstParent();
     }
-    return complete;
+    return true;
 }
 bool hasVisualFeature(App::DocumentObject* obj, App::DocumentObject* rootObj, Gui::Document* doc)
 {

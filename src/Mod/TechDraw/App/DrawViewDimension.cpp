@@ -1882,8 +1882,9 @@ void DrawViewDimension::setReferences3d(const ReferenceVector &refsAll)
         // but by the time we get the signal the document will have severed any links
         // between our object and its parents. So we need to cache the parent here while
         // we still have the link
-        if (auto firstParent = ref.getObject()->getFirstParentName()) {
-            m_3dObjectCache.insert(*firstParent);
+        App::DocumentObject* firstParent = ref.getObject()->getFirstParent();
+        if (firstParent) {
+            m_3dObjectCache.insert(firstParent->getNameInDocument());
         }
     }
 
@@ -1908,8 +1909,9 @@ void DrawViewDimension::setAll3DMeasurement()
         // but by the time we get the signal the document will have severed any links
         // between our object and its parents. So we need to cache the parent here while
         // we still have the link
-        if (auto firstParent = Objs.at(iObject)->getFirstParentName()) {
-            m_3dObjectCache.insert(*firstParent);
+        App::DocumentObject* firstParent = Objs.at(iObject)->getFirstParent();
+        if (firstParent) {
+            m_3dObjectCache.insert(firstParent->getNameInDocument());
         }
     }
 }

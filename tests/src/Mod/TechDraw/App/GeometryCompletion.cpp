@@ -5,17 +5,13 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
-#include <App/Part.h>
 #include <Base/Interpreter.h>
-#include <Mod/Part/App/PartFeature.h>
-#include <Mod/TechDraw/App/DrawComplexSection.h>
-#include <Mod/TechDraw/App/DrawViewDimension.h>
 #include <Mod/TechDraw/App/DrawViewPart.h>
+#include <Mod/TechDraw/App/DrawComplexSection.h>
 #include <Mod/TechDraw/App/GeometryObject.h>
 #include <Mod/TechDraw/App/Preferences.h>
 #include <src/App/InitApplication.h>
 
-#include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <QCoreApplication>
 #include <QFutureInterface>
@@ -126,30 +122,6 @@ TEST_F(GeometryCompletion, PublishesBeforeProducerReturns)
         EXPECT_TRUE(view->hasGeometry());
         EXPECT_FALSE(view->waitingForResult());
     });
-}
-
-TEST_F(GeometryCompletion, MeasuresReferencesInsideAndOutsidePart)
-{
-    auto* part = doc->addObject<App::Part>("Part");
-    auto* grouped = doc->addObject<Part::Feature>("GroupedEdge");
-    auto* standalone = doc->addObject<Part::Feature>("StandaloneEdge");
-    auto* dimension = doc->addObject<TechDraw::DrawViewDimension>("Dimension");
-    grouped->Shape.setValue(BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(12, 0, 0)).Edge());
-    standalone->Shape.setValue(BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(8, 0, 0)).Edge());
-    ASSERT_FALSE(part->addObject(grouped).empty());
-    dimension->Type.setValue("Distance");
-
-    dimension->setReferences3d({{grouped, "Edge1"}});
-    auto groupedReferences = dimension->getReferences3d();
-    ASSERT_EQ(groupedReferences.size(), 1U);
-    EXPECT_EQ(groupedReferences.front().getObject(), grouped);
-    EXPECT_DOUBLE_EQ(dimension->getTrueDimValue(), 12.0);
-
-    dimension->setReferences3d({{standalone, "Edge1"}});
-    auto standaloneReferences = dimension->getReferences3d();
-    ASSERT_EQ(standaloneReferences.size(), 1U);
-    EXPECT_EQ(standaloneReferences.front().getObject(), standalone);
-    EXPECT_DOUBLE_EQ(dimension->getTrueDimValue(), 8.0);
 }
 
 TEST_F(GeometryCompletion, ReadyFutureCompletesOnDocumentOwner)

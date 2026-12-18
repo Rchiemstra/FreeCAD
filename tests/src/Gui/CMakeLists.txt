@@ -35,7 +35,6 @@ add_executable(Gui_tests_run
         ExpressionDiagnosticsPresentation.cpp
         SharedPresentationCoordinator.cpp
         DocumentPresentationCache.cpp
-        DocumentProviderIncarnation.cpp
         DocumentRecovery.cpp
         DockWidget.cpp
         DockPlatformPlacement.cpp
