@@ -1425,6 +1425,30 @@ class SpreadsheetCases(unittest.TestCase):
             for cell in ("A1", "A2"):
                 self.assertIn(f"{destination.Name}#Target.MovedInput", sheet.getContents(cell))
 
+    def testLiveFormulasFollowLocalPropertyMoveAndRename(self):
+        source = self.doc.addObject("App::FeaturePython", "Source")
+        target = self.doc.addObject("App::FeaturePython", "Target")
+        other = self.doc.addObject("App::FeaturePython", "Other")
+        for obj, value in ((source, 7), (other, 40)):
+            obj.addProperty("App::PropertyFloat", "InputValue")
+            obj.InputValue = value
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Calculator")
+        sheet.set("A1", "=Source.InputValue + 2")
+        sheet.set("A2", "=Other.InputValue + 1")
+        self.doc.recompute()
+        self.assertEqual((sheet.A1, sheet.A2), (9, 41))
+
+        source.moveProperty("InputValue", target)
+        self.doc.recompute()
+        self.assertEqual((sheet.A1, sheet.A2), (9, 41))
+        self.assertEqual(sheet.getContents("A1"), "=Target.InputValue + 2")
+        target.renameProperty("InputValue", "MovedInput")
+        target.MovedInput = 10
+        self.doc.recompute()
+        self.assertEqual((sheet.A1, sheet.A2), (12, 41))
+        self.assertEqual(sheet.getContents("A1"), "=Target.MovedInput + 2")
+        self.assertEqual(sheet.getContents("A2"), "=Other.InputValue + 1")
+
     def testClearingSheetRemovalHistoryKeepsLiveFormulas(self):
         source = self.doc.addObject("App::FeaturePython", "Source")
         source.addProperty("App::PropertyFloat", "InputValue")
