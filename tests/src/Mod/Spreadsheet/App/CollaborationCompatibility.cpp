@@ -1783,6 +1783,57 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, relabelUpdatesFormulaInCellUnd
     }
 }
 
+TEST_F(SpreadsheetCollaborationCompatibilityTest, propertyRenameUpdatesFormulaInCellUndoHistory)
+{
+    ScopedTemporaryDirectory files("spreadsheet-history-property-rename-");
+    auto& application = App::GetApplication();
+    const auto sourceName = application.getUniqueDocumentName("spreadsheetRenameSource");
+    auto* source = application.newDocument(sourceName.c_str());
+    ASSERT_NE(source, nullptr);
+    const Base::ScopeGuard closeSource([&] { application.closeDocument(sourceName.c_str()); });
+    auto* input = source->addObject<App::FeatureTest>("Input");
+    ASSERT_NE(input, nullptr);
+    auto* value = freecad_cast<App::PropertyInteger*>(
+        input->addDynamicProperty("App::PropertyInteger", "InputValue"));
+    ASSERT_NE(value, nullptr);
+    value->setValue(7);
+    ASSERT_TRUE(source->saveAs((files.path / "source.FCStd").string().c_str()));
+    ASSERT_TRUE(_document->saveAs((files.path / "driven.FCStd").string().c_str()));
+
+    const auto expectValue = [&](long expected) {
+        const auto* cellValue = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A1"));
+        ASSERT_NE(cellValue, nullptr);
+        EXPECT_EQ(cellValue->getValue(), expected);
+    };
+    const auto original = "=" + sourceName + "#Input.InputValue + 2";
+    _sheet->setCell("A1", original.c_str());
+    ASSERT_TRUE(_document->recompute());
+    expectValue(9);
+
+    _document->openTransaction("Replace formula");
+    _sheet->setCell("A1", "=4");
+    ASSERT_TRUE(_document->recompute());
+    _document->commitTransaction();
+    expectValue(4);
+    ASSERT_TRUE(input->renameDynamicProperty(value, "RenamedInput"));
+
+    const auto expected = "=" + sourceName + "#Input.RenamedInput + 2";
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        ASSERT_TRUE(_document->undo());
+        ASSERT_TRUE(_document->recompute());
+        const auto* cell = _sheet->getCell(App::CellAddress("A1"));
+        ASSERT_NE(cell, nullptr);
+        std::string formula;
+        ASSERT_TRUE(cell->getStringContent(formula));
+        EXPECT_EQ(formula, expected);
+        expectValue(9);
+
+        ASSERT_TRUE(_document->redo());
+        ASSERT_TRUE(_document->recompute());
+        expectValue(4);
+    }
+}
+
 TEST_F(SpreadsheetCollaborationCompatibilityTest, detachedSheetReplaysForeignMoveThenRename)
 {
     ScopedTemporaryDirectory files("spreadsheet-history-move-");
