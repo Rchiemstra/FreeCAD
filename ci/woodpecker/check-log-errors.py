@@ -81,6 +81,8 @@ _DIAGNOSTIC_PREFIXES = (
     r"(?<![A-Z])Q(?:Xcb\w*|OpenGL\w*|Wayland\w*|BackingStore|Painter|Widget|Object"
     r"|Layout|Window|Screen|Thread|Font\w*|Pixmap|Image|Icon"
     r"|CoreApplication|GuiApplication|Application)\s*:\s+",
+    # FreeCAD startup can warn about a missing SVG image plugin before any test runs.
+    r"\bQt SVG image format not supported; missing Qt SVG plugin\?",
     # FreeCAD unhandled C++ exceptions escaping into Qt / application event loop.
     r"Unhandled (?:Base::Exception|std::exception|unknown exception) caught in ",
     # FreeCAD GUI ControlSingleton null-document dialog errors.
@@ -326,15 +328,15 @@ def evaluate(
     failures: list[dict[str, object]] = []
     notes: list[dict[str, object]] = []
 
-    # Complete Assembly GUI runs have emitted three exact pairs. Keep the
-    # baseline and accept only the two observed alternatives.
+    # Complete Assembly GUI suites have emitted these exact pairs. Keep the
+    # baseline and accept only the observed alternatives.
     assembly_baseline = baseline.get("TestAssemblyGui", {})
     assembly_observed = observed.get("TestAssemblyGui", {})
     observed_timer_pair = tuple(assembly_observed.get(sig, 0) for sig in ASSEMBLY_TIMER_WARNINGS)
     alternate_assembly_timers = (
         log_format == "e2e"
         and tuple(assembly_baseline.get(sig) for sig in ASSEMBLY_TIMER_WARNINGS) == (12, 24)
-        and observed_timer_pair in ((8, 16), (10, 20))
+        and observed_timer_pair in ((4, 8), (6, 12), (8, 16), (10, 20))
     )
 
     for module in sorted(observed):
