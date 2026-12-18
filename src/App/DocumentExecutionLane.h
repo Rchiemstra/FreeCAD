@@ -114,6 +114,10 @@ AppExport void notifyDocumentExecutionLaneCloseAdmissionReleased(
 findTerminalCommandSnapshot(DocumentInstanceId instanceId,
                             DocumentCommandId commandId) noexcept;
 
+/** Look up the retained outcome of an asynchronous Save, subject to archive eviction. */
+[[nodiscard]] AppExport std::shared_ptr<const DocumentSaveOutcome>
+findCommandSaveOutcome(DocumentInstanceId instanceId, DocumentCommandId commandId);
+
 /** RAII marker for GUI dispatch wait-loop pumping (GilTryLock deadlock avoidance). */
 class AppExport DocumentExecutionLaneGuiDispatchPumpScope final
 {
@@ -558,6 +562,7 @@ private:
         std::vector<DocumentRevisionIdentityBinding> crossDocumentReservations;
         std::atomic<bool> cancelRequested {false};
         std::uint64_t lastProgressEpochMilliseconds {0};
+        std::shared_ptr<const DocumentSaveOutcome> saveOutcome;
 
         ActiveCommand() = default;
         ActiveCommand(const ActiveCommand&) = delete;
@@ -571,6 +576,7 @@ private:
             , crossDocumentReservations(std::move(other.crossDocumentReservations))
             , cancelRequested(other.cancelRequested.load(std::memory_order_relaxed))
             , lastProgressEpochMilliseconds(other.lastProgressEpochMilliseconds)
+            , saveOutcome(std::move(other.saveOutcome))
         {}
         ActiveCommand& operator=(ActiveCommand&& other) noexcept
         {
@@ -585,6 +591,7 @@ private:
                     other.cancelRequested.load(std::memory_order_relaxed),
                     std::memory_order_relaxed);
                 lastProgressEpochMilliseconds = other.lastProgressEpochMilliseconds;
+                saveOutcome = std::move(other.saveOutcome);
             }
             return *this;
         }

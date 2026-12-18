@@ -64,6 +64,7 @@ struct TerminalArchive
     {
         DocumentCommandId commandId {0};
         DocumentCommandSnapshot snapshot;
+        std::shared_ptr<const DocumentSaveOutcome> save;
     };
 
     mutable std::mutex mutex;
@@ -72,7 +73,8 @@ struct TerminalArchive
 
     void add(DocumentInstanceId instanceId,
              DocumentCommandId commandId,
-             const DocumentCommandSnapshot& snapshot)
+             const DocumentCommandSnapshot& snapshot,
+             std::shared_ptr<const DocumentSaveOutcome> save = {})
     {
         std::lock_guard lock(mutex);
         auto& bucket = perInstance[instanceId];
@@ -80,7 +82,7 @@ struct TerminalArchive
         while (bucket.size() >= kLruCap) {
             bucket.pop_front();
         }
-        bucket.push_back({commandId, snapshot});
+        bucket.push_back({commandId, snapshot, std::move(save)});
     }
 
     /** Remember a closed document and drop the oldest closed buckets past the cap. */
@@ -113,6 +115,21 @@ struct TerminalArchive
         }
         return std::nullopt;
     }
+
+    std::shared_ptr<const DocumentSaveOutcome> findSave(DocumentInstanceId instanceId,
+                                                         DocumentCommandId commandId) const
+    {
+        std::lock_guard lock(mutex);
+        const auto it = perInstance.find(instanceId);
+        if (it != perInstance.end()) {
+            for (const auto& entry : it->second) {
+                if (entry.commandId == commandId) {
+                    return entry.save;
+                }
+            }
+        }
+        return nullptr;
+    }
 };
 
 TerminalArchive& getTerminalArchive()
@@ -133,6 +150,12 @@ findTerminalCommandSnapshot(DocumentInstanceId instanceId,
     catch (...) {
         return std::nullopt;
     }
+}
+
+std::shared_ptr<const DocumentSaveOutcome>
+findCommandSaveOutcome(DocumentInstanceId instanceId, DocumentCommandId commandId)
+{
+    return getTerminalArchive().findSave(instanceId, commandId);
 }
 
 DocumentExecutionClosePolicy::UnresponsiveLaneAction
@@ -1375,11 +1398,12 @@ bool DocumentExecutionLane::executeInstantCommand(ActiveCommand& command)
         case DocumentCommandKind::Save:
             if (command.command.save && command.command.save->saveAs
                 && !command.command.save->targetPath.empty()) {
-                return _document
-                    .saveAsWithOutcome(command.command.save->targetPath.c_str(),
-                                       command.command.save->overwrite,
-                                       command.command.save->expectedDestinationSha256)
-                    .succeeded();
+                auto outcome = std::make_shared<DocumentSaveOutcome>(_document.saveAsWithOutcome(
+                    command.command.save->targetPath.c_str(),
+                    command.command.save->overwrite,
+                    command.command.save->expectedDestinationSha256));
+                command.saveOutcome = outcome;
+                return outcome->succeeded();
             }
             // M10: Canonical save with no file name fails with a clear diagnostic.
             if (!command.command.save || !command.command.save->saveAs) {
@@ -1576,6 +1600,7 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
                                                     std::string diagnostic)
 {
     DocumentCommandSnapshot completedSnapshot;
+    std::shared_ptr<const DocumentSaveOutcome> completedSave;
     DocumentCommandId completedCommandId = 0;
     DocumentInstanceId instanceId = _identity.documentInstanceId;
     {
@@ -1599,6 +1624,7 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         }
         completedSnapshot = _active->snapshot;
         completedCommandId = _active->id;
+        completedSave = std::move(_active->saveOutcome);
         rememberTerminalSnapshotLocked(_active->id, _active->snapshot);
         _active.reset();
         _recomputeFinished.notify_all();
@@ -1607,7 +1633,7 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
     // M4/M9: publish to the process-level terminal archive so
     // DocumentCommandHandle::status() can report the real outcome even after
     // the lane is torn down (e.g. successful Close stays Completed/Close/"close completed").
-    getTerminalArchive().add(instanceId, completedCommandId, completedSnapshot);
+    getTerminalArchive().add(instanceId, completedCommandId, completedSnapshot, std::move(completedSave));
 }
 
 void DocumentExecutionLane::publishActiveSnapshotLocked(
