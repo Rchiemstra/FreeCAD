@@ -236,6 +236,11 @@ public:
 #endif
 };
 
+void setPostMarkClosingHookForTesting(void (*hook)())
+{
+    DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(hook);
+}
+
 class DocumentStructuralCompatibilityTestAccess
 {
 public:

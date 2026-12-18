@@ -30,6 +30,11 @@
 #include <string>
 #include <thread>
 
+namespace App::Internal
+{
+void setPostMarkClosingHookForTesting(void (*hook)());
+}
+
 namespace
 {
 
@@ -85,6 +90,32 @@ public:
             }
             batch.swap(_tasks);
         }
+        run(batch);
+    }
+
+    bool drainPendingTask(const std::chrono::milliseconds timeout)
+    {
+        std::deque<Task> batch;
+        {
+            std::unique_lock lock(_mutex);
+            if (!_changed.wait_for(lock, timeout, [&] { return !_tasks.empty(); })) {
+                return false;
+            }
+            batch.swap(_tasks);
+        }
+        run(batch);
+        return true;
+    }
+
+private:
+    struct Task
+    {
+        std::function<void()> fn;
+        std::shared_ptr<std::promise<void>> blockingResult;
+    };
+
+    static void run(std::deque<Task>& batch)
+    {
         while (!batch.empty()) {
             Task task = std::move(batch.front());
             batch.pop_front();
@@ -103,13 +134,6 @@ public:
             }
         }
     }
-
-private:
-    struct Task
-    {
-        std::function<void()> fn;
-        std::shared_ptr<std::promise<void>> blockingResult;
-    };
 
     static bool isMainThread()
     {
@@ -155,6 +179,49 @@ private:
     std::mutex _mutex;
     std::condition_variable _changed;
     std::deque<Task> _tasks;
+};
+
+class ScopedPostMarkClosingHook final
+{
+public:
+    explicit ScopedPostMarkClosingHook(std::function<void()> callback)
+        : _callback(std::move(callback))
+    {
+        Active = this;
+        App::Internal::setPostMarkClosingHookForTesting(&invoke);
+    }
+
+    ~ScopedPostMarkClosingHook()
+    {
+        App::Internal::setPostMarkClosingHookForTesting(nullptr);
+        Active = nullptr;
+        if (!_invoked && _callback) {
+            try {
+                _callback();
+            }
+            catch (...) {
+            }
+        }
+    }
+
+    ScopedPostMarkClosingHook(const ScopedPostMarkClosingHook&) = delete;
+    ScopedPostMarkClosingHook& operator=(const ScopedPostMarkClosingHook&) = delete;
+
+    [[nodiscard]] bool invoked() const noexcept { return _invoked; }
+
+private:
+    static void invoke()
+    {
+        if (!Active || Active->_invoked) {
+            return;
+        }
+        Active->_invoked = true;
+        Active->_callback();
+    }
+
+    static inline ScopedPostMarkClosingHook* Active {nullptr};
+    std::function<void()> _callback;
+    bool _invoked {false};
 };
 
 class PropertyMutationCloseGuardTest: public ::testing::Test
@@ -433,11 +500,13 @@ TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncCanRetryAfterAForeignFram
         App::MainThreadSignalConfig::BlockingInvokeScope blocking;
         runPython(getDocument + "close_handle = doc.closeAsync()\n");
     }
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (App::GetApplication().getDocument(_docName.c_str())
-           && std::chrono::steady_clock::now() < deadline) {
-        gui.drain(std::chrono::milliseconds(2));
+    bool reachedClosing = false;
+    {
+        ScopedPostMarkClosingHook closingHook([] {});
+        ASSERT_TRUE(gui.drainPendingTask(timeout));
+        reachedClosing = closingHook.invoked();
     }
+    EXPECT_TRUE(reachedClosing);
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
     EXPECT_EQ(closeAdmissions, 1);
 }
@@ -449,26 +518,18 @@ TEST_F(PropertyMutationCloseGuardTest, SingleCloseDrainsForeignLifecyclePinWithG
     ASSERT_TRUE(gate);
     std::promise<bool> pinReady;
     auto ready = pinReady.get_future();
-    std::atomic<bool> observedClosing {false};
-    std::jthread worker([gate, identity, &pinReady, &observedClosing] {
+    std::promise<void> closingPublished;
+    auto closing = closingPublished.get_future();
+    std::jthread worker([gate, &pinReady, closing = std::move(closing)]() mutable {
         auto pin = App::propertyLinkPinLifetimeGate(gate);
         pinReady.set_value(static_cast<bool>(pin));
         if (!pin) {
             return;
         }
-        const auto deadline = std::chrono::steady_clock::now()
-            + tests::scaledTimeout(std::chrono::seconds(5));
-        while (std::chrono::steady_clock::now() < deadline) {
-            const auto current = App::GetApplication().collaborationRegistry().identity(
-                identity.instanceId);
-            if (current && current->state == App::DocumentLifecycleState::Closing) {
-                observedClosing.store(true);
-                // Keep the accepted admission alive while the close drains it.
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        closing.wait();
+        // Releasing the pin requires the draining close to drop the GIL first.
+        Base::PyGILStateLocker gil;
+        pin.reset();
     });
     ASSERT_EQ(ready.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
               std::future_status::ready);
@@ -479,13 +540,20 @@ TEST_F(PropertyMutationCloseGuardTest, SingleCloseDrainsForeignLifecyclePinWithG
         EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
         EXPECT_EQ(_doc->collaborationIdentity(), identity);
     }
+    bool closed = false;
+    bool hookInvoked = false;
     {
-        Base::PyGILStateLocker gil;
-        ASSERT_TRUE(PyGILState_Check());
-        EXPECT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
+        ScopedPostMarkClosingHook closingHook([&] { closingPublished.set_value(); });
+        {
+            Base::PyGILStateLocker gil;
+            ASSERT_TRUE(PyGILState_Check());
+            closed = App::GetApplication().closeDocument(_docName.c_str());
+        }
+        hookInvoked = closingHook.invoked();
     }
     worker.join();
-    EXPECT_TRUE(observedClosing.load());
+    EXPECT_TRUE(closed);
+    EXPECT_TRUE(hookInvoked);
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
     _doc = nullptr;
 }
