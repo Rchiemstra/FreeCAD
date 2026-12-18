@@ -945,6 +945,39 @@ class ToolSmokeTests(unittest.TestCase):
             init.write_text("FreeCAD.__unit_test__ += ['BaseTests']\n")
             self.assertEqual(gate.functional_suites(tree, outputs), [])
 
+    def test_core_transaction_coverage_selects_existing_replay_suites(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['Document']\n")
+            outputs = ["lib/libFreeCADApp.so"]
+            changed = {"src/App/Transactions.cpp"}
+            original = gate.functional_suites(tree, outputs)
+            headless = original + [("Document.UndoRedoCases", False)]
+            self.assertEqual(gate.functional_suites(tree, outputs, changed), headless)
+
+            (tree / "bin").mkdir()
+            (tree / "bin" / "FreeCAD").touch()
+            init_gui = init.with_name("InitGui.py")
+            init_gui.write_text("FreeCAD.__unit_test__ += ['GuiDocument']\n")
+            gui_cases = [
+                ("GuiDocument.TestGuiDocument.testNonStructuralCompatibilityUndoKeepsViewProvider", True),
+                ("GuiDocument.TestGuiDocument.testStructuralCompatibilityRemovalUndoKeepsOneViewProvider", True),
+                ("GuiDocument.TestGuiDocument.testFailedStructuralCompatibilityRemovalKeepsViewProvider", True),
+            ]
+            self.assertEqual(gate.functional_suites(tree, outputs, changed), headless + gui_cases)
+            self.assertEqual(
+                gate.functional_suites(tree, outputs, {"src/App/Document.h"}), headless + gui_cases
+            )
+            self.assertEqual(
+                gate.functional_suites(tree, outputs, {"src/App/Property.cpp"}), original
+            )
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"], changed), [])
+            init_gui.write_text("FreeCAD.__unit_test__ += []\n")
+            with self.assertRaisesRegex(RuntimeError, "transaction GUI coverage suite is not registered"):
+                gate.functional_suites(tree, outputs, changed)
+
     def test_functional_suites_cover_instrumented_app_and_gui_libraries(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
