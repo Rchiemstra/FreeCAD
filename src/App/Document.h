@@ -225,6 +225,8 @@ class DocumentCollaborationConcurrencyTestAccess;
 class DocumentStructuralCompatibilityTestAccess;
 class CollaborationStructuralMutationRecorder;
 class GenericIsolatedRecomputeAccess;
+struct RecomputeBacklinkTarget;
+struct RecomputeObjectAttachment;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
 class DocumentExecutionLaneTestAccess;
@@ -813,6 +815,9 @@ public:
      * content of property 'TransientDir'.
      */
     const char* getFileName() const;
+
+    /// Copy the effective filename while its storage is protected. The caller must retain the document.
+    [[nodiscard]] std::string getFileNameSnapshot() const;
     /// @}
 
     void Save(Base::Writer& writer) const override;
@@ -1780,6 +1785,7 @@ public:
     friend class DocumentObject;
     friend class DynamicProperty;
     friend class Property;
+    friend class PropertyString;
     friend class Transaction;
     friend class TransactionDocumentObject;
     friend class MergeDocuments;
@@ -2256,6 +2262,65 @@ private:
     [[nodiscard]] Base::ScopeGuard setDefiningTransaction();
 
 private:
+    friend class DocInfo;
+    friend class PropertyXLink;
+
+    class RecomputeDependencyRead;
+    [[nodiscard]] bool collaborationStableReadBoundaryBlocked() const noexcept;
+    // Caller holds a lifetime pin for the source document.
+    [[nodiscard]] std::unique_lock<std::recursive_mutex> tryAcquireRecomputeSourceLock();
+    [[nodiscard]] bool recomputeSourceReadBlocked() const;
+    [[nodiscard]] bool recomputeDependencyGraphTouched() const;
+    [[nodiscard]] bool mustExecuteWithAdmission(
+        const std::function<bool(const DocumentObject*)>& admit) const;
+    static std::vector<DocumentObject*> getDependencyListWithAdmission(
+        const std::vector<DocumentObject*>& objects, int options,
+        const std::function<bool(const DocumentObject*)>& admit);
+
+    class XLinkObjectRead
+    {
+    public:
+        XLinkObjectRead(Document& document,
+                        std::shared_ptr<void> pin,
+                        std::shared_ptr<Internal::RecomputeBacklinkTarget> target);
+        ~XLinkObjectRead();
+
+        XLinkObjectRead(const XLinkObjectRead&) = delete;
+        XLinkObjectRead& operator=(const XLinkObjectRead&) = delete;
+
+        [[nodiscard]] DocumentObject* object() const noexcept;
+
+    private:
+        Document& document;
+        std::shared_ptr<void> pin;
+        std::shared_ptr<Internal::RecomputeBacklinkTarget> target;
+    };
+
+    class XLinkObjectTransition
+    {
+    public:
+        explicit XLinkObjectTransition(Document& document);
+        explicit XLinkObjectTransition(Internal::RecomputeBacklinkTarget& target);
+        ~XLinkObjectTransition();
+
+        XLinkObjectTransition(const XLinkObjectTransition&) = delete;
+        XLinkObjectTransition& operator=(const XLinkObjectTransition&) = delete;
+
+    private:
+        XLinkObjectTransition(const std::size_t& readerCount,
+                              bool& transitionInProgress,
+                              const char* message);
+
+        bool& active;
+    };
+
+    // Caller holds recomputeBacklinkMutex().
+    void requireReadableXLinkObjectsLocked() const;
+    [[nodiscard]] std::unique_ptr<XLinkObjectRead> readXLinkObject(std::string_view name);
+    [[nodiscard]] std::unique_ptr<XLinkObjectRead> readAttachedXLinkObject(
+        const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected);
+    [[nodiscard]] std::unique_ptr<XLinkObjectRead> admitXLinkObjectLocked(
+        const std::shared_ptr<void>& pin, std::shared_ptr<Internal::RecomputeBacklinkTarget> target);
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document
@@ -2264,6 +2329,10 @@ private:
     std::map<int, Transaction*> mUndoMap;
     std::list<Transaction*> mRedoTransactions;
     std::map<int, Transaction*> mRedoMap;
+
+    void storeDocumentStringProperty(const PropertyString& property,
+                                     std::string& value,
+                                     std::string& replacement);
 
     struct DocumentP* d;
 

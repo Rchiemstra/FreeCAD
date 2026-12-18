@@ -79,6 +79,42 @@ private:
 };
 
 
+TEST_F(DocumentTest, fileNameSnapshotsFollowStoresAndTemporaryStatus)
+{
+    auto* document = doc();
+    document->FileName.setValue("original.FCStd");
+    const auto original = document->getFileNameSnapshot();
+    const std::unique_ptr<App::Property> saved(document->FileName.Copy());
+    std::vector<std::string> before;
+    std::vector<std::string> after;
+    const fastsignals::scoped_connection onBefore = document->signalBeforeChange.connect(
+        [&](const App::Document& owner, const App::Property& property) {
+            if (&property == &owner.FileName) {
+                before.push_back(owner.getFileNameSnapshot());
+            }
+        });
+    const fastsignals::scoped_connection onAfter = document->signalChanged.connect(
+        [&](const App::Document& owner, const App::Property& property) {
+            if (&property == &owner.FileName) {
+                after.push_back(owner.getFileNameSnapshot());
+            }
+        });
+
+    document->FileName.setValue("replacement.FCStd");
+    EXPECT_EQ(original, "original.FCStd");
+    EXPECT_EQ(document->getFileNameSnapshot(), "replacement.FCStd");
+    document->FileName.Paste(*saved);
+    EXPECT_EQ(document->getFileNameSnapshot(), original);
+    EXPECT_THAT(before, testing::ElementsAre("original.FCStd", "replacement.FCStd"));
+    EXPECT_THAT(after, testing::ElementsAre("replacement.FCStd", "original.FCStd"));
+
+    document->setStatus(App::Document::TempDoc, true);
+    EXPECT_EQ(document->getFileNameSnapshot(), document->TransientDir.getStrValue());
+    document->setStatus(App::Document::TempDoc, false);
+    EXPECT_EQ(document->getFileNameSnapshot(), original);
+}
+
+
 TEST_F(DocumentTest, addStringHasherIndicatesUnwrittenWhenNew)
 {
     // Arrange

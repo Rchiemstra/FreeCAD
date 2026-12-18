@@ -17,6 +17,7 @@ target_link_libraries(ViewDropDocking_tests_run PRIVATE
 # Standard C++ GTest tests
 add_executable(Gui_tests_run
         Assistant.cpp
+        BitmapFactoryTest.cpp
         Camera.cpp
         BodyMaterial.cpp
         CollaborationCompatibilityAdapter.cpp

@@ -67,6 +67,7 @@ namespace App
 class Document;
 class DocumentObject;
 class DocumentCollaborationService;
+class DocInfo;
 class PreparedEditExecutor;
 class GeometryJobManager;
 class CollaborationRegistry;
@@ -1102,6 +1103,7 @@ private:
 
     friend class AutoTransaction;
     friend class Document;
+    friend class DocInfo;
     friend class DocumentCollaborationService;
     friend class Internal::DocumentCollaborationServiceTestAccess;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
