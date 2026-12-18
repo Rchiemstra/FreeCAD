@@ -64,6 +64,13 @@ using namespace Gui;
 namespace
 {
 thread_local SyntheticPropertyReplay* current = nullptr;
+
+App::Document* resolveMutationGuiDocument(const App::PropertyContainer* container) noexcept
+{
+    auto* provider = dynamic_cast<const Gui::ViewProviderDocumentObject*>(container);
+    auto* object = provider ? provider->getObject() : nullptr;
+    return object ? object->getDocument() : nullptr;
+}
 }
 
 SyntheticPropertyReplay::SyntheticPropertyReplay(
@@ -117,6 +124,7 @@ ViewProviderDocumentObject::ViewProviderDocumentObject()
     OnTopWhenSelected.setEnums(OnTopEnum);
 
     sPixmap = "Feature";
+    App::retainPropertyMutationGuiResolver(&resolveMutationGuiDocument);
 }
 
 ViewProviderDocumentObject::~ViewProviderDocumentObject()
@@ -124,6 +132,7 @@ ViewProviderDocumentObject::~ViewProviderDocumentObject()
     // Make sure that the property class does not destruct our string list
     DisplayMode.setContainer(nullptr);
     DisplayMode.setEnums(nullptr);
+    App::releasePropertyMutationGuiResolver(&resolveMutationGuiDocument);
 }
 
 App::SubObjectT ViewProviderDocumentObject::getDefaultEditReference() const
@@ -207,6 +216,7 @@ const char* ViewProviderDocumentObject::detachFromDocument()
 
 bool ViewProviderDocumentObject::removeDynamicProperty(const char* name)
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     if (Application::Instance) {
         Application::Instance->ensureSharedPresentationStructureMutationAllowed();
     }
@@ -235,6 +245,7 @@ App::Property* ViewProviderDocumentObject::addDynamicProperty(
     bool hidden
 )
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     auto prop = ViewProvider::addDynamicProperty(type, name, group, doc, attr, ro, hidden);
     if (prop) {
         // transactions of view providers are also managed in App::Document.
@@ -280,6 +291,7 @@ bool ViewProviderDocumentObject::changeDynamicProperty(const App::Property* prop
 
 bool ViewProviderDocumentObject::renameDynamicProperty(App::Property* prop, const char* name)
 {
+    App::Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     const std::string oldName = prop && prop->getName() ? std::string(prop->getName())
                                                         : std::string {};
     const bool renamed = ViewProvider::renameDynamicProperty(prop, name);

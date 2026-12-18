@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <initializer_list>
 #include <map>
@@ -20,32 +21,45 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
 #include <QCryptographicHash>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QScopeGuard>
+#include <QTemporaryDir>
+
+#define BOOST_DLL_USE_STD_FS
+#include <boost/dll/runtime_symbol_info.hpp>
 
 #include <App/Application.h>
 #include <App/BackupPolicy.h>
 #include <App/CollaborationRegistry.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentFileWriter.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectPy.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/DocumentRevisionIndex.h>
 #include <App/FeatureTest.h>
+#include <App/MutationClassification.h>
 #include <App/MutationKind.h>
 #include <App/PropertyLinks.h>
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
+#include <App/RecoverySnapshot.h>
 #include <App/Transactions.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Base/Parameter.h>
 #include <Base/Reader.h>
 #include <src/App/InitApplication.h>
+#include <src/Gui/MainThreadHooks.h>
 #include <src/TimeScale.h>
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
@@ -54,6 +68,29 @@ namespace App::Internal
 class CollaborationRegistryTestAccess
 {
 public:
+    using CloseTarget = CollaborationRegistry::DocumentCloseTarget;
+    static auto prepareCloses(CollaborationRegistry& registry, std::span<const CloseTarget> targets)
+    {
+        return registry.prepareDocumentCloses(targets);
+    }
+
+    static auto prepareOne(CollaborationRegistry& registry, const Document& document)
+    {
+        return registry.prepareDocumentClose(document);
+    }
+
+    template<typename Prepared>
+    static auto completeClose(CollaborationRegistry& registry, const Document& doc, const Prepared& prepared)
+    {
+        return registry.completePreparedDocumentClose(doc, prepared);
+    }
+
+    static std::size_t reservedSlots(CollaborationRegistry& registry)
+    {
+        std::lock_guard lock(registry._mutex);
+        return static_cast<std::size_t>(std::count(registry._tombstoneOrder.begin(), registry._tombstoneOrder.end(), 0));
+    }
+
     static void setTombstonePreparationHook(void (*hook)())
     {
         CollaborationRegistry::_tombstonePreparationTestHook.store(
@@ -210,9 +247,24 @@ private:
 };
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+int batchTombstoneReservations = 0;
+void failSecondBatchTombstoneReservation()
+{
+    if (++batchTombstoneReservations == 2) {
+        throw std::bad_alloc();
+    }
+}
+
 void throwTombstonePreparationAllocationFailure()
 {
     throw std::bad_alloc();
+}
+
+struct NonStandardClosePreparationFailure {};
+
+void throwNonStandardClosePreparationFailure()
+{
+    throw NonStandardClosePreparationFailure {};
 }
 
 class TombstonePreparationHookReset
@@ -4980,6 +5032,47 @@ TEST_F(DocumentCollaborationBoundaryTest, throwingTipObserverPublishesLateRemova
     );
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, propertyMutationFrameCoversInlineNotifications)
+{
+    auto* doc = document();
+    ASSERT_NE(doc, nullptr);
+    const std::string name = doc->getName();
+    ASSERT_FALSE(doc->propertyMutationFrameActive());
+
+    bool beforeObserved = false;
+    bool beforeFrameActive = false;
+    bool changedObserved = false;
+    bool changedFrameActive = false;
+    auto beforeConnection = doc->signalBeforeChange.connect(
+        [&](const App::Document& observed, const App::Property& property) {
+            if (&observed == doc && &property == &doc->Label) {
+                beforeObserved = true;
+                beforeFrameActive = doc->propertyMutationFrameActive();
+            }
+        }
+    );
+    auto changedConnection = doc->signalChanged.connect(
+        [&](const App::Document& observed, const App::Property& property) {
+            if (&observed == doc && &property == &doc->Label) {
+                changedObserved = true;
+                changedFrameActive = doc->propertyMutationFrameActive();
+            }
+        }
+    );
+
+    doc->Label.setValue("property frame notification test");
+    beforeConnection.disconnect();
+    changedConnection.disconnect();
+
+    EXPECT_TRUE(beforeObserved);
+    EXPECT_TRUE(beforeFrameActive);
+    EXPECT_TRUE(changedObserved);
+    EXPECT_TRUE(changedFrameActive);
+    EXPECT_FALSE(doc->propertyMutationFrameActive());
+    EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, applicationCloseCrossesTheLifecycleRegistryBoundary)
 {
     App::DocumentInitFlags flags;
@@ -5144,6 +5237,599 @@ TEST_F(DocumentCollaborationBoundaryTest,
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace
+{
+constexpr auto closeAllChildTestVariable = "FREECAD_CLOSE_ALL_TEST_CHILD";
+
+QString closeAllTestName()
+{
+    const auto* test = testing::UnitTest::GetInstance()->current_test_info();
+    return QString::fromUtf8(test->test_suite_name()) + QLatin1Char('.')
+        + QString::fromUtf8(test->name());
+}
+
+bool isIsolatedCloseAllChild()
+{
+    return qEnvironmentVariable(closeAllChildTestVariable) == closeAllTestName();
+}
+
+void expectIsolatedCloseAllTest()
+{
+    const auto name = closeAllTestName();
+    QTemporaryDir userHome;
+    ASSERT_TRUE(userHome.isValid());
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto& key : environment.keys()) {
+        if (key.startsWith(QStringLiteral("GTEST_"))) {
+            environment.remove(key);
+        }
+    }
+    environment.insert(QString::fromLatin1(closeAllChildTestVariable), name);
+    environment.insert(QStringLiteral("FREECAD_USER_HOME"), userHome.path());
+    environment.remove(QStringLiteral("FREECAD_USER_DATA"));
+    environment.remove(QStringLiteral("FREECAD_USER_TEMP"));
+
+    // Coverage can run a relinked App test binary from a separate tree.
+    std::error_code executableError;
+    const auto executable = boost::dll::program_location(executableError);
+    ASSERT_FALSE(executableError) << executableError.message();
+    QProcess child;
+    child.setProcessEnvironment(environment);
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.start(QString::fromStdU16String(executable.u16string()),
+                {QStringLiteral("--gtest_filter=") + name, QStringLiteral("--gtest_brief=0"),
+                 QStringLiteral("--gtest_color=no")});
+    const int timeout = static_cast<int>(
+        tests::scaledTimeout(std::chrono::milliseconds(30'000)).count());
+    ASSERT_TRUE(child.waitForStarted(timeout)) << child.errorString().toStdString();
+    if (!child.waitForFinished(timeout)) {
+        child.kill();
+        child.waitForFinished();
+        FAIL() << "Close All child timed out\n" << child.readAll().constData();
+    }
+    const auto output = child.readAll();
+    ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << output.constData();
+    ASSERT_EQ(child.exitCode(), 0) << output.constData();
+    EXPECT_TRUE(output.contains(QByteArray("[       OK ] ") + name.toUtf8()))
+        << output.constData();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.constData();
+}
+}  // namespace
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllClosesTwoLiveDocuments)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    ASSERT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    auto* owner = document()->addObject("App::FeatureTest", "LinkOwner");
+    auto* target = later.document->addObject("App::FeatureTest", "LinkTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* link = dynamic_cast<App::PropertyLinkGlobal*>(
+        owner->addDynamicProperty("App::PropertyLinkGlobal", "ExternalTarget"));
+    ASSERT_NE(link, nullptr);
+    link->setAllowExternal(true);
+    link->setValue(target);
+    ASSERT_EQ(link->getValue(), target);
+
+    bool sawFirstPreDelete = false;
+    fastsignals::scoped_connection connection = App::GetApplication().signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (&closing != document()) {
+                return;
+            }
+            sawFirstPreDelete = true;
+            const auto firstDuringClose = App::GetApplication().collaborationRegistry().identity(firstIdentity.instanceId);
+            const auto laterDuringClose = App::GetApplication().collaborationRegistry().identity(laterIdentity.instanceId);
+            ASSERT_TRUE(firstDuringClose);
+            ASSERT_TRUE(laterDuringClose);
+            EXPECT_EQ(firstDuringClose->state, App::DocumentLifecycleState::Closing);
+            EXPECT_EQ(laterDuringClose->state, App::DocumentLifecycleState::Closing);
+            EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), later.document);
+            EXPECT_EQ(link->getValue(), target);
+        });
+
+    EXPECT_TRUE(App::GetApplication().closeAllDocuments());
+    connection.disconnect();
+    EXPECT_TRUE(sawFirstPreDelete);
+    EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+    const auto firstClosed = App::GetApplication().collaborationRegistry().identity(firstIdentity.instanceId);
+    const auto laterClosed = App::GetApplication().collaborationRegistry().identity(laterIdentity.instanceId);
+    ASSERT_TRUE(firstClosed);
+    ASSERT_TRUE(laterClosed);
+    EXPECT_EQ(firstClosed->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(laterClosed->state, App::DocumentLifecycleState::Closed);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRejectsReentrantLifecycleChangesAndResets)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    ASSERT_EQ(application.getDocuments().size(), 2u);
+
+    bool callbackRan = false;
+    fastsignals::scoped_connection connection = application.signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (&closing != document()) {
+                return;
+            }
+            callbackRan = true;
+            EXPECT_THROW(application.newDocument("CreatedDuringCloseAll"), Base::RuntimeError);
+            EXPECT_EQ(application.getDocument("CreatedDuringCloseAll"), nullptr);
+            EXPECT_FALSE(application.closeAllDocuments());
+            EXPECT_FALSE(application.closeDocument(later.name.c_str()));
+            EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+        });
+
+    ASSERT_NO_THROW(App::Application::closeDocumentsForShutdown());
+    connection.disconnect();
+    EXPECT_TRUE(callbackRan);
+    EXPECT_EQ(application.getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
+
+    // The batch guard must be released after success, so normal creation and
+    // individual close can be used again.
+    auto* reopened = application.newDocument("CreatedAfterCloseAll");
+    ASSERT_NE(reopened, nullptr);
+    const std::string reopenedName = reopened->getName();
+    EXPECT_TRUE(application.closeDocument(reopenedName.c_str()));
+    EXPECT_EQ(application.getDocument(reopenedName.c_str()), nullptr);
+    EXPECT_TRUE(application.closeAllDocuments());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, singleCloseRefusesDuringPresentationMutation)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    const std::string name = document()->getName();
+    const auto identity = document()->collaborationIdentity();
+    {
+        App::beginAtomicPresentationMutationTarget(*document());
+        const auto release = qScopeGuard([&] {
+            if (application.getDocument(name.c_str()) == document()) {
+                App::endAtomicPresentationMutationTarget(*document());
+            }
+        });
+        EXPECT_FALSE(application.closeDocument(name.c_str()));
+        ASSERT_EQ(application.getDocument(name.c_str()), document());
+        EXPECT_EQ(application.collaborationRegistry().identity(*document()), identity);
+    }
+    EXPECT_TRUE(application.closeDocument(name.c_str()));
+    EXPECT_EQ(application.getDocument(name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesWhileOneDocumentIsAlreadyClosing)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    bool observerRan = false;
+    fastsignals::scoped_connection observer = application.signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (&closing != document()) {
+                return;
+            }
+            observerRan = true;
+            const auto firstClosing = application.collaborationRegistry().identity(firstIdentity.instanceId);
+            ASSERT_TRUE(firstClosing);
+            EXPECT_EQ(firstClosing->state, App::DocumentLifecycleState::Closing);
+            EXPECT_FALSE(application.closeAllDocuments());
+            ASSERT_EQ(application.getDocument(later.name.c_str()), later.document);
+            EXPECT_EQ(application.collaborationRegistry().identity(*later.document), laterIdentity);
+        });
+    EXPECT_TRUE(application.closeDocument(firstName.c_str()));
+    observer.disconnect();
+    EXPECT_TRUE(observerRan);
+    ASSERT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_TRUE(application.closeAllDocuments());
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusalPreservesBothDocumentLanes)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    ASSERT_EQ(App::GetApplication().getDocuments().size(), 2u);
+
+    {
+        // Use the ordinary property-link access pin: it owns a real
+        // LifecyclePin on this thread and makes only the later admission fail.
+        auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+        ASSERT_TRUE(gate);
+        auto pin = App::propertyLinkPinLifetimeGate(gate);
+        ASSERT_TRUE(pin);
+        EXPECT_FALSE(App::GetApplication().closeAllDocuments());
+        ASSERT_EQ(App::GetApplication().getDocument(firstName.c_str()), document());
+        ASSERT_EQ(App::GetApplication().getDocument(later.name.c_str()), later.document);
+        EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*document()), firstIdentity);
+        EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*later.document), laterIdentity);
+
+        // Rollback reopens both lanes even before the later pin is released.
+        for (auto* doc : {document(), later.document}) {
+            auto* lane = doc->executionLane();
+            ASSERT_NE(lane, nullptr);
+            auto future = lane->postToOwner([] { return 42; });
+            ASSERT_EQ(future.wait_for(tests::scaledTimeout(std::chrono::seconds(5))), std::future_status::ready);
+            EXPECT_EQ(future.get(), 42);
+        }
+    }
+
+    EXPECT_TRUE(App::GetApplication().closeAllDocuments());
+    EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllGuiAdmissionRefusesOtherThreadAccessAndRollsBack)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+
+    {
+        std::promise<bool> acquired;
+        std::promise<void> release;
+        auto releaseSignal = release.get_future();
+        std::thread owner([&] {
+            auto pin = App::propertyLinkPinLifetimeGate(gate);
+            acquired.set_value(static_cast<bool>(pin));
+            releaseSignal.wait();
+        });
+        const auto joinOwner = qScopeGuard([&] {
+            release.set_value();
+            owner.join();
+        });
+        ASSERT_TRUE(acquired.get_future().get());
+        {
+            tests::ScopedMainThreadHooks hooks(
+                [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+            EXPECT_FALSE(application.closeAllDocuments());
+        }
+        ASSERT_EQ(application.getDocument(firstName.c_str()), document());
+        ASSERT_EQ(application.getDocument(later.name.c_str()), later.document);
+        EXPECT_EQ(application.collaborationRegistry().identity(*document()), firstIdentity);
+        EXPECT_EQ(application.collaborationRegistry().identity(*later.document), laterIdentity);
+        for (auto* doc : {document(), later.document}) {
+            auto* lane = doc->executionLane();
+            ASSERT_NE(lane, nullptr);
+            auto future = lane->postToOwner([] { return 42; });
+            ASSERT_EQ(future.wait_for(tests::scaledTimeout(std::chrono::seconds(5))), std::future_status::ready);
+            EXPECT_EQ(future.get(), 42);
+        }
+    }
+    EXPECT_TRUE(application.closeAllDocuments());
+    EXPECT_EQ(application.getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllExcludedDocumentLeavesBatchReusable)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    ASSERT_EQ(application.getDocuments().size(), 2u);
+
+    {
+        App::Document::CloseExclusionScope exclusion(*later.document);
+        EXPECT_THROW(App::Application::closeDocumentsForShutdown(), Base::RuntimeError);
+        EXPECT_EQ(application.getDocument(firstName.c_str()), document());
+        EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+        EXPECT_EQ(application.collaborationRegistry().identity(*document()), firstIdentity);
+        EXPECT_EQ(application.collaborationRegistry().identity(*later.document), laterIdentity);
+    }
+
+    // A refused batch must release the batch flag as well as leave both
+    // documents live, so an ordinary individual close remains available.
+    EXPECT_TRUE(application.closeDocument(later.name.c_str()));
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
+    EXPECT_TRUE(application.closeAllDocuments());
+    EXPECT_EQ(application.getDocument(firstName.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesChangedDocumentDuringAdmission)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    const auto originalTokens = later.document->getPersistentFileChangeTokens();
+    bool changed = false;
+    {
+        // Model the GUI admission callback without running a nested event loop.
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document& observed) {
+                    if (&observed == later.document && !changed) {
+                        changed = true;
+                        observed.Label.setValue("Changed during close admission");
+                    }
+                });
+        EXPECT_FALSE(application.closeAllDocuments());
+    }
+    EXPECT_TRUE(changed);
+    EXPECT_NE(later.document->getPersistentFileChangeTokens(), originalTokens);
+    EXPECT_EQ(application.getDocument(firstName.c_str()), document());
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_EQ(application.collaborationRegistry().identity(*document()), firstIdentity);
+    EXPECT_EQ(application.collaborationRegistry().identity(*later.document), laterIdentity);
+    EXPECT_TRUE(application.closeAllDocuments());
+    EXPECT_EQ(application.getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRechecksEpochAfterRecoveryAdmission)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto previous = later.document->collaborationIdentity();
+    const auto fileTokens = later.document->getPersistentFileChangeTokens();
+    ASSERT_EQ(application.getDocuments().size(), 2u);
+    std::optional<App::DocumentIdentity> recovered;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document& observed) {
+                    if (&observed == later.document) {
+                        recovered = application.advanceDocumentCollaborationEpoch(
+                            observed, App::RecoverySnapshotSaveOptions {}, "Recover before close");
+                    }
+                });
+        EXPECT_FALSE(application.closeAllDocuments());
+    }
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(recovered->instanceId, previous.instanceId);
+    EXPECT_NE(recovered->lifecycleEpoch, previous.lifecycleEpoch);
+    EXPECT_EQ(later.document->getPersistentFileChangeTokens(), fileTokens);
+    EXPECT_EQ(application.getDocument(firstName.c_str()), document());
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_EQ(application.collaborationRegistry().identity(*document()), firstIdentity);
+    EXPECT_EQ(application.collaborationRegistry().identity(*later.document), recovered);
+
+    EXPECT_TRUE(application.closeAllDocuments());
+    EXPECT_EQ(application.getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRollsBackWhenSecondTombstoneReservationFails)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    ScopedApplicationDocument later("zzCloseAllLater");
+    ASSERT_NE(later.document, nullptr);
+    const std::string firstName = document()->getName();
+    ASSERT_LT(firstName, later.name);
+    const auto firstIdentity = document()->collaborationIdentity();
+    const auto laterIdentity = later.document->collaborationIdentity();
+    ASSERT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    TombstonePreparationHookReset hookReset;
+    batchTombstoneReservations = 0;
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(
+        &failSecondBatchTombstoneReservation);
+    EXPECT_THROW(App::GetApplication().closeAllDocuments(), std::bad_alloc);
+    batchTombstoneReservations = 0;
+    EXPECT_THROW(App::Application::closeDocumentsForShutdown(), Base::RuntimeError);
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(
+        &throwNonStandardClosePreparationFailure);
+    EXPECT_THROW(App::Application::closeDocumentsForShutdown(), Base::RuntimeError);
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(nullptr);
+
+    ASSERT_EQ(App::GetApplication().getDocument(firstName.c_str()), document());
+    ASSERT_EQ(App::GetApplication().getDocument(later.name.c_str()), later.document);
+    EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*document()), firstIdentity);
+    EXPECT_EQ(App::GetApplication().collaborationRegistry().identity(*later.document), laterIdentity);
+    for (auto* doc : {document(), later.document}) {
+        auto* lane = doc->executionLane();
+        ASSERT_NE(lane, nullptr);
+        auto future = lane->postToOwner([] { return 42; });
+        ASSERT_EQ(future.wait_for(tests::scaledTimeout(std::chrono::seconds(5))), std::future_status::ready);
+        EXPECT_EQ(future.get(), 42);
+    }
+    EXPECT_TRUE(App::GetApplication().closeAllDocuments());
+    EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
+    EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseStagesAllBeforePublishing)
+{
+    ScopedApplicationDocument otherDocument("batchCloseOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{{document(), first}, {&other, second}}};
+    auto prepared = App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets);
+    ASSERT_TRUE(prepared);
+    ASSERT_EQ(prepared->size(), 2u);
+    EXPECT_EQ(registry.identity(*document())->state, App::DocumentLifecycleState::Closing);
+    EXPECT_EQ(registry.identity(other)->state, App::DocumentLifecycleState::Closing);
+    const auto closedSecond = App::Internal::CollaborationRegistryTestAccess::completeClose(registry, other, (*prepared)[1]);
+    const auto closedFirst = App::Internal::CollaborationRegistryTestAccess::completeClose(registry, *document(), (*prepared)[0]);
+    ASSERT_TRUE(closedFirst);
+    ASSERT_TRUE(closedSecond);
+    EXPECT_EQ(closedFirst->instanceId, first.instanceId);
+    EXPECT_EQ(closedSecond->instanceId, second.instanceId);
+    EXPECT_EQ(closedFirst->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(closedSecond->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseRejectsDuplicatesAndStaleTargets)
+{
+    ScopedApplicationDocument otherDocument("batchCloseOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    EXPECT_EQ(second.state, App::DocumentLifecycleState::Live);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> duplicate {{{document(), first}, {document(), first}}};
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, duplicate));
+    EXPECT_EQ(registry.identity(*document()), first);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{{document(), first}, {&other, second}}};
+    const auto advanced = registry.advanceEpoch(other);
+    ASSERT_TRUE(advanced);
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_EQ(registry.identity(other), advanced);
+    ASSERT_TRUE(registry.markClosing(other));
+    const auto otherClosing = registry.identity(other);
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_EQ(registry.identity(other), otherClosing);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseRejectsMissingAndUnregisteredTargets)
+{
+    ScopedApplicationDocument otherDocument("batchCloseUnregistered");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+
+    // Both are real live application documents, but this independent registry
+    // initially has neither. A failed single close must not register one.
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareOne(registry, other));
+    EXPECT_FALSE(registry.identity(other));
+    const auto first = registry.registerDocument(*document());
+
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> missing {{
+        {document(), first}, {nullptr, {}}}};
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, missing));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_FALSE(registry.identity(other));
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> unregistered {{
+        {document(), first}, {&other, {}}}};
+    EXPECT_FALSE(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, unregistered));
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_FALSE(registry.identity(other));
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseWithZeroTombstoneCapacity)
+{
+    ScopedApplicationDocument otherDocument("batchCloseZeroCapacity");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry(0);
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{
+        {document(), first}, {&other, second}}};
+
+    auto prepared = App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets);
+    ASSERT_TRUE(prepared);
+    ASSERT_EQ(prepared->size(), 2u);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+    EXPECT_EQ(registry.identity(*document())->state, App::DocumentLifecycleState::Closing);
+    EXPECT_EQ(registry.identity(other)->state, App::DocumentLifecycleState::Closing);
+
+    const auto closedFirst =
+        App::Internal::CollaborationRegistryTestAccess::completeClose(registry, *document(), (*prepared)[0]);
+    const auto closedSecond =
+        App::Internal::CollaborationRegistryTestAccess::completeClose(registry, other, (*prepared)[1]);
+    ASSERT_TRUE(closedFirst);
+    ASSERT_TRUE(closedSecond);
+    EXPECT_EQ(closedFirst->state, App::DocumentLifecycleState::Closed);
+    EXPECT_EQ(closedSecond->state, App::DocumentLifecycleState::Closed);
+    EXPECT_FALSE(registry.identity(first.instanceId));
+    EXPECT_FALSE(registry.identity(second.instanceId));
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, batchCloseRollsBackEarlierTombstoneOnFailure)
+{
+    ScopedApplicationDocument otherDocument("batchCloseOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto& other = *otherDocument.document;
+    App::CollaborationRegistry registry;
+    const auto first = registry.registerDocument(*document());
+    const auto second = registry.registerDocument(other);
+    const std::array<App::Internal::CollaborationRegistryTestAccess::CloseTarget, 2> targets {{{document(), first}, {&other, second}}};
+    TombstonePreparationHookReset hookReset;
+    batchTombstoneReservations = 0;
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(&failSecondBatchTombstoneReservation);
+    EXPECT_THROW(App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets), std::bad_alloc);
+    App::Internal::CollaborationRegistryTestAccess::setTombstonePreparationHook(nullptr);
+    EXPECT_EQ(registry.identity(*document()), first);
+    EXPECT_EQ(registry.identity(other), second);
+    EXPECT_EQ(App::Internal::CollaborationRegistryTestAccess::reservedSlots(registry), 0u);
+    auto prepared = App::Internal::CollaborationRegistryTestAccess::prepareCloses(registry, targets);
+    ASSERT_TRUE(prepared);
+    EXPECT_TRUE(App::Internal::CollaborationRegistryTestAccess::completeClose(registry, *document(), (*prepared)[0]));
+    EXPECT_TRUE(App::Internal::CollaborationRegistryTestAccess::completeClose(registry, other, (*prepared)[1]));
+}
+
 TEST_F(DocumentCollaborationBoundaryTest,
        tombstoneReservationFailurePrecedesIrrevocableClosingBoundary)
 {

@@ -30,6 +30,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <list>
@@ -286,6 +287,10 @@ struct DocumentP
     std::atomic<unsigned int> collaborationLifecycleMutationBlockDepth {0};
     std::atomic<unsigned int> collaborationStableNotificationDepth {0};
     std::atomic<unsigned int> collaborationRecomputeTeardownDepth {0};
+    // Shared so a stack guard can release its count even if a bug lets the
+    // owning Document die first (the guard then never dereferences Document).
+    std::shared_ptr<std::atomic<std::size_t>> propertyMutationFrameDepth =
+        std::make_shared<std::atomic<std::size_t>>(0);
     std::recursive_mutex collaborationCommitMutex;
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
     // against concurrent getMutationReadiness() -> mustExecute() readers (shared lock)
@@ -365,13 +370,16 @@ struct DocumentP
     // as a grant; the removal handoff is a private, consumed stack value.
     const Internal::SpreadsheetCellClearOperation* collaborationSpreadsheetCellClear {nullptr};
     std::list<Transaction*> collaborationPreparedUndoSlot;
-    // Membership outlives any one participant's transaction record. Resolve
-    // addresses through the live application map before dereferencing, then
-    // check instance identity so a reused address cannot join an old group.
+    // Membership outlives any one participant's transaction record. A member
+    // is only ever resolved through its retained lifetime gate, which refuses
+    // admission after the owning service is sealed for close, so a stale
+    // address is never dereferenced. The recorded identity rejects a reused
+    // address or a reopened document.
     struct HistoryGroupMember
     {
         Document* document;
         DocumentRevisionIdentityBinding identity;
+        std::weak_ptr<Internal::CollaborationServiceLifetimeGate> lifetime;
     };
     using HistoryGroup = std::vector<HistoryGroupMember>;
     std::map<int, std::shared_ptr<const HistoryGroup>> historyGroups;

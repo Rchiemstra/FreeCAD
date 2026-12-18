@@ -26,6 +26,7 @@
 #include <condition_variable>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -41,6 +42,7 @@
 #include <Base/Tools.h>
 
 #include "PropertyLinks.h"
+#include "private/PropertyLinkSetterScope.h"
 #include "PropertyExpressionEngine.h"
 #include "ExternalSourceDependency.h"
 #include "Expression.h"
@@ -1231,6 +1233,11 @@ void PropertyLink::resetLink()
 void PropertyLink::resetLinkNoNotify()
 {
     const bool isXLink = dynamic_cast<PropertyXLink*>(this) != nullptr;
+    if (isXLink && DocumentObject::_retireBackLinkPair(*this)) {
+        publishXLinkAttachment(*this, {});
+        _pcLink = nullptr;
+        return;
+    }
     if (_pcScope != LinkScope::Hidden && _pcLink && getContainer()
         && getContainer()->isDerivedFrom<App::DocumentObject>()) {
         auto* parent = static_cast<DocumentObject*>(getContainer());
@@ -1258,6 +1265,11 @@ void PropertyLink::setValue(App::DocumentObject* lValue)
         throw Base::ValueError("PropertyLink does not support external object");
     }
 
+    std::optional<Document::CloseExclusionScope> closeScope;
+    if (parent && parent->getDocument()) {
+        closeScope.emplace(*parent->getDocument());
+    }
+    Internal::PropertyLinkSetterScope setterScope(parent, this);
     aboutToSetValue();
 
     // maintain the back link in the DocumentObject class if it is from a document object
@@ -4539,6 +4551,19 @@ void PropertyLinkBase::breakLinks(App::DocumentObject* link,
 
 TYPESYSTEM_SOURCE(App::PropertyXLink, App::PropertyLink)
 
+namespace
+{
+
+bool usesPairedBacklinks(const PropertyXLink& link)
+{
+    const auto* parent = link.parent();
+    return parent && (typeid(*parent) == typeid(PropertyXLinkSubList)
+                      || typeid(*parent) == typeid(PropertyXLinkList)
+                      || parent->isDerivedFrom<PropertyXLinkContainer>());
+}
+
+} // namespace
+
 PropertyXLink::PropertyXLink(bool _allowPartial, PropertyLinkBase* parent)
     : parentProp(parent)
 {
@@ -4669,8 +4694,13 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue, const App::Document
     aboutToSetValue();
 
     if (!owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-        lValue->_addBackLink(owner);
-        lValue->_addBackLinkProp(getName(), owner);
+        if (usesPairedBacklinks(*this)) {
+            lValue->_addBackLinkPair(owner, *this, getName());
+        }
+        else {
+            lValue->_addBackLink(owner);
+            lValue->_addBackLinkProp(getName(), owner);
+        }
     }
 
     _pcLink = lValue;
@@ -4774,8 +4804,13 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
         resetLinkNoNotify();
     }
     if (lValue && !owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
-        lValue->_addBackLink(owner);
-        lValue->_addBackLinkProp(getName(), owner);
+        if (usesPairedBacklinks(*this)) {
+            lValue->_addBackLinkPair(owner, *this, getName());
+        }
+        else {
+            lValue->_addBackLink(owner);
+            lValue->_addBackLinkProp(getName(), owner);
+        }
     }
     if (!docInfo) {
         filePath.clear();
@@ -5740,9 +5775,23 @@ PropertyXLinkSubList::PropertyXLinkSubList()
 
 PropertyXLinkSubList::~PropertyXLinkSubList()
 {
-    // Unregister before the derived _Links state is destroyed.
+    // Unregister callbacks before touching the derived link state.
     unregisterLabelReferences();
     unregisterElementReference();
+    // PropertyCleaner detaches a queued property from its container before
+    // deleting it, and the container may already have been freed by a
+    // deferred document teardown. The child links must not call through their
+    // stale container pointers from their own destructors.
+    if (!getContainer()) {
+        detachChildLinks();
+    }
+}
+
+void PropertyXLinkSubList::detachChildLinks()
+{
+    for (auto& link : _Links) {
+        link.setContainer(nullptr);
+    }
 }
 
 namespace
@@ -5855,6 +5904,13 @@ void PropertyXLinkSubList::setValues(
         }
         validateXLinkSubListEndpoint(*this, v.first);
     }
+
+    auto* owner = dynamic_cast<DocumentObject*>(getContainer());
+    std::optional<Document::CloseExclusionScope> closeScope;
+    if (owner && owner->getDocument()) {
+        closeScope.emplace(*owner->getDocument());
+    }
+    Internal::PropertyLinkSetterScope setterScope(owner, this);
 
     atomic_change guard(*this);
 
@@ -6410,11 +6466,36 @@ std::vector<std::string> PropertyXLinkSubList::getSubValues(App::DocumentObject*
     return {};
 }
 
+void PropertyXLinkSubList::collectAttachedLinks(std::vector<DocumentObject*>& objects, bool all,
+                                               std::vector<const PropertyLinkBase*>* sources) const
+{
+    if (!all && _pcScope == LinkScope::Hidden) {
+        return;
+    }
+    objects.reserve(objects.size() + _Links.size());
+    if (sources) {
+        sources->reserve(sources->size() + _Links.size());
+    }
+    for (const auto& link : _Links) {
+        auto* object = attachedXLinkTarget(link);
+        if (object) {
+            objects.push_back(object);
+            if (sources) {
+                sources->push_back(&link);
+            }
+        }
+    }
+}
+
 void PropertyXLinkSubList::getLinks(std::vector<App::DocumentObject*>& objs,
                                     bool all,
                                     std::vector<std::string>* subs,
                                     bool newStyle) const
 {
+    if (!subs) {
+        collectAttachedLinks(objs, all, nullptr);
+        return;
+    }
     if (!all && _pcScope == LinkScope::Hidden) {
         return;
     }
@@ -6422,10 +6503,6 @@ void PropertyXLinkSubList::getLinks(std::vector<App::DocumentObject*>& objs,
     for (const auto& link : _Links) {
         auto* target = attachedXLinkTarget(link);
         if (!target) {
-            continue;
-        }
-        if (!subs) {
-            objs.push_back(target);
             continue;
         }
         auto subnames = link.getSubValues(newStyle);
@@ -6710,9 +6787,26 @@ PropertyXLinkContainer::PropertyXLinkContainer()
 
 PropertyXLinkContainer::~PropertyXLinkContainer()
 {
-    // Unregister before the derived dependency state is destroyed.
+    // Unregister callbacks before touching the derived link state.
     unregisterLabelReferences();
     unregisterElementReference();
+    // See PropertyXLinkSubList: a deferred cleaner drain can delete this
+    // property after its container is gone.
+    if (!getContainer()) {
+        detachChildLinks();
+    }
+}
+
+void PropertyXLinkContainer::detachChildLinks()
+{
+    for (auto& link : _XLinks) {
+        link.second->setContainer(nullptr);
+    }
+    if (_XLinkRestores) {
+        for (auto& info : *_XLinkRestores) {
+            info.xlink->setContainer(nullptr);
+        }
+    }
 }
 
 void PropertyXLinkContainer::afterRestore()

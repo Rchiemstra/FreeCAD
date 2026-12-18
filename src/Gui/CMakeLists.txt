@@ -1530,6 +1530,12 @@ endif ()
 target_sources(FreeCADGui PRIVATE ${FreeCADGui_SRCS})
 target_link_libraries(FreeCADGui PUBLIC ${FreeCADGui_LIBS})
 
+if(ENABLE_DEVELOPER_TESTS)
+    # Keep the test-only hook identity accessor out of production, exactly like
+    # the matching FreeCADApp test accessor.
+    target_compile_definitions(FreeCADGui PRIVATE FREECAD_DOCUMENTFILEWRITER_TEST_API)
+endif()
+
 if (MSVC)
     target_compile_definitions(FreeCADGui PRIVATE WIN32_LEAN_AND_MEAN)
     target_compile_options(FreeCADGui PRIVATE /wd4251 /wd4273 /wd4275)

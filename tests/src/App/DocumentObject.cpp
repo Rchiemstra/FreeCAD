@@ -507,6 +507,37 @@ TEST_F(DocumentObjectTest, pythonBacklinksRetainEachReturnedObject)
     EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
 }
 
+TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("RootClassificationTarget");
+    auto* link = _doc->addObject<App::Link>("RootClassificationLink");
+    auto* other = _doc->addObject<App::FeatureTest>("RootClassificationOther");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(other, nullptr);
+
+    link->setLink(-1, target);
+    ASSERT_FALSE(target->getInList().empty());
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+
+    auto* linkTargets = dynamic_cast<App::PropertyXLinkList*>(
+        link->addDynamicProperty("App::PropertyXLinkList", "AdditionalTargets"));
+    ASSERT_NE(linkTargets, nullptr);
+    linkTargets->append(target);
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+
+    auto* otherTargets = dynamic_cast<App::PropertyXLinkList*>(
+        other->addDynamicProperty("App::PropertyXLinkList", "AdditionalTargets"));
+    ASSERT_NE(otherTargets, nullptr);
+    otherTargets->append(target);
+    EXPECT_FALSE(target->hasOnlyLinkInList());
+
+    otherTargets->setValues(std::vector<App::DocumentObject*> {});
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+    linkTargets->setValues(std::vector<App::DocumentObject*> {});
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+}
+
 TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)
 {
     auto* child = _doc->addObject("App::FeatureTest", "Child");

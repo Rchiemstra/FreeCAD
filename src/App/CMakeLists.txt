@@ -284,6 +284,7 @@ SET(Document_HPP_SRCS
     EditSession.h
     MutationClassification.h
     MutationKind.h
+    private/PropertyLinkSetterScope.h
     RecoveryAdmission.h
     RecoverySnapshot.h
     DepEdge.h

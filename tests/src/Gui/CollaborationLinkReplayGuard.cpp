@@ -16,7 +16,7 @@
 #include <Gui/SyntheticPropertyReplay.h>
 #include <Gui/ViewProviderDocumentObject.h>
 #include "CollaborationGuiTestHelpers.h"
-#include <src/App/InitApplication.h>
+#include "QtApplicationEnvironment.h"
 
 #include <thread>
 
@@ -28,18 +28,7 @@ void initializeLinkReplayGui()
     if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
         qputenv("QT_QPA_PLATFORM", "offscreen");
     }
-    static int argc = 1;
-    static char executable[] = "Gui_tests_run";
-    static char* argv[] = {executable, nullptr};
-    if (!QApplication::instance()) {
-        new QApplication(argc, argv);
-    }
-    tests::initApplication();
-    if (!Gui::Application::Instance) {
-        Gui::Application::initApplication();
-        Gui::Application::initOpenInventor();
-        new Gui::Application(true);
-    }
+    Gui::Test::ensureGuiApplication();
 }
 
 bool linkTouchedProperty(App::Link* link)

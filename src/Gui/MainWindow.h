@@ -310,6 +310,8 @@ public Q_SLOTS:
      * Closes all document window.
      */
     bool closeAllDocuments(bool close = true);
+    /// Attempt a session close without showing document save dialogs.
+    bool closeForNonInteractiveSession();
     /**
      * Closes all document windows while retaining every save decision in
      * \a authorization. Documents created or changed between calls are

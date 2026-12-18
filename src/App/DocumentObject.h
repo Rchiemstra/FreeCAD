@@ -786,10 +786,22 @@ public:
      */
     void _addBackLink(DocumentObject*);
 
+    /// Tag a contribution with its generating property, even if its displayed name is empty.
+    void _addBackLink(DocumentObject* obj, const PropertyLinkBase* source);
+    void _removeBackLink(DocumentObject* obj, const PropertyLinkBase* source);
+
+    /// Add both rows and retain their target by weak identity for retirement.
+    void _addBackLinkPair(DocumentObject* obj, const PropertyLinkBase& source, const char* objProp);
+    static bool _retireBackLinkPair(const PropertyLinkBase& source) noexcept;
+
     /// internal, used by PropertyLink to maintain DAG back links
     void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
     /// internal, used by PropertyLink to maintain DAG back links
     void _addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
+    void _addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                          const PropertyLinkBase* source);
+    void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                             const PropertyLinkBase* source);
 
     /**
      * @brief Test an about to created link for circular references.
@@ -1600,6 +1612,12 @@ protected:
 
 private:
     friend class Internal::SpreadsheetCellClearOperation;
+    friend class TransactionDocumentObject;
+    const std::vector<const PropertyLinkBase*>& getOutListPropSources();
+    const std::vector<const PropertyLinkBase*>& getOutListSources() const;
+    static void collectLinkPropertyObjects(const PropertyLinkBase& property,
+                                           std::vector<DocumentObject*>& objects, bool all,
+                                           std::vector<const PropertyLinkBase*>* sources);
     bool removeDynamicPropertyForCellClear(Internal::SpreadsheetCellClearOperation& operation);
     bool removeDynamicPropertyImpl(const char* name, Property& property,
                                   Internal::SpreadsheetCellRemovalPhysical* capability);

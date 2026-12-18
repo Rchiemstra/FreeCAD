@@ -36,6 +36,7 @@
 #include <Base/Writer.h>
 
 #include "PropertyPythonObject.h"
+#include "Document.h"
 #include "DocumentObject.h"
 
 
@@ -212,6 +213,9 @@ PropertyPythonObject::~PropertyPythonObject()
 void PropertyPythonObject::setValue(const Py::Object& py)
 {
     Base::PyGILStateLocker lock;
+    Document::PropertyMutationFrameGuard frameGuard(
+        getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
     aboutToSetValue();
     this->object = py;
     hasSetValue();
@@ -230,6 +234,9 @@ PyObject* PropertyPythonObject::getPyObject()
 void PropertyPythonObject::setPyObject(PyObject* obj)
 {
     Base::PyGILStateLocker lock;
+    Document::PropertyMutationFrameGuard frameGuard(
+        getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
     aboutToSetValue();
     this->object = obj;
     hasSetValue();
@@ -288,6 +295,9 @@ std::string PropertyPythonObject::toString() const
 void PropertyPythonObject::fromString(const std::string& repr)
 {
     Base::PyGILStateLocker lock;
+    Document::PropertyMutationFrameGuard frameGuard(
+        getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
     Py::Object parsed;
     if (!parseString(repr, parsed)) {
         return;
@@ -508,6 +518,9 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         }
 
         Base::PyGILStateLocker lock;
+        Document::PropertyMutationFrameGuard frameGuard(
+            getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+        );
         Py::Object restored_object;
         try {
             if (reader.hasAttribute("module") && reader.hasAttribute("class")) {
@@ -604,6 +617,9 @@ void PropertyPythonObject::RestoreDocFile(Base::Reader& reader)
         buffer.push_back(ch);
     }
     Base::PyGILStateLocker lock;
+    Document::PropertyMutationFrameGuard frameGuard(
+        getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
     Py::Object parsed;
     if (!parseString(buffer, parsed)) {
         return;
@@ -630,6 +646,9 @@ void PropertyPythonObject::Paste(const Property& from)
 {
     if (from.is<PropertyPythonObject>()) {
         Base::PyGILStateLocker lock;
+        Document::PropertyMutationFrameGuard frameGuard(
+            getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+        );
         aboutToSetValue();
         this->object = static_cast<const PropertyPythonObject&>(from).object;
         hasSetValue();

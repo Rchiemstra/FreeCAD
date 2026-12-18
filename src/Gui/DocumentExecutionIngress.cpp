@@ -578,9 +578,10 @@ void reportDocumentSaveAdmitted(App::Document& document)
 
 bool submitDocumentClose(App::Document& document, const bool allowApplicationClose)
 {
-    // Consult exclusion before cancelling recovery or falling through to native
-    // close. Cancellation drops a queued write and its completion callback.
-    if (document.isCloseExcluded()) {
+    // Close exclusion and an active property frame both refuse close before
+    // recovery cancellation or native close. Cancellation drops a queued write
+    // and its completion callback; a running mutation may have just accepted it.
+    if (document.isCloseExcluded() || document.propertyMutationFrameActive()) {
         return false;
     }
     if (App::DocumentWouldBlock::isGuiThread()) {

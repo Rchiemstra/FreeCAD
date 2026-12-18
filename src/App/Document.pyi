@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Final, Literal, overload, Union
 from collections.abc import Callable, Sequence
 
 if TYPE_CHECKING:
-    from Part import Feature as _PartFeature
     from FreeCAD import _CompatibilityMutationResult, _CompatibilityMutationWaitHandle
 
 
@@ -437,18 +436,6 @@ class Document(PropertyContainer):
         """Return advisory session metadata, or None when the ID is unknown."""
         ...
 
-    @overload
-    def addObject(
-        self,
-        type: Literal["Part::Feature"],
-        name: str = None,
-        objProxy: object = None,
-        viewProxy: object = None,
-        attach: bool = False,
-        viewType: str = None,
-    ) -> _PartFeature: ...
-
-    @overload
     def addObject(
         self,
         type: str,
