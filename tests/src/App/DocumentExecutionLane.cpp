@@ -2212,6 +2212,66 @@ if doc.getObject("AsyncMade") is None:
 }
 
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitAdmitsOnlyOneObserver)
+{
+    struct WaitEntranceHook
+    {
+        WaitEntranceHook()
+        {
+            App::Internal::setCompatibilityWaitEntranceHookForTesting([]() noexcept {
+                PyObject* main = PyImport_AddModule("__main__");
+                PyObject* event = main
+                    ? PyDict_GetItemString(PyModule_GetDict(main), "_wait939_entered")
+                    : nullptr;
+                PyObject* result = event ? PyObject_CallMethod(event, "set", nullptr) : nullptr;
+                if (!result) {
+                    PyErr_Clear();
+                    ADD_FAILURE() << "Could not signal the admitted wait observer";
+                }
+                Py_XDECREF(result);
+            });
+        }
+        ~WaitEntranceHook()
+        {
+            App::Internal::setCompatibilityWaitEntranceHookForTesting(nullptr);
+        }
+    } hook;
+    const std::string script = std::string(R"PY(
+import threading
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+_wait939_entered = threading.Event()
+gate = threading.Event()
+results = []
+def cb():
+    assert gate.wait(10.0)
+    doc.addObject("App::FeatureTest", "ObservedOnce")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+def observe():
+    try:
+        results.append(handle["wait"](10.0))
+    except Exception as exc:
+        results.append(exc)
+worker = threading.Thread(target=observe)
+worker.start()
+try:
+    assert _wait939_entered.wait(10.0)
+    try:
+        handle["wait"](0.0)
+    except RuntimeError as exc:
+        assert "already in progress" in str(exc), exc
+    else:
+        raise AssertionError("the receipt admitted a second observer")
+finally:
+    gate.set()
+    worker.join(10.0)
+assert not worker.is_alive()
+assert len(results) == 1 and isinstance(results[0], dict) and results[0].get("committed"), results
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
 TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRetainsResultWhenConversionFails)
 {
     struct ConversionFailure
@@ -2251,6 +2311,33 @@ else:
     EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
 }
 #endif
+
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitPreservesCallbackFailure)
+{
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+def cb():
+    doc.addObject("App::FeatureTest", "RollbackFailedCallback")
+    raise ValueError("callback failed")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+try:
+    handle["wait"](10.0)
+except ValueError as exc:
+    assert "callback failed" in str(exc), exc
+else:
+    raise AssertionError("the callback error was lost")
+assert doc.getObject("RollbackFailedCallback") is None
+try:
+    handle["wait"](10.0)
+except RuntimeError as exc:
+    assert "result already consumed" in str(exc), exc
+else:
+    raise AssertionError("the callback error was returned more than once")
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
 
 // N3: a timed wait() that expires raises TimeoutError. Python 3.12 rejects %g in
 // PyErr_Format and raised SystemError, so pollers treated a timeout as failure.

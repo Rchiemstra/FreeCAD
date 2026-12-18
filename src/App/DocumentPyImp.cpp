@@ -424,6 +424,7 @@ struct AsyncWaitState
 static_assert(std::is_nothrow_move_constructible_v<AsyncMutationPayload>);
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+std::atomic<App::Internal::CompatibilityWaitEntranceHook> compatibilityWaitEntranceHook {nullptr};
 std::atomic_bool failNextCompatibilityResultConversion {false};
 #endif
 
@@ -727,6 +728,11 @@ Py::Dict preparedEditResultToPython(CollaborationPreparedEditResult result)
 }  // namespace
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+void App::Internal::setCompatibilityWaitEntranceHookForTesting(CompatibilityWaitEntranceHook hook) noexcept
+{
+    compatibilityWaitEntranceHook.store(hook);
+}
+
 void App::Internal::setCompatibilityResultConversionFailureForTesting(bool enabled) noexcept
 {
     failNextCompatibilityResultConversion.store(enabled);
@@ -2223,6 +2229,11 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                         }
                         PY_CATCH
                     }
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+                    if (const auto hook = compatibilityWaitEntranceHook.load()) {
+                        hook();
+                    }
+#endif
                     // Release the GIL while blocking on the owner-thread work.
                     if (!state->pendingResult && timeoutSecs < 0.0) {
                         Py_BEGIN_ALLOW_THREADS
