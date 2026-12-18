@@ -1314,6 +1314,7 @@ class SpreadsheetCases(unittest.TestCase):
             sheet.set("C1", "=<<Sheet History Before>>#Source.FixedValue + 2")
             sheet.setAlias("A1", "SavedResult")
             sheet.setStyle("A1", "bold")
+            sheet.setStyle("D1", "italic")
             self.doc.recompute()
             self.assertEqual((sheet.A1, sheet.B1), (9, 5))
 
@@ -1350,6 +1351,7 @@ class SpreadsheetCases(unittest.TestCase):
                 self.assertEqual((sheet.A1, sheet.B1), (9, 5))
                 self.assertEqual(sheet.getAlias("A1"), "SavedResult")
                 self.assertIn("bold", sheet.getStyle("A1"))
+                self.assertIn("italic", sheet.getStyle("D1"))
                 self.doc.redo()
                 self.doc.recompute()
                 self.assertEqual((sheet.A1, sheet.B1), (40, 50))
@@ -1376,6 +1378,7 @@ class SpreadsheetCases(unittest.TestCase):
             self.assertEqual((reopened.A1, reopened.B1), (9, 5))
             self.assertEqual(reopened.getAlias("A1"), "SavedResult")
             self.assertIn("bold", reopened.getStyle("A1"))
+            self.assertIn("italic", reopened.getStyle("D1"))
             source.Label = "Sheet History Reopened"
             self.doc.recompute()
             self.assertIn("Sheet History Reopened", reopened.getContents("B1"))
