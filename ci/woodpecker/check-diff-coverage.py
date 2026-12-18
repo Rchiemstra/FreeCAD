@@ -1468,11 +1468,21 @@ def registered_suites(init: Path) -> list[str]:
 
 
 def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
-    """(suite, needs a GUI) for registered suites of instrumented module libraries.
+    """(suite, needs a GUI) for instrumented core and module libraries.
 
-    Run these alongside any native tests to cover the module's public workflows.
+    Run selected core document workflows and registered module suites alongside
+    the native tests.
     """
     suites: list[tuple[str, bool]] = []
+    if "lib/libFreeCADApp.so" in linked_outputs:
+        registered = registered_suites(tree / "Mod" / "Test" / "Init.py")
+        if "Document" in registered:
+            document_cases = (
+                "DocumentBasicCases",
+                "DocumentGroupCases",
+                "DocumentExpressionCases",
+            )
+            suites.extend((f"Document.{case}", False) for case in document_cases)
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":
