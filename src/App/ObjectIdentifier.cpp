@@ -67,6 +67,12 @@ struct ObjectIdentifier::ReadScope::State
     std::unordered_map<const Document*, DocumentRead> documents;
     std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> objects;
     const DocumentObject* detachedOwner = nullptr;
+    struct AdmittedLabel
+    {
+        const ReadScope::OriginalDocumentLabel original;
+        Document* document;
+    };
+    std::optional<AdmittedLabel> originalLabel;
 
     Document* readDocument(const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
     {
@@ -193,6 +199,39 @@ ObjectIdentifier::ReadScope::ReadScope(const DocumentObject& detachedOwner)
 bool ObjectIdentifier::ReadScope::admit(const DocumentObject& object)
 {
     return state->readObject(&object);
+}
+
+std::optional<ObjectIdentifier::ReadScope::OriginalDocumentLabel>
+ObjectIdentifier::ReadScope::captureDocumentLabel(
+    const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
+{
+    if (!gate || !gate->fileNameState) {
+        return std::nullopt;
+    }
+    auto label = gate->fileNameState->labelSnapshot();
+    // Canonical resolution can carry a label into a subsequent identifier lookup.
+    bool unquoted = true;
+    for (const auto& other : App::GetApplication().activeCollaborationServiceLifetimeGates()) {
+        if (other == gate || !other->fileNameState) {
+            continue;
+        }
+        const auto& otherMetadata = other->fileNameState;
+        if (otherMetadata->labelSnapshot() == label) {
+            return std::nullopt;
+        }
+        unquoted &= otherMetadata->documentName != label;
+    }
+    return OriginalDocumentLabel {gate, std::move(label), unquoted};
+}
+
+void ObjectIdentifier::ReadScope::admitDocumentLabel(const OriginalDocumentLabel& original)
+{
+    const auto gate = original.gate.lock();
+    auto* document = state->readDocument(gate);
+    if (!document) {
+        throw DocumentWouldBlock("The expression's original document label is no longer admitted");
+    }
+    state->originalLabel.emplace(State::AdmittedLabel {original, document});
 }
 
 ObjectIdentifier::ReadScope::~ReadScope()
@@ -1134,6 +1173,11 @@ Document* ObjectIdentifier::getDocument(String name, bool* ambiguous) const
 
     if (scope) {
         const auto& text = name.getString();
+        if (const auto& alias = scope->state->originalLabel;
+            alias && alias->original.label == text
+            && (name.isRealString() || (!name.isForceIdentifier() && alias->original.unquoted))) {
+            return alias->document;
+        }
         std::shared_ptr<Internal::CollaborationServiceLifetimeGate> byName;
         std::shared_ptr<Internal::CollaborationServiceLifetimeGate> byLabel;
         for (const auto& gate : App::GetApplication().activeCollaborationServiceLifetimeGates()) {

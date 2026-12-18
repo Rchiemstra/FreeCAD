@@ -332,6 +332,55 @@ TEST_F(CrossDocumentExpressionRecomputeTest, dynamicExpressionHistoryFollowsDocu
     }
 }
 
+TEST_F(CrossDocumentExpressionRecomputeTest, detachedEngineReplaysRenameBeforeSourceRelabel)
+{
+    auto* input = freecad_cast<App::PropertyFloat*>(
+        _sourceObject->addDynamicProperty("App::PropertyFloat", "HistoryInput"));
+    ASSERT_NE(input, nullptr);
+    input->setValue(7);
+    _sourceObject->Integer.setValue(5);
+    _source->Label.setValue("RetainedSourceBefore");
+    const App::ObjectIdentifier drivenFloat(_drivenObject->Float);
+    const App::ObjectIdentifier drivenInteger(_drivenObject->Integer);
+    _drivenObject->setExpression(drivenFloat, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "<<RetainedSourceBefore>>#Dims.HistoryInput")));
+    _drivenObject->setExpression(drivenInteger, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "<<RetainedSourceBefore>>#Dims.Integer")));
+    ASSERT_TRUE(_source->recompute());
+    ASSERT_TRUE(_driven->recompute());
+    ASSERT_DOUBLE_EQ(_drivenObject->Float.getValue(), 7);
+    ASSERT_EQ(_drivenObject->Integer.getValue(), 5);
+
+    ASSERT_NE(_driven->openTransaction("Replace expression"), 0);
+    _drivenObject->setExpression(drivenFloat, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "42")));
+    ASSERT_TRUE(_driven->recompute());
+    _driven->commitTransaction();
+    ASSERT_NE(_driven->openTransaction("Remove expression owner"), 0);
+    _driven->removeObject("Pad");
+    _driven->commitTransaction();
+    ASSERT_EQ(_driven->getObject("Pad"), nullptr);
+
+    ASSERT_TRUE(_sourceObject->renameDynamicProperty(input, "RenamedInput"));
+    _source->Label.setValue("Retained Source After");
+    auto& application = App::GetApplication();
+    const auto reusedName = application.getUniqueDocumentName("RetainedSourceBefore");
+    auto* reused = application.newDocument(reusedName.c_str(), "RetainedSourceBefore");
+    ASSERT_NE(reused, nullptr);
+    const Base::ScopeGuard closeReused([&] { application.closeDocument(reusedName.c_str()); });
+    ASSERT_TRUE(_driven->undo());
+    ASSERT_EQ(_driven->getObject("Pad"), _drivenObject);
+    ASSERT_TRUE(_driven->undo());
+    ASSERT_TRUE(_driven->recompute());
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 7);
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 5);
+    const auto expressions = _drivenObject->ExpressionEngine.getExpressions();
+    ASSERT_EQ(expressions.size(), 2U);
+    EXPECT_NE(expressions.at(drivenFloat)->toString().find("RenamedInput"), std::string::npos);
+    EXPECT_NE(expressions.at(drivenInteger)->toString().find("Retained Source After"),
+              std::string::npos);
+}
+
 TEST_F(CrossDocumentExpressionRecomputeTest, openSourceDocumentDrivesTheDependentValue)
 {
     _drivenObject->touch();

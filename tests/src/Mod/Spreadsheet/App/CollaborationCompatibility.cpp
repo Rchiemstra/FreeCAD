@@ -1782,3 +1782,84 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, relabelUpdatesFormulaInCellUnd
         EXPECT_EQ(cellValue(), 4);
     }
 }
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, detachedSheetReplaysForeignMoveThenRename)
+{
+    ScopedTemporaryDirectory files("spreadsheet-history-move-");
+    auto& application = App::GetApplication();
+    const auto sourceName = application.getUniqueDocumentName("spreadsheetMoveOrigin");
+    auto* source = application.newDocument(sourceName.c_str());
+    ASSERT_NE(source, nullptr);
+    const Base::ScopeGuard closeSource([&] { application.closeDocument(sourceName.c_str()); });
+    const auto destinationName = application.getUniqueDocumentName("spreadsheetMoveDestination");
+    auto* destination = application.newDocument(destinationName.c_str());
+    ASSERT_NE(destination, nullptr);
+    const Base::ScopeGuard closeDestination([&] { application.closeDocument(destinationName.c_str()); });
+    auto* origin = source->addObject<App::FeatureTest>("Origin");
+    auto* target = destination->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(origin, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* input = freecad_cast<App::PropertyFloat*>(
+        origin->addDynamicProperty("App::PropertyFloat", "InputValue"));
+    ASSERT_NE(input, nullptr);
+    input->setValue(7);
+    origin->Integer.setValue(5);
+    ASSERT_TRUE(source->saveAs((files.path / "origin.FCStd").string().c_str()));
+    ASSERT_TRUE(destination->saveAs((files.path / "destination.FCStd").string().c_str()));
+    ASSERT_TRUE(_document->saveAs((files.path / "driven.FCStd").string().c_str()));
+    origin->Label.setValue("Origin channel");
+    source->Label.setValue("Move origin channel");
+
+    const auto direct = "=" + sourceName + "#Origin.InputValue + 2";
+    _sheet->setCell("A1", direct.c_str());
+    _sheet->setCell("A2", "=<<Move origin channel>>#<<Origin channel>>.InputValue + 3");
+    _sheet->setCell("A3", "=sum(A1:A2)");
+    _sheet->setCell("A4", "=<<Move origin channel>>#<<Origin channel>>.Integer + 1");
+    ASSERT_TRUE(_document->recompute());
+    const auto expectValue = [&](const char* address, long value) {
+        const auto* cell = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName(address));
+        ASSERT_NE(cell, nullptr) << address;
+        EXPECT_EQ(cell->getValue(), value) << address;
+    };
+    expectValue("A1", 9);
+    expectValue("A2", 10);
+    expectValue("A3", 19);
+    expectValue("A4", 6);
+
+    ASSERT_NE(_document->openTransaction("Replace formulas"), 0);
+    _sheet->setCell("A1", "=40");
+    _sheet->setCell("A2", "=50");
+    ASSERT_TRUE(_document->recompute());
+    _document->commitTransaction();
+    ASSERT_NE(_document->openTransaction("Remove sheet"), 0);
+    _document->removeObject("Sheet");
+    _document->commitTransaction();
+    ASSERT_EQ(_document->getObject("Sheet"), nullptr);
+
+    auto* moved = freecad_cast<App::PropertyFloat*>(origin->moveDynamicProperty(input, target));
+    ASSERT_NE(moved, nullptr);
+    ASSERT_TRUE(target->renameDynamicProperty(moved, "MovedInput"));
+    moved->setValue(10);
+    source->Label.setValue("Move origin after relabel");
+    ASSERT_TRUE(_document->undo());
+    ASSERT_EQ(_document->getObject("Sheet"), _sheet);
+    ASSERT_TRUE(_document->undo());
+    ASSERT_TRUE(_document->recompute());
+    expectValue("A1", 12);
+    expectValue("A2", 13);
+    expectValue("A3", 25);
+    expectValue("A4", 6);
+    for (const char* address : {"A1", "A2"}) {
+        const auto* cell = _sheet->getCell(App::CellAddress(address));
+        ASSERT_NE(cell, nullptr);
+        std::string formula;
+        ASSERT_TRUE(cell->getStringContent(formula));
+        EXPECT_NE(formula.find(destinationName + "#Target.MovedInput"), std::string::npos) << formula;
+    }
+    const auto* relabeledCell = _sheet->getCell(App::CellAddress("A4"));
+    ASSERT_NE(relabeledCell, nullptr);
+    std::string formula;
+    ASSERT_TRUE(relabeledCell->getStringContent(formula));
+    EXPECT_NE(formula.find("<<Move origin after relabel>>"), std::string::npos) << formula;
+
+}

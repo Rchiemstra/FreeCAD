@@ -795,9 +795,11 @@ void PropertyExpressionContainer::rewriteDynamicPropertyPaths(
     to.name = newName;
     const std::map<ObjectIdentifier, ObjectIdentifier> paths {
         {from.bind(source), to.bind(destination)}};
+    const auto originalLabel = ObjectIdentifier::ReadScope::captureDocumentLabel(
+        from.attachment.lifetimeGate.lock());
 
     visitExpressionContainers([&](auto& container) { container.renameObjectIdentifiers(paths); },
-        [from, to, move](auto& container, const DocumentObject& owner) {
+        [from, to, move, originalLabel](auto& container, const DocumentObject& owner) {
             if (move) {
                 const auto state = move->load(std::memory_order_acquire);
                 if (state == MovePublication::State::Failed) {
@@ -813,6 +815,9 @@ void PropertyExpressionContainer::rewriteDynamicPropertyPaths(
             if (!oldOwner || !newOwner || !scope.admit(*oldOwner->object())
                 || !scope.admit(*newOwner->object())) {
                 throw Base::RuntimeError("Dynamic property owner attachment changed");
+            }
+            if (originalLabel) {
+                scope.admitDocumentLabel(*originalLabel);
             }
             container.rewriteRetainedObjectIdentifiers({
                 {from.bind(*oldOwner->object()), to.bind(*newOwner->object())}}, owner);
