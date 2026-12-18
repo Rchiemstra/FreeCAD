@@ -245,6 +245,77 @@ protected:
     App::FeatureTest* _drivenObject {};
 };
 
+TEST_F(CrossDocumentExpressionRecomputeTest, copyOnLinkReplacePreservesIndependentExpression)
+{
+    auto* original = _driven->addObject<App::FeatureTest>("OriginalInput");
+    auto* replacement = _driven->addObject<App::FeatureTest>("ReplacementInput");
+    auto* independent = _driven->addObject<App::FeatureTest>("IndependentInput");
+    ASSERT_TRUE(original && replacement && independent);
+    original->Integer.setValue(7);
+    replacement->Integer.setValue(11);
+    independent->Float.setValue(13.0);
+
+    const App::ObjectIdentifier integerPath(_drivenObject->Integer);
+    const App::ObjectIdentifier floatPath(_drivenObject->Float);
+    _drivenObject->setExpression(integerPath, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "OriginalInput.Integer + 2")));
+    _drivenObject->setExpression(floatPath, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "IndependentInput.Float + 1")));
+    ASSERT_TRUE(_driven->recompute());
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 9);
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 14.0);
+
+    const auto& engine = _drivenObject->ExpressionEngine;
+    std::unique_ptr<App::Property> property(
+        engine.CopyOnLinkReplace(_drivenObject, original, replacement));
+    const auto* copy = freecad_cast<App::PropertyExpressionEngine*>(property.get());
+    ASSERT_NE(copy, nullptr);
+    const auto copiedExpressions = copy->getExpressions();
+    const auto originalExpressions = engine.getExpressions();
+    ASSERT_EQ(copiedExpressions.size(), 2U);
+    ASSERT_EQ(originalExpressions.size(), 2U);
+    EXPECT_EQ(copiedExpressions.at(integerPath)->toString(), "ReplacementInput.Integer + 2");
+    EXPECT_EQ(originalExpressions.at(integerPath)->toString(), "OriginalInput.Integer + 2");
+    EXPECT_EQ(copiedExpressions.at(floatPath)->toString(), "IndependentInput.Float + 1");
+    EXPECT_EQ(originalExpressions.at(floatPath)->toString(), "IndependentInput.Float + 1");
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 9);
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 14.0);
+}
+
+TEST_F(CrossDocumentExpressionRecomputeTest, copyOnImportExternalPreservesIndependentExpression)
+{
+    // The local object represents an already imported external source.
+    auto* imported = _driven->addObject<App::FeatureTest>("ImportedDims");
+    auto* independent = _driven->addObject<App::FeatureTest>("IndependentInput");
+    ASSERT_TRUE(imported && independent);
+    imported->Float.setValue(_sourceObject->Float.getValue());
+    independent->Integer.setValue(12);
+    const App::ObjectIdentifier floatPath(_drivenObject->Float);
+    const App::ObjectIdentifier integerPath(_drivenObject->Integer);
+    _drivenObject->setExpression(integerPath, std::shared_ptr<App::Expression>(
+        App::Expression::parse(_drivenObject, "IndependentInput.Integer + 1")));
+    ASSERT_TRUE(_driven->recompute());
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 13);
+
+    const auto& engine = _drivenObject->ExpressionEngine;
+    const std::string sourceExpression = _sourceName + "#Dims.Float";
+    std::unique_ptr<App::Property> property(engine.CopyOnImportExternal({
+        {_sourceObject->getExportName(true), imported->getNameInDocument()}}));
+    const auto* copy = freecad_cast<App::PropertyExpressionEngine*>(property.get());
+    ASSERT_NE(copy, nullptr);
+    const auto copiedExpressions = copy->getExpressions();
+    const auto originalExpressions = engine.getExpressions();
+    ASSERT_EQ(copiedExpressions.size(), 2U);
+    ASSERT_EQ(originalExpressions.size(), 2U);
+    EXPECT_EQ(copiedExpressions.at(floatPath)->toString(), "ImportedDims.Float");
+    EXPECT_EQ(originalExpressions.at(floatPath)->toString(), sourceExpression);
+    EXPECT_EQ(copiedExpressions.at(integerPath)->toString(), "IndependentInput.Integer + 1");
+    EXPECT_EQ(originalExpressions.at(integerPath)->toString(), "IndependentInput.Integer + 1");
+    EXPECT_DOUBLE_EQ(_drivenObject->Float.getValue(), 6.0);
+    EXPECT_EQ(_drivenObject->Integer.getValue(), 13);
+}
+
 TEST_F(CrossDocumentExpressionRecomputeTest, runtimeLinkDiscoveryFollowsOwnerAttachment)
 {
     _drivenObject->setExpression(App::ObjectIdentifier(_drivenObject->Float), {});
