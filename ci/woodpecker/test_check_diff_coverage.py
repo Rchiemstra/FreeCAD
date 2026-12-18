@@ -920,6 +920,31 @@ class ToolSmokeTests(unittest.TestCase):
                     self.assertEqual(gate.functional_suites(tree, [output]), suite)
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
 
+    def test_core_app_instrumentation_selects_headless_document_cases(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['BaseTests', 'Document']\n")
+            outputs = ["lib/libFreeCADApp.so"]
+            document_cases = [
+                ("Document.DocumentBasicCases", False),
+                ("Document.DocumentGroupCases", False),
+                ("Document.DocumentExpressionCases", False),
+            ]
+            self.assertEqual(gate.functional_suites(tree, outputs), document_cases)
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
+            part_init = tree / "Mod" / "Part" / "Init.py"
+            part_init.parent.mkdir(parents=True)
+            part_init.write_text("App.__unit_test__ += ['TestPartApp']\n")
+            self.assertEqual(
+                gate.functional_suites(tree, outputs + ["Mod/Part/Part.so"]),
+                document_cases + [("TestPartApp", False)],
+            )
+            init.write_text("FreeCAD.__unit_test__ += ['BaseTests']\n")
+            self.assertEqual(gate.functional_suites(tree, outputs), [])
+
     def test_functional_suites_cover_instrumented_app_and_gui_libraries(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
