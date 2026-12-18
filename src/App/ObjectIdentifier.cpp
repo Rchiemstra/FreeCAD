@@ -1382,12 +1382,15 @@ Property* ObjectIdentifier::resolveProperty(const App::DocumentObject* obj,
                                             int& ptype) const
 {
     auto* scope = ReadScope::current;
-    if (!obj || (scope && !scope->state->readObject(obj))) {
+    const auto admit = [scope](const DocumentObject* object) {
+        return object && (!scope || scope->state->readObject(object));
+    };
+    if (!admit(obj)) {
         return nullptr;
     }
     if (!subObjectName.getString().empty()) {
         sobj = obj->getSubObject(subObjectName.toString().c_str());
-        if (!sobj || (scope && !scope->state->readObject(sobj))) {
+        if (!admit(sobj)) {
             return nullptr;
         }
         obj = sobj;
