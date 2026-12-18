@@ -706,7 +706,9 @@ class TestIsolateSelectionGui(unittest.TestCase):
         self.assertOriginal(self.other)
         for command in (isolate, exit_isolation):
             resources = command.GetResources()
-            self.assertFalse(QtGui.QIcon(":/icons/" + resources["Pixmap"] + ".svg").isNull())
+            path = ":/icons/" + resources["Pixmap"] + ".svg"
+            self.assertFalse(QtGui.QPixmap(path).isNull(), path)
+            self.assertFalse(QtGui.QIcon(path).pixmap(32, 32).isNull(), path)
         self.Gui.activeDocument().resetEdit()
         self.assertFalse(isolate.IsActive())
         self.assertFalse(exit_isolation.IsActive())
