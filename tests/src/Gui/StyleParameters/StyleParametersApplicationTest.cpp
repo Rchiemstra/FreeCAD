@@ -25,7 +25,7 @@
 
 #include <QString>
 
-#include "src/App/InitApplication.h"
+#include "QtApplicationEnvironment.h"
 
 #include <Gui/Application.h>
 #include <Gui/StyleParameters/ParameterManager.h>
@@ -39,10 +39,8 @@ protected:
 
     static void SetUpTestSuite()
     {
-        tests::initApplication();
-        // Gui::Application is process-wide. Reuse it when an earlier fixture has already
-        // initialized the real GUI; this suite must also remain runnable on its own.
-        app = Application::Instance ? Application::Instance : new Application(true);
+        Gui::Test::ensureGuiApplication();
+        app = Application::Instance;
     }
 
     void SetUp() override

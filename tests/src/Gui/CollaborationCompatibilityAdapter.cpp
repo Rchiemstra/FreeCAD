@@ -46,6 +46,7 @@
 #include <Gui/ViewProviderDocumentObject.h>
 #include <Gui/ViewProviderGeometryObject.h>
 #include "CollaborationGuiTestHelpers.h"
+#include "QtApplicationEnvironment.h"
 #include <src/App/InitApplication.h>
 
 namespace App::Internal
@@ -83,23 +84,14 @@ Gui::CollaborationCompatibilityCommit completingCommit(int& calls)
     };
 }
 
+constexpr auto canonicalSaveChild = "FREECAD_GUI_CANONICAL_SAVE_CHILD";
+
 void initializeCompatibilityGui()
 {
     if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
         qputenv("QT_QPA_PLATFORM", "offscreen");
     }
-    static int argc = 1;
-    static char executable[] = "Gui_tests_run";
-    static char* argv[] = {executable, nullptr};
-    if (!QApplication::instance()) {
-        new QApplication(argc, argv);
-    }
-    tests::initApplication();
-    if (!Gui::Application::Instance) {
-        Gui::Application::initApplication();
-        Gui::Application::initOpenInventor();
-        new Gui::Application(true);
-    }
+    Gui::Test::ensureGuiApplication(!qEnvironmentVariableIsSet(canonicalSaveChild));
 }
 
 class CollaborationCompatibilityIntegrationTest: public ::testing::Test
@@ -179,6 +171,17 @@ TEST(CollaborationCompatibilityAdapterTest, everyPersonalActionBypassesCommitAnd
 TEST_F(CollaborationCompatibilityIntegrationTest,
        canonicalSaveDoesNotRequireMainWindowWithThumbnailEnabledOrDisabled)
 {
+    if (!qEnvironmentVariableIsSet(canonicalSaveChild)) {
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral(
+                "CollaborationCompatibilityIntegrationTest."
+                "canonicalSaveDoesNotRequireMainWindowWithThumbnailEnabledOrDisabled"
+            ),
+            QString::fromLatin1(canonicalSaveChild)
+        );
+        return;
+    }
+
     ASSERT_EQ(Gui::MainWindow::getInstance(), nullptr);
     ASSERT_TRUE(_guiDocument->getMDIViews().empty());
 

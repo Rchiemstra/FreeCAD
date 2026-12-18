@@ -3,27 +3,190 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <QApplication>
 #include <QCursor>
+#include <QDir>
 #include <QFile>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QStyle>
 #include <QStyleOption>
+#include <QTemporaryDir>
 #include <QWindow>
 #include <QtTest/QTest>
 
+#include <App/MainThreadSignal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
+#include <Gui/Application.h>
 #include <Gui/DockWidget.h>
+#include <Gui/MainWindow.h>
+#include <src/App/InitApplication.h>
 
 namespace
 {
+
+constexpr auto floatingDockHookLeakChild = "FREECAD_FLOATING_DOCK_HOOK_LEAK_CHILD";
+
+void ensureGuiForFloatingDockHookTest()
+{
+    if (!QApplication::instance()) {
+        static int argc = 1;
+        static char executable[] = "Gui_tests_run";
+        static char* argv[] = {executable, nullptr};
+        new QApplication(argc, argv);
+    }
+    tests::initApplication();
+    if (!Gui::Application::Instance) {
+        Gui::Application::initApplication();
+        Gui::Application::initOpenInventor();
+        new Gui::Application(true);
+    }
+    if (!Gui::MainWindow::getInstance()) {
+        new Gui::MainWindow();
+    }
+}
+
+class FloatingDockHookLeakFixture: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        ensureGuiForFloatingDockHookTest();
+    }
+
+    void SetUp() override
+    {
+        ASSERT_NE(Gui::Application::Instance, nullptr);
+        ASSERT_TRUE(App::MainThreadSignalConfig::hasHooks());
+    }
+
+    void TearDown() override
+    {
+        if (qEnvironmentVariableIsSet(floatingDockHookLeakChild)) {
+            // Reproduce a pre-fix fixture teardown that left Gui::Application
+            // alive without any main-thread hooks.
+            static_cast<void>(App::Test::exchangeMainThreadSignalHooks({}));
+        }
+    }
+};
+
+TEST_F(FloatingDockHookLeakFixture, leavesApplicationWithoutHooks)
+{
+    // In the child run the listener must blame this fixture and restore the
+    // genuine application hooks before the following tests.
+}
+
+TEST(FloatingDockHooksRegression, historyScrollUsesMainThread)
+{
+    ensureGuiForFloatingDockHookTest();
+    auto* window = Gui::MainWindow::getInstance();
+    ASSERT_NE(window, nullptr);
+    auto* history = window->findChild<QListWidget*>(QStringLiteral("documentChangeHistory"));
+    ASSERT_NE(history, nullptr);
+    history->clear();
+    history->addItem(QStringLiteral("ticket-531"));
+    const auto mainThread = std::this_thread::get_id();
+    std::thread::id callbackThread {};
+    std::promise<void> finished;
+    auto done = finished.get_future();
+    std::thread worker([&] {
+        App::MainThreadSignalConfig::invoke(
+            [&] {
+                callbackThread = std::this_thread::get_id();
+                history->scrollToBottom();
+            },
+            false
+        );
+        finished.set_value();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (done.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::fputs(
+                "history scroll worker did not return within 5s; aborting before test state expires\n",
+                stderr
+            );
+            std::abort();
+        }
+        QApplication::processEvents();
+    }
+    worker.join();
+    static_cast<void>(App::MainThreadSignalConfig::serviceMarshalledTasks(
+        std::chrono::milliseconds(0)
+    ));
+    EXPECT_EQ(callbackThread, mainThread);
+}
+
+TEST(FloatingDockHooksRegression, restoresHooksBeforeFloatingDockVictim)
+{
+    if (qEnvironmentVariableIsSet(floatingDockHookLeakChild)) {
+        return;
+    }
+    ensureGuiForFloatingDockHookTest();
+    QTemporaryDir childHome;
+    ASSERT_TRUE(childHome.isValid());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QString::fromLatin1(floatingDockHookLeakChild), QStringLiteral("1"));
+    env.insert(QStringLiteral("FREECAD_USER_HOME"), childHome.path());
+    env.insert(QStringLiteral("HOME"), childHome.path());
+    env.insert(QStringLiteral("TMPDIR"), childHome.path());
+    env.insert(QStringLiteral("XDG_CONFIG_HOME"), childHome.filePath(QStringLiteral("config")));
+    env.insert(QStringLiteral("XDG_DATA_HOME"), childHome.filePath(QStringLiteral("data")));
+    env.remove(QStringLiteral("GTEST_TOTAL_SHARDS"));
+    env.remove(QStringLiteral("GTEST_SHARD_INDEX"));
+    env.remove(QStringLiteral("GTEST_SHARD_STATUS_FILE"));
+    env.remove(QStringLiteral("GTEST_OUTPUT"));
+
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.setWorkingDirectory(QDir::currentPath());
+    child.start(
+        QCoreApplication::applicationFilePath(),
+        {
+            QStringLiteral(
+                "--gtest_filter=FloatingDockHookLeakFixture.leavesApplicationWithoutHooks:"
+                "FloatingDockHooksRegression.historyScrollUsesMainThread:"
+                "FloatingWindows/DockWidgetTest."
+                "applicationFilterLeavesOtherMainWindowsDocksAlone/1"
+            ),
+            QStringLiteral("--gtest_repeat=1"),
+        }
+    );
+    ASSERT_TRUE(child.waitForStarted(10000)) << child.errorString().toStdString();
+    if (!child.waitForFinished(120000)) {
+        child.kill();
+        child.waitForFinished(5000);
+        FAIL() << "the floating-dock hook regression child did not finish";
+    }
+    const auto output = child.readAllStandardOutput() + child.readAllStandardError();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit) << output.toStdString();
+    EXPECT_EQ(child.exitCode(), 1) << output.toStdString();
+    EXPECT_TRUE(output.contains(
+        "[  FAILED  ] FloatingDockHookLeakFixture.leavesApplicationWithoutHooks"
+    )) << output.toStdString();
+    EXPECT_TRUE(output.contains(
+        "[       OK ] FloatingDockHooksRegression.historyScrollUsesMainThread"
+    )) << output.toStdString();
+    EXPECT_TRUE(output.contains(
+        "[       OK ] FloatingWindows/DockWidgetTest."
+        "applicationFilterLeavesOtherMainWindowsDocksAlone/1"
+    )) << output.toStdString();
+}
 
 class ScopedFloatingDockWindowEventFilter: public Gui::FloatingDockWindowEventFilter
 {
@@ -69,6 +232,10 @@ protected:
 
     void SetUp() override
     {
+        if (Gui::Application::Instance) {
+            EXPECT_TRUE(App::MainThreadSignalConfig::hasHooks())
+                << "floating-dock tests must run with the GUI application hooks installed";
+        }
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         syncEvents();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);

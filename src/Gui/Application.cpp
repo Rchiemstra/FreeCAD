@@ -89,6 +89,9 @@
 #include "Application.h"
 #include "AutoSaver.h"
 #include "DocumentPresentationCapture.h"
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+#include "private/GuiMainThreadSignalTestHooks.h"
+#endif
 #include "ApplicationPy.h"
 #include "AxisOriginPy.h"
 #include "BitmapFactory.h"
@@ -624,6 +627,16 @@ void qtInvokeOnMain(std::function<void()>&& fn, bool blocking)
         result.get();
     }
 }
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace Test
+{
+App::Test::MainThreadSignalHooks mainThreadSignalHooks() noexcept
+{
+    return {&qtIsMainThread, &qtInvokeOnMain, &qtServiceMarshalledTasks};
+}
+}  // namespace Test
+#endif
 
 }  // namespace Gui
 
