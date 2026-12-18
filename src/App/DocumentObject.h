@@ -622,6 +622,13 @@ public:
      */
     const std::vector<App::DocumentObject*>& getInList() const;
 
+    /** Whether any direct backlink exists, including foreign backlinks. */
+    bool hasInList() const;
+
+    /// True if every direct backlink source is an App::Link (also true when empty).
+    bool hasOnlyLinkInList() const;
+
+
     /**
      * @brief Get a list of dependency edges that link to this object.
      *

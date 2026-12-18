@@ -30,6 +30,8 @@ struct RecomputeBacklink
 {
     std::weak_ptr<RecomputeBacklinkTarget> dependent;
     const PropertyLinkBase* property {nullptr};
+    // Source classification captured with the direct backlink.
+    bool sourceIsLink {false};
 };
 
 // An object owns its token for its whole lifetime. Backlinks only hold weak

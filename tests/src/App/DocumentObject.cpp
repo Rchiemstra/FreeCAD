@@ -3,11 +3,17 @@
 #include "gtest/gtest.h"
 #include <gmock/gmock.h>
 
+#include <algorithm>
+#include <QScopeGuard>
+
 #include <src/App/InitApplication.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentObject.h>
+#include <App/FeatureTest.h>
+#include <App/Link.h>
+#include <App/PropertyLinks.h>
 #include <App/GeoFeatureGroupExtension.h>
 #include <Base/Interpreter.h>
 
@@ -40,6 +46,100 @@ protected:
     // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 };
 
+
+TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("RootClassificationTarget");
+    auto* link = _doc->addObject<App::Link>("RootClassificationLink");
+    auto* other = _doc->addObject<App::FeatureTest>("RootClassificationOther");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(other, nullptr);
+
+    const auto containsTarget = [target](const auto& roots) {
+        return std::ranges::find(roots, target) != roots.end();
+    };
+    EXPECT_TRUE(containsTarget(_doc->getRootObjects()));
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
+
+    link->setLink(-1, target);
+    ASSERT_FALSE(target->getInList().empty());
+    EXPECT_FALSE(containsTarget(_doc->getRootObjects()));
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+
+    auto* linkTargets = dynamic_cast<App::PropertyXLinkList*>(
+        link->addDynamicProperty("App::PropertyXLinkList", "AdditionalTargets"));
+    ASSERT_NE(linkTargets, nullptr);
+    linkTargets->append(target);
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+
+    auto* otherTargets = dynamic_cast<App::PropertyXLinkList*>(
+        other->addDynamicProperty("App::PropertyXLinkList", "AdditionalTargets"));
+    ASSERT_NE(otherTargets, nullptr);
+    otherTargets->append(target);
+    EXPECT_FALSE(target->hasOnlyLinkInList());
+    EXPECT_FALSE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
+
+    otherTargets->setValues(std::vector<App::DocumentObject*> {});
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+    linkTargets->setValues(std::vector<App::DocumentObject*> {});
+    EXPECT_FALSE(containsTarget(_doc->getRootObjects()));
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
+    EXPECT_TRUE(target->hasOnlyLinkInList());
+}
+
+TEST_F(DocumentObjectTest, moveKeepsSharedInputAndMovesUnsharedInput)
+{
+    auto& application = App::GetApplication();
+    const auto destinationName = application.getUniqueDocumentName("MoveDestination");
+    auto* destination = application.newDocument(destinationName.c_str());
+    ASSERT_NE(destination, nullptr);
+    const auto closeDestination = qScopeGuard([&] {
+        application.closeDocument(destinationName.c_str());
+    });
+
+    auto* moving = _doc->addObject<DocumentObject>("Moving");
+    auto* remaining = _doc->addObject<DocumentObject>("Remaining");
+    auto* shared = _doc->addObject<DocumentObject>("SharedInput");
+    auto* exclusive = _doc->addObject<DocumentObject>("ExclusiveInput");
+    ASSERT_NE(moving, nullptr);
+    ASSERT_NE(remaining, nullptr);
+    ASSERT_NE(shared, nullptr);
+    ASSERT_NE(exclusive, nullptr);
+    auto* movingShared = freecad_cast<App::PropertyLink*>(
+        moving->addDynamicProperty("App::PropertyLink", "Shared"));
+    auto* movingExclusive = freecad_cast<App::PropertyLink*>(
+        moving->addDynamicProperty("App::PropertyLink", "Exclusive"));
+    auto* remainingShared = freecad_cast<App::PropertyLink*>(
+        remaining->addDynamicProperty("App::PropertyLink", "Shared"));
+    ASSERT_NE(movingShared, nullptr);
+    ASSERT_NE(movingExclusive, nullptr);
+    ASSERT_NE(remainingShared, nullptr);
+    movingShared->setValue(shared);
+    movingExclusive->setValue(exclusive);
+    remainingShared->setValue(shared);
+
+    auto* result = destination->moveObject(moving, true);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->getDocument(), destination);
+    EXPECT_EQ(_doc->getObject("Moving"), nullptr);
+    EXPECT_EQ(_doc->getObject("ExclusiveInput"), nullptr);
+    EXPECT_EQ(_doc->getObject("SharedInput"), shared);
+    EXPECT_EQ(remainingShared->getValue(), shared);
+    auto* copiedShared = destination->getObject("SharedInput");
+    auto* copiedExclusive = destination->getObject("ExclusiveInput");
+    ASSERT_NE(copiedShared, nullptr);
+    ASSERT_NE(copiedExclusive, nullptr);
+    EXPECT_NE(copiedShared, shared);
+    auto* resultShared = freecad_cast<App::PropertyLink*>(result->getPropertyByName("Shared"));
+    auto* resultExclusive = freecad_cast<App::PropertyLink*>(result->getPropertyByName("Exclusive"));
+    ASSERT_NE(resultShared, nullptr);
+    ASSERT_NE(resultExclusive, nullptr);
+    EXPECT_EQ(resultShared->getValue(), copiedShared);
+    EXPECT_EQ(resultExclusive->getValue(), copiedExclusive);
+}
 
 TEST_F(DocumentObjectTest, getSubObjectList)
 {

@@ -10259,7 +10259,7 @@ DocumentObject* Document::moveObject(DocumentObject* obj, const bool recursive)
         if (!o) {
             continue;
         }
-        if (iter == ids.rbegin() || o->getInList().empty()) {
+        if (iter == ids.rbegin() || !o->hasInList()) {
             that->removeObject(o->getNameInDocument());
         }
     }
@@ -10445,7 +10445,7 @@ std::vector<DocumentObject*> Document::getRootObjects() const
     std::vector<DocumentObject*> ret;
 
     for (auto objectIt : d->objectArray) {
-        if (objectIt->getInList().empty()) {
+        if (!objectIt->hasInList()) {
             ret.push_back(objectIt);
         }
     }
@@ -10457,22 +10457,9 @@ std::vector<DocumentObject*> Document::getRootObjectsIgnoreLinks() const
 {
     std::vector<DocumentObject*> ret;
 
-    for (const auto &objectIt : d->objectArray) {
-        auto list = objectIt->getInList();
-        bool noParents = list.empty();
-
-        if (!noParents) {
-            // App::Document getRootObjects returns the root objects of the dependency graph.
-            // So if an object is referenced by an App::Link, it will not be returned by that
-            // function. So here, as we want the tree-root level objects, we check if all the
-            // parents are links. In which case it's still a root object.
-            noParents = std::all_of(list.cbegin(), list.cend(), [](DocumentObject* obj) {
-                return obj->isDerivedFrom<Link>();
-            });
-        }
-
-        if (noParents) {
-            ret.push_back(objectIt);
+    for (const auto& object : d->objectArray) {
+        if (object->hasOnlyLinkInList()) {
+            ret.push_back(object);
         }
     }
 
