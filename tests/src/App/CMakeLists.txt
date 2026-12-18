@@ -49,6 +49,7 @@ add_executable(App_tests_run
         ProjectFile.cpp
         PreparedEdit.cpp
         PreparedEditExecutor.cpp
+        PropertyCleaner.cpp
         PropertyFile.cpp
         Property.h
         Property.cpp

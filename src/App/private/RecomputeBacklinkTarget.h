@@ -17,12 +17,20 @@ namespace App
 {
 class Document;
 class DocumentObject;
+class PropertyLinkBase;
 }
 
 namespace App::Internal
 {
 
 struct CollaborationServiceLifetimeGate;
+struct RecomputeBacklinkTarget;
+
+struct RecomputeBacklink
+{
+    std::weak_ptr<RecomputeBacklinkTarget> dependent;
+    const PropertyLinkBase* property {nullptr};
+};
 
 // An object owns its token for its whole lifetime. Backlinks only hold weak
 // references, so a reader can decide whether a dependent is still attached
@@ -54,10 +62,13 @@ struct RecomputeBacklinkTarget
     std::size_t xlinkReaders {0};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};
+    // Sources aligned with the owning object's cached out-list rows.
+    std::vector<const PropertyLinkBase*> outListSources;
+    std::vector<const PropertyLinkBase*> outListPropSources;
     std::vector<DocumentObject*> inList;
     std::vector<DepEdge> inListProp;
-    std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputeBacklinks;
-    std::vector<std::weak_ptr<RecomputeBacklinkTarget>> recomputePropertyBacklinks;
+    std::vector<RecomputeBacklink> recomputeBacklinks;
+    std::vector<RecomputeBacklink> recomputePropertyBacklinks;
 };
 
 // Protects the backlink vectors, their parallel tokens, and `attached`.

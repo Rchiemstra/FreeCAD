@@ -94,6 +94,7 @@
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/DocumentP.h"
 #include "private/RecomputeBacklinkTarget.h"
+#include "private/PropertyLinkSetterScope.h"
 #include "Application.h"
 #include "AutoTransaction.h"
 #include "BackupPolicy.h"
@@ -7755,13 +7756,14 @@ void Document::settleRecomputedFeature(DocumentObject& object)
                 }
                 const auto& edge = object._recomputeBacklinkTarget->inListProp[i];
                 if (edge.toProp.empty() || object.touchedProps.contains(edge.toProp)) {
-                    capture(object._recomputeBacklinkTarget->recomputePropertyBacklinks[i], edge.fromProp);
+                    capture(object._recomputeBacklinkTarget->recomputePropertyBacklinks[i].dependent,
+                            edge.fromProp);
                 }
             }
         }
         else {
-            for (const auto& weak : object._recomputeBacklinkTarget->recomputeBacklinks) {
-                capture(weak, {});
+            for (const auto& backlink : object._recomputeBacklinkTarget->recomputeBacklinks) {
+                capture(backlink.dependent, {});
             }
         }
     }
@@ -9571,6 +9573,13 @@ void Document::removeObject(const DocumentObject* object)
     }
 }
 
+static void requireInactiveLinkSetter(const DocumentObject* object)
+{
+    if (Internal::PropertyLinkSetterScope::owns(object)) {
+        throw Base::RuntimeError("cannot remove an object while its link setter is active");
+    }
+}
+
 /// Remove an object out of the document
 void Document::removeObject(const char* sName)
 {
@@ -9584,6 +9593,8 @@ void Document::removeObject(const char* sName)
         FC_MSG("Object " << sName << " already deleted in document " << getName());
         return;
     }
+
+    requireInactiveLinkSetter(pos->second);
 
     if (pos->second->testStatus(ObjectStatus::Remove)) {
         FC_LOG("Avoid recursive deletion of " << pos->second->getFullName());
@@ -9605,6 +9616,7 @@ void Document::removeObject(const char* sName)
 }
 void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions options)
 {
+    requireInactiveLinkSetter(pcObject);
     ensureCollaborationStructuralMutationAllowed(
         CollaborationStructuralMutationKind::Object, "_removeObject");
     if (!options.testFlag(RemoveObjectOption::MayRemoveWhileRecomputing) && testStatus(Document::Recomputing)) {

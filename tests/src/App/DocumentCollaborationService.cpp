@@ -396,7 +396,7 @@ public:
         std::weak_ptr<Internal::RecomputeBacklinkTarget> token)
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        object._recomputeBacklinkTarget->recomputeBacklinks.push_back(std::move(token));
+        object._recomputeBacklinkTarget->recomputeBacklinks.emplace_back(std::move(token));
     }
 
     static std::size_t recomputeBacklinkCount(DocumentObject& object)
@@ -425,7 +425,7 @@ public:
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         object._recomputeBacklinkTarget->inListProp.emplace_back(&object, std::move(fromProp), &object, std::move(toProp));
-        object._recomputeBacklinkTarget->recomputePropertyBacklinks.push_back(std::move(token));
+        object._recomputeBacklinkTarget->recomputePropertyBacklinks.emplace_back(std::move(token));
     }
 
     static std::pair<std::size_t, std::size_t> propertyBacklinkCounts(DocumentObject& object)
