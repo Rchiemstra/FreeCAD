@@ -2044,6 +2044,22 @@ assert h.status()['save_result'] == result
             request.testFault = App::Internal::DocumentFileWriterTestFault::
                 AfterReplacementBeforeVerification;
         });
+    ASSERT_NO_THROW(runScoped(R"PY(
+_s217['doc'].getObject('Receipt217Marker').Label = 'CanonicalSaveReceiptMarker'
+_s217['handle'] = _s217['doc'].saveAsync()
+)PY"));
+    ASSERT_NO_FATAL_FAILURE(waitPythonHandle());
+    ASSERT_NO_THROW(runScoped(R"PY(
+h = _s217['handle']; snap = h.status(); result = snap['save_result']
+assert snap['id'] == h.id() and snap['state'] == 'Failed', snap
+assert not result['success'] and result['file_written'] and not result['durability_verified'], result
+assert result['target_path'] == str(_s217['success']), result
+assert result['error_code'] == 'TEST_INJECTED_REPLACEMENT_VERIFICATION_FAILURE', result
+assert 'Injected failure' in result['message'], result
+with zipfile.ZipFile(_s217['success']) as z:
+    assert z.testzip() is None and b'CanonicalSaveReceiptMarker' in z.read('Document.xml')
+assert h.status()['save_result'] == result
+)PY"));
     ASSERT_NO_THROW(runScoped(
         "_s217['handle'] = _s217['doc'].saveAsync(str(_s217['late']), True)\n"));
     ASSERT_NO_FATAL_FAILURE(waitPythonHandle());

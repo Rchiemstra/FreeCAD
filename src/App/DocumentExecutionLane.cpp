@@ -1413,7 +1413,8 @@ bool DocumentExecutionLane::executeInstantCommand(ActiveCommand& command)
                         "document has no file name; use Save As");
                 }
             }
-            return _document.save();
+            command.saveOutcome = std::make_shared<DocumentSaveOutcome>(_document.saveWithOutcome());
+            return command.saveOutcome->succeeded();
         case DocumentCommandKind::Close:
             return false;
         case DocumentCommandKind::Edit: {
