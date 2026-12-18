@@ -483,6 +483,31 @@ class ScoringScopeTests(unittest.TestCase):
         self.assertIn("1 test files (3 changed lines) were run, not scored", text)
         self.assertIn("ci/test_tool.py: 3 lines", text)
 
+    def test_failed_group_reports_file_totals_before_truncated_details(self):
+        changed = {
+            "src/App/Many.cpp": set(range(1, 51)),
+            "src/App/Later.cpp": {1},
+            "src/App/Covered.cpp": {1},
+            "tests/src/App/Test.cpp": {1},
+            "ci/tool.py": {1},
+        }
+        coverage = {
+            "src/App/Many.cpp": {n: gate.LineCov(0, []) for n in range(1, 51)},
+            "src/App/Later.cpp": {1: gate.LineCov(1, [1, 0, 0])},
+            "src/App/Covered.cpp": {1: gate.LineCov(1, [])},
+            "ci/tool.py": {1: gate.LineCov(1, [])},
+        }
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        text = gate.format_gate(result, 85)
+        self.assertIn("src/App/Later.cpp: lines 1/1 (100.0%) branches 1/3 (33.3%)", text)
+        self.assertIn("src/App/Many.cpp: lines 0/50 (0.0%) branches 0/0 (n/a)", text)
+        self.assertLess(text.index("  src/App/Later.cpp:"), text.index("  src/App/Many.cpp:"))
+        self.assertNotIn("  src/App/Covered.cpp:", text)
+        self.assertNotIn("  tests/src/App/Test.cpp: lines", text)
+        self.assertNotIn("changed files with missing coverage [tooling]", text)
+        self.assertIn("... 11 more", text)
+        self.assertTrue(text.endswith("FAIL (freecad)"))
+
     def test_missing_data_is_unmeasured_in_every_group(self):
         changed = {"src/App/New.cpp": {1, 2}, "ci/tool.py": {1}}
         sources = {
@@ -920,6 +945,31 @@ class ToolSmokeTests(unittest.TestCase):
                     (tree / "tests" / f"{module}_tests_run").touch()
                     self.assertEqual(gate.functional_suites(tree, [output]), suite)
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
+    def test_core_app_instrumentation_selects_headless_document_cases(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['BaseTests', 'Document']\n")
+            outputs = ["lib/libFreeCADApp.so"]
+            document_cases = [
+                ("Document.DocumentBasicCases", False),
+                ("Document.DocumentGroupCases", False),
+                ("Document.DocumentExpressionCases", False),
+            ]
+            self.assertEqual(gate.functional_suites(tree, outputs), document_cases)
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
+
+            part_init = tree / "Mod" / "Part" / "Init.py"
+            part_init.parent.mkdir(parents=True)
+            part_init.write_text("App.__unit_test__ += ['TestPartApp']\n")
+            self.assertEqual(
+                gate.functional_suites(tree, outputs + ["Mod/Part/Part.so"]),
+                document_cases + [("TestPartApp", False)],
+            )
+            init.write_text("FreeCAD.__unit_test__ += ['BaseTests']\n")
+            self.assertEqual(gate.functional_suites(tree, outputs), [])
 
     def test_functional_suites_cover_instrumented_app_and_gui_libraries(self):
         with tempfile.TemporaryDirectory() as tmp_name:

@@ -516,6 +516,7 @@ class GateResult:
     groups: tuple[tuple[str, Report], ...]
     tests: tuple[tuple[str, int], ...]
     ok: bool
+    files: tuple[tuple[str, tuple[tuple[str, Report], ...]], ...] = ()
 
 
 def evaluate_gate(
@@ -527,16 +528,27 @@ def evaluate_gate(
     """Score FreeCAD code and CI tooling apart; report test files unscored."""
     tests = {name: lines for name, lines in changed.items() if is_test_file(name)}
     groups = []
+    files = []
     for group in GROUPS:
         part = {
             name: lines for name, lines in changed.items()
             if name not in tests and group_of(name) == group
         }
-        groups.append((group, evaluate(part, coverage, sources, percent)))
+        report = evaluate(part, coverage, sources, percent)
+        groups.append((group, report))
+        if not report.ok:
+            per_file = [(name, evaluate({name: lines}, coverage, sources, percent))
+                        for name, lines in part.items()]
+            per_file = [(name, item) for name, item in per_file if item.missing]
+            per_file.sort(key=lambda item: (
+                -(item[1].branch_total - item[1].branch_covered),
+                -(item[1].line_total - item[1].line_covered), item[0]))
+            files.append((group, tuple(per_file)))
     return GateResult(
         tuple(groups),
         tuple((name, len(tests[name])) for name in sorted(tests)),
         all(report.ok for _, report in groups),
+        tuple(files),
     )
 
 
@@ -581,6 +593,11 @@ def format_gate(result: GateResult, percent: int = THRESHOLD_PERCENT) -> str:
     for group, report in result.groups:
         status = "PASS" if report.ok else "FAIL"
         lines.append(f"diff-line coverage [{group}]: {_summary(report, percent)} {status}")
+        per_file = dict(result.files).get(group, ())
+        if per_file:
+            lines.append(f"changed files with missing coverage [{group}]:")
+            lines.extend(_limited([f"  {name}: {_summary(item, percent)}"
+                                   for name, item in per_file]))
         lines.extend(_limited(report.missing))
     failed = [group for group, report in result.groups if not report.ok]
     lines.append("PASS" if result.ok else f"FAIL ({', '.join(failed)})")
@@ -1462,11 +1479,21 @@ def registered_suites(init: Path) -> list[str]:
 
 
 def functional_suites(tree: Path, linked_outputs: list[str]) -> list[tuple[str, bool]]:
-    """(suite, needs a GUI) for registered suites of instrumented module libraries.
+    """(suite, needs a GUI) for instrumented core and module libraries.
 
-    Run these alongside any native tests to cover the module's public workflows.
+    Run selected core document workflows and registered module suites alongside
+    the native tests.
     """
     suites: list[tuple[str, bool]] = []
+    if "lib/libFreeCADApp.so" in linked_outputs:
+        registered = registered_suites(tree / "Mod" / "Test" / "Init.py")
+        if "Document" in registered:
+            document_cases = (
+                "DocumentBasicCases",
+                "DocumentGroupCases",
+                "DocumentExpressionCases",
+            )
+            suites.extend((f"Document.{case}", False) for case in document_cases)
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":
