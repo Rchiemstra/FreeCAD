@@ -732,6 +732,47 @@ TEST_F(DocumentObjectTest, moveKeepsSharedInputAndMovesUnsharedInput)
     EXPECT_EQ(resultExclusive->getValue(), copiedExclusive);
 }
 
+TEST_F(DocumentObjectTest, dependencyDocumentVisitorAdmitsDistinctTransitiveDocuments)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("ForeignDependencies");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] { application.closeDocument(foreignName.c_str()); });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("local.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+
+    auto* root = _doc->addObject<App::Part>("Root");
+    auto* link = _doc->addObject<App::Link>("Instance");
+    auto* foreignPart = foreign->addObject<App::Part>("ForeignPart");
+    auto* child = foreign->addObject<DocumentObject>("Child");
+    ASSERT_NE(root, nullptr);
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(foreignPart, nullptr);
+    ASSERT_NE(child, nullptr);
+    ASSERT_FALSE(foreignPart->addObject(child).empty());
+    link->LinkedObject.setValue(foreignPart);
+    ASSERT_FALSE(root->addObject(link).empty());
+
+    int calls = 0;
+    DocumentObject::visitDependencyDocuments(root, [&](const auto& documents) {
+        ++calls;
+        EXPECT_THAT(documents, testing::ElementsAre(_doc, foreign));
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
+    });
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(foreign->collaborationService().closeAdmissionActive());
+
+    DocumentObject detached;
+    DocumentObject::visitDependencyDocuments(&detached, [&](const auto&) {
+        ADD_FAILURE() << "Detached dependency root was visited";
+    });
+}
+
 TEST_F(DocumentObjectTest, attachedObjectVisitorKeepsObjectAndDocumentAdmitted)
 {
     auto* object = _doc->addObject<DocumentObject>("Selection");
