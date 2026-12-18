@@ -516,7 +516,6 @@ public:
         OutListNoExpression = 1, ///< Do not include links from the expression engine.
         OutListNoHidden = 2, ///< Do not hide any link (i.e. include links with LinkScopeHidden).
         OutListNoXLinked = 4, ///< Do not include links from PropertyXLink properties.
-        OutListNoCache = 8, ///< Read current links instead of reusing the cached object list.
     };
 
     /**
@@ -598,12 +597,6 @@ public:
      * @return A vector of objects this object links to, recursively.
      */
     std::vector<App::DocumentObject*> getOutListRecursive() const;
-
-    /** Visit the root document followed by its distinct outgoing dependency documents.
-     * Each document remains admitted during the callback. Skip an unavailable root.
-     */
-    static void visitDependencyDocuments(
-        const DocumentObject* root, const std::function<void(const std::vector<Document*>&)>& visitor);
 
     /// Clear the internal OutList cache.
     void clearOutListCache() const;
