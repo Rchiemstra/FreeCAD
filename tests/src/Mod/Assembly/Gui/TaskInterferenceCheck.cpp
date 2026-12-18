@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include "TestCoverage.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -2964,6 +2966,7 @@ int main(int argc, char** argv)
     ensureDefaultOffscreenQtPlatform();
     ::testing::InitGoogleTest(&argc, argv);
     const int result = RUN_ALL_TESTS();
+    AssemblyGui::Test::saveCoverage();
     // Skip static FreeCAD/Qt destructors that SIGSEGV after offscreen QApplication.
     _Exit(result);
 }
