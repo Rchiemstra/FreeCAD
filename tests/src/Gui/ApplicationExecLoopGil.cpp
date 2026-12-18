@@ -24,6 +24,11 @@ public:
     {
         return ApplicationPy::sExec_loop(nullptr, PyTuple_New(0));
     }
+
+    static void setExecLoopTestHook(void (*hook)())
+    {
+        ApplicationPy::setExecLoopTestHook(hook);
+    }
 };
 }  // namespace Gui
 
@@ -41,6 +46,11 @@ protected:
             new QApplication(argc, argv);
         }
         tests::initApplication();
+    }
+
+    void TearDown() override
+    {
+        Gui::ApplicationPyTestAccess::setExecLoopTestHook(nullptr);
     }
 };
 }  // namespace
@@ -78,12 +88,13 @@ TEST_F(ApplicationExecLoopGilTest, workerThreadRunsWhileEventLoopIsActive)
 }
 
 // The calling thread state is restored and the C++ exception becomes a Python
-// RuntimeError instead of unwinding through the interpreter.
+// RuntimeError instead of unwinding through the interpreter. The exceptions are
+// thrown from a test hook that replaces qApp->exec(): throwing through the real
+// Qt/glib dispatcher leaves its main context locked and aborts later tests.
 TEST_F(ApplicationExecLoopGilTest, exceptionInEventLoopBecomesRuntimeError)
 {
     Base::PyGILStateLocker gil;
-    QTimer::singleShot(0, qApp, [] { throw Base::RuntimeError("loop failure"); });
-    QTimer::singleShot(3000, qApp, [] { qApp->quit(); });
+    Gui::ApplicationPyTestAccess::setExecLoopTestHook([] { throw Base::RuntimeError("loop failure"); });
 
     PyObject* result = Gui::ApplicationPyTestAccess::execLoop();
     EXPECT_EQ(result, nullptr);
@@ -95,8 +106,7 @@ TEST_F(ApplicationExecLoopGilTest, exceptionInEventLoopBecomesRuntimeError)
 TEST_F(ApplicationExecLoopGilTest, plainStdExceptionBecomesRuntimeError)
 {
     Base::PyGILStateLocker gil;
-    QTimer::singleShot(0, qApp, [] { throw std::logic_error("std failure"); });
-    QTimer::singleShot(3000, qApp, [] { qApp->quit(); });
+    Gui::ApplicationPyTestAccess::setExecLoopTestHook([] { throw std::logic_error("std failure"); });
 
     PyObject* result = Gui::ApplicationPyTestAccess::execLoop();
     EXPECT_EQ(result, nullptr);
@@ -107,8 +117,7 @@ TEST_F(ApplicationExecLoopGilTest, plainStdExceptionBecomesRuntimeError)
 TEST_F(ApplicationExecLoopGilTest, unknownExceptionBecomesRuntimeError)
 {
     Base::PyGILStateLocker gil;
-    QTimer::singleShot(0, qApp, [] { throw 42; });
-    QTimer::singleShot(3000, qApp, [] { qApp->quit(); });
+    Gui::ApplicationPyTestAccess::setExecLoopTestHook([] { throw 42; });
 
     PyObject* result = Gui::ApplicationPyTestAccess::execLoop();
     EXPECT_EQ(result, nullptr);

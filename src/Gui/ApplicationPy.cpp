@@ -300,6 +300,8 @@ using ThreadedGuiTestHook = void (*)(Gui::detail::ThreadedGuiStartupPhase);
 
 std::atomic<ThreadedGuiTestHook> threadedGuiTestHook;
 
+std::atomic<void (*)()> execLoopTestHook;
+
 void notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase phase)
 {
     if (auto hook = threadedGuiTestHook.load(std::memory_order_acquire)) {
@@ -532,6 +534,11 @@ void Gui::ApplicationPy::setThreadedGuiStartupTestHook(
 {
     threadedGuiTestHook.store(hook, std::memory_order_release);
 }
+void Gui::ApplicationPy::setExecLoopTestHook(void (*hook)())
+{
+    execLoopTestHook.store(hook, std::memory_order_release);
+}
+
 
 #if defined(Q_OS_WIN)
 HHOOK hhook;
@@ -697,7 +704,12 @@ PyObject* Gui::ApplicationPy::sExec_loop(PyObject* /*self*/, PyObject* args)
         // can make progress. The destructor restores the calling thread state
         // (also when an exception leaves exec()) before any Python API is used.
         Base::PyGILStateRelease release;
-        qApp->exec();
+        if (auto hook = execLoopTestHook.load(std::memory_order_acquire)) {
+            hook();
+        }
+        else {
+            qApp->exec();
+        }
     }
     catch (const Base::Exception& exception) {
         Base::setPythonFrameInspectionUnsafe(false);
