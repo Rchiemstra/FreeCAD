@@ -789,8 +789,7 @@ def compile_with_coverage(command: str, output: Path) -> list[str]:
     if compiler.startswith("clang"):
         extra = ["--coverage"]
     insert_at = compiler_at + 1
-    if args[insert_at : insert_at + len(extra)] != extra:
-        args[insert_at:insert_at] = extra
+    args[insert_at:insert_at] = [flag for flag in extra if flag not in args]
     rewritten: list[str] = []
     pending: str | None = None
     replaced_output = False
