@@ -59,10 +59,24 @@ struct MeshPropertyLock
             prop->startEditing();
         }
     }
-    ~MeshPropertyLock()
+    // Publishes the edit. May throw; the caller reports it to Python.
+    void finish()
     {
         if (prop) {
-            prop->finishEditing();
+            PropertyMeshKernel* p = prop;
+            prop = nullptr;  // never notify twice
+            p->finishEditing();
+        }
+    }
+    // Only reached unfinished while another exception unwinds. Notification
+    // failures must not escape here, the destructor is noexcept.
+    ~MeshPropertyLock() noexcept
+    {
+        try {
+            finish();
+        }
+        catch (...) {
+            Base::Console().error("Mesh edit notification failed\n");
         }
     }
 
@@ -1306,6 +1320,7 @@ PyObject* MeshPy::flipNormals(PyObject* args) const
     {
         MeshPropertyLock lock(this->parentProperty);
         getMeshObjectPtr()->flipNormals();
+        lock.finish();
     }
     PY_CATCH;
 
@@ -1357,6 +1372,7 @@ PyObject* MeshPy::harmonizeNormals(PyObject* args) const
     {
         MeshPropertyLock lock(this->parentProperty);
         getMeshObjectPtr()->harmonizeNormals();
+        lock.finish();
     }
     PY_CATCH;
 
@@ -1415,6 +1431,7 @@ PyObject* MeshPy::fillupHoles(PyObject* args) const
         MeshPropertyLock lock(this->parentProperty);
         tria->SetVerifier(new MeshCore::TriangulationVerifierV2);
         getMeshObjectPtr()->fillupHoles(len, level, *tria);
+        lock.finish();
     }
     catch (const Base::Exception& e) {
         e.setPyException();
@@ -1595,6 +1612,7 @@ PyObject* MeshPy::optimizeTopology(PyObject* args) const
     {
         MeshPropertyLock lock(this->parentProperty);
         getMeshObjectPtr()->optimizeTopology(fMaxAngle);
+        lock.finish();
     }
     PY_CATCH;
 
@@ -1611,6 +1629,7 @@ PyObject* MeshPy::optimizeEdges(PyObject* args) const
     {
         MeshPropertyLock lock(this->parentProperty);
         getMeshObjectPtr()->optimizeEdges();
+        lock.finish();
     }
     PY_CATCH;
 
@@ -2062,6 +2081,7 @@ PyObject* MeshPy::smooth(PyObject* args, PyObject* kwds) const
         else {
             throw Py::ValueError("No such smoothing algorithm");
         }
+        lock.finish();
     }
     PY_CATCH;
 
