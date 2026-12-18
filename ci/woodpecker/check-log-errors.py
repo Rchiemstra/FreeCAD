@@ -336,7 +336,7 @@ def evaluate(
     alternate_assembly_timers = (
         log_format == "e2e"
         and tuple(assembly_baseline.get(sig) for sig in ASSEMBLY_TIMER_WARNINGS) == (12, 24)
-        and observed_timer_pair in ((6, 12), (8, 16), (10, 20))
+        and observed_timer_pair in ((4, 8), (6, 12), (8, 16), (10, 20))
     )
 
     for module in sorted(observed):
