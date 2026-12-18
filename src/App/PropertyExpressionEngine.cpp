@@ -615,16 +615,7 @@ bool PropertyExpressionContainer::visitTransactionCopyOwner(
     if (!target || !documentGate) {
         return false;
     }
-    std::optional<Internal::RecomputeObjectAttachment> attachment;
-    {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        // Undo can give this same object a new attachment in its original document.
-        if (target->attached && target->ownerDocument == originalOwner->document
-            && target->lifetimeGate.lock() == documentGate) {
-            attachment.emplace(target, documentGate, originalOwner->document,
-                               target->attachmentId);
-        }
-    }
+    const auto attachment = currentCopyAttachment(*originalOwner, documentGate);
     auto read = attachment ? Document::readObjectAttachment(*attachment) : nullptr;
     if (!read) {
         return Internal::DetachedHistoryObjectRead::visit(

@@ -1753,28 +1753,6 @@ void PropertySheet::onMoveDynamicProperty(const App::Property& prop, const App::
     renameObjectIdentifiers(movedPropertyIdentifiers(prop, targetObj));
 }
 
-namespace
-{
-class RenameSheetHistoryVisitor final : public App::ExpressionVisitor
-{
-public:
-    RenameSheetHistoryVisitor(const std::map<ObjectIdentifier, ObjectIdentifier>& paths,
-                              ObjectIdentifier ownerContext)
-        : paths(paths)
-        , context(std::move(ownerContext))
-    {}
-
-    void visit(Expression& expression) override
-    {
-        renameObjectIdentifier(expression, paths, context);
-    }
-
-private:
-    const std::map<ObjectIdentifier, ObjectIdentifier>& paths;
-    const ObjectIdentifier context;
-};
-}  // namespace
-
 void PropertySheet::renameObjectIdentifiers(
     const std::map<App::ObjectIdentifier, App::ObjectIdentifier>& paths
 )
@@ -1790,7 +1768,7 @@ void PropertySheet::renameObjectIdentifiers(
         auto context = DetachedHistoryObjectRead::reads(sheet)
             ? ObjectIdentifier(sheet)
             : ObjectIdentifier(sheet->cells);
-        RenameSheetHistoryVisitor visitor(paths, std::move(context));
+        App::RenameRetainedExpressionVisitor visitor(paths, std::move(context));
         for (const auto& [address, cell] : data) {
             cell->visit(visitor);
         }
