@@ -929,16 +929,16 @@ PyObject* DocumentPy::forceSave(PyObject* args)
 
 PyObject* DocumentPy::saveAs(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     if (!PyArg_ParseTuple(args, "et", "utf-8", &fn)) {
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
 
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         throwIfGuiThreadWithoutLane(*getDocumentPtr(),
                                     "Document.saveAs()",
                                     "Document.saveAsync() / DocumentCommandKind::Save");
@@ -953,17 +953,17 @@ PyObject* DocumentPy::saveAs(PyObject* args)
 
 PyObject* DocumentPy::saveAsWithPolicy(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     PyObject* overwriteObject = Py_False;
     if (!PyArg_ParseTuple(args, "et|O!", "utf-8", &fn, &PyBool_Type, &overwriteObject)) {
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
 
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         throwIfGuiThreadWithoutLane(*getDocumentPtr(),
                                     "Document.saveAsWithPolicy()",
                                     "Document.saveAsync() / DocumentCommandKind::Save");
@@ -989,7 +989,7 @@ PyObject* DocumentPy::saveAsWithPolicy(PyObject* args)
 
 PyObject* DocumentPy::saveAsWithOutcome(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     char* expectedDestinationSha256 = nullptr;
     PyObject* overwriteObject = Py_False;
     if (!PyArg_ParseTuple(args,
@@ -1003,15 +1003,14 @@ PyObject* DocumentPy::saveAsWithOutcome(PyObject* args)
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
-    std::string expectedHash;
-    if (expectedDestinationSha256) {
-        expectedHash = expectedDestinationSha256;
-        PyMem_Free(expectedDestinationSha256);
-    }
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> hashBuffer(
+        expectedDestinationSha256, &PyMem_Free);
+
     PY_TRY
     {
+        std::string utf8Name = filename.get();
+        std::string expectedHash = hashBuffer ? hashBuffer.get() : "";
         throwIfGuiThreadWithoutLane(*getDocumentPtr(),
                                     "Document.saveAsWithOutcome()",
                                     "Document.saveAsync() / DocumentCommandKind::Save");
@@ -1023,16 +1022,16 @@ PyObject* DocumentPy::saveAsWithOutcome(PyObject* args)
 
 PyObject* DocumentPy::saveCopy(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     if (!PyArg_ParseTuple(args, "et", "utf-8", &fn)) {
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
 
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         static_cast<void>(getDocumentPtr()->saveCopy(utf8Name.c_str()));
         Py_Return;
     }
@@ -1041,14 +1040,15 @@ PyObject* DocumentPy::saveCopy(PyObject* args)
 
 PyObject* DocumentPy::saveCopyWithOutcome(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     if (!PyArg_ParseTuple(args, "et", "utf-8", &fn)) {
         return nullptr;
     }
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
+
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         return Py::new_reference_to(
             saveOutcomeToPy(getDocumentPtr()->saveCopyWithOutcome(utf8Name.c_str())));
     }

@@ -2081,6 +2081,38 @@ assert h.status()['save_result'] == result
 }
 #endif
 
+TEST_F(DocumentExecutionLaneTest, SaveBindingsWriteFiles)
+{
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+import pathlib, tempfile
+doc = App.getDocument(")PY")
+        + _docName + R"PY(")
+doc.addObject("App::FeatureTest", "SaveBindingMarker")
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    legacy = root / "legacy.FCStd"
+    doc.saveAs(str(legacy))
+    assert legacy.is_file()
+    policy = root / "policy.FCStd"
+    assert doc.saveAsWithPolicy(str(policy))["success"]
+    assert policy.is_file()
+    outcome = root / "outcome.FCStd"
+    assert doc.saveAsWithOutcome(str(outcome))["success"]
+    assert outcome.is_file()
+    explicit_hash = root / "explicit-hash.FCStd"
+    assert doc.saveAsWithOutcome(str(explicit_hash), False, "")["success"]
+    assert explicit_hash.is_file()
+    copy = root / "copy.FCStd"
+    doc.saveCopy(str(copy))
+    assert copy.is_file()
+    copy_outcome = root / "copy-outcome.FCStd"
+    assert doc.saveCopyWithOutcome(str(copy_outcome))["success"]
+    assert copy_outcome.is_file()
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
 // M10: Canonical saveAsync with no FileName fails with the expected diagnostic.
 TEST_F(DocumentExecutionLaneTest, SaveAsyncWithNoFileNameFailsWithDiagnostic)
 {

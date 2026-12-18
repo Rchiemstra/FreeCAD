@@ -411,12 +411,28 @@ def test_sync_async_and_feature_facades_share_the_coordinator_generic_plan() -> 
     assert "recomputeLegacy(" not in feature
 
 
-def test_save_async_owns_the_python_filename_before_copying_it() -> None:
-    binding = _compact(_body(DOCUMENT_PYTHON, "DocumentPy::saveAsync"))
-    owner = binding.find("std::unique_ptr<char,decltype(&PyMem_Free)>")
-    exception_boundary = binding.find("PY_TRY", owner)
-    copy = binding.find("std::stringutf8Name", exception_boundary)
-    assert 0 <= owner < exception_boundary < copy
+def test_save_bindings_own_encoded_buffers_before_copying_them() -> None:
+    for method in (
+        "saveAsync",
+        "saveAs",
+        "saveAsWithPolicy",
+        "saveAsWithOutcome",
+        "saveCopy",
+        "saveCopyWithOutcome",
+    ):
+        binding = _compact(_body(DOCUMENT_PYTHON, f"DocumentPy::{method}"))
+        owner = binding.find("std::unique_ptr<char,decltype(&PyMem_Free)>filename(fn,&PyMem_Free)")
+        exception_boundary = binding.find("PY_TRY")
+        copy = binding.find("std::stringutf8Name")
+        assert 0 <= owner < exception_boundary < copy, method
+        assert "char*fn=nullptr;" in binding, method
+        assert "PyMem_Free(" not in binding, method
+        if method == "saveAsWithOutcome":
+            hash_owner = binding.find(
+                "std::unique_ptr<char,decltype(&PyMem_Free)>hashBuffer(expectedDestinationSha256,&PyMem_Free)"
+            )
+            hash_copy = binding.find("std::stringexpectedHash")
+            assert 0 <= hash_owner < exception_boundary < copy < hash_copy
 
 
 def test_python_binding_returns_the_exported_handle_and_declares_its_surface() -> None:
