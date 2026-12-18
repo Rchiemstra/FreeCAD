@@ -51,15 +51,13 @@ class TestSketcherOffsetGui(SketcherGuiTestCase):
         if not GUI_AVAILABLE:
             return
 
-        doc = self.doc
-        self.doc = None
         try:
             self.close_linked_offset_dialogs()
         finally:
             try:
-                self.cleanup_gui_document(doc)
-            finally:
                 super().tearDown()
+            finally:
+                self.doc = None
 
     def close_linked_offset_dialogs(self):
         # These modeless dialogs belong to the main window, not Control's task
