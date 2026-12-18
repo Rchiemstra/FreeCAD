@@ -802,12 +802,11 @@ def compile_with_coverage(command: str, output: Path) -> list[str]:
     compiler = Path(args[compiler_at]).name
     if compiler not in {"g++", "gcc", "c++", "clang++", "clang"}:
         raise ValueError(f"unsupported compiler in coverage compile: {compiler}")
-    extra = ["--coverage", "-fprofile-update=atomic"]
+    extra = ["--coverage", "-fprofile-update=atomic", "-DFC_DIFFCOV_GCOV_DUMP"]
     if compiler.startswith("clang"):
         extra = ["--coverage"]
     insert_at = compiler_at + 1
-    if args[insert_at : insert_at + len(extra)] != extra:
-        args[insert_at:insert_at] = extra
+    args[insert_at:insert_at] = [flag for flag in extra if flag not in args]
     rewritten: list[str] = []
     pending: str | None = None
     replaced_output = False
@@ -1387,6 +1386,16 @@ _REDIRECT_SOURCE = r"""
 #include <dlfcn.h>
 #include <unistd.h>
 
+#ifdef FC_DIFFCOV_GCOV_DUMP
+extern "C" void __gcov_dump();
+
+// Native Assembly GUI runners skip Qt teardown with _Exit.
+extern "C" void fcSaveNativeTestCoverage()
+{
+    __gcov_dump();
+}
+#endif
+
 extern "C" void* dlopen(const char* name, int flags) noexcept
 {
     using Open = void* (*)(const char*, int);
@@ -1410,14 +1419,16 @@ extern "C" void* dlopen(const char* name, int flags) noexcept
 
 def build_library_redirect(private: Path) -> Path:
     """Compile the shim that sends dlopen() of a relinked library to its instrumented copy."""
-    compiler = _which(("c++", "g++", "clang++"))
+    gcc = _which(("g++",))
+    compiler = gcc or _which(("c++", "clang++"))
     if compiler is None:
         raise RuntimeError("no C++ compiler found for the library redirect")
     source = private / "redirect.cpp"
     source.write_text(_REDIRECT_SOURCE, encoding="utf-8")
     shim = private / "redirect.so"
+    native_coverage = ["-DFC_DIFFCOV_GCOV_DUMP", "-lgcov"] if gcc else []
     _run([compiler, "-std=c++17", "-D_GNU_SOURCE", "-O1", "-fPIC", "-shared",
-          "-o", str(shim), str(source), "-ldl"], cwd=private)
+          "-o", str(shim), str(source), "-ldl", *native_coverage], cwd=private)
     return shim
 
 
