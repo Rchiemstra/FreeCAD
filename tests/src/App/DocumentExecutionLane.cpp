@@ -11,6 +11,7 @@
 #include <App/DocumentExecutionStall.h>
 #include <App/DocumentFileWriter.h>
 #include <App/DocumentHandle.h>
+#include <App/DocumentPythonCommand.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/DocumentExecutionTelemetry.h>
 #include <App/FeatureTest.h>
@@ -2209,6 +2210,47 @@ if doc.getObject("AsyncMade") is None:
 )PY";
     EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
 }
+
+#ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRetainsResultWhenConversionFails)
+{
+    struct ConversionFailure
+    {
+        ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(true);
+        }
+        ~ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(false);
+        }
+    } failure;
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+def cb():
+    doc.addObject("App::FeatureTest", "RetainedMutationResult")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+try:
+    handle["wait"](10.0)
+except ValueError as exc:
+    assert "test result conversion failure" in str(exc), exc
+else:
+    raise AssertionError("expected the test conversion failure")
+result = handle["wait"](10.0)
+assert isinstance(result, dict) and result.get("committed"), result
+assert doc.getObject("RetainedMutationResult") is not None
+try:
+    handle["wait"](10.0)
+except RuntimeError as exc:
+    assert "result already consumed" in str(exc), exc
+else:
+    raise AssertionError("the result was returned more than once")
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+#endif
 
 // N3: a timed wait() that expires raises TimeoutError. Python 3.12 rejects %g in
 // PyErr_Format and raised SystemError, so pollers treated a timeout as failure.

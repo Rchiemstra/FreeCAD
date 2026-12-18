@@ -15,4 +15,11 @@ AppExport PyObject* makeDocumentSaveOutcomePy(const DocumentSaveOutcome& outcome
 
 AppExport PyObject* makeDocumentCommandHandlePy(const DocumentCommandHandle& handle);
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace Internal
+{
+AppExport void setCompatibilityResultConversionFailureForTesting(bool enabled) noexcept;
+}
+#endif
+
 }  // namespace App

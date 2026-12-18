@@ -411,6 +411,14 @@ def test_sync_async_and_feature_facades_share_the_coordinator_generic_plan() -> 
     assert "recomputeLegacy(" not in feature
 
 
+def test_save_async_owns_the_python_filename_before_copying_it() -> None:
+    binding = _compact(_body(DOCUMENT_PYTHON, "DocumentPy::saveAsync"))
+    owner = binding.find("std::unique_ptr<char,decltype(&PyMem_Free)>")
+    exception_boundary = binding.find("PY_TRY", owner)
+    copy = binding.find("std::stringutf8Name", exception_boundary)
+    assert 0 <= owner < exception_boundary < copy
+
+
 def test_python_binding_returns_the_exported_handle_and_declares_its_surface() -> None:
     setup = _compact(
         _suppress_cpp(
