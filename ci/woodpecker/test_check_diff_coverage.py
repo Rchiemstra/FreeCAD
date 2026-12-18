@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1028,6 +1029,32 @@ class ToolSmokeTests(unittest.TestCase):
             self.assertEqual(
                 [path.name for path in (root / "counters").rglob("*.gcda")],
                 ["libfixture.so-fixture.gcda"],
+            )
+
+            # A change in the runner alone instruments its executable, with
+            # no instrumented shared libraries to register coverage counters.
+            (root / "standalone.cpp").write_text(
+                '#include "TestCoverage.h"\n#include <cstdlib>\n'
+                'int main() { AssemblyGui::Test::saveCoverage(); std::_Exit(7); }\n',
+                encoding="utf-8",
+            )
+            obj = root / "instrumented-test.o"
+            compile_command = shlex.join(
+                [compiler, "-I", str(headers), "-c", "standalone.cpp", "-o", "test.o"]
+            )
+            subprocess.run(gate.compile_with_coverage(compile_command, obj), cwd=root, check=True)
+            subprocess.run(
+                [compiler, "--coverage", str(obj), "-o", "instrumented-test"],
+                cwd=root,
+                check=True,
+            )
+            preloaded["GCOV_PREFIX"] = str(root / "instrumented-counters")
+            self.assertEqual(
+                subprocess.run([str(root / "instrumented-test")], env=preloaded).returncode, 7
+            )
+            self.assertEqual(
+                {path.name for path in (root / "instrumented-counters").rglob("*.gcda")},
+                {"instrumented-test.gcda"},
             )
 
     def test_inline_python_does_not_start_coverage(self):

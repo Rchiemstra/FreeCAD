@@ -785,7 +785,7 @@ def compile_with_coverage(command: str, output: Path) -> list[str]:
     compiler = Path(args[compiler_at]).name
     if compiler not in {"g++", "gcc", "c++", "clang++", "clang"}:
         raise ValueError(f"unsupported compiler in coverage compile: {compiler}")
-    extra = ["--coverage", "-fprofile-update=atomic"]
+    extra = ["--coverage", "-fprofile-update=atomic", "-DFC_DIFFCOV_GCOV_DUMP"]
     if compiler.startswith("clang"):
         extra = ["--coverage"]
     insert_at = compiler_at + 1
