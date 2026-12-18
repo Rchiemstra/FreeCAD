@@ -91,6 +91,17 @@ system Git, CMake, and dependencies. Launch the resulting executable
 with `python3 start_freecad.py --freecad PATH`, using the path reported by the
 build script.
 
+For a native build using Ubuntu 26.04's system Qt, add the separately packaged
+SVG image and icon engines after installing the Qt SVG runtime. Use the
+installed runtime version to select a matching plugin package.
+
+```bash
+qt_svg_arch=$(dpkg --print-architecture)
+qt_svg_version=$(dpkg-query -W -f='${Version}' "libqt6svg6:$qt_svg_arch") &&
+  test -n "$qt_svg_version" &&
+  sudo apt-get install --no-install-recommends "qt6-svg-plugins:$qt_svg_arch=$qt_svg_version"
+```
+
 To launch FreeCAD for Codex, with `uv` on `PATH`, run:
 
 ```bash
