@@ -1,5 +1,6 @@
 #include "catch2/catch.hpp"
 #include <fastsignals/signal.h>
+#include <memory>
 #include <string>
 
 using namespace fastsignals;
@@ -121,6 +122,27 @@ TEST_CASE("Can disconnect slot with explicit call", "[signal]")
 	REQUIRE(value1 == -99);
 	REQUIRE(value2 == 10);
 	REQUIRE(value3 == 17);
+}
+
+TEST_CASE("Disconnecting a slot releases its capture and retains other slots", "[signal]")
+{
+	signal<void()> changed;
+	auto capture = std::make_shared<int>(0);
+	std::weak_ptr<int> observed = capture;
+	auto removed = changed.connect([capture] { ++*capture; });
+	int remainingCalls = 0;
+	changed.connect([&remainingCalls] { ++remainingCalls; });
+	capture.reset();
+
+	REQUIRE_FALSE(observed.expired());
+	changed();
+	REQUIRE(*observed.lock() == 1);
+	REQUIRE(remainingCalls == 1);
+
+	removed.disconnect();
+	REQUIRE(observed.expired());
+	changed();
+	REQUIRE(remainingCalls == 2);
 }
 
 TEST_CASE("Can disconnect slot with scoped_connection", "[signal]")

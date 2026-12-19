@@ -27,6 +27,8 @@ uint64_t signal_impl::add(packed_function fn)
 
 void signal_impl::remove(uint64_t id) noexcept
 {
+	// Release the removed callable after the lock is destroyed.
+	packed_function removed;
 	std::lock_guard lock(m_mutex);
 
 	// We use binary search because ids array is always sorted.
@@ -34,6 +36,7 @@ void signal_impl::remove(uint64_t id) noexcept
 	if (it != m_ids.end() && *it == id)
 	{
 		size_t i = std::distance(m_ids.begin(), it);
+		removed = std::move(m_functions[i]);
 		m_ids.erase(m_ids.begin() + i);
 		m_functions.erase(m_functions.begin() + i);
 	}
