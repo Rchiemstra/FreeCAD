@@ -22,7 +22,9 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <string>
 
@@ -33,6 +35,9 @@
 
 #include "Extension.h"
 #include "ExtensionContainer.h"
+#include "DocumentObject.h"
+#include "GroupExtension.h"
+#include "private/RecomputeBacklinkTarget.h"
 
 
 using namespace App;
@@ -59,17 +64,22 @@ void ExtensionContainer::registerExtension(Base::Type extension, Extension* ext)
             "ExtensionContainer::registerExtension: Extension has not this as base object");
     }
 
-    // no duplicate extensions (including base classes)
-    if (hasExtension(extension)) {
-        for (const auto& entry : _extensions) {
-            if (entry.first == extension || entry.first.isDerivedFrom(extension)) {
-                _extensions.erase(entry.first);
-                break;
-            }
-        }
+    // Find the existing exact or derived extension before inserting. If the
+    // insertion throws, the map and its published classification stay intact.
+    const auto previous = std::find_if(_extensions.begin(), _extensions.end(),
+        [&](const auto& entry) {
+            return entry.first == extension || entry.first.isDerivedFrom(extension);
+        });
+    const auto registered = _extensions.insert_or_assign(extension, ext).first;
+    if (previous != _extensions.end() && previous != registered) {
+        _extensions.erase(previous);
     }
 
-    _extensions[extension] = ext;
+    if (auto* object = dynamic_cast<DocumentObject*>(this)) {
+        const bool hasGroup = hasExtension(GroupExtension::getExtensionClassTypeId(), true);
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        object->_recomputeBacklinkTarget->hasGroupExtension = hasGroup;
+    }
 }
 
 bool ExtensionContainer::hasExtension(Base::Type type, bool derived) const

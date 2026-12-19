@@ -910,12 +910,7 @@ PyObject* DocumentObjectPy::getParent(PyObject* args)
     }
 
     try {
-        auto grp = getDocumentObjectPtr()->getFirstParent();
-        if (!grp) {
-            Py_INCREF(Py_None);
-            return Py_None;
-        }
-        return grp->getPyObject();
+        return getDocumentObjectPtr()->getFirstParentPyObject();
     }
     catch (const Base::Exception& e) {
         throw Py::RuntimeError(e.what());

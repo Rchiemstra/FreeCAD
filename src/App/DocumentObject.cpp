@@ -1883,15 +1883,57 @@ DocumentObject::getParents(int depth) const
     return ret;
 }
 
-App::DocumentObject* DocumentObject::getFirstParent() const
+namespace
 {
-    for (auto obj : getInList()) {
-        if (obj->hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
-            return obj;
+// Caller holds the backlink mutex. The first matching entry defines the
+// relationship even when that parent has started to detach.
+std::shared_ptr<Internal::RecomputeBacklinkTarget>
+firstGroupParent(const Internal::RecomputeBacklinkTarget& child)
+{
+    for (const auto& entry : child.recomputeBacklinks) {
+        if (auto parent = entry.dependent.lock(); parent && parent->hasGroupExtension) {
+            return parent;
         }
     }
+    return {};
+}
+}  // namespace
 
-    return nullptr;
+App::DocumentObject* DocumentObject::getFirstParent() const
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto parent = firstGroupParent(*_recomputeBacklinkTarget);
+    return parent && parent->attached ? parent->object : nullptr;
+}
+
+PyObject* DocumentObject::getFirstParentPyObject() const
+{
+    const auto child = _recomputeBacklinkTarget;
+    std::shared_ptr<Internal::RecomputeBacklinkTarget> parent;
+    Internal::RecomputeObjectAttachment attachment;
+    const DocumentObject* expected;
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        parent = firstGroupParent(*child);
+        if (!parent || !parent->attached) {
+            Py_RETURN_NONE;
+        }
+        attachment = {parent, parent->lifetimeGate, parent->ownerDocument, parent->attachmentId};
+        expected = parent->object;
+    }
+    auto read = Document::readObjectAttachment(attachment, expected);
+    if (!read) {
+        throw Base::RuntimeError("Parent object is no longer available");
+    }
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        if (firstGroupParent(*child) != parent) {
+            throw Base::RuntimeError("Parent relationship changed during lookup");
+        }
+    }
+    // getPyObject can dispatch virtually. Keep the parent admitted and release
+    // the graph mutex before invoking it.
+    return read->object()->getPyObject();
 }
 
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,
