@@ -66,9 +66,7 @@ GUIApplication::GUIApplication(int& argc, char** argv)
     : GUIApplicationNativeEventAware(argc, argv)
 {
 #if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
-    if (usesWslgX11()) {
-        WslgMenuEventFilter::install(this);
-    }
+    WslgMenuEventFilter::install(this, usesWslgX11());
 #endif
     connect(
         this,

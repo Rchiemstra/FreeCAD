@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QFile>
+#include <QLibrary>
 #include <QMenu>
 #include <QMenuBar>
 #include <QProcess>
@@ -114,6 +115,10 @@ TEST_F(WslgMenuTest, ignoresOtherPopupsAndNonPopupMenus)
     menu.addAction(QStringLiteral("Item"));
     menu.popup(QPoint(50, 50));
     menu.hide();
+    auto* submenu = file->addMenu(QStringLiteral("Recent"));
+    submenu->addAction(QStringLiteral("Recent file"));
+    submenu->popup(QPoint(100, 100));
+    submenu->hide();
     menu.setWindowFlags(Qt::Tool);
     menu.show();
     menu.hide();
@@ -178,16 +183,16 @@ TEST_F(WslgMenuTest, ignoresHideWithoutAMatchingShow)
     EXPECT_TRUE(parents.isEmpty());
 }
 
+#if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
 TEST_F(WslgMenuTest, doesNotInstallNativeFilterOnOffscreenPlatform)
 {
     if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
         const auto count = qApp->children().size();
-        Gui::WslgMenuEventFilter::install(qApp);
+        EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true));
         EXPECT_EQ(qApp->children().size(), count);
     }
 }
 
-#if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
 TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
 {
     // The rest of this test binary depends on offscreen window geometry.
@@ -234,7 +239,20 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
         }
         return parent;
     };
-    Gui::WslgMenuEventFilter::install(qApp);
+    // A regular X server or an incomplete Xlib must leave Qt in control.
+    const auto countBefore = qApp->children().size();
+    EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, false));
+    static QByteArray missing;
+    for (const char* symbol : {"XDefaultRootWindow", "XTranslateCoordinates",
+                               "XReparentWindow", "XSync"}) {
+        missing = symbol;
+        const auto resolve = [](const char* name) -> QFunctionPointer {
+            return missing == name ? nullptr : QLibrary::resolve(QStringLiteral("X11"), 6, name);
+        };
+        EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true, resolve)) << symbol;
+    }
+    EXPECT_EQ(qApp->children().size(), countBefore);
+    ASSERT_TRUE(Gui::WslgMenuEventFilter::install(qApp, true));
     bar.setActiveAction(file->menuAction());
     ASSERT_TRUE(file->isVisible());
     EXPECT_EQ(parentOfFile(), owner.winId());

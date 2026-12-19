@@ -12,12 +12,20 @@
 namespace Gui
 {
 
-void WslgMenuEventFilter::install([[maybe_unused]] QApplication* app)
-{
 #if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
+QFunctionPointer WslgMenuEventFilter::resolveX11(const char* name)
+{
+    return QLibrary::resolve(QStringLiteral("X11"), 6, name);
+}
+
+bool WslgMenuEventFilter::install(QApplication* app, bool wslg, Resolver resolve)
+{
+    if (!wslg) {
+        return false;
+    }
     auto* native = app->nativeInterface<QNativeInterface::QX11Application>();
-    if (!native) {
-        return;
+    if (!native || !native->display()) {
+        return false;
     }
     auto* display = native->display();
 
@@ -28,15 +36,12 @@ void WslgMenuEventFilter::install([[maybe_unused]] QApplication* app)
     using Translate = int (*)(Display*, Window, Window, int, int, int*, int*, Window*);
     using Reparent = int (*)(Display*, Window, Window, int, int);
     using Sync = int (*)(Display*, int);
-    const auto resolve = [](const char* name) {
-        return QLibrary::resolve(QStringLiteral("X11"), 6, name);
-    };
     auto root = reinterpret_cast<Root>(resolve("XDefaultRootWindow"));
     auto translate = reinterpret_cast<Translate>(resolve("XTranslateCoordinates"));
     auto reparent = reinterpret_cast<Reparent>(resolve("XReparentWindow"));
     auto sync = reinterpret_cast<Sync>(resolve("XSync"));
-    if (!display || !root || !translate || !reparent || !sync) {
-        return;
+    if (!root || !translate || !reparent || !sync) {
+        return false;
     }
 
     auto setParent = [=](QWindow* popup, QWindow* parent) {
@@ -54,8 +59,9 @@ void WslgMenuEventFilter::install([[maybe_unused]] QApplication* app)
     };
     // QGuiApplication::sync() would dispatch unrelated events during hide.
     app->installEventFilter(new WslgMenuEventFilter(app, setParent, [=] { sync(display, false); }));
-#endif
+    return true;
 }
+#endif
 
 bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
 {

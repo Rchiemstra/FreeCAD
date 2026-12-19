@@ -7,6 +7,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QtGui/qtguiglobal.h>
 
 class QApplication;
 class QWidget;
@@ -29,7 +30,13 @@ public:
         , syncDisplay(std::move(syncDisplay))
     {}
 
-    static void install(QApplication* app);
+#if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
+    using Resolver = QFunctionPointer (*)(const char*);
+    static bool install(QApplication* app, bool wslg, Resolver resolve = resolveX11);
+
+private:
+    static QFunctionPointer resolveX11(const char* name);
+#endif
 
 protected:
     bool eventFilter(QObject* object, QEvent* event) override;
