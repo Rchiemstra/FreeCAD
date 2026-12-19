@@ -925,9 +925,10 @@ class ToolSmokeTests(unittest.TestCase):
             tree = Path(tmp_name)
             init = tree / "Mod" / "Test" / "InitGui.py"
             init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiLinkSelection']\n")
+            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiLinkSelection', "
+                            "'TestCoreGuiPropertyUses']\n")
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"]),
-                             [("TestCoreGuiLinkSelection", True)])
+                             [("TestCoreGuiLinkSelection", True), ("TestCoreGuiPropertyUses", True)])
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"]), [])
             init.write_text("FreeCAD.__unit_test__ += []\n")
             with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
