@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <QScopeGuard>
 
 #include <chrono>
 #include <filesystem>
@@ -131,6 +132,46 @@ TEST_F(PropertyExpressionEngineTest, executeCrossPropertyReference)
         "expecting equal: source_text='" + source_text + "' target_text='" + target_text + "'"
         "instead produced: target_value='" + std::to_string(target_value) + "' target_unit='" + target_unit + "'"
     ;
+}
+
+TEST(PropertyExpressionEngineCopyTest, copiesAnExpressionIndependently)
+{
+    tests::initApplication();
+    auto& application = App::GetApplication();
+    const auto name = application.getUniqueDocumentName("ExpressionCopy");
+    auto* document = application.newDocument(name.c_str());
+    ASSERT_NE(document, nullptr);
+    const auto closeDocument = qScopeGuard([&] { application.closeDocument(name.c_str()); });
+    auto* object = document->addObject<App::FeatureTest>("CopySource");
+    ASSERT_NE(object, nullptr);
+    const auto target = App::ObjectIdentifier::parse(object, "Float");
+    object->setExpression(target, std::shared_ptr<App::Expression>(App::Expression::parse(object, "4")));
+
+    {
+        std::unique_ptr<App::Property> snapshot(object->ExpressionEngine.Copy());
+        auto* copied = dynamic_cast<App::PropertyExpressionEngine*>(snapshot.get());
+        ASSERT_NE(copied, nullptr);
+        const auto originalExpressions = object->ExpressionEngine.getExpressions();
+        const auto copiedExpressions = copied->getExpressions();
+        ASSERT_EQ(originalExpressions.size(), 1U);
+        ASSERT_EQ(copiedExpressions.size(), 1U);
+        const auto* original = originalExpressions.begin()->second;
+        const auto* duplicate = copiedExpressions.begin()->second;
+        ASSERT_NE(original, nullptr);
+        ASSERT_NE(duplicate, nullptr);
+        EXPECT_NE(original, duplicate);
+        EXPECT_EQ(original->toString(), duplicate->toString());
+    }
+
+    object->ExpressionEngine.execute();
+    EXPECT_DOUBLE_EQ(object->Float.getValue(), 4.0);
+
+    document->openTransaction("Expression edit");
+    object->setExpression(target, std::shared_ptr<App::Expression>(App::Expression::parse(object, "8")));
+    document->commitTransaction();
+    ASSERT_TRUE(document->undo());
+    object->ExpressionEngine.execute();
+    EXPECT_DOUBLE_EQ(object->Float.getValue(), 4.0);
 }
 
 class CrossDocumentExpressionRecomputeTest: public ::testing::Test
