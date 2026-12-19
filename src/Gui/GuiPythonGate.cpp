@@ -644,12 +644,14 @@ GuiPythonGateAdmissionOutcome GuiPythonGate::tryAdmit(
     // NonModel
     if (!gilAvailableForNonBlockingAcquire()) {
         queueCallback(std::move(callback));
+        scheduleQueuedCallbackPump();
         return makeOutcome(GuiPythonGateAdmissionResult::Queued,
                            "non-model Python callback deferred until the GIL is available");
     }
     GilTryLock gilLock(true);
     if (!gilLock.owns()) {
         queueCallback(std::move(callback));
+        scheduleQueuedCallbackPump();
         return makeOutcome(GuiPythonGateAdmissionResult::Queued,
                            "non-model Python callback deferred until the GIL is available");
     }
