@@ -175,13 +175,14 @@ class TestSubShapeBinder(unittest.TestCase):
         doc.recompute()
         self.assertFalse(binder.Relative)
         self.assertAlmostEqual(binder.Shape.Volume, 24)
-        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, 4)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, 0)
 
         binder.Relative = True
         binder.Context = (other, "Missing.")
         doc.recompute()
         self.assertEqual(binder.Context, (other, "Missing."))
         self.assertAlmostEqual(binder.Shape.Volume, 24)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, 4)
 
     def testOffsetBinder(self):
         # See PR 7445
