@@ -22,6 +22,8 @@
 # ***************************************************************************
 
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import FreeCAD
 import FreeCADGui
@@ -49,6 +51,36 @@ class TestActiveObject(unittest.TestCase):
             self.assertEqual(body.getParentGeoFeatureGroup(), part)
         finally:
             FreeCADGui.Control.closeDialog()
+
+    def testNewSketchAutoactivatesBodyWithForeignLink(self):
+        part = self.doc.addObject("App::Part", "Part")
+        body = self.doc.addObject("PartDesign::Body", "Body")
+        part.addObject(body)
+        recompute_document(self.doc)
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.doc.saveAs(str(Path(temp.name) / "Local.FCStd"))
+        foreign = FreeCAD.newDocument("PartDesignForeignBodyReference")
+        try:
+            foreign.saveAs(str(Path(temp.name) / "Foreign.FCStd"))
+            link = foreign.addObject("App::Link", "PartLink")
+            link.setLink(part)
+            recompute_document(foreign)
+            self.assertTrue(any(parent.Document == foreign for parent, _ in body.Parents))
+
+            FreeCAD.setActiveDocument(self.doc.Name)
+            FreeCADGui.activateWorkbench("PartDesignWorkbench")
+            view = FreeCADGui.activeDocument().activeView()
+            view.setActiveObject("pdbody", None)
+            FreeCADGui.Selection.clearSelection()
+            try:
+                FreeCADGui.runCommand("PartDesign_NewSketch")
+                self.assertEqual(view.getActiveObject("pdbody"), body)
+                self.assertEqual(body.getParentGeoFeatureGroup(), part)
+            finally:
+                FreeCADGui.Control.closeDialog()
+        finally:
+            close_document_by_name(foreign.Name)
 
     def testPartBody(self):
         self.doc.openTransaction("Create part")
