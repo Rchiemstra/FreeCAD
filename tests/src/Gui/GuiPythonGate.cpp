@@ -3,6 +3,12 @@
 #include <Python.h>
 #include <gtest/gtest.h>
 
+#include <QApplication>
+#include <QEventLoop>
+#include <QPointer>
+#include <QThread>
+#include <QTimer>
+
 #include <App/Application.h>
 #include <App/CleanupProcess.h>
 #include <App/Document.h>
@@ -14,6 +20,7 @@
 #include <Gui/Application.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include "MainThreadHooks.h"
 
@@ -22,6 +29,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -75,6 +83,12 @@ bool testIsMainThread()
 void testInvokeOnMain(std::function<void()>&& fn, bool /*blocking*/)
 {
     fn();
+}
+
+bool testIsQtGuiThread()
+{
+    const auto* app = QApplication::instance();
+    return app && QThread::currentThread() == app->thread();
 }
 
 class GuiPythonGateTest : public ::testing::Test
@@ -177,6 +191,54 @@ TEST_F(GuiPythonGateTest, NonModelCallbackQueuesWhenGilIsHeldElsewhere)
 
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
     EXPECT_TRUE(ran.load(std::memory_order_relaxed));
+}
+
+TEST_F(GuiPythonGateTest, NonModelCallbackBurstDrainsAcrossScheduledWakes)
+{
+    if (!QApplication::instance()) {
+        static int argc = 1;
+        static char name[] = "GuiPythonGate";
+        static char* argv[] = {name, nullptr};
+        new QApplication(argc, argv);
+    }
+
+    tests::ScopedMainThreadHooks hooks(&testIsQtGuiThread, &testInvokeOnMain);
+
+    constexpr int callbackCount = 65;
+    auto delivered = std::make_shared<std::atomic<int>>(0);
+    auto deliveredOnGuiThread = std::make_shared<std::atomic<bool>>(true);
+    int accepted = 0;
+
+    QEventLoop loop;
+    QPointer<QEventLoop> guardedLoop(&loop);
+
+    std::thread worker([&] {
+        for (int index = 0; index < callbackCount; ++index) {
+            const auto outcome = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::NonModel,
+                [delivered, deliveredOnGuiThread, guardedLoop, callbackCount] {
+                    if (QThread::currentThread() != QApplication::instance()->thread()) {
+                        deliveredOnGuiThread->store(false, std::memory_order_relaxed);
+                    }
+                    const int count =
+                        delivered->fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (count == callbackCount && guardedLoop) {
+                        guardedLoop->quit();
+                    }
+                });
+            if (outcome.queued()) {
+                ++accepted;
+            }
+        }
+    });
+    worker.join();
+
+    ASSERT_EQ(accepted, callbackCount);
+    QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(10)), &loop, &QEventLoop::quit);
+    loop.exec();
+
+    EXPECT_EQ(delivered->load(std::memory_order_relaxed), callbackCount);
+    EXPECT_TRUE(deliveredOnGuiThread->load(std::memory_order_relaxed));
 }
 
 TEST_F(GuiPythonGateTest, ModelTouchingRejectsWhenGilIsBusy)
