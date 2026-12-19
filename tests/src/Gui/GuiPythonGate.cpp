@@ -102,6 +102,16 @@ void ensureGateQtApplication()
     }
 }
 
+// Drain events queued by earlier tests before this thread holds the GIL across
+// an event loop: posted view/provider destruction may need the GIL and would
+// otherwise block the GUI thread while the holder thread owns it.
+void flushPendingQtEvents()
+{
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCoreApplication::processEvents(QEventLoop::AllEvents);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+}
+
 class GuiPythonGateTest : public ::testing::Test
 {
 protected:
@@ -289,6 +299,8 @@ TEST_F(GuiPythonGateTest, NonModelCallbackRetriesWakeAfterGilContention)
 
     tests::ScopedMainThreadHooks hooks(&testIsQtGuiThread, &testInvokeOnMain);
 
+    flushPendingQtEvents();
+
     auto delivered = std::make_shared<std::atomic<bool>>(false);
     QEventLoop deliveryLoop;
     QPointer<QEventLoop> guardedDeliveryLoop(&deliveryLoop);
@@ -331,6 +343,8 @@ TEST_F(GuiPythonGateTest, OnGuiThreadNonModelCallbacksWakeAfterGilContention)
     ensureGateQtApplication();
 
     tests::ScopedMainThreadHooks hooks(&testIsQtGuiThread, &testInvokeOnMain);
+
+    flushPendingQtEvents();
 
     constexpr int callbackCount = 2;
     auto delivered = std::make_shared<std::atomic<int>>(0);
