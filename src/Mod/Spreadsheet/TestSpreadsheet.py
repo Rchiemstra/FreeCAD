@@ -719,6 +719,25 @@ class SpreadsheetCases(unittest.TestCase):
     def tearDown(self):
         FreeCAD.closeDocument(self.doc.Name)
 
+    def testCopiedSheetKeepsIndependentCells(self):
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Source")
+        sheet.set("A1", "2")
+        sheet.setAlias("A1", "InputValue")
+        sheet.set("B1", "=InputValue + 1")
+        self.doc.recompute()
+
+        copied = self.doc.copyObject(sheet, False)
+        self.doc.recompute()
+        self.assertEqual(copied.getAlias("A1"), "InputValue")
+        self.assertEqual(copied.B1, 3)
+
+        copied.set("A1", "5")
+        self.doc.recompute()
+        self.assertEqual(copied.A1, 5)
+        self.assertEqual(copied.B1, 6)
+        self.assertEqual(sheet.A1, 2)
+        self.assertEqual(sheet.B1, 3)
+
     def testRelationalOperators(self):
         """Test relational operators"""
         sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
