@@ -1127,6 +1127,81 @@ TEST_F(CloseAllDocumentsTest, asynchronousSaveAsResumesOrdinaryCloseAll)
     EXPECT_TRUE(window->isVisible());
 }
 
+TEST_F(CloseAllDocumentsTest, asynchronousSaveAsResumesApplicationClose)
+{
+    auto* document = createDocument("RepreflightAsyncApplicationSaveAs");
+    ASSERT_NE(document, nullptr);
+    ASSERT_NE(document->executionLane(), nullptr);
+    modifyDocument(document);
+    document->purgeTouched();
+    const auto name = std::string(document->getName());
+    const auto path = directory.filePath("repreflight-async-application-save-as.FCStd");
+    int saveAsDecisions = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            ++saveAsDecisions;
+            file->selectFile(path);
+            dialog->accept();
+        });
+
+    QEventLoop completion;
+    class CloseRequestObserver final: public QObject
+    {
+    public:
+        explicit CloseRequestObserver(QEventLoop& loop): completion(loop) {}
+        bool observed {false};
+
+    protected:
+        bool eventFilter(QObject*, QEvent* event) override
+        {
+            if (event->type() != QEvent::Close) {
+                return false;
+            }
+            observed = true;
+            event->ignore();
+            completion.quit();
+            return true;
+        }
+
+    private:
+        QEventLoop& completion;
+    } observer(completion);
+    window->installEventFilter(&observer);
+    const auto cleanup = qScopeGuard([&] {
+        window->removeEventFilter(&observer);
+        if (auto* remaining = App::GetApplication().getDocument(name.c_str())) {
+            if (auto* gui = Gui::Application::Instance->getDocument(remaining)) {
+                gui->cancelPendingLaneClose(Gui::Document::PendingLaneCloseKind::Application);
+            }
+        }
+    });
+
+    EXPECT_FALSE(window->closeAllDocuments(false));
+    if (!observer.observed) {
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(saveAsDecisions, 1);
+    EXPECT_TRUE(QFileInfo::exists(path));
+    EXPECT_TRUE(observer.observed);
+    EXPECT_TRUE(window->isVisible());
+    auto* remaining = App::GetApplication().getDocument(name.c_str());
+    ASSERT_NE(remaining, nullptr);
+    auto* gui = Gui::Application::Instance->getDocument(remaining);
+    ASSERT_NE(gui, nullptr);
+    EXPECT_FALSE(gui->isPendingLaneClose());
+    EXPECT_FALSE(gui->isModified());
+}
+
 TEST_F(CloseAllDocumentsTest, cancelledSaveAsShowsAggregateDecision)
 {
     auto* document = createSynchronousDocument("RepreflightSaveAsCancel");
