@@ -31,6 +31,7 @@
 #include <BRepBuilderAPI_MakeVertex.hxx>
 
 
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <boost/algorithm/string/predicate.hpp>
@@ -500,15 +501,17 @@ App::DocumentObject* SubShapeBinder::getSubObject(
     App::GetApplication().checkLinkDepth(depth);
     std::string name(subname, dot - subname);
     for (auto& l : Support.getSubListValues()) {
-        auto obj = l.getValue();
-        if (!obj || !obj->isAttachedToDocument()) {
+        auto support = App::DocumentObject::retainAttachedObject(l.getValue());
+        if (!support) {
             continue;
         }
+        auto* obj = support.get();
         for (auto& sub : l.getSubValues()) {
-            auto sobj = obj->getSubObject(sub.c_str());
-            if (!sobj || !sobj->isAttachedToDocument()) {
+            auto resolved = App::DocumentObject::retainAttachedObject(obj->getSubObject(sub.c_str()));
+            if (!resolved) {
                 continue;
             }
+            auto* sobj = resolved.get();
             if (subname[0] == '$') {
                 if (sobj->Label.getStrValue() != name.c_str() + 1) {
                     continue;
@@ -603,45 +606,45 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
     bool init = (!forced && (options & UpdateForced)) ? true : false;
 
     std::string errMsg;
-    auto parent = Context.getValue();
+    std::shared_ptr<App::DocumentObject> parent;
     std::string parentSub = Context.getSubName(false);
-    if (!Relative.getValue()) {
-        parent = nullptr;
-    }
-    else {
-        if (parent && parent->getSubObject(parentSub.c_str()) == this) {
-            auto parents = parent->getParents();
-            if (!parents.empty()) {
-                parent = parents.begin()->first;
-                parentSub = parents.begin()->second + parentSub;
-            }
+    if (Relative.getValue()) {
+        if (const auto contextRead = App::DocumentObject::readAttachedObject(Context.getValue());
+            contextRead && contextRead.object->getSubObject(parentSub.c_str()) == this) {
+            parent = App::DocumentObject::retainAttachedObject(contextRead.object);
         }
-        else {
-            parent = nullptr;
+        if (const auto parentRead = parent
+                ? App::DocumentObject::readAttachedParents(parent.get())
+                : (parentSub.empty() ? App::DocumentObject::readAttachedParents(this)
+                                     : App::DocumentObject::AdmittedParents {});
+            !parentRead.paths.empty()) {
+            parent = App::DocumentObject::retainAttachedObject(parentRead.paths.front().first);
+            parentSub = parentRead.paths.front().second + parentSub;
         }
-        if (!parent && parentSub.empty()) {
-            auto parents = getParents();
-            if (!parents.empty()) {
-                parent = parents.begin()->first;
-                parentSub = parents.begin()->second;
-            }
-        }
-        if (parent && (parent != Context.getValue() || parentSub != Context.getSubName(false))) {
-            Context.setValue(parent, parentSub.c_str());
+        if (parent && (parent.get() != Context.getValue() || parentSub != Context.getSubName(false))) {
+            Context.setValue(parent.get(), parentSub.c_str());
         }
     }
 
     bool first = false;
+    std::vector<std::shared_ptr<App::DocumentObject>> retainedSupports;
     std::unordered_map<const App::DocumentObject*, Base::Matrix4D> mats;
     int idx = -1;
     for (auto& l : Support.getSubListValues()) {
         ++idx;
-        auto obj = l.getValue();
-        if (!obj || !obj->isAttachedToDocument()) {
+        auto support = App::DocumentObject::retainAttachedObject(l.getValue());
+        auto obj = support.get();
+        if (!obj) {
             continue;
         }
+        retainedSupports.push_back(std::move(support));
         auto res = mats.emplace(obj, Base::Matrix4D());
-        if (parent && res.second) {
+        if (const auto parentRead = parent && res.second
+                ? App::DocumentObject::readAttachedObject(parent.get())
+                : App::DocumentObject::AttachedObjectRead {};
+            const auto supportRead = parentRead
+                ? App::DocumentObject::readAttachedObject(obj)
+                : App::DocumentObject::AttachedObjectRead {}) {
             std::string resolvedSub = parentSub;
             std::string linkSub;
             auto link = obj;
@@ -654,7 +657,7 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
                     );
                 }
             }
-            else {
+            else if (auto resolvedRead = App::DocumentObject::readAttachedObject(resolved)) {
                 Base::Matrix4D mat;
                 auto sobj = resolved->getSubObject(resolvedSub.c_str(), nullptr, &mat);
                 if (sobj != this) {
@@ -998,13 +1001,23 @@ void SubShapeBinder::update(SubShapeBinder::UpdateOption options)
 
 void SubShapeBinder::slotRecomputedObject(const App::DocumentObject& Obj)
 {
-    if (Context.getValue() == &Obj && !this->testStatus(App::ObjectStatus::Recompute2)) {
-        try {
-            update();
+    if (Context.getValue() != &Obj || testStatus(App::ObjectStatus::Recompute2)) {
+        return;
+    }
+    const auto updateFor = [](App::DocumentObject& object, const App::DocumentObject& recomputed) {
+        auto& binder = static_cast<SubShapeBinder&>(object);
+        if (binder.Context.getValue() == &recomputed
+            && !binder.testStatus(App::ObjectStatus::Recompute2)) {
+            binder.update();
         }
-        catch (Base::Exception& e) {
-            e.reportException();
+    };
+    try {
+        if (!App::DocumentObject::postAttachedPairToOwner(this, &Obj, updateFor)) {
+            updateFor(*this, Obj);
         }
+    }
+    catch (Base::Exception& e) {
+        e.reportException();
     }
 }
 

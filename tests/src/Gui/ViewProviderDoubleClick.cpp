@@ -8,9 +8,16 @@
 #include <App/Extension.h>
 #include <App/GroupExtension.h>
 #include <App/Link.h>
+#include <App/Origin.h>
+#include <App/PropertyLinks.h>
 #include <Gui/SoFCDB.h>
 #include <Gui/ViewProvider.h>
+#include <Gui/ViewProviderCoordinateSystem.h>
 #include <Gui/ViewProviderDocumentObject.h>
+#include <Gui/ViewProviderExtension.h>
+#include <Gui/ViewProviderGeoFeatureGroup.h>
+#include <Gui/ViewProviderGeoFeatureGroupExtension.h>
+#include <Gui/ViewProviderGroupExtension.h>
 #include <src/App/InitApplication.h>
 
 namespace
@@ -54,6 +61,21 @@ protected:
         }
         if (Gui::ViewProviderDocumentObject::getClassTypeId().isBad()) {
             Gui::ViewProviderDocumentObject::init();
+        }
+        if (Gui::ViewProviderExtension::getExtensionClassTypeId().isBad()) {
+            Gui::ViewProviderExtension::init();
+        }
+        if (Gui::ViewProviderGroupExtension::getExtensionClassTypeId().isBad()) {
+            Gui::ViewProviderGroupExtension::init();
+        }
+        if (Gui::ViewProviderGeoFeatureGroupExtension::getExtensionClassTypeId().isBad()) {
+            Gui::ViewProviderGeoFeatureGroupExtension::init();
+        }
+        if (Gui::ViewProviderGeoFeatureGroup::getClassTypeId().isBad()) {
+            Gui::ViewProviderGeoFeatureGroup::init();
+        }
+        if (Gui::ViewProviderCoordinateSystem::getClassTypeId().isBad()) {
+            Gui::ViewProviderCoordinateSystem::init();
         }
         SoDB::init();
         if (!Gui::SoFCDB::isInitialized()) {
@@ -190,5 +212,49 @@ TEST_F(DefaultEditReference, IncomingLinkDoesNotReplaceTopLevelObject)
     const auto reference = provider.getDefaultEditReference();
     EXPECT_EQ(reference.getObject(), object);
     EXPECT_TRUE(reference.getSubName().empty());
+}
+
+class CoordinateSystemTestProvider: public Gui::ViewProviderCoordinateSystem
+{
+public:
+    using Gui::ViewProviderCoordinateSystem::onDelete;
+
+protected:
+    void onBeforeChange(const App::Property*) override
+    {}
+
+    void onChanged(const App::Property*) override
+    {}
+};
+
+TEST_F(DefaultEditReference, CoordinateSystemOnDeleteProtectsOwnedOrigin)
+{
+    auto* owner = document->addObject("App::FeatureTest", "Owner");
+    auto* origin = freecad_cast<App::Origin*>(document->addObject("App::Origin", "Origin", true, ""));
+    auto* lcs = freecad_cast<App::LocalCoordinateSystem*>(
+        document->addObject("App::LocalCoordinateSystem", "LCS", true, "")
+    );
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(origin, nullptr);
+    ASSERT_NE(lcs, nullptr);
+    origin->OriginFeatures.setValues({});
+    lcs->OriginFeatures.setValues({});
+
+    auto* ownerRef = freecad_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "OriginRef")
+    );
+    ASSERT_NE(ownerRef, nullptr);
+    ownerRef->setValue(origin);
+
+    CoordinateSystemTestProvider originProvider;
+    originProvider.attach(origin);
+    EXPECT_FALSE(originProvider.onDelete({}));
+
+    ownerRef->setValue(nullptr);
+    EXPECT_TRUE(originProvider.onDelete({}));
+
+    CoordinateSystemTestProvider lcsProvider;
+    lcsProvider.attach(lcs);
+    EXPECT_TRUE(lcsProvider.onDelete({}));
 }
 }  // namespace
