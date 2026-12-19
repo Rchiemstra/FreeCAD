@@ -24,6 +24,7 @@
 
 #include <list>
 #include <map>
+#include <memory>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -54,6 +55,7 @@ enum class DocumentCommandState;
 using DocumentCommandId = std::uint64_t;
 struct DocumentSaveOutcome;
 class DocumentObject;
+namespace Internal { struct RecomputeBacklinkTarget; }
 class DocumentObjectGroup;
 class Property;
 class Transaction;
@@ -377,6 +379,9 @@ public:
     //@{
     /// Get the view provider for that object
     ViewProvider* getViewProvider(const App::DocumentObject*) const;
+    ViewProvider* getViewProvider(
+        const App::DocumentObject*,
+        const std::weak_ptr<const App::Internal::RecomputeBacklinkTarget>&) const;
     ViewProviderDocumentObject* getViewProvider(SoNode* node) const;
     /// set an annotation view provider
     void setAnnotationViewProvider(const char* name, ViewProvider* pcProvider);

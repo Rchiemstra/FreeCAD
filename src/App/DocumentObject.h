@@ -39,6 +39,7 @@
 #include <functional>
 #include <unordered_map>
 #include <memory>
+#include <optional>
 #include <map>
 #include <set>
 #include <string>
@@ -1064,6 +1065,21 @@ public:
 
     /** Return a new Python reference to the first group parent. Requires the GIL. */
     [[nodiscard]] PyObject* getFirstParentPyObject() const;
+
+    /** Copy the internal name of the first parent group. Unnamed groups yield no name. */
+    std::optional<std::string> getFirstParentName() const;
+
+    /** Snapshot pointer identities from this object to (but excluding) stop.
+     * The first group parent from another document is included as a terminal
+     * identity. Pointers are lookup keys only and must not be dereferenced.
+     * The second result is false if a cycle prevented completion.
+     */
+    using Incarnation = std::weak_ptr<const Internal::RecomputeBacklinkTarget>;
+    using ParentKey = std::pair<const DocumentObject*, Incarnation>;
+    Incarnation getIncarnation() const { return _recomputeBacklinkTarget; }
+
+    std::pair<std::vector<ParentKey>, bool>
+    getFirstParentKeys(const DocumentObject* stop = nullptr) const;
 
     /**
       * @brief Get the linked object with an optional transformation.
