@@ -117,6 +117,17 @@ class FreeCADInitContractTest(unittest.TestCase):
             home = Path(FreeCAD.getHomePath()).resolve()
             self.assertTrue((home / config / "bin" / ".freecad-build-tree").is_file())
             self.assertIn(str(home / config / "lib"), sys.path)
+            self.assertIn(str(home / config / "Mod"), sys.path)
+            self.assertIn(str(home / config / "Mod"), FreeCAD.__path__)
+            if (home / config / "Mod" / "Part").is_dir():
+                import Part
+
+                self.assertEqual(Path(Part.__file__).resolve().parent, home / config / "Mod" / "Part")
+            if FreeCAD.ConfigGet("PIVY_SOURCE") == "bundled":
+                import pivy
+                import pivy.coin
+
+                self.assertEqual(Path(pivy.__file__).resolve().parent, home / config / "Mod" / "pivy")
             self.assertEqual(Path(FreeCAD.ConfigGet("BinPath")).resolve(), home / config / "bin")
             self.assertEqual(Path(FreeCAD.getLibraryDir()).resolve(), home / config / "lib")
 
