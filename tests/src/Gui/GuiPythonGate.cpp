@@ -23,6 +23,7 @@
 #include <src/TimeScale.h>
 
 #include "MainThreadHooks.h"
+#include "QtApplicationEnvironment.h"
 
 #include <atomic>
 #include <chrono>
@@ -89,6 +90,16 @@ bool testIsQtGuiThread()
 {
     const auto* app = QApplication::instance();
     return app && QThread::currentThread() == app->thread();
+}
+
+void ensureGateQtApplication()
+{
+    if (!QApplication::instance()) {
+        static int argc = 1;
+        static char name[] = "GuiPythonGate";
+        static char* argv[] = {name, nullptr};
+        new QApplication(argc, argv);
+    }
 }
 
 class GuiPythonGateTest : public ::testing::Test
@@ -195,12 +206,7 @@ TEST_F(GuiPythonGateTest, NonModelCallbackQueuesWhenGilIsHeldElsewhere)
 
 TEST_F(GuiPythonGateTest, NonModelCallbackBurstDrainsAcrossScheduledWakes)
 {
-    if (!QApplication::instance()) {
-        static int argc = 1;
-        static char name[] = "GuiPythonGate";
-        static char* argv[] = {name, nullptr};
-        new QApplication(argc, argv);
-    }
+    ensureGateQtApplication();
 
     tests::ScopedMainThreadHooks hooks(&testIsQtGuiThread, &testInvokeOnMain);
 
@@ -261,6 +267,27 @@ TEST_F(GuiPythonGateTest, ClosePolicyNeverTerminatesLaneThread)
     EXPECT_EQ(App::DocumentExecutionClosePolicy::recommendedActionWhileLaneBusy(true),
               App::DocumentExecutionClosePolicy::UnresponsiveLaneAction::RequestProcessExit);
     EXPECT_NE(App::DocumentExecutionClosePolicy::unresponsiveLaneGuidance(), nullptr);
+}
+
+TEST_F(GuiPythonGateTest, ObserverEventsRemainQueuedWithoutQtApplication)
+{
+    constexpr auto marker = "FREECAD_GATE_HEADLESS_QUEUE_CHILD";
+    if (qEnvironmentVariableIsEmpty(marker)) {
+        ensureGateQtApplication();
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("GuiPythonGateTest.ObserverEventsRemainQueuedWithoutQtApplication"),
+            QString::fromLatin1(marker));
+        return;
+    }
+
+    ASSERT_EQ(QCoreApplication::instance(), nullptr);
+    Gui::GuiPythonObserverValueEvent event;
+    event.document = *_document->collaborationRevisions().documentIdentity();
+    event.observerToken = "observer-before-qt";
+    event.eventKind = "ObjectCreated";
+    event.payloadJson = "{}";
+    Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
+    EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
 }
 
 TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)

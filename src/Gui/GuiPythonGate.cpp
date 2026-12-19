@@ -456,7 +456,7 @@ void scheduleQueuedCallbackPump(const int delayMs = 0)
 {
     {
         std::lock_guard lock(g_queueMutex);
-        if (!QCoreApplication::instance() || QCoreApplication::closingDown()) {
+        if (!QCoreApplication::instance()) {
             g_pumpScheduled = false;
             return;
         }
@@ -470,8 +470,8 @@ void scheduleQueuedCallbackPump(const int delayMs = 0)
             std::lock_guard lock(g_queueMutex);
             g_pumpScheduled = false;
         }
-        if (!QCoreApplication::instance() || QCoreApplication::closingDown()
-            || !App::DocumentWouldBlock::isGuiThread()) {
+        // The timer is bound to the Qt application, which cancels delivery on destruction.
+        if (!App::DocumentWouldBlock::isGuiThread()) {
             return;
         }
         static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(kScheduledPumpBatchSize));
