@@ -30,6 +30,8 @@ add_executable(Gui_tests_run
         CloseAllDocuments.cpp
         PersonalViewContext.cpp
         PropertyEditorPaint.cpp
+        PropertyMutationCloseGuard.cpp
+        PropertyMutationFrameState.cpp
         QtApplicationEnvironment.cpp
         PropertyEditorTransaction.cpp
         ExpressionDiagnosticsPresentation.cpp
@@ -109,6 +111,9 @@ if(TARGET PartDesignGui)
 endif()
 
 target_compile_definitions(Gui_tests_run PRIVATE TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# The environment reads Gui::Application's own hook identity through the same
+# private test accessor shape as the FreeCADApp tests.
+target_compile_definitions(Gui_tests_run PRIVATE FREECAD_DOCUMENTFILEWRITER_TEST_API)
 
 # The host-interpreter shutdown subprocess imports the built Python extensions.
 add_dependencies(Gui_tests_run FreeCADMainPy FreeCADGuiPy)

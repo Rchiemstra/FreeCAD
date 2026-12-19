@@ -22,7 +22,10 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <atomic>
+#include <cassert>
 #include <map>
+#include <mutex>
 #include <vector>
 #include <string>
 
@@ -60,6 +63,56 @@ PropertyContainer::PropertyContainer()
 }
 
 PropertyContainer::~PropertyContainer() = default;
+
+namespace
+{
+struct MutationGuiResolverState
+{
+    std::mutex mutex;
+    std::atomic<App::PropertyMutationGuiResolver> resolver {nullptr};
+    std::size_t providers {0};
+};
+
+MutationGuiResolverState& mutationGuiResolverState()
+{
+    static MutationGuiResolverState state;
+    return state;
+}
+}
+
+void App::retainPropertyMutationGuiResolver(PropertyMutationGuiResolver resolver)
+{
+    assert(resolver);
+    auto& state = mutationGuiResolverState();
+    std::lock_guard lock(state.mutex);
+    const auto installed = state.resolver.load(std::memory_order_relaxed);
+    assert(!installed || installed == resolver);
+    (void)installed;
+    state.resolver.store(resolver, std::memory_order_release);
+    ++state.providers;
+}
+
+void App::releasePropertyMutationGuiResolver(PropertyMutationGuiResolver resolver) noexcept
+{
+    auto& state = mutationGuiResolverState();
+    std::lock_guard lock(state.mutex);
+    assert(state.providers && state.resolver.load(std::memory_order_relaxed) == resolver);
+    (void)resolver;
+    if (--state.providers == 0) {
+        state.resolver.store(nullptr, std::memory_order_release);
+    }
+}
+
+Document* PropertyContainer::propertyMutationGuardDocument() const noexcept
+{
+    if (auto* document = documentFromPropertyContainer(this)) {
+        return document;
+    }
+    const auto resolver = mutationGuiResolverState().resolver.load(std::memory_order_acquire);
+    // GUI code is loaded for the duration of active GUI calls. Never hold the
+    // registry mutex while resolving the model owner: getDocument() has hooks.
+    return resolver ? resolver(this) : nullptr;
+}
 
 unsigned int PropertyContainer::getMemSize () const
 {
@@ -146,6 +199,7 @@ void PropertyContainer::setPropertyStatus(unsigned char bit, bool value)
         return;
     }
 
+    Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     Document* const document = documentFromPropertyContainer(this);
     if (document) {
         enforceAtomicPresentationMutationTarget(document);

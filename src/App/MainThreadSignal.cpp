@@ -57,6 +57,15 @@ void MainThreadSignalConfig::setServiceHook(const ServiceFn service)
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+App::Test::MainThreadSignalHooks App::Test::currentMainThreadSignalHooks() noexcept
+{
+    return {
+        gIsMainThread.load(std::memory_order_acquire),
+        gInvoke.load(std::memory_order_acquire),
+        gService.load(std::memory_order_acquire)
+    };
+}
+
 App::Test::MainThreadSignalHooks
 App::Test::exchangeMainThreadSignalHooks(const MainThreadSignalHooks hooks) noexcept
 {

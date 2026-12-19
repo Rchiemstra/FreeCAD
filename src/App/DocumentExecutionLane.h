@@ -114,6 +114,10 @@ AppExport void notifyDocumentExecutionLaneCloseAdmissionReleased(
 findTerminalCommandSnapshot(DocumentInstanceId instanceId,
                             DocumentCommandId commandId) noexcept;
 
+/** Look up the retained outcome of an asynchronous Save, subject to archive eviction. */
+[[nodiscard]] AppExport std::shared_ptr<const DocumentSaveOutcome>
+findCommandSaveOutcome(DocumentInstanceId instanceId, DocumentCommandId commandId);
+
 /** RAII marker for GUI dispatch wait-loop pumping (GilTryLock deadlock avoidance). */
 class AppExport DocumentExecutionLaneGuiDispatchPumpScope final
 {
@@ -205,6 +209,25 @@ public:
                 throw DocumentWouldBlock("document execution lane is busy executing model work");
             }
             _dispatchQueue.push_back(std::move(task));
+            _workAvailable.notify_one();
+        }
+        return std::move(future);
+    }
+
+    /** Post work that requires a settled owner lane. Active commands and nested
+     * dispatch waits do not drain this queue. A successful close drops it.
+     */
+    template<typename Fn>
+    [[nodiscard]] auto postToOwnerWhenIdle(Fn&& fn) -> std::future<std::invoke_result_t<Fn>>
+    {
+        auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
+        {
+            std::lock_guard lock(_mutex);
+            if (ownerDispatchRejectedLocked()) {
+                throw DocumentWouldBlock(
+                    "document execution lane is closing or shutting down");
+            }
+            _idleDispatchQueue.push_back(std::move(task));
             _workAvailable.notify_one();
         }
         return std::move(future);
@@ -558,6 +581,7 @@ private:
         std::vector<DocumentRevisionIdentityBinding> crossDocumentReservations;
         std::atomic<bool> cancelRequested {false};
         std::uint64_t lastProgressEpochMilliseconds {0};
+        std::shared_ptr<const DocumentSaveOutcome> saveOutcome;
 
         ActiveCommand() = default;
         ActiveCommand(const ActiveCommand&) = delete;
@@ -571,6 +595,7 @@ private:
             , crossDocumentReservations(std::move(other.crossDocumentReservations))
             , cancelRequested(other.cancelRequested.load(std::memory_order_relaxed))
             , lastProgressEpochMilliseconds(other.lastProgressEpochMilliseconds)
+            , saveOutcome(std::move(other.saveOutcome))
         {}
         ActiveCommand& operator=(ActiveCommand&& other) noexcept
         {
@@ -585,6 +610,7 @@ private:
                     other.cancelRequested.load(std::memory_order_relaxed),
                     std::memory_order_relaxed);
                 lastProgressEpochMilliseconds = other.lastProgressEpochMilliseconds;
+                saveOutcome = std::move(other.saveOutcome);
             }
             return *this;
         }
@@ -598,7 +624,7 @@ private:
     void threadMain();
     /** True when a non-owner close would destroy the document under a running dispatch. */
     [[nodiscard]] bool unpinnedOwnerDispatchBlocksForeignClose() const noexcept;
-    void drainDispatchQueue();
+    void drainDispatchQueue(bool allowIdleWork = false);
     /** Owner thread: run queued dispatches until \p done, including ones posted by them. */
     void drainDispatchQueueUntil(const std::atomic<bool>& done);
     void executeActiveCommand();
@@ -659,6 +685,7 @@ private:
     std::atomic<bool> _recoverySnapshotOwnerWorkInFlight {false};
 
     std::shared_ptr<DocumentExecutionTelemetryCollector> _telemetry;
+    std::deque<std::function<void(const std::function<void()>&)>> _idleDispatchQueue;
 
     using PumpTestHook = void (*)();
     inline static std::atomic<PumpTestHook> _prePumpSnapshotCaptureTestHook {nullptr};

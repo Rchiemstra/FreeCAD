@@ -11,11 +11,14 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/mman.h>
@@ -32,6 +35,7 @@
 
 #include "App/Application.h"
 #include "App/Document.h"
+#include "App/DocumentExecutionLane.h"
 #include "App/DocumentCollaborationService.h"
 #include "App/DocumentObject.h"
 #include "App/DocumentObjectGroup.h"
@@ -40,9 +44,12 @@
 #include "App/FeatureTest.h"
 #include "App/GeoFeature.h"
 #include "App/MergeDocuments.h"
+#include "App/PropertyContainer.h"
 #include "App/PropertyLinks.h"
+#include "App/PropertyStandard.h"
 #include "App/private/RecomputeBacklinkTarget.h"
 #include "src/App/InitApplication.h"
+#include "App/private/PropertyLinkSetterScope.h"
 
 namespace PropertyLinksReferenceRegistry
 {
@@ -181,6 +188,58 @@ public:
 
     std::string name;
     App::Document* document {nullptr};
+};
+
+class XLinkContainerProbe final: public App::PropertyXLinkContainer
+{
+public:
+    App::Property* Copy() const override
+    {
+        return nullptr;
+    }
+
+    void Paste(const App::Property&) override
+    {}
+
+    void getLinksTo(
+        std::vector<App::ObjectIdentifier>&,
+        App::DocumentObject*,
+        const char* = nullptr,
+        bool = false
+    ) const override
+    {}
+
+    bool adjustLink(const std::set<App::DocumentObject*>&) override
+    {
+        return false;
+    }
+
+    App::Property* CopyOnLinkReplace(
+        const App::DocumentObject*,
+        App::DocumentObject*,
+        App::DocumentObject*
+    ) const override
+    {
+        return nullptr;
+    }
+
+    void addExternalLink(App::DocumentObject* target)
+    {
+        updateDeps(std::map<App::DocumentObject*, bool> {{target, false}});
+    }
+};
+
+class CleanerCallbackContainer final: public App::PropertyContainer
+{
+public:
+    std::function<void()> callback;
+
+    void onChanged(const App::Property*) override
+    {
+        if (callback) {
+            callback();
+        }
+    }
 };
 
 struct BlockingLabelState
@@ -2750,4 +2809,518 @@ TEST_F(PropertyLinksReferenceRegistryTest, ReassignSameExternalLinkAfterOwnerMov
     EXPECT_EQ(reopenedTarget, source.document->getObject("Target"));
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(reopenedTarget->getInListEx(false).contains(reopenedOwner));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, transactionReplayPreservesOrdinaryLinkMultiplicity)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("ReplayTarget");
+    auto* other = _doc->addObject<App::FeatureTest>("ReplayOther");
+    auto* owner = _doc->addObject<App::FeatureTest>("ReplayOwner");
+    auto* survivor = _doc->addObject<App::FeatureTest>("ReplaySurvivor");
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(other, nullptr);
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(survivor, nullptr);
+    auto* list = dynamic_cast<App::PropertyLinkList*>(
+        owner->addDynamicProperty("App::PropertyLinkList", "ReplayLinks"));
+    auto* single = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "ReplaySingle"));
+    auto* kept = dynamic_cast<App::PropertyLink*>(
+        survivor->addDynamicProperty("App::PropertyLink", "Kept"));
+    ASSERT_NE(list, nullptr);
+    ASSERT_NE(single, nullptr);
+    ASSERT_NE(kept, nullptr);
+    list->setValues({target, other, target});
+    single->setValue(target);
+    kept->setValue(target);
+    const std::vector<App::DocumentObject*> expectedTargets {target, other, target};
+    EXPECT_EQ(owner->getOutListOfProperty(list), expectedTargets);
+    const std::vector<App::DocumentObject*> initialBacklinks {owner, owner, owner, survivor};
+    const std::vector<App::DepEdge> initialEdges {
+        {owner, "ReplayLinks", target, ""}, {owner, "ReplayLinks", target, ""},
+        {owner, "ReplaySingle", target, ""}, {survivor, "Kept", target, ""}};
+    EXPECT_EQ(target->getInList(), initialBacklinks);
+    EXPECT_EQ(target->getInListProp(), initialEdges);
+
+    const std::vector<App::DocumentObject*> keptBacklinks {survivor};
+    const std::vector<App::DepEdge> keptEdges {{survivor, "Kept", target, ""}};
+    const std::vector<App::DocumentObject*> replayedBacklinks {survivor, owner, owner, owner};
+    const std::vector<App::DepEdge> replayedEdges {
+        {survivor, "Kept", target, ""}, {owner, "ReplayLinks", target, ""},
+        {owner, "ReplayLinks", target, ""}, {owner, "ReplaySingle", target, ""}};
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Remove link owner"), 0);
+    _doc->removeObject("ReplayOwner");
+    _doc->commitTransaction();
+    EXPECT_EQ(target->getInList(), keptBacklinks);
+    EXPECT_EQ(target->getInListProp(), keptEdges);
+    ASSERT_TRUE(_doc->undo());
+    ASSERT_EQ(_doc->getObject("ReplayOwner"), owner);
+    EXPECT_EQ(owner->getOutListOfProperty(list), expectedTargets);
+    EXPECT_EQ(target->getInList(), replayedBacklinks);
+    const auto firstReplayEdges = target->getInListProp();
+    ASSERT_EQ(firstReplayEdges.size(), replayedEdges.size());
+    EXPECT_EQ(firstReplayEdges.front(), keptEdges.front());
+    EXPECT_TRUE(std::is_permutation(firstReplayEdges.begin(), firstReplayEdges.end(),
+                                    replayedEdges.begin(), replayedEdges.end()));
+    ASSERT_TRUE(_doc->redo());
+    EXPECT_EQ(target->getInList(), keptBacklinks);
+    EXPECT_EQ(target->getInListProp(), keptEdges);
+    ASSERT_TRUE(_doc->undo());
+    EXPECT_EQ(target->getInList(), replayedBacklinks);
+    EXPECT_EQ(target->getInListProp(), firstReplayEdges);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterAllowsUnrelatedCallbackMutations)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CallbackOwner");
+    auto* target = _doc->addObject<App::FeatureTest>("CallbackTarget");
+    auto* unrelated = _doc->addObject<App::FeatureTest>("CallbackUnrelated");
+    auto* removable = _doc->addObject<App::FeatureTest>("CallbackRemovable");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(unrelated, nullptr);
+    ASSERT_NE(removable, nullptr);
+    auto* outer = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "Outer"));
+    auto* inner = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "Inner"));
+    ASSERT_NE(outer, nullptr);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(unrelated->addDynamicProperty("App::PropertyLink", "Disposable"), nullptr);
+
+    int calls = 0;
+    auto connection = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property != outer) {
+                return;
+            }
+            ++calls;
+            inner->setValue(target);
+            unrelated->Label.setValue("Changed in callback");
+            EXPECT_TRUE(unrelated->removeDynamicProperty("Disposable"));
+            _doc->removeObject("CallbackRemovable");
+        });
+    outer->setValue(target);
+    connection.disconnect();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(outer->getValue(), target);
+    EXPECT_EQ(inner->getValue(), target);
+    EXPECT_STREQ(unrelated->Label.getValue(), "Changed in callback");
+    EXPECT_EQ(_doc->getObject("CallbackRemovable"), nullptr);
+    const std::vector<App::DocumentObject*> backlinks {owner, owner};
+    EXPECT_EQ(target->getInList(), backlinks);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, CompoundSetterRetainsRootAdmissionAcrossChildNotifications)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CompoundOwner");
+    auto* target = _doc->addObject<App::FeatureTest>("CompoundTarget");
+    auto* other = _doc->addObject<App::FeatureTest>("CompoundOther");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    ASSERT_NE(other, nullptr);
+    auto* outer = dynamic_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "Compound"));
+    auto* inner = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "Nested"));
+    ASSERT_NE(outer, nullptr);
+    ASSERT_NE(inner, nullptr);
+
+    int calls = 0;
+    auto connection = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property != outer) {
+                return;
+            }
+            ++calls;
+            EXPECT_TRUE(App::Internal::PropertyLinkSetterScope::contains(outer));
+            EXPECT_TRUE(App::Internal::PropertyLinkSetterScope::owns(owner));
+            inner->setValue(other);
+            EXPECT_TRUE(App::Internal::PropertyLinkSetterScope::contains(outer));
+        });
+    outer->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {
+        {target, {"Face1"}}});
+    connection.disconnect();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(inner->getValue(), other);
+    EXPECT_EQ(outer->getValues(), std::vector<App::DocumentObject*> {target});
+    EXPECT_EQ(outer->getSubValues(target), std::vector<std::string> {"Face1"});
+    EXPECT_FALSE(App::Internal::PropertyLinkSetterScope::contains(outer));
+    EXPECT_FALSE(App::Internal::PropertyLinkSetterScope::owns(owner));
+
+    std::unique_ptr<App::Property> copy(outer->Copy());
+    outer->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {});
+    outer->Paste(*copy);
+    EXPECT_EQ(outer->getValues(), std::vector<App::DocumentObject*> {target});
+    EXPECT_EQ(outer->getSubValues(target), std::vector<std::string> {"Face1"});
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, CompoundLinkEditUndoRedoPreservesOtherBacklinks)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CompoundReplayOwner");
+    auto* survivor = _doc->addObject<App::FeatureTest>("CompoundReplaySurvivor");
+    auto* target = _doc->addObject<App::FeatureTest>("CompoundReplayTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(survivor, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* links = dynamic_cast<App::PropertyXLinkSubList*>(
+        owner->addDynamicProperty("App::PropertyXLinkSubList", "CompoundReplay"));
+    auto* kept = dynamic_cast<App::PropertyLink*>(
+        survivor->addDynamicProperty("App::PropertyLink", "KeptReplay"));
+    ASSERT_NE(links, nullptr);
+    ASSERT_NE(kept, nullptr);
+    kept->setValue(target);
+    links->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {
+        {target, {"Face1", "Face2"}}});
+    const auto initialInList = target->getInList();
+    const auto initialProperties = target->getInListProp();
+    ASSERT_EQ(initialInList.size(), 2);
+    ASSERT_EQ(initialProperties.size(), 2);
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Clear compound link"), 0);
+    links->setValues(std::map<App::DocumentObject*, std::vector<std::string>> {});
+    _doc->commitTransaction();
+    EXPECT_EQ(target->getInList(), (std::vector<App::DocumentObject*> {survivor}));
+    ASSERT_TRUE(_doc->undo());
+    EXPECT_EQ(links->getValues(), (std::vector<App::DocumentObject*> {target}));
+    EXPECT_EQ(links->getSubValues(target), (std::vector<std::string> {"Face1", "Face2"}));
+    EXPECT_EQ(target->getInList(), initialInList);
+    EXPECT_EQ(target->getInListProp(), initialProperties);
+    ASSERT_TRUE(_doc->redo());
+    EXPECT_TRUE(links->getValues().empty());
+    EXPECT_EQ(target->getInList(), (std::vector<App::DocumentObject*> {survivor}));
+    ASSERT_EQ(target->getInListProp().size(), 1);
+    EXPECT_EQ(target->getInListProp().front(), initialProperties.front());
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, BacklinkTagsPreserveInterleavedOwnerOrder)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("TaggedTarget");
+    ASSERT_NE(target, nullptr);
+    App::PropertyLink firstProperty;
+    App::PropertyLink laterProperty;
+    target->_addBackLinkPair(_ownerA, firstProperty, "Link");
+    target->_addBackLink(_ownerB);
+    target->_addBackLinkProp("Link", _ownerB);
+    target->_addBackLinkPair(_ownerA, laterProperty, "Link");
+    target->_addBackLink(_ownerA);
+    target->_addBackLinkProp("Link", _ownerA);
+
+    const auto expectOrder = [&](const std::vector<App::DocumentObject*>& expected) {
+        EXPECT_EQ(target->getInList(), expected);
+        std::vector<App::DocumentObject*> propertyOwners;
+        for (const auto& edge : target->getInListProp()) {
+            propertyOwners.push_back(edge.fromObj);
+        }
+        EXPECT_EQ(propertyOwners, expected);
+    };
+    expectOrder({_ownerA, _ownerB, _ownerA, _ownerA});
+
+    target->_removeBackLink(_ownerA);
+    target->_removeBackLinkProp("Link", _ownerA);
+    expectOrder({_ownerA, _ownerB, _ownerA});
+
+    EXPECT_TRUE(App::DocumentObject::_retireBackLinkPair(laterProperty));
+    EXPECT_FALSE(App::DocumentObject::_retireBackLinkPair(laterProperty));
+    expectOrder({_ownerA, _ownerB});
+
+    EXPECT_TRUE(App::DocumentObject::_retireBackLinkPair(firstProperty));
+    expectOrder({_ownerB});
+    target->_removeBackLink(_ownerB);
+    target->_removeBackLinkProp("Link", _ownerB);
+    expectOrder({});
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, RemovingACompoundPropertyPreservesEarlierBacklinks)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("CompoundRetirementTarget");
+    ASSERT_NE(target, nullptr);
+    auto* first = dynamic_cast<App::PropertyLink*>(
+        _ownerA->addDynamicProperty("App::PropertyLink", "FirstTarget"));
+    auto* other = dynamic_cast<App::PropertyLink*>(
+        _ownerB->addDynamicProperty("App::PropertyLink", "OtherTarget"));
+    auto* compound = dynamic_cast<App::PropertyXLinkList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkList", "LaterTargets"));
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(other, nullptr);
+    ASSERT_NE(compound, nullptr);
+    first->setValue(target);
+    other->setValue(target);
+    compound->append(target);
+    compound->append(target);
+    EXPECT_EQ(target->getInList(), (std::vector<App::DocumentObject*> {
+                                      _ownerA, _ownerB, _ownerA, _ownerA}));
+
+    const std::vector<App::DocumentObject*> survivors {_ownerA, _ownerB};
+    const std::vector<App::DepEdge> survivorEdges {
+        {_ownerA, "FirstTarget", target, ""}, {_ownerB, "OtherTarget", target, ""}};
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Remove compound links"), 0);
+    ASSERT_TRUE(_ownerA->removeDynamicProperty("LaterTargets"));
+    _doc->commitTransaction();
+    _ownerC->Integer.setValue(42);
+    EXPECT_EQ(target->getInList(), survivors);
+    EXPECT_EQ(target->getInListProp(), survivorEdges);
+
+    ASSERT_TRUE(_doc->undo());
+    auto* restored = dynamic_cast<App::PropertyXLinkList*>(_ownerA->getPropertyByName("LaterTargets"));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->getValues(), (std::vector<App::DocumentObject*> {target, target}));
+    EXPECT_EQ(target->getInList(), (std::vector<App::DocumentObject*> {
+                                      _ownerA, _ownerB, _ownerA, _ownerA}));
+    ASSERT_TRUE(_doc->redo());
+    EXPECT_EQ(_ownerA->getDynamicPropertyByName("LaterTargets"), nullptr);
+    ASSERT_NE(_doc->executionLane(), nullptr);
+    // Redo queues the property on the document lane's cleaner.
+    _doc->executionLane()->dispatchToOwner([&] { _ownerC->Integer.setValue(43); });
+    EXPECT_EQ(target->getInList(), survivors);
+    EXPECT_EQ(target->getInListProp(), survivorEdges);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, UndoRestoresCompoundChildrenWithSeparateBacklinks)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CompoundOwnerReplay");
+    auto* survivor = _doc->addObject<App::FeatureTest>("CompoundOwnerSurvivor");
+    auto* target = _doc->addObject<App::FeatureTest>("CompoundOwnerTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(survivor, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* links = dynamic_cast<App::PropertyXLinkList*>(
+        owner->addDynamicProperty("App::PropertyXLinkList", "ReplayChildren"));
+    auto* kept = dynamic_cast<App::PropertyLink*>(
+        survivor->addDynamicProperty("App::PropertyLink", "Kept"));
+    ASSERT_NE(links, nullptr);
+    ASSERT_NE(kept, nullptr);
+    kept->setValue(target);
+    links->append(target);
+    links->append(target);
+
+    const auto expectBacklinks = [&](const std::vector<App::DocumentObject*>& expected) {
+        EXPECT_EQ(target->getInList(), expected);
+        std::vector<App::DocumentObject*> propertyOwners;
+        for (const auto& edge : target->getInListProp()) {
+            propertyOwners.push_back(edge.fromObj);
+        }
+        EXPECT_EQ(propertyOwners, expected);
+    };
+    expectBacklinks({survivor, owner, owner});
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Remove compound owner"), 0);
+    _doc->removeObject("CompoundOwnerReplay");
+    _doc->commitTransaction();
+    expectBacklinks({survivor});
+    ASSERT_TRUE(_doc->undo());
+    ASSERT_EQ(_doc->getObject("CompoundOwnerReplay"), owner);
+    expectBacklinks({survivor, owner, owner});
+    ASSERT_TRUE(_doc->redo());
+    expectBacklinks({survivor});
+    ASSERT_TRUE(_doc->undo());
+    ASSERT_EQ(_doc->getObject("CompoundOwnerReplay"), owner);
+    auto* restored = dynamic_cast<App::PropertyXLinkList*>(owner->getPropertyByName("ReplayChildren"));
+    ASSERT_NE(restored, nullptr);
+    restored->removeIndices(0, 1);
+    expectBacklinks({survivor, owner});
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, ChangingACompoundTargetRetiresOnlyItsOldBacklink)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("first_compound_target");
+    ForeignDocument replacement("second_compound_target");
+    ASSERT_NE(source.document, nullptr);
+    ASSERT_NE(replacement.document, nullptr);
+    auto* first = source.document->addObject<App::FeatureTest>("FirstTarget");
+    auto* second = replacement.document->addObject<App::FeatureTest>("SecondTarget");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const auto firstPath = directory.filePath(QStringLiteral("first.FCStd")).toStdString();
+    const auto secondPath = directory.filePath(QStringLiteral("second.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(firstPath.c_str()));
+    ASSERT_TRUE(replacement.document->saveAs(secondPath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+
+    auto* links = dynamic_cast<App::PropertyXLinkList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkList", "ChangingTargets"));
+    auto* kept = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "KeptTarget"));
+    ASSERT_NE(links, nullptr);
+    ASSERT_NE(kept, nullptr);
+    kept->setValue(first);
+    links->appendPair(first, nullptr);
+
+    links->set1Value(0, second, {"Face1"});
+    EXPECT_EQ(kept->getValue(), first);
+    EXPECT_EQ(links->getSubValues(second), (std::vector<std::string> {"Face1"}));
+    EXPECT_EQ(first->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+    ASSERT_EQ(first->getInListProp().size(), 1U);
+    EXPECT_EQ(first->getInListProp().front().fromProp, "KeptTarget");
+    EXPECT_EQ(second->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+
+    links->set1Value(0, _ownerC);
+    EXPECT_TRUE(second->getInList().empty());
+    EXPECT_TRUE(second->getInListProp().empty());
+    EXPECT_EQ(_ownerC->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, UnresolvedXLinkNameWithdrawsOnlyVisibleBacklinks)
+{
+    auto* target = _doc->addObject<App::FeatureTest>("NamedTarget");
+    ASSERT_NE(target, nullptr);
+    auto* visible = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "VisibleExternal"));
+    auto* hidden = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "HiddenExternal"));
+    ASSERT_NE(visible, nullptr);
+    ASSERT_NE(hidden, nullptr);
+    hidden->setScope(App::LinkScope::Hidden);
+    visible->setValue(target, "Face1");
+    hidden->setValue(target, "Face2");
+    const auto visibleEdges = target->getInListProp();
+    ASSERT_EQ(visibleEdges.size(), 1U);
+    ASSERT_EQ(target->getInList(), std::vector<App::DocumentObject*> {_ownerA});
+
+    hidden->setValue(std::string(), std::string("MissingHidden"), {"Face2"});
+    EXPECT_EQ(hidden->getValue(), nullptr);
+    EXPECT_STREQ(hidden->getObjectName(), "MissingHidden");
+    EXPECT_EQ(target->getInList(), std::vector<App::DocumentObject*> {_ownerA});
+    EXPECT_EQ(target->getInListProp(), visibleEdges);
+
+    visible->setValue(std::string(), std::string("MissingVisible"), {"Face1"});
+    EXPECT_EQ(visible->getValue(), nullptr);
+    EXPECT_STREQ(visible->getObjectName(), "MissingVisible");
+    EXPECT_TRUE(target->getInList().empty());
+    EXPECT_TRUE(target->getInListProp().empty());
+
+    visible->setValue(std::string(), std::string("NamedTarget"), {"Face3"});
+    EXPECT_EQ(visible->getValue(), target);
+    EXPECT_STREQ(visible->getSubName(), "Face3");
+    EXPECT_EQ(target->getInList(), std::vector<App::DocumentObject*> {_ownerA});
+    EXPECT_EQ(target->getInListProp(), visibleEdges);
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, NamedExternalRebindingAndCompoundEnumeration)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument source("named_external_source");
+    ASSERT_NE(source.document, nullptr);
+    auto* foreign = source.document->addObject<App::FeatureTest>("ForeignTarget");
+    auto* local = _doc->addObject<App::FeatureTest>("LocalTarget");
+    ASSERT_NE(foreign, nullptr);
+    ASSERT_NE(local, nullptr);
+    const auto path = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(source.document->saveAs(path.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        _ownerA->addDynamicProperty("App::PropertyXLink", "NamedLink"));
+    auto* compound = dynamic_cast<App::PropertyXLinkList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkList", "NamedList"));
+    ASSERT_NE(link, nullptr);
+    ASSERT_NE(compound, nullptr);
+
+    link->setValue(std::string {}, std::string {"LocalTarget"}, std::vector<std::string> {});
+    ASSERT_EQ(link->getValue(), local);
+    EXPECT_EQ(local->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+    link->setValue(std::string {path}, std::string {"ForeignTarget"},
+                   std::vector<std::string> {"Face1"});
+    ASSERT_EQ(link->getValue(), foreign);
+    EXPECT_STREQ(link->getSubName(), "Face1");
+    EXPECT_TRUE(local->getInList().empty());
+    EXPECT_EQ(foreign->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+    compound->append(foreign);
+    compound->append(nullptr);
+    compound->append(local);
+    std::vector<App::DocumentObject*> objects;
+    compound->getLinks(objects);
+    EXPECT_EQ(objects, (std::vector<App::DocumentObject*> {foreign, local}));
+    std::vector<std::string> subs;
+    objects.clear();
+    compound->getLinks(objects, false, &subs);
+    EXPECT_EQ(objects, (std::vector<App::DocumentObject*> {foreign, local}));
+    EXPECT_EQ(subs, (std::vector<std::string> {"", ""}));
+    auto* hidden = dynamic_cast<App::PropertyXLinkList*>(
+        _ownerA->addDynamicProperty("App::PropertyXLinkList", "HiddenList"));
+    ASSERT_NE(hidden, nullptr);
+    hidden->setScope(App::LinkScope::Hidden);
+    hidden->append(foreign);
+    hidden->append(local);
+    objects.clear();
+    hidden->getLinks(objects);
+    EXPECT_TRUE(objects.empty());
+    hidden->getLinks(objects, true);
+    EXPECT_EQ(objects, (std::vector<App::DocumentObject*> {foreign, local}));
+    link->setValue(std::string {}, std::string {}, std::vector<std::string> {});
+    EXPECT_EQ(link->getValue(), nullptr);
+    EXPECT_EQ(foreign->getInList(), (std::vector<App::DocumentObject*> {_ownerA, _ownerA}));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, DirectLinkSetterExcludesOwnerDocumentClose)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("CloseOwner");
+    auto* target = _doc->addObject<App::FeatureTest>("CloseTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(target, nullptr);
+    auto* link = dynamic_cast<App::PropertyLink*>(
+        owner->addDynamicProperty("App::PropertyLink", "CloseLink"));
+    ASSERT_NE(link, nullptr);
+    const auto otherName = App::GetApplication().getUniqueDocumentName("link_other");
+    ASSERT_NE(App::GetApplication().newDocument(otherName.c_str(), "testUser"), nullptr);
+
+    int calls = 0;
+    auto connection = owner->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (&property != link) {
+                return;
+            }
+            ++calls;
+            EXPECT_FALSE(App::GetApplication().closeDocument(_docName.c_str()));
+            EXPECT_TRUE(App::GetApplication().closeDocument(otherName.c_str()));
+        });
+    link->setValue(target);
+    connection.disconnect();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(link->getValue(), target);
+    EXPECT_EQ(_doc->getObject("CloseOwner"), owner);
+    EXPECT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, RemovingXLinkContainerPropertyRetiresForeignInList)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ForeignDocument foreign("xlink_container_foreign");
+    ASSERT_NE(foreign.document, nullptr);
+    auto* target = foreign.document->addObject<App::FeatureTest>("Target");
+    ASSERT_NE(target, nullptr);
+    const auto sourcePath = directory.filePath(QStringLiteral("source.FCStd")).toStdString();
+    ASSERT_TRUE(foreign.document->saveAs(sourcePath.c_str()));
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("owner.FCStd")).toStdString());
+
+    auto* property = new XLinkContainerProbe;
+    property->setContainer(_ownerA);
+    property->addExternalLink(target);
+    ASSERT_EQ(target->getInList(), (std::vector<App::DocumentObject*> {_ownerA}));
+    ASSERT_EQ(target->getInListProp().size(), 1U);
+
+    CleanerCallbackContainer callbackContainer;
+    std::vector<std::unique_ptr<unsigned char[]>> poison;
+    callbackContainer.callback = [&] {
+        App::Property::destroy(property);
+        _doc->removeObject(_ownerA->getNameInDocument());
+        for (int index = 0; index < 64; ++index) {
+            auto block = std::make_unique<unsigned char[]>(sizeof(App::FeatureTest));
+            std::memset(block.get(), 0xAB, sizeof(App::FeatureTest));
+            poison.push_back(std::move(block));
+        }
+    };
+
+    App::PropertyInteger driver;
+    driver.setContainer(&callbackContainer);
+    driver.setValue(1);
+
+    EXPECT_EQ(_doc->getObject("OwnerA"), nullptr);
+    EXPECT_TRUE(target->getInList().empty());
+    EXPECT_TRUE(target->getInListProp().empty());
 }

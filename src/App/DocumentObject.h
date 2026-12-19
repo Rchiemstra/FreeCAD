@@ -39,7 +39,6 @@
 #include <functional>
 #include <unordered_map>
 #include <memory>
-#include <optional>
 #include <map>
 #include <set>
 #include <string>
@@ -793,10 +792,22 @@ public:
      */
     void _addBackLink(DocumentObject*);
 
+    /// Tag a contribution with its generating property, even if its displayed name is empty.
+    void _addBackLink(DocumentObject* obj, const PropertyLinkBase* source);
+    void _removeBackLink(DocumentObject* obj, const PropertyLinkBase* source);
+
+    /// Add both rows and retain their target by weak identity for retirement.
+    void _addBackLinkPair(DocumentObject* obj, const PropertyLinkBase& source, const char* objProp);
+    static bool _retireBackLinkPair(const PropertyLinkBase& source) noexcept;
+
     /// internal, used by PropertyLink to maintain DAG back links
     void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
     /// internal, used by PropertyLink to maintain DAG back links
     void _addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp = nullptr);
+    void _addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                          const PropertyLinkBase* source);
+    void _removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                             const PropertyLinkBase* source);
 
     /**
      * @brief Test an about to created link for circular references.
@@ -1031,6 +1042,14 @@ public:
     static void visitAttachedObject(
         const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor);
 
+    /** Post work for two exact attached incarnations once the first object's owner lane is idle.
+     * Returns false if no lane dispatch is needed, allowing the caller's inline path.
+     * Unavailable attachments are skipped; the callback holds both lifetime admissions.
+     */
+    static bool postAttachedPairToOwner(
+        const DocumentObject* object, const DocumentObject* other,
+        const std::function<void(DocumentObject&, const DocumentObject&)>& callback);
+
     /** Admit the attached root before reading it; skip the visitor if unavailable.
      * The root and returned parents remain admitted throughout the callback.
      * Copy values needed afterward and defer mutations until the callback returns.
@@ -1052,21 +1071,6 @@ public:
 
     /** Return a new Python reference to the first group parent. Requires the GIL. */
     [[nodiscard]] PyObject* getFirstParentPyObject() const;
-
-    /** Copy the internal name of the first parent group. Unnamed groups yield no name. */
-    std::optional<std::string> getFirstParentName() const;
-
-    /** Snapshot pointer identities from this object to (but excluding) stop.
-     * The first group parent from another document is included as a terminal
-     * identity. Pointers are lookup keys only and must not be dereferenced.
-     * The second result is false if a cycle prevented completion.
-     */
-    using Incarnation = std::weak_ptr<const Internal::RecomputeBacklinkTarget>;
-    using ParentKey = std::pair<const DocumentObject*, Incarnation>;
-    Incarnation getIncarnation() const { return _recomputeBacklinkTarget; }
-
-    std::pair<std::vector<ParentKey>, bool>
-    getFirstParentKeys(const DocumentObject* stop = nullptr) const;
 
     /**
       * @brief Get the linked object with an optional transformation.
@@ -1523,11 +1527,6 @@ public:
      */
     static std::set<ObjectIdentifier> getPropertyUses(const App::Property* prop);
 
-    /** Visits property uses while their expression owners remain admitted. */
-    static void visitPropertyUses(
-        const Property* prop,
-        const std::function<void(const DocumentObject*, const std::set<ObjectIdentifier>&)>& visitor);
-
 protected:
     /// Recompute only this object.
     virtual App::DocumentObjectExecReturn* recompute();
@@ -1607,6 +1606,12 @@ protected:
 
 private:
     friend class Internal::SpreadsheetCellClearOperation;
+    friend class TransactionDocumentObject;
+    const std::vector<const PropertyLinkBase*>& getOutListPropSources();
+    const std::vector<const PropertyLinkBase*>& getOutListSources() const;
+    static void collectLinkPropertyObjects(const PropertyLinkBase& property,
+                                           std::vector<DocumentObject*>& objects, bool all,
+                                           std::vector<const PropertyLinkBase*>* sources);
     bool removeDynamicPropertyForCellClear(Internal::SpreadsheetCellClearOperation& operation);
     bool removeDynamicPropertyImpl(const char* name, Property& property,
                                   Internal::SpreadsheetCellRemovalPhysical* capability);

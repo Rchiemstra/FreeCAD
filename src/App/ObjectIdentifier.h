@@ -28,7 +28,6 @@
 #include <bitset>
 #include <climits>
 #include <map>
-#include <memory>
 #include <limits>
 #include <set>
 #include <string>
@@ -129,23 +128,6 @@ class AppExport ObjectIdentifier
 {
 
 public:
-    /** Retain documents and attached objects throughout identifier resolution. */
-    class AppExport ReadScope
-    {
-    public:
-        ReadScope();
-        ~ReadScope();
-        ReadScope(const ReadScope&) = delete;
-        ReadScope& operator=(const ReadScope&) = delete;
-
-    private:
-        friend class ObjectIdentifier;
-        struct State;
-        static thread_local ReadScope* current;
-        ReadScope* previous;
-        std::unique_ptr<State> state;
-    };
-
     /**
      * @brief A helper class to maintain a mapping between document names.
      *

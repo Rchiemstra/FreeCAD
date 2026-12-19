@@ -6,7 +6,7 @@
       "Unhandled Base::Exception caught in GUIApplication::notify.": 1
     },
     "SketcherTests.TestSketcherOffsetGui.TestSketcherOffsetGui": {
-      "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 72,
+      "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 1,
       "Unhandled Base::Exception caught in GUIApplication::notify.": 2
     },
     "TestArchGui": {
@@ -17,7 +17,7 @@
       "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 1
     },
     "TestSketcherGui": {
-      "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 74,
+      "ControlSingleton::closeDialog: Cannot close dialog of nullptr document": 3,
       "Unhandled Base::Exception caught in GUIApplication::notify.": 3
     },
     "TestSpreadsheetWindowGui": {

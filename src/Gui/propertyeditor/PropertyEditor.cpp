@@ -1028,39 +1028,34 @@ QString PropertyEditor::getPropUses(App::Property* prop) const
 {
     QString content;
 
-    try {
-        App::DocumentObject::visitPropertyUses(prop, [&](const auto* obj, const auto& uses) {
-            if (!obj) {
-                return;
-            }
-
-            content += tr("The property %1 in object %2 (%3) in document %4 is referenced by:")
-                           .arg(QString::fromUtf8(prop->getName()))
-                           .arg(QString::fromUtf8(obj->getNameInDocument()))
-                           .arg(QString::fromUtf8(obj->Label.getValue()))
-                           .arg(QString::fromUtf8(obj->getDocument()->getName()));
-            content += "\n";
-
-            std::map<App::Document*, std::set<App::ObjectIdentifier>> docToIds;
-            for (const auto& id : uses) {
-                if (auto doc = id.getDocument()) {
-                    docToIds[doc].insert(id);
-                }
-            }
-
-            if (docToIds.empty()) {
-                content += indent(1);
-                content += tr("(No references found.)");
-                return;
-            }
-
-            for (const auto& [doc, objs] : docToIds) {
-                getPropUsesDoc(1, doc, objs, content);
-            }
-        });
+    std::set<App::ObjectIdentifier> uses = App::DocumentObject::getPropertyUses(prop);
+    auto* obj = freecad_cast<App::DocumentObject*>(prop->getContainer());
+    if (obj == nullptr) {
+        return content;
     }
-    catch (const Base::Exception& error) {
-        return tr("Property uses could not be read. %1").arg(QString::fromUtf8(error.what()));
+
+    content += tr("The property %1 in object %2 (%3) in document %4 is referenced by:")
+                   .arg(QString::fromUtf8(prop->getName()))
+                   .arg(QString::fromUtf8(obj->getNameInDocument()))
+                   .arg(QString::fromUtf8(obj->Label.getValue()))
+                   .arg(QString::fromUtf8(obj->getDocument()->getName()));
+    content += "\n";
+
+    std::map<App::Document*, std::set<App::ObjectIdentifier>> docToIds;
+    for (const auto& id : uses) {
+        if (auto doc = id.getDocument()) {
+            docToIds[doc].insert(id);
+        }
+    }
+
+    if (docToIds.empty()) {
+        content += indent(1);
+        content += tr("(No references found.)");
+        return content;
+    }
+
+    for (const auto& [doc, objs] : docToIds) {
+        getPropUsesDoc(1, doc, objs, content);
     }
 
     return content;

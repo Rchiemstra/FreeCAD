@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -919,28 +920,14 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
 
-    def test_core_app_instrumentation_selects_headless_document_cases(self):
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tree = Path(tmp_name)
-            init = tree / "Mod" / "Test" / "Init.py"
-            init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['BaseTests', 'Document']\n")
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"]), [
-                ("Document.DocumentBasicCases", False),
-                ("Document.DocumentGroupCases", False),
-                ("Document.DocumentExpressionCases", False),
-            ])
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
-
     def test_core_gui_suite_is_selected_only_for_core_gui_instrumentation(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
             init = tree / "Mod" / "Test" / "InitGui.py"
             init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiLinkSelection', "
-                            "'TestCoreGuiPropertyUses']\n")
+            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiLinkSelection']\n")
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"]),
-                             [("TestCoreGuiLinkSelection", True), ("TestCoreGuiPropertyUses", True)])
+                             [("TestCoreGuiLinkSelection", True)])
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"]), [])
             init.write_text("FreeCAD.__unit_test__ += []\n")
             with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
@@ -996,6 +983,39 @@ class ToolSmokeTests(unittest.TestCase):
             )
             init.write_text("FreeCAD.__unit_test__ += ['BaseTests']\n")
             self.assertEqual(gate.functional_suites(tree, outputs), [])
+
+    def test_core_transaction_coverage_selects_existing_replay_suites(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "Init.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['Document']\n")
+            outputs = ["lib/libFreeCADApp.so"]
+            changed = {"src/App/Transactions.cpp"}
+            original = gate.functional_suites(tree, outputs)
+            headless = original + [("Document.UndoRedoCases", False)]
+            self.assertEqual(gate.functional_suites(tree, outputs, changed), headless)
+
+            (tree / "bin").mkdir()
+            (tree / "bin" / "FreeCAD").touch()
+            init_gui = init.with_name("InitGui.py")
+            init_gui.write_text("FreeCAD.__unit_test__ += ['GuiDocument']\n")
+            gui_cases = [
+                ("GuiDocument.TestGuiDocument.testNonStructuralCompatibilityUndoKeepsViewProvider", True),
+                ("GuiDocument.TestGuiDocument.testStructuralCompatibilityRemovalUndoKeepsOneViewProvider", True),
+                ("GuiDocument.TestGuiDocument.testFailedStructuralCompatibilityRemovalKeepsViewProvider", True),
+            ]
+            self.assertEqual(gate.functional_suites(tree, outputs, changed), headless + gui_cases)
+            self.assertEqual(
+                gate.functional_suites(tree, outputs, {"src/App/Document.h"}), headless + gui_cases
+            )
+            self.assertEqual(
+                gate.functional_suites(tree, outputs, {"src/App/Property.cpp"}), original
+            )
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"], changed), [])
+            init_gui.write_text("FreeCAD.__unit_test__ += []\n")
+            with self.assertRaisesRegex(RuntimeError, "transaction GUI coverage suite is not registered"):
+                gate.functional_suites(tree, outputs, changed)
 
     def test_functional_suites_cover_instrumented_app_and_gui_libraries(self):
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -1119,6 +1139,32 @@ class ToolSmokeTests(unittest.TestCase):
             self.assertEqual(
                 [path.name for path in (root / "counters").rglob("*.gcda")],
                 ["libfixture.so-fixture.gcda"],
+            )
+
+            # A change in the runner alone instruments its executable, with
+            # no instrumented shared libraries to register coverage counters.
+            (root / "standalone.cpp").write_text(
+                '#include "TestCoverage.h"\n#include <cstdlib>\n'
+                'int main() { AssemblyGui::Test::saveCoverage(); std::_Exit(7); }\n',
+                encoding="utf-8",
+            )
+            obj = root / "instrumented-test.o"
+            compile_command = shlex.join(
+                [compiler, "-I", str(headers), "-c", "standalone.cpp", "-o", "test.o"]
+            )
+            subprocess.run(gate.compile_with_coverage(compile_command, obj), cwd=root, check=True)
+            subprocess.run(
+                [compiler, "--coverage", str(obj), "-o", "instrumented-test"],
+                cwd=root,
+                check=True,
+            )
+            preloaded["GCOV_PREFIX"] = str(root / "instrumented-counters")
+            self.assertEqual(
+                subprocess.run([str(root / "instrumented-test")], env=preloaded).returncode, 7
+            )
+            self.assertEqual(
+                {path.name for path in (root / "instrumented-counters").rglob("*.gcda")},
+                {"instrumented-test.gcda"},
             )
 
     def test_inline_python_does_not_start_coverage(self):

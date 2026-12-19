@@ -16,12 +16,14 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 
 #include <algorithm>
+#include <filesystem>
 #include <initializer_list>
 #include <list>
 #include <string>
@@ -114,6 +116,76 @@ TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
         EXPECT_TRUE(errors.isEmpty()) << errors.toStdString();
     }
 }
+
+namespace
+{
+QString consoleExecutable()
+{
+#if defined(__linux__)
+    std::error_code error;
+    const auto testExecutable = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (!error) {
+        // A relinked test runner can live beside a relinked FreeCAD executable.
+        const auto sibling = testExecutable.parent_path().parent_path() / "bin"
+            / std::filesystem::path(FREECAD_CMD_PATH).filename();
+        if (std::filesystem::is_regular_file(sibling, error)) {
+            return QString::fromStdU16String(sibling.u16string());
+        }
+    }
+#endif
+    return QString::fromUtf8(FREECAD_CMD_PATH);
+}
+
+void expectConsoleShutdown(const QString& executable)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
+        environment.insert(QString::fromLatin1(name), directory.path());
+    }
+    QProcess process;
+    process.setWorkingDirectory(directory.path());
+    process.setProcessEnvironment(environment);
+    process.start(executable, {QStringLiteral("-c")});
+    ASSERT_TRUE(process.waitForStarted());
+    const QByteArray commands =
+        "import FreeCAD\n"
+        "exec(\"class ShutdownObserver:\\n"
+        "    def slotDeletedDocument(self, doc):\\n"
+        "        print('Shutdown closed ' + doc.Name, flush=True)\")\n"
+        "observer = ShutdownObserver()\n"
+        "FreeCAD.addDocumentObserver(observer)\n"
+        "first = FreeCAD.newDocument('ShutdownFirst')\n"
+        "second = FreeCAD.newDocument('ShutdownSecond')\n"
+        "first.addObject('App::FeatureTest', 'Feature').Integer = 42\n";
+    ASSERT_EQ(process.write(commands), commands.size());
+    process.closeWriteChannel();
+    ASSERT_TRUE(process.waitForFinished(30000));
+    const auto output = process.readAllStandardOutput();
+    const auto errors = process.readAllStandardError();
+    ASSERT_EQ(process.exitStatus(), QProcess::NormalExit) << errors.toStdString();
+    ASSERT_EQ(process.exitCode(), 0) << errors.toStdString();
+    EXPECT_TRUE(output.contains("Shutdown closed ShutdownFirst")) << output.toStdString();
+    EXPECT_TRUE(output.contains("Shutdown closed ShutdownSecond")) << output.toStdString();
+}
+}  // namespace
+
+TEST(ApplicationCommandLineTest, EndOfInputClosesOpenDocuments)
+{
+    expectConsoleShutdown(consoleExecutable());
+}
+
+#if defined(__linux__)
+TEST(ApplicationCommandLineTest, GuiExecutableInConsoleModeClosesOpenDocuments)
+{
+    const auto executable = QFileInfo(consoleExecutable()).dir().filePath(QStringLiteral("FreeCAD"));
+    if (!QFileInfo(executable).isExecutable()) {
+        GTEST_SKIP() << "The GUI executable is unavailable in this build";
+    }
+    expectConsoleShutdown(executable);
+}
+#endif
 
 // Exercise public creation with faults in the actual constructor, in one process.
 TEST_F(ApplicationTest, ConstructorFailureCleansOwnedResourcesAndAllowsRetry)

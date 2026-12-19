@@ -9,7 +9,9 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/DocumentExecutionStall.h>
+#include <App/DocumentFileWriter.h>
 #include <App/DocumentHandle.h>
+#include <App/DocumentPythonCommand.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/DocumentExecutionTelemetry.h>
 #include <App/FeatureTest.h>
@@ -1224,6 +1226,22 @@ TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitRespectsIdsAndDeadlines)
     EXPECT_TRUE(recompute.wait(0ms).terminal());
 }
 
+TEST_F(DocumentExecutionLaneTest, IdleDispatchWaitsForActiveRecomputeToFinish)
+{
+    auto [command, id] = startBlockedRecompute();
+    auto* lane = doc()->executionLane();
+    auto deferred = lane->postToOwnerWhenIdle([command] { return command.status(); });
+    auto ordinary = lane->postToOwner([command] { return command.status(); });
+
+    ASSERT_EQ(ordinary.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    EXPECT_FALSE(ordinary.get().terminal());
+    EXPECT_EQ(deferred.wait_for(0ms), std::future_status::timeout);
+
+    _blocking->release();
+    ASSERT_EQ(deferred.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    EXPECT_EQ(deferred.get().state, App::DocumentCommandState::Completed);
+}
+
 TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitOnOwnerReturnsWithoutBlockingThePump)
 {
     auto [command, id] = startBlockedRecompute();
@@ -1956,6 +1974,161 @@ TEST_F(DocumentExecutionLaneTest, EditCommandRollsBackOnUnknownObject)
     EXPECT_EQ(feature->Integer.getValue(), 1);
 }
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(DocumentExecutionLaneTest, SaveHandleRetainsWriterOutcome)
+{
+    // Restore any pre-existing global, even if a test assertion exits early.
+    struct Cleanup {
+        PyObject* previous {nullptr};
+        Cleanup() {
+            Base::PyGILStateLocker gil;
+            auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
+            previous = Py_XNewRef(PyDict_GetItemString(globals, "_s217"));
+        }
+        ~Cleanup() {
+            try {
+                Base::Interpreter().runString(
+                    "if globals().get('_s217') is not None and globals()['_s217'].get('tmp'):\n"
+                    "    if globals()['_s217'].get('handle') and not globals()['_s217']['handle'].done():\n"
+                    "        globals()['_s217']['tmp']._finalizer.detach()\n"
+                    "    else:\n"
+                    "        globals()['_s217']['tmp'].cleanup()\n");
+            } catch (...) {}
+            Base::PyGILStateLocker gil;
+            auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
+            if (previous) {
+                if (PyDict_SetItemString(globals, "_s217", previous) < 0) {
+                    PyErr_Clear();
+                }
+                Py_DECREF(previous);
+            } else if (PyDict_DelItemString(globals, "_s217") < 0) {
+                PyErr_Clear();
+            }
+        }
+    } cleanup;
+    ASSERT_NE(doc()->addObject("App::FeatureTest", "Receipt217Marker"), nullptr);
+    ASSERT_NO_THROW(Base::Interpreter().runString("_s217 = {}\n_s217['_s217'] = _s217\n"));
+    const auto runScoped = [](const std::string& script) {
+        const auto wrapped = "exec(r\'\'\'" + script + "\'\'\', _s217)\n";
+        Base::Interpreter().runString(wrapped.c_str());
+    };
+    const std::string setup = std::string(R"PY(
+import FreeCAD as App
+import pathlib, tempfile, zipfile
+_s217['tmp'] = tempfile.TemporaryDirectory(prefix='fc-save217-')
+_s217['dir'] = pathlib.Path(_s217['tmp'].name)
+_s217['doc'] = App.getDocument(")PY") + _docName + R"PY(")
+_s217['success'] = _s217['dir'] / 'success.FCStd'
+_s217['late'] = _s217['dir'] / 'late.FCStd'
+_s217['late'].write_bytes(b'old destination')
+)PY";
+    ASSERT_NO_THROW(runScoped(setup));
+    auto waitPythonHandle = [&]() {
+        unsigned long long id = 0;
+        {
+            Base::PyGILStateLocker gil;
+            PyObject* main = PyImport_AddModule("__main__");
+            ASSERT_NE(main, nullptr);
+            PyObject* vars = PyDict_GetItemString(PyModule_GetDict(main), "_s217");
+            ASSERT_NE(vars, nullptr);
+            PyObject* receipt = PyDict_GetItemString(vars, "handle");
+            ASSERT_NE(receipt, nullptr);
+            PyObject* idObj = PyObject_CallMethod(receipt, "id", nullptr);
+            ASSERT_NE(idObj, nullptr);
+            id = PyLong_AsUnsignedLongLong(idObj);
+            Py_DECREF(idObj);
+            ASSERT_FALSE(PyErr_Occurred());
+        }
+        App::DocumentCommandHandle handle(id, doc()->executionHandle().identity());
+        ASSERT_TRUE(waitForTerminal(handle, 30s));
+    };
+
+    ASSERT_NO_THROW(runScoped(
+        "_s217['handle'] = _s217['doc'].saveAsync(str(_s217['success']))\n"));
+    ASSERT_NO_FATAL_FAILURE(waitPythonHandle());
+    ASSERT_NO_THROW(runScoped(R"PY(
+h = _s217['handle']; snap = h.status(); result = snap['save_result']
+assert snap['id'] == h.id() and snap['state'] == 'Completed', snap
+assert result['success'] and result['file_written'] and result['durability_verified'], result
+assert result['target_path'] == str(_s217['success']) and not result['error_code'], result
+with zipfile.ZipFile(_s217['success']) as z:
+    assert z.testzip() is None and b'Receipt217Marker' in z.read('Document.xml')
+assert h.status()['save_result'] == result
+)PY"));
+
+    auto injection = App::Internal::setDocumentFileWriterRequestDecoratorForTesting(
+        [](App::Internal::DocumentFileReplacementRequest& request) {
+            request.testFault = App::Internal::DocumentFileWriterTestFault::
+                AfterReplacementBeforeVerification;
+        });
+    ASSERT_NO_THROW(runScoped(R"PY(
+_s217['doc'].getObject('Receipt217Marker').Label = 'CanonicalSaveReceiptMarker'
+_s217['handle'] = _s217['doc'].saveAsync()
+)PY"));
+    ASSERT_NO_FATAL_FAILURE(waitPythonHandle());
+    ASSERT_NO_THROW(runScoped(R"PY(
+h = _s217['handle']; snap = h.status(); result = snap['save_result']
+assert snap['id'] == h.id() and snap['state'] == 'Failed', snap
+assert not result['success'] and result['file_written'] and not result['durability_verified'], result
+assert result['target_path'] == str(_s217['success']), result
+assert result['error_code'] == 'TEST_INJECTED_REPLACEMENT_VERIFICATION_FAILURE', result
+assert 'Injected failure' in result['message'], result
+with zipfile.ZipFile(_s217['success']) as z:
+    assert z.testzip() is None and b'CanonicalSaveReceiptMarker' in z.read('Document.xml')
+assert h.status()['save_result'] == result
+)PY"));
+    ASSERT_NO_THROW(runScoped(
+        "_s217['handle'] = _s217['doc'].saveAsync(str(_s217['late']), True)\n"));
+    ASSERT_NO_FATAL_FAILURE(waitPythonHandle());
+    injection.reset();
+    ASSERT_NO_THROW(runScoped(R"PY(
+h = _s217['handle']; snap = h.status(); result = snap['save_result']
+assert snap['id'] == h.id() and snap['state'] == 'Failed', snap
+assert not result['success'] and result['file_written'] and not result['durability_verified'], result
+assert result['target_path'] == str(_s217['late']), result
+assert result['error_code'] == 'TEST_INJECTED_REPLACEMENT_VERIFICATION_FAILURE', result
+assert 'Injected failure' in result['message'], result
+assert _s217['late'].read_bytes() != b'old destination'
+with zipfile.ZipFile(_s217['late']) as z:
+    assert z.testzip() is None and b'Receipt217Marker' in z.read('Document.xml')
+assert h.status()['save_result'] == result
+)PY"));
+
+}
+#endif
+
+TEST_F(DocumentExecutionLaneTest, SaveBindingsWriteFiles)
+{
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+import pathlib, tempfile
+doc = App.getDocument(")PY")
+        + _docName + R"PY(")
+doc.addObject("App::FeatureTest", "SaveBindingMarker")
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    legacy = root / "legacy.FCStd"
+    doc.saveAs(str(legacy))
+    assert legacy.is_file()
+    policy = root / "policy.FCStd"
+    assert doc.saveAsWithPolicy(str(policy))["success"]
+    assert policy.is_file()
+    outcome = root / "outcome.FCStd"
+    assert doc.saveAsWithOutcome(str(outcome))["success"]
+    assert outcome.is_file()
+    explicit_hash = root / "explicit-hash.FCStd"
+    assert doc.saveAsWithOutcome(str(explicit_hash), False, "")["success"]
+    assert explicit_hash.is_file()
+    copy = root / "copy.FCStd"
+    doc.saveCopy(str(copy))
+    assert copy.is_file()
+    copy_outcome = root / "copy-outcome.FCStd"
+    assert doc.saveCopyWithOutcome(str(copy_outcome))["success"]
+    assert copy_outcome.is_file()
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
 // M10: Canonical saveAsync with no FileName fails with the expected diagnostic.
 TEST_F(DocumentExecutionLaneTest, SaveAsyncWithNoFileNameFailsWithDiagnostic)
 {
@@ -2082,6 +2255,134 @@ if not isinstance(result, dict) or not result.get("committed"):
     raise RuntimeError("async wait did not return a committed dict: %r" % (result,))
 if doc.getObject("AsyncMade") is None:
     raise RuntimeError("async mutation did not create the object")
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
+#ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitAdmitsOnlyOneObserver)
+{
+    struct WaitEntranceHook
+    {
+        WaitEntranceHook()
+        {
+            App::Internal::setCompatibilityWaitEntranceHookForTesting([]() noexcept {
+                PyObject* main = PyImport_AddModule("__main__");
+                PyObject* event = main
+                    ? PyDict_GetItemString(PyModule_GetDict(main), "_wait939_entered")
+                    : nullptr;
+                PyObject* result = event ? PyObject_CallMethod(event, "set", nullptr) : nullptr;
+                if (!result) {
+                    PyErr_Clear();
+                    ADD_FAILURE() << "Could not signal the admitted wait observer";
+                }
+                Py_XDECREF(result);
+            });
+        }
+        ~WaitEntranceHook()
+        {
+            App::Internal::setCompatibilityWaitEntranceHookForTesting(nullptr);
+        }
+    } hook;
+    const std::string script = std::string(R"PY(
+import threading
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+_wait939_entered = threading.Event()
+gate = threading.Event()
+results = []
+def cb():
+    assert gate.wait(10.0)
+    doc.addObject("App::FeatureTest", "ObservedOnce")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+def observe():
+    try:
+        results.append(handle["wait"](10.0))
+    except Exception as exc:
+        results.append(exc)
+worker = threading.Thread(target=observe)
+worker.start()
+try:
+    assert _wait939_entered.wait(10.0)
+    try:
+        handle["wait"](0.0)
+    except RuntimeError as exc:
+        assert "already in progress" in str(exc), exc
+    else:
+        raise AssertionError("the receipt admitted a second observer")
+finally:
+    gate.set()
+    worker.join(10.0)
+assert not worker.is_alive()
+assert len(results) == 1 and isinstance(results[0], dict) and results[0].get("committed"), results
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRetainsResultWhenConversionFails)
+{
+    struct ConversionFailure
+    {
+        ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(true);
+        }
+        ~ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(false);
+        }
+    } failure;
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+def cb():
+    doc.addObject("App::FeatureTest", "RetainedMutationResult")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+try:
+    handle["wait"](10.0)
+except ValueError as exc:
+    assert "test result conversion failure" in str(exc), exc
+else:
+    raise AssertionError("expected the test conversion failure")
+result = handle["wait"](10.0)
+assert isinstance(result, dict) and result.get("committed"), result
+assert doc.getObject("RetainedMutationResult") is not None
+try:
+    handle["wait"](10.0)
+except RuntimeError as exc:
+    assert "result already consumed" in str(exc), exc
+else:
+    raise AssertionError("the result was returned more than once")
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+#endif
+
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitPreservesCallbackFailure)
+{
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+def cb():
+    doc.addObject("App::FeatureTest", "RollbackFailedCallback")
+    raise ValueError("callback failed")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+try:
+    handle["wait"](10.0)
+except ValueError as exc:
+    assert "callback failed" in str(exc), exc
+else:
+    raise AssertionError("the callback error was lost")
+assert doc.getObject("RollbackFailedCallback") is None
+try:
+    handle["wait"](10.0)
+except RuntimeError as exc:
+    assert "result already consumed" in str(exc), exc
+else:
+    raise AssertionError("the callback error was returned more than once")
 )PY";
     EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
 }
@@ -2506,6 +2807,7 @@ TEST_F(DocumentExecutionLaneTest, DrainDispatchQueueSkipsSubsequentTasksAfterRee
     auto task2Future = lanePin->postToOwner([&task2Ran] {
         task2Ran.store(true, std::memory_order_release);
     });
+    auto idleFuture = lanePin->postToOwnerWhenIdle([] {});
 
     {
         std::lock_guard lock(batchGate->mutex);
@@ -2528,6 +2830,8 @@ TEST_F(DocumentExecutionLaneTest, DrainDispatchQueueSkipsSubsequentTasksAfterRee
         << "drainDispatchQueue must not execute subsequent queued tasks after a task "
            "closes the owning document";
     EXPECT_TRUE(task2Dropped);
+    ASSERT_EQ(idleFuture.wait_for(0ms), std::future_status::ready);
+    EXPECT_THROW(idleFuture.get(), std::future_error);
     EXPECT_EQ(App::GetApplication().getDocument(closeDocName.c_str()), nullptr);
 }
 

@@ -997,15 +997,18 @@ void TransactionDocumentObject::applyDel(Document& Doc, TransactionalObject* pcO
         // not in the document anymore we need to remove them anyway to ensure a correct graph
         {
             auto list = obj->getOutList();
-            for (auto link : list) {
-                link->_removeBackLink(obj);
+            const auto& sources = obj->getOutListSources();
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                list[i]->_removeBackLink(obj, sources[i]);
             }
         }
 
         {
             auto list = obj->getOutListProp();
-            for (const auto& [fromObj, fromProp, toObj, toProp] : list) {
-                toObj->_removeBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str());
+            const auto& sources = obj->getOutListPropSources();
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                const auto& [fromObj, fromProp, toObj, toProp] = list[i];
+                toObj->_removeBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str(), sources[i]);
             }
         }
 
@@ -1023,15 +1026,18 @@ void TransactionDocumentObject::applyNew(Document& Doc, TransactionalObject* pcO
         // make sure the backlinks of all linked objects are updated
         {
             auto list = obj->getOutList();
-            for (auto link : list) {
-                link->_addBackLink(obj);
+            const auto& sources = obj->getOutListSources();
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                list[i]->_addBackLink(obj, sources[i]);
             }
         }
 
         {
             auto list = obj->getOutListProp();
-            for (const auto& [fromObj, fromProp, toObj, toProp] : list) {
-                toObj->_addBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str());
+            const auto& sources = obj->getOutListPropSources();
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                const auto& [fromObj, fromProp, toObj, toProp] = list[i];
+                toObj->_addBackLinkProp(fromProp.c_str(), fromObj, toProp.c_str(), sources[i]);
             }
         }
     }

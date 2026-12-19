@@ -27,6 +27,7 @@
 #include <atomic>
 #include <stack>
 #include <memory>
+#include <optional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -43,9 +44,11 @@
 #include "Application.h"
 #include "ElementNamingUtils.h"
 #include "Document.h"
+#include "DocumentExecutionLane.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "private/RecomputeBacklinkTarget.h"
+#include "private/PropertyLinkSetterScope.h"
 #include "DocumentObject.h"
 #include "NativeRecomputeErrors.h"
 #include "DocumentObjectPy.h"
@@ -668,11 +671,42 @@ const char* DocumentObject::detachFromDocument()
     return name ? name->c_str() : nullptr;
 }
 
+void DocumentObject::collectLinkPropertyObjects(const PropertyLinkBase& property,
+                                                std::vector<DocumentObject*>& objects, bool all,
+                                                std::vector<const PropertyLinkBase*>* sources)
+{
+    // Native list enumeration can identify each child. Custom subclasses must
+    // continue through their virtual getter and the existing replay path.
+    if (sources && (typeid(property) == typeid(PropertyXLinkSubList)
+                    || typeid(property) == typeid(PropertyXLinkList))) {
+        static_cast<const PropertyXLinkSubList&>(property).collectAttachedLinks(objects, all, sources);
+        return;
+    }
+    const auto start = objects.size();
+    property.getLinks(objects, all);
+    if (sources) {
+        sources->resize(sources->size() + objects.size() - start, nullptr);
+    }
+}
+
+const std::vector<const PropertyLinkBase*>& DocumentObject::getOutListSources() const
+{
+    getOutList();
+    return _recomputeBacklinkTarget->outListSources;
+}
+
+const std::vector<const PropertyLinkBase*>& DocumentObject::getOutListPropSources()
+{
+    getOutListProp();
+    return _recomputeBacklinkTarget->outListPropSources;
+}
+
 // Fully mimics getOutList()
 const std::vector<DepEdge>& DocumentObject::getOutListProp()
 {
     if (!_outListCachedProp) {
         _outListProp.clear();
+        _recomputeBacklinkTarget->outListPropSources.clear();
         getOutListProp(0, _outListProp);
         _outListCachedProp = true;
     }
@@ -706,7 +740,9 @@ void DocumentObject::getOutListProp(int options, std::vector<DepEdge>& res)
         // Filter for ExpressionEngine, because it is handled in the next if
         // outside of this for loop.
         if (linkProp && linkProp != &ExpressionEngine) {
-            linkProp->getLinks(objs, noHidden);
+            auto* sources = &res == &_outListProp && !options
+                ? &_recomputeBacklinkTarget->outListPropSources : nullptr;
+            collectLinkPropertyObjects(*linkProp, objs, noHidden, sources);
         }
         for (auto* obj : objs) {
             res.emplace_back(this, prop->getName(), obj, "");
@@ -718,6 +754,9 @@ void DocumentObject::getOutListProp(int options, std::vector<DepEdge>& res)
         ExpressionEngine.getLinksProp(linksProp);
         for (auto& [propObj, obj] : linksProp) {
             res.emplace_back(this, "ExpressionEngine", obj, propObj);
+            if (&res == &_outListProp && !options) {
+                _recomputeBacklinkTarget->outListPropSources.push_back(nullptr);
+            }
         }
     }
 
@@ -735,6 +774,7 @@ const std::vector<DocumentObject*>& DocumentObject::getOutList() const
 {
     if (!_outListCached) {
         _outList.clear();
+        _recomputeBacklinkTarget->outListSources.clear();
         getOutList(0, _outList);
         _outListCached = true;
     }
@@ -761,11 +801,18 @@ void DocumentObject::getOutList(int options, std::vector<DocumentObject*>& res) 
     for (auto prop : props) {
         auto link = freecad_cast<PropertyLinkBase*>(prop);
         if (link) {
-            link->getLinks(res, noHidden);
+            auto* sources = &res == &_outList && !options
+                ? &_recomputeBacklinkTarget->outListSources : nullptr;
+            collectLinkPropertyObjects(*link, res, noHidden, sources);
         }
     }
     if (!(options & OutListNoExpression)) {
+        auto start = res.size();
         ExpressionEngine.getLinks(res);
+        if (&res == &_outList && !options) {
+            _recomputeBacklinkTarget->outListSources.insert(
+                _recomputeBacklinkTarget->outListSources.end(), res.size() - start, nullptr);
+        }
     }
 
     if (options & OutListNoXLinked) {
@@ -809,8 +856,8 @@ bool DocumentObject::hasInList() const
 bool DocumentObject::hasOnlyLinkInList() const
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    const auto& classes = _recomputeBacklinkTarget->inListSourceIsLink;
-    return std::ranges::all_of(classes, [](std::uint8_t isLink) { return isLink != 0; });
+    return std::ranges::all_of(_recomputeBacklinkTarget->recomputeBacklinks,
+                               &Internal::RecomputeBacklink::sourceIsLink);
 }
 
 // Fully mimics getInList()
@@ -830,8 +877,8 @@ std::vector<App::DocumentObject*> DocumentObject::getLocalInListSnapshot() const
     if (!owner) {
         return result;
     }
-    for (const auto& weak : _recomputeBacklinkTarget->recomputeBacklinks) {
-        const auto target = weak.lock();
+    for (const auto& backlink : _recomputeBacklinkTarget->recomputeBacklinks) {
+        const auto target = backlink.dependent.lock();
         if (target && target->attached && target->ownerDocument == owner) {
             result.push_back(target->object);
         }
@@ -869,7 +916,7 @@ void walkAttachedBacklinksLocked(
         auto token = std::move(pending.top());
         pending.pop();
         for (std::size_t index = 0; index < token->inList.size(); ++index) {
-            auto target = Internal::lockAttachedRecomputeTargetLocked(token->recomputeBacklinks[index]);
+            auto target = Internal::lockAttachedRecomputeTargetLocked(token->recomputeBacklinks[index].dependent);
             if (target && visit(token->inList[index], target)) {
                 pending.push(std::move(target));
             }
@@ -961,7 +1008,7 @@ void DocumentObject::getInListExProp(
         const auto token = pendings.top();
         pendings.pop();
         for (std::size_t index = 0; index < token->inListProp.size(); ++index) {
-            auto target = token->recomputePropertyBacklinks[index].lock();
+            auto target = token->recomputePropertyBacklinks[index].dependent.lock();
             if (!target || !target->attached) {
                 continue;
             }
@@ -1253,6 +1300,9 @@ bool DocumentObject::removeDynamicPropertyImpl(
     Internal::SpreadsheetCellRemovalPhysical* capability)
 {
     auto* prop = &property;
+    if (Internal::PropertyLinkSetterScope::contains(prop)) {
+        throw Base::RuntimeError("cannot remove a property while its link setter is active");
+    }
     if (prop->isDerivedFrom<PropertyLinkBase>()) {
         clearOutListCache();
     }
@@ -1708,6 +1758,8 @@ void DocumentObject::onChanged(const Property* prop)
 void DocumentObject::clearOutListCache() const
 {
     _outList.clear();
+    _recomputeBacklinkTarget->outListSources.clear();
+    _recomputeBacklinkTarget->outListPropSources.clear();
     _outListMap.clear();
     _outListCached = false;
 
@@ -1928,6 +1980,48 @@ void DocumentObject::visitAttachedObject(
     visitor(attached);
 }
 
+bool DocumentObject::postAttachedPairToOwner(
+    const DocumentObject* object, const DocumentObject* other,
+    const std::function<void(DocumentObject&, const DocumentObject&)>& callback)
+{
+    const auto ownerAttachment = Internal::recomputeObjectAttachment(object);
+    if (!ownerAttachment) {
+        return false;
+    }
+    auto ownerRead = Document::readObjectAttachment(*ownerAttachment, object);
+    if (!ownerRead) {
+        return true;
+    }
+    auto* lane = ownerRead->object()->getDocument()->executionLane();
+    if (!lane || lane->isOwnerThread()) {
+        return false;
+    }
+    const auto otherAttachment = Internal::recomputeObjectAttachment(other);
+    if (!otherAttachment) {
+        return true;
+    }
+    (void)lane->postToOwnerWhenIdle([ownerAttachment = *ownerAttachment,
+                                    otherAttachment = *otherAttachment, callback] {
+        try {
+            auto ownerRead = Document::readObjectAttachment(ownerAttachment);
+            auto otherRead = Document::readObjectAttachment(otherAttachment);
+            if (ownerRead && otherRead) {
+                callback(*ownerRead->object(), *otherRead->object());
+            }
+        }
+        catch (const Base::Exception& e) {
+            e.reportException();
+        }
+        catch (const std::exception& e) {
+            Base::Console().error("Deferred object update failed: {}\n", e.what());
+        }
+        catch (...) {
+            Base::Console().error("Deferred object update failed with an unknown exception\n");
+        }
+    });
+    return true;
+}
+
 void DocumentObject::visitAttachedParents(
     const DocumentObject* object, int depth,
     const std::function<void(const DocumentObject&, ParentPaths&&)>& visitor)
@@ -1966,7 +2060,7 @@ void DocumentObject::visitAttachedParents(
             }
             name = *binding.nameInDocument + ".";
             for (const auto& backlink : binding.recomputeBacklinks) {
-                if (const auto token = Internal::lockAttachedRecomputeTargetLocked(backlink)) {
+                if (const auto token = Internal::lockAttachedRecomputeTargetLocked(backlink.dependent)) {
                     parents.emplace_back(token->object, Internal::RecomputeObjectAttachment {
                         token, token->lifetimeGate, token->ownerDocument, token->attachmentId});
                 }
@@ -2037,7 +2131,7 @@ std::shared_ptr<Internal::RecomputeBacklinkTarget>
 firstGroupParent(const Internal::RecomputeBacklinkTarget& child)
 {
     for (const auto& entry : child.recomputeBacklinks) {
-        if (auto parent = entry.lock(); parent && parent->hasGroupExtension) {
+        if (auto parent = entry.dependent.lock(); parent && parent->hasGroupExtension) {
             return parent;
         }
     }
@@ -2078,37 +2172,6 @@ PyObject* DocumentObject::getFirstParentPyObject() const
     // getPyObject can dispatch virtually. Keep the parent admitted and release
     // the graph mutex before invoking it.
     return read->object()->getPyObject();
-}
-
-std::optional<std::string> DocumentObject::getFirstParentName() const
-{
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    const auto parent = firstGroupParent(*_recomputeBacklinkTarget);
-    if (parent && parent->nameInDocument) {
-        return *parent->nameInDocument;
-    }
-    return std::nullopt;
-}
-
-std::pair<std::vector<DocumentObject::ParentKey>, bool>
-DocumentObject::getFirstParentKeys(const DocumentObject* stop) const
-{
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    std::vector<ParentKey> keys;
-    std::set<const Internal::RecomputeBacklinkTarget*> visited;
-    auto current = _recomputeBacklinkTarget;
-    const auto* owner = current->ownerDocument;
-    while (current && current->object != stop) {
-        if (!visited.insert(current.get()).second) {
-            return {std::move(keys), false};
-        }
-        keys.emplace_back(current->object, current);
-        if (current->ownerDocument != owner) {
-            break;
-        }
-        current = firstGroupParent(*current);
-    }
-    return {std::move(keys), true};
 }
 
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,
@@ -2229,64 +2292,137 @@ void DocumentObject::unsetupObject()
     }
 }
 
-void Internal::RecomputeBacklinkTarget::removeBacklinkLocked(const DocumentObject* source)
+namespace
 {
-    // Several properties on the same object can link to the same target.
-    const auto it = std::ranges::find(inList, source);
-    if (it != inList.end()) {
-        const auto index = it - inList.begin();
-        recomputeBacklinks.erase(recomputeBacklinks.begin() + index);
-        inListSourceIsLink.erase(inListSourceIsLink.begin() + index);
-        inList.erase(it);
+
+void eraseBacklinkAt(auto& links, auto& backlinks, std::size_t index) noexcept
+{
+    backlinks.erase(backlinks.begin() + index);
+    links.erase(links.begin() + index);
+}
+
+void retireBacklinkPair(Internal::RecomputeBacklinkTarget& target,
+                        const PropertyLinkBase& source) noexcept
+{
+    const auto remove = [&source](auto& links, auto& backlinks) {
+        const auto row = std::ranges::find(backlinks, &source, &Internal::RecomputeBacklink::property);
+        if (row != backlinks.end()) {
+            eraseBacklinkAt(links, backlinks, row - backlinks.begin());
+        }
+    };
+    remove(target.inList, target.recomputeBacklinks);
+    remove(target.inListProp, target.recomputePropertyBacklinks);
+}
+
+// The graph lock protects the receipts along with the rows. They must be
+// available while the application destroys its remaining properties.
+using PairedBacklinkTargets =
+    std::unordered_map<const PropertyLinkBase*, std::weak_ptr<Internal::RecomputeBacklinkTarget>>;
+
+constinit PairedBacklinkTargets* pairedBacklinkTargets = nullptr;
+
+void bindPairedBacklinkTarget(const PropertyLinkBase& source,
+                              const std::shared_ptr<Internal::RecomputeBacklinkTarget>& target)
+{
+    auto*& targets = pairedBacklinkTargets;
+    if (!targets) {
+        targets = new PairedBacklinkTargets;
+    }
+    const auto position = targets->try_emplace(&source).first;
+    if (const auto previous = position->second.lock()) {
+        retireBacklinkPair(*previous, source);
+    }
+    position->second = target;
+}
+
+// Keep both adjacency views in insertion order, including duplicates. An
+// untagged caller can only remove an untagged contribution.
+void removeUntaggedBacklink(auto& links, auto& backlinks, const auto& key)
+{
+    for (std::size_t index = 0; index < links.size(); ++index) {
+        if (links[index] == key && !backlinks[index].property) {
+            eraseBacklinkAt(links, backlinks, index);
+            return;
+        }
     }
 }
 
-void App::DocumentObject::_removeBackLink(DocumentObject* rmvObj)
-{
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    _recomputeBacklinkTarget->removeBacklinkLocked(rmvObj);
-}
+} // namespace
 
-void App::DocumentObject::_addBackLink(DocumentObject* newObj)
+void Internal::RecomputeBacklinkTarget::removeBacklinkLocked(const DocumentObject* source)
 {
-    // we need to add all links, even if they are available multiple times. The reason for this is
-    // the removal: If a link loses this object it removes the backlink. If we would have added it
-    // only once this removal would clear the object from the inlist, even though there may be other
-    // link properties from this object that link to us.
-    // The source is owned by the active property/transaction operation here.
-    // Classify before the adjacency lock: root queries must not dereference it.
-    const bool isLink = newObj && newObj->isDerivedFrom<App::Link>();
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto& links = _recomputeBacklinkTarget->inList;
-    auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
-    auto& classes = _recomputeBacklinkTarget->inListSourceIsLink;
-    links.reserve(links.size() + 1);
-    backlinks.reserve(backlinks.size() + 1);
-    classes.reserve(classes.size() + 1);
-    links.push_back(newObj);
-    backlinks.emplace_back(newObj ? newObj->_recomputeBacklinkTarget : nullptr);
-    classes.push_back(static_cast<std::uint8_t>(isLink));
+    removeUntaggedBacklink(inList, recomputeBacklinks, source);
 }
 
 void Internal::RecomputeBacklinkTarget::removePropertyBacklinkLocked(const DepEdge& edge)
 {
-    const auto it = std::ranges::find(inListProp, edge);
-    if (it != inListProp.end()) {
-        recomputePropertyBacklinks.erase(
-            recomputePropertyBacklinks.begin() + (it - inListProp.begin()));
-        inListProp.erase(it);
+    removeUntaggedBacklink(inListProp, recomputePropertyBacklinks, edge);
+}
+
+void App::DocumentObject::_removeBackLink(DocumentObject* obj)
+{
+    _removeBackLink(obj, nullptr);
+}
+
+void App::DocumentObject::_removeBackLink(DocumentObject* obj, const PropertyLinkBase* source)
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (source) {
+        retireBacklinkPair(*_recomputeBacklinkTarget, *source);
     }
+    else {
+        removeUntaggedBacklink(_recomputeBacklinkTarget->inList,
+                               _recomputeBacklinkTarget->recomputeBacklinks, obj);
+    }
+}
+
+void App::DocumentObject::_addBackLink(DocumentObject* obj)
+{
+    _addBackLink(obj, nullptr);
+}
+
+void App::DocumentObject::_addBackLink(DocumentObject* obj, const PropertyLinkBase* source)
+{
+    // Each outbound contribution has a separate backlink even when owners match.
+    const bool isLink = obj && obj->isDerivedFrom<App::Link>();
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    auto& links = _recomputeBacklinkTarget->inList;
+    auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
+    links.reserve(links.size() + 1);
+    backlinks.reserve(backlinks.size() + 1);
+    if (source) {
+        bindPairedBacklinkTarget(*source, _recomputeBacklinkTarget);
+    }
+    links.push_back(obj);
+    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr, source, isLink);
 }
 
 void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
 {
-    DepEdge key(obj, objProp, this, myProp ? myProp : "");
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    _recomputeBacklinkTarget->removePropertyBacklinkLocked(key);
+    _removeBackLinkProp(objProp, obj, myProp, nullptr);
 }
 
-// Fully mimics _addBackLink()
+void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                                              const PropertyLinkBase* source)
+{
+    if (source) {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        retireBacklinkPair(*_recomputeBacklinkTarget, *source);
+        return;
+    }
+    const DepEdge key(obj, objProp, this, myProp ? myProp : "");
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    removeUntaggedBacklink(_recomputeBacklinkTarget->inListProp,
+                           _recomputeBacklinkTarget->recomputePropertyBacklinks, key);
+}
+
 void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
+{
+    _addBackLinkProp(objProp, obj, myProp, nullptr);
+}
+
+void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp,
+                                           const PropertyLinkBase* source)
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto& links = _recomputeBacklinkTarget->inListProp;
@@ -2294,7 +2430,50 @@ void App::DocumentObject::_addBackLinkProp(const char* objProp, DocumentObject* 
     links.reserve(links.size() + 1);
     backlinks.reserve(backlinks.size() + 1);
     links.emplace_back(obj, objProp, this, myProp ? myProp : "");
-    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr);
+    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr, source);
+}
+
+void App::DocumentObject::_addBackLinkPair(
+    DocumentObject* obj, const PropertyLinkBase& source, const char* objProp)
+{
+    DepEdge edge(obj, objProp, this, "");
+    const bool isLink = obj && obj->isDerivedFrom<App::Link>();
+    const auto& target = _recomputeBacklinkTarget;
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    auto& links = target->inList;
+    auto& backlinks = target->recomputeBacklinks;
+    auto& propertyLinks = target->inListProp;
+    auto& propertyBacklinks = target->recomputePropertyBacklinks;
+
+    // Reserve all four vectors before writing either of the two adjacency rows.
+    links.reserve(links.size() + 1);
+    backlinks.reserve(backlinks.size() + 1);
+    propertyLinks.reserve(propertyLinks.size() + 1);
+    propertyBacklinks.reserve(propertyBacklinks.size() + 1);
+    bindPairedBacklinkTarget(source, target);
+    const auto dependent = obj ? obj->_recomputeBacklinkTarget : nullptr;
+    links.push_back(obj);
+    backlinks.emplace_back(dependent, &source, isLink);
+    propertyLinks.push_back(std::move(edge));
+    propertyBacklinks.emplace_back(dependent, &source);
+}
+
+bool App::DocumentObject::_retireBackLinkPair(const PropertyLinkBase& source) noexcept
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    auto* targets = pairedBacklinkTargets;
+    if (!targets) {
+        return false;
+    }
+    const auto entry = targets->find(&source);
+    if (entry == targets->end()) {
+        return false;
+    }
+    if (const auto target = entry->second.lock()) {
+        retireBacklinkPair(*target, source);
+    }
+    targets->erase(entry);
+    return true;
 }
 
 int DocumentObject::setElementVisible(const char* element, bool visible)
@@ -2667,82 +2846,49 @@ bool DocumentObject::canPropBeReferenced(const App::Property* prop)
     return obj && obj->isAttachedToDocument();
 }
 
-std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const Property* prop)
+static void getPropertyUsesObj(std::set<ObjectIdentifier>& uses,
+                               App::DocumentObject* obj,
+                               const App::Property* prop)
 {
-    std::set<ObjectIdentifier> uses;
-    visitPropertyUses(prop, [&](const DocumentObject*, const auto& result) { uses = result; });
-    return uses;
-}
-
-void DocumentObject::visitPropertyUses(
-    const Property* prop,
-    const std::function<void(const DocumentObject*, const std::set<ObjectIdentifier>&)>& visitor)
-{
-    std::set<ObjectIdentifier> uses;
-    auto* owner = prop ? freecad_cast<DocumentObject*>(prop->getContainer()) : nullptr;
-    const auto ownerAttachment = Internal::recomputeObjectAttachment(owner);
-    if (!ownerAttachment) {
-        visitor(nullptr, uses);
+    if (!obj || !obj->isAttachedToDocument()) {
         return;
     }
 
-    std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> objects;
-    std::unordered_map<const Document*, std::unique_ptr<Document::ModelReadScope>> documents;
-    const auto admit = [&](const DocumentObject* object,
-                           const Internal::RecomputeObjectAttachment& attachment) {
-        if (objects.contains(object)) {
-            return true;
-        }
-        auto read = Document::readObjectAttachment(attachment, object);
-        if (!read) {
+    auto idIsProp = [prop](const std::pair<App::ObjectIdentifier, bool>& idPair) {
+        return idPair.first.getProperty() == prop;
+    };
+
+    auto referencesProperty = [&idIsProp](const App::Expression* expr) {
+        if (!expr) {
             return false;
         }
-        auto* document = read->object()->getDocument();
-        objects.emplace(object, std::move(read));
-        if (!documents.contains(document)) {
-            documents.emplace(document, std::make_unique<Document::ModelReadScope>(
-                *document, "Property uses cannot be read while a document is editing."));
-        }
-        return true;
+
+        return std::ranges::any_of(expr->getIdentifiers(), idIsProp);
     };
-    if (!admit(owner, *ownerAttachment)) {
-        visitor(nullptr, uses);
-        return;
+
+    std::map<App::ObjectIdentifier, const App::Expression*> exprs =
+        obj->ExpressionEngine.getExpressions();
+
+    for (const auto& [id, expr] : exprs) {
+        if (referencesProperty(expr)) {
+            uses.insert(id);
+        }
+    }
+}
+
+std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const App::Property *prop)
+{
+    std::set<ObjectIdentifier> uses;
+    if (!canPropBeReferenced(prop)) {
+        return uses;
     }
 
-    std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> sources;
-    {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        for (const auto& backlink : owner->_recomputeBacklinkTarget->recomputeBacklinks) {
-            if (const auto token = Internal::lockAttachedRecomputeTargetLocked(backlink)) {
-                sources.emplace_back(token->object, Internal::RecomputeObjectAttachment {
-                    token, token->lifetimeGate, token->ownerDocument, token->attachmentId});
-            }
-        }
+    auto* objProp = freecad_cast<DocumentObject*>(prop->getContainer());
+    std::vector<App::DocumentObject*> inList = objProp->getInList();
+
+    for (auto* obj : inList) {
+        getPropertyUsesObj(uses, obj, prop);
     }
-    ObjectIdentifier::ReadScope resolution;
-    for (const auto& [source, attachment] : sources) {
-        if (!admit(source, attachment)) {
-            continue;
-        }
-        // Identifier resolution can call into extensions and expression hooks.
-        // Keep a copy of each binding so a callback cannot invalidate the AST
-        // being inspected.
-        std::vector<std::pair<ObjectIdentifier, ExpressionPtr>> bindings;
-        const auto expressions = source->ExpressionEngine.getExpressions();
-        bindings.reserve(expressions.size());
-        for (const auto& [id, expression] : expressions) {
-            if (expression) {
-                bindings.emplace_back(id, expression->copy());
-            }
-        }
-        for (const auto& [id, expression] : bindings) {
-            if (std::ranges::any_of(expression->getIdentifiers(), [prop](const auto& identifier) {
-                    return identifier.first.getProperty() == prop;
-                })) {
-                uses.insert(id);
-            }
-        }
-    }
-    visitor(owner, uses);
+
+    return uses;
 }

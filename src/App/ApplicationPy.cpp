@@ -238,16 +238,27 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
         // A blocking observer is running for a lane that cannot finish until
         // this callback returns. Synchronous close must never wait on it.
         if (MainThreadSignalConfig::insideBlockingInvoke()) {
-            // Object creation also holds close exclusion, which rejects
-            // Document.closeAsync() too, so direct the caller to close
-            // afterwards. Other blocking notifications keep the async advice.
+            // Creation and property notifications also refuse asynchronous
+            // close. Other blocking notifications keep the async advice.
             PyErr_SetString(
                 PyExc_RuntimeError,
-                doc->isCloseExcluded()
+                doc->isCloseExcluded() || doc->propertyMutationFrameActive()
                     ? "FreeCAD.closeDocument() cannot run inside a blocking document notification; "
                       "close after the notification returns"
                     : "FreeCAD.closeDocument() cannot run inside a blocking document notification; "
                       "use Document.closeAsync() or close after the notification returns");
+            return nullptr;
+        }
+        // A property setter or notification on this thread cannot finish until
+        // this call returns.  Waiting for the lane would therefore wait on
+        // ourselves; refuse before cancelling recovery work or submitting a
+        // Close command.
+        if (doc->propertyMutationFrameActiveOnCurrentThread()) {
+            PyErr_Format(
+                PyExc_RuntimeError,
+                "FreeCAD.closeDocument() cannot close document '%s' while a property "
+                "mutation or notification is active; close after the mutation returns",
+                doc->getName());
             return nullptr;
         }
         // Refuse lifecycle changes before entering the asynchronous close path.
