@@ -499,6 +499,30 @@ TEST_F(CloseAllDocumentsTest, stableDocumentSetClosesAfterDiscard)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, activeDocumentOrderHandlesEmptyAndAbsentDocuments)
+{
+    auto* active = createDocument("RepreflightOrderActive", false);
+    auto* first = createDocument("RepreflightOrderFirst", false);
+    auto* last = createDocument("RepreflightOrderLast", false);
+    ASSERT_TRUE(active && first && last);
+
+    std::vector<App::Document*> documents;
+    Gui::detail::moveActiveDocumentToFront(documents, active);
+    EXPECT_TRUE(documents.empty());
+
+    documents = {first, last};
+    Gui::detail::moveActiveDocumentToFront(documents, active);
+    EXPECT_EQ(documents, (std::vector<App::Document*> {first, last}));
+
+    documents = {first, active, last};
+    Gui::detail::moveActiveDocumentToFront(documents, nullptr);
+    EXPECT_EQ(documents, (std::vector<App::Document*> {first, active, last}));
+    Gui::detail::moveActiveDocumentToFront(documents, active);
+    EXPECT_EQ(documents, (std::vector<App::Document*> {active, first, last}));
+    Gui::detail::moveActiveDocumentToFront(documents, active);
+    EXPECT_EQ(documents, (std::vector<App::Document*> {active, first, last}));
+}
+
 TEST_F(CloseAllDocumentsTest, activeDocumentIsPromptedFirstWithStableRemainingOrder)
 {
     ASSERT_NE(createSynchronousDocument("RepreflightPromptOrderA"), nullptr);

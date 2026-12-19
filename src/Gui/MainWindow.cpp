@@ -1261,6 +1261,16 @@ void setCloseAllAuthorization(
 
 }  // namespace
 
+void Gui::detail::moveActiveDocumentToFront(
+    std::vector<App::Document*>& documents, App::Document* activeDocument)
+{
+    if (!activeDocument) {
+        return;
+    }
+    const auto active = std::find(documents.begin(), documents.end(), activeDocument);
+    std::rotate(documents.begin(), active, std::ranges::next(active, 1, documents.end()));
+}
+
 bool MainWindow::closeAllDocuments(bool close)
 {
     CloseAllAuthorization authorization;
@@ -1285,10 +1295,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         // moves the active document to the front
         MDIView* activeView = this->activeWindow();
         App::Document* activeDoc = (activeView ? activeView->getAppDocument() : nullptr);
-        if (activeDoc) {
-            const auto active = std::find(docs.begin(), docs.end(), activeDoc);
-            std::rotate(docs.begin(), active, std::ranges::next(active, 1, docs.end()));
-        }
+        Gui::detail::moveActiveDocumentToFront(docs, activeDoc);
 
         bool restart = false;
         // H4: set to true when any new async lane save is submitted this pass.
