@@ -1095,9 +1095,6 @@ public:
      */
      App::DocumentObject* getFirstParent() const;
 
-    /** Return a new Python reference to the first group parent. Requires the GIL. */
-    [[nodiscard]] PyObject* getFirstParentPyObject() const;
-
     /**
       * @brief Get the linked object with an optional transformation.
      *
@@ -1199,7 +1196,6 @@ public:
     friend class Application;
     friend class Document;
     friend class PropertyXLink;
-    friend class ExtensionContainer;
     friend class DocumentObjectPy;
     void visitInList(bool recursive, const std::function<void(DocumentObject&)>& visitor) const;
     friend class Transaction;

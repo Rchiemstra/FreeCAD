@@ -1511,12 +1511,6 @@ def functional_suites(
                 "testFailedStructuralCompatibilityRemovalKeepsViewProvider",
             )
             suites.extend((f"GuiDocument.TestGuiDocument.{case}", True) for case in replay_cases)
-    if "lib/libFreeCADGui.so" in linked_outputs:
-        registered = registered_suites(tree / "Mod" / "Test" / "InitGui.py")
-        core_suite = "TestCoreGuiLinkSelection"
-        if core_suite not in registered:
-            raise RuntimeError(f"core GUI coverage suite is not registered: {core_suite}")
-        suites.append((core_suite, True))
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":

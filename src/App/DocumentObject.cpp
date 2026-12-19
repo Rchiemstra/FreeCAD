@@ -944,7 +944,7 @@ void DocumentObject::visitInList(const bool recursive,
         });
     }
     for (const auto& [object, attachment] : parents) {
-        if (auto read = Document::readObjectAttachment(attachment, object)) {
+        if (auto read = Document::readAttachedObject(attachment, object)) {
             visitor(*object);
         }
     }
@@ -1958,7 +1958,7 @@ bool DocumentObject::postAttachedPairToOwner(
     if (!ownerAttachment) {
         return false;
     }
-    auto ownerRead = Document::readObjectAttachment(*ownerAttachment, object);
+    auto ownerRead = Document::readAttachedObject(*ownerAttachment, object);
     if (!ownerRead) {
         return true;
     }
@@ -1971,10 +1971,10 @@ bool DocumentObject::postAttachedPairToOwner(
         return true;
     }
     (void)lane->postToOwnerWhenIdle([ownerAttachment = *ownerAttachment,
-                                    otherAttachment = *otherAttachment, callback] {
+                                    otherAttachment = *otherAttachment, object, other, callback] {
         try {
-            auto ownerRead = Document::readObjectAttachment(ownerAttachment);
-            auto otherRead = Document::readObjectAttachment(otherAttachment);
+            auto ownerRead = Document::readAttachedObject(ownerAttachment, object);
+            auto otherRead = Document::readAttachedObject(otherAttachment, other);
             if (ownerRead && otherRead) {
                 callback(*ownerRead->object(), *otherRead->object());
             }
@@ -2007,7 +2007,7 @@ DocumentObject::readAttachedParents(const DocumentObject* object, int depth)
         if (guard->admitted.contains(candidate)) {
             return true;
         }
-        auto read = Document::readObjectAttachment(attachment, candidate);
+        auto read = Document::readAttachedObject(attachment, candidate);
         if (!read) {
             return false;
         }
@@ -2107,55 +2107,15 @@ void DocumentObject::visitAttachedParents(
     }
 }
 
-namespace
-{
-// Caller holds the backlink mutex. The first matching entry defines the
-// relationship even when that parent has started to detach.
-std::shared_ptr<Internal::RecomputeBacklinkTarget>
-firstGroupParent(const Internal::RecomputeBacklinkTarget& child)
-{
-    for (const auto& entry : child.recomputeBacklinks) {
-        if (auto parent = entry.dependent.lock(); parent && parent->hasGroupExtension) {
-            return parent;
-        }
-    }
-    return {};
-}
-}  // namespace
-
 App::DocumentObject* DocumentObject::getFirstParent() const
 {
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    const auto parent = firstGroupParent(*_recomputeBacklinkTarget);
-    return parent && parent->attached ? parent->object : nullptr;
-}
+    for (auto obj : getInList()) {
+        if (obj->hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
+            return obj;
+        }
+    }
 
-PyObject* DocumentObject::getFirstParentPyObject() const
-{
-    const auto child = _recomputeBacklinkTarget;
-    std::shared_ptr<Internal::RecomputeBacklinkTarget> parent;
-    Internal::RecomputeObjectAttachment attachment;
-    {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        parent = firstGroupParent(*child);
-        if (!parent || !parent->attached) {
-            Py_RETURN_NONE;
-        }
-        attachment = {parent, parent->lifetimeGate, parent->ownerDocument, parent->attachmentId};
-    }
-    auto read = Document::readObjectAttachment(attachment);
-    if (!read) {
-        throw Base::RuntimeError("Parent object is no longer available");
-    }
-    {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        if (firstGroupParent(*child) != parent) {
-            throw Base::RuntimeError("Parent relationship changed during lookup");
-        }
-    }
-    // getPyObject can dispatch virtually. Keep the parent admitted and release
-    // the graph mutex before invoking it.
-    return read->object()->getPyObject();
+    return nullptr;
 }
 
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,

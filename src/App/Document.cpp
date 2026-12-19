@@ -7966,7 +7966,7 @@ bool Document::LinkSearchReads::admit(const DocumentObject* object)
     const auto snapshot = captured.find(object);
     auto read = snapshot == captured.end()
         ? Document::readAttachedObject(object)
-        : Document::readObjectAttachment(snapshot->second);
+        : Document::readAttachedObject(snapshot->second, object);
     if (!read) {
         return false;
     }
@@ -10183,27 +10183,15 @@ std::unique_ptr<Document::XLinkObjectRead>
 Document::readAttachedObject(const DocumentObject* object)
 {
     const auto attachment = Internal::recomputeObjectAttachment(object);
-    return attachment ? readObjectAttachment(*attachment) : nullptr;
+    return attachment ? readAttachedObject(*attachment, object) : nullptr;
 }
 
 std::unique_ptr<Document::XLinkObjectRead>
-Document::readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
-                               const DocumentObject* expected)
+Document::readAttachedObject(const Internal::RecomputeObjectAttachment& attachment,
+                             const DocumentObject* expected)
 {
-    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
-        attachment.lifetimeGate.lock());
-    auto* document = pin->document();
-    if (!document || document != attachment.ownerDocument) {
-        return {};
-    }
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    auto target = Internal::lockRecomputeBindingLocked(attachment.target, attachment.incarnation);
-    if (!Internal::isReadableXLinkAttachmentLocked(target.get())
-        || target->ownerDocument != document || (expected && target->object != expected)
-        || document->d->clearingXLinkObjects) {
-        return {};
-    }
-    return std::make_unique<XLinkObjectRead>(*document, std::move(pin), std::move(target));
+    auto* document = const_cast<Document*>(attachment.ownerDocument);
+    return document ? document->readAttachedXLinkObject(attachment, expected) : nullptr;
 }
 
 std::vector<DocumentObject*>

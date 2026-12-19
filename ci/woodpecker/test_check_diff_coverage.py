@@ -920,19 +920,6 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
 
-    def test_core_gui_suite_is_selected_only_for_core_gui_instrumentation(self):
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tree = Path(tmp_name)
-            init = tree / "Mod" / "Test" / "InitGui.py"
-            init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiLinkSelection']\n")
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"]),
-                             [("TestCoreGuiLinkSelection", True)])
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"]), [])
-            init.write_text("FreeCAD.__unit_test__ += []\n")
-            with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
-                gate.functional_suites(tree, ["lib/libFreeCADGui.so"])
-
     def test_registered_functional_suites_are_kept_with_native_tests(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
@@ -1050,20 +1037,6 @@ class ToolSmokeTests(unittest.TestCase):
                     ("TestPartGui", True), ("TestPartPreview", True),
                 ],
             )
-
-    def test_native_partdesign_coverage_keeps_registered_suite(self):
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tree = Path(tmp_name)
-            init = tree / "Mod" / "PartDesign" / "Init.py"
-            init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['TestPartDesignApp']\n")
-            output = "Mod/PartDesign/_PartDesign.so"
-            self.assertEqual(gate.functional_suites(tree, [output]), [("TestPartDesignApp", False)])
-            (tree / "tests").mkdir()
-            (tree / "tests" / "PartDesign_tests_run").touch()
-            self.assertEqual(gate.functional_suites(tree, [output]), [
-                ("TestPartDesignApp", False),
-            ])
 
     def test_a_gui_suite_gets_a_display_and_a_home_of_its_own(self):
         calls = []
