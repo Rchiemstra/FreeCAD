@@ -104,6 +104,19 @@ class FreeCADInitContractTest(unittest.TestCase):
         self.assertTrue(hasattr(FreeCAD, "__path__"))
         self.assertTrue(all(isinstance(path, str) for path in FreeCAD.__path__))
 
+    def test_multiconfig_build_tree_startup(self) -> None:
+        """Check the paths actually used by a marked multi-config command-line build."""
+        from pathlib import Path
+
+        config = FreeCAD.ConfigGet("BuildTreeConfiguration")
+        self.assertIsInstance(config, str)
+        if config:
+            home = Path(FreeCAD.getHomePath()).resolve()
+            self.assertTrue((home / config / "bin" / ".freecad-build-tree").is_file())
+            self.assertIn(str(home / config / "lib"), sys.path)
+            self.assertEqual(Path(FreeCAD.ConfigGet("BinPath")).resolve(), home / config / "bin")
+            self.assertEqual(Path(FreeCAD.getLibraryDir()).resolve(), home / config / "lib")
+
     def test_intentional_bootstrap_leaks_remain_available(self) -> None:
         main = sys.modules["__main__"]
         self.assertIs(getattr(main, "IntEnum"), IntEnum)

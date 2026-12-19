@@ -200,7 +200,12 @@ void ApplicationDirectories::configurePaths(std::map<std::string,std::string>& m
 
     // std paths
     _home = Base::FileInfo::stringToPath(mConfig.at("AppHomePath"));
-    mConfig["BinPath"] = mConfig.at("AppHomePath") + "bin" + PATHSEP;
+    if (const auto config = mConfig.find("BuildTreeConfiguration");
+        config != mConfig.end() && !config->second.empty()) {
+        mConfig["BinPath"] = Base::FileInfo::pathToString(_home / config->second / "bin") + PATHSEP;
+    } else {
+        mConfig["BinPath"] = mConfig.at("AppHomePath") + "bin" + PATHSEP;
+    }
     mConfig["DocPath"] = mConfig.at("AppHomePath") + "doc" + PATHSEP;
 
     // this is to support a portable version of FreeCAD
@@ -321,6 +326,11 @@ void ApplicationDirectories::configureResourceDirectory(const std::map<std::stri
 }
 
 void ApplicationDirectories::configureLibraryDirectory(const std::map<std::string,std::string>& mConfig) {
+    if (const auto config = mConfig.find("BuildTreeConfiguration");
+        config != mConfig.end() && !config->second.empty()) {
+        _library = _home / config->second / "lib";
+        return;
+    }
 #ifdef LIBRARYDIR
     // #6892: Conda may inject null characters
     fs::path path = sanitizePath(LIBRARYDIR);
@@ -656,6 +666,27 @@ ApplicationDirectories::MigrationResult ApplicationDirectories::migrateAllPaths(
     return allResult;
 }
 
+fs::path ApplicationDirectories::findHomePath(const char* sCall)
+{
+    std::string buildConfig;
+    return findHomePath(sCall, buildConfig);
+}
+
+fs::path ApplicationDirectories::multiConfigBuildHome(const fs::path& binary,
+                                                        std::string& buildConfig)
+{
+    buildConfig.clear();
+    const fs::path binaryDir = binary.parent_path();
+    const fs::path configDir = binaryDir.parent_path();
+    std::error_code ec;
+    if ((binaryDir.filename() != "bin" && binaryDir.filename() != "lib") ||
+        !fs::is_regular_file(configDir / "bin" / ".freecad-build-tree", ec)) {
+        return {};
+    }
+    buildConfig = configDir.filename().string();
+    return configDir.parent_path() / "";
+}
+
 // TODO: Consider using this for all UNIX-like OSes
 #if defined(__OpenBSD__)
 #include <cstdio>
@@ -663,8 +694,9 @@ ApplicationDirectories::MigrationResult ApplicationDirectories::migrateAllPaths(
 #include <sys/param.h>
 #include <QCoreApplication>
 
-fs::path ApplicationDirectories::findHomePath(const char* sCall)
+fs::path ApplicationDirectories::findHomePath(const char* sCall, std::string& buildConfig)
 {
+    buildConfig.clear();
     // We have three ways to start this application either use one of the two executables or
     // import the FreeCAD.so module from a running Python session. In the latter case the
     // Python interpreter is already initialized.
@@ -703,8 +735,9 @@ fs::path ApplicationDirectories::findHomePath(const char* sCall)
 #include <sys/sysctl.h>
 #endif
 
-fs::path ApplicationDirectories::findHomePath(const char* sCall)
+fs::path ApplicationDirectories::findHomePath(const char* sCall, std::string& buildConfig)
 {
+    buildConfig.clear();
     // We have three ways to start this application either use one of the two executables or
     // import the FreeCAD.so module from a running Python session. In the latter case the
     // Python interpreter is already initialized.
@@ -745,6 +778,11 @@ fs::path ApplicationDirectories::findHomePath(const char* sCall)
         absPath = resolved;
     }
 
+    if (auto home = multiConfigBuildHome(Base::FileInfo::stringToPath(absPath), buildConfig);
+        !home.empty()) {
+        return home;
+    }
+
     // should be an absolute path now
     std::string::size_type pos = absPath.find_last_of("/");
     homePath.assign(absPath,0,pos);
@@ -760,8 +798,9 @@ fs::path ApplicationDirectories::findHomePath(const char* sCall)
 #include <cstdlib>
 #include <sys/param.h>
 
-fs::path ApplicationDirectories::findHomePath(const char* sCall)
+fs::path ApplicationDirectories::findHomePath(const char* sCall, std::string& buildConfig)
 {
+    buildConfig.clear();
     // If Python is initialized at this point, then we're being run from
     // MainPy.cpp, which hopefully rewrote argv[0] to point at the
     // FreeCAD shared library.
@@ -794,8 +833,9 @@ fs::path ApplicationDirectories::findHomePath(const char* sCall)
 }
 
 #elif defined (FC_OS_WIN32)
-fs::path ApplicationDirectories::findHomePath(const char* sCall)
+fs::path ApplicationDirectories::findHomePath(const char* sCall, std::string& buildConfig)
 {
+    buildConfig.clear();
     // We have several ways to start this application:
     // * use one of the two executables
     // * import the FreeCAD.pyd module from a running Python session. In this case the

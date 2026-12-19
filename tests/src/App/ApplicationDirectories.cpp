@@ -122,6 +122,35 @@ private:
 namespace fs = std::filesystem;
 
 
+TEST_F(ApplicationDirectoriesTest, markedMultiConfigBuildHome)
+{
+    const auto configDir = tempDir() / "RelWithDebInfo" / "bin";
+    fs::create_directories(configDir);
+    std::string config = "stale";
+    const auto executable = configDir / "FreeCADCmd";
+    EXPECT_TRUE(App::ApplicationDirectories::multiConfigBuildHome(executable, config).empty());
+    EXPECT_TRUE(config.empty());
+    std::ofstream(configDir / ".freecad-build-tree") << "marker";
+    EXPECT_EQ(App::ApplicationDirectories::multiConfigBuildHome(executable, config).lexically_normal(),
+              (tempDir() / "").lexically_normal());
+    EXPECT_EQ(config, "RelWithDebInfo");
+    EXPECT_EQ(App::ApplicationDirectories::multiConfigBuildHome(configDir.parent_path() / "lib" / "FreeCAD.so", config).lexically_normal(),
+              (tempDir() / "").lexically_normal());
+    EXPECT_EQ(config, "RelWithDebInfo");
+    EXPECT_TRUE(App::ApplicationDirectories::multiConfigBuildHome(tempDir() / "bin" / "FreeCADCmd", config).empty());
+    EXPECT_TRUE(config.empty());
+}
+
+TEST_F(ApplicationDirectoriesTest, multiConfigBinaryAndLibraryPaths)
+{
+    auto configuration = generateConfig({{"BuildTreeConfiguration", "MinSizeRel"}});
+    App::ApplicationDirectories directories(configuration);
+    EXPECT_EQ(fs::path(configuration.at("BinPath")).lexically_normal(),
+              (tempDir() / "MinSizeRel" / "bin" / "").lexically_normal());
+    EXPECT_EQ(directories.getLibraryDir(), tempDir() / "MinSizeRel" / "lib");
+    EXPECT_EQ(directories.getHomePath(), tempDir());
+}
+
 TEST_F(ApplicationDirectoriesTest, usingCurrentVersionConfigTrueWhenDirMatchesVersion)
 {
     // Arrange
