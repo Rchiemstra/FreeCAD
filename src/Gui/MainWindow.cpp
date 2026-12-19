@@ -1287,9 +1287,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         App::Document* activeDoc = (activeView ? activeView->getAppDocument() : nullptr);
         if (activeDoc) {
             const auto active = std::find(docs.begin(), docs.end(), activeDoc);
-            if (active != docs.end()) {
-                std::rotate(docs.begin(), active, std::next(active));
-            }
+            std::rotate(docs.begin(), active, std::ranges::next(active, 1, docs.end()));
         }
 
         bool restart = false;
