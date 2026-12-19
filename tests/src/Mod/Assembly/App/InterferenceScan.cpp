@@ -22,6 +22,7 @@
 #include <utility>
 
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/Link.h>
 #include <App/Part.h>
@@ -5571,4 +5572,54 @@ TEST_F(InterferenceScanTest, badClearanceSheetsAvoidHostLeafCollection)
     EXPECT_EQ(stats.hostLeafCollectionPasses, 0);
     EXPECT_EQ(stats.structuralOccurrenceTraversalPasses, 0);
     EXPECT_EQ(stats.leafShapeExtractions, 0);
+}
+
+TEST_F(InterferenceScanTest, resolveInterferenceHostKeepsParentAdmissionActive)
+{
+    class ObservedInterferencePart final: public App::Part
+    {
+    public:
+        Base::Type getTypeId() const override
+        {
+            if (observing) {
+                if (auto* doc = getDocument()) {
+                    ++typeIdCalls;
+                    if (!doc->collaborationService().closeAdmissionActive()) {
+                        sawUnadmittedAccess = true;
+                    }
+                }
+            }
+            return App::Part::getTypeId();
+        }
+
+        mutable bool observing {false};
+        mutable int typeIdCalls {0};
+        mutable bool sawUnadmittedAccess {false};
+    };
+
+    auto ownedRoot = std::make_unique<ObservedInterferencePart>();
+    auto* observedRoot = ownedRoot.get();
+    ASSERT_TRUE(_doc->addObject(observedRoot, "ObservedHostRoot"));
+    ownedRoot.release();
+
+    auto* compA = _doc->addObject<App::Part>("ObservedCompA");
+    auto* boxA = makeBox(_doc, "ObservedBoxA", Base::Vector3d(0, 0, 0), 10, 10, 10);
+    compA->addObject(boxA);
+    auto* compB = _doc->addObject<App::Part>("ObservedCompB");
+    auto* boxB = makeBox(_doc, "ObservedBoxB", Base::Vector3d(5, 0, 0), 10, 10, 10);
+    compB->addObject(boxB);
+    observedRoot->addObject(compA);
+    observedRoot->addObject(compB);
+    _doc->recompute();
+
+    observedRoot->typeIdCalls = 0;
+    observedRoot->sawUnadmittedAccess = false;
+    observedRoot->observing = true;
+    std::vector<Assembly::InterferenceSelectionHandle> handles {{compA, {}}, {compB, {}}};
+    auto* host = Assembly::resolveInterferenceHostFromHandles(handles, nullptr);
+    observedRoot->observing = false;
+    EXPECT_EQ(host, observedRoot);
+    EXPECT_GE(observedRoot->typeIdCalls, 2);
+    EXPECT_FALSE(observedRoot->sawUnadmittedAccess);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
 }

@@ -2118,6 +2118,17 @@ App::DocumentObject* DocumentObject::getFirstParent() const
     return result;
 }
 
+DocumentObject::AttachedObjectRead DocumentObject::readFirstParent() const
+{
+    AttachedObjectRead result;
+    visitInList(false, [&](DocumentObject& obj) {
+        if (!result && obj.hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
+            result = readAttachedObject(&obj);
+        }
+    });
+    return result;
+}
+
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,
                                                 Base::Matrix4D* mat,
                                                 bool transform,

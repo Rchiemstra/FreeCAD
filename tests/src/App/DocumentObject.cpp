@@ -194,6 +194,48 @@ TEST_F(DocumentObjectTest, firstParentWalksAdmittedBacklinks)
     EXPECT_EQ(group->getFirstParent(), nullptr);
 }
 
+TEST_F(DocumentObjectTest, readFirstParentKeepsParentAdmitted)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* before = _doc->addObject<App::FeatureTest>("Before");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* after = _doc->addObject<App::FeatureTest>("After");
+    ASSERT_TRUE(child && before && group && after);
+    auto* beforeReference = freecad_cast<App::PropertyLink*>(
+        before->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    auto* afterReference = freecad_cast<App::PropertyLink*>(
+        after->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_TRUE(beforeReference && afterReference);
+    beforeReference->setValue(child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    afterReference->setValue(child);
+
+    {
+        const auto parent = child->readFirstParent();
+        ASSERT_TRUE(parent);
+        EXPECT_EQ(parent.object, group);
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+    }
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(before->readFirstParent());
+    EXPECT_FALSE(group->readFirstParent());
+
+    std::promise<void> locked;
+    std::promise<void> unlock;
+    auto unlockFuture = unlock.get_future().share();
+    std::thread holder([&] {
+        std::lock_guard lock(Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(*_doc));
+        locked.set_value();
+        unlockFuture.wait();
+    });
+    const auto releaseHolder = qScopeGuard([&] {
+        unlock.set_value();
+        holder.join();
+    });
+    locked.get_future().wait();
+    EXPECT_THROW(static_cast<void>(child->readFirstParent()), Base::RuntimeError);
+}
+
 TEST_F(DocumentObjectTest, firstParentWrapperKeepsParentAdmitted)
 {
     auto* child = _doc->addObject<DocumentObject>("Child");

@@ -1062,6 +1062,9 @@ public:
     /** Return parents with this object and returned parents admitted until destroyed. */
     [[nodiscard]] AdmittedParents readParents(int depth = 0) const;
 
+    /** Return the first group parent admitted until destroyed. */
+    [[nodiscard]] AttachedObjectRead readFirstParent() const;
+
     /** Read an attached object while its attachment and model are admitted.
      * An unavailable object is skipped. Copy values needed after the callback.
      */
