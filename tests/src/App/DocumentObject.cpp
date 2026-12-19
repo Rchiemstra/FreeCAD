@@ -128,6 +128,15 @@ TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
     EXPECT_EQ(lookup("First Lookup Label", true, false, &ambiguous), first);
     EXPECT_FALSE(ambiguous);
 
+    const auto labelOnly = application.getUniqueDocumentName("DocumentLookupLabelOnly");
+    first->Label.setValue(labelOnly.c_str());
+    EXPECT_EQ(lookup(labelOnly, false, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup(labelOnly, false, true, &ambiguous), nullptr);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup(labelOnly, true, true, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
     first->Label.setValue(firstName.c_str());
     EXPECT_EQ(lookup(firstName, false, false, &ambiguous), first);
     EXPECT_FALSE(ambiguous);
@@ -157,6 +166,28 @@ TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
     EXPECT_FALSE(ambiguous);
     EXPECT_EQ(lookup(firstName, true, false, &ambiguous), second);
     EXPECT_FALSE(ambiguous);
+}
+
+TEST_F(DocumentObjectTest, unboundIdentifierResolvesOnlyExplicitDocument)
+{
+    const ObjectIdentifier identifier;
+    const ObjectIdentifier::String documentName(_doc->getName(), false, true);
+    const auto missingName = App::GetApplication().getUniqueDocumentName("MissingLookupDocument");
+    const ObjectIdentifier::String missingDocument(missingName, false, true);
+
+    const auto checkLookup = [&] {
+        EXPECT_EQ(identifier.getDocument(), nullptr);
+        EXPECT_EQ(identifier.getDocumentObject(), nullptr);
+        EXPECT_EQ(identifier.getProperty(), nullptr);
+        EXPECT_EQ(identifier.getDocument(documentName), _doc);
+        EXPECT_EQ(identifier.getDocument(missingDocument), nullptr);
+        EXPECT_EQ(identifier.getDocument(documentName), _doc);
+    };
+    checkLookup();
+    {
+        ObjectIdentifier::ReadScope scope;
+        checkLookup();
+    }
 }
 
 TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
