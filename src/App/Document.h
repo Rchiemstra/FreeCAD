@@ -1783,6 +1783,7 @@ public:
     // because of transaction handling
     friend class TransactionalObject;
     friend class DocumentObject;
+    friend class ObjectIdentifier;
     friend class DynamicProperty;
     friend class DocumentPy;
     friend class Property;
