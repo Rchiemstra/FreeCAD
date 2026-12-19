@@ -291,10 +291,9 @@ InterferenceResult classifyInterference(
                     first, second, options, minimumDistance, pointOnFirst, pointOnSecond
                 );
                 if (common.kind == InterferenceKind::Penetration) {
-                    // Neither the positive distance nor its witness points are
-                    // trustworthy. Use the existing unavailable-distance sentinel.
-                    common.minimumDistance = -1.0;
-                    common.diagnostic = "Overlapping solid volume detected; distance unavailable";
+                    // Intersecting solids have zero separation even when OCCT
+                    // reports a positive extrema distance.
+                    common.minimumDistance = 0.0;
                 }
                 if (common.kind != InterferenceKind::Contact) {
                     return common;

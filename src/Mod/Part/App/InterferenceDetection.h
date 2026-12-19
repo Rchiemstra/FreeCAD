@@ -57,9 +57,9 @@ struct InterferenceResult
  * Uses BRepExtrema_DistShapeShape, then an exact Common (without size-scaled
  * auto-fuzzy) when the distance is within kernel tolerance or the bounds of
  * two solid-bearing inputs overlap. A positive distance is retained only when
- * that Common finds no solid overlap. When Common exposes an erroneous
- * positive distance, minimumDistance is unavailable (-1) and its points are
- * not distance witnesses.
+ * that Common finds no solid overlap. When Common exposes solid overlap
+ * despite a positive distance, minimumDistance is 0 and its points are not
+ * distance witnesses.
  */
 PartExport InterferenceResult classifyInterference(
     const TopoDS_Shape& first,

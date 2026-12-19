@@ -176,10 +176,10 @@ TEST_F(InterferenceDetectionTest, positiveDistanceDoesNotHideSolidOverlap)
         const auto result = classifyInterference(body, tool, options);
         EXPECT_EQ(result.kind, InterferenceKind::Penetration);
         EXPECT_GT(result.overlapVolume, 1.0);
-        // OCCT may already return zero on some versions; otherwise the
-        // classifier must mark the known-bad positive distance unavailable.
+        // Intersecting solids must report zero separation (within tolerance)
+        // rather than a positive gap or negative sentinel.
+        EXPECT_GE(result.minimumDistance, 0.0);
         EXPECT_LE(result.minimumDistance, Precision::Confusion());
-        EXPECT_GE(result.minimumDistance, -1.0);
     }
 }
 
