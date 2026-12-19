@@ -24,6 +24,8 @@ struct RecoverySnapshotSaveOptions;
 namespace Gui
 {
 
+class Document;
+
 /** Tracks the one in-flight undo/redo command observed by passive completion. */
 struct GuiExport UndoRedoCompletionAnchor
 {
@@ -164,6 +166,12 @@ GuiExport void reportDocumentSaveDeferred(App::Document& document);
 
 /** Report that save was admitted and is executing on the document lane. */
 GuiExport void reportDocumentSaveAdmitted(App::Document& document);
+
+/**
+ * Ask whether to skip a document whose execution lane is stalled. A yes answer
+ * marks the document skip-save-on-close and returns true.
+ */
+GuiExport bool offerSkipStalledDocument(Gui::Document& guiDocument);
 
 /** Admit document close on the GUI thread without blocking on the lane. */
 GuiExport bool submitDocumentClose(App::Document& document, bool allowApplicationClose = true);

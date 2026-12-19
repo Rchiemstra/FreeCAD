@@ -2,9 +2,14 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <stop_token>
 #include <thread>
 #include <iostream>
 #include <string>
@@ -31,8 +36,10 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/CollaborativeOperationRegistry.h>
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
+#include <App/DocumentExecutionStall.h>
 #include <App/RecoverySnapshot.h>
 #include <App/DocumentObject.h>
 #include <Base/Exception.h>
@@ -44,6 +51,7 @@
 #include <Gui/Document.h>
 #include <Gui/MainWindow.h>
 #include <Gui/MDIView.h>
+#include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
@@ -999,6 +1007,139 @@ TEST_F(CloseAllDocumentsTest, cancelledApplicationPreflightClearsItsPendingSaveC
         ASSERT_NE(App::GetApplication().getDocument(document->getName()), nullptr);
         expectModified(document->getName());
     }
+}
+
+namespace
+{
+
+// A lane test hook ("lane-stall:" recompute key) blocks the owner thread
+// without progress, so the watchdog reports the lane Stalled after 5 s.
+using namespace std::chrono_literals;
+
+constexpr std::string_view StalledLaneOperationType =
+    "FreeCAD.Tests.DocumentExecutionLaneBlockingRecompute";
+constexpr const char* StalledLaneToken = "close-all-stalled-lane";
+std::atomic_bool StalledLaneStarted {false};
+std::stop_source StalledLaneStop;
+
+class StalledLaneOperation final: public App::CollaborativeOperation
+{
+public:
+    std::string_view typeId() const noexcept override
+    {
+        return StalledLaneOperationType;
+    }
+
+    void apply(App::Document&) const override
+    {}
+
+    App::CollaborativePostconditionResult checkPostcondition(const App::Document&) const override
+    {
+        return {true, {}};
+    }
+};
+
+void registerStalledLaneAdapter()
+{
+    static std::once_flag registered;
+    std::call_once(registered, [] {
+        static_cast<void>(App::Internal::CollaborativeOperationRegistrar::registerAdapter(
+            std::string(StalledLaneOperationType),
+            [](const App::Document&, const App::CollaborativeOperationIntent&) {
+                App::CollaborativeOperationPreparation::DetachedTask task =
+                    [](const std::stop_token) {
+                        StalledLaneStarted = true;
+                        static_cast<void>(App::DocumentExecutionStall::run(
+                            StalledLaneStop.get_token(),
+                            std::chrono::seconds(30)));
+                        return std::unique_ptr<const App::CollaborativeOperation> {
+                            std::make_unique<const StalledLaneOperation>()};
+                    };
+                return App::CollaborativeOperationPreparation {
+                    {},
+                    {},
+                    {},
+                    std::move(task),
+                    App::PreparationPolicy::DetachedInProcess};
+            }));
+    });
+}
+
+}  // namespace
+
+TEST_F(CloseAllDocumentsTest, stalledLaneWithPendingSaveOffersSkipOrKeepWaiting)
+{
+    using Kind = Gui::Document::PendingLaneCloseKind;
+    registerStalledLaneAdapter();
+    StalledLaneStop = std::stop_source {};
+    StalledLaneStarted = false;
+
+    auto* document = createDocument("StalledLanePendingSave");
+    ASSERT_NE(document, nullptr);
+    auto* gui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(gui, nullptr);
+    auto handle = document->executionHandle();
+    App::DocumentCommand command;
+    command.kind = App::DocumentCommandKind::Recompute;
+    command.document = handle.identity();
+    command.recompute = App::DocumentCommandRecomputePayload {};
+    command.recompute->coalescingKey = std::string("lane-stall:") + StalledLaneToken;
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted);
+    const auto started = std::chrono::steady_clock::now();
+    while (!StalledLaneStarted && std::chrono::steady_clock::now() - started < 5s) {
+        std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_TRUE(StalledLaneStarted);
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    while (!lane->isWatchdogStalled()
+           && std::chrono::steady_clock::now() - started < 15s) {
+        std::this_thread::sleep_for(50ms);
+    }
+    const auto release = qScopeGuard([&] {
+        StalledLaneStop.request_stop();
+        static_cast<void>(
+            App::DocumentCommandHandle(outcome.commandId, handle.identity()).cancel("test teardown"));
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        while (!lane->isIdle() && std::chrono::steady_clock::now() < deadline) {
+            QApplication::processEvents();
+            std::this_thread::sleep_for(5ms);
+        }
+        gui->consumePendingLaneClose();
+        gui->consumeSkipSaveOnClose();
+    });
+    ASSERT_TRUE(lane->isWatchdogStalled());
+    gui->setPendingLaneCloseAfterSave(Kind::Application);
+
+    // Keep waiting: the choice is offered and the save continuation stays.
+    int dialogs = 0;
+    {
+        SavePromptHandler keepWaiting({}, [&](QDialog* dialog) {
+            ++dialogs;
+            EXPECT_EQ(dialog->windowTitle(), QStringLiteral("Document execution stalled"));
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            ASSERT_NE(box, nullptr);
+            clickPromptButton(box, QMessageBox::No);
+        });
+        EXPECT_FALSE(window->closeAllDocuments(false));
+    }
+    EXPECT_EQ(dialogs, 1);
+    EXPECT_TRUE(gui->isPendingLaneClose());
+
+    // Skip: the stalled document no longer defers the close.
+    {
+        SavePromptHandler skip({}, [&](QDialog* dialog) {
+            ++dialogs;
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            ASSERT_NE(box, nullptr);
+            clickPromptButton(box, QMessageBox::Yes);
+        });
+        EXPECT_TRUE(window->closeAllDocuments(false));
+    }
+    EXPECT_EQ(dialogs, 2);
+    EXPECT_FALSE(gui->isPendingLaneClose());
+    EXPECT_TRUE(gui->consumeSkipSaveOnClose());
 }
 
 TEST_F(CloseAllDocumentsTest, cleanDocumentClosesWithoutActiveWindow)

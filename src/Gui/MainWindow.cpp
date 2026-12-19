@@ -74,6 +74,7 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentHandle.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
@@ -1528,10 +1529,21 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         for (auto* doc : docs) {
             if (auto* gdoc = Application::Instance->getDocument(doc)) {
                 if (gdoc->isPendingLaneClose()) {
+                    // A stalled lane may never finish its save. Offer the same
+                    // skip choice as a direct close, instead of waiting forever.
+                    const auto* lane = doc->executionLane();
+                    if (lane && lane->isWatchdogStalled() && offerSkipStalledDocument(*gdoc)) {
+                        gdoc->consumePendingLaneClose();
+                        repeat = true;
+                        break;
+                    }
                     cancelPendingOnRefusal.dismiss();
                     return false;
                 }
             }
+        }
+        if (repeat) {
+            continue;
         }
 
         if (failedSaves > 0) {
