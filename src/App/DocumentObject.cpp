@@ -2802,49 +2802,80 @@ bool DocumentObject::canPropBeReferenced(const App::Property* prop)
     return obj && obj->isAttachedToDocument();
 }
 
-static void getPropertyUsesObj(std::set<ObjectIdentifier>& uses,
-                               App::DocumentObject* obj,
-                               const App::Property* prop)
+std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const Property* prop)
 {
-    if (!obj || !obj->isAttachedToDocument()) {
+    std::set<ObjectIdentifier> uses;
+    visitPropertyUses(prop, [&](const DocumentObject*, const auto& result) { uses = result; });
+    return uses;
+}
+
+void DocumentObject::visitPropertyUses(
+    const Property* prop,
+    const std::function<void(const DocumentObject*, const std::set<ObjectIdentifier>&)>& visitor)
+{
+    std::set<ObjectIdentifier> uses;
+    auto* owner = prop ? freecad_cast<DocumentObject*>(prop->getContainer()) : nullptr;
+    const auto ownerAttachment = Internal::recomputeObjectAttachment(owner);
+    if (!ownerAttachment) {
         return;
     }
 
-    auto idIsProp = [prop](const std::pair<App::ObjectIdentifier, bool>& idPair) {
-        return idPair.first.getProperty() == prop;
-    };
-
-    auto referencesProperty = [&idIsProp](const App::Expression* expr) {
-        if (!expr) {
+    std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> objects;
+    std::unordered_map<const Document*, std::unique_ptr<Document::ModelReadScope>> documents;
+    const auto admit = [&](const DocumentObject* object,
+                           const Internal::RecomputeObjectAttachment& attachment) {
+        if (objects.contains(object)) {
+            return true;
+        }
+        auto read = Document::readObjectAttachment(attachment, object);
+        if (!read) {
             return false;
         }
-
-        return std::ranges::any_of(expr->getIdentifiers(), idIsProp);
+        auto* document = read->object()->getDocument();
+        objects.emplace(object, std::move(read));
+        if (!documents.contains(document)) {
+            documents.emplace(document, std::make_unique<Document::ModelReadScope>(
+                *document, "Property uses cannot be read while a document is editing."));
+        }
+        return true;
     };
+    if (!admit(owner, *ownerAttachment)) {
+        return;
+    }
 
-    std::map<App::ObjectIdentifier, const App::Expression*> exprs =
-        obj->ExpressionEngine.getExpressions();
-
-    for (const auto& [id, expr] : exprs) {
-        if (referencesProperty(expr)) {
-            uses.insert(id);
+    std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> sources;
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        for (const auto& backlink : owner->_recomputeBacklinkTarget->recomputeBacklinks) {
+            if (const auto token = Internal::lockAttachedRecomputeTargetLocked(backlink.dependent)) {
+                sources.emplace_back(token->object, Internal::RecomputeObjectAttachment {
+                    token, token->lifetimeGate, token->ownerDocument, token->attachmentId});
+            }
         }
     }
-}
-
-std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const App::Property *prop)
-{
-    std::set<ObjectIdentifier> uses;
-    if (!canPropBeReferenced(prop)) {
-        return uses;
+    ObjectIdentifier::ReadScope resolution;
+    for (const auto& [source, attachment] : sources) {
+        if (!admit(source, attachment)) {
+            continue;
+        }
+        // Identifier resolution can call into extensions and expression hooks.
+        // Keep a copy of each binding so a callback cannot invalidate the AST
+        // being inspected.
+        std::vector<std::pair<ObjectIdentifier, ExpressionPtr>> bindings;
+        const auto expressions = source->ExpressionEngine.getExpressions();
+        bindings.reserve(expressions.size());
+        for (const auto& [id, expression] : expressions) {
+            if (expression) {
+                bindings.emplace_back(id, expression->copy());
+            }
+        }
+        for (const auto& [id, expression] : bindings) {
+            if (std::ranges::any_of(expression->getIdentifiers(), [prop](const auto& identifier) {
+                    return identifier.first.getProperty() == prop;
+                })) {
+                uses.insert(id);
+            }
+        }
     }
-
-    auto* objProp = freecad_cast<DocumentObject*>(prop->getContainer());
-    std::vector<App::DocumentObject*> inList = objProp->getInList();
-
-    for (auto* obj : inList) {
-        getPropertyUsesObj(uses, obj, prop);
-    }
-
-    return uses;
+    visitor(owner, uses);
 }
