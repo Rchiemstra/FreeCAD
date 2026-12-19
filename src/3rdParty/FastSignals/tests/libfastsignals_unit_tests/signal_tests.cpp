@@ -6,6 +6,18 @@
 using namespace fastsignals;
 using namespace std::literals;
 
+namespace fastsignals::detail
+{
+struct signal_impl_test_access
+{
+	static bool mutex_is_available(signal_impl& signal) noexcept
+	{
+		std::unique_lock lock(signal.m_mutex, std::try_to_lock);
+		return lock.owns_lock();
+	}
+};
+} // namespace fastsignals::detail
+
 namespace
 {
 template <class T>
@@ -143,6 +155,37 @@ TEST_CASE("Disconnecting a slot releases its capture and retains other slots", "
 	REQUIRE(observed.expired());
 	changed();
 	REQUIRE(remainingCalls == 2);
+}
+
+TEST_CASE("Disconnect releases the final capture after unlocking", "[signal]")
+{
+	detail::signal_impl signal;
+	bool released = false;
+	bool mutexWasAvailable = false;
+	struct ReleaseProbe
+	{
+		detail::signal_impl& signal;
+		bool& released;
+		bool& mutexWasAvailable;
+		~ReleaseProbe() noexcept
+		{
+			mutexWasAvailable = detail::signal_impl_test_access::mutex_is_available(signal);
+			released = true;
+		}
+	};
+	auto capture = std::make_shared<ReleaseProbe>(signal, released, mutexWasAvailable);
+	auto callback = [capture] {};
+	detail::packed_function function;
+	function.init<decltype(callback), void>(std::move(callback));
+	const auto slotId = signal.add(std::move(function));
+	capture.reset();
+	REQUIRE_FALSE(released);
+
+	signal.remove(slotId);
+
+	REQUIRE(released);
+	REQUIRE(mutexWasAvailable);
+	REQUIRE(signal.count() == 0);
 }
 
 TEST_CASE("Can disconnect slot with scoped_connection", "[signal]")
