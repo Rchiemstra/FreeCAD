@@ -124,20 +124,20 @@ namespace fs = std::filesystem;
 
 TEST_F(ApplicationDirectoriesTest, markedMultiConfigBuildHome)
 {
-    const auto configDir = tempDir() / "RelWithDebInfo" / "bin";
-    fs::create_directories(configDir);
+    const auto configDir = tempDir() / "RelWithDebInfo";
+    fs::create_directories(configDir / "bin");
     std::string config = "stale";
-    const auto executable = configDir / "FreeCADCmd";
-    EXPECT_TRUE(App::ApplicationDirectories::multiConfigBuildHome(executable, config).empty());
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(configDir, config), configDir);
     EXPECT_TRUE(config.empty());
-    std::ofstream(configDir / ".freecad-build-tree") << "marker";
-    EXPECT_EQ(App::ApplicationDirectories::multiConfigBuildHome(executable, config).lexically_normal(),
+
+    std::ofstream(configDir / "bin" / ".freecad-build-tree") << "marker";
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(configDir, config).lexically_normal(),
               (tempDir() / "").lexically_normal());
     EXPECT_EQ(config, "RelWithDebInfo");
-    EXPECT_EQ(App::ApplicationDirectories::multiConfigBuildHome(configDir.parent_path() / "lib" / "FreeCAD.so", config).lexically_normal(),
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(configDir / "", config).lexically_normal(),
               (tempDir() / "").lexically_normal());
     EXPECT_EQ(config, "RelWithDebInfo");
-    EXPECT_TRUE(App::ApplicationDirectories::multiConfigBuildHome(tempDir() / "bin" / "FreeCADCmd", config).empty());
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(tempDir() / "", config), tempDir() / "");
     EXPECT_TRUE(config.empty());
 }
 

@@ -3219,7 +3219,9 @@ void Application::initConfig(int argc, char ** argv)
     // find the home path....
     std::string buildConfig;
     mConfig["AppHomePath"] = Base::FileInfo::pathToString(
-        ApplicationDirectories::findHomePath(argv[0], buildConfig)
+        ApplicationDirectories::resolveBuildTreeHome(
+            ApplicationDirectories::findHomePath(argv[0]), buildConfig
+        )
     );
     mConfig["BuildTreeConfiguration"] = buildConfig;
 
