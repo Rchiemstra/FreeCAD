@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+#include <gtest/gtest.h>
+
+#include <QApplication>
+#include <QFile>
+#include <QLibrary>
+#include <QMenu>
+#include <QMenuBar>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QWindow>
+#include <QtTest/QTest>
+
+#include <Gui/ViewDropDocking.h>
+#include <Gui/WslgMenu.h>
+
+namespace
+{
+
+class WslgMenuTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+        }
+        static int argc = 1;
+        static char executable[] = "ViewDropDocking_tests_run";
+        static char* argv[] = {executable, nullptr};
+        if (!QApplication::instance()) {
+            new QApplication(argc, argv);
+        }
+    }
+
+    void SetUp() override
+    {
+        qApp->installEventFilter(&filter);
+        file->addAction(QStringLiteral("New document"));
+        edit->addAction(QStringLiteral("Undo"));
+        owner.setGeometry(50, 50, 600, 400);
+        bar.resize(600, bar.sizeHint().height());
+        owner.show();
+        QApplication::processEvents();
+    }
+
+    QList<QWindow*> parents;
+    int syncCount = 0;
+    bool canReparent = true;
+    Gui::WslgMenuEventFilter filter {
+        nullptr,
+        [this](QWindow* popup, QWindow* parent) {
+            EXPECT_EQ(popup->isVisible(), parent != nullptr);
+            parents.append(parent);
+            return canReparent;
+        },
+        [this] {
+            EXPECT_TRUE(file->isVisible());
+            EXPECT_EQ(file->windowHandle()->size(), QSize(1, 1));
+            ++syncCount;
+        }
+    };
+    QWidget owner;
+    QMenuBar bar {&owner};
+    QMenu* file = bar.addMenu(QStringLiteral("File"));
+    QMenu* edit = bar.addMenu(QStringLiteral("Edit"));
+};
+
+TEST_F(WslgMenuTest, rapidSweepReleasesEachDropdownBeforeMappingTheNext)
+{
+    bar.setActiveAction(file->menuAction());
+    ASSERT_TRUE(file->isVisible());
+    auto* host = owner.windowHandle();
+    ASSERT_NE(host, nullptr);
+    EXPECT_EQ(parents, QList<QWindow*> {host});
+    const auto pos = bar.actionGeometry(edit->menuAction()).center();
+    QMouseEvent move(QEvent::MouseMove, pos, bar.mapToGlobal(pos),
+                     Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(&bar, &move);
+    EXPECT_FALSE(file->isVisible());
+    ASSERT_TRUE(edit->isVisible());
+    QTest::keyClick(edit, Qt::Key_Escape);
+    EXPECT_FALSE(edit->isVisible());
+    EXPECT_EQ(parents, (QList<QWindow*> {host, nullptr, host, nullptr}));
+    EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, oversizedMenuStaysTopLevelAndRecoversItsSizeOnEveryClose)
+{
+    owner.resize(600, bar.height() + 5);
+    for (int pass = 1; pass <= 3; ++pass) {
+        bar.setActiveAction(file->menuAction());
+        QApplication::processEvents();
+        ASSERT_TRUE(file->isVisible());
+        const QSize size = file->size();
+        ASSERT_GT(size.height(), 5);
+        ASSERT_EQ(file->windowHandle()->size(), size);
+        EXPECT_EQ(syncCount, pass - 1);
+        file->hide();
+        EXPECT_EQ(syncCount, pass);
+        EXPECT_EQ(file->size(), size);
+        EXPECT_EQ(file->windowHandle()->size(), size);
+        file->addAction(QStringLiteral("Another action"));
+    }
+    EXPECT_TRUE(parents.isEmpty());
+}
+
+TEST_F(WslgMenuTest, ignoresOtherPopupsAndNonPopupMenus)
+{
+    QWidget popup(nullptr, Qt::Popup);
+    popup.show();
+    popup.hide();
+    QMenu menu;
+    menu.addAction(QStringLiteral("Item"));
+    menu.popup(QPoint(50, 50));
+    menu.hide();
+    auto* submenu = file->addMenu(QStringLiteral("Recent"));
+    submenu->addAction(QStringLiteral("Recent file"));
+    submenu->popup(QPoint(100, 100));
+    submenu->hide();
+    menu.setWindowFlags(Qt::Tool);
+    menu.show();
+    menu.hide();
+    EXPECT_EQ(syncCount, 0);
+    EXPECT_TRUE(parents.isEmpty());
+}
+
+TEST_F(WslgMenuTest, fallbackAfterFailedReparentDoesNotBlockNextMenu)
+{
+    canReparent = false;
+    bar.setActiveAction(file->menuAction());
+    ASSERT_TRUE(file->isVisible());
+    file->hide();
+    EXPECT_EQ(syncCount, 1);
+    EXPECT_EQ(file->windowHandle()->size(), file->size());
+    canReparent = true;
+    bar.setActiveAction(edit->menuAction());
+    edit->hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {owner.windowHandle(), owner.windowHandle(), nullptr}));
+    EXPECT_EQ(syncCount, 1);
+}
+
+TEST_F(WslgMenuTest, neverEmbedsIntoAHiddenOwner)
+{
+    QWidget hidden;
+    QMenuBar hiddenBar(&hidden);
+    file->setParent(&hiddenBar, Qt::Popup);
+    file->popup(QPoint(50, 50));
+    ASSERT_TRUE(file->isVisible());
+    file->hide();
+    EXPECT_EQ(syncCount, 1);
+    EXPECT_TRUE(parents.isEmpty());
+}
+
+TEST_F(WslgMenuTest, secondPopupDoesNotDisplaceAnEmbeddedMenu)
+{
+    const auto pt = bar.mapToGlobal(QPoint(0, bar.height()));
+    edit->popup(pt);
+    file->popup(pt);
+    ASSERT_TRUE(edit->isVisible());
+    ASSERT_TRUE(file->isVisible());
+    file->hide();
+    EXPECT_EQ(syncCount, 1);
+    edit->hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {owner.windowHandle(), nullptr}));
+}
+
+TEST_F(WslgMenuTest, ignoresHideWithoutAMatchingShow)
+{
+    // A widget can receive a hide event without having a native popup,
+    // or after a window was shown before the filter was installed.
+    QHideEvent hide;
+    QApplication::sendEvent(file, &hide);
+    qApp->removeEventFilter(&filter);
+    bar.setActiveAction(file->menuAction());
+    ASSERT_TRUE(file->isVisible());
+    const auto size = file->size();
+    qApp->installEventFilter(&filter);
+    file->hide();
+    EXPECT_EQ(file->windowHandle()->size(), size);
+    EXPECT_EQ(syncCount, 0);
+    EXPECT_TRUE(parents.isEmpty());
+}
+
+#if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
+TEST_F(WslgMenuTest, doesNotInstallNativeFilterOnOffscreenPlatform)
+{
+    if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
+        const auto count = qApp->children().size();
+        EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true));
+        EXPECT_EQ(qApp->children().size(), count);
+    }
+}
+
+TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
+{
+    // The rest of this test binary depends on offscreen window geometry.
+    // Exercise the real X11 calls in a separate process with its own display.
+    if (!qEnvironmentVariableIsSet("FC_MENU_X11_CHILD")) {
+        const auto xvfb = QStandardPaths::findExecutable(QStringLiteral("xvfb-run"));
+        if (xvfb.isEmpty()) {
+            GTEST_SKIP() << "xvfb-run is unavailable";
+        }
+        QProcess child;
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("QT_QPA_PLATFORM"), QStringLiteral("xcb"));
+        env.insert(QStringLiteral("FC_MENU_X11_CHILD"), QStringLiteral("1"));
+        env.remove(QStringLiteral("GTEST_OUTPUT"));
+        env.remove(QStringLiteral("GTEST_TOTAL_SHARDS"));
+        env.remove(QStringLiteral("GTEST_SHARD_INDEX"));
+        child.setProcessEnvironment(env);
+        child.start(
+            xvfb,
+            {QStringLiteral("-a"), QFile::symLinkTarget(QStringLiteral("/proc/self/exe")),
+             QStringLiteral("--gtest_filter=WslgMenuTest.nativeParentChangesOnlyWhileDropdownFits"),
+             QStringLiteral("--gtest_repeat=1")}
+        );
+        ASSERT_TRUE(child.waitForFinished(30000)) << child.errorString().toStdString();
+        const auto log = child.readAllStandardOutput() + child.readAllStandardError();
+        ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << log.toStdString();
+        ASSERT_EQ(child.exitCode(), 0) << log.toStdString();
+        EXPECT_TRUE(log.contains("[  PASSED  ] 1 test.")) << log.toStdString();
+        return;
+    }
+
+    qApp->removeEventFilter(&filter);
+    auto* native = qApp->nativeInterface<QNativeInterface::QX11Application>();
+    ASSERT_NE(native, nullptr);
+    auto* display = native->display();
+    auto& x11 = Gui::ViewDropDockingInternal::x11Pointer();
+    ASSERT_TRUE(x11.queryTree && x11.rootWindow && x11.freeMemory);
+    const auto parentOfFile = [&]() {
+        unsigned long root = 0, parent = 0, *children = nullptr;
+        unsigned int count = 0;
+        EXPECT_TRUE(x11.queryTree(display, file->winId(), &root, &parent, &children, &count));
+        if (children) {
+            x11.freeMemory(children);
+        }
+        return parent;
+    };
+    // A regular X server or an incomplete Xlib must leave Qt in control.
+    const auto countBefore = qApp->children().size();
+    EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, false));
+    static QByteArray missing;
+    for (const char* symbol : {"XDefaultRootWindow", "XTranslateCoordinates",
+                               "XReparentWindow", "XSync"}) {
+        missing = symbol;
+        const auto resolve = [](const char* name) -> QFunctionPointer {
+            return missing == name ? nullptr : QLibrary::resolve(QStringLiteral("X11"), 6, name);
+        };
+        EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true, resolve)) << symbol;
+    }
+    EXPECT_EQ(qApp->children().size(), countBefore);
+    ASSERT_TRUE(Gui::WslgMenuEventFilter::install(qApp, true));
+    bar.setActiveAction(file->menuAction());
+    ASSERT_TRUE(file->isVisible());
+    EXPECT_EQ(parentOfFile(), owner.winId());
+    QTest::keyClick(file, Qt::Key_Escape);
+    EXPECT_EQ(parentOfFile(), x11.rootWindow(display));
+
+    owner.resize(600, bar.height() + 5);
+    bar.setActiveAction(file->menuAction());
+    ASSERT_TRUE(file->isVisible());
+    EXPECT_EQ(parentOfFile(), x11.rootWindow(display));
+    file->hide();
+    EXPECT_EQ(file->windowHandle()->size(), file->size());
+}
+#endif
+
+}  // namespace

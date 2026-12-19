@@ -1268,6 +1268,8 @@ SET(Workbench_SRCS
     OverlayManager.h
     OverlayWidgets.h
     MenuManager.h
+    WslgMenu.h
+    WslgMenu.cpp
     ToolBarAreaWidget.h
     ToolBarManager.h
     ToolBoxManager.h

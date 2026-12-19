@@ -27,6 +27,8 @@ uint64_t signal_impl::add(packed_function fn)
 
 void signal_impl::remove(uint64_t id) noexcept
 {
+	// Release the removed callable after the lock is destroyed.
+	packed_function removed;
 	std::lock_guard lock(m_mutex);
 
 	// We use binary search because ids array is always sorted.
@@ -34,6 +36,7 @@ void signal_impl::remove(uint64_t id) noexcept
 	if (it != m_ids.end() && *it == id)
 	{
 		size_t i = std::distance(m_ids.begin(), it);
+		removed = std::move(m_functions[i]);
 		m_ids.erase(m_ids.begin() + i);
 		m_functions.erase(m_functions.begin() + i);
 	}
@@ -52,6 +55,8 @@ bool signal_impl::get_next_slot(packed_function& slot, size_t& expectedIndex, ui
 	//  - on each step find first slot with ID >= slotId
 	//  - after each call increment slotId
 
+	slot.reset();
+
 	std::lock_guard lock(m_mutex);
 
 	// Avoid binary search if next slot wasn't moved between mutex locks.
@@ -67,7 +72,6 @@ bool signal_impl::get_next_slot(packed_function& slot, size_t& expectedIndex, ui
 		expectedIndex = std::distance(m_ids.cbegin(), it);
 	}
 
-	slot.reset();
 	slot = m_functions[expectedIndex];
 	nextId = (expectedIndex + 1 < m_ids.size()) ? m_ids[expectedIndex + 1] : m_ids[expectedIndex] + 1;
 	++expectedIndex;
