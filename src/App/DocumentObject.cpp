@@ -831,6 +831,19 @@ const std::vector<App::DocumentObject*>& DocumentObject::getInList() const
     return _recomputeBacklinkTarget->inList;
 }
 
+bool DocumentObject::hasInList() const
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    return !_recomputeBacklinkTarget->inList.empty();
+}
+
+bool DocumentObject::hasOnlyLinkInList() const
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    return std::ranges::all_of(_recomputeBacklinkTarget->recomputeBacklinks,
+                               &Internal::RecomputeBacklink::sourceIsLink);
+}
+
 // Fully mimics getInList()
 const std::vector<DepEdge>& DocumentObject::getInListProp() const
 {
@@ -2091,6 +2104,7 @@ void App::DocumentObject::_addBackLink(DocumentObject* obj)
 void App::DocumentObject::_addBackLink(DocumentObject* obj, const PropertyLinkBase* source)
 {
     // Each outbound contribution has a separate backlink even when owners match.
+    const bool isLink = obj && obj->isDerivedFrom<App::Link>();
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto& links = _recomputeBacklinkTarget->inList;
     auto& backlinks = _recomputeBacklinkTarget->recomputeBacklinks;
@@ -2100,7 +2114,7 @@ void App::DocumentObject::_addBackLink(DocumentObject* obj, const PropertyLinkBa
         bindPairedBacklinkTarget(*source, _recomputeBacklinkTarget);
     }
     links.push_back(obj);
-    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr, source);
+    backlinks.emplace_back(obj ? obj->_recomputeBacklinkTarget : nullptr, source, isLink);
 }
 
 void App::DocumentObject::_removeBackLinkProp(const char* objProp, DocumentObject* obj, const char* myProp)
@@ -2143,6 +2157,7 @@ void App::DocumentObject::_addBackLinkPair(
     DocumentObject* obj, const PropertyLinkBase& source, const char* objProp)
 {
     DepEdge edge(obj, objProp, this, "");
+    const bool isLink = obj && obj->isDerivedFrom<App::Link>();
     const auto& target = _recomputeBacklinkTarget;
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
     auto& links = target->inList;
@@ -2158,7 +2173,7 @@ void App::DocumentObject::_addBackLinkPair(
     bindPairedBacklinkTarget(source, target);
     const auto dependent = obj ? obj->_recomputeBacklinkTarget : nullptr;
     links.push_back(obj);
-    backlinks.emplace_back(dependent, &source);
+    backlinks.emplace_back(dependent, &source, isLink);
     propertyLinks.push_back(std::move(edge));
     propertyBacklinks.emplace_back(dependent, &source);
 }
