@@ -2,19 +2,15 @@
 
 #include <gtest/gtest.h>
 
-#include <fstream>
 #include <sstream>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #if defined(__linux__)
 # include <algorithm>
-# include <chrono>
 # include <filesystem>
 # include <iterator>
 # include <sched.h>
-# include <thread>
 #endif
 
 #include <BOPAlgo_Options.hxx>
@@ -80,19 +76,6 @@ TopoDS_Shape boxAt(double x, double y, double z)
 }
 
 #if defined(__linux__)
-int currentProcessThreadCount()
-{
-    std::ifstream status("/proc/self/status");
-    std::string line;
-    while (std::getline(status, line)) {
-        constexpr std::string_view prefix = "Threads:";
-        if (line.rfind(prefix, 0) == 0) {
-            return std::stoi(line.substr(prefix.size()));
-        }
-    }
-    return -1;
-}
-
 std::vector<std::string> currentProcessTaskIds()
 {
     std::vector<std::string> tids;
@@ -102,28 +85,6 @@ std::vector<std::string> currentProcessTaskIds()
     }
     std::sort(tids.begin(), tids.end());
     return tids;
-}
-
-bool waitForTasksToExit(const std::vector<std::string>& tids, std::chrono::milliseconds timeout)
-{
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (true) {
-        bool anyAlive = false;
-        for (const auto& tid : tids) {
-            std::error_code ec;
-            if (std::filesystem::exists(std::filesystem::path("/proc/self/task") / tid, ec)) {
-                anyAlive = true;
-                break;
-            }
-        }
-        if (!anyAlive) {
-            return true;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
 }
 #endif
 
@@ -277,7 +238,11 @@ TEST_F(BooleanParallelTest, booleanLifecycleUsesOcctPoolWithoutLateThreadGrowth)
     ASSERT_EQ(Part::configureOcctThreadPool(), selected);
 #endif
 
-    auto runCutLifecycle = [](const char* prefix) {
+#if defined(__linux__)
+    std::vector<std::string> knownTids = currentProcessTaskIds();
+    bool checkUnexpectedTids = false;
+#endif
+    auto runCutLifecycle = [&](const char* prefix) {
 #if defined(__linux__)
         const std::vector<std::string> tidsBeforeDoc = currentProcessTaskIds();
 #endif
@@ -293,6 +258,9 @@ TEST_F(BooleanParallelTest, booleanLifecycleUsesOcctPoolWithoutLateThreadGrowth)
             tidsBeforeDoc.begin(),
             tidsBeforeDoc.end(),
             std::back_inserter(docTids));
+        knownTids.insert(knownTids.end(), docTids.begin(), docTids.end());
+        std::sort(knownTids.begin(), knownTids.end());
+        knownTids.erase(std::unique(knownTids.begin(), knownTids.end()), knownTids.end());
 #endif
         auto* box = doc->addObject<Part::Box>("Box");
         auto* cyl = doc->addObject<Part::Cylinder>("Cyl");
@@ -309,22 +277,35 @@ TEST_F(BooleanParallelTest, booleanLifecycleUsesOcctPoolWithoutLateThreadGrowth)
         EXPECT_FALSE(cut->Shape.getValue().IsNull());
         EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
 #if defined(__linux__)
-        // On Linux/NPTL, pthread_join() wakes when do_exit()/mm_release()
-        // clears CLONE_CHILD_CLEARTID, before release_task() unhashes the task
-        // and decrements /proc/self/status Threads:. Wait (bounded) for the
-        // joined document-lane task(s) created by newDocument() to finish
-        // kernel teardown before sampling /proc/self/status.
-        EXPECT_TRUE(waitForTasksToExit(docTids, std::chrono::milliseconds(2000)));
+        if (checkUnexpectedTids) {
+            // A joined lane task can remain visible in /proc/self/task
+            // briefly after closeDocument(). Compare task ids against the
+            // baseline plus every known document-lane tid instead of waiting
+            // for teardown: no new tid may appear beyond those lane tids.
+            const std::vector<std::string> tidsAfterClose = currentProcessTaskIds();
+            std::vector<std::string> unexpectedTids;
+            std::set_difference(
+                tidsAfterClose.begin(),
+                tidsAfterClose.end(),
+                knownTids.begin(),
+                knownTids.end(),
+                std::back_inserter(unexpectedTids));
+            EXPECT_TRUE(unexpectedTids.empty())
+                << prefix << " created task id(s) beyond the document lane: "
+                << unexpectedTids.front();
+        }
 #endif
     };
 
     runCutLifecycle("OcctPoolWarmup");
 #if defined(__linux__)
-    const int before = currentProcessThreadCount();
-    ASSERT_GT(before, 0);
+    // Warmup starts lazy process-wide worker threads. Use the task ids
+    // present after it as the baseline; measured cycles may add only their
+    // own document-lane tids.
+    knownTids = currentProcessTaskIds();
+    checkUnexpectedTids = true;
     for (int i = 0; i < 5; ++i) {
         runCutLifecycle("OcctPoolMeasured");
-        EXPECT_EQ(currentProcessThreadCount(), before) << "cycle " << i;
     }
 #endif
 }
