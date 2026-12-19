@@ -11,6 +11,7 @@
 #include <App/DocumentExecutionStall.h>
 #include <App/DocumentFileWriter.h>
 #include <App/DocumentHandle.h>
+#include <App/DocumentPythonCommand.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/DocumentExecutionTelemetry.h>
 #include <App/FeatureTest.h>
@@ -2080,6 +2081,38 @@ assert h.status()['save_result'] == result
 }
 #endif
 
+TEST_F(DocumentExecutionLaneTest, SaveBindingsWriteFiles)
+{
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+import pathlib, tempfile
+doc = App.getDocument(")PY")
+        + _docName + R"PY(")
+doc.addObject("App::FeatureTest", "SaveBindingMarker")
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    legacy = root / "legacy.FCStd"
+    doc.saveAs(str(legacy))
+    assert legacy.is_file()
+    policy = root / "policy.FCStd"
+    assert doc.saveAsWithPolicy(str(policy))["success"]
+    assert policy.is_file()
+    outcome = root / "outcome.FCStd"
+    assert doc.saveAsWithOutcome(str(outcome))["success"]
+    assert outcome.is_file()
+    explicit_hash = root / "explicit-hash.FCStd"
+    assert doc.saveAsWithOutcome(str(explicit_hash), False, "")["success"]
+    assert explicit_hash.is_file()
+    copy = root / "copy.FCStd"
+    doc.saveCopy(str(copy))
+    assert copy.is_file()
+    copy_outcome = root / "copy-outcome.FCStd"
+    assert doc.saveCopyWithOutcome(str(copy_outcome))["success"]
+    assert copy_outcome.is_file()
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
 // M10: Canonical saveAsync with no FileName fails with the expected diagnostic.
 TEST_F(DocumentExecutionLaneTest, SaveAsyncWithNoFileNameFailsWithDiagnostic)
 {
@@ -2206,6 +2239,134 @@ if not isinstance(result, dict) or not result.get("committed"):
     raise RuntimeError("async wait did not return a committed dict: %r" % (result,))
 if doc.getObject("AsyncMade") is None:
     raise RuntimeError("async mutation did not create the object")
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
+#ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitAdmitsOnlyOneObserver)
+{
+    struct WaitEntranceHook
+    {
+        WaitEntranceHook()
+        {
+            App::Internal::setCompatibilityWaitEntranceHookForTesting([]() noexcept {
+                PyObject* main = PyImport_AddModule("__main__");
+                PyObject* event = main
+                    ? PyDict_GetItemString(PyModule_GetDict(main), "_wait939_entered")
+                    : nullptr;
+                PyObject* result = event ? PyObject_CallMethod(event, "set", nullptr) : nullptr;
+                if (!result) {
+                    PyErr_Clear();
+                    ADD_FAILURE() << "Could not signal the admitted wait observer";
+                }
+                Py_XDECREF(result);
+            });
+        }
+        ~WaitEntranceHook()
+        {
+            App::Internal::setCompatibilityWaitEntranceHookForTesting(nullptr);
+        }
+    } hook;
+    const std::string script = std::string(R"PY(
+import threading
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+_wait939_entered = threading.Event()
+gate = threading.Event()
+results = []
+def cb():
+    assert gate.wait(10.0)
+    doc.addObject("App::FeatureTest", "ObservedOnce")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+def observe():
+    try:
+        results.append(handle["wait"](10.0))
+    except Exception as exc:
+        results.append(exc)
+worker = threading.Thread(target=observe)
+worker.start()
+try:
+    assert _wait939_entered.wait(10.0)
+    try:
+        handle["wait"](0.0)
+    except RuntimeError as exc:
+        assert "already in progress" in str(exc), exc
+    else:
+        raise AssertionError("the receipt admitted a second observer")
+finally:
+    gate.set()
+    worker.join(10.0)
+assert not worker.is_alive()
+assert len(results) == 1 and isinstance(results[0], dict) and results[0].get("committed"), results
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRetainsResultWhenConversionFails)
+{
+    struct ConversionFailure
+    {
+        ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(true);
+        }
+        ~ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(false);
+        }
+    } failure;
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+def cb():
+    doc.addObject("App::FeatureTest", "RetainedMutationResult")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+try:
+    handle["wait"](10.0)
+except ValueError as exc:
+    assert "test result conversion failure" in str(exc), exc
+else:
+    raise AssertionError("expected the test conversion failure")
+result = handle["wait"](10.0)
+assert isinstance(result, dict) and result.get("committed"), result
+assert doc.getObject("RetainedMutationResult") is not None
+try:
+    handle["wait"](10.0)
+except RuntimeError as exc:
+    assert "result already consumed" in str(exc), exc
+else:
+    raise AssertionError("the result was returned more than once")
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+#endif
+
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitPreservesCallbackFailure)
+{
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+def cb():
+    doc.addObject("App::FeatureTest", "RollbackFailedCallback")
+    raise ValueError("callback failed")
+handle = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+try:
+    handle["wait"](10.0)
+except ValueError as exc:
+    assert "callback failed" in str(exc), exc
+else:
+    raise AssertionError("the callback error was lost")
+assert doc.getObject("RollbackFailedCallback") is None
+try:
+    handle["wait"](10.0)
+except RuntimeError as exc:
+    assert "result already consumed" in str(exc), exc
+else:
+    raise AssertionError("the callback error was returned more than once")
 )PY";
     EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
 }

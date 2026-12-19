@@ -27,6 +27,7 @@
 #include <Base/Stream.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -34,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -415,7 +417,16 @@ struct AsyncWaitState
 {
     std::shared_ptr<std::future<AsyncMutationPayload>> future;
     std::shared_ptr<PythonCompatibilityCallbackError> callbackError;
+    std::optional<AsyncMutationPayload> pendingResult {};
+    std::atomic_bool waiting {false};
 };
+
+static_assert(std::is_nothrow_move_constructible_v<AsyncMutationPayload>);
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+std::atomic<App::Internal::CompatibilityWaitEntranceHook> compatibilityWaitEntranceHook {nullptr};
+std::atomic_bool failNextCompatibilityResultConversion {false};
+#endif
 
 const char* documentLifecycleStateName(DocumentLifecycleState state)
 {
@@ -716,6 +727,18 @@ Py::Dict preparedEditResultToPython(CollaborationPreparedEditResult result)
 
 }  // namespace
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+void App::Internal::setCompatibilityWaitEntranceHookForTesting(CompatibilityWaitEntranceHook hook) noexcept
+{
+    compatibilityWaitEntranceHook.store(hook);
+}
+
+void App::Internal::setCompatibilityResultConversionFailureForTesting(bool enabled) noexcept
+{
+    failNextCompatibilityResultConversion.store(enabled);
+}
+#endif
+
 PyObject* App::makeDocumentSaveOutcomePy(const DocumentSaveOutcome& outcome)
 {
     return Py::new_reference_to(saveOutcomeToPy(outcome));
@@ -843,14 +866,11 @@ PyObject* DocumentPy::saveAsync(PyObject* args)
         return nullptr;
     }
 
-    std::string utf8Name;
-    if (fn) {
-        utf8Name = fn;
-        PyMem_Free(fn);
-    }
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
 
     PY_TRY
     {
+        std::string utf8Name = filename ? filename.get() : "";
         Document& document = *getDocumentPtr();
         if (!document.executionLane()) {
             DocumentWouldBlock::throwIfGuiThread("Document.save()", "Document.saveAsync()");
@@ -909,16 +929,16 @@ PyObject* DocumentPy::forceSave(PyObject* args)
 
 PyObject* DocumentPy::saveAs(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     if (!PyArg_ParseTuple(args, "et", "utf-8", &fn)) {
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
 
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         throwIfGuiThreadWithoutLane(*getDocumentPtr(),
                                     "Document.saveAs()",
                                     "Document.saveAsync() / DocumentCommandKind::Save");
@@ -933,17 +953,17 @@ PyObject* DocumentPy::saveAs(PyObject* args)
 
 PyObject* DocumentPy::saveAsWithPolicy(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     PyObject* overwriteObject = Py_False;
     if (!PyArg_ParseTuple(args, "et|O!", "utf-8", &fn, &PyBool_Type, &overwriteObject)) {
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
 
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         throwIfGuiThreadWithoutLane(*getDocumentPtr(),
                                     "Document.saveAsWithPolicy()",
                                     "Document.saveAsync() / DocumentCommandKind::Save");
@@ -969,7 +989,7 @@ PyObject* DocumentPy::saveAsWithPolicy(PyObject* args)
 
 PyObject* DocumentPy::saveAsWithOutcome(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     char* expectedDestinationSha256 = nullptr;
     PyObject* overwriteObject = Py_False;
     if (!PyArg_ParseTuple(args,
@@ -983,15 +1003,14 @@ PyObject* DocumentPy::saveAsWithOutcome(PyObject* args)
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
-    std::string expectedHash;
-    if (expectedDestinationSha256) {
-        expectedHash = expectedDestinationSha256;
-        PyMem_Free(expectedDestinationSha256);
-    }
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> hashBuffer(
+        expectedDestinationSha256, &PyMem_Free);
+
     PY_TRY
     {
+        std::string utf8Name = filename.get();
+        std::string expectedHash = hashBuffer ? hashBuffer.get() : "";
         throwIfGuiThreadWithoutLane(*getDocumentPtr(),
                                     "Document.saveAsWithOutcome()",
                                     "Document.saveAsync() / DocumentCommandKind::Save");
@@ -1003,16 +1022,16 @@ PyObject* DocumentPy::saveAsWithOutcome(PyObject* args)
 
 PyObject* DocumentPy::saveCopy(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     if (!PyArg_ParseTuple(args, "et", "utf-8", &fn)) {
         return nullptr;
     }
 
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
 
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         static_cast<void>(getDocumentPtr()->saveCopy(utf8Name.c_str()));
         Py_Return;
     }
@@ -1021,14 +1040,15 @@ PyObject* DocumentPy::saveCopy(PyObject* args)
 
 PyObject* DocumentPy::saveCopyWithOutcome(PyObject* args)
 {
-    char* fn;
+    char* fn = nullptr;
     if (!PyArg_ParseTuple(args, "et", "utf-8", &fn)) {
         return nullptr;
     }
-    std::string utf8Name = fn;
-    PyMem_Free(fn);
+    const std::unique_ptr<char, decltype(&PyMem_Free)> filename(fn, &PyMem_Free);
+
     PY_TRY
     {
+        std::string utf8Name = filename.get();
         return Py::new_reference_to(
             saveOutcomeToPy(getDocumentPtr()->saveCopyWithOutcome(utf8Name.c_str())));
     }
@@ -2185,7 +2205,16 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                     if (!state) {
                         return nullptr;
                     }
-                    if (!state->future->valid()) {
+                    if (state->waiting.exchange(true, std::memory_order_acq_rel)) {
+                        PyErr_SetString(PyExc_RuntimeError, "wait() already in progress");
+                        return nullptr;
+                    }
+                    struct ReleaseWait
+                    {
+                        AsyncWaitState* state;
+                        ~ReleaseWait() { state->waiting.store(false, std::memory_order_release); }
+                    } releaseWait {state};
+                    if (!state->pendingResult && !state->future->valid()) {
                         PyErr_SetString(PyExc_RuntimeError,
                                         "wait() result already consumed");
                         return nullptr;
@@ -2200,13 +2229,18 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                         }
                         PY_CATCH
                     }
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+                    if (const auto hook = compatibilityWaitEntranceHook.load()) {
+                        hook();
+                    }
+#endif
                     // Release the GIL while blocking on the owner-thread work.
-                    if (timeoutSecs < 0.0) {
+                    if (!state->pendingResult && timeoutSecs < 0.0) {
                         Py_BEGIN_ALLOW_THREADS
                         state->future->wait();
                         Py_END_ALLOW_THREADS
                     }
-                    else {
+                    else if (!state->pendingResult) {
                         std::future_status fst {};
                         Py_BEGIN_ALLOW_THREADS
                         fst = state->future->wait_for(
@@ -2225,13 +2259,13 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                             return nullptr;
                         }
                     }
-                    // GIL re-held. Retrieve the result (consumes the future;
-                    // call only once — enforced by the valid() check above).
+                    // Keep the native result until Python conversion succeeds.
                     PY_TRY
                     {
-                        AsyncMutationPayload payload;
                         try {
-                            payload = state->future->get();
+                            if (!state->pendingResult) {
+                                state->pendingResult.emplace(state->future->get());
+                            }
                         }
                         catch (const PythonCompatibilityCallbackFailure&) {
                             // The callback or postcondition raised and the commit
@@ -2258,13 +2292,22 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                                             "exception");
                             return nullptr;
                         }
-                        if (payload.callbackFailed) {
+                        if (state->pendingResult->callbackFailed) {
+                            state->pendingResult.reset();
                             // Restore the saved Python exception on *this* thread
                             // (the RPC/waiter thread), not the owner thread.
                             state->callbackError->restore();
                             return nullptr;
                         }
-                        return Py::new_reference_to(commitResultToPython(payload.result));
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+                        if (failNextCompatibilityResultConversion.exchange(false)) {
+                            throw Base::ValueError("test result conversion failure");
+                        }
+#endif
+                        Py::Dict converted = commitResultToPython(state->pendingResult->result);
+                        PyObject* result = Py::new_reference_to(converted);
+                        state->pendingResult.reset();
+                        return result;
                     }
                     PY_CATCH
                 },
@@ -2274,7 +2317,8 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                 "result dict (same fields as commitCompatibilityMutation).\n"
                 "Pass a positive float for a timeout in seconds; raises\n"
                 "TimeoutError on expiry. Raises the callback/postcondition\n"
-                "exception on failure. May only be called once."};
+                "exception on failure. A successful result can only be consumed once.\n"
+                "A failed result conversion may be retried."};
 
             auto* waitStateCapsule = PyCapsule_New(
                 new AsyncWaitState {std::move(future), cbErrCapture},
