@@ -499,6 +499,37 @@ TEST_F(CloseAllDocumentsTest, stableDocumentSetClosesAfterDiscard)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, activeDocumentIsPromptedFirstWithStableRemainingOrder)
+{
+    ASSERT_NE(createSynchronousDocument("RepreflightPromptOrderA"), nullptr);
+    ASSERT_NE(createSynchronousDocument("RepreflightPromptOrderB"), nullptr);
+    ASSERT_NE(createSynchronousDocument("RepreflightPromptOrderC"), nullptr);
+    const auto documents = App::Document::getDependentDocuments(
+        App::GetApplication().getDocuments(), true);
+    ASSERT_EQ(documents.size(), 3U);
+    auto* active = documents[1];
+    auto* guiDocument = Gui::Application::Instance->getDocument(active);
+    ASSERT_NE(guiDocument, nullptr);
+    window->setActiveWindow(guiDocument->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), active);
+    const std::vector<std::string> expected {
+        active->getName(), documents[0]->getName(), documents[2]->getName()};
+
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        if (index < 1 || static_cast<std::size_t>(index) > expected.size()) {
+            ADD_FAILURE() << "Unexpected save prompt";
+            box->reject();
+            return;
+        }
+        EXPECT_TRUE(box->text().contains(QString::fromStdString(expected[index - 1])));
+        clickPromptButton(box, QMessageBox::Discard);
+    });
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 3);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
 TEST_F(CloseAllDocumentsTest, stableSaveAllSavesAndClosesSynchronousDocuments)
 {
     auto* first = createSynchronousDocument("RepreflightSaveAllFirst");

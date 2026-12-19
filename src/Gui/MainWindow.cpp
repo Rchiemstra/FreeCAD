@@ -68,6 +68,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <vector>
 #include <boost/algorithm/string/predicate.hpp>
 
@@ -1285,11 +1286,9 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         MDIView* activeView = this->activeWindow();
         App::Document* activeDoc = (activeView ? activeView->getAppDocument() : nullptr);
         if (activeDoc) {
-            for (auto it = ++docs.begin(); it != docs.end(); it++) {
-                if (*it == activeDoc) {
-                    docs.erase(it);
-                    docs.insert(docs.begin(), activeDoc);
-                }
+            const auto active = std::find(docs.begin(), docs.end(), activeDoc);
+            if (active != docs.end()) {
+                std::rotate(docs.begin(), active, std::next(active));
             }
         }
 
