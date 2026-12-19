@@ -1504,6 +1504,29 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             (expected_copies, ["TestDraftGui"]),
         )
 
+    def test_core_bootstrap_uses_registered_suite_and_verified_build_source(self):
+        name = "src/App/FreeCADInit.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\n", encoding="utf-8")
+        built = self.build / name
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = self.build / "Mod/Test/Init.py"
+        init.parent.mkdir(parents=True)
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite']\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "no FreeCADInitTests suite registered"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite', 'FreeCADInitTests']\n", encoding="utf-8")
+        self.assertEqual(
+            gate.freecad_python_targets(self.root, self.build, {name}),
+            ({built.resolve(): name}, ["FreeCADInitTests"]),
+        )
+        built.write_text("import FreeCAD\nchanged = True\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "build copy does not match"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+
     def test_injected_workbench_entrypoint_uses_embedded_coverage(self):
         _needs_pytest(self)
         if shutil.which("xvfb-run") is None:
