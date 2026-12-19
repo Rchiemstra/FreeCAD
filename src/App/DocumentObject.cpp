@@ -27,7 +27,6 @@
 #include <atomic>
 #include <stack>
 #include <memory>
-#include <optional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -2128,6 +2127,37 @@ PyObject* DocumentObject::getFirstParentPyObject() const
     // getPyObject can dispatch virtually. Keep the parent admitted and release
     // the graph mutex before invoking it.
     return read->object()->getPyObject();
+}
+
+std::optional<std::string> DocumentObject::getFirstParentName() const
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    const auto parent = firstGroupParent(*_recomputeBacklinkTarget);
+    if (parent && parent->nameInDocument) {
+        return *parent->nameInDocument;
+    }
+    return std::nullopt;
+}
+
+std::pair<std::vector<DocumentObject::ParentKey>, bool>
+DocumentObject::getFirstParentKeys(const DocumentObject* stop) const
+{
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    std::vector<ParentKey> keys;
+    std::set<const Internal::RecomputeBacklinkTarget*> visited;
+    auto current = _recomputeBacklinkTarget;
+    const auto* owner = current->ownerDocument;
+    while (current && current->object != stop) {
+        if (!visited.insert(current.get()).second) {
+            return {std::move(keys), false};
+        }
+        keys.emplace_back(current->object, current);
+        if (current->ownerDocument != owner) {
+            break;
+        }
+        current = firstGroupParent(*current);
+    }
+    return {std::move(keys), true};
 }
 
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,
