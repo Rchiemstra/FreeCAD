@@ -69,12 +69,16 @@ TEST_F(ApplicationExecLoopGilTest, workerThreadRunsWhileEventLoopIsActive)
         QMetaObject::invokeMethod(qApp, [] { qApp->quit(); }, Qt::QueuedConnection);
     });
     // Safety net so the pre-fix behaviour fails instead of hanging.
-    QTimer::singleShot(3000, qApp, [&] {
+    QTimer safetyTimer;
+    safetyTimer.setSingleShot(true);
+    QObject::connect(&safetyTimer, &QTimer::timeout, &safetyTimer, [&] {
         timedOut = true;
         qApp->quit();
     });
+    safetyTimer.start(3000);
 
     PyObject* result = Gui::ApplicationPyTestAccess::execLoop();
+    safetyTimer.stop();
     ASSERT_NE(result, nullptr);
     Py_DECREF(result);
 
