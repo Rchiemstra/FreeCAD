@@ -22,6 +22,7 @@
 #include <QPointer>
 #include <QScopeGuard>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QMessageBox>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -1084,6 +1085,46 @@ TEST_F(CloseAllDocumentsTest, unsavedDocumentSavesThroughSaveAs)
     EXPECT_EQ(prompt.prompts, 1);
     EXPECT_EQ(saveAsDecisions, 1);
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, asynchronousSaveAsResumesOrdinaryCloseAll)
+{
+    auto* document = createDocument("RepreflightAsyncSaveAs");
+    ASSERT_NE(document, nullptr);
+    ASSERT_NE(document->executionLane(), nullptr);
+    modifyDocument(document);
+    document->purgeTouched();
+    const auto name = std::string(document->getName());
+    const auto path = directory.filePath("repreflight-async-save-as.FCStd");
+    int saveAsDecisions = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox* box) { box->button(QMessageBox::Save)->click(); },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            ++saveAsDecisions;
+            file->selectFile(path);
+            dialog->accept();
+        });
+
+    QEventLoop completion;
+    const fastsignals::scoped_connection closed =
+        App::GetApplication().signalDeletedDocument.connect([&] { completion.quit(); });
+    runCloseAll();
+    if (App::GetApplication().getDocument(name.c_str())) {
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(saveAsDecisions, 1);
+    EXPECT_TRUE(QFileInfo::exists(path));
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    EXPECT_TRUE(window->isVisible());
 }
 
 TEST_F(CloseAllDocumentsTest, cancelledSaveAsShowsAggregateDecision)
