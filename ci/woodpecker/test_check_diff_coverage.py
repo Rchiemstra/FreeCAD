@@ -618,6 +618,17 @@ build lib/libwidget.so: LINK src/App/Widget.cpp.o
         with self.assertRaises(ValueError):
             gate.coverage_link_command(gate.NinjaEdge("a.o", "MISSING", [], {}), {}, {}, "out")
 
+    def test_multiconfig_fixture_is_outside_the_main_native_graph(self):
+        changed = {
+            "tests/multiconfig/fixture/main.c": {1},
+            "tests/src/App/ApplicationDirectories.cpp": {1},
+            "src/App/ApplicationDirectories.cpp": {1},
+        }
+        self.assertEqual(gate.measured_sources(changed), {
+            "tests/src/App/ApplicationDirectories.cpp": {1},
+            "src/App/ApplicationDirectories.cpp": {1},
+        })
+
     def test_instrumentation_targets_include_the_matching_test_tu(self):
         wanted = gate.instrumentation_targets({
             "src/App/Widget.cpp",

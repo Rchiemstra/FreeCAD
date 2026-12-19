@@ -40,10 +40,10 @@ _HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx")
 _PY_SUFFIXES = (".py", ".pyi")
 _SOURCE_SUFFIXES = _CPP_SUFFIXES + _HEADER_SUFFIXES + _PY_SUFFIXES
 _SKIP_PREFIXES = ("src/3rdParty/", "src/3rdparty/")
-# C/C++ under ci/ are gate fixtures such as the Valgrind controls. The gate
-# scripts compile them with g++ outside CMake, so this tool cannot
-# instrument them; their own positive and negative controls exercise them.
-_NATIVE_SKIP_PREFIXES = ("ci/",)
+# These C/C++ files belong to isolated build fixtures. The CI controls compile
+# ci/ fixtures directly; the multi-config fixture verifies generated target
+# locations in a separate CMake configure, outside the main native build graph.
+_NATIVE_SKIP_PREFIXES = ("ci/", "tests/multiconfig/fixture/")
 # Scored groups. Each must reach the threshold on its own, so well-tested CI
 # tooling cannot carry untested FreeCAD code over the line, or the reverse.
 GROUPS = ("freecad", "tooling")
