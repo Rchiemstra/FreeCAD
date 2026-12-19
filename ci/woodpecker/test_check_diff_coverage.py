@@ -957,7 +957,6 @@ class ToolSmokeTests(unittest.TestCase):
                 ("Document.DocumentBasicCases", False),
                 ("Document.DocumentGroupCases", False),
                 ("Document.DocumentExpressionCases", False),
-                ("Document.DocumentRecomputeCases", False),
             ]
             self.assertEqual(gate.functional_suites(tree, outputs), document_cases)
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])

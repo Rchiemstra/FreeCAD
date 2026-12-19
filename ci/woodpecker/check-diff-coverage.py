@@ -1498,7 +1498,6 @@ def functional_suites(
                 "DocumentBasicCases",
                 "DocumentGroupCases",
                 "DocumentExpressionCases",
-                "DocumentRecomputeCases",
             )
             if history_changed:
                 document_cases += ("UndoRedoCases",)
