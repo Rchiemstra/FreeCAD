@@ -26,6 +26,7 @@ App_tests_run	native	*	src/App/* src/Base/* src/Main/* tests/src/App/*	documents
 # realCrashCapturesUsableFrames raises SIGSEGV on purpose so the crash reporter
 # can write .fcrash. Memcheck reports that access; it is not a product defect.
 Base_tests_run	native	-CrashReporterTests.realCrashCapturesUsableFrames	src/App/* src/Base/* tests/src/Base/*	units, geometry, files and threads
+FastSignals_tests_run	native	*	src/3rdParty/FastSignals/* tests/src/Base/FastSignalsCatch2/*	FastSignals signal and callable tests
 Gui_tests_run	native	*	src/App/* src/Base/* src/Gui/* src/Main/* src/Mod/Part/Gui/* src/Mod/PartDesign/Gui/* tests/src/Gui/*	main window, views and presentation
 GuiShutdown_tests_run	native	*	src/Gui/* tests/src/Gui/*	end of the GUI
 ViewDropDocking_tests_run	native	*	src/Gui/OpenGLViewportResize* tests/src/Gui/*	drag and drop of views

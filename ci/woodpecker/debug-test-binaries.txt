@@ -3,6 +3,7 @@
 # Keep this explicit inventory in sync; test_ci_test_results.py checks the set.
 App_tests_run
 Base_tests_run
+FastSignals_tests_run
 Zipios_tests_run
 Gui_tests_run
 ViewDropDocking_tests_run

@@ -382,6 +382,8 @@ steps:
       FREECAD_INTEGRATION_JOBS: "3"
     commands:
       - cat .ci-images/identity.txt
+      - ctest --test-dir build/debug --output-on-failure --no-tests=error -R '^FreeCADCmd_pivy_target_dependency$'
+      - ctest --test-dir build/debug --output-on-failure --no-tests=error -R '^FreeCADCmd_bundled_pivy_startup$'
       - sh ci/woodpecker/freecad-integration-tests.sh
 
   - name: freecad-e2e

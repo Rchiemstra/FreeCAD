@@ -416,7 +416,12 @@ void resumePendingClose(Gui::Document* guiDocument,
         guiDocument->markSkipSaveOnClose();
     }
     if (auto* window = getMainWindow()) {
-        window->close();
+        if (kind == Gui::Document::PendingLaneCloseKind::AllDocuments) {
+            window->closeAllDocuments(true);
+        }
+        else {
+            window->close();
+        }
     }
 }
 
@@ -433,10 +438,10 @@ void scheduleSaveCommandCompletion(
         50,
         [documentName, documentIdentity, commandId, commandHandle = std::move(commandHandle)]() mutable {
             const auto snapshot = commandHandle->status();
-            // Stalled is not terminal, but leaving the pending flag set keeps
-            // closeAllDocuments stuck forever (N2). Treat it as a failed close.
-            if (!snapshot.terminal()
-                && snapshot.state != App::DocumentCommandState::Stalled) {
+            // A watchdog Stalled observation is not terminal. Keep waiting and
+            // retain the pending close intent until the terminal outcome arrives.
+            const auto action = saveCommandCompletionAction(snapshot);
+            if (action == SaveCommandCompletionAction::Wait) {
                 scheduleSaveCommandCompletion(
                     documentName.c_str(), documentIdentity, commandId);
                 return;
@@ -444,9 +449,7 @@ void scheduleSaveCommandCompletion(
             auto* guiDocument = findGuiDocumentByName(documentName.c_str());
             const auto pendingKind = guiDocument ? guiDocument->consumePendingLaneClose()
                                                  : Gui::Document::PendingLaneCloseKind::None;
-            if (snapshot.state == App::DocumentCommandState::Failed
-                || snapshot.state == App::DocumentCommandState::Cancelled
-                || snapshot.state == App::DocumentCommandState::Stalled) {
+            if (action == SaveCommandCompletionAction::Failed) {
                 FC_ERR("Document Save "
                        << App::documentCommandStateName(snapshot.state) << ": "
                        << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
@@ -576,6 +579,29 @@ void reportDocumentSaveAdmitted(App::Document& document)
     Base::Console().message("{}\n", message.toUtf8().constData());
 }
 
+bool offerSkipStalledDocument(Gui::Document& guiDocument)
+{
+    const auto choice = QMessageBox::question(
+        getMainWindow(),
+        QCoreApplication::translate("Gui::DocumentExecutionIngress", "Document execution stalled"),
+        QCoreApplication::translate(
+            "Gui::DocumentExecutionIngress",
+            "%1\n\n"
+            "Unsaved work in this stalled document may be lost if you "
+            "skip it now. Every other open document will still receive "
+            "a normal save prompt.\n\n"
+            "Skip this document and close everything else normally?")
+            .arg(QString::fromUtf8(App::DocumentExecutionClosePolicy::unresponsiveLaneGuidance())),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (choice != QMessageBox::Yes) {
+        return false;
+    }
+    guiDocument.markSkipSaveOnClose();
+    guiDocument.consumePendingLaneClose();
+    return true;
+}
+
 bool submitDocumentClose(App::Document& document, const bool allowApplicationClose)
 {
     // Close exclusion and an active property frame both refuse close before
@@ -613,29 +639,9 @@ bool submitDocumentClose(App::Document& document, const bool allowApplicationClo
                     document.getName());
                 return false;
             }
-            if (auto* window = getMainWindow()) {
-                const auto choice = QMessageBox::question(
-                    window,
-                    QCoreApplication::translate(
-                        "Gui::DocumentExecutionIngress",
-                        "Document execution stalled"),
-                    QCoreApplication::translate(
-                        "Gui::DocumentExecutionIngress",
-                        "%1\n\n"
-                        "Unsaved work in this stalled document may be lost if you "
-                        "skip it now. Every other open document will still receive "
-                        "a normal save prompt.\n\n"
-                        "Skip this document and close everything else normally?")
-                        .arg(QString::fromUtf8(
-                            App::DocumentExecutionClosePolicy::unresponsiveLaneGuidance())),
-                    QMessageBox::Yes | QMessageBox::No,
-                    QMessageBox::No);
-                if (choice == QMessageBox::Yes) {
-                    if (auto* guiDocument = Application::Instance
-                            ? Application::Instance->getDocument(&document)
-                            : nullptr) {
-                        guiDocument->markSkipSaveOnClose();
-                    }
+            auto* guiDocument = Application::Instance->getDocument(&document);
+            if (guiDocument && offerSkipStalledDocument(*guiDocument)) {
+                if (auto* window = getMainWindow()) {
                     window->close();
                 }
             }
