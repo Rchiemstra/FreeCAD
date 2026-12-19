@@ -127,6 +127,26 @@ GuiExport bool scheduleRecoverySnapshotWrite(
     const App::RecoverySnapshotSaveOptions& options,
     std::function<void(bool written, std::exception_ptr failure)> onFinished);
 
+/** Continuation decision for one observed Save command state. */
+enum class SaveCommandCompletionAction
+{
+    Wait,
+    Failed,
+    Completed
+};
+
+/** Nonterminal observations, including a watchdog Stalled observation, keep waiting. */
+[[nodiscard]] inline SaveCommandCompletionAction saveCommandCompletionAction(
+    const App::DocumentCommandSnapshot& snapshot) noexcept
+{
+    if (!snapshot.terminal()) {
+        return SaveCommandCompletionAction::Wait;
+    }
+    return snapshot.state == App::DocumentCommandState::Completed
+        ? SaveCommandCompletionAction::Completed
+        : SaveCommandCompletionAction::Failed;
+}
+
 /** Poll Save command status without waiting; update GUI modified state on terminal. */
 GuiExport void scheduleSaveCommandCompletion(
     const char* appDocumentName,

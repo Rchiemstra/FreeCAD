@@ -911,6 +911,95 @@ TEST_F(CloseAllDocumentsTest, pendingLaneCloseDefersWithoutSavePrompt)
     Gui::Application::Instance->getDocument(document)->setModified(false);
 }
 
+TEST_F(CloseAllDocumentsTest, saveCompletionKeepsWaitingForNonterminalAndStalledObservations)
+{
+    using Action = Gui::SaveCommandCompletionAction;
+    using State = App::DocumentCommandState;
+    App::DocumentCommandSnapshot snapshot;
+    for (auto state : {State::Running, State::Cancelling, State::Stalled}) {
+        snapshot.state = state;
+        EXPECT_EQ(Gui::saveCommandCompletionAction(snapshot), Action::Wait);
+    }
+    snapshot.state = State::Completed;
+    EXPECT_EQ(Gui::saveCommandCompletionAction(snapshot), Action::Completed);
+    for (auto state : {State::Failed, State::Cancelled}) {
+        snapshot.state = state;
+        EXPECT_EQ(Gui::saveCommandCompletionAction(snapshot), Action::Failed);
+    }
+}
+
+TEST_F(CloseAllDocumentsTest, closeAllRequestsWindowBatchOrApplicationContinuation)
+{
+    using Kind = Gui::Document::PendingLaneCloseKind;
+    EXPECT_EQ(Gui::Document::closeAllPendingLaneCloseKind(true), Kind::AllDocuments);
+    EXPECT_EQ(Gui::Document::closeAllPendingLaneCloseKind(false), Kind::Application);
+}
+
+TEST_F(CloseAllDocumentsTest, cancelledCloseAllClearsOnlyItsPendingSaveContinuation)
+{
+    using Kind = Gui::Document::PendingLaneCloseKind;
+    auto* batch = createSynchronousDocument("RepreflightCancelPendingBatch");
+    auto* single = createSynchronousDocument("RepreflightCancelPendingSingle");
+    auto* exit = createSynchronousDocument("RepreflightCancelPendingExit");
+    auto* prompting = createSynchronousDocument("RepreflightCancelPrompting");
+    ASSERT_TRUE(batch && single && exit && prompting);
+    auto* batchGui = Gui::Application::Instance->getDocument(batch);
+    auto* singleGui = Gui::Application::Instance->getDocument(single);
+    auto* exitGui = Gui::Application::Instance->getDocument(exit);
+    ASSERT_TRUE(batchGui && singleGui && exitGui);
+    batchGui->setPendingLaneCloseAfterSave(Kind::AllDocuments);
+    singleGui->setPendingLaneCloseAfterSave(Kind::Document);
+    exitGui->setPendingLaneCloseAfterSave(Kind::Application);
+    window->setActiveWindow(batchGui->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), batch);
+
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        EXPECT_EQ(index, 1);
+        EXPECT_TRUE(box->text().contains(QString::fromStdString(prompting->getName())));
+        clickPromptButton(box, QMessageBox::Cancel);
+    });
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_FALSE(batchGui->isPendingLaneClose());
+    EXPECT_EQ(singleGui->consumePendingLaneClose(), Kind::Document);
+    EXPECT_EQ(exitGui->consumePendingLaneClose(), Kind::Application);
+    for (auto* document : {batch, single, exit, prompting}) {
+        ASSERT_NE(App::GetApplication().getDocument(document->getName()), nullptr);
+        expectModified(document->getName());
+    }
+}
+
+TEST_F(CloseAllDocumentsTest, cancelledApplicationPreflightClearsItsPendingSaveContinuation)
+{
+    using Kind = Gui::Document::PendingLaneCloseKind;
+    auto* exiting = createSynchronousDocument("RepreflightCancelApplication");
+    auto* single = createSynchronousDocument("RepreflightCancelUnrelatedDocument");
+    auto* prompting = createSynchronousDocument("RepreflightCancelExitPrompting");
+    ASSERT_TRUE(exiting && single && prompting);
+    auto* exitGui = Gui::Application::Instance->getDocument(exiting);
+    auto* singleGui = Gui::Application::Instance->getDocument(single);
+    ASSERT_TRUE(exitGui && singleGui);
+    exitGui->setPendingLaneCloseAfterSave(Kind::Application);
+    singleGui->setPendingLaneCloseAfterSave(Kind::Document);
+    window->setActiveWindow(exitGui->getActiveView());
+
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        EXPECT_EQ(index, 1);
+        EXPECT_TRUE(box->text().contains(QString::fromStdString(prompting->getName())));
+        clickPromptButton(box, QMessageBox::Cancel);
+    });
+    EXPECT_FALSE(window->closeAllDocuments(false));
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_FALSE(exitGui->isPendingLaneClose());
+    EXPECT_EQ(singleGui->consumePendingLaneClose(), Kind::Document);
+    for (auto* document : {exiting, single, prompting}) {
+        ASSERT_NE(App::GetApplication().getDocument(document->getName()), nullptr);
+        expectModified(document->getName());
+    }
+}
+
 TEST_F(CloseAllDocumentsTest, cleanDocumentClosesWithoutActiveWindow)
 {
     auto* document = createDocument("RepreflightNoActiveWindow", false);

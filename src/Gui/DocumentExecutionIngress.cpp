@@ -416,7 +416,12 @@ void resumePendingClose(Gui::Document* guiDocument,
         guiDocument->markSkipSaveOnClose();
     }
     if (auto* window = getMainWindow()) {
-        window->close();
+        if (kind == Gui::Document::PendingLaneCloseKind::AllDocuments) {
+            window->closeAllDocuments(true);
+        }
+        else {
+            window->close();
+        }
     }
 }
 
@@ -433,10 +438,10 @@ void scheduleSaveCommandCompletion(
         50,
         [documentName, documentIdentity, commandId, commandHandle = std::move(commandHandle)]() mutable {
             const auto snapshot = commandHandle->status();
-            // Stalled is not terminal, but leaving the pending flag set keeps
-            // closeAllDocuments stuck forever (N2). Treat it as a failed close.
-            if (!snapshot.terminal()
-                && snapshot.state != App::DocumentCommandState::Stalled) {
+            // A watchdog Stalled observation is not terminal. Keep waiting and
+            // retain the pending close intent until the terminal outcome arrives.
+            const auto action = saveCommandCompletionAction(snapshot);
+            if (action == SaveCommandCompletionAction::Wait) {
                 scheduleSaveCommandCompletion(
                     documentName.c_str(), documentIdentity, commandId);
                 return;
@@ -444,9 +449,7 @@ void scheduleSaveCommandCompletion(
             auto* guiDocument = findGuiDocumentByName(documentName.c_str());
             const auto pendingKind = guiDocument ? guiDocument->consumePendingLaneClose()
                                                  : Gui::Document::PendingLaneCloseKind::None;
-            if (snapshot.state == App::DocumentCommandState::Failed
-                || snapshot.state == App::DocumentCommandState::Cancelled
-                || snapshot.state == App::DocumentCommandState::Stalled) {
+            if (action == SaveCommandCompletionAction::Failed) {
                 FC_ERR("Document Save "
                        << App::documentCommandStateName(snapshot.state) << ": "
                        << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
