@@ -56,6 +56,13 @@ class Document;
 class MacroManager;
 class MDIView;
 
+namespace detail
+{
+/// Preserve the order of the remaining documents when prioritizing the active one.
+GuiExport void moveActiveDocumentToFront(
+    std::vector<App::Document*>& documents, App::Document* activeDocument);
+}  // namespace detail
+
 namespace DockWnd
 {
 class HelpView;
