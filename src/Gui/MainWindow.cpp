@@ -1262,14 +1262,21 @@ void setCloseAllAuthorization(
 // A refused or cancelled Close All must not resume from a save that was
 // already accepted. Clear only the close intent; the save result is still
 // observed by scheduleSaveCommandCompletion.
-void cancelPendingLaneCloses(Document::PendingLaneCloseKind kind)
+void cancelPendingLaneCloses(const CloseAllAuthorization& authorization,
+                             Document::PendingLaneCloseKind kind)
 {
-    if (!Application::Instance) {
+    if (!Application::Instance || authorization.entries.empty()) {
         return;
     }
-    for (auto* document : App::GetApplication().getDocuments()) {
-        if (auto* guiDocument = Application::Instance->getDocument(document)) {
-            guiDocument->cancelPendingLaneClose(kind);
+    for (const auto& state : captureCloseAllDocumentStates()) {
+        const bool belongsToRequest = std::ranges::any_of(
+            authorization.entries, [&](const auto& entry) {
+                return entry.document == state.document && entry.uid == state.uid;
+            });
+        if (belongsToRequest) {
+            if (auto* guiDocument = Application::Instance->getDocument(state.document)) {
+                guiDocument->cancelPendingLaneClose(kind);
+            }
         }
     }
 }
@@ -1285,7 +1292,9 @@ bool MainWindow::closeAllDocuments(bool close)
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
 {
     const auto laneCloseKind = Document::closeAllPendingLaneCloseKind(close);
-    auto cancelPendingOnRefusal = qScopeGuard([laneCloseKind] { cancelPendingLaneCloses(laneCloseKind); });
+    auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
+        cancelPendingLaneCloses(authorization, laneCloseKind);
+    });
     int failedSaves = 0;
     bool repeat = true;
 
