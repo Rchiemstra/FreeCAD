@@ -65,6 +65,7 @@ endfunction()
 set(TestExecutables
     App_tests_run
     Base_tests_run
+    FastSignals_tests_run
     Zipios_tests_run
 )
 
