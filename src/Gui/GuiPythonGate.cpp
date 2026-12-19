@@ -14,6 +14,8 @@
 
 #include <Python.h>
 
+#include <QCoreApplication>
+
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -30,12 +32,15 @@ namespace
 {
 
 using detail::GilProbePhase;
+constexpr int kQueuedCallbackRearmDelayMs = 50;
+constexpr std::size_t kScheduledPumpBatchSize = 64;
 std::atomic<void (*)(GilProbePhase)> g_probeHook {nullptr};
 std::atomic<std::chrono::milliseconds::rep> g_probeTimeoutMs {2};
 std::mutex g_queueMutex;
 std::deque<GuiPythonGateCallback> g_deferredCallbacks;
 std::deque<GuiPythonObserverValueEvent> g_deferredObserverEvents;
 GuiPythonObserverValueEventHandler g_observerHandler;
+bool g_pumpScheduled {false};
 
 void notifyProbeHook(GilProbePhase phase)
 {
@@ -447,6 +452,34 @@ void runWithGil(GuiPythonGateCallback& callback)
     callback();
 }
 
+void scheduleQueuedCallbackPump(const int delayMs = 0)
+{
+    {
+        std::lock_guard lock(g_queueMutex);
+        if (!QCoreApplication::instance()) {
+            g_pumpScheduled = false;
+            return;
+        }
+        if (g_pumpScheduled || (g_deferredCallbacks.empty() && g_deferredObserverEvents.empty())) {
+            return;
+        }
+        g_pumpScheduled = true;
+    }
+    scheduleGuiSingleShot(delayMs, [] {
+        {
+            std::lock_guard lock(g_queueMutex);
+            g_pumpScheduled = false;
+        }
+        // The timer is bound to the Qt application, which cancels delivery on destruction.
+        if (!App::DocumentWouldBlock::isGuiThread()) {
+            return;
+        }
+        static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(kScheduledPumpBatchSize));
+        // Retry only while work remains, including after a busy GIL or a full batch.
+        scheduleQueuedCallbackPump(kQueuedCallbackRearmDelayMs);
+    });
+}
+
 bool queueCallback(GuiPythonGateCallback callback)
 {
     std::lock_guard lock(g_queueMutex);
@@ -464,14 +497,6 @@ void deliverObserverEvent(const GuiPythonObserverValueEvent& event)
     if (handler) {
         handler(event);
     }
-}
-
-void scheduleQueuedCallbackPump()
-{
-    // Owner-thread admissions enqueue work that must run on the GUI thread.
-    // Kick a zero-delay pump so delivery is not stranded until an unrelated
-    // MainWindow activity tick.
-    scheduleGuiSingleShot(0, []() { static_cast<void>(GuiPythonGate::pumpQueuedCallbacks(64)); });
 }
 
 }  // namespace
@@ -619,12 +644,14 @@ GuiPythonGateAdmissionOutcome GuiPythonGate::tryAdmit(
     // NonModel
     if (!gilAvailableForNonBlockingAcquire()) {
         queueCallback(std::move(callback));
+        scheduleQueuedCallbackPump();
         return makeOutcome(GuiPythonGateAdmissionResult::Queued,
                            "non-model Python callback deferred until the GIL is available");
     }
     GilTryLock gilLock(true);
     if (!gilLock.owns()) {
         queueCallback(std::move(callback));
+        scheduleQueuedCallbackPump();
         return makeOutcome(GuiPythonGateAdmissionResult::Queued,
                            "non-model Python callback deferred until the GIL is available");
     }
