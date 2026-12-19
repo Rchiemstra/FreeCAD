@@ -2817,7 +2817,6 @@ void DocumentObject::visitPropertyUses(
     auto* owner = prop ? freecad_cast<DocumentObject*>(prop->getContainer()) : nullptr;
     const auto ownerAttachment = Internal::recomputeObjectAttachment(owner);
     if (!ownerAttachment) {
-        visitor(nullptr, uses);
         return;
     }
 
@@ -2841,7 +2840,6 @@ void DocumentObject::visitPropertyUses(
         return true;
     };
     if (!admit(owner, *ownerAttachment)) {
-        visitor(nullptr, uses);
         return;
     }
 

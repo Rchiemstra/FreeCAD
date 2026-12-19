@@ -1520,7 +1520,7 @@ public:
      */
     static std::set<ObjectIdentifier> getPropertyUses(const App::Property* prop);
 
-    /** Visits property uses while their expression owners remain admitted. */
+    /** Visits property uses for an admitted property owner while expression owners remain admitted. */
     static void visitPropertyUses(
         const Property* prop,
         const std::function<void(const DocumentObject*, const std::set<ObjectIdentifier>&)>& visitor);

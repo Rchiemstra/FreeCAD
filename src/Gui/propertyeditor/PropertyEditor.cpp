@@ -1030,10 +1030,6 @@ QString PropertyEditor::getPropUses(App::Property* prop) const
 
     try {
         App::DocumentObject::visitPropertyUses(prop, [&](const auto* obj, const auto& uses) {
-            if (!obj) {
-                return;
-            }
-
             content += tr("The property %1 in object %2 (%3) in document %4 is referenced by:")
                            .arg(QString::fromUtf8(prop->getName()))
                            .arg(QString::fromUtf8(obj->getNameInDocument()))

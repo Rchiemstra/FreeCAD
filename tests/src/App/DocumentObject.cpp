@@ -346,6 +346,12 @@ TEST_F(DocumentObjectTest, propertyUsesReturnsExpressionDestinations)
     source->Label.setValue("Reference Source Label");
     _doc->Label.setValue("Property Uses Document Label");
     EXPECT_TRUE(DocumentObject::getPropertyUses(nullptr).empty());
+    bool invalidOwnerVisited = false;
+    const auto invalidOwner = [&](const auto*, const auto&) { invalidOwnerVisited = true; };
+    DocumentObject::visitPropertyUses(nullptr, invalidOwner);
+    DocumentObject::visitPropertyUses(&_doc->Label, invalidOwner);
+    EXPECT_FALSE(invalidOwnerVisited);
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&_doc->Label).empty());
     EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
 
     const auto localDistance = ObjectIdentifier::parse(local, "Distance");
