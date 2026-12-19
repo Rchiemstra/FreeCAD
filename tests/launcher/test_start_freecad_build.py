@@ -189,5 +189,103 @@ class QtPluginTests(unittest.TestCase):
                 self.assertEqual(launcher._pixi_exe(), str(executable))
 
 
+class ManagedInstallLinkTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="freecad launcher links ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.workbench_name = launcher.PIXI_EXTERNAL_MODS[0]
+        self.workbench_install = self.root / "Mod" / self.workbench_name
+        self.mcp_install = self.root / "FreeCAD" / "Mod" / launcher.MCP_ADDON_DIRNAME
+
+    def make_source(self, name: str, marker: str) -> Path:
+        source = self.root / "sources" / name
+        source.mkdir(parents=True)
+        (source / marker).write_text(name)
+        return source
+
+    def symlink_dir(self, source: Path, target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(source, target, target_is_directory=True)
+        except NotImplementedError as exc:
+            self.skipTest(f"directory symlinks are unavailable: {exc}")
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                self.skipTest(f"Windows symlink privilege is unavailable: {exc}")
+            raise
+
+    def test_fresh_workbench_install(self):
+        source = self.make_source("current-workbench-source", "current.txt")
+
+        launcher._link_or_copy_dir(source, self.workbench_install)
+
+        self.assertEqual((self.workbench_install / "current.txt").read_text(), "current-workbench-source")
+
+    def test_dangling_workbench_symlink_is_replaced(self):
+        old_source = self.root / "sources" / "old-workbench-source"
+        old_source.mkdir(parents=True)
+        new_source = self.make_source("current-workbench-source", "current.txt")
+        self.symlink_dir(old_source, self.workbench_install)
+        old_source.rmdir()
+
+        launcher._link_or_copy_dir(new_source, self.workbench_install)
+
+        self.assertTrue(launcher._is_reparse_point(self.workbench_install))
+        self.assertEqual(self.workbench_install.resolve(), new_source.resolve())
+        self.assertEqual((self.workbench_install / "current.txt").read_text(), "current-workbench-source")
+
+    def test_removing_directory_symlink_preserves_local_source(self):
+        source = self.make_source("workbench-source", "keep.txt")
+        self.symlink_dir(source, self.workbench_install)
+
+        launcher._remove_install(self.workbench_install)
+
+        self.assertFalse(os.path.lexists(self.workbench_install))
+        self.assertEqual((source / "keep.txt").read_text(), "workbench-source")
+
+    def test_stale_mcp_addon_symlink_is_replaced(self):
+        old_source = self.make_source("old-mcp-source", "old.txt")
+        new_source = self.make_source("current-mcp-source", "new.txt")
+        self.symlink_dir(old_source, self.mcp_install)
+
+        launcher._install_mcp_addon_to(self.mcp_install, new_source)
+
+        self.assertTrue(launcher._is_reparse_point(self.mcp_install))
+        self.assertEqual(self.mcp_install.resolve(), new_source.resolve())
+        self.assertEqual((self.mcp_install / "new.txt").read_text(), "current-mcp-source")
+        self.assertTrue((old_source / "old.txt").is_file())
+
+    def test_existing_valid_workbench_symlink_is_retained(self):
+        existing_source = self.make_source("existing-workbench-source", "existing.txt")
+        new_source = self.make_source("current-workbench-source", "current.txt")
+        self.symlink_dir(existing_source, self.workbench_install)
+
+        launcher._link_or_copy_dir(new_source, self.workbench_install)
+
+        self.assertEqual(self.workbench_install.resolve(), existing_source.resolve())
+        self.assertEqual((self.workbench_install / "existing.txt").read_text(), "existing-workbench-source")
+        self.assertFalse((self.workbench_install / "current.txt").exists())
+
+    def test_existing_valid_workbench_directory_is_retained(self):
+        source = self.make_source("current-workbench-source", "current.txt")
+        self.workbench_install.mkdir(parents=True)
+        (self.workbench_install / "existing.txt").write_text("keep")
+
+        launcher._link_or_copy_dir(source, self.workbench_install)
+
+        self.assertFalse(launcher._is_reparse_point(self.workbench_install))
+        self.assertEqual((self.workbench_install / "existing.txt").read_text(), "keep")
+        self.assertFalse((self.workbench_install / "current.txt").exists())
+
+    def test_windows_junction_removal_uses_rmdir(self):
+        junction = self.root / "Mod" / self.workbench_name
+        junction.mkdir(parents=True)
+        with (mock.patch.object(launcher.os, "name", "nt"),
+              mock.patch.object(launcher.os, "rmdir") as rmdir):
+            launcher._remove_link(junction)
+        rmdir.assert_called_once_with(junction)
+
+
 if __name__ == "__main__":
     unittest.main()
