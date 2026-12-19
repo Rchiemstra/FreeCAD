@@ -13,8 +13,10 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
+#include <App/Expression.h>
 #include <App/FeatureTest.h>
 #include <App/Link.h>
+#include <App/ObjectIdentifier.h>
 #include <App/Part.h>
 #include <App/PropertyLinks.h>
 #include <App/GeoFeatureGroupExtension.h>
@@ -93,6 +95,28 @@ public:
     bool sawDocumentAdmission {false};
     bool sawObjectAdmission {false};
 };
+
+class PropertyUsesObservedConsumer final : public FeatureTest
+{
+public:
+    Property* getPropertyByName(const char* name) const override
+    {
+        if (name && std::string_view(name) == "Placement") {
+            sawDocumentAdmission = getDocument()->collaborationService().closeAdmissionActive();
+            const auto attachment = Internal::recomputeObjectAttachment(this);
+            if (attachment) {
+                std::lock_guard lock(Internal::recomputeBacklinkMutex());
+                if (const auto token = attachment->target.lock()) {
+                    sawObjectAdmission = token->xlinkReaders != 0;
+                }
+            }
+        }
+        return FeatureTest::getPropertyByName(name);
+    }
+
+    mutable bool sawDocumentAdmission {false};
+    mutable bool sawObjectAdmission {false};
+};
 }  // namespace
 
 TEST_F(DocumentObjectTest, pythonBacklinksRetainEachReturnedObject)
@@ -138,6 +162,107 @@ TEST_F(DocumentObjectTest, pythonBacklinksRetainEachReturnedObject)
     EXPECT_TRUE(parent->sawDocumentAdmission);
     EXPECT_TRUE(parent->sawObjectAdmission);
     EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentObjectTest, firstParentWalksAdmittedBacklinks)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* before = _doc->addObject<App::FeatureTest>("Before");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* after = _doc->addObject<App::FeatureTest>("After");
+    ASSERT_TRUE(child && before && group && after);
+    auto* beforeReference = freecad_cast<App::PropertyLink*>(
+        before->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    auto* afterReference = freecad_cast<App::PropertyLink*>(
+        after->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_TRUE(beforeReference && afterReference);
+    beforeReference->setValue(child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    afterReference->setValue(child);
+
+    static std::atomic<int> hookCalls {0};
+    hookCalls.store(0);
+    const auto previousHook = Internal::inListExAdjacencyTestHook().exchange(
+        [](const DocumentObject&) { hookCalls.fetch_add(1); }, std::memory_order_acq_rel);
+    const auto restoreHook = qScopeGuard([&] {
+        Internal::inListExAdjacencyTestHook().store(previousHook, std::memory_order_release);
+    });
+
+    EXPECT_EQ(child->getFirstParent(), group);
+    EXPECT_GE(hookCalls.load(), 1);
+    EXPECT_EQ(before->getFirstParent(), nullptr);
+    EXPECT_EQ(group->getFirstParent(), nullptr);
+}
+
+TEST_F(DocumentObjectTest, firstParentWrapperKeepsParentAdmitted)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* before = _doc->addObject<App::FeatureTest>("Before");
+    auto ownedGroup = std::make_unique<GroupWithObservedWrapper>();
+    auto* group = ownedGroup.get();
+    auto* other = _doc->addObject<App::FeatureTest>("Other");
+    ASSERT_TRUE(child && before && other);
+    ASSERT_TRUE(_doc->addObject(group, "ObservedGroup"));
+    ownedGroup.release();
+    auto* beforeReference = freecad_cast<App::PropertyLink*>(
+        before->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_NE(beforeReference, nullptr);
+    beforeReference->setValue(child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    auto* reference = freecad_cast<App::PropertyLink*>(
+        other->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_NE(reference, nullptr);
+    reference->setValue(child);
+
+    Base::PyGILStateLocker lock;
+    const Py::Object childWrapper(child->getPyObject(), true);
+    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
+    ASSERT_NE(result, nullptr);
+    const Py::Object parent(result, true);
+    EXPECT_NE(parent.ptr(), Py_None);
+    EXPECT_TRUE(group->sawDocumentAdmission);
+    EXPECT_TRUE(group->sawObjectAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+
+    const Py::Object unparented(_doc->addObject<DocumentObject>("Unparented")->getPyObject(), true);
+    auto* none = PyObject_CallMethod(unparented.ptr(), "getParent", nullptr);
+    ASSERT_NE(none, nullptr);
+    EXPECT_EQ(none, Py_None);
+    Py_DECREF(none);
+}
+
+TEST_F(DocumentObjectTest, propertyUsesWalksAdmittedBacklinks)
+{
+    auto* source = _doc->addObject<App::FeatureTest>("Source");
+    ASSERT_NE(source, nullptr);
+    auto ownedConsumer = std::make_unique<PropertyUsesObservedConsumer>();
+    auto* consumer = ownedConsumer.get();
+    ASSERT_TRUE(_doc->addObject(consumer, "Consumer"));
+    ownedConsumer.release();
+    consumer->Link.setValue(source);
+    const auto destination = ObjectIdentifier::parse(consumer, "Distance");
+    consumer->setExpression(
+        destination,
+        std::shared_ptr<Expression>(Expression::parse(consumer, "Placement.Base.x")));
+
+    consumer->sawDocumentAdmission = false;
+    consumer->sawObjectAdmission = false;
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
+    EXPECT_TRUE(consumer->sawDocumentAdmission);
+    EXPECT_TRUE(consumer->sawObjectAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+
+    consumer->clearExpression(destination);
+    consumer->setExpression(
+        destination,
+        std::shared_ptr<Expression>(Expression::parse(consumer, "Source.Distance")));
+    const std::set<ObjectIdentifier> expected {destination};
+    EXPECT_EQ(DocumentObject::getPropertyUses(&source->Distance), expected);
+
+    EXPECT_TRUE(DocumentObject::getPropertyUses(nullptr).empty());
+    App::FeatureTest detached;
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&detached.Distance).empty());
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Placement).empty());
 }
 
 TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)

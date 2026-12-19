@@ -2109,13 +2109,13 @@ void DocumentObject::visitAttachedParents(
 
 App::DocumentObject* DocumentObject::getFirstParent() const
 {
-    for (auto obj : getInList()) {
-        if (obj->hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
-            return obj;
+    App::DocumentObject* result = nullptr;
+    visitInList(false, [&](DocumentObject& obj) {
+        if (!result && obj.hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
+            result = &obj;
         }
-    }
-
-    return nullptr;
+    });
+    return result;
 }
 
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,
@@ -2828,11 +2828,9 @@ std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const App::Property *
     }
 
     auto* objProp = freecad_cast<DocumentObject*>(prop->getContainer());
-    std::vector<App::DocumentObject*> inList = objProp->getInList();
-
-    for (auto* obj : inList) {
-        getPropertyUsesObj(uses, obj, prop);
-    }
+    objProp->visitInList(false, [&](DocumentObject& obj) {
+        getPropertyUsesObj(uses, &obj, prop);
+    });
 
     return uses;
 }

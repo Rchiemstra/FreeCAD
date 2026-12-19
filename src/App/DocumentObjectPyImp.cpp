@@ -922,12 +922,17 @@ PyObject* DocumentObjectPy::getParent(PyObject* args)
     }
 
     try {
-        auto grp = getDocumentObjectPtr()->getFirstParent();
-        if (!grp) {
+        PyObject* result = nullptr;
+        getDocumentObjectPtr()->visitInList(false, [&](DocumentObject& obj) {
+            if (!result && obj.hasExtension(GroupExtension::getExtensionClassTypeId(), true)) {
+                result = obj.getPyObject();
+            }
+        });
+        if (!result) {
             Py_INCREF(Py_None);
             return Py_None;
         }
-        return grp->getPyObject();
+        return result;
     }
     catch (const Base::Exception& e) {
         throw Py::RuntimeError(e.what());
