@@ -9,7 +9,12 @@
 #include <vector>
 
 #if defined(__linux__)
+# include <algorithm>
+# include <chrono>
+# include <filesystem>
+# include <iterator>
 # include <sched.h>
+# include <thread>
 #endif
 
 #include <BOPAlgo_Options.hxx>
@@ -86,6 +91,39 @@ int currentProcessThreadCount()
         }
     }
     return -1;
+}
+
+std::vector<std::string> currentProcessTaskIds()
+{
+    std::vector<std::string> tids;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        tids.push_back(entry.path().filename().string());
+    }
+    std::sort(tids.begin(), tids.end());
+    return tids;
+}
+
+bool waitForTasksToExit(const std::vector<std::string>& tids, std::chrono::milliseconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        bool anyAlive = false;
+        for (const auto& tid : tids) {
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path("/proc/self/task") / tid, ec)) {
+                anyAlive = true;
+                break;
+            }
+        }
+        if (!anyAlive) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 #endif
 
@@ -240,9 +278,22 @@ TEST_F(BooleanParallelTest, booleanLifecycleUsesOcctPoolWithoutLateThreadGrowth)
 #endif
 
     auto runCutLifecycle = [](const char* prefix) {
+#if defined(__linux__)
+        const std::vector<std::string> tidsBeforeDoc = currentProcessTaskIds();
+#endif
         const std::string name = App::GetApplication().getUniqueDocumentName(prefix);
         auto* doc = App::GetApplication().newDocument(name.c_str(), "testUser");
         ASSERT_NE(doc, nullptr);
+#if defined(__linux__)
+        const std::vector<std::string> tidsAfterDoc = currentProcessTaskIds();
+        std::vector<std::string> docTids;
+        std::set_difference(
+            tidsAfterDoc.begin(),
+            tidsAfterDoc.end(),
+            tidsBeforeDoc.begin(),
+            tidsBeforeDoc.end(),
+            std::back_inserter(docTids));
+#endif
         auto* box = doc->addObject<Part::Box>("Box");
         auto* cyl = doc->addObject<Part::Cylinder>("Cyl");
         auto* cut = doc->addObject<Part::Cut>("Cut");
@@ -257,6 +308,14 @@ TEST_F(BooleanParallelTest, booleanLifecycleUsesOcctPoolWithoutLateThreadGrowth)
         doc->recompute();
         EXPECT_FALSE(cut->Shape.getValue().IsNull());
         EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+#if defined(__linux__)
+        // On Linux/NPTL, pthread_join() wakes when do_exit()/mm_release()
+        // clears CLONE_CHILD_CLEARTID, before release_task() unhashes the task
+        // and decrements /proc/self/status Threads:. Wait (bounded) for the
+        // joined document-lane task(s) created by newDocument() to finish
+        // kernel teardown before sampling /proc/self/status.
+        EXPECT_TRUE(waitForTasksToExit(docTids, std::chrono::milliseconds(2000)));
+#endif
     };
 
     runCutLifecycle("OcctPoolWarmup");
