@@ -130,6 +130,8 @@ generate_module_from_py(
 )
 
 generate_embed_from_py(FreeCADInit InitScript.h)
+# Source identity for tracebacks and branch coverage of the embedded bootstrap.
+configure_file(FreeCADInit.py FreeCADInit.py COPYONLY)
 generate_embed_from_py(FreeCADTest TestScript.h)
 generate_embed_from_py(FreeCADDiff DiffScript.h)
 
