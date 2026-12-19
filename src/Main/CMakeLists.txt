@@ -26,6 +26,9 @@ if(BUILD_GUI)
     endif(NOT BUILD_DYNAMIC_LINK_PYTHON)
 
     add_executable(FreeCADMain WIN32 ${FreeCAD_SRCS})
+    if(TARGET pivy)
+        add_dependencies(FreeCADMain pivy)
+    endif()
     target_link_libraries(FreeCADMain ${FreeCAD_LIBS})
     if(BUILD_TEST)
         add_dependencies(FreeCADMain TestSources)
@@ -112,6 +115,9 @@ SET(FreeCADMainPy_SRCS
 )
 
 add_library(FreeCADMainPy SHARED ${FreeCADMainPy_SRCS})
+if(TARGET pivy)
+    add_dependencies(FreeCADMainPy pivy)
+endif()
 
 target_link_libraries(FreeCADMainPy FreeCADApp)
 target_compile_warn_error(FreeCADMainPy)

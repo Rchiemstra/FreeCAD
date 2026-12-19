@@ -27,8 +27,15 @@ endfunction()
 function(SET_PYTHON_PREFIX_SUFFIX target)
 endfunction()
 add_subdirectory("${FREECAD_SOURCE}/src/Main" main)
-get_target_property(dependencies FreeCADMainCmd MANUALLY_ADDED_DEPENDENCIES)
-file(WRITE "${CMAKE_BINARY_DIR}/dependencies.txt" "${dependencies}")
+foreach(target FreeCADMain FreeCADMainCmd FreeCADMainPy)
+    if(TARGET ${target})
+        get_target_property(dependencies ${target} MANUALLY_ADDED_DEPENDENCIES)
+        if(NOT dependencies)
+            set(dependencies "")
+        endif()
+        file(WRITE "${CMAKE_BINARY_DIR}/${target}.dependencies.txt" "${dependencies}")
+    endif()
+endforeach()
 '''
 
 
@@ -41,6 +48,7 @@ def main():
         for name, gui, bundled in (
             ("bundled", "ON", "ON"),
             ("external", "ON", "OFF"),
+            ("headless_bundled", "OFF", "ON"),
             ("headless", "OFF", "OFF"),
         ):
             build = fixture / name
@@ -55,10 +63,19 @@ def main():
                 ],
                 check=True,
             )
-            dependencies = set((build / "dependencies.txt").read_text().split(";"))
-            if "TestSources" not in dependencies or ("pivy" in dependencies) != (bundled == "ON"):
-                raise AssertionError(f"{name}: unexpected FreeCADMainCmd dependencies {dependencies}")
-            print(f"{name}: FreeCADMainCmd dependencies match", flush=True)
+            targets = [("FreeCADMainCmd", True), ("FreeCADMainPy", False)]
+            if gui == "ON":
+                targets.insert(0, ("FreeCADMain", True))
+            elif (build / "FreeCADMain.dependencies.txt").exists():
+                raise AssertionError(f"{name}: FreeCADMain should not exist without BUILD_GUI")
+            for target, expects_test_sources in targets:
+                raw = (build / f"{target}.dependencies.txt").read_text(encoding="utf-8")
+                dependencies = {dep for dep in raw.split(";") if dep}
+                if (expects_test_sources and "TestSources" not in dependencies) or (
+                    ("pivy" in dependencies) != (bundled == "ON")
+                ):
+                    raise AssertionError(f"{name}: unexpected {target} dependencies {dependencies}")
+            print(f"{name}: Main target dependencies match", flush=True)
 
 
 if __name__ == "__main__":
