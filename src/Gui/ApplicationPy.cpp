@@ -297,10 +297,11 @@ namespace
 {
 
 using ThreadedGuiTestHook = void (*)(Gui::detail::ThreadedGuiStartupPhase);
+using ExecLoopTestHook = void (*)();
 
 std::atomic<ThreadedGuiTestHook> threadedGuiTestHook;
 
-std::atomic<void (*)()> execLoopTestHook;
+std::atomic<ExecLoopTestHook> execLoopTestHook;
 
 void notifyThreadedGuiTestHook(Gui::detail::ThreadedGuiStartupPhase phase)
 {

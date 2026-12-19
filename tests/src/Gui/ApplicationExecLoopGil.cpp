@@ -124,3 +124,20 @@ TEST_F(ApplicationExecLoopGilTest, unknownExceptionBecomesRuntimeError)
     EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_RuntimeError));
     PyErr_Clear();
 }
+
+TEST_F(ApplicationExecLoopGilTest, hookRunsWithoutGilAndReturnsNone)
+{
+    static std::atomic<bool> sawGilReleased {false};
+    sawGilReleased.store(false);
+
+    Base::PyGILStateLocker gil;
+    Gui::ApplicationPyTestAccess::setExecLoopTestHook([] {
+        sawGilReleased.store(PyGILState_Check() == 0);
+    });
+
+    PyObject* result = Gui::ApplicationPyTestAccess::execLoop();
+    ASSERT_EQ(result, Py_None);
+    Py_DECREF(result);
+    EXPECT_TRUE(sawGilReleased.load());
+    EXPECT_TRUE(PyGILState_Check());
+}
