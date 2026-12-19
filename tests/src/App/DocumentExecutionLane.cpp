@@ -2072,6 +2072,7 @@ _s217['late'].write_bytes(b'old destination')
         }
         App::DocumentCommandHandle handle(id, doc()->executionHandle().identity());
         ASSERT_TRUE(waitForTerminal(handle, 30s));
+        ASSERT_NE(handle.saveOutcome(), nullptr);
     };
 
     ASSERT_NO_THROW(runScoped(
