@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+#include "WslgMenu.h"
+
+#include <QApplication>
+#include <QEvent>
+#include <QLibrary>
+#include <QMenu>
+#include <QMenuBar>
+#include <QWindow>
+
+namespace Gui
+{
+
+void WslgMenuEventFilter::install([[maybe_unused]] QApplication* app)
+{
+#if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
+    auto* native = app->nativeInterface<QNativeInterface::QX11Application>();
+    if (!native) {
+        return;
+    }
+    auto* display = native->display();
+
+    // As in ViewDropDocking, use Qt's own connection without requiring Xlib
+    // headers or a link-time dependency on X11 for other platforms.
+    using Window = unsigned long;
+    using Root = Window (*)(Display*);
+    using Translate = int (*)(Display*, Window, Window, int, int, int*, int*, Window*);
+    using Reparent = int (*)(Display*, Window, Window, int, int);
+    using Sync = int (*)(Display*, int);
+    const auto resolve = [](const char* name) {
+        return QLibrary::resolve(QStringLiteral("X11"), 6, name);
+    };
+    auto root = reinterpret_cast<Root>(resolve("XDefaultRootWindow"));
+    auto translate = reinterpret_cast<Translate>(resolve("XTranslateCoordinates"));
+    auto reparent = reinterpret_cast<Reparent>(resolve("XReparentWindow"));
+    auto sync = reinterpret_cast<Sync>(resolve("XSync"));
+    if (!display || !root || !translate || !reparent || !sync) {
+        return;
+    }
+
+    auto setParent = [=](QWindow* popup, QWindow* parent) {
+        const Window target = parent ? parent->winId() : root(display);
+        const Window child = popup->winId();
+        // X11 coordinates are in native pixels, including on scaled displays.
+        int x = 0, y = 0;
+        Window ignored = 0;
+        if (!translate(display, child, target, 0, 0, &x, &y, &ignored)) {
+            return false;
+        }
+        reparent(display, child, target, x, y);
+        sync(display, false);
+        return true;
+    };
+    // QGuiApplication::sync() would dispatch unrelated events during hide.
+    app->installEventFilter(new WslgMenuEventFilter(app, setParent, [=] { sync(display, false); }));
+#endif
+}
+
+bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
+{
+    if (event->type() != QEvent::Show && event->type() != QEvent::Hide) {
+        return false;
+    }
+    auto* menu = qobject_cast<QMenu*>(object);
+    if (!menu || menu->windowType() != Qt::Popup || !menu->windowHandle()) {
+        return false;
+    }
+    auto* bar = qobject_cast<QMenuBar*>(menu->parentWidget());
+    if (!bar) {
+        return false;
+    }
+    QWindow* window = menu->windowHandle();
+    if (event->type() == QEvent::Show) {
+        // Qt sets the final geometry after the widget Show event.
+        // visibleChanged runs just before the native map or unmap.
+        QPointer<QWidget> owner = bar->window();
+        connect(window, &QWindow::visibleChanged, this, [this, window, owner](bool visible) {
+            if (!window->handle()) {
+                return;
+            }
+            if (visible) {
+                embedDropdown(owner, window);
+            }
+            else if (window != embedded) {
+                // A popup extending beyond its owner must remain top-level.
+                // Minimize the stale frame before XWayland drops the surface.
+                window->resize(1, 1);
+                syncDisplay();
+            }
+        });
+    }
+    else {
+        disconnect(window, &QWindow::visibleChanged, this, nullptr);
+        // Reparent only after unmapping. X11 remaps a visible window
+        // automatically when its parent changes.
+        if (window == embedded) {
+            embedded = nullptr;
+            if (window->handle()) {
+                reparent(window, nullptr);
+            }
+        }
+        else if (!window->isVisible() && window->size() == QSize(1, 1)) {
+            window->resize(menu->size());
+        }
+    }
+    return false;
+}
+
+void WslgMenuEventFilter::embedDropdown(QWidget* owner, QWindow* window)
+{
+    if (!owner || !owner->isVisible() || !owner->windowHandle() || embedded) {
+        return;
+    }
+    const QRect bounds(owner->mapFromGlobal(window->position()), window->size());
+    if (owner->rect().contains(bounds) && reparent(window, owner->windowHandle())) {
+        embedded = window;
+    }
+}
+
+}  // namespace Gui

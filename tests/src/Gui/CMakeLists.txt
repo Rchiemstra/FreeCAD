@@ -7,6 +7,8 @@ add_subdirectory(propertyeditor)
 # and queued-wake regressions isolated from the complete native GUI test binary.
 add_executable(ViewDropDocking_tests_run
         ViewDropDocking.cpp
+        WslgMenu.cpp
+        ${CMAKE_SOURCE_DIR}/src/Gui/WslgMenu.cpp
         OpenGLViewportResize.cpp
         ${CMAKE_SOURCE_DIR}/src/Gui/OpenGLViewportResize.cpp)
 target_include_directories(ViewDropDocking_tests_run PRIVATE ${CMAKE_SOURCE_DIR}/src)
