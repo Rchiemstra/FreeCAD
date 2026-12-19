@@ -58,6 +58,18 @@ class DocumentExecutionLaneTestAccess
 public:
     using Hook = void (*)();
 
+    static DocumentCommandRecomputeObservation observe(
+        const DocumentExecutionLane& lane, const DocumentRecomputeSnapshot& snapshot)
+    {
+        return lane.makeRecomputeObservation(snapshot);
+    }
+
+    static DocumentRecomputeSnapshot restore(
+        const DocumentExecutionLane& lane, const DocumentCommandRecomputeObservation& observation)
+    {
+        return lane.recomputeSnapshotFromObservation(observation);
+    }
+
     static bool isCollaborationOwnerThread(const Document& document) noexcept
     {
         return document.isCollaborationOwnerThread();
@@ -1045,6 +1057,41 @@ TEST_F(DocumentExecutionLaneTest, StatusObservationReturnsStableIdentity)
     EXPECT_EQ(first.id, second.id);
     EXPECT_EQ(first.document, second.document);
     EXPECT_NE(first.state, App::DocumentCommandState::Failed);
+}
+
+TEST_F(DocumentExecutionLaneTest, PureConversionRecomputeAffinityRoundTrip)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    App::DocumentRecomputeSnapshot input;
+    input.ownerThreadFeatures = 1;
+    input.features.resize(2);
+    input.features[0].featureId = "owner";
+    input.features[0].ownerThreadExecution = true;
+    input.features[1].featureId = "worker";
+    input.features[1].ownerThreadExecution = false;
+    const auto observation = App::Internal::DocumentExecutionLaneTestAccess::observe(*lane, input);
+    EXPECT_EQ(observation.ownerThreadFeatures, 1U);
+    ASSERT_EQ(observation.features.size(), 2U);
+    EXPECT_TRUE(observation.features[0].ownerThreadExecution);
+    EXPECT_FALSE(observation.features[1].ownerThreadExecution);
+    const auto restored = App::Internal::DocumentExecutionLaneTestAccess::restore(*lane, observation);
+    EXPECT_EQ(restored.ownerThreadFeatures, 1U);
+    ASSERT_EQ(restored.features.size(), 2U);
+    EXPECT_TRUE(restored.features[0].ownerThreadExecution);
+    EXPECT_FALSE(restored.features[1].ownerThreadExecution);
+
+    input.ownerThreadFeatures = 0;
+    input.features[0].ownerThreadExecution = false;
+    const auto workerObservation =
+        App::Internal::DocumentExecutionLaneTestAccess::observe(*lane, input);
+    const auto workerRestored =
+        App::Internal::DocumentExecutionLaneTestAccess::restore(*lane, workerObservation);
+    EXPECT_EQ(workerObservation.ownerThreadFeatures, 0U);
+    EXPECT_EQ(workerRestored.ownerThreadFeatures, 0U);
+    ASSERT_EQ(workerRestored.features.size(), 2U);
+    EXPECT_FALSE(workerRestored.features[0].ownerThreadExecution);
+    EXPECT_FALSE(workerRestored.features[1].ownerThreadExecution);
 }
 
 TEST_F(DocumentExecutionLaneTest, CancelRemainsCallableWhileActive)

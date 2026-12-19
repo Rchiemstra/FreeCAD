@@ -1586,13 +1586,20 @@ def freecad_python_targets(
     suites: set[str] = set()
     for name in sorted(_freecad_python_names(repo_root, changed)):
         source = Path(name)
-        if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
-            raise RuntimeError(f"no module GUI suite for embedded Python: {name}")
-        module = source.parts[2]
-        registered = registered_suites(build_dir / "Mod" / module / "InitGui.py")
-        if not registered:
-            raise RuntimeError(f"no GUI test suite registered for {name}")
-        built = build_dir.joinpath(*source.parts[1:])
+        if name == "src/App/FreeCADInit.py":
+            registered = registered_suites(build_dir / "Mod" / "Test" / "Init.py")
+            if "FreeCADInitTests" not in registered:
+                raise RuntimeError(f"no FreeCADInitTests suite registered for {name}")
+            registered = ["FreeCADInitTests"]
+            built = build_dir / source
+        else:
+            if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
+                raise RuntimeError(f"no module GUI suite for embedded Python: {name}")
+            module = source.parts[2]
+            registered = registered_suites(build_dir / "Mod" / module / "InitGui.py")
+            if not registered:
+                raise RuntimeError(f"no GUI test suite registered for {name}")
+            built = build_dir.joinpath(*source.parts[1:])
         if not built.is_file() or built.read_bytes() != (repo_root / source).read_bytes():
             raise RuntimeError(f"build copy does not match {name}: {built}")
         copies[built.resolve()] = name

@@ -3589,7 +3589,13 @@ void Application::initApplication()
     Base::Console().log("Run App init script\n");
     try {
         Base::Interpreter().runString(Base::ScriptFactory().ProduceScript("CMakeVariables"));
-        Base::Interpreter().runString(Base::ScriptFactory().ProduceScript("FreeCADInit"));
+        // Keep a stable source filename for the embedded Python bootstrap.
+        Base::Interpreter().runStringWithKey(
+            "exec(compile(embedded_source, 'src/App/FreeCADInit.py', 'exec'), globals())\n"
+            "embedded_source = ''\n",
+            "embedded_source",
+            Base::ScriptFactory().ProduceScript("FreeCADInit")
+        );
     }
     catch (const Base::Exception& e) {
         e.reportException();
