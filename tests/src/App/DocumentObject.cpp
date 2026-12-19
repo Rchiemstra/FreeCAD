@@ -3,6 +3,8 @@
 #include "gtest/gtest.h"
 #include <gmock/gmock.h>
 
+#include <algorithm>
+
 #include <src/App/InitApplication.h>
 
 #include <App/Application.h>
@@ -516,8 +518,16 @@ TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
     ASSERT_NE(link, nullptr);
     ASSERT_NE(other, nullptr);
 
+    const auto containsTarget = [target](const auto& roots) {
+        return std::ranges::find(roots, target) != roots.end();
+    };
+    EXPECT_TRUE(containsTarget(_doc->getRootObjects()));
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
+
     link->setLink(-1, target);
     ASSERT_FALSE(target->getInList().empty());
+    EXPECT_FALSE(containsTarget(_doc->getRootObjects()));
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
     EXPECT_TRUE(target->hasOnlyLinkInList());
 
     auto* linkTargets = dynamic_cast<App::PropertyXLinkList*>(
@@ -531,10 +541,14 @@ TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
     ASSERT_NE(otherTargets, nullptr);
     otherTargets->append(target);
     EXPECT_FALSE(target->hasOnlyLinkInList());
+    EXPECT_FALSE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
 
     otherTargets->setValues(std::vector<App::DocumentObject*> {});
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
     EXPECT_TRUE(target->hasOnlyLinkInList());
     linkTargets->setValues(std::vector<App::DocumentObject*> {});
+    EXPECT_FALSE(containsTarget(_doc->getRootObjects()));
+    EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
     EXPECT_TRUE(target->hasOnlyLinkInList());
 }
 
