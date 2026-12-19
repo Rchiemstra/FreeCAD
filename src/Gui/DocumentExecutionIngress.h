@@ -169,7 +169,8 @@ GuiExport void reportDocumentSaveAdmitted(App::Document& document);
 
 /**
  * Ask whether to skip a document whose execution lane is stalled. A yes answer
- * marks the document skip-save-on-close and returns true.
+ * marks the document skip-save-on-close, clears any pending lane close, and
+ * returns true.
  */
 GuiExport bool offerSkipStalledDocument(Gui::Document& guiDocument);
 

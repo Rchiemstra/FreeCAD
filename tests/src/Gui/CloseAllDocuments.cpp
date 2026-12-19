@@ -1093,15 +1093,11 @@ TEST_F(CloseAllDocumentsTest, stalledLaneWithPendingSaveOffersSkipOrKeepWaiting)
     ASSERT_TRUE(StalledLaneStarted);
     auto* lane = document->executionLane();
     ASSERT_NE(lane, nullptr);
-    while (!lane->isWatchdogStalled()
-           && std::chrono::steady_clock::now() - started < 15s) {
-        std::this_thread::sleep_for(50ms);
-    }
     const auto release = qScopeGuard([&] {
         StalledLaneStop.request_stop();
         static_cast<void>(
             App::DocumentCommandHandle(outcome.commandId, handle.identity()).cancel("test teardown"));
-        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(10s);
         while (!lane->isIdle() && std::chrono::steady_clock::now() < deadline) {
             QApplication::processEvents();
             std::this_thread::sleep_for(5ms);
@@ -1109,8 +1105,25 @@ TEST_F(CloseAllDocumentsTest, stalledLaneWithPendingSaveOffersSkipOrKeepWaiting)
         gui->consumePendingLaneClose();
         gui->consumeSkipSaveOnClose();
     });
-    ASSERT_TRUE(lane->isWatchdogStalled());
     gui->setPendingLaneCloseAfterSave(Kind::Application);
+
+    // Before the watchdog marks the lane stalled, defer without offering skip.
+    ASSERT_FALSE(lane->isWatchdogStalled());
+    {
+        SavePromptHandler noDialog({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected dialog before lane stalled: "
+                          << dialog->windowTitle().toStdString();
+            dialog->reject();
+        });
+        EXPECT_FALSE(window->closeAllDocuments(false));
+    }
+    EXPECT_TRUE(gui->isPendingLaneClose());
+
+    while (!lane->isWatchdogStalled()
+           && std::chrono::steady_clock::now() - started < tests::scaledTimeout(15s)) {
+        std::this_thread::sleep_for(50ms);
+    }
+    ASSERT_TRUE(lane->isWatchdogStalled());
 
     // Keep waiting: the choice is offered and the save continuation stays.
     int dialogs = 0;
@@ -1140,6 +1153,179 @@ TEST_F(CloseAllDocumentsTest, stalledLaneWithPendingSaveOffersSkipOrKeepWaiting)
     EXPECT_EQ(dialogs, 2);
     EXPECT_FALSE(gui->isPendingLaneClose());
     EXPECT_TRUE(gui->consumeSkipSaveOnClose());
+}
+
+TEST_F(CloseAllDocumentsTest, stalledSubmitDocumentCloseClearsPendingSaveAndWaitsUntilTerminalFailure)
+{
+    using Kind = Gui::Document::PendingLaneCloseKind;
+    registerStalledLaneAdapter();
+    StalledLaneStop = std::stop_source {};
+    StalledLaneStarted = false;
+
+    auto* document = createDocument("StalledSubmitClosePendingSave");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    auto* gui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(gui, nullptr);
+    auto handle = document->executionHandle();
+    App::DocumentCommand command;
+    command.kind = App::DocumentCommandKind::Recompute;
+    command.document = handle.identity();
+    command.recompute = App::DocumentCommandRecomputePayload {};
+    command.recompute->coalescingKey = std::string("lane-stall:") + StalledLaneToken;
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted);
+
+    const auto started = std::chrono::steady_clock::now();
+    while (!StalledLaneStarted
+           && std::chrono::steady_clock::now() - started < tests::scaledTimeout(5s)) {
+        std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_TRUE(StalledLaneStarted);
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+
+    class CloseRequestObserver final: public QObject
+    {
+    public:
+        bool observed {false};
+
+    protected:
+        bool eventFilter(QObject*, QEvent* event) override
+        {
+            if (event->type() != QEvent::Close) {
+                return false;
+            }
+            observed = true;
+            event->ignore();
+            return true;
+        }
+    } observer;
+    window->installEventFilter(&observer);
+
+    const auto release = qScopeGuard([&] {
+        window->removeEventFilter(&observer);
+        StalledLaneStop.request_stop();
+        static_cast<void>(
+            App::DocumentCommandHandle(outcome.commandId, handle.identity()).cancel("test teardown"));
+        if (auto* live = App::GetApplication().getDocument(name.c_str())) {
+            auto* liveLane = live->executionLane();
+            const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(10s);
+            while (liveLane && !liveLane->isIdle() && std::chrono::steady_clock::now() < deadline) {
+                QApplication::processEvents();
+                std::this_thread::sleep_for(5ms);
+            }
+            if (auto* liveGui = Gui::Application::Instance->getDocument(live)) {
+                liveGui->consumePendingLaneClose();
+                liveGui->consumeSkipSaveOnClose();
+            }
+        }
+    });
+
+    while (!lane->isWatchdogStalled()
+           && std::chrono::steady_clock::now() - started < tests::scaledTimeout(15s)) {
+        std::this_thread::sleep_for(50ms);
+    }
+    ASSERT_TRUE(lane->isWatchdogStalled());
+    App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    ASSERT_EQ(commandHandle.status().state, App::DocumentCommandState::Stalled);
+
+    // While stalled, save completion polling keeps waiting and retains the pending intent.
+    gui->setPendingLaneCloseAfterSave(Kind::AllDocuments);
+    Gui::scheduleSaveCommandCompletion(name.c_str(), handle.identity(), outcome.commandId);
+    {
+        SavePromptHandler noDialog({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected dialog while stalled save completion waits: "
+                          << dialog->windowTitle().toStdString();
+            dialog->reject();
+        });
+        QEventLoop waitLoop;
+        QTimer::singleShot(tests::scaledTimeout(200ms), &waitLoop, &QEventLoop::quit);
+        waitLoop.exec();
+    }
+    EXPECT_TRUE(gui->isPendingLaneClose());
+    EXPECT_FALSE(observer.observed);
+
+    // Direct close while stalled: Keep waiting leaves pending intent and does not close window.
+    int stalledDialogs = 0;
+    {
+        SavePromptHandler keepWaiting({}, [&](QDialog* dialog) {
+            ++stalledDialogs;
+            EXPECT_EQ(dialog->windowTitle(), QStringLiteral("Document execution stalled"));
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            ASSERT_NE(box, nullptr);
+            clickPromptButton(box, QMessageBox::No);
+        });
+        EXPECT_FALSE(Gui::submitDocumentClose(*document, /*allowApplicationClose=*/true));
+    }
+    EXPECT_EQ(stalledDialogs, 1);
+    EXPECT_FALSE(observer.observed);
+    EXPECT_TRUE(gui->isPendingLaneClose());
+    EXPECT_FALSE(gui->skipsSaveOnClose());
+
+    // Direct close while stalled: Skip clears pending intent, marks skip-save, and requests window close.
+    {
+        SavePromptHandler skip({}, [&](QDialog* dialog) {
+            ++stalledDialogs;
+            EXPECT_EQ(dialog->windowTitle(), QStringLiteral("Document execution stalled"));
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            ASSERT_NE(box, nullptr);
+            clickPromptButton(box, QMessageBox::Yes);
+        });
+        EXPECT_FALSE(Gui::submitDocumentClose(*document, /*allowApplicationClose=*/true));
+    }
+    EXPECT_EQ(stalledDialogs, 2);
+    EXPECT_TRUE(observer.observed);
+    EXPECT_FALSE(gui->isPendingLaneClose());
+    EXPECT_TRUE(gui->skipsSaveOnClose());
+
+    // The follow-up closeAllDocuments(false) triggered by window->close() must not prompt again.
+    {
+        SavePromptHandler noSecondPrompt({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected second stalled prompt: "
+                          << dialog->windowTitle().toStdString();
+            dialog->reject();
+        });
+        EXPECT_TRUE(window->closeAllDocuments(false));
+    }
+
+    // When the stalled save reaches a terminal failure, completion offers Close Without Saving
+    // and resumes the recorded ordinary Close All continuation without closing the window.
+    gui->consumeSkipSaveOnClose();
+    gui->setPendingLaneCloseAfterSave(Kind::AllDocuments);
+    observer.observed = false;
+    int saveFailedDialogs = 0;
+    SavePromptHandler saveFailed(
+        [](int, QMessageBox* box) {
+            ADD_FAILURE() << "Unexpected save prompt after Close Without Saving";
+            box->reject();
+        },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box || box->standardButtons() != (QMessageBox::Discard | QMessageBox::Cancel)) {
+                ADD_FAILURE() << "Expected Save failed dialog, got: "
+                              << dialog->windowTitle().toStdString();
+                dialog->reject();
+                return;
+            }
+            ++saveFailedDialogs;
+            clickPromptButton(box, QMessageBox::Discard);
+        });
+
+    QEventLoop completion;
+    const fastsignals::scoped_connection closed =
+        App::GetApplication().signalDeletedDocument.connect([&] { completion.quit(); });
+    static_cast<void>(commandHandle.cancel("test terminal failure"));
+    StalledLaneStop.request_stop();
+    if (App::GetApplication().getDocument(name.c_str())) {
+        QTimer::singleShot(tests::scaledTimeout(30s), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(saveFailedDialogs, 1);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    EXPECT_FALSE(observer.observed);
+    EXPECT_TRUE(window->isVisible());
 }
 
 TEST_F(CloseAllDocumentsTest, cleanDocumentClosesWithoutActiveWindow)
@@ -1264,6 +1450,53 @@ TEST_F(CloseAllDocumentsTest, asynchronousSaveAsResumesOrdinaryCloseAll)
     EXPECT_EQ(prompt.prompts, 1);
     EXPECT_EQ(saveAsDecisions, 1);
     EXPECT_TRUE(QFileInfo::exists(path));
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    EXPECT_TRUE(window->isVisible());
+}
+
+TEST_F(CloseAllDocumentsTest, asynchronousSavedDocumentResumesOrdinaryCloseAll)
+{
+    auto* document = createDocument("RepreflightAsyncSaved");
+    ASSERT_NE(document, nullptr);
+    ASSERT_NE(document->executionLane(), nullptr);
+    saveBaseline(document);
+    modifyDocument(document);
+    document->purgeTouched();
+    const auto name = std::string(document->getName());
+    SavePromptHandler prompt([](int, QMessageBox* box) {
+        box->button(QMessageBox::Save)->click();
+    });
+
+    class CloseRequestObserver final: public QObject
+    {
+    public:
+        bool observed {false};
+
+    protected:
+        bool eventFilter(QObject*, QEvent* event) override
+        {
+            if (event->type() != QEvent::Close) {
+                return false;
+            }
+            observed = true;
+            event->ignore();
+            return true;
+        }
+    } observer;
+    window->installEventFilter(&observer);
+    const auto cleanup = qScopeGuard([&] { window->removeEventFilter(&observer); });
+
+    QEventLoop completion;
+    const fastsignals::scoped_connection closed =
+        App::GetApplication().signalDeletedDocument.connect([&] { completion.quit(); });
+    runCloseAll();
+    if (App::GetApplication().getDocument(name.c_str())) {
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_FALSE(observer.observed);
     EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
     EXPECT_TRUE(window->isVisible());
 }

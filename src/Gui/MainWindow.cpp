@@ -1533,7 +1533,6 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                     // skip choice as a direct close, instead of waiting forever.
                     const auto* lane = doc->executionLane();
                     if (lane && lane->isWatchdogStalled() && offerSkipStalledDocument(*gdoc)) {
-                        gdoc->consumePendingLaneClose();
                         repeat = true;
                         break;
                     }

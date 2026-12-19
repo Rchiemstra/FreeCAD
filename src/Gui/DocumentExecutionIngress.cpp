@@ -598,6 +598,7 @@ bool offerSkipStalledDocument(Gui::Document& guiDocument)
         return false;
     }
     guiDocument.markSkipSaveOnClose();
+    guiDocument.consumePendingLaneClose();
     return true;
 }
 
