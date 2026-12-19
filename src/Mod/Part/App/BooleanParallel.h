@@ -89,4 +89,22 @@ PartExport bool booleanRunParallel(bool requested = true);
  */
 PartExport void setBooleanParallelMode(bool requested = true);
 
+/**
+ * Target size for OCCT's process-wide OSD_ThreadPool::DefaultPool().
+ *
+ * Uses @p affinityProcessors when positive and smaller than
+ * @p logicalProcessors, and clamps non-positive processor counts to 1.
+ */
+PartExport int occtThreadPoolSize(int logicalProcessors, int affinityProcessors) noexcept;
+
+/**
+ * Route OCCT parallel algorithms through OCCT's own OSD_ThreadPool sized to
+ * the process's usable CPU affinity mask, and return the resulting pool size.
+ *
+ * Called automatically when Part loads so OCCT does not mix per-lane TBB
+ * workers with a lazily growing OSD_ThreadPool::DefaultPool() that ignores
+ * sched_getaffinity. Leaves an in-use pool untouched.
+ */
+PartExport int configureOcctThreadPool();
+
 }  // namespace Part
