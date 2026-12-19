@@ -54,6 +54,19 @@ class MyFeature:
             obj.removeProperty("propLink")
 
 
+class CountingSequence:
+    def __init__(self, objects):
+        self.objects = objects
+        self.reads = [0] * len(objects)
+
+    def __len__(self):
+        return len(self.objects)
+
+    def __getitem__(self, index):
+        self.reads[index] += 1
+        return self.objects[index]
+
+
 class DocumentBasicCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("CreateTest")
@@ -327,6 +340,76 @@ class DocumentBasicCases(unittest.TestCase):
         obj.PlmList = [plm]
         cpy = self.Doc.copyObject(obj)
         self.assertListEqual(obj.PlmList, cpy.PlmList)
+
+    def testCopyObjectSelectionSequenceReadsOnce(self):
+        first = self.Doc.addObject("App::FeatureTest", "First")
+        second = self.Doc.addObject("App::FeatureTest", "Second")
+        selection = CountingSequence([first, second])
+        copies = self.Doc.copyObject(selection)
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(selection.reads, [1, 1])
+        with self.assertRaises(TypeError):
+            self.Doc.copyObject([None])
+
+    def testImportLinksSelectionSequenceReadsOnce(self):
+        source = FreeCAD.newDocument("ImportLinksSource")
+        try:
+            source_obj = source.addObject("App::FeatureTest", "SourceObject")
+            with tempfile.TemporaryDirectory() as tmp:
+                source.saveAs(os.path.join(tmp, "source.FCStd"))
+                self.Doc.saveAs(os.path.join(tmp, "dest.FCStd"))
+                link = self.Doc.addObject("App::Link", "ExternalLink")
+                link.LinkedObject = source_obj
+                selection = CountingSequence([link])
+                imported = self.Doc.importLinks(selection)
+                self.assertEqual([obj.Label for obj in imported], ["SourceObject"])
+                self.assertEqual(imported[0].Document, self.Doc)
+                self.assertEqual(selection.reads, [1])
+                with self.assertRaises(TypeError):
+                    self.Doc.importLinks([None])
+        finally:
+            FreeCAD.closeDocument(source.Name)
+
+    def testRecomputeSelectionSequenceReadsOnce(self):
+        L1 = self.Doc.addObject("App::FeatureTest", "Label_1")
+        L2 = self.Doc.addObject("App::FeatureTest", "Label_2")
+        L3 = self.Doc.addObject("App::FeatureTest", "Label_3")
+        L1.Integer += 1
+        L2.Integer += 1
+        self.Doc.recompute()
+        initial = (L1.ExecCount, L2.ExecCount, L3.ExecCount)
+        selected = [L1, L2]
+
+        for make_selection in (CountingSequence, list, tuple):
+            with self.subTest(selection=make_selection.__name__, entry="sync"):
+                selection = make_selection(selected)
+                self.assertEqual(self.Doc.recompute(selection, True), 2)
+                initial = (initial[0] + 1, initial[1] + 1, initial[2])
+                self.assertEqual((L1.ExecCount, L2.ExecCount, L3.ExecCount), initial)
+                if isinstance(selection, CountingSequence):
+                    self.assertEqual(selection.reads, [1, 1])
+
+            with self.subTest(selection=make_selection.__name__, entry="async"):
+                selection = make_selection(selected)
+                status = self.Doc.recomputeAsync(selection, True).wait(10.0)
+                recompute = status.get("recompute", status)
+                self.assertEqual(str(recompute.get("state", "")).lower(), "completed", status)
+                initial = (initial[0] + 1, initial[1] + 1, initial[2])
+                self.assertEqual((L1.ExecCount, L2.ExecCount, L3.ExecCount), initial)
+                if isinstance(selection, CountingSequence):
+                    self.assertEqual(selection.reads, [1, 1])
+
+    def testRecomputeSelectionRejectsNonObject(self):
+        L1 = self.Doc.addObject("App::FeatureTest", "Label_1")
+        L2 = self.Doc.addObject("App::FeatureTest", "Label_2")
+        L3 = self.Doc.addObject("App::FeatureTest", "Label_3")
+        self.Doc.recompute()
+        initial = (L1.ExecCount, L2.ExecCount, L3.ExecCount)
+        for name, entry in (("sync", self.Doc.recompute), ("async", self.Doc.recomputeAsync)):
+            with self.subTest(entry=name):
+                with self.assertRaises(TypeError):
+                    entry([None], True)
+                self.assertEqual((L1.ExecCount, L2.ExecCount, L3.ExecCount), initial)
 
     def testRawAxis(self):
         obj = self.Doc.addObject("App::FeaturePython", "Label")
@@ -1246,7 +1329,7 @@ class DocumentRecomputeCases(unittest.TestCase):
         self.Doc.removeObject(L8.Name)
 
     def _submitAndWaitRecomputeAsync(
-        self, objects=None, force=False, check_cycle=False, timeout=10.0, selection_factory=None
+        self, objects=None, force=False, check_cycle=False, timeout=10.0
     ):
         import time
 
@@ -1254,8 +1337,7 @@ class DocumentRecomputeCases(unittest.TestCase):
         handle = None
         while True:
             try:
-                selection = selection_factory() if selection_factory is not None else objects
-                handle = self.Doc.recomputeAsync(selection, force, check_cycle)
+                handle = self.Doc.recomputeAsync(objects, force, check_cycle)
                 break
             except RuntimeError as exc:
                 if "lane is busy" not in str(exc).lower() or time.monotonic() >= deadline:
@@ -1284,71 +1366,6 @@ class DocumentRecomputeCases(unittest.TestCase):
         if isinstance(recompute, dict) and "state" in recompute:
             return str(recompute["state"]).lower()
         return str(status.get("state", "")).lower()
-
-    def testRecomputeSelectionSequenceReadsOnce(self):
-        class CountingSequence:
-            def __init__(self, objects):
-                self.objects = objects
-                self.reads = [0] * len(objects)
-
-            def __len__(self):
-                return len(self.objects)
-
-            def __getitem__(self, index):
-                self.reads[index] += 1
-                return self.objects[index]
-
-        self.L1.Integer += 1
-        self.L2.Integer += 1
-        self.Doc.recompute()
-        initial = (self.L1.ExecCount, self.L2.ExecCount, self.L3.ExecCount)
-        selected = [self.L1, self.L2]
-
-        for make_selection in (CountingSequence, list, tuple):
-            with self.subTest(selection=make_selection.__name__, entry="sync"):
-                selection = make_selection(selected)
-                self.assertEqual(self.Doc.recompute(selection, True), 2)
-                initial = (initial[0] + 1, initial[1] + 1, initial[2])
-                self.assertEqual(
-                    (self.L1.ExecCount, self.L2.ExecCount, self.L3.ExecCount), initial
-                )
-                if isinstance(selection, CountingSequence):
-                    self.assertEqual(selection.reads, [1, 1])
-
-            with self.subTest(selection=make_selection.__name__, entry="async"):
-                if make_selection is CountingSequence:
-                    attempts = []
-
-                    def make_attempt():
-                        selection = CountingSequence(selected)
-                        attempts.append(selection)
-                        return selection
-
-                    status = self._submitAndWaitRecomputeAsync(
-                        force=True, selection_factory=make_attempt
-                    )
-                else:
-                    status = self._submitAndWaitRecomputeAsync(make_selection(selected), True)
-                self.assertEqual(self._recomputeStatusState(status), "completed", status)
-                initial = (initial[0] + 1, initial[1] + 1, initial[2])
-                self.assertEqual(
-                    (self.L1.ExecCount, self.L2.ExecCount, self.L3.ExecCount), initial
-                )
-                if make_selection is CountingSequence:
-                    self.assertTrue(attempts)
-                    for selection in attempts:
-                        self.assertEqual(selection.reads, [1, 1])
-
-    def testRecomputeSelectionRejectsNonObject(self):
-        self.Doc.recompute()
-        initial = (self.L1.ExecCount, self.L2.ExecCount, self.L3.ExecCount)
-        for name, entry in (("sync", self.Doc.recompute), ("async", self.Doc.recomputeAsync)):
-            with self.subTest(entry=name):
-                with self.assertRaises(TypeError):
-                    entry([None], True)
-                self.assertEqual(
-                    (self.L1.ExecCount, self.L2.ExecCount, self.L3.ExecCount), initial
-                )
 
     def testRecomputeAsyncCompletionIncludesFinalization(self):
         import threading

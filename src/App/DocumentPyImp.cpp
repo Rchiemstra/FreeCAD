@@ -1443,12 +1443,13 @@ PyObject* DocumentPy::copyObject(PyObject* args, PyObject* kwd)
     if (PySequence_Check(obj)) {
         Py::Sequence seq(obj);
         for (Py_ssize_t i = 0; i < seq.size(); ++i) {
-            if (!PyObject_TypeCheck(seq[i].ptr(), &DocumentObjectPy::Type)) {
+            Py::Object item = seq[i];
+            if (!PyObject_TypeCheck(item.ptr(), &DocumentObjectPy::Type)) {
                 PyErr_SetString(PyExc_TypeError,
                                 "Expect element in sequence to be of type document object");
                 return nullptr;
             }
-            objs.push_back(static_cast<DocumentObjectPy*>(seq[i].ptr())->getDocumentObjectPtr());
+            objs.push_back(static_cast<DocumentObjectPy*>(item.ptr())->getDocumentObjectPtr());
         }
     }
     else if (!PyObject_TypeCheck(obj, &DocumentObjectPy::Type)) {
@@ -1490,12 +1491,13 @@ PyObject* DocumentPy::importLinks(PyObject* args)
     if (PySequence_Check(obj)) {
         Py::Sequence seq(obj);
         for (Py_ssize_t i = 0; i < seq.size(); ++i) {
-            if (!PyObject_TypeCheck(seq[i].ptr(), &DocumentObjectPy::Type)) {
+            Py::Object item = seq[i];
+            if (!PyObject_TypeCheck(item.ptr(), &DocumentObjectPy::Type)) {
                 PyErr_SetString(PyExc_TypeError,
                                 "Expect element in sequence to be of type document object");
                 return nullptr;
             }
-            objs.push_back(static_cast<DocumentObjectPy*>(seq[i].ptr())->getDocumentObjectPtr());
+            objs.push_back(static_cast<DocumentObjectPy*>(item.ptr())->getDocumentObjectPtr());
         }
     }
     else {
