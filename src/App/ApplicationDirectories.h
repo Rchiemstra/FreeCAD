@@ -55,6 +55,10 @@ namespace App {
         /// the configuration map prior to instantiating this class.
         static std::filesystem::path findHomePath(const char* sCall);
 
+        /// Resolve a marked configuration home to the shared build root, or retain the ordinary home.
+        static std::filesystem::path resolveBuildTreeHome(const std::filesystem::path& home,
+                                                        std::string& buildConfig);
+
         /// "Home" here is the parent directory of the actual executable file being run. It is
         /// exposed here primarily for historical compatibility reasons, and new code should almost
         /// certainly NOT use this path for anything. See alternatives in the

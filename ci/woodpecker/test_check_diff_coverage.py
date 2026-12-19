@@ -618,6 +618,17 @@ build lib/libwidget.so: LINK src/App/Widget.cpp.o
         with self.assertRaises(ValueError):
             gate.coverage_link_command(gate.NinjaEdge("a.o", "MISSING", [], {}), {}, {}, "out")
 
+    def test_multiconfig_fixture_is_outside_the_main_native_graph(self):
+        changed = {
+            "tests/multiconfig/fixture/main.c": {1},
+            "tests/src/App/ApplicationDirectories.cpp": {1},
+            "src/App/ApplicationDirectories.cpp": {1},
+        }
+        self.assertEqual(gate.measured_sources(changed), {
+            "tests/src/App/ApplicationDirectories.cpp": {1},
+            "src/App/ApplicationDirectories.cpp": {1},
+        })
+
     def test_instrumentation_targets_include_the_matching_test_tu(self):
         wanted = gate.instrumentation_targets({
             "src/App/Widget.cpp",
@@ -1526,6 +1537,79 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         built.write_text("import FreeCAD\nchanged = True\n", encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "build copy does not match"):
             gate.freecad_python_targets(self.root, self.build, {name})
+
+    def make_multiconfig_runtime_fixture(self):
+        command = self.build / "bin/FreeCADCmd"
+        shutil.copy2(self.program, command)
+        library = self.build / "lib/libFreeCADApp.so"
+        library.parent.mkdir()
+        library.write_text("native library", encoding="utf-8")
+        part = self.build / "Mod/Part"
+        part.mkdir()
+        (part / "Init.py").write_text("# shared module", encoding="utf-8")
+        (part / "Part.so").write_text("native extension", encoding="utf-8")
+        (part / "notes.somewhere").write_text("shared resource", encoding="utf-8")
+        pivy = self.build / "Mod/pivy"
+        pivy.mkdir()
+        (pivy / "__init__.py").write_text("# bundled package", encoding="utf-8")
+        (pivy / "_coin.so").write_text("native extension", encoding="utf-8")
+        (self.build / "data").mkdir()
+        return command
+
+    def test_marked_runtime_stages_native_outputs_and_shared_resources(self):
+        self.make_multiconfig_runtime_fixture()
+        stage = self.root / "staged"
+        command = gate.stage_multiconfig_runtime(self.build, stage)
+        self.assertEqual(command, stage / "Release/bin/FreeCADCmd")
+        self.assertTrue(command.is_file())
+        self.assertTrue((command.parent / ".freecad-build-tree").is_file())
+        self.assertTrue((stage / "Release/lib/libFreeCADApp.so").is_file())
+        self.assertTrue((stage / "Release/Mod/Part/Part.so").is_file())
+        self.assertFalse((stage / "Mod/Part/Part.so").exists())
+        self.assertTrue((stage / "Mod/Part/Init.py").is_file())
+        self.assertTrue((stage / "Mod/Part/notes.somewhere").is_file())
+        self.assertTrue((stage / "Release/Mod/pivy/__init__.py").is_file())
+        self.assertFalse((stage / "Mod/pivy").exists())
+        self.assertTrue((stage / "data").is_dir())
+        self.assertTrue((self.build / "Mod/Part/Part.so").is_file())
+        shutil.rmtree(self.build / "Mod/pivy")
+        second = self.root / "copied"
+        with mock.patch.object(gate.os, "link", side_effect=OSError("cross-device")):
+            gate.stage_multiconfig_runtime(self.build, second)
+        self.assertTrue((second / "Release/Mod/Part/Part.so").is_file())
+        self.assertFalse((second / "Release/Mod/pivy").exists())
+
+    def test_core_bootstrap_coverage_merges_normal_and_marked_startup_branches(self):
+        _needs_pytest(self)
+        if shutil.which("xvfb-run") is None:
+            self.skipTest("xvfb-run is not installed")
+        command = self.make_multiconfig_runtime_fixture()
+        name = "src/App/FreeCADInit.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\nif marked:\n    result = 1\nelse:\n    result = 0\n", encoding="utf-8")
+        built = self.build / name
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = self.build / "Mod/Test/Init.py"
+        init.parent.mkdir(parents=True)
+        init.write_text("FreeCAD.__unit_test__ += ['FreeCADInitTests']\n", encoding="utf-8")
+        self.program.write_text(
+            f"#!{sys.executable} -E\n"
+            "import sys, types\nfrom pathlib import Path\n"
+            "sys.modules['FreeCAD'] = types.ModuleType('FreeCAD')\n"
+            "marked = (Path(__file__).parent / '.freecad-build-tree').is_file()\n"
+            f"exec(compile(Path({name!r}).read_text(), {name!r}, 'exec'), {{'marked': marked}})\n"
+            "print('Ran 1 test in 0.1s\\n\\nOK', flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(self.program, command)
+        covered = gate.run_freecad_python_coverage(
+            self.root, self.build, {name}, self.root / "coverage/bootstrap.json")
+        self.assertGreater(covered[name][3].count, 0)
+        self.assertGreater(covered[name][5].count, 0)
+        self.assertEqual(covered[name][2].branches, [1, 1])
 
     def test_injected_workbench_entrypoint_uses_embedded_coverage(self):
         _needs_pytest(self)

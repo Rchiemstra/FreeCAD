@@ -384,6 +384,9 @@ steps:
       - cat .ci-images/identity.txt
       - ctest --test-dir build/debug --output-on-failure --no-tests=error -R '^FreeCADCmd_pivy_target_dependency$'
       - ctest --test-dir build/debug --output-on-failure --no-tests=error -R '^FreeCADCmd_bundled_pivy_startup$'
+      - sh tests/multiconfig/run_paths.sh "$(mktemp -d)"
+      - python3 tests/bundled_pivy_staging/test_staging.py
+      - python3 tests/bundled_pivy_staging/test_target_order.py
       - sh ci/woodpecker/freecad-integration-tests.sh
 
   - name: freecad-e2e

@@ -200,7 +200,12 @@ void ApplicationDirectories::configurePaths(std::map<std::string,std::string>& m
 
     // std paths
     _home = Base::FileInfo::stringToPath(mConfig.at("AppHomePath"));
-    mConfig["BinPath"] = mConfig.at("AppHomePath") + "bin" + PATHSEP;
+    if (const auto config = mConfig.find("BuildTreeConfiguration");
+        config != mConfig.end() && !config->second.empty()) {
+        mConfig["BinPath"] = Base::FileInfo::pathToString(_home / config->second / "bin") + PATHSEP;
+    } else {
+        mConfig["BinPath"] = mConfig.at("AppHomePath") + "bin" + PATHSEP;
+    }
     mConfig["DocPath"] = mConfig.at("AppHomePath") + "doc" + PATHSEP;
 
     // this is to support a portable version of FreeCAD
@@ -321,6 +326,11 @@ void ApplicationDirectories::configureResourceDirectory(const std::map<std::stri
 }
 
 void ApplicationDirectories::configureLibraryDirectory(const std::map<std::string,std::string>& mConfig) {
+    if (const auto config = mConfig.find("BuildTreeConfiguration");
+        config != mConfig.end() && !config->second.empty()) {
+        _library = _home / config->second / "lib";
+        return;
+    }
 #ifdef LIBRARYDIR
     // #6892: Conda may inject null characters
     fs::path path = sanitizePath(LIBRARYDIR);
@@ -654,6 +664,19 @@ ApplicationDirectories::MigrationResult ApplicationDirectories::migrateAllPaths(
                                 static_cast<int>(allResult.failedPaths.size()));
     }
     return allResult;
+}
+
+fs::path ApplicationDirectories::resolveBuildTreeHome(const fs::path& home,
+                                                     std::string& buildConfig)
+{
+    buildConfig.clear();
+    const fs::path configDir = home.filename().empty() ? home.parent_path() : home;
+    std::error_code ec;
+    if (!fs::is_regular_file(configDir / "bin" / ".freecad-build-tree", ec)) {
+        return home;
+    }
+    buildConfig = configDir.filename().string();
+    return configDir.parent_path() / "";
 }
 
 // TODO: Consider using this for all UNIX-like OSes

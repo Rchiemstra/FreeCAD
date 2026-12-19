@@ -40,10 +40,10 @@ _HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx")
 _PY_SUFFIXES = (".py", ".pyi")
 _SOURCE_SUFFIXES = _CPP_SUFFIXES + _HEADER_SUFFIXES + _PY_SUFFIXES
 _SKIP_PREFIXES = ("src/3rdParty/", "src/3rdparty/")
-# C/C++ under ci/ are gate fixtures such as the Valgrind controls. The gate
-# scripts compile them with g++ outside CMake, so this tool cannot
-# instrument them; their own positive and negative controls exercise them.
-_NATIVE_SKIP_PREFIXES = ("ci/",)
+# These C/C++ files belong to isolated build fixtures. The CI controls compile
+# ci/ fixtures directly; the multi-config fixture verifies generated target
+# locations in a separate CMake configure, outside the main native build graph.
+_NATIVE_SKIP_PREFIXES = ("ci/", "tests/multiconfig/fixture/")
 # Scored groups. Each must reach the threshold on its own, so well-tested CI
 # tooling cannot carry untested FreeCAD code over the line, or the reverse.
 GROUPS = ("freecad", "tooling")
@@ -1548,6 +1548,7 @@ def private_home(env: dict[str, str], home: Path) -> dict[str, str]:
 
 def run_suite(
     tree: Path, name: str, gui: bool, env: dict[str, str], home: Path, display: int | None = None,
+    program: Path | None = None,
 ) -> int:
     """Run one suite inside FreeCAD with a home directory of its own.
 
@@ -1562,7 +1563,8 @@ def run_suite(
         env["QT_QPA_PLATFORM"] = "xcb"
         server = ["-n", str(display)] if display is not None else []
         command = ["xvfb-run", "-a", *server, "-s", "-screen 0 1024x768x24", *command]
-    program = tree / "bin" / ("FreeCAD" if gui else "FreeCADCmd")
+    if program is None:
+        program = tree / "bin" / ("FreeCAD" if gui else "FreeCADCmd")
     proc = _run([*command, str(program), "-t", name], cwd=tree, env=env, merge_output=True)
     output = proc.stdout + "\n" + (proc.stderr or "")
     require_clean(output)
@@ -1643,6 +1645,45 @@ def freecad_coverage_startup_script() -> str:
     )
 
 
+def _link_runtime_file(source: str | Path, destination: str | Path) -> str:
+    """Keep the staged executable and libraries at their actual fixture paths."""
+    try:
+        os.link(Path(source).resolve(), destination)
+    except OSError:
+        shutil.copy2(source, destination)
+    return str(destination)
+
+
+def stage_multiconfig_runtime(build_dir: Path, stage: Path) -> Path:
+    """Stage a marked Linux runtime using the already built executable and modules."""
+    config = stage / "Release"
+    config_bin = config / "bin"
+    config_bin.mkdir(parents=True)
+    executable = config_bin / "FreeCADCmd"
+    _link_runtime_file(build_dir / "bin" / executable.name, executable)
+    (config_bin / ".freecad-build-tree").touch()
+    shutil.copytree(build_dir / "lib", config / "lib", copy_function=_link_runtime_file)
+    for name in ("data", "doc", "Ext", "Tools"):
+        source = build_dir / name
+        if source.is_dir():
+            (stage / name).symlink_to(source.resolve(), target_is_directory=True)
+
+    shared_mod = stage / "Mod"
+    shutil.copytree(build_dir / "Mod", shared_mod, copy_function=_link_runtime_file)
+    config_mod = config / "Mod"
+    config_mod.mkdir()
+    # Bundled Pivy is a package, while ordinary workbench scripts stay shared.
+    pivy = shared_mod / "pivy"
+    if pivy.is_dir():
+        pivy.rename(config_mod / pivy.name)
+    for path in sorted(shared_mod.rglob("*.so*")):
+        if path.is_file() and (path.name.endswith(".so") or ".so." in path.name):
+            destination = config_mod / path.relative_to(shared_mod)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            path.rename(destination)
+    return executable
+
+
 def run_freecad_python_coverage(
     repo_root: Path, build_dir: Path, changed: set[str], output: Path,
 ) -> dict[str, dict[int, LineCov]]:
@@ -1659,8 +1700,12 @@ def run_freecad_python_coverage(
         "include =\n" + "".join(f"    {path}\n" for path in sorted(copies)),
         encoding="utf-8",
     )
-    for suite in suites:
-        home = private / suite
+    runs = [(suite, suite != "FreeCADInitTests", None, suite) for suite in suites]
+    if "src/App/FreeCADInit.py" in copies.values():
+        executable = stage_multiconfig_runtime(build_dir, private / "multiconfig")
+        runs.append(("FreeCADInitTests", False, executable, "FreeCADInitTests-multiconfig"))
+    for suite, gui, executable, run_name in runs:
+        home = private / run_name
         env = private_home(dict(os.environ), home)
         env["COVERAGE_PROCESS_START"] = str(rc_path)
         # Interpreter.cpp uses PyConfig_InitIsolatedConfig: PYTHONPATH is
@@ -1671,8 +1716,8 @@ def run_freecad_python_coverage(
         # Ubuntu already has sitecustomize.py in the stdlib, ahead of the
         # user site. usercustomize runs afterward from this private directory.
         (site / "usercustomize.py").write_text(freecad_coverage_startup_script(), encoding="utf-8")
-        print(f"embedded Python coverage: {suite}", flush=True)
-        if run_suite(build_dir, suite, True, env, home) <= 0:
+        print(f"embedded Python coverage: {run_name}", flush=True)
+        if run_suite(build_dir, suite, gui, env, home, program=executable) <= 0:
             raise RuntimeError(f"{suite} executed zero tests for embedded Python coverage")
     # Combine the raw arcs before JSON conversion, so different GUI suites
     # covering opposite branch destinations contribute their union.

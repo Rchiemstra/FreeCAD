@@ -122,6 +122,35 @@ private:
 namespace fs = std::filesystem;
 
 
+TEST_F(ApplicationDirectoriesTest, markedMultiConfigBuildHome)
+{
+    const auto configDir = tempDir() / "RelWithDebInfo";
+    fs::create_directories(configDir / "bin");
+    std::string config = "stale";
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(configDir, config), configDir);
+    EXPECT_TRUE(config.empty());
+
+    std::ofstream(configDir / "bin" / ".freecad-build-tree") << "marker";
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(configDir, config).lexically_normal(),
+              (tempDir() / "").lexically_normal());
+    EXPECT_EQ(config, "RelWithDebInfo");
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(configDir / "", config).lexically_normal(),
+              (tempDir() / "").lexically_normal());
+    EXPECT_EQ(config, "RelWithDebInfo");
+    EXPECT_EQ(App::ApplicationDirectories::resolveBuildTreeHome(tempDir() / "", config), tempDir() / "");
+    EXPECT_TRUE(config.empty());
+}
+
+TEST_F(ApplicationDirectoriesTest, multiConfigBinaryAndLibraryPaths)
+{
+    auto configuration = generateConfig({{"BuildTreeConfiguration", "MinSizeRel"}});
+    App::ApplicationDirectories directories(configuration);
+    EXPECT_EQ(fs::path(configuration.at("BinPath")).lexically_normal(),
+              (tempDir() / "MinSizeRel" / "bin" / "").lexically_normal());
+    EXPECT_EQ(directories.getLibraryDir(), tempDir() / "MinSizeRel" / "lib");
+    EXPECT_EQ(directories.getHomePath(), tempDir());
+}
+
 TEST_F(ApplicationDirectoriesTest, usingCurrentVersionConfigTrueWhenDirMatchesVersion)
 {
     // Arrange
