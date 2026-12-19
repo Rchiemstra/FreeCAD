@@ -62,6 +62,9 @@ struct RecomputeBacklinkTarget
     bool attached {false};
     bool xlinkRetiring {false};
     std::size_t xlinkReaders {0};
+    // Mirrors the source object's GroupExtension classification; updated
+    // under recomputeBacklinkMutex when extensions are registered or replaced.
+    bool hasGroupExtension {false};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};
     // Sources aligned with the owning object's cached out-list rows.

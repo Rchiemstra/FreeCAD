@@ -1026,6 +1026,9 @@ public:
      */
      App::DocumentObject* getFirstParent() const;
 
+    /** Return a new Python reference to the first group parent. Requires the GIL. */
+    [[nodiscard]] PyObject* getFirstParentPyObject() const;
+
     /**
       * @brief Get the linked object with an optional transformation.
      *
@@ -1126,6 +1129,7 @@ public:
 
     friend class Document;
     friend class PropertyXLink;
+    friend class ExtensionContainer;
     friend class Transaction;
     friend class ObjectExecution;
     friend class Internal::DocumentStructuralCompatibilityTestAccess;

@@ -498,6 +498,9 @@ class DocumentBasicCases(unittest.TestCase):
         grp.addExtension("App::GroupExtensionPython")
         grp.Group = [obj]
         self.assertTrue(obj in grp.Group)
+        self.assertEqual(obj.getParent(), grp)
+        grp.Group = []
+        self.assertIsNone(obj.getParent())
 
     def testExtensionBugViewProvider(self):
         class Layer:

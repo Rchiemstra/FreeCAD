@@ -10076,6 +10076,19 @@ std::unique_ptr<Document::XLinkObjectRead> Document::admitXLinkObjectLocked(
     return std::make_unique<XLinkObjectRead>(*this, pin, std::move(target));
 }
 
+std::unique_ptr<Document::XLinkObjectRead>
+Document::readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
+                               const DocumentObject* expected)
+{
+    auto pin = DocumentCollaborationService::LifecyclePin::acquireForXLink(
+        attachment.lifetimeGate.lock(), std::optional{attachment.ownerDocument});
+    auto* document = pin->document();
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    document->requireReadableXLinkObjectsLocked();
+    auto target = Internal::resolveRecomputeAttachmentLocked(attachment, *document, expected);
+    return target ? document->admitXLinkObjectLocked(pin, std::move(target)) : nullptr;
+}
+
 std::vector<DocumentObject*>
 Document::copyObject(const std::vector<DocumentObject*>& objs, bool recursive, bool returnAll)
 {

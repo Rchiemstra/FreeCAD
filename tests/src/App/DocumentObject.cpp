@@ -4,17 +4,22 @@
 #include <gmock/gmock.h>
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
 #include <QScopeGuard>
 
 #include <src/App/InitApplication.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentObjectGroup.h>
 #include <App/FeatureTest.h>
 #include <App/Link.h>
 #include <App/PropertyLinks.h>
 #include <App/GeoFeatureGroupExtension.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Interpreter.h>
 
 using namespace App;
@@ -47,6 +52,88 @@ protected:
 };
 
 
+namespace
+{
+class GroupWithObservedWrapper final : public DocumentObjectGroup
+{
+public:
+    PyObject* getPyObject() override
+    {
+        sawDocumentAdmission = getDocument()->collaborationService().closeAdmissionActive();
+        const auto attachment = Internal::recomputeObjectAttachment(this);
+        if (attachment) {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            if (const auto token = attachment->target.lock()) {
+                sawObjectAdmission = token->xlinkReaders != 0;
+            }
+        }
+        return DocumentObjectGroup::getPyObject();
+    }
+
+    bool sawDocumentAdmission {false};
+    bool sawObjectAdmission {false};
+};
+
+void expectPythonParent(DocumentObject& child, DocumentObject* parent)
+{
+    EXPECT_EQ(child.getFirstParent(), parent);
+    Base::PyGILStateLocker lock;
+    const Py::Object childWrapper(child.getPyObject(), true);
+    const auto parentWrapper = parent ? Py::Object(parent->getPyObject(), true) : Py::None();
+    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
+    ASSERT_NE(result, nullptr);
+    const Py::Object returned(result, true);
+    EXPECT_EQ(returned.ptr(), parentWrapper.ptr());
+}
+}  // namespace
+
+TEST_F(DocumentObjectTest, firstParentWrapperKeepsTheParentAdmitted)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto ownedGroup = std::make_unique<GroupWithObservedWrapper>();
+    auto* group = ownedGroup.get();
+    ASSERT_NE(child, nullptr);
+    ASSERT_TRUE(_doc->addObject(group, "ObservedGroup"));
+    ownedGroup.release();
+    ASSERT_FALSE(group->addObject(child).empty());
+
+    Base::PyGILStateLocker lock;
+    const Py::Object childWrapper(child->getPyObject(), true);
+    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
+    ASSERT_NE(result, nullptr);
+    const Py::Object parent(result, true);
+    EXPECT_NE(parent.ptr(), Py_None);
+    EXPECT_TRUE(group->sawDocumentAdmission);
+    EXPECT_TRUE(group->sawObjectAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentObjectTest, firstParentTracksContainingGroupRemovalUndoRedo)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    ASSERT_NE(child, nullptr);
+    ASSERT_NE(group, nullptr);
+    ASSERT_FALSE(group->addObject(child).empty());
+    expectPythonParent(*child, group);
+
+    _doc->clearUndos();
+    ASSERT_NE(_doc->openTransaction("Remove containing group"), 0);
+    _doc->removeObject("Group");
+    _doc->commitTransaction();
+    EXPECT_EQ(_doc->getObject("Group"), nullptr);
+    expectPythonParent(*child, nullptr);
+
+    ASSERT_TRUE(_doc->undo());
+    auto* restored = _doc->getObject("Group");
+    ASSERT_NE(restored, nullptr);
+    expectPythonParent(*child, restored);
+
+    ASSERT_TRUE(_doc->redo());
+    EXPECT_EQ(_doc->getObject("Group"), nullptr);
+    expectPythonParent(*child, nullptr);
+}
+
 TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
 {
     auto* target = _doc->addObject<App::FeatureTest>("RootClassificationTarget");
@@ -64,6 +151,7 @@ TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
 
     link->setLink(-1, target);
     ASSERT_FALSE(target->getInList().empty());
+    expectPythonParent(*target, nullptr);
     EXPECT_FALSE(containsTarget(_doc->getRootObjects()));
     EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
     EXPECT_TRUE(target->hasOnlyLinkInList());

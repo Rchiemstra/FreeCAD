@@ -2321,6 +2321,10 @@ private:
         const Internal::RecomputeObjectAttachment& attachment, const DocumentObject* expected);
     [[nodiscard]] std::unique_ptr<XLinkObjectRead> admitXLinkObjectLocked(
         const std::shared_ptr<void>& pin, std::shared_ptr<Internal::RecomputeBacklinkTarget> target);
+
+    [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
+    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
+                         const DocumentObject* expected);
     void clearObjectDependenciesForDocumentTeardown();
 
     // # Data Member of the document
