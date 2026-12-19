@@ -942,6 +942,17 @@ void DocumentExecutionLane::threadMain()
     drainDispatchQueue(true);
 }
 
+void DocumentExecutionLane::enqueueIdleDispatch(
+    std::function<void(const std::function<void()>&)> task)
+{
+    std::lock_guard lock(_mutex);
+    if (ownerDispatchRejectedLocked()) {
+        throw DocumentWouldBlock("document execution lane is closing or shutting down");
+    }
+    _idleDispatchQueue.push_back(std::move(task));
+    _workAvailable.notify_one();
+}
+
 void DocumentExecutionLane::drainDispatchQueue(const bool allowIdleWork)
 {
     while (true) {

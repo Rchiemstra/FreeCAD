@@ -2832,6 +2832,7 @@ TEST_F(DocumentExecutionLaneTest, DrainDispatchQueueSkipsSubsequentTasksAfterRee
     EXPECT_TRUE(task2Dropped);
     ASSERT_EQ(idleFuture.wait_for(0ms), std::future_status::ready);
     EXPECT_THROW(idleFuture.get(), std::future_error);
+    EXPECT_THROW(static_cast<void>(lanePin->postToOwnerWhenIdle([] {})), App::DocumentWouldBlock);
     EXPECT_EQ(App::GetApplication().getDocument(closeDocName.c_str()), nullptr);
 }
 

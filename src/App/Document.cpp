@@ -2416,27 +2416,37 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // Selection, view-provider teardown, or later deletion observers. Keep
     // ordinary signal delivery unchanged and marshal the entire resilient
     // delivery synchronously before releasing retirement ownership.
+    struct ScopedDeletedName
+    {
+        DocumentObject& object;
+        const std::string* previousName {nullptr};
+        const std::string* previousBacklinkName {nullptr};
+
+        ScopedDeletedName(DocumentObject& obj, const std::string& name)
+            : object(obj)
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            previousName = object.pcNameInDocument;
+            previousBacklinkName = object._recomputeBacklinkTarget->nameInDocument;
+            if (!previousName && !name.empty()) {
+                object.pcNameInDocument = &name;
+                object._recomputeBacklinkTarget->nameInDocument = &name;
+            }
+        }
+
+        ~ScopedDeletedName()
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            object.pcNameInDocument = previousName;
+            object._recomputeBacklinkTarget->nameInDocument = previousBacklinkName;
+        }
+    };
     const auto emitDeletion = [&](const CollaborationDeferredNotification& notification,
                                   auto& signal, auto&&... args) {
         auto& object = *notification.object;
-        const auto* previousName = [&] {
-            std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            const auto* previous = object.pcNameInDocument;
-            if (!previous && !notification.text.empty()) {
-                object.pcNameInDocument = &notification.text;
-                object._recomputeBacklinkTarget->nameInDocument = &notification.text;
-            }
-            return previous;
-        }();
         // Keep the retired object's name available through the synchronous
         // signal, including when a receiver runs on the main thread.
-        BOOST_SCOPE_EXIT_ALL(&) {
-            std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            object.pcNameInDocument = previousName;
-            if (!previousName) {
-                object._recomputeBacklinkTarget->nameInDocument = nullptr;
-            }
-        };
+        ScopedDeletedName deletedName(object, notification.text);
         auto deliver = [&] {
             signal.underlying().emit_resilient(
                 [&](std::exception_ptr failure) {
@@ -4335,13 +4345,7 @@ void Document::clearDocument() // NOLINT
     d->clearRecomputeLog();
     d->objectLabelManager.clear();
     d->objectArray.clear();
-    {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        for (const auto& [name, object] : d->objectMap) {
-            if (object) { object->_recomputeBacklinkTarget->nameInDocument = nullptr; }
-        }
-        d->objectMap.clear();
-    }
+    d->objectMap.clear();
     d->objectNameManager.clear();
     d->objectIdMap.clear();
     d->lastObjectId = 0;
@@ -7278,13 +7282,7 @@ void Document::restore(const char* filename,
     d->objectLabelManager.clear();
     d->objectArray.clear();
     d->objectNameManager.clear();
-    {
-        std::lock_guard lock(Internal::recomputeBacklinkMutex());
-        for (const auto& [name, object] : d->objectMap) {
-            if (object) { object->_recomputeBacklinkTarget->nameInDocument = nullptr; }
-        }
-        d->objectMap.clear();
-    }
+    d->objectMap.clear();
     d->objectIdMap.clear();
     d->lastObjectId = 0;
 
@@ -10614,11 +10612,7 @@ void Document::visitRootObjects(
         roots.reserve(candidates.size());
         admitted.reserve(candidates.size());
         for (auto* object : candidates) {
-            const auto attachment = Internal::recomputeObjectAttachment(object);
-            if (!attachment) {
-                continue;
-            }
-            if (auto objectRead = readObjectAttachment(*attachment, object)) {
+            if (auto objectRead = readAttachedObject(object)) {
                 roots.push_back(object);
                 admitted.push_back(std::move(objectRead));
             }

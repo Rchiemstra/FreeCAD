@@ -435,13 +435,13 @@ QString createDefaultExportBasename()
     // %P - the label of the selected objects and their first parent
     QStringList parentLabels;
     for (const auto& object : selection) {
-        object->visitParents(0, [&](const auto& parents) {
-            QString firstParent;
-            if (!parents.empty()) {
-                firstParent = QString::fromStdString(parents.front().first->Label.getStrValue());
-            }
-            parentLabels.append(firstParent + QString::fromStdString(object->Label.getStrValue()));
-        });
+        auto admittedParents = object->readParents();
+        const auto& parents = admittedParents.paths;
+        QString firstParent;
+        if (!parents.empty()) {
+            firstParent = QString::fromStdString(parents.front().first->Label.getStrValue());
+        }
+        parentLabels.append(firstParent + QString::fromStdString(object->Label.getStrValue()));
     }
 
     // %U - the date and time, in UTC, ISO 8601

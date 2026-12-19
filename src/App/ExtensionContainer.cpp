@@ -63,35 +63,31 @@ void ExtensionContainer::registerExtension(Base::Type extension, Extension* ext)
             "ExtensionContainer::registerExtension: Extension has not this as base object");
     }
 
-    auto* object = dynamic_cast<DocumentObject*>(this);
-    const auto refreshGroupClassification = [&] {
-        if (object) {
-            const bool hasGroup = hasExtension(GroupExtension::getExtensionClassTypeId(), true);
-            std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            object->_recomputeBacklinkTarget->hasGroupExtension = hasGroup;
-        }
-    };
-
-    try {
-        // no duplicate extensions (including base classes)
-        if (hasExtension(extension)) {
-            for (const auto& entry : _extensions) {
-                if (entry.first == extension || entry.first.isDerivedFrom(extension)) {
-                    _extensions.erase(entry.first);
-                    break;
-                }
+    struct GroupClassificationGuard
+    {
+        ExtensionContainer* container;
+        ~GroupClassificationGuard()
+        {
+            if (auto* object = dynamic_cast<DocumentObject*>(container)) {
+                const bool hasGroup =
+                    container->hasExtension(GroupExtension::getExtensionClassTypeId(), true);
+                std::lock_guard lock(Internal::recomputeBacklinkMutex());
+                object->_recomputeBacklinkTarget->hasGroupExtension = hasGroup;
             }
         }
+    } refreshGroupClassification {this};
 
-        _extensions[extension] = ext;
+    // no duplicate extensions (including base classes)
+    if (hasExtension(extension)) {
+        for (const auto& entry : _extensions) {
+            if (entry.first == extension || entry.first.isDerivedFrom(extension)) {
+                _extensions.erase(entry.first);
+                break;
+            }
+        }
     }
-    catch (...) {
-        // A replacement may have erased its old entry before insertion failed.
-        // Keep the token consistent with the map's actual surviving state.
-        refreshGroupClassification();
-        throw;
-    }
-    refreshGroupClassification();
+
+    _extensions[extension] = ext;
 }
 
 bool ExtensionContainer::hasExtension(Base::Type type, bool derived) const

@@ -904,6 +904,18 @@ public:
     std::set<DocumentObject*> getLinksTo(
             const DocumentObject *, int options, int maxCount=0) const;
 
+    struct AppExport AdmittedLinks
+    {
+        std::set<DocumentObject*> links;
+        std::shared_ptr<const void> admission;
+    };
+
+    /// Return links with the results and queried object retained until destroyed.
+    /// Search locks are released before returning. Object removal and document close
+    /// can be refused while the retained objects are in use.
+    [[nodiscard]] AdmittedLinks readLinksTo(
+        const DocumentObject* object, int options, int maxCount = 0) const;
+
     /// Visit links with the results and the queried object retained through the callback.
     /// Search locks are released before the callback. Object removal and document close
     /// can be refused while the retained objects are in use.
