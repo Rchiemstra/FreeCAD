@@ -1038,22 +1038,27 @@ DocumentObject::getInListExProp(bool recursive) const
 }
 
 
-void _getOutListRecursive(std::set<DocumentObject*>& objSet,
-                          const DocumentObject* obj,
-                          const DocumentObject* checkObj,
-                          int depth)
+static void collectOutListRecursive(
+    std::set<DocumentObject*>& objects, const DocumentObject* object,
+    const DocumentObject* root, int depth,
+    const std::function<bool(const DocumentObject*)>& admit = {})
 {
-    for (const auto objIt : obj->getOutList()) {
+    const auto current = admit ? object->getOutList(DocumentObject::OutListNoCache)
+                               : std::vector<DocumentObject*> {};
+    const auto& links = admit ? current : object->getOutList();
+    for (auto* linked : links) {
+        if (admit && !admit(linked)) {
+            continue;
+        }
         // if the check object is in the recursive inList we have a cycle!
-        if (objIt == checkObj || depth <= 0) {
+        if (linked == root || depth <= 0) {
             throw Base::BadGraphError(
                 "DocumentObject::getOutListRecursive(): cyclic dependency detected!");
         }
 
         // if the element was already in the set then there is no need to process it again
-        auto pair = objSet.insert(objIt);
-        if (pair.second) {
-            _getOutListRecursive(objSet, objIt, checkObj, depth - 1);
+        if (objects.insert(linked).second) {
+            collectOutListRecursive(objects, linked, root, depth - 1, admit);
         }
     }
 }
@@ -1065,11 +1070,50 @@ std::vector<App::DocumentObject*> DocumentObject::getOutListRecursive() const
     std::set<App::DocumentObject*> result;
 
     // using a recursive helper to collect all OutLists
-    _getOutListRecursive(result, this, this, maxDepth);
+    collectOutListRecursive(result, this, this, maxDepth);
 
     std::vector<App::DocumentObject*> array;
     array.insert(array.begin(), result.begin(), result.end());
     return array;
+}
+
+void DocumentObject::visitDependencyDocuments(
+    const DocumentObject* root, const std::function<void(const std::vector<Document*>&)>& visitor)
+{
+    std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> admitted;
+    std::unordered_map<Document*, std::unique_ptr<Document::ModelReadScope>> modelReads;
+    const auto admit = [&](const DocumentObject* object) {
+        if (admitted.contains(object)) {
+            return true;
+        }
+        auto read = Document::readAttachedObject(object);
+        if (!read) {
+            return false;
+        }
+        auto* document = read->object()->getDocument();
+        if (!modelReads.contains(document)) {
+            modelReads.emplace(document, std::make_unique<Document::ModelReadScope>(
+                *document, "A dependency document is busy. Retry when its edit finishes."));
+        }
+        admitted.emplace(object, std::move(read));
+        return true;
+    };
+    if (!admit(root)) {
+        return;
+    }
+
+    std::set<DocumentObject*> dependencies;
+    collectOutListRecursive(dependencies, root, root, GetApplication().checkLinkDepth(0), admit);
+    auto* rootDocument = root->getDocument();
+    std::vector<Document*> documents {rootDocument};
+    std::set<const Document*> seen {rootDocument};
+    for (const auto* dependency : dependencies) {
+        auto* document = dependency->getDocument();
+        if (seen.insert(document).second) {
+            documents.push_back(document);
+        }
+    }
+    visitor(documents);
 }
 
 // helper for isInInListRecursive()
