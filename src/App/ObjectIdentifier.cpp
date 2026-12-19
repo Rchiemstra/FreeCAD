@@ -82,9 +82,6 @@ struct ObjectIdentifier::ReadScope::State
 
     bool keepObject(const DocumentObject* object, const Internal::RecomputeObjectAttachment& attachment)
     {
-        if (objects.contains(object)) {
-            return true;
-        }
         if (!readDocument(attachment.lifetimeGate.lock())) {
             return false;
         }
