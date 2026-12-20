@@ -1302,9 +1302,13 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerFinishedWriteFreesItsSlotBeforeComple
     auto* second = App::GetApplication().newDocument(name.c_str(), "second", flags);
     second->addObject("App::FeatureTest", "Target");
     Gui::Test::recomputeWithoutBlockingGui(*second);
+    const auto secondArchive = QDir(QString::fromUtf8(second->TransientDir.getValue()))
+                                   .filePath(QStringLiteral("fc_recovery_file.fcstd"));
     const auto firstLane = document->executionLane()->shared_from_this();
     const auto secondLane = second->executionLane()->shared_from_this();
     bool firstDone = false, secondDone = false;
+    bool firstWritten = false, secondWritten = false;
+    std::exception_ptr firstFailure, secondFailure;
     const auto cleanup = qScopeGuard([&] {
         owner.cancelDocument(*document);
         owner.cancelDocument(*second);
@@ -1312,20 +1316,43 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerFinishedWriteFreesItsSlotBeforeComple
         EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
     });
     // Service only marshalled work: without Qt timers nothing polls the owner.
-    const auto written = [](const std::shared_ptr<App::DocumentExecutionLane>& lane) {
+    // The FIFO lane barrier retires after the scheduled write task has published
+    // its future; lane idle alone can be observed before the job future is ready.
+    const auto waitForLaneBarrier = [](const std::shared_ptr<App::DocumentExecutionLane>& lane) {
+        auto barrier = lane->postToOwner([] {});
         const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
-        while (!lane->isIdle() && std::chrono::steady_clock::now() < deadline) {
+        while (barrier.wait_for(0ms) != std::future_status::ready
+               && std::chrono::steady_clock::now() < deadline) {
             App::MainThreadSignalConfig::serviceMarshalledTasks(2ms);
         }
-        return lane->isIdle();
+        if (barrier.wait_for(0ms) != std::future_status::ready) {
+            return false;
+        }
+        barrier.get();
+        return true;
     };
-    ASSERT_TRUE(owner.schedule(*document, {}, [&](bool, std::exception_ptr) { firstDone = true; }));
-    ASSERT_TRUE(written(firstLane));
-    ASSERT_TRUE(owner.schedule(*second, {}, [&](bool, std::exception_ptr) { secondDone = true; }));
-    EXPECT_TRUE(written(secondLane)) << "the finished first write still holds the only slot";
+    ASSERT_TRUE(owner.schedule(*document, {}, [&](bool result, std::exception_ptr failure) {
+        firstWritten = result;
+        firstFailure = failure;
+        firstDone = true;
+    }));
+    ASSERT_TRUE(waitForLaneBarrier(firstLane));
+    ASSERT_FALSE(QFileInfo::exists(secondArchive));
+    ASSERT_TRUE(owner.schedule(*second, {}, [&](bool result, std::exception_ptr failure) {
+        secondWritten = result;
+        secondFailure = failure;
+        secondDone = true;
+    }));
+    ASSERT_TRUE(waitForLaneBarrier(secondLane));
+    EXPECT_EQ(validateProjectArchive(secondArchive), ProjectValidationResult::Ok)
+        << "the finished first write still holds the only slot";
     EXPECT_FALSE(firstDone);
     EXPECT_FALSE(secondDone);
     EXPECT_TRUE(processEventsUntil([&] { return firstDone && secondDone; }));
+    EXPECT_TRUE(firstWritten);
+    EXPECT_EQ(firstFailure, nullptr);
+    EXPECT_TRUE(secondWritten);
+    EXPECT_EQ(secondFailure, nullptr);
 }
 
 TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPreservesArchiveAndMetadata)
