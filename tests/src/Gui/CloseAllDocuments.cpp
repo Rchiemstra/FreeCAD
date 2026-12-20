@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <stop_token>
 #include <thread>
@@ -15,6 +16,9 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <zipios++/zipfile.h>
+#include <zipios++/zipoutputstream.h>
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -275,6 +279,93 @@ protected:
         const auto path = directory.filePath(QString::fromUtf8(doc->getName()) + ".FCStd");
         ASSERT_TRUE(doc->saveAsWithOutcome(path.toUtf8().constData(), false).succeeded());
         ASSERT_FALSE(Gui::Application::Instance->getDocument(doc)->isModified());
+    }
+
+    App::Document* openOlderVersionDocument(const char* prefix)
+    {
+        auto* document = createSynchronousDocument(prefix);
+        if (!document) {
+            return nullptr;
+        }
+        const std::string name = document->getName();
+        const auto source = directory.filePath(QString::fromStdString(name) + ".FCStd");
+        const auto patched = directory.filePath(QString::fromStdString(name) + "-older.FCStd");
+        if (!document->saveAsWithOutcome(source.toUtf8().constData(), false).succeeded()) {
+            ADD_FAILURE() << "Could not save baseline document";
+            return nullptr;
+        }
+
+        bool replaced = false;
+        {
+            zipios::ZipFile input(source.toStdString());
+            zipios::ZipOutputStream output(patched.toStdString());
+            for (const auto& entry : input.entries()) {
+                const std::string entryName = entry->getName();
+                std::unique_ptr<std::istream> stream(input.getInputStream(entry));
+                std::ostringstream buffer;
+                buffer << stream->rdbuf();
+                std::string data = buffer.str();
+                if (entryName == "Document.xml") {
+                    const std::string marker = "ProgramVersion=\"";
+                    const auto versionBegin = data.find(marker);
+                    const auto versionEnd = versionBegin == std::string::npos
+                        ? std::string::npos
+                        : data.find('"', versionBegin + marker.size());
+                    if (versionBegin != std::string::npos && versionEnd != std::string::npos) {
+                        data.replace(
+                            versionBegin + marker.size(),
+                            versionEnd - versionBegin - marker.size(),
+                            "0.21R1");
+                        replaced = true;
+                    }
+                }
+                output.putNextEntry(entryName);
+                output.write(data.data(), static_cast<std::streamsize>(data.size()));
+                output.closeEntry();
+            }
+            output.close();
+        }
+        if (!replaced) {
+            ADD_FAILURE() << "Baseline document had no ProgramVersion";
+            return nullptr;
+        }
+        if (!App::GetApplication().closeDocument(name.c_str())) {
+            return nullptr;
+        }
+
+        App::DocumentInitFlags flags;
+        flags.createView = false;
+        auto* reopened = App::GetApplication().openDocument(patched.toUtf8().constData(), flags);
+        if (!reopened) {
+            return nullptr;
+        }
+        names.push_back(reopened->getName());
+        reopened->shutdownExecutionLane();
+        auto* gui = Gui::Application::Instance->getDocument(reopened);
+        if (!gui) {
+            return nullptr;
+        }
+        auto* view = new Gui::MDIView(gui, nullptr);
+        window->addWindow(view);
+        window->setActiveWindow(view);
+        return reopened;
+    }
+
+    void clickSaveAsWarning(QMessageBox* box)
+    {
+        QAbstractButton* target = nullptr;
+        for (auto* candidate : box->buttons()) {
+            if (candidate->text().contains(QStringLiteral("Save As"))) {
+                target = candidate;
+                break;
+            }
+        }
+        if (!target) {
+            ADD_FAILURE() << "Older-version warning has no Save As button";
+            box->reject();
+            return;
+        }
+        target->click();
     }
 
     void clickPromptButton(QMessageBox* box, QMessageBox::StandardButton button)
@@ -1470,6 +1561,106 @@ TEST_F(CloseAllDocumentsTest, unsavedDocumentSavesThroughSaveAs)
     EXPECT_EQ(prompt.prompts, 1);
     EXPECT_EQ(saveAsDecisions, 1);
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, olderVersionSaveAsReportsSuccessWithoutSecondSave)
+{
+    auto* document = openOlderVersionDocument("OlderVersionSaveAs");
+    ASSERT_NE(document, nullptr);
+    ASSERT_STREQ(document->getProgramVersion(), "0.21R1");
+    auto* gui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(gui, nullptr);
+    documentPreferences->SetBool("DisableVersionCheckOnSave", false);
+
+    const QString path = directory.filePath("older-version-new-path.FCStd");
+    std::vector<std::string> savedPaths;
+    fastsignals::scoped_connection saveStarts = document->signalStartSave.connect(
+        [&](const App::Document&, const std::string& savedPath) {
+            savedPaths.push_back(savedPath);
+        });
+
+    int warnings = 0;
+    int saveAsDecisions = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save prompt"; },
+        [&](QDialog* dialog) {
+            if (auto* box = qobject_cast<QMessageBox*>(dialog)) {
+                ++warnings;
+                clickSaveAsWarning(box);
+                return;
+            }
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected older-version warning or Save As";
+                dialog->reject();
+                return;
+            }
+            ++saveAsDecisions;
+            file->selectFile(path);
+            dialog->accept();
+        }
+    );
+
+    EXPECT_TRUE(gui->save());
+    EXPECT_EQ(warnings, 1);
+    EXPECT_EQ(saveAsDecisions, 1);
+    ASSERT_EQ(savedPaths.size(), 1u);
+    EXPECT_EQ(savedPaths.front(), path.toStdString());
+    EXPECT_EQ(QString::fromStdString(document->FileName.getStrValue()), path);
+    EXPECT_TRUE(QFileInfo::exists(path));
+    EXPECT_FALSE(gui->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, olderVersionCancellationReportsFailure)
+{
+    auto* document = openOlderVersionDocument("OlderVersionCancel");
+    ASSERT_NE(document, nullptr);
+    auto* gui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(gui, nullptr);
+    const std::string fileName = document->FileName.getStrValue();
+    documentPreferences->SetBool("DisableVersionCheckOnSave", false);
+
+    std::vector<std::string> savedPaths;
+    fastsignals::scoped_connection saveStarts = document->signalStartSave.connect(
+        [&](const App::Document&, const std::string& savedPath) {
+            savedPaths.push_back(savedPath);
+        });
+
+    bool cancelWarning = false;
+    int warnings = 0;
+    int saveAsDecisions = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save prompt"; },
+        [&](QDialog* dialog) {
+            if (auto* box = qobject_cast<QMessageBox*>(dialog)) {
+                ++warnings;
+                if (cancelWarning) {
+                    clickPromptButton(box, QMessageBox::Cancel);
+                }
+                else {
+                    clickSaveAsWarning(box);
+                }
+                return;
+            }
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected older-version warning or Save As";
+                dialog->reject();
+                return;
+            }
+            ++saveAsDecisions;
+            dialog->reject();
+        }
+    );
+
+    EXPECT_FALSE(gui->save());
+    cancelWarning = true;
+    EXPECT_FALSE(gui->save());
+
+    EXPECT_EQ(warnings, 2);
+    EXPECT_EQ(saveAsDecisions, 1);
+    EXPECT_TRUE(savedPaths.empty());
+    EXPECT_EQ(document->FileName.getStrValue(), fileName);
 }
 
 TEST_F(CloseAllDocumentsTest, asynchronousSaveAsResumesOrdinaryCloseAll)

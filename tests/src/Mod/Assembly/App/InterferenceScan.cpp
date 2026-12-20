@@ -20,6 +20,8 @@
 #include <sstream>
 #include <algorithm>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -31,6 +33,7 @@
 #include <App/Part.h>
 #include <App/PropertyLinks.h>
 #include <App/Range.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Writer.h>
 #include <Base/Interpreter.h>
 #include <Base/Placement.h>
@@ -48,6 +51,40 @@
 
 namespace
 {
+
+class LinkWithObservedSelection final : public App::Link
+{
+public:
+    App::DocumentObject* getLinkedObject(bool recurse = true,
+                                        Base::Matrix4D* mat = nullptr,
+                                        bool transform = false,
+                                        int depth = 0) const override
+    {
+        if (observe && !rootAdmitted.has_value()) {
+            rootAdmitted = hasReadAdmission(root);
+            selectedAdmitted = hasReadAdmission(selected);
+        }
+        return App::Link::getLinkedObject(recurse, mat, transform, depth);
+    }
+
+    const App::DocumentObject* root = nullptr;
+    const App::DocumentObject* selected = nullptr;
+    bool observe = false;
+    mutable std::optional<bool> rootAdmitted;
+    mutable std::optional<bool> selectedAdmitted;
+
+private:
+    static bool hasReadAdmission(const App::DocumentObject* object)
+    {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!attachment) {
+            return false;
+        }
+        std::lock_guard lock(App::Internal::recomputeBacklinkMutex());
+        const auto token = attachment->target.lock();
+        return token && token->xlinkReaders != 0;
+    }
+};
 
 Assembly::InterferenceLeaf makeLeaf(
     const char* path,
@@ -1223,6 +1260,56 @@ TEST_F(InterferenceScanTest, resolveSelectedComponentUsesFirstOccurrenceUnderRoo
     EXPECT_EQ(spoolOcc.occurrencePrefix, "AssemblySpool.");
 }
 
+TEST_F(InterferenceScanTest, selectedPairResolvesForeignSourceAndLocalComponent)
+{
+    using namespace Assembly;
+    ScopedExternalDocument external("asmSelectionSource", "Selection Source");
+    ASSERT_NE(external.doc(), nullptr);
+    auto* source = makeBox(external.doc(), "ForeignSource", Base::Vector3d(), 10, 10, 10);
+    auto* local = makeBox(_doc, "LocalComponent", Base::Vector3d(), 10, 10, 10);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(local, nullptr);
+    ScopedSavedOwnerPath ownerPath;
+    ownerPath.assign(_doc, std::string("/tmp/") + _docName + "_selection.FCStd");
+    ScopedSavedOwnerPath sourcePath;
+    sourcePath.assign(external.doc(), std::string("/tmp/") + external.name() + "_selection.FCStd");
+    ASSERT_TRUE(_doc->save());
+    ASSERT_TRUE(external.doc()->save());
+
+    auto ownedInstance = std::make_unique<LinkWithObservedSelection>();
+    auto* instance = ownedInstance.get();
+    ASSERT_TRUE(_doc->addObject(instance, "ForeignInstance"));
+    ownedInstance.release();
+    instance->setLink(-1, source);
+    _assembly->addObject(instance);
+    _assembly->addObject(local);
+    _doc->recompute();
+
+    instance->root = _assembly;
+    instance->selected = source;
+    instance->observe = true;
+    InterferenceComponentOccurrence occurrence;
+    const bool resolved = resolveInterferenceComponentOccurrence(_assembly, source, "Face1", occurrence);
+    instance->observe = false;
+    ASSERT_TRUE(resolved);
+    EXPECT_EQ(instance->rootAdmitted, true);
+    EXPECT_EQ(instance->selectedAdmitted, true);
+    EXPECT_EQ(occurrence.component, instance);
+    EXPECT_EQ(occurrence.occurrencePrefix, "ForeignInstance.");
+
+    instance->rootAdmitted.reset();
+    instance->selectedAdmitted.reset();
+    instance->observe = true;
+    const auto scope = resolveInterferenceSelectionScope(_assembly, {{source, "Face1"}, {local, "Face2"}});
+    instance->observe = false;
+    EXPECT_EQ(instance->rootAdmitted, true);
+    EXPECT_EQ(instance->selectedAdmitted, true);
+    ASSERT_EQ(scope.mode, InterferenceScanScopeMode::SelectedPair);
+    EXPECT_EQ(scope.subelementHandleCount, 2);
+    EXPECT_EQ(scope.first.occurrencePrefix, "ForeignInstance.");
+    EXPECT_EQ(scope.second.occurrencePrefix, "LocalComponent.");
+}
+
 TEST_F(InterferenceScanTest, ordinaryGroupPathPrefixAndPenetration)
 {
     auto* folder = freecad_cast<App::DocumentObjectGroup*>(
@@ -1932,6 +2019,22 @@ TEST_F(InterferenceScanTest, hostPrecedenceExactPairAndFallbacks)
 
     using Assembly::InterferenceSelectionHandle;
     using Assembly::InterferenceScanScopeMode;
+
+    // Each face belongs to a valid occurrence, but the two faces have no common host.
+    const std::vector<InterferenceSelectionHandle> disconnected {
+        {b1box, "Face1"},
+        {c1box, "Face1"}
+    };
+    EXPECT_EQ(Assembly::resolveInterferenceSelectionScope(rootB, {disconnected[0]})
+                  .distinctOccurrenceCount,
+              1);
+    EXPECT_EQ(Assembly::resolveInterferenceSelectionScope(rootC, {disconnected[1]})
+                  .distinctOccurrenceCount,
+              1);
+    EXPECT_EQ(Assembly::resolveInterferenceHostFromHandles(disconnected, nullptr), nullptr);
+    EXPECT_EQ(Assembly::resolveInterferenceHostFromHandles(disconnected, rootB), rootB);
+    EXPECT_FALSE(Assembly::resolveInterferenceSelectedPairRequest(disconnected, nullptr).valid());
+    EXPECT_FALSE(Assembly::resolveInterferenceSelectedPairRequest(disconnected, rootB).valid());
 
     auto expectSelectedPairActive = [](App::DocumentObject* host,
                                        const std::vector<InterferenceSelectionHandle>& handles) {
@@ -5576,6 +5679,62 @@ TEST_F(InterferenceScanTest, badClearanceSheetsAvoidHostLeafCollection)
     EXPECT_EQ(stats.hostLeafCollectionPasses, 0);
     EXPECT_EQ(stats.structuralOccurrenceTraversalPasses, 0);
     EXPECT_EQ(stats.leafShapeExtractions, 0);
+}
+
+TEST_F(InterferenceScanTest, selectedPairFromNestedRootPreservesSelectionOrder)
+{
+    auto* inner = _doc->addObject<App::Part>("NestedRoot");
+    auto* first = _doc->addObject<App::Part>("FirstComponent");
+    auto* second = _doc->addObject<App::Part>("SecondComponent");
+    auto* firstBox = makeBox(_doc, "FirstBox", Base::Vector3d(), 10, 10, 10);
+    auto* secondBox = makeBox(_doc, "SecondBox", Base::Vector3d(20, 0, 0), 10, 10, 10);
+    ASSERT_TRUE(inner && first && second && firstBox && secondBox);
+    first->addObject(firstBox);
+    second->addObject(secondBox);
+    inner->addObject(first);
+    inner->addObject(second);
+    _assembly->addObject(inner);
+    _doc->recompute();
+
+    using Assembly::InterferenceSelectionHandle;
+    for (const auto& handles : {
+             std::vector<InterferenceSelectionHandle> {
+                 {inner, "FirstComponent.FirstBox.Face1"},
+                 {inner, "SecondComponent.SecondBox.Face2"}},
+             std::vector<InterferenceSelectionHandle> {
+                 {inner, "SecondComponent.SecondBox.Face2"},
+                 {inner, "FirstComponent.FirstBox.Face1"}}}) {
+        auto* host = Assembly::resolveInterferenceHostFromHandles(handles, nullptr);
+        ASSERT_EQ(host, inner);
+        const auto scope = Assembly::resolveInterferenceSelectionScope(host, handles);
+        EXPECT_EQ(scope.mode, Assembly::InterferenceScanScopeMode::SelectedPair);
+        EXPECT_EQ(scope.subelementHandleCount, 2);
+        EXPECT_EQ(scope.distinctOccurrenceCount, 2);
+        const std::vector<std::string> prefixes {
+            scope.first.occurrencePrefix, scope.second.occurrencePrefix};
+        EXPECT_TRUE(std::ranges::is_permutation(
+            prefixes, std::vector<std::string> {"FirstComponent.", "SecondComponent."}));
+        EXPECT_EQ(scope.first.occurrencePrefix,
+                  handles.front().subName.starts_with("FirstComponent")
+                      ? "FirstComponent." : "SecondComponent.");
+        // For the outer root, both faces belong to the same nested occurrence.
+        const auto outerScope = Assembly::resolveInterferenceSelectionScope(_assembly, handles);
+        EXPECT_EQ(outerScope.mode, Assembly::InterferenceScanScopeMode::AllComponents);
+        EXPECT_EQ(outerScope.subelementHandleCount, 2);
+        EXPECT_EQ(outerScope.distinctOccurrenceCount, 1);
+
+        const auto request = Assembly::resolveInterferenceSelectedPairRequest(handles, nullptr);
+        ASSERT_TRUE(request.valid());
+        EXPECT_EQ(request.host, inner);
+        EXPECT_EQ(request.first.occurrencePrefix, scope.first.occurrencePrefix);
+        EXPECT_EQ(request.second.occurrencePrefix, scope.second.occurrencePrefix);
+
+        const auto editRequest = Assembly::resolveInterferenceSelectedPairRequest(handles, _assembly);
+        ASSERT_TRUE(editRequest.valid());
+        EXPECT_EQ(editRequest.host, inner);
+        EXPECT_EQ(editRequest.first.occurrencePrefix, scope.first.occurrencePrefix);
+        EXPECT_EQ(editRequest.second.occurrencePrefix, scope.second.occurrencePrefix);
+    }
 }
 
 TEST_F(InterferenceScanTest, resolveInterferenceHostKeepsParentAdmissionActive)
