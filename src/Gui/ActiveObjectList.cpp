@@ -135,27 +135,26 @@ Gui::ActiveObjectList::ObjectInfo Gui::ActiveObjectList::getObjectInfo(
         }
         if (!info.obj) {
             // No selection is found, try to obtain the object hierarchy using
-            // DocumentObject::visitParents()
+            // DocumentObject::readParents()
             unsigned long count = 0xffffffff;
-            obj->visitParents(0, [&](App::DocumentObject::ParentPaths&& parents) {
-                for (auto& v : parents) {
-                    if (v.first->getDocument() != _Doc->getDocument()) {
-                        continue;
-                    }
-
-                    // We prioritize on non-linked group object having the least
-                    // hierarchies.
-                    unsigned long cnt = v.first->getSubObjectList(v.second.c_str()).size();
-                    if (v.first->getLinkedObject(false) != v.first) {
-                        cnt &= 0x8000000;
-                    }
-                    if (cnt < count) {
-                        count = cnt;
-                        info.obj = v.first;
-                        info.subname = v.second;
-                    }
+            auto admittedParents = obj->readParents();
+            for (auto& v : admittedParents.paths) {
+                if (v.first->getDocument() != _Doc->getDocument()) {
+                    continue;
                 }
-            });
+
+                // We prioritize on non-linked group object having the least
+                // hierarchies.
+                unsigned long cnt = v.first->getSubObjectList(v.second.c_str()).size();
+                if (v.first->getLinkedObject(false) != v.first) {
+                    cnt &= 0x8000000;
+                }
+                if (cnt < count) {
+                    count = cnt;
+                    info.obj = v.first;
+                    info.subname = v.second;
+                }
+            }
 
             if (!info.obj) {
                 if (obj->getDocument() != _Doc->getDocument()) {

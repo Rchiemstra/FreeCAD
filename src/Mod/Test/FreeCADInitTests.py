@@ -51,6 +51,9 @@ _EXPECTED_UNIT_CONSTANTS = frozenset("""
 class FreeCADInitContractTest(unittest.TestCase):
     """Protect observable bootstrap behavior while FreeCADInit is refactored."""
 
+    def test_embedded_bootstrap_source_filename(self) -> None:
+        self.assertEqual(FreeCAD.Logger.__init__.__code__.co_filename, "src/App/FreeCADInit.py")
+
     def test_public_bootstrap_attributes(self) -> None:
         self.assertIsInstance(FreeCAD.Logger, type)
         logger = FreeCAD.Logger("FreeCADInitContractTest")

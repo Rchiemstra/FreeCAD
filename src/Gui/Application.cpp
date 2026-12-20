@@ -2497,6 +2497,11 @@ void Application::tryClose(QCloseEvent* e, bool allowSaveDialogs)
     }
 
     for (auto* view : d->passive) {
+        // A modified passive editor cannot prompt or save without interaction.
+        if (!allowSaveDialogs && dynamic_cast<EditorView*>(view) && view->onHasMsg("Save")) {
+            e->ignore();
+            return;
+        }
         if (!view->canClose()) {
             e->ignore();
             return;

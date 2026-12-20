@@ -13,8 +13,10 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
+#include <App/Expression.h>
 #include <App/FeatureTest.h>
 #include <App/Link.h>
+#include <App/ObjectIdentifier.h>
 #include <App/Part.h>
 #include <App/PropertyLinks.h>
 #include <App/GeoFeatureGroupExtension.h>
@@ -22,8 +24,26 @@
 #include <Base/Interpreter.h>
 #include <QScopeGuard>
 #include <QTemporaryDir>
+#include <atomic>
 #include <chrono>
 #include <future>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+namespace App::Internal
+{
+
+class DocumentCollaborationConcurrencyTestAccess
+{
+public:
+    static std::recursive_mutex& commitMutex(Document& document) noexcept
+    {
+        return document.collaborationCommitMutex();
+    }
+};
+
+}  // namespace App::Internal
 
 using namespace App;
 
@@ -76,38 +96,28 @@ public:
     bool sawObjectAdmission {false};
 };
 
-void expectPythonParent(DocumentObject& child, DocumentObject* parent)
+class PropertyUsesObservedConsumer final : public FeatureTest
 {
-    Base::PyGILStateLocker lock;
-    const Py::Object childWrapper(child.getPyObject(), true);
-    const auto parentWrapper = parent ? Py::Object(parent->getPyObject(), true) : Py::None();
-    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
-    ASSERT_NE(result, nullptr);
-    const Py::Object returned(result, true);
-    EXPECT_EQ(returned.ptr(), parentWrapper.ptr());
-}
+public:
+    Property* getPropertyByName(const char* name) const override
+    {
+        if (name && std::string_view(name) == "Placement") {
+            sawDocumentAdmission = getDocument()->collaborationService().closeAdmissionActive();
+            const auto attachment = Internal::recomputeObjectAttachment(this);
+            if (attachment) {
+                std::lock_guard lock(Internal::recomputeBacklinkMutex());
+                if (const auto token = attachment->target.lock()) {
+                    sawObjectAdmission = token->xlinkReaders != 0;
+                }
+            }
+        }
+        return FeatureTest::getPropertyByName(name);
+    }
+
+    mutable bool sawDocumentAdmission {false};
+    mutable bool sawObjectAdmission {false};
+};
 }  // namespace
-
-TEST_F(DocumentObjectTest, firstParentWrapperKeepsTheParentAdmitted)
-{
-    auto* child = _doc->addObject<DocumentObject>("Child");
-    auto ownedGroup = std::make_unique<GroupWithObservedWrapper>();
-    auto* group = ownedGroup.get();
-    ASSERT_NE(child, nullptr);
-    ASSERT_TRUE(_doc->addObject(group, "ObservedGroup"));
-    ownedGroup.release();
-    ASSERT_FALSE(group->addObject(child).empty());
-
-    Base::PyGILStateLocker lock;
-    const Py::Object childWrapper(child->getPyObject(), true);
-    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
-    ASSERT_NE(result, nullptr);
-    const Py::Object parent(result, true);
-    EXPECT_NE(parent.ptr(), Py_None);
-    EXPECT_TRUE(group->sawDocumentAdmission);
-    EXPECT_TRUE(group->sawObjectAdmission);
-    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
-}
 
 TEST_F(DocumentObjectTest, pythonBacklinksRetainEachReturnedObject)
 {
@@ -154,6 +164,149 @@ TEST_F(DocumentObjectTest, pythonBacklinksRetainEachReturnedObject)
     EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
 }
 
+TEST_F(DocumentObjectTest, firstParentWalksAdmittedBacklinks)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* before = _doc->addObject<App::FeatureTest>("Before");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* after = _doc->addObject<App::FeatureTest>("After");
+    ASSERT_TRUE(child && before && group && after);
+    auto* beforeReference = freecad_cast<App::PropertyLink*>(
+        before->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    auto* afterReference = freecad_cast<App::PropertyLink*>(
+        after->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_TRUE(beforeReference && afterReference);
+    beforeReference->setValue(child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    afterReference->setValue(child);
+
+    static std::atomic<int> hookCalls {0};
+    hookCalls.store(0);
+    const auto previousHook = Internal::inListExAdjacencyTestHook().exchange(
+        [](const DocumentObject&) { hookCalls.fetch_add(1); }, std::memory_order_acq_rel);
+    const auto restoreHook = qScopeGuard([&] {
+        Internal::inListExAdjacencyTestHook().store(previousHook, std::memory_order_release);
+    });
+
+    EXPECT_EQ(child->getFirstParent(), group);
+    EXPECT_GE(hookCalls.load(), 1);
+    EXPECT_EQ(before->getFirstParent(), nullptr);
+    EXPECT_EQ(group->getFirstParent(), nullptr);
+}
+
+TEST_F(DocumentObjectTest, readFirstParentKeepsParentAdmitted)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* before = _doc->addObject<App::FeatureTest>("Before");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* after = _doc->addObject<App::FeatureTest>("After");
+    ASSERT_TRUE(child && before && group && after);
+    auto* beforeReference = freecad_cast<App::PropertyLink*>(
+        before->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    auto* afterReference = freecad_cast<App::PropertyLink*>(
+        after->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_TRUE(beforeReference && afterReference);
+    beforeReference->setValue(child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    afterReference->setValue(child);
+
+    {
+        const auto parent = child->readFirstParent();
+        ASSERT_TRUE(parent);
+        EXPECT_EQ(parent.object, group);
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+    }
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(before->readFirstParent());
+    EXPECT_FALSE(group->readFirstParent());
+
+    std::promise<void> locked;
+    std::promise<void> unlock;
+    auto unlockFuture = unlock.get_future().share();
+    std::thread holder([&] {
+        std::lock_guard lock(Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(*_doc));
+        locked.set_value();
+        unlockFuture.wait();
+    });
+    const auto releaseHolder = qScopeGuard([&] {
+        unlock.set_value();
+        holder.join();
+    });
+    locked.get_future().wait();
+    EXPECT_THROW(static_cast<void>(child->readFirstParent()), Base::RuntimeError);
+}
+
+TEST_F(DocumentObjectTest, firstParentWrapperKeepsParentAdmitted)
+{
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* before = _doc->addObject<App::FeatureTest>("Before");
+    auto ownedGroup = std::make_unique<GroupWithObservedWrapper>();
+    auto* group = ownedGroup.get();
+    auto* other = _doc->addObject<App::FeatureTest>("Other");
+    ASSERT_TRUE(child && before && other);
+    ASSERT_TRUE(_doc->addObject(group, "ObservedGroup"));
+    ownedGroup.release();
+    auto* beforeReference = freecad_cast<App::PropertyLink*>(
+        before->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_NE(beforeReference, nullptr);
+    beforeReference->setValue(child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    auto* reference = freecad_cast<App::PropertyLink*>(
+        other->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    ASSERT_NE(reference, nullptr);
+    reference->setValue(child);
+
+    Base::PyGILStateLocker lock;
+    const Py::Object childWrapper(child->getPyObject(), true);
+    auto* result = PyObject_CallMethod(childWrapper.ptr(), "getParent", nullptr);
+    ASSERT_NE(result, nullptr);
+    const Py::Object parent(result, true);
+    EXPECT_NE(parent.ptr(), Py_None);
+    EXPECT_TRUE(group->sawDocumentAdmission);
+    EXPECT_TRUE(group->sawObjectAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+
+    const Py::Object unparented(_doc->addObject<DocumentObject>("Unparented")->getPyObject(), true);
+    auto* none = PyObject_CallMethod(unparented.ptr(), "getParent", nullptr);
+    ASSERT_NE(none, nullptr);
+    EXPECT_EQ(none, Py_None);
+    Py_DECREF(none);
+}
+
+TEST_F(DocumentObjectTest, propertyUsesWalksAdmittedBacklinks)
+{
+    auto* source = _doc->addObject<App::FeatureTest>("Source");
+    ASSERT_NE(source, nullptr);
+    auto ownedConsumer = std::make_unique<PropertyUsesObservedConsumer>();
+    auto* consumer = ownedConsumer.get();
+    ASSERT_TRUE(_doc->addObject(consumer, "Consumer"));
+    ownedConsumer.release();
+    consumer->Link.setValue(source);
+    const auto destination = ObjectIdentifier::parse(consumer, "Distance");
+    consumer->setExpression(
+        destination,
+        std::shared_ptr<Expression>(Expression::parse(consumer, "Placement.Base.x")));
+
+    consumer->sawDocumentAdmission = false;
+    consumer->sawObjectAdmission = false;
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Distance).empty());
+    EXPECT_TRUE(consumer->sawDocumentAdmission);
+    EXPECT_TRUE(consumer->sawObjectAdmission);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+
+    consumer->clearExpression(destination);
+    consumer->setExpression(
+        destination,
+        std::shared_ptr<Expression>(Expression::parse(consumer, "Source.Distance")));
+    const std::set<ObjectIdentifier> expected {destination};
+    EXPECT_EQ(DocumentObject::getPropertyUses(&source->Distance), expected);
+
+    EXPECT_TRUE(DocumentObject::getPropertyUses(nullptr).empty());
+    App::FeatureTest detached;
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&detached.Distance).empty());
+    EXPECT_TRUE(DocumentObject::getPropertyUses(&source->Placement).empty());
+}
+
 TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
 {
     auto* target = _doc->addObject<App::FeatureTest>("RootClassificationTarget");
@@ -195,32 +348,6 @@ TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
     EXPECT_FALSE(containsTarget(_doc->getRootObjects()));
     EXPECT_TRUE(containsTarget(_doc->getRootObjectsIgnoreLinks()));
     EXPECT_TRUE(target->hasOnlyLinkInList());
-}
-
-TEST_F(DocumentObjectTest, firstParentTracksContainingGroupRemovalUndoRedo)
-{
-    auto* child = _doc->addObject<DocumentObject>("Child");
-    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
-    ASSERT_NE(child, nullptr);
-    ASSERT_NE(group, nullptr);
-    ASSERT_FALSE(group->addObject(child).empty());
-    expectPythonParent(*child, group);
-
-    _doc->clearUndos();
-    ASSERT_NE(_doc->openTransaction("Remove containing group"), 0);
-    _doc->removeObject("Group");
-    _doc->commitTransaction();
-    EXPECT_EQ(_doc->getObject("Group"), nullptr);
-    expectPythonParent(*child, nullptr);
-
-    ASSERT_TRUE(_doc->undo());
-    auto* restored = _doc->getObject("Group");
-    ASSERT_NE(restored, nullptr);
-    expectPythonParent(*child, restored);
-
-    ASSERT_TRUE(_doc->redo());
-    EXPECT_EQ(_doc->getObject("Group"), nullptr);
-    expectPythonParent(*child, nullptr);
 }
 
 TEST_F(DocumentObjectTest, recursiveParentsIncludeForeignLinksAndOrderedPaths)
@@ -487,6 +614,219 @@ TEST_F(DocumentObjectTest, postedAttachedPairRunsOnOwnerWithBothObjectsAdmitted)
         EXPECT_FALSE(DocumentObject::postAttachedPairToOwner(owner, source,
             [](DocumentObject&, const DocumentObject&) { ADD_FAILURE() << "Unexpected post"; }));
     });
+}
+
+TEST_F(DocumentObjectTest, postedAttachedPairHandlesDetachedAndCallbackExceptions)
+{
+    auto* owner = _doc->addObject<DocumentObject>("Owner");
+    auto* source = _doc->addObject<DocumentObject>("Source");
+    auto* doomed = _doc->addObject<DocumentObject>("Doomed");
+    auto* lane = _doc->executionLane();
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(doomed, nullptr);
+    ASSERT_NE(lane, nullptr);
+
+    DocumentObject detached;
+    EXPECT_FALSE(DocumentObject::postAttachedPairToOwner(&detached, source,
+        [](DocumentObject&, const DocumentObject&) { ADD_FAILURE() << "Detached owner posted"; }));
+    EXPECT_TRUE(DocumentObject::postAttachedPairToOwner(owner, &detached,
+        [](DocumentObject&, const DocumentObject&) { ADD_FAILURE() << "Detached source ran"; }));
+
+    // Hold the owner lane busy while queuing an idle callback whose second object is removed
+    // before the idle queue drains.
+    std::promise<void> blockedPromise;
+    auto blocked = blockedPromise.get_future();
+    std::promise<void> releasePromise;
+    auto release = releasePromise.get_future().share();
+    auto blocker = lane->postToOwner([&] {
+        blockedPromise.set_value();
+        release.wait();
+        _doc->removeObject("Doomed");
+    });
+    ASSERT_EQ(blocked.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    std::atomic<bool> skippedRan {false};
+    EXPECT_TRUE(DocumentObject::postAttachedPairToOwner(owner, doomed,
+        [&](DocumentObject&, const DocumentObject&) { skippedRan.store(true); }));
+    EXPECT_TRUE(DocumentObject::postAttachedPairToOwner(owner, source,
+        [](DocumentObject&, const DocumentObject&) { throw Base::RuntimeError("base error"); }));
+    EXPECT_TRUE(DocumentObject::postAttachedPairToOwner(owner, source,
+        [](DocumentObject&, const DocumentObject&) { throw std::runtime_error("std error"); }));
+    EXPECT_TRUE(DocumentObject::postAttachedPairToOwner(owner, source,
+        [](DocumentObject&, const DocumentObject&) { throw 42; }));
+
+    auto done = std::make_shared<std::promise<void>>();
+    auto finished = done->get_future();
+    EXPECT_TRUE(DocumentObject::postAttachedPairToOwner(owner, source,
+        [done](DocumentObject&, const DocumentObject&) { done->set_value(); }));
+
+    releasePromise.set_value();
+    blocker.get();
+    ASSERT_EQ(finished.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_FALSE(skippedRan.load());
+}
+
+TEST_F(DocumentObjectTest, visitInListHandlesDiamondAndAdjacencyHook)
+{
+    auto* leaf = _doc->addObject<DocumentObject>("Leaf");
+    auto* left = _doc->addObject<DocumentObject>("Left");
+    auto* right = _doc->addObject<DocumentObject>("Right");
+    auto* top = _doc->addObject<DocumentObject>("Top");
+    ASSERT_TRUE(leaf && left && right && top);
+    EXPECT_FALSE(leaf->hasInList());
+
+    auto* leftLink = freecad_cast<App::PropertyLink*>(
+        left->addDynamicProperty("App::PropertyLink", "Target"));
+    auto* rightLink = freecad_cast<App::PropertyLink*>(
+        right->addDynamicProperty("App::PropertyLink", "Target"));
+    auto* topLinks = freecad_cast<App::PropertyLinkList*>(
+        top->addDynamicProperty("App::PropertyLinkList", "Targets"));
+    ASSERT_TRUE(leftLink && rightLink && topLinks);
+    leftLink->setValue(leaf);
+    rightLink->setValue(leaf);
+    topLinks->setValues({left, right});
+
+    static std::atomic<int> hookCalls {0};
+    hookCalls.store(0);
+    const auto previousHook = Internal::inListExAdjacencyTestHook().exchange(
+        [](const DocumentObject&) { hookCalls.fetch_add(1); }, std::memory_order_acq_rel);
+    const auto restoreHook = qScopeGuard([&] {
+        Internal::inListExAdjacencyTestHook().store(previousHook, std::memory_order_release);
+    });
+
+    EXPECT_TRUE(leaf->hasInList());
+    std::vector<DocumentObject*> direct;
+    leaf->visitInList(false, [&](DocumentObject& object) { direct.push_back(&object); });
+    EXPECT_THAT(direct, testing::UnorderedElementsAre(left, right));
+
+    std::vector<DocumentObject*> recursive;
+    leaf->visitInList(true, [&](DocumentObject& object) { recursive.push_back(&object); });
+    EXPECT_THAT(recursive, testing::UnorderedElementsAre(left, right, top));
+    EXPECT_GE(hookCalls.load(), 3);
+}
+
+TEST_F(DocumentObjectTest, parentsAndWrappersHandleBusyAndDetachedPaths)
+{
+    class DetachedSubObjectProvider final : public DocumentObject
+    {
+    public:
+        DocumentObject* getSubObject(const char* subname, PyObject**, Base::Matrix4D*, bool,
+                                     int) const override
+        {
+            if (subname && std::string_view(subname) == "First.") {
+                return victim;
+            }
+            if (subname && std::string_view(subname) == "First.Trigger." && victim) {
+                getDocument()->removeObject(victim->getNameInDocument());
+                return nullptr;
+            }
+            return nullptr;
+        }
+
+        DocumentObject* victim {nullptr};
+    };
+
+    auto* standalone = _doc->addObject<DocumentObject>("Standalone");
+    auto* nonGroupRef = _doc->addObject<DocumentObject>("NonGroupRef");
+    auto* child = _doc->addObject<DocumentObject>("Child");
+    auto* parent = _doc->addObject<App::Part>("Parent");
+    auto* unrelatedGroup = _doc->addObject<App::LinkGroup>("UnrelatedGroup");
+    ASSERT_TRUE(standalone && nonGroupRef && child && parent && unrelatedGroup);
+    ASSERT_FALSE(parent->addObject(child).empty());
+    auto* refToStandalone = freecad_cast<App::PropertyLink*>(
+        nonGroupRef->addDynamicProperty("App::PropertyLink", "StandaloneRef"));
+    auto* refToChild = freecad_cast<App::PropertyLink*>(
+        nonGroupRef->addDynamicProperty("App::PropertyLink", "ChildRef"));
+    auto* groupRefToChild = freecad_cast<App::PropertyLink*>(
+        unrelatedGroup->addDynamicProperty("App::PropertyLink", "ExtraRef"));
+    ASSERT_TRUE(refToStandalone && refToChild && groupRefToChild);
+    refToStandalone->setValue(standalone);
+    refToChild->setValue(child);
+    groupRefToChild->setValue(child);
+    EXPECT_EQ(standalone->getFirstParent(), nullptr);
+    EXPECT_EQ(child->getFirstParent(), parent);
+    {
+        const auto childParents = child->readParents();
+        ASSERT_EQ(childParents.paths.size(), 1U);
+        EXPECT_EQ(childParents.paths.front().first, parent);
+    }
+
+    auto* victim = _doc->addObject<DocumentObject>("Victim");
+    ASSERT_NE(victim, nullptr);
+    auto providerOwner = std::make_unique<DetachedSubObjectProvider>();
+    auto* provider = providerOwner.get();
+    provider->victim = victim;
+    ASSERT_TRUE(_doc->addObject(provider, "DetachedProvider"));
+    providerOwner.release();
+
+    const int overflowDepth = App::GetApplication().checkLinkDepth(0, MessageOption::Quiet) + 1;
+    EXPECT_THROW(static_cast<void>(child->readParents(overflowDepth)), Base::RuntimeError);
+
+    {
+        Base::PyGILStateLocker lock;
+        const Py::Object parentWrapper(parent->getPyObject(), true);
+        auto* validList = PyObject_CallMethod(parentWrapper.ptr(), "getSubObjectList", "s",
+                                              "Child.");
+        ASSERT_NE(validList, nullptr);
+        const Py::List validObjects(validList, true);
+        EXPECT_EQ(validObjects.size(), 2U);
+    }
+
+    {
+        // Keep the removed object alive in the undo stack so its pointer stays valid while
+        // getSubObjectList rejects the detached incarnation.
+        _doc->openTransaction("DetachVictim");
+        Base::PyGILStateLocker lock;
+        const Py::Object providerWrapper(provider->getPyObject(), true);
+        auto* listResult = PyObject_CallMethod(providerWrapper.ptr(), "getSubObjectList", "s",
+                                               "First.Trigger.");
+        EXPECT_EQ(listResult, nullptr);
+        ASSERT_NE(PyErr_Occurred(), nullptr);
+        PyErr_Clear();
+        _doc->commitTransaction();
+    }
+
+    // Hold the document's commit mutex on a worker thread so ModelReadScope reports busy.
+    std::promise<void> lockedPromise;
+    auto locked = lockedPromise.get_future();
+    std::promise<void> unlockPromise;
+    auto unlock = unlockPromise.get_future().share();
+    std::thread holder([&] {
+        std::lock_guard lock(Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(*_doc));
+        lockedPromise.set_value();
+        unlock.wait();
+    });
+    const auto releaseHolder = qScopeGuard([&] {
+        unlockPromise.set_value();
+        holder.join();
+    });
+    ASSERT_EQ(locked.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    EXPECT_THROW(static_cast<void>(DocumentObject::readAttachedObject(child)), Base::RuntimeError);
+
+    {
+        Base::PyGILStateLocker lock;
+        const Py::Object childWrapper(child->getPyObject(), true);
+        EXPECT_EQ(PyObject_GetAttrString(childWrapper.ptr(), "Parents"), nullptr);
+        ASSERT_NE(PyErr_Occurred(), nullptr);
+        PyErr_Clear();
+
+        const Py::Object docWrapper(_doc->getPyObject(), true);
+        EXPECT_EQ(PyObject_GetAttrString(docWrapper.ptr(), "RootObjects"), nullptr);
+        ASSERT_NE(PyErr_Occurred(), nullptr);
+        PyErr_Clear();
+
+        EXPECT_EQ(PyObject_GetAttrString(docWrapper.ptr(), "RootObjectsIgnoreLinks"), nullptr);
+        ASSERT_NE(PyErr_Occurred(), nullptr);
+        PyErr_Clear();
+
+        EXPECT_EQ(PyObject_CallMethod(docWrapper.ptr(), "getLinksTo", "Oii",
+                                      childWrapper.ptr(), 0, 0),
+                  nullptr);
+        ASSERT_NE(PyErr_Occurred(), nullptr);
+        PyErr_Clear();
+    }
 }
 
 

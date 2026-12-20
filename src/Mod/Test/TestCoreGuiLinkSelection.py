@@ -163,3 +163,32 @@ class TestCoreGuiLinkSelection(unittest.TestCase):
             self.assertEqual(link.LinkPlacement.Base, placement.Base)
         finally:
             App.closeDocument(doc.Name)
+
+    def test_select_linked_object_with_subname(self):
+        Gui.activateWorkbench("TestWorkbench")
+        doc = App.newDocument("CoreGuiLinkSelectLinked")
+        try:
+            group = doc.addObject("App::Part", "Group")
+            target_group = doc.addObject("App::Part", "TargetGroup")
+            target = doc.addObject("Part::Box", "Target")
+            link = doc.addObject("App::Link", "Link")
+            link.setLink(target)
+            group.addObject(link)
+            target_group.addObject(target)
+            doc.recompute()
+            Gui.updateGui()
+
+            Gui.Selection.clearSelection()
+            Gui.Selection.addSelection(doc.Name, group.Name, link.Name + ".")
+            Gui.updateGui()
+            Gui.runCommand("Std_LinkSelectLinked", 0)
+            Gui.updateGui()
+
+            selections = Gui.Selection.getSelectionEx()
+            self.assertTrue(
+                any(sel.ObjectName == target.Name for sel in selections),
+                [sel.ObjectName for sel in selections],
+            )
+        finally:
+            Gui.Selection.clearSelection()
+            App.closeDocument(doc.Name)

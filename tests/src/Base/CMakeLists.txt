@@ -1,3 +1,29 @@
+set(FASTSIGNALS_UNIT_TEST_DIR "${CMAKE_SOURCE_DIR}/src/3rdParty/FastSignals/tests/libfastsignals_unit_tests")
+add_executable(FastSignals_tests_run
+    "${FASTSIGNALS_UNIT_TEST_DIR}/bind_weak_tests.cpp"
+    "${FASTSIGNALS_UNIT_TEST_DIR}/Function_tests.cpp"
+    "${FASTSIGNALS_UNIT_TEST_DIR}/signal_tests.cpp"
+)
+target_include_directories(FastSignals_tests_run PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/FastSignalsCatch2"
+)
+target_link_libraries(FastSignals_tests_run PRIVATE
+    GTest::gmock_main
+    libfastsignals
+)
+set_source_files_properties(
+    "${FASTSIGNALS_UNIT_TEST_DIR}/bind_weak_tests.cpp"
+    PROPERTIES COMPILE_DEFINITIONS "FASTSIGNALS_TEST_SUITE=FastSignalsBindWeak"
+)
+set_source_files_properties(
+    "${FASTSIGNALS_UNIT_TEST_DIR}/Function_tests.cpp"
+    PROPERTIES COMPILE_DEFINITIONS "FASTSIGNALS_TEST_SUITE=FastSignalsFunction"
+)
+set_source_files_properties(
+    "${FASTSIGNALS_UNIT_TEST_DIR}/signal_tests.cpp"
+    PROPERTIES COMPILE_DEFINITIONS "FASTSIGNALS_TEST_SUITE=FastSignalsSignal"
+)
+
 add_executable(Base_tests_run
         Axis.cpp
         Base64.cpp

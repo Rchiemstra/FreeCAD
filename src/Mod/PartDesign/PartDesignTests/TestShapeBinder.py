@@ -162,6 +162,28 @@ class TestSubShapeBinder(unittest.TestCase):
         self.assertAlmostEqual(binder.Shape.Volume, 24)
         self.assertAlmostEqual(binder.Shape.BoundBox.XMin, 14)
 
+    def testRelativeDisabledAndInvalidContextSkipParentLookup(self):
+        doc = self.Doc
+        body = doc.addObject("PartDesign::Body", "Body")
+        other = doc.addObject("App::Part", "Other")
+        source = doc.addObject("Part::Feature", "Source")
+        source.Shape = Part.makeBox(2, 3, 4)
+        source.Placement.Base = FreeCAD.Vector(4, 0, 0)
+        binder = body.newObject("PartDesign::SubShapeBinder", "Binder")
+        binder.Support = [(source, [""])]
+        binder.Relative = False
+        doc.recompute()
+        self.assertFalse(binder.Relative)
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, 0)
+
+        binder.Relative = True
+        binder.Context = (other, "Missing.")
+        doc.recompute()
+        self.assertEqual(binder.Context, (other, "Missing."))
+        self.assertAlmostEqual(binder.Shape.Volume, 24)
+        self.assertAlmostEqual(binder.Shape.BoundBox.XMin, 4)
+
     def testOffsetBinder(self):
         # See PR 7445
         body = self.Doc.addObject("PartDesign::Body", "Body")
