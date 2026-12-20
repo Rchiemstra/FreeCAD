@@ -25,6 +25,12 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
 #include <FCConfig.h>
 
 #include <Base/Writer.h>
@@ -177,6 +183,163 @@ TEST(PropertyPythonObject, RestoreReleasesAllocatedInstance)
     }
     prop.setValue(Py::None());
     EXPECT_EQ(PyLong_AsLong(PyDict_GetItemString(dict, "destroyed")), 2);
+}
+
+TEST(PropertyPythonObject, RestoreDoesNotMutateModDirs)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+
+    Py::Object freecad(PyImport_ImportModule("FreeCAD"), true);
+    ASSERT_FALSE(freecad.isNull());
+
+    struct AttrGuard
+    {
+        Py::Object module;
+        const char* name;
+        Py::Object saved;
+        bool existed = false;
+
+        AttrGuard(const Py::Object& module, const char* name)
+            : module(module)
+            , name(name)
+        {
+            PyObject* attr = PyObject_GetAttrString(this->module.ptr(), name);
+            if (attr) {
+                existed = true;
+                saved = Py::Object(attr, true);
+            }
+            else {
+                PyErr_Clear();
+            }
+        }
+
+        ~AttrGuard()
+        {
+            if (existed) {
+                PyObject_SetAttrString(module.ptr(), name, saved.ptr());
+            }
+            else {
+                PyObject_DelAttrString(module.ptr(), name);
+            }
+            PyErr_Clear();
+        }
+    } modDirsGuard(freecad, "__ModDirs__"), macroDirsGuard(freecad, "__MacroDirs__");
+
+    struct TemporaryDirectory
+    {
+        std::filesystem::path path;
+
+        TemporaryDirectory()
+        {
+            static std::atomic<unsigned long long> sequence {0};
+            const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = std::filesystem::temp_directory_path()
+                / ("freecad-issue826-" + std::to_string(stamp) + "-"
+                   + std::to_string(sequence.fetch_add(1)));
+            std::filesystem::create_directories(path);
+        }
+
+        ~TemporaryDirectory()
+        {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } tempDir;
+
+    constexpr const char* moduleName = "_freecad_test_issue826_mod";
+    const std::string modDir = tempDir.path.string();
+    const std::string macroDir = (tempDir.path / "Macro").string();
+    std::filesystem::create_directories(macroDir);
+    {
+        std::ofstream moduleFile(tempDir.path / (std::string(moduleName) + ".py"));
+        ASSERT_TRUE(moduleFile.is_open());
+        moduleFile << "class Probe:\n"
+                      "    def loads(self, state):\n"
+                      "        self.answer = state['answer']\n";
+    }
+
+    Py::List modDirs;
+    modDirs.append(Py::String(modDir));
+    Py::List macroDirs;
+    macroDirs.append(Py::String(macroDir));
+    ASSERT_EQ(PyObject_SetAttrString(freecad.ptr(), "__ModDirs__", modDirs.ptr()), 0);
+    ASSERT_EQ(PyObject_SetAttrString(freecad.ptr(), "__MacroDirs__", macroDirs.ptr()), 0);
+
+    PyObject* sysPath = PySys_GetObject("path");
+    ASSERT_NE(sysPath, nullptr);
+    const Py_ssize_t sysPathSize = PyList_Size(sysPath);
+    ASSERT_GE(sysPathSize, 0);
+    ASSERT_EQ(PyList_Append(sysPath, Py::String(modDir).ptr()), 0);
+    struct SysPathGuard
+    {
+        PyObject* path;
+        Py_ssize_t size;
+
+        ~SysPathGuard()
+        {
+            if (PyList_Size(path) >= size) {
+                PyList_SetSlice(path, size, PyList_Size(path), nullptr);
+            }
+            PyErr_Clear();
+        }
+    } sysPathGuard {sysPath, sysPathSize};
+
+    struct ModuleCleanup
+    {
+        const char* name;
+
+        ~ModuleCleanup()
+        {
+            PyDict_DelItemString(PyImport_GetModuleDict(), name);
+            PyErr_Clear();
+        }
+    } moduleCleanup {moduleName};
+    PyDict_DelItemString(PyImport_GetModuleDict(), moduleName);
+    PyErr_Clear();
+
+    App::PropertyPythonObject prop;
+    auto restore = [&] {
+        std::stringstream data;
+        data << "<Property><Python module='" << moduleName << "' class='Probe' "
+                "value='{&quot;answer&quot;:42}'/></Property>";
+        Base::XMLReader reader("Document.xml", data);
+        Base::PyGILStateRelease release;
+        prop.Restore(reader);
+    };
+    auto expectDirsUnchanged = [&] {
+        Py::Object currentModDirs = freecad.getAttr("__ModDirs__");
+        Py::Object currentMacroDirs = freecad.getAttr("__MacroDirs__");
+        ASSERT_TRUE(currentModDirs.isList());
+        ASSERT_TRUE(currentMacroDirs.isList());
+        ASSERT_EQ(PyList_Size(currentModDirs.ptr()), 1);
+        EXPECT_STREQ(
+            PyUnicode_AsUTF8(PyList_GetItem(currentModDirs.ptr(), 0)),
+            modDir.c_str()
+        );
+        ASSERT_EQ(PyList_Size(currentMacroDirs.ptr()), 1);
+        EXPECT_STREQ(
+            PyUnicode_AsUTF8(PyList_GetItem(currentMacroDirs.ptr(), 0)),
+            macroDir.c_str()
+        );
+    };
+
+    restore();
+    {
+        Py::Object value = prop.getValue();
+        ASSERT_FALSE(value.isNone());
+        PyObject* answer = PyObject_GetAttrString(value.ptr(), "answer");
+        ASSERT_NE(answer, nullptr);
+        EXPECT_EQ(PyLong_AsLong(answer), 42);
+        Py_DECREF(answer);
+    }
+    expectDirsUnchanged();
+
+    // A second restore repeats the module-origin check and must not accumulate paths either.
+    restore();
+    expectDirsUnchanged();
+    prop.setValue(Py::None());
 }
 
 namespace

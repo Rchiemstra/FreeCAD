@@ -155,7 +155,9 @@ bool isAllowedModule(const std::string& moduleName)
     if (!freecad.hasAttr("__ModDirs__") or !freecad.hasAttr("__MacroDirs__")) {
         throw Py::RuntimeError("FreeCAD.__ModDirs__ or FreeCAD.__MacroDirs__ not set -- FreeCADInit.py has not run yet");
     }
-    Py::List allowedDirs(freecad.getAttr("__ModDirs__"));
+    // Build a fresh list so the process-wide module directory list is not mutated.
+    Py::List allowedDirs;
+    allowedDirs.extend(freecad.getAttr("__ModDirs__"));
     allowedDirs.extend(freecad.getAttr("__MacroDirs__"));
     const int allowedDirsSize = static_cast<int>(allowedDirs.size());
 
