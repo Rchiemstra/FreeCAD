@@ -104,6 +104,12 @@ public:
         DocumentExecutionLane::_preCancelSnapshotMutationTestHook.store(
             hook, std::memory_order_release);
     }
+
+    static void setTerminalSnapshotVisibleHook(Hook hook) noexcept
+    {
+        DocumentExecutionLane::_terminalSnapshotVisibleTestHook.store(
+            hook, std::memory_order_release);
+    }
 };
 
 }  // namespace App::Internal
@@ -2057,6 +2063,50 @@ TEST_F(DocumentExecutionLaneTest, SaveHandleRetainsWriterOutcome)
             }
         }
     } cleanup;
+    struct SaveTerminalGate
+    {
+        std::thread::id ownerThreadId {};
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::size_t entered {0};
+        std::size_t released {0};
+    };
+    static std::mutex activeGateMutex;
+    static std::shared_ptr<SaveTerminalGate> activeGate;
+    auto gate = std::make_shared<SaveTerminalGate>();
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    gate->ownerThreadId = lane->ownerThreadId();
+    {
+        std::lock_guard lock(activeGateMutex);
+        activeGate = gate;
+    }
+    Base::ScopeGuard gateCleanup([gate] {
+        App::Internal::DocumentExecutionLaneTestAccess::setTerminalSnapshotVisibleHook(nullptr);
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->released = static_cast<std::size_t>(-1);
+        }
+        gate->cv.notify_all();
+        std::lock_guard lock(activeGateMutex);
+        if (activeGate == gate) {
+            activeGate.reset();
+        }
+    });
+    App::Internal::DocumentExecutionLaneTestAccess::setTerminalSnapshotVisibleHook(+[] {
+        std::shared_ptr<SaveTerminalGate> current;
+        {
+            std::lock_guard lock(activeGateMutex);
+            current = activeGate;
+        }
+        if (!current || std::this_thread::get_id() != current->ownerThreadId) {
+            return;
+        }
+        std::unique_lock lock(current->mutex);
+        const std::size_t ticket = ++current->entered;
+        current->cv.notify_all();
+        current->cv.wait(lock, [&] { return current->released >= ticket; });
+    });
     ASSERT_NE(doc()->addObject("App::FeatureTest", "Receipt217Marker"), nullptr);
     ASSERT_NO_THROW(Base::Interpreter().runString("_s217 = {}\n_s217['_s217'] = _s217\n"));
     const auto runScoped = [](const std::string& script) {
@@ -2091,7 +2141,20 @@ _s217['late'].write_bytes(b'old destination')
             ASSERT_FALSE(PyErr_Occurred());
         }
         App::DocumentCommandHandle handle(id, doc()->executionHandle().identity());
+        {
+            std::unique_lock lock(gate->mutex);
+            const std::size_t expected = gate->released + 1;
+            ASSERT_TRUE(gate->cv.wait_for(lock, 30s, [&] {
+                return gate->entered >= expected;
+            }));
+        }
         ASSERT_TRUE(waitForTerminal(handle, 30s));
+        ASSERT_NE(handle.saveOutcome(), nullptr);
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->released = gate->entered;
+        }
+        gate->cv.notify_all();
     };
 
     ASSERT_NO_THROW(runScoped(

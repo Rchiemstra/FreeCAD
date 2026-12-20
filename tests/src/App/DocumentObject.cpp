@@ -76,6 +76,27 @@ protected:
 
 namespace
 {
+class PartWithObservedSubObject final : public App::Part
+{
+public:
+    App::DocumentObject* getSubObject(const char* subname,
+                                     PyObject** pyObj = nullptr,
+                                     Base::Matrix4D* mat = nullptr,
+                                     bool transform = true,
+                                     int depth = 0) const override
+    {
+        if (observe) {
+            ++observations;
+            allAdmitted = allAdmitted && getDocument()->collaborationService().closeAdmissionActive();
+        }
+        return App::Part::getSubObject(subname, pyObj, mat, transform, depth);
+    }
+
+    bool observe {false};
+    mutable int observations {0};
+    mutable bool allAdmitted {true};
+};
+
 class GroupWithObservedWrapper final : public DocumentObjectGroup
 {
 public:
@@ -326,20 +347,27 @@ TEST_F(DocumentObjectTest, scopedObjectIdentifierResolvesLinkedChildInAnotherDoc
 
     auto* owner = _doc->addObject<App::FeatureTest>("Owner");
     auto* link = _doc->addObject<App::Link>("ForeignLink");
-    auto* group = foreign->addObject<App::Part>("Group");
+    auto ownedGroup = std::make_unique<PartWithObservedSubObject>();
+    auto* group = ownedGroup.get();
+    ASSERT_TRUE(foreign->addObject(group, "Group"));
+    ownedGroup.release();
     auto* child = foreign->addObject<App::FeatureTest>("Child");
-    ASSERT_TRUE(owner && link && group && child);
+    ASSERT_TRUE(owner && link && child);
     ASSERT_FALSE(group->addObject(child).empty());
     link->LinkedObject.setValue(group);
 
     ObjectIdentifier identifier(owner, std::string("Distance"));
     identifier.setDocumentObjectName(link, true, ObjectIdentifier::String("Child."));
+    group->observe = true;
     {
         ObjectIdentifier::ReadScope scope;
         EXPECT_EQ(identifier.getProperty(), &child->Distance);
+        EXPECT_GT(group->observations, 0);
+        EXPECT_TRUE(group->allAdmitted);
         EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
         EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
     }
+    group->observe = false;
     EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
     EXPECT_FALSE(foreign->collaborationService().closeAdmissionActive());
 }
