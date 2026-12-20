@@ -1636,10 +1636,6 @@ void DocumentExecutionLane::pumpActiveRecompute(ActiveCommand& command)
 void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
                                                     std::string diagnostic)
 {
-    DocumentCommandSnapshot completedSnapshot;
-    std::shared_ptr<const DocumentSaveOutcome> completedSave;
-    DocumentCommandId completedCommandId = 0;
-    DocumentInstanceId instanceId = _identity.documentInstanceId;
     {
         std::lock_guard lock(_mutex);
         if (!_active) {
@@ -1671,18 +1667,21 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
             _telemetry->endWatchdog();
             _telemetry->clearProgress();
         }
-        completedSnapshot = _active->snapshot;
-        completedCommandId = _active->id;
-        completedSave = std::move(_active->saveOutcome);
+        // Make the archived save outcome available before observers can see a
+        // terminal lane snapshot. The archive also retains the terminal snapshot
+        // for command handles that outlive the lane.
+        getTerminalArchive().add(_identity.documentInstanceId,
+                                 _active->id,
+                                 _active->snapshot,
+                                 std::move(_active->saveOutcome));
         rememberTerminalSnapshotLocked(_active->id, _active->snapshot);
         _active.reset();
         _recomputeFinished.notify_all();
         _workAvailable.notify_all();
     }
-    // M4/M9: publish to the process-level terminal archive so
-    // DocumentCommandHandle::status() can report the real outcome even after
-    // the lane is torn down (e.g. successful Close stays Completed/Close/"close completed").
-    getTerminalArchive().add(instanceId, completedCommandId, completedSnapshot, std::move(completedSave));
+    if (const auto hook = _terminalSnapshotVisibleTestHook.load(std::memory_order_acquire)) {
+        hook();
+    }
 }
 
 void DocumentExecutionLane::publishActiveSnapshotLocked(
