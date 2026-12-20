@@ -851,7 +851,8 @@ static App::DocumentObject* getSelectedLink(bool finalLink, std::string* subname
         // An object can be claimed by multiple objects. Let's try select one
         // that causes minimum jump in tree view, and prefer upper over lower
         // hierarchy (because of less depth/complexity of tree expansion)
-        for (auto& v : linked->getParents()) {
+        auto admittedParents = linked->readParents();
+        for (auto& v : admittedParents.paths) {
             if (v.first != sels[0].pObject) {
                 continue;
             }

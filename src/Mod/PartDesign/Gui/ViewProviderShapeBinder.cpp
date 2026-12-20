@@ -411,7 +411,11 @@ void ViewProviderSubShapeBinder::updatePlacement(bool transaction)
     bool relative = self->Relative.getValue();
     App::DocumentObject* parent = nullptr;
     std::string parentSub;
-    if (relative && !self->getParents().empty()) {
+    bool hasParents = false;
+    if (relative) {
+        self->visitParents(0, [&](const auto& parents) { hasParents = !parents.empty(); });
+    }
+    if (hasParents) {
         const auto& sel = Gui::Selection().getSelection("", Gui::ResolveMode::NoResolve);
         if (sel.size() != 1 || !sel[0].pObject
             || sel[0].pObject->getSubObject(sel[0].SubName) != self) {

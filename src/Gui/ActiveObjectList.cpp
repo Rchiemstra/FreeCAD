@@ -135,9 +135,10 @@ Gui::ActiveObjectList::ObjectInfo Gui::ActiveObjectList::getObjectInfo(
         }
         if (!info.obj) {
             // No selection is found, try to obtain the object hierarchy using
-            // DocumentObject::getParents()
+            // DocumentObject::readParents()
             unsigned long count = 0xffffffff;
-            for (auto& v : obj->getParents()) {
+            auto admittedParents = obj->readParents();
+            for (auto& v : admittedParents.paths) {
                 if (v.first->getDocument() != _Doc->getDocument()) {
                     continue;
                 }

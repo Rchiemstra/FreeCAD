@@ -27,6 +27,7 @@
 #include <atomic>
 #include <stack>
 #include <memory>
+#include <optional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -43,6 +44,7 @@
 #include "Application.h"
 #include "ElementNamingUtils.h"
 #include "Document.h"
+#include "DocumentExecutionLane.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "private/RecomputeBacklinkTarget.h"
@@ -170,6 +172,12 @@ bool App::Internal::isReadableXLinkAttachmentLocked(const RecomputeBacklinkTarge
     return target != nullptr && !target->xlinkRetiring;
 }
 
+std::size_t Internal::recomputeObjectAttachmentCount()
+{
+    std::lock_guard lock(recomputeBacklinkMutex());
+    return recomputeObjectAttachments().size();
+}
+
 std::atomic<Internal::InListExAdjacencyTestHook>& Internal::inListExAdjacencyTestHook() noexcept
 {
     return inListExAdjacencyHook;
@@ -214,6 +222,7 @@ DocumentObject::~DocumentObject()
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
+        _recomputeBacklinkTarget->nameInDocument = nullptr;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
     }
@@ -248,7 +257,8 @@ void DocumentObject::printInvalidLinks() const
         for (auto& obj : invalid_linkobjs) {
             objnames += obj->getNameInDocument();
             objnames += " ";
-            for (auto& scope : obj->getParents()) {
+            auto admittedParents = obj->readParents();
+            for (auto& scope : admittedParents.paths) {
                 if (scopenames.length() > 80) {
                     scopenames += "... ";
                     break;
@@ -646,15 +656,17 @@ bool DocumentObject::isAttachedToDocument() const
 
 const char* DocumentObject::detachFromDocument()
 {
+    const std::string* name;
     {
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
         Internal::withdrawRecomputeObjectAttachment(*_recomputeBacklinkTarget);
         _recomputeBacklinkTarget->attached = false;
+        _recomputeBacklinkTarget->nameInDocument = nullptr;
         _recomputeBacklinkTarget->ownerDocument = nullptr;
         _recomputeBacklinkTarget->clearBinding();
+        name = pcNameInDocument;
+        pcNameInDocument = nullptr;
     }
-    const std::string* name = pcNameInDocument;
-    pcNameInDocument = nullptr;
     return name ? name->c_str() : nullptr;
 }
 
@@ -834,6 +846,9 @@ const std::vector<App::DocumentObject*>& DocumentObject::getInList() const
 bool DocumentObject::hasInList() const
 {
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+        hook(*this);
+    }
     return !_recomputeBacklinkTarget->inList.empty();
 }
 
@@ -887,6 +902,54 @@ std::vector<App::DocumentObject*> DocumentObject::getInListRecursive() const
 }
 
 
+namespace
+{
+// Caller holds the backlink mutex. The callback returns whether to traverse this parent.
+template<typename Visitor>
+void walkAttachedBacklinksLocked(
+    const std::shared_ptr<Internal::RecomputeBacklinkTarget>& root, const Visitor& visit)
+{
+    std::stack<std::shared_ptr<Internal::RecomputeBacklinkTarget>> pending;
+    pending.push(root);
+    while (!pending.empty()) {
+        auto token = std::move(pending.top());
+        pending.pop();
+        for (std::size_t index = 0; index < token->inList.size(); ++index) {
+            auto target = Internal::lockAttachedRecomputeTargetLocked(token->recomputeBacklinks[index].dependent);
+            if (target && visit(token->inList[index], target)) {
+                pending.push(std::move(target));
+            }
+        }
+    }
+}
+}  // namespace
+
+void DocumentObject::visitInList(const bool recursive,
+                                 const std::function<void(DocumentObject&)>& visitor) const
+{
+    std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> parents;
+    {
+        std::unordered_set<DocumentObject*> seen;
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        if (const auto hook = Internal::inListExAdjacencyTestHook().load(std::memory_order_acquire)) {
+            hook(*this);
+        }
+        walkAttachedBacklinksLocked(_recomputeBacklinkTarget, [&](auto* object, const auto& target) {
+            if (recursive && !seen.insert(object).second) {
+                return false;
+            }
+            parents.emplace_back(object, Internal::RecomputeObjectAttachment {
+                target, target->lifetimeGate, target->ownerDocument, target->attachmentId});
+            return recursive;
+        });
+    }
+    for (const auto& [object, attachment] : parents) {
+        if (auto read = Document::readAttachedObject(attachment, object)) {
+            visitor(*object);
+        }
+    }
+}
+
 // More efficient algorithm to find the recursive inList of an object,
 // including possible external parents.  One shortcoming of this algorithm is
 // it does not detect cyclic reference, althgouth it won't crash either.
@@ -909,26 +972,15 @@ void DocumentObject::getInListEx(std::set<App::DocumentObject*>& inSet,
         return;
     }
 
-    std::stack<std::shared_ptr<Internal::RecomputeBacklinkTarget>> pendings;
-    pendings.push(_recomputeBacklinkTarget);
-    while (!pendings.empty()) {
-        const auto token = pendings.top();
-        pendings.pop();
-        for (std::size_t index = 0; index < token->inList.size(); ++index) {
-            auto target = token->recomputeBacklinks[index].dependent.lock();
-            if (!target || !target->attached) {
-                continue;
-            }
-            auto* object = token->inList[index];
-            if (!inSet.insert(object).second) {
-                continue;
-            }
-            pendings.push(std::move(target));
-            if (inList) {
-                inList->push_back(object);
-            }
+    walkAttachedBacklinksLocked(_recomputeBacklinkTarget, [&](auto* object, const auto&) {
+        if (!inSet.insert(object).second) {
+            return false;
         }
-    }
+        if (inList) {
+            inList->push_back(object);
+        }
+        return true;
+    });
 }
 
 // Fully mimics getInListExProp(std::set<App::DocumentObject*>& inSet, bool
@@ -1841,57 +1893,240 @@ std::vector<std::string> DocumentObject::getSubObjects(int reason) const
     return ret;
 }
 
-std::vector<std::pair<App::DocumentObject*, std::string>>
-DocumentObject::getParents(int depth) const
+DocumentObject::ParentPaths DocumentObject::getParents(int depth) const
 {
-    std::vector<std::pair<App::DocumentObject*, std::string>> ret;
-    if (!isAttachedToDocument() || !GetApplication().checkLinkDepth(depth, MessageOption::Throw)) {
-        return ret;
+    return readAttachedParents(this, depth).paths;
+}
+
+DocumentObject::AdmittedParents DocumentObject::readParents(int depth) const
+{
+    return readAttachedParents(this, depth);
+}
+
+void DocumentObject::visitParents(int depth, const std::function<void(ParentPaths&&)>& visitor) const
+{
+    auto result = readAttachedParents(this, depth);
+    visitor(std::move(result.paths));
+}
+
+std::shared_ptr<DocumentObject> DocumentObject::retainAttachedObject(const DocumentObject* object)
+{
+    auto read = Document::readAttachedObject(object);
+    if (!read) {
+        return {};
+    }
+    auto* attached = read->object();
+    return {std::shared_ptr<Document::XLinkObjectRead>(std::move(read)), attached};
+}
+
+DocumentObject::AttachedObjectRead DocumentObject::readAttachedObject(const DocumentObject* object)
+{
+    AttachedObjectRead result;
+    auto read = Document::readAttachedObject(object);
+    if (!read) {
+        return result;
+    }
+    struct Guard
+    {
+        std::unique_ptr<Document::XLinkObjectRead> objectRead;
+        Document::ModelReadScope modelRead;
+
+        Guard(std::unique_ptr<Document::XLinkObjectRead> objectRead, Document& document)
+            : objectRead(std::move(objectRead))
+            , modelRead(document, "Object document is busy. Retry when its edit finishes.")
+        {}
+    };
+    const auto* attached = read->object();
+    result.admission = std::make_shared<Guard>(std::move(read), *attached->getDocument());
+    result.object = attached;
+    return result;
+}
+
+void DocumentObject::visitAttachedObject(
+    const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor)
+{
+    if (const auto read = readAttachedObject(object)) {
+        visitor(*read.object);
+    }
+}
+
+bool DocumentObject::postAttachedPairToOwner(
+    const DocumentObject* object, const DocumentObject* other,
+    const std::function<void(DocumentObject&, const DocumentObject&)>& callback)
+{
+    const auto ownerAttachment = Internal::recomputeObjectAttachment(object);
+    if (!ownerAttachment) {
+        return false;
+    }
+    auto ownerRead = Document::readAttachedObject(*ownerAttachment, object);
+    if (!ownerRead) {
+        return true;
+    }
+    auto* lane = ownerRead->object()->getDocument()->executionLane();
+    if (!lane || lane->isOwnerThread()) {
+        return false;
+    }
+    const auto otherAttachment = Internal::recomputeObjectAttachment(other);
+    if (!otherAttachment) {
+        return true;
+    }
+    (void)lane->postToOwnerWhenIdle([ownerAttachment = *ownerAttachment,
+                                    otherAttachment = *otherAttachment, object, other, callback] {
+        try {
+            auto ownerRead = Document::readAttachedObject(ownerAttachment, object);
+            auto otherRead = Document::readAttachedObject(otherAttachment, other);
+            if (ownerRead && otherRead) {
+                callback(*ownerRead->object(), *otherRead->object());
+            }
+        }
+        catch (const Base::Exception& e) {
+            e.reportException();
+        }
+        catch (const std::exception& e) {
+            Base::Console().error("Deferred object update failed: {}\n", e.what());
+        }
+        catch (...) {
+            Base::Console().error("Deferred object update failed with an unknown exception\n");
+        }
+    });
+    return true;
+}
+
+DocumentObject::AdmittedParents
+DocumentObject::readAttachedParents(const DocumentObject* object, int depth)
+{
+    AdmittedParents result;
+    struct Guard
+    {
+        std::unordered_map<const DocumentObject*, std::unique_ptr<Document::XLinkObjectRead>> admitted;
+        std::unordered_map<Document*, std::unique_ptr<Document::ModelReadScope>> modelReads;
+    };
+    auto guard = std::make_shared<Guard>();
+    const auto admit = [&](const DocumentObject* candidate,
+                           const Internal::RecomputeObjectAttachment& attachment) {
+        if (guard->admitted.contains(candidate)) {
+            return true;
+        }
+        auto read = Document::readAttachedObject(attachment, candidate);
+        if (!read) {
+            return false;
+        }
+        guard->admitted.emplace(candidate, std::move(read));
+        return true;
+    };
+    const auto root = Internal::recomputeObjectAttachment(object);
+    if (!root || !admit(object, *root)) {
+        return result;
     }
 
-    std::string name(getNameInDocument());
-    name += ".";
-    for (auto parent : getInList()) {
-        if (!parent || !parent->isAttachedToDocument()) {
-            continue;
-        }
-
-        if (!parent->hasChildElement()
-            && !parent->hasExtension(GeoFeatureGroupExtension::getExtensionClassTypeId())) {
-            continue;
-        }
-
-        if (!parent->getSubObject(name.c_str())) {
-            continue;
-        }
-
-        auto links = GetApplication().getLinksTo(parent, App::GetLinkRecursive);
-        links.insert(parent);
-
-        for (auto parent : links) {
-            auto parents = parent->getParents(depth + 1);
-            if (parents.empty()) {
-                parents.emplace_back(parent, std::string());
+    auto& application = GetApplication();
+    const auto collect = [&](const auto& recurse, const DocumentObject& child,
+                             int level) -> ParentPaths {
+        application.checkLinkDepth(level, MessageOption::Throw);
+        std::string name;
+        std::vector<std::pair<DocumentObject*, Internal::RecomputeObjectAttachment>> parents;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            const auto& binding = *child._recomputeBacklinkTarget;
+            if (!binding.nameInDocument) {
+                return {};
             }
-
-            for (auto& v : parents) {
-                ret.emplace_back(v.first, v.second + name);
+            name = *binding.nameInDocument + ".";
+            for (const auto& backlink : binding.recomputeBacklinks) {
+                if (const auto token = Internal::lockAttachedRecomputeTargetLocked(backlink.dependent)) {
+                    parents.emplace_back(token->object, Internal::RecomputeObjectAttachment {
+                        token, token->lifetimeGate, token->ownerDocument, token->attachmentId});
+                }
             }
         }
+
+        ParentPaths result;
+        for (const auto& [parent, attachment] : parents) {
+            if (!admit(parent, attachment)) {
+                continue;
+            }
+            {
+                auto& document = *parent->getDocument();
+                Document::ModelReadScope parentRead(
+                    document, "Parent document is busy. Retry when its edit finishes.");
+                if ((!parent->hasChildElement()
+                     && !parent->hasExtension(GeoFeatureGroupExtension::getExtensionClassTypeId()))
+                    || !parent->getSubObject(name.c_str())) {
+                    continue;
+                }
+            }
+
+            std::set<DocumentObject*> links {parent};
+            {
+                auto admittedLinks = application.readLinksTo(parent, App::GetLinkRecursive);
+                for (auto* link : admittedLinks.links) {
+                    // The link search still holds the result while we retain it
+                    // for the recursive walk and final callback.
+                    if (const auto target = Internal::recomputeObjectAttachment(link);
+                        target && admit(link, *target)) {
+                        links.insert(link);
+                    }
+                }
+            }
+            for (auto* link : links) {
+                auto ancestors = recurse(recurse, *link, level + 1);
+                if (ancestors.empty()) {
+                    result.emplace_back(link, name);
+                }
+                else {
+                    for (auto& [ancestor, path] : ancestors) {
+                        result.emplace_back(ancestor, std::move(path) + name);
+                    }
+                }
+            }
+        }
+        return result;
+    };
+    result.paths = collect(collect, *object, depth);
+    const auto retainDocument = [&](Document* document) {
+        if (!guard->modelReads.contains(document)) {
+            guard->modelReads.emplace(document, std::make_unique<Document::ModelReadScope>(
+                *document, "Parent document is busy. Retry when its edit finishes."));
+        }
+    };
+    retainDocument(object->getDocument());
+    for (const auto& [parent, path] : result.paths) {
+        retainDocument(parent->getDocument());
     }
+    result.root = object;
+    result.admission = std::move(guard);
+    return result;
+}
 
-    return ret;
+void DocumentObject::visitAttachedParents(
+    const DocumentObject* object, int depth,
+    const std::function<void(const DocumentObject&, ParentPaths&&)>& visitor)
+{
+    if (auto result = readAttachedParents(object, depth)) {
+        visitor(*result.root, std::move(result.paths));
+    }
 }
 
 App::DocumentObject* DocumentObject::getFirstParent() const
 {
-    for (auto obj : getInList()) {
-        if (obj->hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
-            return obj;
+    App::DocumentObject* result = nullptr;
+    visitInList(false, [&](DocumentObject& obj) {
+        if (!result && obj.hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
+            result = &obj;
         }
-    }
+    });
+    return result;
+}
 
-    return nullptr;
+DocumentObject::AttachedObjectRead DocumentObject::readFirstParent() const
+{
+    AttachedObjectRead result;
+    visitInList(false, [&](DocumentObject& obj) {
+        if (!result && obj.hasExtension(App::GroupExtension::getExtensionClassTypeId(), true)) {
+            result = readAttachedObject(&obj);
+        }
+    });
+    return result;
 }
 
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,
@@ -2604,11 +2839,9 @@ std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const App::Property *
     }
 
     auto* objProp = freecad_cast<DocumentObject*>(prop->getContainer());
-    std::vector<App::DocumentObject*> inList = objProp->getInList();
-
-    for (auto* obj : inList) {
-        getPropertyUsesObj(uses, obj, prop);
-    }
+    objProp->visitInList(false, [&](DocumentObject& obj) {
+        getPropertyUsesObj(uses, &obj, prop);
+    });
 
     return uses;
 }

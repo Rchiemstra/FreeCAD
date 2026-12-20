@@ -169,7 +169,8 @@ PartDesign::Body* makeBodyActive(
     App::DocumentObject* parent = nullptr;
     std::string sub;
 
-    for (auto& v : body->getParents()) {
+    auto admittedParents = body->readParents();
+    for (auto& v : admittedParents.paths) {
         if (v.first->getDocument() != doc) {
             continue;
         }
@@ -183,12 +184,12 @@ PartDesign::Body* makeBodyActive(
 
     if (body) {
         auto _doc = parent ? parent->getDocument() : body->getDocument();
-        Gui::cmdGuiDocument(
-            _doc,
-            std::stringstream() << "ActiveView.setActiveObject('" << PDBODYKEY << "',"
-                                << Gui::Command::getObjectCmd(parent ? parent : body) << ",'" << sub
-                                << "')"
-        );
+        auto cmd = (std::stringstream() << "ActiveView.setActiveObject('" << PDBODYKEY << "',"
+                                        << Gui::Command::getObjectCmd(parent ? parent : body)
+                                        << ",'" << sub << "')")
+                       .str();
+        admittedParents = {};
+        Gui::cmdGuiDocument(_doc, cmd);
         return Gui::Application::Instance->activeView()
             ->getActiveObject<PartDesign::Body*>(PDBODYKEY, topParent, subname);
     }

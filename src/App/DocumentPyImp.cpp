@@ -2847,29 +2847,33 @@ Py::List DocumentPy::getTopologicalSortedObjects() const
 
 Py::List DocumentPy::getRootObjects() const
 {
-    std::vector<DocumentObject*> objs = getDocumentPtr()->getRootObjects();
     Py::List res;
-
-    for (auto obj : objs) {
-        // Note: Here we must force the Py::Object to own this Python object as getPyObject()
-        // increments the counter
-        res.append(Py::Object(obj->getPyObject(), true));
+    try {
+        getDocumentPtr()->visitRootObjects(false, [&](const auto& roots) {
+            for (auto* root : roots) {
+                res.append(Py::Object(root->getPyObject(), true));
+            }
+        });
     }
-
+    catch (const Base::Exception& error) {
+        throw Py::RuntimeError(error.what());
+    }
     return res;
 }
 
 Py::List DocumentPy::getRootObjectsIgnoreLinks() const
 {
-    std::vector<App::DocumentObject*> objs = getDocumentPtr()->getRootObjectsIgnoreLinks();
     Py::List res;
-
-    for (auto obj : objs) {
-        // Note: Here we must force the Py::Object to own this Python object as getPyObject()
-        // increments the counter
-        res.append(Py::Object(obj->getPyObject(), true));
+    try {
+        getDocumentPtr()->visitRootObjects(true, [&](const auto& roots) {
+            for (auto* root : roots) {
+                res.append(Py::Object(root->getPyObject(), true));
+            }
+        });
     }
-
+    catch (const Base::Exception& error) {
+        throw Py::RuntimeError(error.what());
+    }
     return res;
 }
 
@@ -3049,15 +3053,16 @@ PyObject* DocumentPy::getLinksTo(PyObject* args)
             obj = static_cast<DocumentObjectPy*>(pyobj)->getDocumentObjectPtr();
         }
 
-        std::set<DocumentObject*> links;
-        getDocumentPtr()->getLinksTo(links, obj, options, count);
-        Py::Tuple ret(links.size());
-        int i = 0;
-        for (auto o : links) {
-            ret.setItem(i++, Py::Object(o->getPyObject(), true));
-        }
-
-        return Py::new_reference_to(ret);
+        PyObject* result = nullptr;
+        getDocumentPtr()->visitLinksTo(obj, options, count, [&](const auto& links) {
+            Py::Tuple ret(links.size());
+            int i = 0;
+            for (auto* link : links) {
+                ret.setItem(i++, Py::Object(link->getPyObject(), true));
+            }
+            result = Py::new_reference_to(ret);
+        });
+        return result;
     }
     PY_CATCH
 }

@@ -116,6 +116,33 @@ class DocumentBasicCases(unittest.TestCase):
         self.assertEqual(self.Doc.getObject(obj.ID), obj)
         self.assertEqual(self.Doc.getObject(obj.ID + 1), None)
 
+    def testLinkSearchDistinguishesArrayElementsAndLinkedSubobjects(self):
+        get_array_elements = 2  # GetLinkArrayElement
+        get_linked_objects = 4  # GetLinkedObject
+        source = self.Doc.addObject("App::Part", "Source")
+        child = self.Doc.addObject("App::FeaturePython", "Child")
+        source.addObject(child)
+        array = self.Doc.addObject("App::Link", "Array")
+        array.LinkedObject = source
+        array.ShowElement = True
+        array.ElementCount = 3
+        self.Doc.recompute()
+        elements = array.ElementList
+        self.assertEqual(len(elements), 3)
+
+        self.assertCountEqual(self.Doc.getLinksTo(source), [array])
+        self.assertCountEqual(self.Doc.getLinksTo(source, get_array_elements), elements)
+        self.assertCountEqual(FreeCAD.getLinksTo(source), [array])
+        self.assertCountEqual(FreeCAD.getLinksTo(source, get_array_elements), elements)
+
+        sublink = self.Doc.addObject("App::Link", "SubLink")
+        sublink.setLink(source, "Child.")
+        self.Doc.recompute()
+        self.assertEqual(sublink.getLinkedObject(False), child)
+        self.assertCountEqual(self.Doc.getLinksTo(child), [sublink])
+        self.assertCountEqual(self.Doc.getLinksTo(child, get_linked_objects), [child])
+        self.assertCountEqual(self.Doc.getLinksTo(None), [array, sublink])
+
     def testCreateDestroy(self):
         # FIXME: Causes somehow a ref count error but it's _not_ FreeCAD.getDocument()!!!
         # If we remove the whole method no error appears.
@@ -458,6 +485,42 @@ class DocumentBasicCases(unittest.TestCase):
         else:
             self.assertTrue(False)
         del L2
+
+    def testSharedLinkGraphSurvivesRestore(self):
+        leaf = self.Doc.addObject("App::FeaturePython", "Leaf")
+        left = self.Doc.addObject("App::FeaturePython", "Left")
+        right = self.Doc.addObject("App::FeaturePython", "Right")
+        root = self.Doc.addObject("App::FeaturePython", "Root")
+        for node in (left, right):
+            node.addProperty("App::PropertyLink", "Source")
+            node.Source = leaf
+        root.addProperty("App::PropertyLinkList", "Sources")
+        root.Sources = [left, right]
+        self.Doc.recompute()
+
+        def verify():
+            leaf = self.Doc.getObject("Leaf")
+            root = self.Doc.getObject("Root")
+            self.assertCountEqual([obj.Name for obj in leaf.InList], ["Left", "Right"])
+            self.assertCountEqual([obj.Name for obj in leaf.InListRecursive], ["Left", "Right", "Root"])
+            self.assertCountEqual([obj.Name for obj in root.OutList], ["Left", "Right"])
+            self.assertCountEqual([obj.Name for obj in root.OutListRecursive], ["Leaf", "Left", "Right"])
+
+        verify()
+        self.saveAndRestore()
+        verify()
+
+    def testSubObjectListReturnsNestedPath(self):
+        root = self.Doc.addObject("App::Part", "RootPart")
+        nested = self.Doc.addObject("App::Part", "NestedPart")
+        child = self.Doc.addObject("App::FeaturePython", "ChildFeature")
+        root.addObject(nested)
+        nested.addObject(child)
+        self.Doc.recompute()
+
+        self.assertEqual(root.getSubObjectList(""), [root])
+        path = f"{nested.Name}.{child.Name}."
+        self.assertEqual(root.getSubObjectList(path), [root, nested, child])
 
     def testSubObject(self):
         obj = self.Doc.addObject("App::Origin", "Origin")

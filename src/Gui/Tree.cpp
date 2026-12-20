@@ -1862,7 +1862,7 @@ void TreeWidget::selectAllLinks(App::DocumentObject* obj)
         return;
     }
 
-    if (!obj || !obj->isAttachedToDocument()) {
+    if (!obj) {
         TREE_ERR("invalid object");
         return;
     }
@@ -1874,7 +1874,8 @@ void TreeWidget::selectAllLinks(App::DocumentObject* obj)
         _updateStatus(false);
     }
 
-    for (auto link : App::GetApplication().getLinksTo(obj, App::GetLinkRecursive)) {
+    auto admittedLinks = App::GetApplication().readLinksTo(obj, App::GetLinkRecursive);
+    for (auto link : admittedLinks.links) {
         if (!link || !link->isAttachedToDocument()) {
             TREE_ERR("invalid linked object");
             continue;
@@ -5282,7 +5283,8 @@ void TreeWidget::updateChildren(
         // When a property is marked as output, it will not touch its object,
         // and thus, its property change will not be propagated through
         // recomputation. So we have to manually check for each links here.
-        for (auto link : App::GetApplication().getLinksTo(obj, App::GetLinkRecursive)) {
+        auto admittedLinks = App::GetApplication().readLinksTo(obj, App::GetLinkRecursive);
+        for (auto link : admittedLinks.links) {
             if (ChangedObjects.contains(link)) {
                 continue;
             }
