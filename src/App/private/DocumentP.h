@@ -239,6 +239,10 @@ struct DocumentP
     // FileName is intentionally transient and can be changed by legacy callers;
     // a different path must therefore never reuse the old clean savepoint.
     std::string canonicalSavePath;
+    // SHA-256 of the canonical file bytes at the last restore or durable save.
+    // A canonical save refuses to replace different bytes written by another
+    // program instead of silently clobbering them.
+    std::string canonicalFileSha256;
     std::optional<TransactionFileChangeState> activeTransactionFileChanges;
     std::unordered_map<int, TransactionFileChangeState> transactionFileChanges;
     std::uint64_t nextFileChangeToken {1};
