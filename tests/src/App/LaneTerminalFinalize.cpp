@@ -1103,7 +1103,17 @@ TEST_F(LaneTerminalFinalize, boundRecomputeReportsPresentationFailure)
     const auto snapshot = recompute.wait(kTimeout);
     EXPECT_EQ(snapshot.state, DocumentRecomputeState::PartialFailure);
     EXPECT_NE(snapshot.diagnostic.find("test presentation finalization failure"), std::string::npos);
-    EXPECT_EQ(command.status().state, DocumentCommandState::Failed);
+    const auto commandSnapshot = command.status();
+    EXPECT_EQ(commandSnapshot.state, DocumentCommandState::Failed);
+    ASSERT_TRUE(commandSnapshot.recompute);
+    EXPECT_EQ(commandSnapshot.recompute->state,
+              DocumentCommandRecomputeState::PartialFailure);
+    EXPECT_EQ(commandSnapshot.recompute->diagnostic, commandSnapshot.diagnostic);
+    RecomputeHandle direct(
+        *document, static_cast<DocumentRecomputeId>(commandSnapshot.recompute->id));
+    const auto directSnapshot = direct.status();
+    EXPECT_EQ(directSnapshot.state, DocumentRecomputeState::PartialFailure);
+    EXPECT_EQ(directSnapshot.diagnostic, commandSnapshot.diagnostic);
     EXPECT_TRUE(recompute.poll());
     static_cast<void>(drain);
 }
@@ -1131,7 +1141,16 @@ TEST_F(LaneTerminalFinalize, boundRecomputeCancelsBeforeCoordinatorSubmission)
         EXPECT_EQ(snapshot.state, DocumentRecomputeState::Cancelled);
         EXPECT_EQ(snapshot.diagnostic, *reason ? reason : "command cancelled");
         EXPECT_TRUE(recompute.poll());
-        EXPECT_EQ(command.status().state, DocumentCommandState::Cancelled);
+        const auto commandSnapshot = command.status();
+        EXPECT_EQ(commandSnapshot.state, DocumentCommandState::Cancelled);
+        ASSERT_TRUE(commandSnapshot.recompute);
+        EXPECT_EQ(commandSnapshot.recompute->state, DocumentCommandRecomputeState::Cancelled);
+        EXPECT_EQ(commandSnapshot.recompute->diagnostic, commandSnapshot.diagnostic);
+        RecomputeHandle direct(
+            *document, static_cast<DocumentRecomputeId>(commandSnapshot.recompute->id));
+        const auto directSnapshot = direct.status();
+        EXPECT_EQ(directSnapshot.state, DocumentRecomputeState::Cancelled);
+        EXPECT_EQ(directSnapshot.diagnostic, commandSnapshot.diagnostic);
         static_cast<void>(drain);
     }
 }

@@ -1633,6 +1633,18 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         if (!diagnostic.empty()) {
             _active->snapshot.diagnostic = std::move(diagnostic);
         }
+        // A terminal command result is authoritative for its recompute observation.
+        if (_active->snapshot.recompute) {
+            auto& recompute = *_active->snapshot.recompute;
+            if (state == DocumentCommandState::Failed) {
+                recompute.state = DocumentCommandRecomputeState::PartialFailure;
+                recompute.diagnostic = _active->snapshot.diagnostic;
+            }
+            else if (state == DocumentCommandState::Cancelled) {
+                recompute.state = DocumentCommandRecomputeState::Cancelled;
+                recompute.diagnostic = _active->snapshot.diagnostic;
+            }
+        }
         if (_telemetry) {
             _telemetry->endWatchdog();
             _telemetry->clearProgress();
