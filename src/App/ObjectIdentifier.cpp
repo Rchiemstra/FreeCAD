@@ -85,7 +85,7 @@ struct ObjectIdentifier::ReadScope::State
         if (!readDocument(attachment.lifetimeGate.lock())) {
             return false;
         }
-        auto read = Document::readObjectAttachment(attachment, object);
+        auto read = Document::readAttachedObject(attachment, object);
         if (!read) {
             return false;
         }
@@ -135,7 +135,7 @@ struct ObjectIdentifier::ReadScope::State
         }
         std::unique_ptr<Document::XLinkObjectRead> match;
         for (const auto& [object, attachment] : attachments) {
-            auto read = Document::readObjectAttachment(attachment, object);
+            auto read = Document::readAttachedObject(attachment, object);
             if (read && strcmp(object->Label.getValue(), label) == 0) {
                 if (match) {
                     return {nullptr, true};
