@@ -102,7 +102,11 @@ class FreeCADInitContractTest(unittest.TestCase):
         self.assertIsInstance(FreeCAD.__cmake__, list)
         self.assertIsInstance(FreeCAD.__ModDirs__, list)
         self.assertTrue(all(isinstance(path, str) for path in FreeCAD.__ModDirs__))
-        self.assertIsInstance(FreeCAD.__ModCache__, list)
+        if FreeCAD.GuiUp:
+            # FreeCADGuiInit consumes and deletes the temporary discovery cache.
+            self.assertFalse(hasattr(FreeCAD, "__ModCache__"))
+        else:
+            self.assertIsInstance(FreeCAD.__ModCache__, list)
         self.assertIsInstance(FreeCAD.__MacroDirs__, list)
         self.assertTrue(hasattr(FreeCAD, "__path__"))
         self.assertTrue(all(isinstance(path, str) for path in FreeCAD.__path__))
