@@ -274,6 +274,7 @@ private:
     friend class Document;
     friend class DocInfo;
     friend class DocumentPy;
+    friend class ObjectIdentifier;
     // The lane's Edit command opens and closes its undo transaction here, so
     // the private native controls stay behind the coordinator.
     friend class DocumentExecutionLane;

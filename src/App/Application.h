@@ -1116,6 +1116,7 @@ private:
     activeCollaborationServiceLifetimeGates() const;
     friend class ApplicationPy;
     friend class DocumentObject;
+    friend class ObjectIdentifier;
     void unregisterCollaborationServiceLifetime(const DocumentCollaborationService* service);
 
     bool _isRestoring{false};

@@ -76,6 +76,27 @@ protected:
 
 namespace
 {
+class PartWithObservedSubObject final : public App::Part
+{
+public:
+    App::DocumentObject* getSubObject(const char* subname,
+                                     PyObject** pyObj = nullptr,
+                                     Base::Matrix4D* mat = nullptr,
+                                     bool transform = true,
+                                     int depth = 0) const override
+    {
+        if (observe) {
+            ++observations;
+            allAdmitted = allAdmitted && getDocument()->collaborationService().closeAdmissionActive();
+        }
+        return App::Part::getSubObject(subname, pyObj, mat, transform, depth);
+    }
+
+    bool observe {false};
+    mutable int observations {0};
+    mutable bool allAdmitted {true};
+};
+
 class GroupWithObservedWrapper final : public DocumentObjectGroup
 {
 public:
@@ -118,6 +139,265 @@ public:
     mutable bool sawObjectAdmission {false};
 };
 }  // namespace
+
+TEST_F(DocumentObjectTest, documentIdentifierResolvesNamesLabelsAndAmbiguity)
+{
+    auto& application = App::GetApplication();
+    const auto firstName = application.getUniqueDocumentName("DocumentLookupFirst");
+    const auto secondName = application.getUniqueDocumentName("DocumentLookupSecond");
+    auto* first = application.newDocument(firstName.c_str());
+    auto* second = application.newDocument(secondName.c_str());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const auto closeDocuments = qScopeGuard([&] {
+        if (application.getDocument(secondName.c_str())) {
+            application.closeDocument(secondName.c_str());
+        }
+        if (application.getDocument(firstName.c_str())) {
+            application.closeDocument(firstName.c_str());
+        }
+    });
+
+    auto* owner = _doc->addObject<App::FeatureTest>("LookupOwner");
+    ASSERT_NE(owner, nullptr);
+    const ObjectIdentifier identifier(owner);
+    const auto lookup = [&](std::string value, bool quoted, bool forced, bool* ambiguous) {
+        ObjectIdentifier::ReadScope scope;
+        auto* document = identifier.getDocument(
+            ObjectIdentifier::String(std::move(value), quoted, forced), ambiguous);
+        if (document) {
+            EXPECT_TRUE(document->collaborationService().closeAdmissionActive());
+        }
+        return document;
+    };
+    bool ambiguous = false;
+    first->Label.setValue("First Lookup Label");
+    second->Label.setValue("Second Lookup Label");
+    EXPECT_EQ(lookup(firstName, false, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup("First Lookup Label", true, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    const auto labelOnly = application.getUniqueDocumentName("DocumentLookupLabelOnly");
+    first->Label.setValue(labelOnly.c_str());
+    EXPECT_EQ(lookup(labelOnly, false, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup(labelOnly, false, true, &ambiguous), nullptr);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup(labelOnly, true, true, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    first->Label.setValue(firstName.c_str());
+    EXPECT_EQ(lookup(firstName, false, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    first->Label.setValue("Relabeled Lookup Document");
+    EXPECT_EQ(lookup("First Lookup Label", true, false, &ambiguous), nullptr);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup("Relabeled Lookup Document", true, false, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    second->Label.setValue("Relabeled Lookup Document");
+    ASSERT_STREQ(first->Label.getValue(), second->Label.getValue());
+    EXPECT_EQ(lookup("Relabeled Lookup Document", true, false, &ambiguous), nullptr);
+    EXPECT_TRUE(ambiguous);
+    EXPECT_EQ(lookup("Relabeled Lookup Document", true, false, nullptr), nullptr);
+    ambiguous = false;
+    EXPECT_EQ(lookup(firstName, false, true, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+
+    second->Label.setValue(firstName.c_str());
+    ambiguous = false;
+    EXPECT_EQ(lookup(firstName, false, false, &ambiguous), nullptr);
+    EXPECT_TRUE(ambiguous);
+    EXPECT_EQ(lookup(firstName, false, false, nullptr), nullptr);
+    ambiguous = false;
+    EXPECT_EQ(lookup(firstName, false, true, &ambiguous), first);
+    EXPECT_FALSE(ambiguous);
+    EXPECT_EQ(lookup(firstName, true, false, &ambiguous), second);
+    EXPECT_FALSE(ambiguous);
+}
+
+TEST_F(DocumentObjectTest, unboundIdentifierResolvesOnlyExplicitDocument)
+{
+    const ObjectIdentifier identifier;
+    const ObjectIdentifier::String documentName(_doc->getName(), false, true);
+    const auto missingName = App::GetApplication().getUniqueDocumentName("MissingLookupDocument");
+    const ObjectIdentifier::String missingDocument(missingName, false, true);
+
+    const auto checkLookup = [&] {
+        EXPECT_EQ(identifier.getDocument(), nullptr);
+        EXPECT_EQ(identifier.getDocumentObject(), nullptr);
+        EXPECT_EQ(identifier.getProperty(), nullptr);
+        EXPECT_EQ(identifier.getDocument(documentName), _doc);
+        EXPECT_EQ(identifier.getDocument(missingDocument), nullptr);
+        EXPECT_EQ(identifier.getDocument(documentName), _doc);
+    };
+    checkLookup();
+    {
+        ObjectIdentifier::ReadScope scope;
+        checkLookup();
+    }
+}
+
+TEST_F(DocumentObjectTest, scopedDetachedIdentifierHasNoDocumentOrProperty)
+{
+    App::FeatureTest detached;
+    ObjectIdentifier identifier(&detached, true);
+    identifier.addComponent(ObjectIdentifier::SimpleComponent("Distance"));
+
+    ObjectIdentifier::ReadScope scope;
+    EXPECT_EQ(identifier.getDocument(), nullptr);
+    EXPECT_EQ(identifier.getDocumentObject(), nullptr);
+    EXPECT_EQ(identifier.getProperty(), nullptr);
+}
+
+TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
+{
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Document");
+    const bool previous = preferences->GetBool("DuplicateLabels");
+    preferences->SetBool("DuplicateLabels", true);
+    const auto restorePreferences = qScopeGuard([&] { preferences->SetBool("DuplicateLabels", previous); });
+    auto* owner = _doc->addObject<App::FeatureTest>("Owner");
+    auto* first = _doc->addObject<App::FeatureTest>("First");
+    auto* second = _doc->addObject<App::FeatureTest>("Second");
+    ASSERT_TRUE(owner && first && second);
+    first->Label.setValue("Shared Label");
+    second->Label.setValue("Other Label");
+    const auto firstAttachment = Internal::recomputeObjectAttachment(first);
+    const auto secondAttachment = Internal::recomputeObjectAttachment(second);
+    ASSERT_TRUE(firstAttachment && secondAttachment);
+    const auto readers = [](const auto& attachment) {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        const auto token = attachment.target.lock();
+        return token ? token->xlinkReaders : 0U;
+    };
+    const auto firstBaseline = readers(*firstAttachment);
+    const auto secondBaseline = readers(*secondAttachment);
+    const auto lookup = [&](const char* label) {
+        ObjectIdentifier id(owner);
+        id.setDocumentObjectName(ObjectIdentifier::String(label, true), true);
+        return id;
+    };
+    const auto shared = lookup("Shared Label");
+    const auto missing = lookup("Missing Label");
+    EXPECT_EQ(shared.getDocumentObject(), first);
+    EXPECT_EQ(missing.getDocumentObject(), nullptr);
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(shared.getDocumentObject(), first);
+        EXPECT_GT(readers(*firstAttachment), firstBaseline);
+        EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    }
+    EXPECT_EQ(readers(*firstAttachment), firstBaseline);
+    EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(missing.getDocumentObject(), nullptr);
+        EXPECT_EQ(readers(*firstAttachment), firstBaseline);
+        EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    }
+    second->Label.setValue("Shared Label");
+    ASSERT_STREQ(first->Label.getValue(), second->Label.getValue());
+    EXPECT_EQ(shared.getDocumentObject(), nullptr);
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(shared.getDocumentObject(), nullptr);
+        EXPECT_EQ(readers(*firstAttachment), firstBaseline);
+        EXPECT_EQ(readers(*secondAttachment), secondBaseline);
+    }
+}
+
+TEST_F(DocumentObjectTest, nestedObjectIdentifierResolvesPropertyWithAndWithoutReadScope)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("Owner");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* child = _doc->addObject<App::FeatureTest>("Child");
+    ASSERT_TRUE(owner && group && child);
+    ASSERT_FALSE(group->addObject(child).empty());
+
+    const auto lookup = [&](const char* path) {
+        ObjectIdentifier id(owner, std::string("Distance"));
+        id.setDocumentObjectName(group, true, ObjectIdentifier::String(path));
+        return id;
+    };
+    const auto nested = lookup("Child.");
+    const auto missing = lookup("Missing.");
+    EXPECT_EQ(nested.getProperty(), &child->Distance);
+    EXPECT_EQ(missing.getProperty(), nullptr);
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(nested.getProperty(), &child->Distance);
+        EXPECT_EQ(missing.getProperty(), nullptr);
+    }
+}
+
+TEST_F(DocumentObjectTest, scopedObjectIdentifierResolvesLinkedChildInAnotherDocument)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("IdentifierLinkedChild");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] { application.closeDocument(foreignName.c_str()); });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("local.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+
+    auto* owner = _doc->addObject<App::FeatureTest>("Owner");
+    auto* link = _doc->addObject<App::Link>("ForeignLink");
+    auto ownedGroup = std::make_unique<PartWithObservedSubObject>();
+    auto* group = ownedGroup.get();
+    ASSERT_TRUE(foreign->addObject(group, "Group"));
+    ownedGroup.release();
+    auto* child = foreign->addObject<App::FeatureTest>("Child");
+    ASSERT_TRUE(owner && link && child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    link->LinkedObject.setValue(group);
+
+    ObjectIdentifier identifier(owner, std::string("Distance"));
+    identifier.setDocumentObjectName(link, true, ObjectIdentifier::String("Child."));
+    group->observe = true;
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(identifier.getProperty(), &child->Distance);
+        EXPECT_GT(group->observations, 0);
+        EXPECT_TRUE(group->allAdmitted);
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
+    }
+    group->observe = false;
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(foreign->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentObjectTest, localShorthandAndExplicitLookupAgree)
+{
+    auto* owner = _doc->addObject<App::FeatureTest>("LookupOwner");
+    auto* other = _doc->addObject<App::FeatureTest>("OtherLookup");
+    ASSERT_TRUE(owner && other);
+    other->Label.setValue("Other Lookup Label");
+
+    ObjectIdentifier shorthand(owner, false);
+    for (const auto* component : {"Placement", "Base", "x"}) {
+        shorthand.addComponent(ObjectIdentifier::SimpleComponent(component));
+    }
+    const auto explicitName = ObjectIdentifier::parse(owner, "OtherLookup.Distance");
+    const auto explicitLabel = ObjectIdentifier::parse(owner, "<<Other Lookup Label>>.Distance");
+
+    const auto checkLookup = [&] {
+        EXPECT_EQ(shorthand.getProperty(), &owner->Placement);
+        EXPECT_EQ(explicitName.getProperty(), &other->Distance);
+        EXPECT_EQ(explicitLabel.getProperty(), &other->Distance);
+        EXPECT_EQ(shorthand.getProperty(), &owner->Placement);
+    };
+    checkLookup();
+    {
+        ObjectIdentifier::ReadScope scope;
+        checkLookup();
+    }
+}
 
 TEST_F(DocumentObjectTest, pythonBacklinksRetainEachReturnedObject)
 {
