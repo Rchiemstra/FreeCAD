@@ -473,12 +473,16 @@ void PropertyPythonObject::restoreObject(Base::XMLReader& reader)
 void PropertyPythonObject::preserveUnresolvedProxy(
     const std::string& module,
     const std::string& className,
-    const std::string& value
+    const std::string& value,
+    bool hasObject,
+    bool hasVobject
 )
 {
     unresolvedModule = module;
     unresolvedClass = className;
     unresolvedValue = value;
+    unresolvedHasObject = hasObject;
+    unresolvedHasVobject = hasVobject;
     hasUnresolvedProxy = true;
 }
 
@@ -487,6 +491,8 @@ void PropertyPythonObject::discardUnresolvedProxy()
     unresolvedModule.clear();
     unresolvedClass.clear();
     unresolvedValue.clear();
+    unresolvedHasObject = false;
+    unresolvedHasVobject = false;
     hasUnresolvedProxy = false;
 }
 
@@ -501,7 +507,12 @@ void PropertyPythonObject::Save(Base::Writer& writer) const
                         << R"(" encoded="yes")"
                         << " module=\"" << unresolvedModule << "\""
                         << " class=\"" << unresolvedClass << "\"";
-        saveObject(writer);
+        if (unresolvedHasObject) {
+            writer.Stream() << " object=\"yes\"";
+        }
+        if (unresolvedHasVobject) {
+            writer.Stream() << " vobject=\"yes\"";
+        }
         writer.Stream() << "/>" << std::endl;
         return;
     }
@@ -556,6 +567,10 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         else {
             buffer = decodeValue(buffer);
         }
+        const bool savedObject = reader.hasAttribute("object")
+            && strcmp(reader.getAttribute<const char*>("object"), "yes") == 0;
+        const bool savedVobject = reader.hasAttribute("vobject")
+            && strcmp(reader.getAttribute<const char*>("vobject"), "yes") == 0;
 
         Base::PyGILStateLocker lock;
         Document::PropertyMutationFrameGuard frameGuard(
@@ -615,7 +630,7 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
                 " state so saving does not remove it.\n",
                 proxy_class,
                 proxy_module);
-            preserveUnresolvedProxy(proxy_module, proxy_class, buffer);
+            preserveUnresolvedProxy(proxy_module, proxy_class, buffer, savedObject, savedVobject);
             restored_object = Py::None();
             replace_object = true;
             load_failed = true;
@@ -625,7 +640,13 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
             Py::Object parsed;
             if (!parseString(buffer, parsed)) {
                 if (has_proxy) {
-                    preserveUnresolvedProxy(proxy_module, proxy_class, buffer);
+                    preserveUnresolvedProxy(
+                        proxy_module,
+                        proxy_class,
+                        buffer,
+                        savedObject,
+                        savedVobject
+                    );
                 }
                 return;
             }
@@ -695,6 +716,8 @@ Property* PropertyPythonObject::Copy() const
     p->unresolvedModule = unresolvedModule;
     p->unresolvedClass = unresolvedClass;
     p->unresolvedValue = unresolvedValue;
+    p->unresolvedHasObject = unresolvedHasObject;
+    p->unresolvedHasVobject = unresolvedHasVobject;
     p->hasUnresolvedProxy = hasUnresolvedProxy;
     return p;
 }
@@ -712,6 +735,8 @@ void PropertyPythonObject::Paste(const Property& from)
         this->unresolvedModule = source.unresolvedModule;
         this->unresolvedClass = source.unresolvedClass;
         this->unresolvedValue = source.unresolvedValue;
+        this->unresolvedHasObject = source.unresolvedHasObject;
+        this->unresolvedHasVobject = source.unresolvedHasVobject;
         this->hasUnresolvedProxy = source.hasUnresolvedProxy;
         hasSetValue();
     }
