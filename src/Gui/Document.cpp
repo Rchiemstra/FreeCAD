@@ -3192,18 +3192,18 @@ bool Document::askIfSavingFailed(const QString& error)
     return false;
 }
 
-Document::OlderVersionSaveResult Document::warnIfOlderVersion()
+bool Document::warnIfOlderVersion(bool& saveAsHandled)
 {
     // Skip warning if no GUI (headless/scripted mode)
     if (!getMainWindow()) {
-        return OlderVersionSaveResult::Continue;
+        return true;
     }
 
     // Check if version checking is disabled in preferences
     if (App::GetApplication()
             .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document")
             ->GetBool("DisableVersionCheckOnSave", false)) {
-        return OlderVersionSaveResult::Continue;
+        return true;
     }
 
     // Get document version info
@@ -3226,7 +3226,7 @@ Document::OlderVersionSaveResult Document::warnIfOlderVersion()
         currentMinor = std::stoi(config["BuildVersionMinor"]);
     }
     else {
-        return OlderVersionSaveResult::Continue;
+        return true;
     }
 
     // Warn if the document was created with an older version or has no version info
@@ -3269,15 +3269,15 @@ Document::OlderVersionSaveResult Document::warnIfOlderVersion()
             }
         }
         else if (msgBox.clickedButton() == saveAsButton) {
-            return saveAs() ? OlderVersionSaveResult::SavedAs
-                            : OlderVersionSaveResult::Cancelled;
+            saveAsHandled = true;
+            return saveAs();
         }
 
         if (ret == QMessageBox::Cancel) {
-            return OlderVersionSaveResult::Cancelled;
+            return false;
         }
     }
-    return OlderVersionSaveResult::Continue;
+    return true;
 }
 
 /// Save the document
@@ -3285,12 +3285,10 @@ bool Document::save()
 {
     if (d->_pcDocument->isSaved()) {
         // Warn if this document was created with an older FreeCAD version
-        const auto olderVersionResult = warnIfOlderVersion();
-        if (olderVersionResult == OlderVersionSaveResult::Cancelled) {
-            return false;
-        }
-        if (olderVersionResult == OlderVersionSaveResult::SavedAs) {
-            return true;
+        bool saveAsHandled = false;
+        const bool saveResult = warnIfOlderVersion(saveAsHandled);
+        if (!saveResult || saveAsHandled) {
+            return saveResult;
         }
 
         try {
