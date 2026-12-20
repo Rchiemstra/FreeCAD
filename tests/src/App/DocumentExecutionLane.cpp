@@ -2076,7 +2076,7 @@ _s217['late'].write_bytes(b'old destination')
         App::DocumentCommandHandle handle(id, doc()->executionHandle().identity());
         {
             std::unique_lock lock(gate->mutex);
-            const std::size_t expected = gate->entered + 1;
+            const std::size_t expected = gate->released + 1;
             ASSERT_TRUE(gate->cv.wait_for(lock, 30s, [&] {
                 return gate->entered >= expected;
             }));
