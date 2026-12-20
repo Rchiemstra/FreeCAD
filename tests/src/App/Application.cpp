@@ -117,6 +117,41 @@ TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
     }
 }
 
+TEST(ApplicationCommandLineTest, ResponseFileSupportsHelpOption)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QFile response(directory.filePath(QStringLiteral("help.rsp")));
+    ASSERT_TRUE(response.open(QIODevice::WriteOnly));
+    const QByteArray contents = "--help\n";
+    ASSERT_EQ(response.write(contents), contents.size());
+    response.close();
+
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
+        environment.insert(QString::fromLatin1(name), directory.path());
+    }
+    for (const auto& arguments : {QStringList {QStringLiteral("--response-file"),
+                                             QStringLiteral("help.rsp")},
+                                  QStringList {QStringLiteral("@help.rsp")}}) {
+        SCOPED_TRACE(arguments.join(' ').toStdString());
+        QProcess process;
+        process.setWorkingDirectory(directory.path());
+        process.setProcessEnvironment(environment);
+        process.start(QString::fromUtf8(FREECAD_CMD_PATH), arguments);
+        ASSERT_TRUE(process.waitForStarted());
+        process.closeWriteChannel();
+        ASSERT_TRUE(process.waitForFinished(30000));
+        const auto output = process.readAllStandardOutput();
+        const auto errors = process.readAllStandardError();
+        EXPECT_EQ(process.exitStatus(), QProcess::NormalExit);
+        EXPECT_EQ(process.exitCode(), 0) << errors.toStdString();
+        EXPECT_TRUE(output.contains("Usage: FreeCAD [options]")) << output.toStdString();
+        EXPECT_TRUE(output.contains("--help")) << output.toStdString();
+        EXPECT_TRUE(errors.isEmpty()) << errors.toStdString();
+    }
+}
+
 namespace
 {
 QString consoleExecutable()
