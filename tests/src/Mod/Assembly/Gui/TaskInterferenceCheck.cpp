@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -27,6 +28,7 @@
 #include <QtGlobal>
 
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/Link.h>
 #include <App/Property.h>
@@ -59,6 +61,30 @@
 #include <Mod/Spreadsheet/App/Sheet.h>
 #include <Mod/Part/Gui/ViewProviderPreviewExtension.h>
 #include <src/App/InitApplication.h>
+
+namespace AssemblyGui::Tests
+{
+class AdmissionRecordingLink : public App::PropertyLink
+{
+    TYPESYSTEM_HEADER_WITH_OVERRIDE();
+public:
+    App::Document* document = nullptr;
+    mutable std::optional<bool> firstAdmission;
+
+    void getLinks(std::vector<App::DocumentObject*>& objects,
+                  bool all = false,
+                  std::vector<std::string>* subs = nullptr,
+                  bool newStyle = true) const override
+    {
+        if (document && !firstAdmission.has_value()) {
+            firstAdmission = document->collaborationService().closeAdmissionActive();
+        }
+        App::PropertyLink::getLinks(objects, all, subs, newStyle);
+    }
+};
+}  // namespace AssemblyGui::Tests
+
+TYPESYSTEM_SOURCE(AssemblyGui::Tests::AdmissionRecordingLink, App::PropertyLink)
 
 namespace
 {
@@ -289,6 +315,11 @@ protected:
             new QApplication(argc, argv);
         }
         tests::initApplication();
+        static const bool registered = [] {
+            AssemblyGui::Tests::AdmissionRecordingLink::init();
+            return true;
+        }();
+        (void)registered;
         // Minimal Inventor bootstrap for SoPreviewShape (no Gui::Application / MainWindow).
         if (!SoDB::isInitialized()) {
             SoDB::init();
@@ -332,6 +363,23 @@ protected:
     Assembly::AssemblyObject* _assembly = nullptr;
     std::string _docName;
 };
+
+TEST_F(TaskInterferenceCheckTest, dependencySubscriptionReadsTheHostUnderAdmission)
+{
+    auto* dependency = _doc->addObject<App::DocumentObject>("Dependency");
+    ASSERT_NE(dependency, nullptr);
+    auto* probe = dynamic_cast<AssemblyGui::Tests::AdmissionRecordingLink*>(
+        _assembly->addDynamicProperty("AssemblyGui::Tests::AdmissionRecordingLink", "AdmissionProbe"));
+    ASSERT_NE(probe, nullptr);
+    probe->setValue(dependency);
+    _assembly->clearOutListCache();
+    probe->document = _doc;
+
+    AssemblyGui::TaskInterferenceCheck task(_assembly);
+
+    ASSERT_TRUE(probe->firstAdmission.has_value());
+    EXPECT_TRUE(*probe->firstAdmission);
+}
 
 TEST_F(TaskInterferenceCheckTest, bThenALateFinishDoesNotMutateNewerUiState)
 {

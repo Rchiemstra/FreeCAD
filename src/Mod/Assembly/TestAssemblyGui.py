@@ -10,7 +10,7 @@ from AssemblyTests.TestComponentPattern import TestComponentPatternGui
 from AssemblyTests.TestExtractComponent import TestExtractComponentGui
 from AssemblyTests.TestCommandCreateView import TestCommandCreateView
 from AssemblyTests.TestCommandInsertLink import TestCommandInsertLink
-from AssemblyTests.TestCore import TestAssemblyTaskWatchersGui, TestCoreGui
+from AssemblyTests.TestCore import TestCoreGui
 from AssemblyTests.TestOverlayIconsAndOrigin import TestOverlayIconsAndOriginGui
 from AssemblyTests.TestPreferencesImport import TestPreferencesImportGui
 from AssemblyTests.TestReviewNotes import TestReviewNotesVisibilityGui
@@ -26,7 +26,6 @@ if App.ConfigGet("TestCase").startswith("TestAssemblyGui"):
     sys.stdout = sys.__stdout__
 
 __all__ = [
-    "TestAssemblyTaskWatchersGui",
     "TestComponentPatternGui",
     "TestDragFeedbackGui",
     "TestExtractComponentGui",

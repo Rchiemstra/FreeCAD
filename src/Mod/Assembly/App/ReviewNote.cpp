@@ -251,22 +251,15 @@ Base::Placement placementOfObjectInOwner(App::Part* owner, App::DocumentObject* 
         return {};
     }
 
-    Base::Placement parentPlacement;
-    bool foundParent = false;
-    obj->visitParents(0, [&](App::DocumentObject::ParentPaths&& parents) {
-        for (const auto& parent : parents) {
-            if (parent.first == owner) {
-                parentPlacement = owner->getPlacementOf(parent.second, obj);
-                if (auto* ownerPlc = owner->getPlacementProperty()) {
-                    parentPlacement = ownerPlc->getValue().inverse() * parentPlacement;
-                }
-                foundParent = true;
-                break;
+    auto parents = obj->readParents();
+    for (const auto& parent : parents.paths) {
+        if (parent.first == owner) {
+            Base::Placement full = owner->getPlacementOf(parent.second, obj);
+            if (auto* ownerPlc = owner->getPlacementProperty()) {
+                return ownerPlc->getValue().inverse() * full;
             }
+            return full;
         }
-    });
-    if (foundParent) {
-        return parentPlacement;
     }
 
     if (owner->hasObject(obj, false)) {
