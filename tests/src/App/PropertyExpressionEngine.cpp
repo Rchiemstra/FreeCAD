@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <QScopeGuard>
 
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -20,6 +23,7 @@
 #include "App/DocumentObject.h"
 #include "App/DocumentObjectGroup.h"
 #include "App/Expression.h"
+#include "App/ExpressionParser.h"
 #include "App/FeatureTest.h"
 #include "App/GenericIsolatedRecompute.h"
 #include "App/RecomputeHandle.h"
@@ -32,8 +36,123 @@
 
 // clang-format off
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace App
+{
+AppExport void registerExpressionContainerUndoConnectTestHook(void (*hook)()) noexcept;
+}  // namespace App
+#endif
+
 namespace
 {
+struct CopyTracker
+{
+    int copiesCreated = 0;
+    int copiesDestroyed = 0;
+    int relabelsOnOriginals = 0;
+    int relabelsOnCopies = 0;
+    bool throwOnCopy = false;
+    int throwAtCopyNumber = 0;
+};
+
+class CopyTrackingExpression final: public App::NumberExpression
+{
+public:
+    CopyTrackingExpression(const App::DocumentObject* owner,
+                           double value,
+                           std::shared_ptr<CopyTracker> tracker,
+                           bool isCopy = false)
+        : App::NumberExpression(owner, Base::Quantity(value))
+        , tracker(std::move(tracker))
+        , isCopy(isCopy)
+    {
+        if (this->isCopy) {
+            ++this->tracker->copiesCreated;
+        }
+    }
+
+    ~CopyTrackingExpression() override
+    {
+        if (isCopy) {
+            ++tracker->copiesDestroyed;
+        }
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        if (tracker->throwOnCopy && tracker->copiesCreated + 1 >= tracker->throwAtCopyNumber) {
+            throw Base::RuntimeError("Injected expression copy failure");
+        }
+        return new CopyTrackingExpression(getOwner(), getValue(), tracker, true);
+    }
+
+    bool _relabeledDocument(const std::string& oldName,
+                            const std::string& newName,
+                            App::ExpressionVisitor& visitor) override
+    {
+        if (isCopy) {
+            ++tracker->relabelsOnCopies;
+        }
+        else {
+            ++tracker->relabelsOnOriginals;
+        }
+        return App::NumberExpression::_relabeledDocument(oldName, newName, visitor);
+    }
+
+private:
+    std::shared_ptr<CopyTracker> tracker;
+    bool isCopy = false;
+};
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+class ProbeExpressionContainer final: public App::PropertyExpressionContainer
+{
+public:
+    unsigned int getMemSize() const override
+    {
+        return 0;
+    }
+
+    App::Property* Copy() const override
+    {
+        return nullptr;
+    }
+
+    void Paste(const App::Property&) override {}
+
+    void getLinksTo(std::vector<App::ObjectIdentifier>&,
+                    App::DocumentObject*,
+                    const char*,
+                    bool) const override
+    {}
+
+    bool adjustLink(const std::set<App::DocumentObject*>&) override
+    {
+        return false;
+    }
+
+    App::Property* CopyOnLinkReplace(const App::DocumentObject*,
+                                     App::DocumentObject*,
+                                     App::DocumentObject*) const override
+    {
+        return nullptr;
+    }
+
+    std::map<App::ObjectIdentifier, const App::Expression*> getExpressions() const override
+    {
+        return {};
+    }
+
+    void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&&) override {}
+
+protected:
+    void onRelabeledDocument(const App::Document&) override {}
+    void onRenameDynamicProperty(const App::Property&, const char*) override {}
+    void onMoveDynamicProperty(const App::Property&, const App::DocumentObject&) override {}
+};
+#endif
+
 App::DocumentRecomputeId nextRecomputeId(App::Document& document)
 {
     App::DocumentRecomputeId id = 1;
@@ -132,6 +251,145 @@ TEST_F(PropertyExpressionEngineTest, executeCrossPropertyReference)
         "instead produced: target_value='" + std::to_string(target_value) + "' target_unit='" + target_unit + "'"
     ;
 }
+
+TEST(PropertyExpressionEngineCopyTest, copiesAnExpressionIndependently)
+{
+    tests::initApplication();
+    auto& application = App::GetApplication();
+    const auto name = application.getUniqueDocumentName("ExpressionCopy");
+    auto* document = application.newDocument(name.c_str());
+    ASSERT_NE(document, nullptr);
+    const auto closeDocument = qScopeGuard([&] { application.closeDocument(name.c_str()); });
+    auto* object = document->addObject<App::FeatureTest>("CopySource");
+    ASSERT_NE(object, nullptr);
+    const auto target = App::ObjectIdentifier::parse(object, "Float");
+    object->setExpression(target, std::shared_ptr<App::Expression>(App::Expression::parse(object, "4")));
+
+    {
+        std::unique_ptr<App::Property> snapshot(object->ExpressionEngine.Copy());
+        auto* copied = dynamic_cast<App::PropertyExpressionEngine*>(snapshot.get());
+        ASSERT_NE(copied, nullptr);
+        const auto originalExpressions = object->ExpressionEngine.getExpressions();
+        const auto copiedExpressions = copied->getExpressions();
+        ASSERT_EQ(originalExpressions.size(), 1U);
+        ASSERT_EQ(copiedExpressions.size(), 1U);
+        const auto* original = originalExpressions.begin()->second;
+        const auto* duplicate = copiedExpressions.begin()->second;
+        ASSERT_NE(original, nullptr);
+        ASSERT_NE(duplicate, nullptr);
+        EXPECT_NE(original, duplicate);
+        EXPECT_EQ(original->toString(), duplicate->toString());
+    }
+
+    object->ExpressionEngine.execute();
+    EXPECT_DOUBLE_EQ(object->Float.getValue(), 4.0);
+
+    document->openTransaction("Expression edit");
+    object->setExpression(target, std::shared_ptr<App::Expression>(App::Expression::parse(object, "8")));
+    document->commitTransaction();
+    ASSERT_TRUE(document->undo());
+    object->ExpressionEngine.execute();
+    EXPECT_DOUBLE_EQ(object->Float.getValue(), 4.0);
+}
+
+TEST(PropertyExpressionEngineCopyTest, freesAllocatedCopyWhenExpressionCopyThrows)
+{
+    tests::initApplication();
+    auto& application = App::GetApplication();
+    const auto name = application.getUniqueDocumentName("ExpressionCopyThrow");
+    auto* document = application.newDocument(name.c_str());
+    ASSERT_NE(document, nullptr);
+    const auto closeDocument = qScopeGuard([&] { application.closeDocument(name.c_str()); });
+    auto* object = document->addObject<App::FeatureTest>("CopyThrowSource");
+    ASSERT_NE(object, nullptr);
+
+    auto tracker = std::make_shared<CopyTracker>();
+    const auto floatPath = App::ObjectIdentifier::parse(object, "Float");
+    const auto integerPath = App::ObjectIdentifier::parse(object, "Integer");
+    object->setExpression(floatPath, std::make_shared<CopyTrackingExpression>(object, 4.0, tracker));
+    object->setExpression(integerPath, std::make_shared<CopyTrackingExpression>(object, 8.0, tracker));
+
+    ASSERT_EQ(tracker->copiesCreated, tracker->copiesDestroyed);
+    tracker->copiesCreated = 0;
+    tracker->copiesDestroyed = 0;
+    tracker->relabelsOnOriginals = 0;
+    tracker->relabelsOnCopies = 0;
+    tracker->throwOnCopy = true;
+    tracker->throwAtCopyNumber = 2;
+    EXPECT_THROW(static_cast<void>(object->ExpressionEngine.Copy()), Base::RuntimeError);
+    EXPECT_EQ(tracker->copiesCreated, 1);
+    EXPECT_EQ(tracker->copiesDestroyed, 1);
+
+    document->Label.setValue(name + "_Relabeled");
+    EXPECT_EQ(tracker->relabelsOnOriginals, 2);
+    EXPECT_EQ(tracker->relabelsOnCopies, 0);
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST(PropertyExpressionContainerRegistrationDeathTest, rollsBackAndRetriesOnSignalConnectFailure)
+{
+    const auto oldStyle = GTEST_FLAG_GET(death_test_style);
+    const auto restoreStyle = qScopeGuard([&] { GTEST_FLAG_SET(death_test_style, oldStyle); });
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+
+    ASSERT_EXIT(
+        ([] {
+            tests::initApplication();
+            auto& application = App::GetApplication();
+            const auto relabelBefore = application.signalRelabelDocument.num_slots();
+            const auto renameBefore = application.signalRenameDynamicProperty.num_slots();
+            const auto moveBefore = application.signalMoveDynamicProperty.num_slots();
+            const auto undoBefore = application.signalUndoDocument.num_slots();
+
+            static std::atomic<int> hookCalls {0};
+            hookCalls.store(0, std::memory_order_release);
+            App::registerExpressionContainerUndoConnectTestHook([] {
+                if (hookCalls.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                    throw Base::RuntimeError("Injected undo signal connect failure");
+                }
+            });
+            const auto clearHook = qScopeGuard([] {
+                App::registerExpressionContainerUndoConnectTestHook(nullptr);
+            });
+
+            EXPECT_THROW(
+                {
+                    ProbeExpressionContainer failed;
+                    (void)failed;
+                },
+                Base::RuntimeError);
+            EXPECT_EQ(hookCalls.load(std::memory_order_acquire), 1);
+            EXPECT_EQ(application.signalRelabelDocument.num_slots(), relabelBefore);
+            EXPECT_EQ(application.signalRenameDynamicProperty.num_slots(), renameBefore);
+            EXPECT_EQ(application.signalMoveDynamicProperty.num_slots(), moveBefore);
+            EXPECT_EQ(application.signalUndoDocument.num_slots(), undoBefore);
+
+            {
+                ProbeExpressionContainer retried;
+                (void)retried;
+            }
+            EXPECT_EQ(hookCalls.load(std::memory_order_acquire), 2);
+            EXPECT_EQ(application.signalRelabelDocument.num_slots(), relabelBefore + 1U);
+            EXPECT_EQ(application.signalRenameDynamicProperty.num_slots(), renameBefore + 1U);
+            EXPECT_EQ(application.signalMoveDynamicProperty.num_slots(), moveBefore + 1U);
+            EXPECT_EQ(application.signalUndoDocument.num_slots(), undoBefore + 1U);
+
+            {
+                ProbeExpressionContainer second;
+                (void)second;
+            }
+            EXPECT_EQ(hookCalls.load(std::memory_order_acquire), 2);
+            EXPECT_EQ(application.signalRelabelDocument.num_slots(), relabelBefore + 1U);
+            EXPECT_EQ(application.signalRenameDynamicProperty.num_slots(), renameBefore + 1U);
+            EXPECT_EQ(application.signalMoveDynamicProperty.num_slots(), moveBefore + 1U);
+            EXPECT_EQ(application.signalUndoDocument.num_slots(), undoBefore + 1U);
+
+            std::exit(::testing::Test::HasFailure() ? 1 : 0);
+        }()),
+        ::testing::ExitedWithCode(0),
+        "");
+}
+#endif
 
 class CrossDocumentExpressionRecomputeTest: public ::testing::Test
 {
