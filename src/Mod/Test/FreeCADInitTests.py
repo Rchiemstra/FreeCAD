@@ -109,10 +109,17 @@ class FreeCADInitContractTest(unittest.TestCase):
 
     def test_multiconfig_build_tree_startup(self) -> None:
         """Check the paths actually used by a marked multi-config command-line build."""
+        import os
         from pathlib import Path
 
         config = FreeCAD.ConfigGet("BuildTreeConfiguration")
         self.assertIsInstance(config, str)
+        bin_path = Path(FreeCAD.ConfigGet("BinPath")).resolve()
+        if (bin_path / ".freecad-build-tree").is_file():
+            self.assertEqual(config, bin_path.parent.name)
+        expected = os.environ.get("FREECAD_TEST_BUILD_TREE_CONFIG")
+        if expected is not None:
+            self.assertEqual(config, expected)
         if config:
             home = Path(FreeCAD.getHomePath()).resolve()
             self.assertTrue((home / config / "bin" / ".freecad-build-tree").is_file())
