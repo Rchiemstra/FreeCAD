@@ -505,11 +505,13 @@ void DocumentExecutionLane::cancelApplicationClose() noexcept
 void DocumentExecutionLane::commitApplicationClose() noexcept
 {
     std::deque<std::function<void(const std::function<void()>&)>> dropped;
+    decltype(_idleDispatchQueue) droppedIdle;
     {
         std::lock_guard lock(_mutex);
         _closeIrrevocable = true;
         _applicationClosing = true;
         dropped.swap(_dispatchQueue);
+        droppedIdle.swap(_idleDispatchQueue);
     }
     // Destroy dropped tasks outside _mutex so their promises break and any
     // captured destructors (for example LifecyclePin or PyGILStateLocker) run
@@ -897,11 +899,12 @@ void DocumentExecutionLane::threadMain()
             std::unique_lock lock(_mutex);
             _workAvailable.wait(lock, [this] {
                 return _shutdownRequested || _active.has_value()
-                    || (!_dispatchQueue.empty() && (!_applicationClosing || !_ownerDocumentAlive));
+                    || ((!_dispatchQueue.empty() || !_idleDispatchQueue.empty())
+                        && (!_applicationClosing || !_ownerDocumentAlive));
             });
         }
 
-        drainDispatchQueue();
+        drainDispatchQueue(true);
 
         std::unique_lock lock(_mutex);
         if (_active) {
@@ -936,14 +939,26 @@ void DocumentExecutionLane::threadMain()
     }
     // M5: drain any remaining queued dispatches so waiting threads are not
     // stranded with broken_promise or forever-blocked future::get().
-    drainDispatchQueue();
+    drainDispatchQueue(true);
 }
 
-void DocumentExecutionLane::drainDispatchQueue()
+void DocumentExecutionLane::enqueueIdleDispatch(
+    std::function<void(const std::function<void()>&)> task)
+{
+    std::lock_guard lock(_mutex);
+    if (ownerDispatchRejectedLocked()) {
+        throw DocumentWouldBlock("document execution lane is closing or shutting down");
+    }
+    _idleDispatchQueue.push_back(std::move(task));
+    _workAvailable.notify_one();
+}
+
+void DocumentExecutionLane::drainDispatchQueue(const bool allowIdleWork)
 {
     while (true) {
         std::function<void(const std::function<void()>&)> task;
         std::deque<std::function<void(const std::function<void()>&)>> dropped;
+        decltype(_idleDispatchQueue) droppedIdle;
         {
             std::lock_guard lock(_mutex);
             if (!_ownerDocumentAlive || (_shutdownRequested && _applicationClosing)) {
@@ -951,13 +966,20 @@ void DocumentExecutionLane::drainDispatchQueue()
                 // so their promises break instead of running against a deleted
                 // Document (M5 / N3).
                 dropped.swap(_dispatchQueue);
+                droppedIdle.swap(_idleDispatchQueue);
                 return;
             }
-            if (_applicationClosing || _dispatchQueue.empty()) {
+            if (_applicationClosing) {
                 return;
             }
-            task = std::move(_dispatchQueue.front());
-            _dispatchQueue.pop_front();
+            auto& queue = _dispatchQueue.empty() && allowIdleWork && !_active
+                ? _idleDispatchQueue
+                : _dispatchQueue;
+            if (queue.empty()) {
+                return;
+            }
+            task = std::move(queue.front());
+            queue.pop_front();
             ++_activeDispatchCount;
         }
         bool dispatchReleased = false;
@@ -1632,6 +1654,18 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         _active->snapshot.state = state;
         if (!diagnostic.empty()) {
             _active->snapshot.diagnostic = std::move(diagnostic);
+        }
+        // A terminal command result is authoritative for its recompute observation.
+        if (_active->snapshot.recompute) {
+            auto& recompute = *_active->snapshot.recompute;
+            if (state == DocumentCommandState::Failed) {
+                recompute.state = DocumentCommandRecomputeState::PartialFailure;
+                recompute.diagnostic = _active->snapshot.diagnostic;
+            }
+            else if (state == DocumentCommandState::Cancelled) {
+                recompute.state = DocumentCommandRecomputeState::Cancelled;
+                recompute.diagnostic = _active->snapshot.diagnostic;
+            }
         }
         if (_telemetry) {
             _telemetry->endWatchdog();

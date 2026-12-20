@@ -798,7 +798,11 @@ TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)
         std::this_thread::sleep_for(5ms);
     } while (std::chrono::steady_clock::now() < deadline);
 
-    EXPECT_TRUE(snapshot.terminal());
+    ASSERT_EQ(snapshot.state, App::DocumentCommandState::Completed) << snapshot.diagnostic;
+    ASSERT_TRUE(snapshot.recompute);
+    EXPECT_EQ(snapshot.recompute->state, App::DocumentCommandRecomputeState::Completed);
+    App::RecomputeHandle direct(*doc(), snapshot.recompute->id);
+    EXPECT_EQ(direct.status().state, App::DocumentRecomputeState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)
@@ -1271,6 +1275,22 @@ TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitRespectsIdsAndDeadlines)
     ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
     EXPECT_FALSE(lane->waitForActiveRecompute(id, std::chrono::steady_clock::now() + 1s));
     EXPECT_TRUE(recompute.wait(0ms).terminal());
+}
+
+TEST_F(DocumentExecutionLaneTest, IdleDispatchWaitsForActiveRecomputeToFinish)
+{
+    auto [command, id] = startBlockedRecompute();
+    auto* lane = doc()->executionLane();
+    auto deferred = lane->postToOwnerWhenIdle([command] { return command.status(); });
+    auto ordinary = lane->postToOwner([command] { return command.status(); });
+
+    ASSERT_EQ(ordinary.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    EXPECT_FALSE(ordinary.get().terminal());
+    EXPECT_EQ(deferred.wait_for(0ms), std::future_status::timeout);
+
+    _blocking->release();
+    ASSERT_EQ(deferred.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    EXPECT_EQ(deferred.get().state, App::DocumentCommandState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitOnOwnerReturnsWithoutBlockingThePump)
@@ -2838,6 +2858,7 @@ TEST_F(DocumentExecutionLaneTest, DrainDispatchQueueSkipsSubsequentTasksAfterRee
     auto task2Future = lanePin->postToOwner([&task2Ran] {
         task2Ran.store(true, std::memory_order_release);
     });
+    auto idleFuture = lanePin->postToOwnerWhenIdle([] {});
 
     {
         std::lock_guard lock(batchGate->mutex);
@@ -2860,6 +2881,9 @@ TEST_F(DocumentExecutionLaneTest, DrainDispatchQueueSkipsSubsequentTasksAfterRee
         << "drainDispatchQueue must not execute subsequent queued tasks after a task "
            "closes the owning document";
     EXPECT_TRUE(task2Dropped);
+    ASSERT_EQ(idleFuture.wait_for(0ms), std::future_status::ready);
+    EXPECT_THROW(idleFuture.get(), std::future_error);
+    EXPECT_THROW(static_cast<void>(lanePin->postToOwnerWhenIdle([] {})), App::DocumentWouldBlock);
     EXPECT_EQ(App::GetApplication().getDocument(closeDocName.c_str()), nullptr);
 }
 

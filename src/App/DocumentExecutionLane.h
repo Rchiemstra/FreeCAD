@@ -214,6 +214,17 @@ public:
         return std::move(future);
     }
 
+    /** Post work that requires a settled owner lane. Active commands and nested
+     * dispatch waits do not drain this queue. A successful close drops it.
+     */
+    template<typename Fn>
+    [[nodiscard]] auto postToOwnerWhenIdle(Fn&& fn) -> std::future<std::invoke_result_t<Fn>>
+    {
+        auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
+        enqueueIdleDispatch(std::move(task));
+        return std::move(future);
+    }
+
     [[nodiscard]] DocumentCommandSnapshot commandStatus(DocumentCommandId id) const;
     /** Wait for a matching active recompute to leave the lane, up to the deadline.
      *  On the owner thread, return immediately. Return false if the ID was not active. */
@@ -603,9 +614,10 @@ private:
     void startOwnerThread();
 
     void threadMain();
+    void enqueueIdleDispatch(std::function<void(const std::function<void()>&)> task);
     /** True when a non-owner close would destroy the document under a running dispatch. */
     [[nodiscard]] bool unpinnedOwnerDispatchBlocksForeignClose() const noexcept;
-    void drainDispatchQueue();
+    void drainDispatchQueue(bool allowIdleWork = false);
     /** Owner thread: run queued dispatches until \p done, including ones posted by them. */
     void drainDispatchQueueUntil(const std::atomic<bool>& done);
     void executeActiveCommand();
@@ -666,6 +678,7 @@ private:
     std::atomic<bool> _recoverySnapshotOwnerWorkInFlight {false};
 
     std::shared_ptr<DocumentExecutionTelemetryCollector> _telemetry;
+    std::deque<std::function<void(const std::function<void()>&)>> _idleDispatchQueue;
 
     using PumpTestHook = void (*)();
     inline static std::atomic<PumpTestHook> _prePumpSnapshotCaptureTestHook {nullptr};

@@ -1809,9 +1809,9 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             feature.parent.mkdir(parents=True)
             feature.write_text("# feature test file present\n", encoding="utf-8")
             after = run_once()
-        self.assertEqual(before, [("FreeCADInitTests", False, None, None)])
+        self.assertEqual(before, [("FreeCADInitTests", True, None, None)])
         self.assertEqual(len(after), 2)
-        self.assertEqual(after[0], ("FreeCADInitTests", False, None, None))
+        self.assertEqual(after[0], ("FreeCADInitTests", True, None, None))
         suite, gui, program, expected_config = after[1]
         self.assertEqual((suite, gui, expected_config), ("FreeCADInitTests", False, "Release"))
         self.assertEqual(program.parts[-3:], ("Release", "bin", "FreeCADCmd"))
@@ -1841,7 +1841,7 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             "sys.modules['FreeCAD'] = types.ModuleType('FreeCAD')\n"
             "marked = (Path(__file__).parent / '.freecad-build-tree').is_file()\n"
             f"with Path({str(runs)!r}).open('a') as log:\n"
-            "    log.write(str(marked) + ':' + str(os.environ.get("
+            "    log.write(Path(__file__).name + ':' + str(marked) + ':' + str(os.environ.get("
             "'FREECAD_TEST_BUILD_TREE_CONFIG')) + '\\n')\n"
             f"exec(compile(Path({name!r}).read_text(), {name!r}, 'exec'), {{'marked': marked}})\n"
             "print('Ran 1 test in 0.1s\\n\\nOK', flush=True)\n"
@@ -1854,7 +1854,7 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             covered = gate.run_freecad_python_coverage(
                 self.root, self.build, {name}, self.root / "coverage/bootstrap.json")
         self.assertEqual(runs.read_text(encoding="utf-8").splitlines(),
-                         ["False:None", "True:Release"])
+                         ["FreeCAD:False:None", "FreeCADCmd:True:Release"])
         self.assertGreater(covered[name][3].count, 0)
         self.assertGreater(covered[name][5].count, 0)
         self.assertEqual(covered[name][2].branches, [1, 1])

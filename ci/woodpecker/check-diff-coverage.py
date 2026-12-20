@@ -1711,7 +1711,7 @@ def run_freecad_python_coverage(
         encoding="utf-8",
     )
     runs = [
-        (suite, suite != "FreeCADInitTests", None, suite, None) for suite in suites
+        (suite, True, None, suite, None) for suite in suites
     ]
     if (
         "src/App/FreeCADInit.py" in copies.values()
