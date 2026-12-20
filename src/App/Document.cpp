@@ -3631,7 +3631,7 @@ void Document::lockTransaction()
 
 void Document::lockTransactionInternal()
 {
-    d->TransactionLock++;
+    d->TransactionLock.fetch_add(1, std::memory_order_acq_rel);
 }
 void Document::unlockTransaction()
 {
@@ -3644,8 +3644,8 @@ void Document::unlockTransaction()
 
 void Document::unlockTransactionInternal()
 {
-    if (d->TransactionLock > 0) {
-        d->TransactionLock--;
+    if (d->TransactionLock.load(std::memory_order_acquire) > 0) {
+        d->TransactionLock.fetch_sub(1, std::memory_order_acq_rel);
     }
 }
 
@@ -3678,7 +3678,7 @@ Document::CloseExclusionScope::~CloseExclusionScope()
 
 bool Document::isTransactionLocked() const
 {
-    return d->TransactionLock > 0;
+    return d->TransactionLock.load(std::memory_order_acquire) > 0;
 }
 bool Document::transacting() const
 {
