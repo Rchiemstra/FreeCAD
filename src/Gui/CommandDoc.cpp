@@ -435,7 +435,8 @@ QString createDefaultExportBasename()
     // %P - the label of the selected objects and their first parent
     QStringList parentLabels;
     for (const auto& object : selection) {
-        auto parents = object->getParents();
+        auto admittedParents = object->readParents();
+        const auto& parents = admittedParents.paths;
         QString firstParent;
         if (!parents.empty()) {
             firstParent = QString::fromStdString(parents.front().first->Label.getStrValue());

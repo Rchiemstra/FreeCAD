@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <App/DepEdge.h>
@@ -62,6 +63,9 @@ struct RecomputeBacklinkTarget
     bool attached {false};
     bool xlinkRetiring {false};
     std::size_t xlinkReaders {0};
+    // Borrowed from a document map key or an active deletion notification.
+    // Copy under recomputeBacklinkMutex before the referenced storage is retired.
+    const std::string* nameInDocument {nullptr};
     Document* ownerDocument {nullptr};
     DocumentObject* object {nullptr};
     // Sources aligned with the owning object's cached out-list rows.
@@ -107,6 +111,7 @@ AppExport std::shared_ptr<RecomputeBacklinkTarget> resolveRecomputeAttachmentLoc
 
 // The caller holds recomputeBacklinkMutex and passes a resolved attachment or nullptr.
 AppExport bool isReadableXLinkAttachmentLocked(const RecomputeBacklinkTarget* target) noexcept;
+std::size_t recomputeObjectAttachmentCount();
 
 // Test seams. The hooks run while recomputeBacklinkMutex() is held, at the
 // first adjacency read, so a writer can observe that it is excluded.

@@ -9,6 +9,7 @@
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/FeatureTest.h>
 #include <App/GenericIsolatedRecompute.h>
+#include <App/Link.h>
 #include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
@@ -1272,6 +1273,28 @@ App::PropertyLink* addLink(App::DocumentObject* host, const char* name)
 
 }  // namespace
 
+TEST_F(RecomputeHandleTest, RootObjectsCountForeignBacklinksAndSerializeWriters)
+{
+    auto* target = _document->addObject<App::DocumentObject>("RootTarget");
+    ASSERT_NE(target, nullptr);
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("rootForeign");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "Foreign");
+    ASSERT_NE(foreign, nullptr);
+    auto* foreignOwner = foreign->addObject<App::DocumentObject>("ForeignOwner");
+    ASSERT_NE(foreignOwner, nullptr);
+    target->_addBackLink(foreignOwner);
+    std::vector<App::DocumentObject*> roots;
+    const auto observation = pauseDuringAdjacencyRead(
+        [&] { roots = _document->getRootObjects(); }, false, foreignOwner, false);
+    EXPECT_TRUE(observation.entered);
+    EXPECT_TRUE(observation.excluded);
+    EXPECT_EQ(std::ranges::find(roots, target), roots.end());
+    target->_removeBackLink(foreignOwner);
+    roots = _document->getRootObjects();
+    EXPECT_NE(std::ranges::find(roots, target), roots.end());
+    App::GetApplication().closeDocument(foreignName.c_str());
+}
+
 TEST_F(RecomputeHandleTest, LocalBacklinkSnapshotExcludesForeignOwnersAndSerializesWriters)
 {
     auto* target = _document->addObject<App::DocumentObject>("LocalSnapshotTarget");
@@ -1588,4 +1611,112 @@ TEST_F(RecomputeHandleTest, RecursiveTraversalSkipsDetachedAndExpiredBacklinks)
 
     source->_removeBackLink(first);
     source->_removeBackLinkProp("From", first, "To");
+}
+
+TEST_F(RecomputeHandleTest, RootsIgnoreOnlyLinkParentsAcrossDocumentsAndUndo)
+{
+    auto* target = _document->addObject<App::FeatureTest>("RootTarget");
+    ASSERT_NE(target, nullptr);
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("rootForeign");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "Foreign");
+    ASSERT_NE(foreign, nullptr);
+    struct CloseForeign {
+        std::string name;
+        ~CloseForeign()
+        {
+            if (App::GetApplication().getDocument(name.c_str())) {
+                App::GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } closeForeign {foreignName};
+
+    _document->FileName.setValue(App::Application::getTempFileName("root-target.FCStd"));
+    foreign->FileName.setValue(App::Application::getTempFileName("root-foreign.FCStd"));
+    auto isRoot = [&] {
+        const auto roots = _document->getRootObjectsIgnoreLinks();
+        return std::ranges::find(roots, target) != roots.end();
+    };
+    auto isOrdinaryRoot = [&] {
+        const auto roots = _document->getRootObjects();
+        return std::ranges::find(roots, target) != roots.end();
+    };
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+
+    auto* appLink = foreign->addObject<App::Link>("LinkParent");
+    ASSERT_NE(appLink, nullptr);
+    auto* firstLink = dynamic_cast<App::PropertyLinkGlobal*>(
+        appLink->addDynamicProperty("App::PropertyLinkGlobal", "FirstReference"));
+    ASSERT_NE(firstLink, nullptr);
+    firstLink->setAllowExternal(true);
+    firstLink->setValue(target);
+    auto* secondLink = dynamic_cast<App::PropertyLinkGlobal*>(
+        appLink->addDynamicProperty("App::PropertyLinkGlobal", "SecondReference"));
+    ASSERT_NE(secondLink, nullptr);
+    secondLink->setAllowExternal(true);
+    secondLink->setValue(target);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+    firstLink->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot()); // the second edge remains
+    firstLink->setValue(target);
+
+    const std::string appLinkName = appLink->getNameInDocument();
+    foreign->openTransaction("remove linked parent");
+    foreign->removeObject(appLinkName.c_str());
+    EXPECT_EQ(foreign->getObject(appLinkName.c_str()), nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+    foreign->abortTransaction();
+    ASSERT_EQ(foreign->getObject(appLinkName.c_str()), appLink);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+
+    firstLink->setValue(nullptr);
+    secondLink->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+    appLink->LinkedObject.setValue(target);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+    appLink->LinkedObject.setValue(nullptr);
+    EXPECT_TRUE(isOrdinaryRoot());
+
+    auto* parent = foreign->addObject<App::FeatureTest>("PlainParent");
+    ASSERT_NE(parent, nullptr);
+    auto* property = dynamic_cast<App::PropertyLinkGlobal*>(
+        parent->addDynamicProperty("App::PropertyLinkGlobal", "ExternalReference"));
+    ASSERT_NE(property, nullptr);
+    property->setAllowExternal(true);
+    property->setValue(target);
+    EXPECT_FALSE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+
+    foreign->openTransaction("clear external reference");
+    property->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    foreign->abortTransaction();
+    EXPECT_EQ(property->getValue(), target);
+    EXPECT_FALSE(isRoot());
+    property->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+
+    auto* localLink = _document->addObject<App::Link>("LocalLinkParent");
+    ASSERT_NE(localLink, nullptr);
+    localLink->LinkedObject.setValue(target);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+    auto* localParent = _document->addObject<App::FeatureTest>("LocalPlainParent");
+    ASSERT_NE(localParent, nullptr);
+    auto* localReference = dynamic_cast<App::PropertyLink*>(
+        localParent->addDynamicProperty("App::PropertyLink", "LocalReference"));
+    ASSERT_NE(localReference, nullptr);
+    localReference->setValue(target);
+    EXPECT_FALSE(isRoot());
+    localReference->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    localLink->LinkedObject.setValue(nullptr);
+    EXPECT_TRUE(isOrdinaryRoot());
 }

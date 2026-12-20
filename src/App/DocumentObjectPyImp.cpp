@@ -358,11 +358,9 @@ Py::Object DocumentObjectPy::getViewObject() const
 Py::List DocumentObjectPy::getInList() const
 {
     Py::List ret;
-    std::vector<DocumentObject*> list = getDocumentObjectPtr()->getInList();
-
-    for (auto It : list) {
-        ret.append(Py::Object(It->getPyObject(), true));
-    }
+    getDocumentObjectPtr()->visitInList(false, [&](DocumentObject& object) {
+        ret.append(Py::Object(object.getPyObject(), true));
+    });
 
     return ret;
 }
@@ -371,11 +369,9 @@ Py::List DocumentObjectPy::getInListRecursive() const
 {
     Py::List ret;
     try {
-        std::vector<DocumentObject*> list = getDocumentObjectPtr()->getInListRecursive();
-
-        for (auto It : list) {
-            ret.append(Py::Object(It->getPyObject(), true));
-        }
+        getDocumentObjectPtr()->visitInList(true, [&](DocumentObject& object) {
+            ret.append(Py::Object(object.getPyObject(), true));
+        });
     }
     catch (const Base::Exception& e) {
         throw Py::IndexError(e.what());
@@ -741,8 +737,24 @@ PyObject* DocumentObjectPy::getSubObjectList(PyObject* args)
     Py::List res;
     PY_TRY
     {
-        for (auto o : getDocumentObjectPtr()->getSubObjectList(subname)) {
-            res.append(Py::asObject(o->getPyObject()));
+        auto* root = getDocumentObjectPtr();
+        const auto rootRead = App::DocumentObject::retainAttachedObject(root);
+        const auto objects = root->getSubObjectList(subname);
+
+        // The root comes from this Python wrapper. Further path entries must
+        // be attached, and must stay admitted through wrapper conversion.
+        std::vector<std::shared_ptr<App::DocumentObject>> reads;
+        reads.reserve(objects.size() - 1);
+        for (size_t i = 1; i < objects.size(); ++i) {
+            auto read = App::DocumentObject::retainAttachedObject(objects[i]);
+            if (!read) {
+                throw Base::RuntimeError("An object in the subobject path is no longer available");
+            }
+            reads.push_back(std::move(read));
+        }
+        res.append(Py::asObject(root->getPyObject()));
+        for (const auto& read : reads) {
+            res.append(Py::asObject(read->getPyObject()));
         }
         return Py::new_reference_to(res);
     }
@@ -910,12 +922,17 @@ PyObject* DocumentObjectPy::getParent(PyObject* args)
     }
 
     try {
-        auto grp = getDocumentObjectPtr()->getFirstParent();
-        if (!grp) {
+        PyObject* result = nullptr;
+        getDocumentObjectPtr()->visitInList(false, [&](DocumentObject& obj) {
+            if (!result && obj.hasExtension(GroupExtension::getExtensionClassTypeId(), true)) {
+                result = obj.getPyObject();
+            }
+        });
+        if (!result) {
             Py_INCREF(Py_None);
             return Py_None;
         }
-        return grp->getPyObject();
+        return result;
     }
     catch (const Base::Exception& e) {
         throw Py::RuntimeError(e.what());
@@ -1062,8 +1079,15 @@ PyObject* DocumentObjectPy::resolveSubElement(PyObject* args) const
 Py::List DocumentObjectPy::getParents() const
 {
     Py::List ret;
-    for (auto& v : getDocumentObjectPtr()->getParents()) {
-        ret.append(Py::TupleN(Py::Object(v.first->getPyObject(), true), Py::String(v.second)));
+    try {
+        getDocumentObjectPtr()->visitParents(0, [&](const auto& paths) {
+            for (const auto& [parent, path] : paths) {
+                ret.append(Py::TupleN(Py::Object(parent->getPyObject(), true), Py::String(path)));
+            }
+        });
+    }
+    catch (const Base::Exception& error) {
+        throw Py::RuntimeError(error.what());
     }
     return ret;
 }

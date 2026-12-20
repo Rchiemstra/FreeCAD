@@ -198,7 +198,7 @@ void validateArgumentNames(const CollaborativeOperationIntent& intent)
         object.hasExtensions(),
         !object.ExpressionEngine.getExpressions().empty(),
         (property.getType() & Prop_NoRecompute) != 0,
-        !object.getInList().empty(),
+        object.hasInList(),
     });
 }
 
