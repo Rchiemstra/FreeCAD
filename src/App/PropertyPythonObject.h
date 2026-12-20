@@ -25,8 +25,11 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <CXX/Objects.hxx>
+
+#include <Base/Interpreter.h>
 
 #include "Property.h"
 
@@ -77,9 +80,22 @@ private:
     void applyParsedString(const Py::Object& parsed);
     void saveObject(Base::Writer& writer) const;
     void restoreObject(Base::XMLReader& reader);
+    void preserveUnresolvedProxy(const std::string& module,
+                                 const std::string& className,
+                                 const std::string& value,
+                                 bool hasObject,
+                                 bool hasVobject);
+    void discardUnresolvedProxy();
     std::string encodeValue(const std::string& str) const;
     std::string decodeValue(const std::string& str) const;
+    std::optional<Base::PyGILStateLocker> gilGuard;
     Py::Object object;
+    std::string unresolvedModule;
+    std::string unresolvedClass;
+    std::string unresolvedValue;
+    bool unresolvedHasObject {false};
+    bool unresolvedHasVobject {false};
+    bool hasUnresolvedProxy {false};
 };
 
 

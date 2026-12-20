@@ -3479,6 +3479,168 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_EQ(document()->FileName.getStrValue(), originalIdentity);
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, canonicalSaveRejectsExternallyChangedFile)
+{
+    auto* object = document()->addObject("App::FeatureTest", "ExternalChange");
+    ASSERT_NE(object, nullptr);
+    object->Label.setValue("Original content");
+    ScopedTemporaryDirectory temporary("fc_external_change_save_");
+    const auto path = temporary.path / "changed.FCStd";
+    ASSERT_EQ(document()->saveAsWithOutcome(path.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    const auto originalBytes = readTextFile(path);
+    {
+        std::ofstream external(path, std::ios::binary | std::ios::trunc);
+        external << "newer content written by another program";
+    }
+    const auto newerBytes = readTextFile(path);
+    ASSERT_NE(newerBytes, originalBytes);
+
+    object->Label.setValue("Pending user edit");
+    ASSERT_TRUE(document()->hasPendingFileChanges());
+
+    const auto outcome = document()->saveWithOutcome();
+
+    EXPECT_EQ(outcome.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_FALSE(outcome.fileWritten);
+    EXPECT_FALSE(outcome.durabilityVerified);
+    EXPECT_EQ(outcome.errorCode, "DESTINATION_CHANGED");
+    EXPECT_NE(outcome.message.find("changed on disk"), std::string::npos)
+        << outcome.message;
+    EXPECT_EQ(readTextFile(path), newerBytes);
+    EXPECT_EQ(document()->FileName.getStrValue(), path.string());
+    EXPECT_TRUE(document()->hasPendingFileChanges());
+    EXPECT_TRUE(document()->lastCanonicalSaveFailed());
+
+    // Force Save is the explicit override and updates the guard to the bytes it wrote.
+    const auto forced = document()->forceSave();
+    EXPECT_EQ(forced.disposition, App::DocumentSaveDisposition::Written);
+    EXPECT_TRUE(forced.fileWritten);
+    EXPECT_NE(readTextFile(path), newerBytes);
+    EXPECT_FALSE(document()->hasPendingFileChanges());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, reopenedDocumentRejectsExternalReplacement)
+{
+    ScopedTemporaryDirectory temporary("fc_reopened_external_change_");
+    const auto path = temporary.path / "opened.FCStd";
+    const auto newerPath = temporary.path / "newer.FCStd";
+    {
+        ScopedApplicationDocument original("fc_external_original");
+        auto* box = original.document->addObject("App::FeatureTest", "Box");
+        ASSERT_NE(box, nullptr);
+        static_cast<App::FeatureTest*>(box)->Integer.setValue(10);
+        ASSERT_EQ(original.document->saveAsWithOutcome(path.string().c_str()).disposition,
+                  App::DocumentSaveDisposition::Written);
+        ASSERT_TRUE(App::GetApplication().closeDocument(original.name.c_str()));
+        original.document = nullptr;
+    }
+    {
+        ScopedApplicationDocument newer("fc_external_newer");
+        auto* box = newer.document->addObject("App::FeatureTest", "Box");
+        ASSERT_NE(box, nullptr);
+        static_cast<App::FeatureTest*>(box)->Integer.setValue(99);
+        ASSERT_EQ(newer.document->saveAsWithOutcome(newerPath.string().c_str()).disposition,
+                  App::DocumentSaveDisposition::Written);
+        ASSERT_TRUE(App::GetApplication().closeDocument(newer.name.c_str()));
+        newer.document = nullptr;
+    }
+
+    auto* reopened = App::GetApplication().openDocument(path.string().c_str());
+    ASSERT_NE(reopened, nullptr);
+    const auto closeReopened = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(reopened->getName())) {
+            App::GetApplication().closeDocument(reopened->getName());
+        }
+    });
+    auto* box = reopened->getObject("Box");
+    ASSERT_NE(box, nullptr);
+    auto* feature = dynamic_cast<App::FeatureTest*>(box);
+    ASSERT_NE(feature, nullptr);
+    ASSERT_EQ(feature->Integer.getValue(), 10);
+
+    std::filesystem::copy_file(newerPath,
+                               path,
+                               std::filesystem::copy_options::overwrite_existing);
+    const auto newerBytes = readTextFile(path);
+    feature->Integer.setValue(11);
+    ASSERT_TRUE(reopened->hasPendingFileChanges());
+
+    const auto outcome = reopened->saveWithOutcome();
+
+    EXPECT_EQ(outcome.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_FALSE(outcome.fileWritten);
+    EXPECT_EQ(outcome.errorCode, "DESTINATION_CHANGED");
+    EXPECT_NE(outcome.message.find("changed on disk"), std::string::npos)
+        << outcome.message;
+    EXPECT_EQ(readTextFile(path), newerBytes);
+    EXPECT_TRUE(reopened->hasPendingFileChanges());
+    EXPECT_TRUE(reopened->lastCanonicalSaveFailed());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       canonicalSaveFailsClosedWhenGuardPrimitiveUnavailable)
+{
+    auto* object = document()->addObject("App::FeatureTest", "GuardUnavailable");
+    ASSERT_NE(object, nullptr);
+    ScopedTemporaryDirectory temporary("fc_guard_unavailable_");
+    const auto path = temporary.path / "guard.FCStd";
+    ASSERT_EQ(document()->saveAsWithOutcome(path.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    const auto bytesBefore = readTextFile(path);
+    object->Label.setValue("Pending edit that must not overwrite");
+
+    auto decorator = App::Internal::setDocumentFileWriterRequestDecoratorForTesting(
+        [](App::Internal::DocumentFileReplacementRequest& request) {
+            request.testFault =
+                App::Internal::DocumentFileWriterTestFault::CompareAndSwapAuthorityUnavailable;
+        });
+    ASSERT_TRUE(decorator);
+
+    const auto outcome = document()->saveWithOutcome();
+
+    EXPECT_EQ(outcome.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_FALSE(outcome.fileWritten);
+    EXPECT_EQ(outcome.errorCode, "COMPARE_AND_SWAP_AUTHORITY_UNAVAILABLE");
+    EXPECT_EQ(readTextFile(path), bytesBefore);
+    EXPECT_TRUE(document()->hasPendingFileChanges());
+    EXPECT_TRUE(document()->lastCanonicalSaveFailed());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       canonicalSaveFailureAfterVerifiedWriteTracksInstalledBytes)
+{
+    auto* object = document()->addObject("App::FeatureTest", "VerifiedWriteFailure");
+    ASSERT_NE(object, nullptr);
+    ScopedTemporaryDirectory temporary("fc_save_failure_tracking_");
+    const auto path = temporary.path / "tracking.FCStd";
+    ASSERT_EQ(document()->saveAsWithOutcome(path.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    object->Label.setValue("First pending edit");
+
+    auto decorator = App::Internal::setDocumentFileWriterRequestDecoratorForTesting(
+        [](App::Internal::DocumentFileReplacementRequest& request) {
+            request.testFault = App::Internal::DocumentFileWriterTestFault::BeforeDurabilityFlush;
+        });
+    ASSERT_TRUE(decorator);
+
+    const auto failed = document()->saveWithOutcome();
+    decorator.reset();
+
+    EXPECT_EQ(failed.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_TRUE(failed.fileWritten);
+    EXPECT_FALSE(failed.durabilityVerified);
+    EXPECT_EQ(failed.errorCode, "TEST_INJECTED_DURABILITY_FAILURE");
+    EXPECT_TRUE(document()->hasPendingFileChanges());
+
+    object->Label.setValue("Second pending edit");
+    const auto retried = document()->saveWithOutcome();
+
+    EXPECT_EQ(retried.disposition, App::DocumentSaveDisposition::Written);
+    EXPECT_TRUE(retried.fileWritten);
+    EXPECT_FALSE(document()->hasPendingFileChanges());
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, saveAsCompareAndSwapAcceptsMatchingSha256)
 {
     auto* object = document()->addObject("App::FeatureTest", "MatchingCas");

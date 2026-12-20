@@ -255,8 +255,9 @@ TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
     for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
         environment.insert(QString::fromLatin1(name), directory.path());
     }
-    for (const auto& arguments : {QStringList {QStringLiteral("--response-file"),
-                                             QStringLiteral("version.rsp")},
+    for (const auto& arguments : {QStringList {QStringLiteral("--version")},
+                                  QStringList {QStringLiteral("--response-file"),
+                                               QStringLiteral("version.rsp")},
                                   QStringList {QStringLiteral("@version.rsp")}}) {
         SCOPED_TRACE(arguments.join(' ').toStdString());
         QProcess process;
@@ -273,6 +274,61 @@ TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
         EXPECT_TRUE(output.startsWith("FreeCAD ")) << output.toStdString();
         EXPECT_TRUE(output.contains(" Revision: ")) << output.toStdString();
         EXPECT_TRUE(errors.isEmpty()) << errors.toStdString();
+    }
+}
+
+TEST(ApplicationCommandLineTest, ResponseFileHelpMatchesDirectHelp)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    QFile response(directory.filePath(QStringLiteral("help.rsp")));
+    ASSERT_TRUE(response.open(QIODevice::WriteOnly));
+    const QByteArray contents = "--help\n";
+    ASSERT_EQ(response.write(contents), contents.size());
+    response.close();
+
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
+        environment.insert(QString::fromLatin1(name), directory.path());
+    }
+
+    struct Result {
+        QProcess::ExitStatus exitStatus;
+        int exitCode;
+        QByteArray output;
+        QByteArray errors;
+    };
+    auto run = [&](const QStringList& arguments) {
+        QProcess process;
+        process.setWorkingDirectory(directory.path());
+        process.setProcessEnvironment(environment);
+        process.start(QString::fromUtf8(FREECAD_CMD_PATH), arguments);
+        EXPECT_TRUE(process.waitForStarted());
+        process.closeWriteChannel();
+        EXPECT_TRUE(process.waitForFinished(30000));
+        return Result {process.exitStatus(),
+                       process.exitCode(),
+                       process.readAllStandardOutput(),
+                       process.readAllStandardError()};
+    };
+
+    const auto direct = run({QStringLiteral("--help")});
+    EXPECT_EQ(direct.exitStatus, QProcess::NormalExit);
+    EXPECT_EQ(direct.exitCode, 0) << direct.errors.toStdString();
+    EXPECT_TRUE(direct.output.contains("Usage: ")) << direct.output.toStdString();
+
+    for (const auto& arguments : {QStringList {QStringLiteral("--response-file"),
+                                             QStringLiteral("help.rsp")},
+                                  QStringList {QStringLiteral("@help.rsp")},
+                                  QStringList {QStringLiteral("--help"),
+                                               QStringLiteral("--response-file"),
+                                               QStringLiteral("missing.rsp")}}) {
+        SCOPED_TRACE(arguments.join(' ').toStdString());
+        const auto result = run(arguments);
+        EXPECT_EQ(result.exitStatus, direct.exitStatus);
+        EXPECT_EQ(result.exitCode, direct.exitCode);
+        EXPECT_EQ(result.output, direct.output);
+        EXPECT_EQ(result.errors, direct.errors);
     }
 }
 
