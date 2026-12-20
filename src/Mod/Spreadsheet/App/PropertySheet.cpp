@@ -298,12 +298,17 @@ PropertySheet::PropertySheet(const PropertySheet& other)
     , revAliasProp(other.revAliasProp)
     , updateCount(other.updateCount)
 {
-    std::map<CellAddress, Cell*>::const_iterator i = other.data.begin();
-
-    /* Copy cells */
-    while (i != other.data.end()) {
-        data[i->first] = new Cell(this, *i->second);
-        ++i;
+    // If construction fails, the property destructor does not run. Keep
+    // each copied cell owned until the complete cell map has been built.
+    std::vector<std::unique_ptr<Cell>> copiedCells;
+    copiedCells.reserve(other.data.size());
+    for (const auto& [address, cell] : other.data) {
+        auto copy = std::make_unique<Cell>(this, *cell);
+        data.emplace(address, copy.get());
+        copiedCells.push_back(std::move(copy));
+    }
+    for (auto& cell : copiedCells) {
+        cell.release();
     }
 }
 
