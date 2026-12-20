@@ -530,6 +530,24 @@ TEST_F(RecomputeHandleTest, concurrentLongWaitDoesNotExtendShorterWaitTimeout)
     EXPECT_FALSE(shortSnapshot.terminal());
 }
 
+TEST_F(RecomputeHandleTest, waitReportsClosedSnapshotAfterCoordinatorEvictsPlan)
+{
+    const auto id = _document->recomputeCoordinator().submit({});
+    App::RecomputeHandle handle(*_document, id);
+    for (int attempt = 0;
+         attempt < 256 && _document->recomputeCoordinator().status(id).has_value();
+         ++attempt) {
+        static_cast<void>(_document->recomputeCoordinator().submit({}));
+    }
+    ASSERT_FALSE(_document->recomputeCoordinator().status(id).has_value());
+
+    const auto snapshot = handle.wait(0ms);
+    EXPECT_EQ(snapshot.id, id);
+    EXPECT_TRUE(snapshot.terminal());
+    EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Cancelled);
+    EXPECT_EQ(snapshot.diagnostic, "recompute document is no longer live");
+}
+
 TEST_F(RecomputeHandleTest, canonicalSaveRefusesActiveRecomputeWithoutReplacingTheFile)
 {
     auto* feature = _document->addObject<App::FeatureTestColumn>("PendingSaveFeature");

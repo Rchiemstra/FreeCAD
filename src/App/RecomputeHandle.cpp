@@ -265,8 +265,8 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         return snapshot;
     };
     const bool dispatchViaLane = lane && !owner->isCollaborationOwnerThread();
-    while (true) {
-        DocumentRecomputeSnapshot snapshot;
+    DocumentRecomputeSnapshot snapshot;
+    do {
         if (dispatchViaLane) {
             try {
                 snapshot = lane->dispatchToOwner(waitStepOnOwner, true, true);
@@ -285,10 +285,8 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         else {
             snapshot = waitStepOnOwner();
         }
-        if (snapshot.terminal() || std::chrono::steady_clock::now() >= deadline) {
-            return snapshot;
-        }
-    }
+    } while (!snapshot.terminal() && std::chrono::steady_clock::now() < deadline);
+    return snapshot;
 }
 
 }  // namespace App
