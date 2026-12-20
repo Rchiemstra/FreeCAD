@@ -62,6 +62,7 @@
 
 #include <QCryptographicHash>
 #include <QCoreApplication>
+#include <QFile>
 #include <QEventLoop>
 #include <QString>
 
@@ -253,6 +254,15 @@ FilePathIdentity compareFilePathIdentityNoThrow(const std::string_view leftText,
 bool sameFileChanges(const DocumentFileChanges left, const DocumentFileChanges right)
 {
     return left.toUnderlyingType() == right.toUnderlyingType();
+}
+
+std::string sha256FileForSaveGuard(const std::string& path)
+{
+    QFile file(QString::fromUtf8(path.c_str()));
+    static_cast<void>(file.open(QIODevice::ReadOnly));
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    static_cast<void>(hash.addData(&file));
+    return hash.result().toHex().toStdString();
 }
 
 bool isSerializedPropertyStatusDelta(const Property& property, const unsigned long oldStatus)
@@ -6450,6 +6460,13 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
     }
 
     const Base::FileInfo currentFile(path.c_str());
+    std::string expectedDestinationSha256ForWrite = expectedDestinationSha256;
+    bool protectCanonicalFile = false;
+    if (intent == DocumentSaveIntent::Canonical && path == d->canonicalSavePath
+        && currentFile.exists()) {
+        expectedDestinationSha256ForWrite = d->canonicalFileSha256;
+        protectCanonicalFile = true;
+    }
     if (!forceWrite && path == d->canonicalSavePath && !bool(getPendingFileChanges())
         && currentFile.exists()) {
         const auto previousState = getFileChangeState();
@@ -6635,7 +6652,7 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
                                            &serializedTokens,
                                            intent,
                                            overwriteDestination,
-                                           expectedDestinationSha256,
+                                           expectedDestinationSha256ForWrite,
                                            {});
     }
     catch (const Base::Exception& exception) {
@@ -6670,6 +6687,12 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
     outcome.durabilityVerified = replacement.durabilityVerified;
     outcome.warnings = std::move(replacement.warnings);
     if (!replacement.succeeded()) {
+        if (!replacement.installedSha256.empty()) {
+            // The bytes were installed and verified before a later failure.
+            // Track them so the retry compares against the real disk content
+            // instead of misreporting FreeCAD's own write as an external edit.
+            d->canonicalFileSha256 = replacement.installedSha256;
+        }
         if (replacement.fileWritten) {
             runPostDurableSaveMaintenance(
                 outcome.warnings, "failed replacement outcome promotion", [&] {
@@ -6692,6 +6715,12 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
         else {
             outcome.message.swap(replacement.message);
         }
+        if (protectCanonicalFile && outcome.errorCode == "DESTINATION_CHANGED") {
+            outcome.message = "The file '" + path
+                + "' changed on disk since it was opened or last saved. "
+                  "Saving was cancelled to avoid overwriting the newer file. "
+                  "Use Save As to preserve both versions or Force Save to overwrite it.";
+        }
         if (!captureErrors) {
             auto failure = failAfterBookkeepingRestore(
                 std::move(outcome.errorCode), std::move(outcome.message));
@@ -6710,8 +6739,10 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
 #endif
         d->programVersion.swap(committedProgramVersion);
     });
-    establishCanonicalSavepoint(
-        serializedTokens, true, std::move(committedCanonicalPath));
+    establishCanonicalSavepoint(serializedTokens,
+                                true,
+                                std::move(committedCanonicalPath),
+                                std::move(replacement.installedSha256));
     tipNameChanged = TipName.getStrValue() != oldTipName;
     modifiedDateChanged = LastModifiedDate.getStrValue() != oldModifiedDate;
     modifiedByChanged = LastModifiedBy.getStrValue() != oldModifiedBy;
@@ -7231,13 +7262,15 @@ void Document::discardTransactionFileState(const int transactionId)
 
 void Document::establishCanonicalSavepoint(const std::array<std::uint64_t, 6> tokens,
                                             const bool clearFailure,
-                                            std::string canonicalPath) noexcept
+                                            std::string canonicalPath,
+                                            std::string canonicalFileSha256) noexcept
 {
     const auto previousState = getFileChangeState();
     const auto previousChanges = getPendingFileChanges();
     const bool previousFailure = d->lastCanonicalSaveFailed;
     d->canonicalSaveTokens = fileChangeTokensFromArray(tokens);
     d->canonicalSavePath.swap(canonicalPath);
+    d->canonicalFileSha256.swap(canonicalFileSha256);
     if (clearFailure) {
         d->lastCanonicalSaveFailed = false;
     }
@@ -7371,10 +7404,13 @@ bool Document::afterRestore(const bool checkPartial)
         return false;
     }
     const std::string restoredCanonicalPath = FileName.getStrValue();
+    const std::string restoredFileSha256 = sha256FileForSaveGuard(restoredCanonicalPath);
     GetApplication().signalFinishRestoreDocument(*this);
     setStatus(Document::Restoring, false);
-    establishCanonicalSavepoint(
-        allFileChangeTokens(d->fileChangeTokens), true, restoredCanonicalPath);
+    establishCanonicalSavepoint(allFileChangeTokens(d->fileChangeTokens),
+                                true,
+                                restoredCanonicalPath,
+                                restoredFileSha256);
     if (FileName.getStrValue() != restoredCanonicalPath) {
         // A finish-restore observer may deliberately redirect FileName.  The
         // restored archive remains the canonical baseline, so publish the
