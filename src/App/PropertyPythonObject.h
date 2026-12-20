@@ -25,8 +25,11 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <CXX/Objects.hxx>
+
+#include <Base/Interpreter.h>
 
 #include "Property.h"
 
@@ -85,6 +88,7 @@ private:
     void discardUnresolvedProxy();
     std::string encodeValue(const std::string& str) const;
     std::string decodeValue(const std::string& str) const;
+    std::optional<Base::PyGILStateLocker> gilGuard;
     Py::Object object;
     std::string unresolvedModule;
     std::string unresolvedClass;

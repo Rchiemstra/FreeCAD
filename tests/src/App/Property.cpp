@@ -29,7 +29,9 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <thread>
 
 #include <FCConfig.h>
 
@@ -188,6 +190,55 @@ TEST(PropertyPythonObject, RestoreReleasesAllocatedInstance)
     }
     prop.setValue(Py::None());
     EXPECT_EQ(PyLong_AsLong(PyDict_GetItemString(dict, "destroyed")), 2);
+}
+
+TEST(PropertyPythonObject, ConstructionAndDestructionHoldGil)
+{
+    tests::initApplication();
+    ASSERT_NE(Py_IsInitialized(), 0);
+
+    std::optional<Base::PyGILStateRelease> release;
+    if (PyGILState_Check()) {
+        release.emplace();
+    }
+
+    std::atomic<bool> helperHoldsGil {false};
+    std::atomic<bool> startOperation {false};
+    std::atomic<bool> operationCompleted {false};
+    std::atomic<bool> completedWhileHelperHeldGil {false};
+    std::thread helper([&] {
+        Base::PyGILStateLocker lock;
+        helperHoldsGil.store(true, std::memory_order_release);
+        while (!startOperation.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        while (!operationCompleted.load(std::memory_order_acquire)
+               && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        completedWhileHelperHeldGil.store(
+            operationCompleted.load(std::memory_order_acquire),
+            std::memory_order_release
+        );
+    });
+
+    while (!helperHoldsGil.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    startOperation.store(true, std::memory_order_release);
+    {
+        App::PropertyPythonObject prop;
+        operationCompleted.store(true, std::memory_order_release);
+    }
+    helper.join();
+    EXPECT_FALSE(completedWhileHelperHeldGil.load(std::memory_order_acquire));
+
+    release.reset();
+    App::PropertyPythonObject original;
+    original.fromString("[1, 2]");
+    std::unique_ptr<App::Property> copy(original.Copy());
+    ASSERT_NE(copy, nullptr);
 }
 
 TEST(PropertyPythonObject, RestoreDoesNotMutateModDirs)

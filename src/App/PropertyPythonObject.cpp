@@ -198,13 +198,20 @@ bool isAllowedModule(const std::string& moduleName)
 
 TYPESYSTEM_SOURCE(App::PropertyPythonObject, App::Property)
 
-PropertyPythonObject::PropertyPythonObject() = default;
+PropertyPythonObject::PropertyPythonObject()
+    : gilGuard(std::in_place)
+{
+    // The member is constructed while gilGuard holds the GIL, then the guard is
+    // released until destruction needs it again.
+    gilGuard.reset();
+}
 
 PropertyPythonObject::~PropertyPythonObject()
 {
-    // this is needed because the release of the pickled object may need the
-    // GIL. Thus, we grab the GIL and replace the pickled with an empty object
-    Base::PyGILStateLocker lock;
+    // Hold the GIL from before this destructor runs until after the member is
+    // destroyed, since both releasing the pickled object and releasing the
+    // member's reference may call into Python.
+    gilGuard.emplace();
     try {
         this->object = Py::Object();
     } catch (Py::TypeError &) {
