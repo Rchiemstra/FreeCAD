@@ -1386,6 +1386,15 @@ Property* ObjectIdentifier::resolveProperty(const App::DocumentObject* obj,
         return nullptr;
     }
     if (!subObjectName.getString().empty()) {
+        if (scope) {
+            // Extension traversal can enter other documents without a path-level
+            // admission callback. Retain the active documents before traversing.
+            for (const auto& gate : App::GetApplication().activeCollaborationServiceLifetimeGates()) {
+                if (!scope->state->readDocument(gate)) {
+                    return nullptr;
+                }
+            }
+        }
         sobj = obj->getSubObject(subObjectName.toString().c_str());
         if (!admit(sobj)) {
             return nullptr;

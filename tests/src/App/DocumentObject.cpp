@@ -300,6 +300,38 @@ TEST_F(DocumentObjectTest, nestedObjectIdentifierResolvesPropertyWithAndWithoutR
     }
 }
 
+TEST_F(DocumentObjectTest, scopedObjectIdentifierResolvesLinkedChildInAnotherDocument)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    auto& application = App::GetApplication();
+    const auto foreignName = application.getUniqueDocumentName("IdentifierLinkedChild");
+    auto* foreign = application.newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] { application.closeDocument(foreignName.c_str()); });
+    _doc->FileName.setValue(directory.filePath(QStringLiteral("local.FCStd")).toStdString());
+    foreign->FileName.setValue(directory.filePath(QStringLiteral("foreign.FCStd")).toStdString());
+
+    auto* owner = _doc->addObject<App::FeatureTest>("Owner");
+    auto* link = _doc->addObject<App::Link>("ForeignLink");
+    auto* group = foreign->addObject<App::Part>("Group");
+    auto* child = foreign->addObject<App::FeatureTest>("Child");
+    ASSERT_TRUE(owner && link && group && child);
+    ASSERT_FALSE(group->addObject(child).empty());
+    link->LinkedObject.setValue(group);
+
+    ObjectIdentifier identifier(owner, std::string("Distance"));
+    identifier.setDocumentObjectName(link, true, ObjectIdentifier::String("Child."));
+    {
+        ObjectIdentifier::ReadScope scope;
+        EXPECT_EQ(identifier.getProperty(), &child->Distance);
+        EXPECT_TRUE(_doc->collaborationService().closeAdmissionActive());
+        EXPECT_TRUE(foreign->collaborationService().closeAdmissionActive());
+    }
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+    EXPECT_FALSE(foreign->collaborationService().closeAdmissionActive());
+}
+
 TEST_F(DocumentObjectTest, localShorthandAndExplicitLookupAgree)
 {
     auto* owner = _doc->addObject<App::FeatureTest>("LookupOwner");
