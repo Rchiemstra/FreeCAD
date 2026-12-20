@@ -12,7 +12,7 @@ from SketcherTests.TestSketchExpressionDiagnosticsGui import TestSketchExpressio
 from SketcherTests.TestViewSectionGui import TestViewSectionGui
 
 from SketcherTests.TestSketchReferenceRepairGui import TestSketchReferenceRepairGui
-from SketcherTests.TestSketchEditCleanGui import TestSketchEditCleanGui
+from SketcherTests.TestSketchEditCleanGui import TestSketchEditCleanGui, TestEditDatumWithVisibleFeature
 from SketcherTests.TestSketchClipboardGui import TestSketchClipboardGui
 
 # Use the module so that code checkers don't complain (flake8)
@@ -32,6 +32,7 @@ from SketcherTests.TestSketchClipboardGui import TestSketchClipboardGui
     and TestViewSectionGui
     and TestSketchReferenceRepairGui
     and TestSketchEditCleanGui
+    and TestEditDatumWithVisibleFeature
     and TestSketchClipboardGui
     else False
 )

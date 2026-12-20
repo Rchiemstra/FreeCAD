@@ -3,13 +3,26 @@
 #include <gtest/gtest.h>
 
 #include <sstream>
+#include <string>
+#include <vector>
+
+#if defined(__linux__)
+# include <algorithm>
+# include <filesystem>
+# include <iterator>
+# include <sched.h>
+#endif
 
 #include <BOPAlgo_Options.hxx>
+#include <OSD_Parallel.hxx>
+#include <OSD_ThreadPool.hxx>
 #include <Standard_Version.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <gp_Pln.hxx>
 #include <gp_Pnt.hxx>
 
+#include <App/Application.h>
+#include <App/Document.h>
 #include <src/App/InitApplication.h>
 
 #include "Mod/Part/App/BooleanParallel.h"
@@ -17,6 +30,9 @@
 #include "Mod/Part/App/FCBRepAlgoAPI_Cut.h"
 #include "Mod/Part/App/FCBRepAlgoAPI_Fuse.h"
 #include "Mod/Part/App/FCBRepAlgoAPI_Section.h"
+#include "Mod/Part/App/FeaturePartBox.h"
+#include "Mod/Part/App/FeaturePartCut.h"
+#include "Mod/Part/App/PrimitiveFeature.h"
 #include "Mod/Part/App/TopoShape.h"
 
 // Same bound as Part::booleanRunParallel(). See BooleanParallel.h.
@@ -58,6 +74,19 @@ TopoDS_Shape boxAt(double x, double y, double z)
 {
     return BRepPrimAPI_MakeBox(gp_Pnt(x, y, z), 10.0, 20.0, 30.0).Shape();
 }
+
+#if defined(__linux__)
+std::vector<std::string> currentProcessTaskIds()
+{
+    std::vector<std::string> tids;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+        tids.push_back(entry.path().filename().string());
+    }
+    std::sort(tids.begin(), tids.end());
+    return tids;
+}
+#endif
 
 }  // namespace
 
@@ -104,4 +133,179 @@ TEST_F(BooleanParallelTest, analyzeLeavesGlobalModeAtPolicy)
     const bool valid = shape.analyze(true, report);
     EXPECT_TRUE(valid) << report.str();
     EXPECT_EQ(BOPAlgo_Options::GetParallelMode(), ExpectBooleanParallel);
+}
+
+TEST_F(BooleanParallelTest, usesOcctThreadPoolSizedToAffinity)
+{
+    EXPECT_TRUE(OSD_Parallel::ToUseOcctThreads());
+    EXPECT_EQ(Part::occtThreadPoolSize(16, 2), 2);
+    EXPECT_EQ(Part::occtThreadPoolSize(4, 8), 4);
+    EXPECT_EQ(Part::occtThreadPoolSize(4, 0), 4);
+    EXPECT_EQ(Part::occtThreadPoolSize(0, 0), 1);
+
+#if defined(__linux__)
+    cpu_set_t originalMask;
+    CPU_ZERO(&originalMask);
+    ASSERT_EQ(sched_getaffinity(0, sizeof(originalMask), &originalMask), 0);
+    const int originalCount = CPU_COUNT(&originalMask);
+    ASSERT_GT(originalCount, 0);
+
+    struct AffinityGuard
+    {
+        cpu_set_t mask;
+        ~AffinityGuard()
+        {
+            static_cast<void>(sched_setaffinity(0, sizeof(mask), &mask));
+            static_cast<void>(Part::configureOcctThreadPool());
+        }
+    } guard {originalMask};
+
+    const int expectedInitial =
+        Part::occtThreadPoolSize(OSD_Parallel::NbLogicalProcessors(), originalCount);
+    EXPECT_EQ(OSD_ThreadPool::DefaultPool()->NbThreads(), expectedInitial);
+    EXPECT_EQ(Part::configureOcctThreadPool(), expectedInitial);
+
+    if (originalCount >= 2) {
+        std::vector<int> cpus;
+        for (int cpu = 0; cpu < CPU_SETSIZE && static_cast<int>(cpus.size()) < 2; ++cpu) {
+            if (CPU_ISSET(cpu, &originalMask)) {
+                cpus.push_back(cpu);
+            }
+        }
+        ASSERT_EQ(cpus.size(), 2u);
+
+        cpu_set_t oneCpu;
+        CPU_ZERO(&oneCpu);
+        CPU_SET(cpus[0], &oneCpu);
+        ASSERT_EQ(sched_setaffinity(0, sizeof(oneCpu), &oneCpu), 0);
+        EXPECT_EQ(Part::configureOcctThreadPool(), 1);
+        EXPECT_EQ(OSD_ThreadPool::DefaultPool()->NbThreads(), 1);
+
+        cpu_set_t twoCpus;
+        CPU_ZERO(&twoCpus);
+        CPU_SET(cpus[0], &twoCpus);
+        CPU_SET(cpus[1], &twoCpus);
+        ASSERT_EQ(sched_setaffinity(0, sizeof(twoCpus), &twoCpus), 0);
+        EXPECT_EQ(Part::configureOcctThreadPool(), 2);
+        EXPECT_EQ(OSD_ThreadPool::DefaultPool()->NbThreads(), 2);
+
+        // While a Launcher holds the pool, configureOcctThreadPool() must leave
+        // the active pool untouched instead of throwing Standard_ProgramError.
+        {
+            const Handle(OSD_ThreadPool)& pool = OSD_ThreadPool::DefaultPool();
+            OSD_ThreadPool::Launcher active(*pool, 2);
+            ASSERT_TRUE(pool->IsInUse());
+            ASSERT_EQ(sched_setaffinity(0, sizeof(oneCpu), &oneCpu), 0);
+            EXPECT_EQ(Part::configureOcctThreadPool(), 2);
+            EXPECT_EQ(pool->NbThreads(), 2);
+        }
+
+        EXPECT_EQ(Part::configureOcctThreadPool(), 1);
+        EXPECT_EQ(OSD_ThreadPool::DefaultPool()->NbThreads(), 1);
+    }
+#endif
+}
+
+TEST_F(BooleanParallelTest, booleanLifecycleUsesOcctPoolWithoutLateThreadGrowth)
+{
+    EXPECT_TRUE(OSD_Parallel::ToUseOcctThreads());
+
+#if defined(__linux__)
+    cpu_set_t originalMask;
+    CPU_ZERO(&originalMask);
+    ASSERT_EQ(sched_getaffinity(0, sizeof(originalMask), &originalMask), 0);
+    struct AffinityGuard
+    {
+        cpu_set_t mask;
+        ~AffinityGuard()
+        {
+            static_cast<void>(sched_setaffinity(0, sizeof(mask), &mask));
+            static_cast<void>(Part::configureOcctThreadPool());
+        }
+    } guard {originalMask};
+
+    cpu_set_t twoCpus;
+    CPU_ZERO(&twoCpus);
+    int selected = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE && selected < 2; ++cpu) {
+        if (CPU_ISSET(cpu, &originalMask)) {
+            CPU_SET(cpu, &twoCpus);
+            ++selected;
+        }
+    }
+    ASSERT_GT(selected, 0);
+    ASSERT_EQ(sched_setaffinity(0, sizeof(twoCpus), &twoCpus), 0);
+    ASSERT_EQ(Part::configureOcctThreadPool(), selected);
+#endif
+
+#if defined(__linux__)
+    std::vector<std::string> knownTids = currentProcessTaskIds();
+    bool checkUnexpectedTids = false;
+#endif
+    auto runCutLifecycle = [&](const char* prefix) {
+#if defined(__linux__)
+        const std::vector<std::string> tidsBeforeDoc = currentProcessTaskIds();
+#endif
+        const std::string name = App::GetApplication().getUniqueDocumentName(prefix);
+        auto* doc = App::GetApplication().newDocument(name.c_str(), "testUser");
+        ASSERT_NE(doc, nullptr);
+#if defined(__linux__)
+        const std::vector<std::string> tidsAfterDoc = currentProcessTaskIds();
+        std::vector<std::string> docTids;
+        std::set_difference(
+            tidsAfterDoc.begin(),
+            tidsAfterDoc.end(),
+            tidsBeforeDoc.begin(),
+            tidsBeforeDoc.end(),
+            std::back_inserter(docTids));
+        knownTids.insert(knownTids.end(), docTids.begin(), docTids.end());
+        std::sort(knownTids.begin(), knownTids.end());
+        knownTids.erase(std::unique(knownTids.begin(), knownTids.end()), knownTids.end());
+#endif
+        auto* box = doc->addObject<Part::Box>("Box");
+        auto* cyl = doc->addObject<Part::Cylinder>("Cyl");
+        auto* cut = doc->addObject<Part::Cut>("Cut");
+        ASSERT_TRUE(box && cyl && cut);
+        box->Length.setValue(12.0);
+        box->Width.setValue(8.0);
+        box->Height.setValue(5.0);
+        cyl->Radius.setValue(2.0);
+        cyl->Height.setValue(10.0);
+        cut->Base.setValue(box);
+        cut->Tool.setValue(cyl);
+        doc->recompute();
+        EXPECT_FALSE(cut->Shape.getValue().IsNull());
+        EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+#if defined(__linux__)
+        if (checkUnexpectedTids) {
+            // A joined lane task can remain visible in /proc/self/task
+            // briefly after closeDocument(). Compare task ids against the
+            // baseline plus every known document-lane tid instead of waiting
+            // for teardown: no new tid may appear beyond those lane tids.
+            const std::vector<std::string> tidsAfterClose = currentProcessTaskIds();
+            std::vector<std::string> unexpectedTids;
+            std::set_difference(
+                tidsAfterClose.begin(),
+                tidsAfterClose.end(),
+                knownTids.begin(),
+                knownTids.end(),
+                std::back_inserter(unexpectedTids));
+            EXPECT_TRUE(unexpectedTids.empty())
+                << prefix << " created task id(s) beyond the document lane: "
+                << unexpectedTids.front();
+        }
+#endif
+    };
+
+    runCutLifecycle("OcctPoolWarmup");
+#if defined(__linux__)
+    // Warmup starts lazy process-wide worker threads. Use the task ids
+    // present after it as the baseline; measured cycles may add only their
+    // own document-lane tids.
+    knownTids = currentProcessTaskIds();
+    checkUnexpectedTids = true;
+    for (int i = 0; i < 5; ++i) {
+        runCutLifecycle("OcctPoolMeasured");
+    }
+#endif
 }
