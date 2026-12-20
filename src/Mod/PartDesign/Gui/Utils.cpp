@@ -166,30 +166,30 @@ PartDesign::Body* makeBodyActive(
     std::string* subname
 )
 {
-    App::Document* activeDoc = nullptr;
-    std::string command;
-    body->visitParents(0, [&](const auto& parents) {
-        App::DocumentObject* parent = nullptr;
-        std::string sub;
-        for (const auto& v : parents) {
-            if (v.first->getDocument() != doc) {
-                continue;
-            }
-            if (parent) {
-                body = nullptr;
-                return;
-            }
-            parent = v.first;
-            sub = v.second;
+    App::DocumentObject* parent = nullptr;
+    std::string sub;
+
+    auto admittedParents = body->readParents();
+    for (auto& v : admittedParents.paths) {
+        if (v.first->getDocument() != doc) {
+            continue;
         }
-        activeDoc = parent ? parent->getDocument() : body->getDocument();
-        command = (std::stringstream() << "ActiveView.setActiveObject('" << PDBODYKEY << "',"
-                                     << Gui::Command::getObjectCmd(parent ? parent : body) << ",'"
-                                     << sub << "')").str();
-    });
+        if (parent) {
+            body = nullptr;
+            break;
+        }
+        parent = v.first;
+        sub = v.second;
+    }
 
     if (body) {
-        Gui::cmdGuiDocument(activeDoc, command);
+        auto _doc = parent ? parent->getDocument() : body->getDocument();
+        auto cmd = (std::stringstream() << "ActiveView.setActiveObject('" << PDBODYKEY << "',"
+                                        << Gui::Command::getObjectCmd(parent ? parent : body)
+                                        << ",'" << sub << "')")
+                       .str();
+        admittedParents = {};
+        Gui::cmdGuiDocument(_doc, cmd);
         return Gui::Application::Instance->activeView()
             ->getActiveObject<PartDesign::Body*>(PDBODYKEY, topParent, subname);
     }
