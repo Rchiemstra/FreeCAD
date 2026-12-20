@@ -2042,8 +2042,10 @@ void TaskInterferenceCheck::closeManageExclusionsDialog()
 
 void TaskInterferenceCheck::connectDocumentSignals()
 {
-    if (!host) {
-        disconnectDocumentSignals();
+    // Always disconnect first. Clearing the connection vector without disconnect
+    // would leave orphaned slots that use-after-free on later document changes.
+    disconnectDocumentSignals();
+    if (!host || !host->getDocument()) {
         return;
     }
 
@@ -2094,45 +2096,38 @@ void TaskInterferenceCheck::connectDocumentSignals()
         }));
     };
 
-    bool installed = false;
-    App::DocumentObject::visitDependencyDocuments(host, [&](const auto& documents) {
-        // Replace existing subscriptions only after the new graph has been read.
-        disconnectDocumentSignals();
-        installed = true;
-        for (auto* document : documents) {
-            attachDocument(document);
+    attachDocument(host->getDocument());
+    for (App::DocumentObject* obj : host->getOutListRecursive()) {
+        if (obj) {
+            attachDocument(obj->getDocument());
         }
-
-        const auto* hostDocument = documents.front();
-        connections.push_back(App::GetApplication().signalDeleteDocument.connect(
-            [this, hostDocument](const App::Document& deleted) {
-                if (!host) {
-                    return;
-                }
-                if (hostDocument == &deleted) {
-                    host = nullptr;
-                    closeManageExclusionsDialog();
-                    disconnectDocumentSignals();
-                    markStale("Document closed");
-                    setScanControlsEnabled(false);
-                    return;
-                }
-                if (watchedDocuments.count(&deleted) != 0) {
-                    closeManageExclusionsDialog();
-                    markStale("Linked document closed");
-                }
-            }
-        ));
-
-        connections.push_back(Gui::Selection().signalSelectionChanged.connect(
-            [this](const Gui::SelectionChanges&) {
-                onSelectionChanged();
-            }
-        ));
-    });
-    if (!installed) {
-        disconnectDocumentSignals();
     }
+
+    connections.push_back(App::GetApplication().signalDeleteDocument.connect(
+        [this](const App::Document& deleted) {
+            if (!host) {
+                return;
+            }
+            if (host->getDocument() == &deleted) {
+                host = nullptr;
+                closeManageExclusionsDialog();
+                disconnectDocumentSignals();
+                markStale("Document closed");
+                setScanControlsEnabled(false);
+                return;
+            }
+            if (watchedDocuments.count(&deleted) != 0) {
+                closeManageExclusionsDialog();
+                markStale("Linked document closed");
+            }
+        }
+    ));
+
+    connections.push_back(Gui::Selection().signalSelectionChanged.connect(
+        [this](const Gui::SelectionChanges&) {
+            onSelectionChanged();
+        }
+    ));
 }
 
 void TaskInterferenceCheck::disconnectDocumentSignals()
