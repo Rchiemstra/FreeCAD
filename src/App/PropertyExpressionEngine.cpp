@@ -23,6 +23,9 @@
  ***************************************************************************/
 
 #include <algorithm>
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+#include <atomic>
+#endif
 #include <memory>
 #include <mutex>
 #include <boost/graph/topological_sort.hpp>
@@ -52,6 +55,18 @@ namespace sp = std::placeholders;
 TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyExpressionContainer, App::PropertyXLinkContainer)
 
 static std::set<PropertyExpressionContainer*> _ExprContainers;
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+static std::atomic<void (*)()> _beforeUndoSignalConnectHook {nullptr};
+
+namespace App
+{
+AppExport void registerExpressionContainerUndoConnectTestHook(void (*hook)()) noexcept
+{
+    _beforeUndoSignalConnectHook.store(hook, std::memory_order_release);
+}
+}  // namespace App
+#endif
 
 PropertyExpressionContainer::PropertyExpressionContainer()
 {
@@ -102,6 +117,11 @@ PropertyExpressionContainer::PropertyExpressionContainer()
                 }
             }
         };
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        if (const auto hook = _beforeUndoSignalConnectHook.load(std::memory_order_acquire)) {
+            hook();
+        }
+#endif
         fastsignals::scoped_connection undo(GetApplication().signalUndoDocument.connect(onUndo));
         // Ordinary connections do not disconnect when their handles are destroyed.
         relabel.release();
