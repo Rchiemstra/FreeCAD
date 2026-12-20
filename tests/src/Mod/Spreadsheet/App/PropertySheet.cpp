@@ -4,7 +4,14 @@
 #include "src/App/InitApplication.h"
 
 #include <memory>
+#include <ostream>
+#include <stdexcept>
 
+#include <App/Application.h>
+#include <App/Document.h>
+#include <App/Expression.h>
+#include <App/ObjectIdentifier.h>
+#include <App/Property.h>
 #include <Mod/Spreadsheet/App/Sheet.h>
 #include <Mod/Spreadsheet/App/PropertySheet.h>
 
@@ -85,4 +92,106 @@ TEST_F(PropertySheetTest, invalidAliases)  // NOLINT
         EXPECT_FALSE(propertySheet()->isValidAlias(name))
             << "\"" << name << "\" was accepted as an alias name, and should not be";
     }
+}
+
+namespace
+{
+int liveTrackingExpressions = 0;
+
+class TrackingExpression: public App::Expression
+{
+public:
+    explicit TrackingExpression(const App::DocumentObject* owner)
+        : App::Expression(owner)
+    {
+        ++liveTrackingExpressions;
+    }
+
+    ~TrackingExpression() override
+    {
+        --liveTrackingExpressions;
+    }
+
+    App::ExpressionPtr simplify() const override
+    {
+        return copy();
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        return new TrackingExpression(owner);
+    }
+
+    void _toString(std::ostream& ss, bool, int) const override
+    {
+        ss << "1";
+    }
+
+    Py::Object _getPyValue() const override
+    {
+        return Py::Object();
+    }
+};
+
+class ThrowingCopyExpression: public App::Expression
+{
+public:
+    explicit ThrowingCopyExpression(const App::DocumentObject* owner)
+        : App::Expression(owner)
+    {}
+
+    App::ExpressionPtr simplify() const override
+    {
+        return copy();
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        throw std::runtime_error("cell copy failed");
+    }
+
+    void _toString(std::ostream&, bool, int) const override
+    {}
+
+    Py::Object _getPyValue() const override
+    {
+        return Py::Object();
+    }
+};
+}  // namespace
+
+TEST(PropertySheetCopyTest, FreesCopiedCellsWhenCellCopyThrows)
+{
+    tests::initApplication();
+    const std::string docName =
+        App::GetApplication().getUniqueDocumentName("PropertySheetCopyThrow");
+    auto* doc = App::GetApplication().newDocument(docName.c_str());
+    ASSERT_NE(doc, nullptr);
+    auto* sheet = freecad_cast<Spreadsheet::Sheet*>(
+        doc->addObject("Spreadsheet::Sheet", "Sheet")
+    );
+    ASSERT_NE(sheet, nullptr);
+
+    std::map<App::ObjectIdentifier, App::ExpressionPtr> expressions;
+    expressions.emplace(
+        App::ObjectIdentifier(sheet, std::string("A1")),
+        std::make_unique<TrackingExpression>(sheet)
+    );
+    expressions.emplace(
+        App::ObjectIdentifier(sheet, std::string("B1")),
+        std::make_unique<ThrowingCopyExpression>(sheet)
+    );
+    sheet->getCells()->setExpressions(std::move(expressions));
+
+    const int beforeCopy = liveTrackingExpressions;
+    ASSERT_EQ(beforeCopy, 1);
+    std::unique_ptr<App::Property> copy;
+    EXPECT_THROW(copy.reset(sheet->getCells()->Copy()), std::runtime_error);
+    EXPECT_EQ(liveTrackingExpressions, beforeCopy);
+
+    sheet->getCells()->clear();
+    EXPECT_EQ(liveTrackingExpressions, 0);
+    App::GetApplication().closeDocument(docName.c_str());
 }
