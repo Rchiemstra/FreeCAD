@@ -26,6 +26,7 @@
 #include <QEventLoop>
 #include <QPointer>
 #include <QScopeGuard>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
@@ -49,8 +50,10 @@
 #include <Gui/RecoveryWriteExecutor.h>
 #include <Gui/Command.h>
 #include <Gui/Document.h>
+#include <Gui/EditorView.h>
 #include <Gui/MainWindow.h>
 #include <Gui/MDIView.h>
+#include <Gui/TextEdit.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
@@ -1888,6 +1891,81 @@ TEST_F(CloseAllDocumentsTest, nonInteractiveSessionRefusalKeepsDocumentAndRecove
     EXPECT_TRUE(window->closeAllDocuments());
     EXPECT_EQ(discard.prompts, 1);
     EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+}
+
+TEST_F(CloseAllDocumentsTest, nonInteractiveSessionRefusesModifiedPassiveEditor)
+{
+    auto* editor = new Gui::TextEdit;
+    QPointer<Gui::EditorView> view = new Gui::EditorView(editor, window);
+    const auto cleanup = qScopeGuard([view] {
+        delete view.data();
+    });
+
+    ASSERT_FALSE(editor->document()->isModified());
+    {
+        // A later passive veto keeps the application open while verifying that
+        // the clean editor allows noninteractive preflight to reach it.
+        class VetoView: public Gui::MDIView
+        {
+        public:
+            VetoView() : Gui::MDIView(nullptr, nullptr) {}
+            bool canClose() override { ++calls; return false; }
+            int calls {0};
+        } veto;
+        SavePromptHandler noDialogs({});
+        EXPECT_FALSE(window->closeForNonInteractiveSession());
+        EXPECT_EQ(veto.calls, 1);
+        EXPECT_EQ(noDialogs.prompts, 0);
+    }
+    ASSERT_TRUE(view);
+
+    const QString path = directory.filePath(QStringLiteral("passive-editor.FCMacro"));
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(file.write(QByteArrayLiteral("original")), 8);
+    file.close();
+    ASSERT_TRUE(view->open(path));
+    editor->appendPlainText(QStringLiteral(" modified"));
+    ASSERT_TRUE(editor->document()->isModified());
+
+    {
+        SavePromptHandler noDialogs({}, [](QDialog* dialog) {
+            ADD_FAILURE() << "Unexpected dialog during noninteractive close: "
+                          << dialog->windowTitle().toStdString();
+            dialog->reject();
+        });
+        ASSERT_FALSE(window->closeForNonInteractiveSession());
+        EXPECT_EQ(noDialogs.prompts, 0);
+    }
+    ASSERT_TRUE(view);
+    EXPECT_TRUE(editor->document()->isModified());
+    EXPECT_FALSE(Gui::Application::Instance->isClosing());
+    EXPECT_TRUE(window->isVisible());
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    EXPECT_EQ(file.readAll(), QByteArrayLiteral("original"));
+    file.close();
+
+    int interactivePrompts = 0;
+    {
+        SavePromptHandler interactive(
+            [](int index, QMessageBox* box) {
+                ADD_FAILURE() << "Unexpected document save prompt " << index;
+                box->reject();
+            },
+            [&](QDialog* dialog) {
+                auto* box = qobject_cast<QMessageBox*>(dialog);
+                ASSERT_NE(box, nullptr);
+                EXPECT_EQ(box->windowTitle(), QStringLiteral("Unsaved document"));
+                ++interactivePrompts;
+                clickPromptButton(box, QMessageBox::Cancel);
+            }
+        );
+        ASSERT_FALSE(window->close());
+        EXPECT_EQ(interactivePrompts, 1);
+    }
+    ASSERT_TRUE(view);
+    EXPECT_TRUE(editor->document()->isModified());
+    EXPECT_FALSE(Gui::Application::Instance->isClosing());
 }
 
 TEST_F(CloseAllDocumentsTest, passiveViewVetoRestoresInteractiveCloseAfterSessionRefusal)
