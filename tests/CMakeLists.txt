@@ -188,6 +188,10 @@ add_test(NAME FreeCADCmd_pivy_target_dependency
 
 # Check the normal command-line initialization, including the bundled Python binding.
 if(TARGET pivy)
+    add_test(NAME Pivy_header_generator_configure
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_pivy_generator_failure.py
+            ${CMAKE_SOURCE_DIR}/src/3rdParty/pivy/CMakeLists.txt ${CMAKE_COMMAND})
     add_test(NAME FreeCADCmd_bundled_pivy_startup
         COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/test_cmd_bundled_pivy_startup.py
