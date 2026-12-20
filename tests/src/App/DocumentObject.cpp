@@ -219,6 +219,18 @@ TEST_F(DocumentObjectTest, unboundIdentifierResolvesOnlyExplicitDocument)
     }
 }
 
+TEST_F(DocumentObjectTest, scopedDetachedIdentifierHasNoDocumentOrProperty)
+{
+    App::FeatureTest detached;
+    ObjectIdentifier identifier(&detached, true);
+    identifier.addComponent(ObjectIdentifier::SimpleComponent("Distance"));
+
+    ObjectIdentifier::ReadScope scope;
+    EXPECT_EQ(identifier.getDocument(), nullptr);
+    EXPECT_EQ(identifier.getDocumentObject(), nullptr);
+    EXPECT_EQ(identifier.getProperty(), nullptr);
+}
+
 TEST_F(DocumentObjectTest, scopedObjectLabelLookupRetainsOnlyAnUnambiguousMatch)
 {
     auto preferences = App::GetApplication().GetParameterGroupByPath(
