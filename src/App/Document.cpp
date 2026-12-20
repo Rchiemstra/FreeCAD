@@ -62,7 +62,9 @@
 
 #include <QCryptographicHash>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QEventLoop>
 #include <QString>
 
@@ -263,6 +265,13 @@ std::string sha256FileForSaveGuard(const std::string& path)
     QCryptographicHash hash(QCryptographicHash::Sha256);
     static_cast<void>(hash.addData(&file));
     return hash.result().toHex().toStdString();
+}
+
+void rememberCanonicalFileMetadata(DocumentP& document)
+{
+    const QFileInfo info(QString::fromUtf8(document.canonicalSavePath.c_str()));
+    document.canonicalFileSize = info.size();
+    document.canonicalFileModifiedMs = info.lastModified().toMSecsSinceEpoch();
 }
 
 bool isSerializedPropertyStatusDelta(const Property& property, const unsigned long oldStatus)
@@ -6692,6 +6701,7 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
             // Track them so the retry compares against the real disk content
             // instead of misreporting FreeCAD's own write as an external edit.
             d->canonicalFileSha256 = replacement.installedSha256;
+            rememberCanonicalFileMetadata(*d);
         }
         if (replacement.fileWritten) {
             runPostDurableSaveMaintenance(
@@ -7051,6 +7061,32 @@ bool Document::lastCanonicalSaveFailed() const
     return d->lastCanonicalSaveFailed;
 }
 
+std::string Document::externalFileChangeSignature() const
+{
+    if (d->canonicalSavePath.empty() || d->canonicalFileSha256.empty()
+        || FileName.getStrValue() != d->canonicalSavePath) {
+        return {};
+    }
+    const QFileInfo info(QString::fromUtf8(d->canonicalSavePath.c_str()));
+    if (!info.exists() || !info.isFile()) {
+        return "<missing>";
+    }
+    const qint64 size = info.size();
+    const qint64 modifiedMs = info.lastModified().toMSecsSinceEpoch();
+    if (size == d->canonicalFileSize && modifiedMs == d->canonicalFileModifiedMs) {
+        return {};
+    }
+    const std::string current = sha256FileForSaveGuard(d->canonicalSavePath);
+    if (current.empty() || current == d->canonicalFileSha256) {
+        // Metadata-only change (for example a touch): refresh the cache so
+        // later polls stay cheap.
+        d->canonicalFileSize = size;
+        d->canonicalFileModifiedMs = modifiedMs;
+        return {};
+    }
+    return current;
+}
+
 DocumentSaveIntent Document::getActiveSaveIntent() const noexcept
 {
     return d->activeSaveIntents.empty() ? DocumentSaveIntent::Canonical
@@ -7271,6 +7307,7 @@ void Document::establishCanonicalSavepoint(const std::array<std::uint64_t, 6> to
     d->canonicalSaveTokens = fileChangeTokensFromArray(tokens);
     d->canonicalSavePath.swap(canonicalPath);
     d->canonicalFileSha256.swap(canonicalFileSha256);
+    rememberCanonicalFileMetadata(*d);
     if (clearFailure) {
         d->lastCanonicalSaveFailed = false;
     }

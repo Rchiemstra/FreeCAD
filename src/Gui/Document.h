@@ -231,6 +231,9 @@ public:
     /// Observer message from the App doc
     void setModified(bool);
     bool isModified() const;
+    /// External-change signature the user chose not to reload (empty if none).
+    [[nodiscard]] const std::string& acknowledgedExternalFileChangeSignature() const;
+    void acknowledgeExternalFileChange(std::string signature);
 
     /// getter-setter for workbench name
     void setWorkbench(const std::string& name);

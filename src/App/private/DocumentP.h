@@ -243,6 +243,10 @@ struct DocumentP
     // A canonical save refuses to replace different bytes written by another
     // program instead of silently clobbering them.
     std::string canonicalFileSha256;
+    // Cached metadata for the canonical bytes described by canonicalFileSha256,
+    // so periodic external-change polling can skip hashing unchanged files.
+    std::int64_t canonicalFileSize {-1};
+    std::int64_t canonicalFileModifiedMs {-1};
     std::optional<TransactionFileChangeState> activeTransactionFileChanges;
     std::unordered_map<int, TransactionFileChangeState> transactionFileChanges;
     std::uint64_t nextFileChangeToken {1};
