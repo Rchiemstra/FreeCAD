@@ -29,6 +29,7 @@ AppExport void setAdmissionBlockedHookForTesting(void (*hook)()) noexcept;
 
 class Document;
 class DocumentCommitCoordinator;
+class Property;
 class PropertyContainer;
 
 /**
@@ -178,6 +179,37 @@ AppExport void beginAtomicPresentationMutationTarget(Document& document);
 AppExport void endAtomicPresentationMutationTarget(const Document& document) noexcept;
 AppExport void enforceAtomicPresentationMutationTarget(const Document& document);
 AppExport void enforceAtomicPresentationMutationTarget(const Document* document);
+
+/**
+ * Process-scoped admission lease for an active property mutation span.
+ *
+ * Acquiring this scope enforces atomic presentation mutation target admission
+ * and prevents foreign mutation targets from starting until the mutation and
+ * its revision publication finish. On destruction, it also unwinds any
+ * unbalanced value-mutation spans opened inside its dynamic extent.
+ */
+class AppExport CollaborationPropertyMutationScope final
+{
+public:
+    explicit CollaborationPropertyMutationScope(const Document* document);
+    explicit CollaborationPropertyMutationScope(const Document& document);
+    CollaborationPropertyMutationScope(const CollaborationPropertyMutationScope&) = delete;
+    CollaborationPropertyMutationScope& operator=(
+        const CollaborationPropertyMutationScope&) = delete;
+    ~CollaborationPropertyMutationScope() noexcept;
+
+private:
+    std::size_t _pendingWatermark {0};
+    bool _acquired {false};
+    bool _ambient {false};
+};
+
+namespace Internal
+{
+AppExport void beginPropertyValueMutationAdmission(const Document* document,
+                                                   const Property* property);
+AppExport void endPropertyValueMutationAdmission(const Property* property) noexcept;
+}  // namespace Internal
 /** True while a mutation target is bound to \p document in this process. */
 [[nodiscard]] AppExport bool atomicPresentationMutationAdmissionHeldFor(
     const Document& document) noexcept;

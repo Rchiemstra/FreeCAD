@@ -3,23 +3,41 @@
 #include <gtest/gtest.h>
 
 #include <App/Application.h>
+#include <App/CollaborativeOperationRegistry.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/FeatureTest.h>
+#include <App/MainThreadSignal.h>
 #include <App/MutationClassification.h>
 #include <App/PropertyLinks.h>
+#include <App/PropertyStandard.h>
+#include <App/private/CollaborativeOperationRegistryInternal.h>
+#include <App/private/MainThreadSignalTestHooks.h>
 #include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Exception.h>
+#include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
-#include <string>
+#include <future>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <unordered_map>
 
 namespace App
 {
@@ -866,6 +884,943 @@ TEST_F(CollaborationAuthorityRemovalTest, addingADynamicPropertyStaysRestrictedI
     EXPECT_EQ(result.status, DocumentCommitStatus::ApplyFailed) << result.message;
     EXPECT_NE(result.message.find("kind=Restricted"), std::string::npos) << result.message;
     EXPECT_EQ(object->getPropertyByName("Extra"), nullptr);
+}
+
+constexpr std::string_view SetterSpanProbeOperationType = "App.Test.SetterSpanAdmissionProbe";
+
+std::mutex setterSpanWaitMutex;
+std::condition_variable setterSpanWaitCv;
+std::atomic<std::thread::id> setterSpanExpectedThread {};
+std::atomic<bool> setterSpanWaitObserved {false};
+
+void recordSetterSpanWait()
+{
+    if (std::this_thread::get_id() != setterSpanExpectedThread.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard lock(setterSpanWaitMutex);
+        setterSpanWaitObserved.store(true, std::memory_order_release);
+    }
+    setterSpanWaitCv.notify_all();
+}
+
+class SetterSpanWaitProbe final
+{
+public:
+    explicit SetterSpanWaitProbe(std::thread::id expectedThread)
+    {
+        setterSpanWaitObserved.store(false, std::memory_order_release);
+        setterSpanExpectedThread.store(expectedThread, std::memory_order_release);
+        Internal::setAdmissionBlockedHookForTesting(&recordSetterSpanWait);
+    }
+
+    ~SetterSpanWaitProbe()
+    {
+        Internal::setAdmissionBlockedHookForTesting(nullptr);
+        setterSpanExpectedThread.store(std::thread::id {}, std::memory_order_release);
+    }
+
+    SetterSpanWaitProbe(const SetterSpanWaitProbe&) = delete;
+    SetterSpanWaitProbe& operator=(const SetterSpanWaitProbe&) = delete;
+
+    [[nodiscard]] bool wait() const
+    {
+        std::unique_lock lock(setterSpanWaitMutex);
+        return setterSpanWaitCv.wait_for(
+            lock,
+            tests::scaledTimeout(std::chrono::seconds(5)),
+            [] { return setterSpanWaitObserved.load(std::memory_order_acquire); });
+    }
+};
+
+struct SetterSpanApplyProbe
+{
+    std::atomic<int> calls {0};
+};
+
+std::mutex setterSpanProbeMutex;
+std::unordered_map<std::string, std::shared_ptr<SetterSpanApplyProbe>> setterSpanProbes;
+
+class SetterSpanProbeOperation final: public CollaborativeOperation
+{
+public:
+    SetterSpanProbeOperation(std::string targetName,
+                             std::string targetIdentity,
+                             long newValue,
+                             std::string token)
+        : _targetName(std::move(targetName))
+        , _targetIdentity(std::move(targetIdentity))
+        , _newValue(newValue)
+        , _token(std::move(token))
+    {}
+
+    [[nodiscard]] std::string_view typeId() const noexcept override
+    {
+        return SetterSpanProbeOperationType;
+    }
+
+    void apply(Document& document) const override
+    {
+        std::shared_ptr<SetterSpanApplyProbe> probe;
+        {
+            std::lock_guard lock(setterSpanProbeMutex);
+            const auto found = setterSpanProbes.find(_token);
+            if (found != setterSpanProbes.end()) {
+                probe = found->second;
+            }
+        }
+        if (probe) {
+            probe->calls.fetch_add(1, std::memory_order_acq_rel);
+        }
+        auto* target = dynamic_cast<FeatureTest*>(document.getObject(_targetName.c_str()));
+        if (!target || document.collaborationObjectIdentity(*target) != _targetIdentity) {
+            throw std::runtime_error("setter-span probe target became stale");
+        }
+        target->Integer.setValue(_newValue);
+    }
+
+    [[nodiscard]] CollaborativePostconditionResult
+    checkPostcondition(const Document& document) const override
+    {
+        const auto* target = dynamic_cast<const FeatureTest*>(
+            document.getObject(_targetName.c_str()));
+        return {target && document.collaborationObjectIdentity(*target) == _targetIdentity
+                    && target->Integer.getValue() == _newValue,
+                "setter-span probe integer must match prepared value"};
+    }
+
+private:
+    std::string _targetName;
+    std::string _targetIdentity;
+    long _newValue;
+    std::string _token;
+};
+
+void ensureSetterSpanProbeRegistered()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        static_cast<void>(Internal::CollaborativeOperationRegistrar::registerAdapter(
+            std::string(SetterSpanProbeOperationType),
+            [](const Document& document, const CollaborativeOperationIntent& intent) {
+                const auto& targetName = intent.arguments.at("target");
+                const long value = std::stol(intent.arguments.at("value"));
+                const auto& token = intent.arguments.at("token");
+                const auto* target = document.getObject(targetName.c_str());
+                if (!target) {
+                    throw std::invalid_argument("setter-span probe target missing");
+                }
+                const std::string identity = document.collaborationObjectIdentity(*target);
+                const auto propKey = DocumentRevisionKey::objectProperty(targetName, "Integer");
+                const auto modelKey = DocumentRevisionKey::objectModel(targetName);
+                return CollaborativeOperationPreparation {
+                    {DocumentRevisionKey::objectExistence(targetName),
+                     modelKey,
+                     propKey,
+                     DocumentRevisionKey::objectStructure(targetName),
+                     DocumentRevisionKey::unknownModelMutation()},
+                    {modelKey, propKey},
+                    {{modelKey, identity}, {propKey, identity}},
+                    std::make_unique<const SetterSpanProbeOperation>(
+                        targetName, identity, value, token)};
+            }));
+    });
+}
+
+std::atomic<std::thread::id> setterSpanGuiThreadId {};
+
+bool setterSpanIsGuiThread()
+{
+    return std::this_thread::get_id() == setterSpanGuiThreadId.load(std::memory_order_acquire);
+}
+
+void setterSpanInvoke(std::function<void()>&& fn, bool)
+{
+    fn();
+}
+
+void setterSpanService(std::chrono::milliseconds)
+{}
+
+class ScopedSetterSpanGuiHooks final
+{
+public:
+    ScopedSetterSpanGuiHooks()
+    {
+        setterSpanGuiThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+        _previous = Test::exchangeMainThreadSignalHooks(
+            {&setterSpanIsGuiThread, &setterSpanInvoke, &setterSpanService});
+    }
+
+    ~ScopedSetterSpanGuiHooks()
+    {
+        static_cast<void>(Test::exchangeMainThreadSignalHooks(_previous));
+        setterSpanGuiThreadId.store(std::thread::id {}, std::memory_order_release);
+    }
+
+    ScopedSetterSpanGuiHooks(const ScopedSetterSpanGuiHooks&) = delete;
+    ScopedSetterSpanGuiHooks& operator=(const ScopedSetterSpanGuiHooks&) = delete;
+
+private:
+    Test::MainThreadSignalHooks _previous {};
+};
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       pythonBeforeChangeObserverWaitDrainsBeforePreparedEditAndRefusesStaleCommit)
+{
+    ensureSetterSpanProbeRegistered();
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+    document().recompute();
+
+    const auto propKey = DocumentRevisionKey::objectProperty("Target", "Integer");
+    const auto revBefore = document().collaborationRevisions().current(propKey);
+
+    auto session = document().collaborationService().beginEditSession("py-observer-784");
+    auto probe = std::make_shared<SetterSpanApplyProbe>();
+    const std::string token = std::string(document().getName()) + "-py-784";
+    {
+        std::lock_guard lock(setterSpanProbeMutex);
+        setterSpanProbes[token] = probe;
+    }
+    struct ProbeCleanup
+    {
+        std::string key;
+        ~ProbeCleanup()
+        {
+            std::lock_guard lock(setterSpanProbeMutex);
+            setterSpanProbes.erase(key);
+        }
+    } cleanup {token};
+
+    CollaborativeOperationIntent intent;
+    intent.operationType = std::string(SetterSpanProbeOperationType);
+    intent.arguments = {{"target", "Target"}, {"value", "50"}, {"token", token}};
+    auto prepared = document().collaborationService().prepareEdit(
+        session.sessionId(), "py-setter-overlap-check", intent, "issue-784-test");
+
+    const std::string docName = document().getName();
+    {
+        Base::PyGILStateLocker gil;
+        Base::Interpreter().runString(
+            ("import FreeCAD, threading\n"
+             "_fc784_entered = threading.Event()\n"
+             "_fc784_release = threading.Event()\n"
+             "_fc784_error = None\n"
+             "class _Fc784Observer:\n"
+             "    def slotBeforeChangeObject(self, obj, prop):\n"
+             "        if obj.Document.Name == '"
+             + docName
+             + "' and prop == 'Integer':\n"
+               "            _fc784_entered.set()\n"
+               "            _fc784_release.wait(5.0)\n"
+               "_fc784_obs = _Fc784Observer()\n"
+               "FreeCAD.addDocumentObserver(_fc784_obs)\n")
+                .c_str());
+    }
+    struct ObserverCleanup
+    {
+        ~ObserverCleanup()
+        {
+            Base::PyGILStateLocker gil;
+            try {
+                Base::Interpreter().runString(
+                    "import FreeCAD\n"
+                    "if '_fc784_release' in globals(): _fc784_release.set()\n"
+                    "if '_fc784_obs' in globals(): FreeCAD.removeDocumentObserver(_fc784_obs)\n");
+            }
+            catch (...) {
+            }
+        }
+    } observerCleanup;
+
+    std::thread pySetter([&] {
+        Base::PyGILStateLocker gil;
+        try {
+            Base::Interpreter().runString(
+                ("import FreeCAD\n"
+                 "FreeCAD.getDocument('"
+                 + docName
+                 + "').getObject('Target').Integer = 99\n")
+                    .c_str());
+        }
+        catch (const Base::Exception& exc) {
+            Base::Interpreter().runString(
+                (std::string("_fc784_error = ") + "'" + exc.what() + "'\n").c_str());
+        }
+    });
+
+    bool entered = false;
+    {
+        Base::PyGILStateLocker gil;
+        Base::Interpreter().runString("_fc784_entered_ok = _fc784_entered.wait(5.0)\n");
+        PyObject* mainMod = PyImport_AddModule("__main__");
+        PyObject* flag = PyObject_GetAttrString(mainMod, "_fc784_entered_ok");
+        entered = flag && PyObject_IsTrue(flag);
+        Py_XDECREF(flag);
+    }
+
+    auto* lane = document().executionLane();
+    ASSERT_NE(lane, nullptr);
+    SetterSpanWaitProbe blocked(lane->ownerThreadId());
+
+    DocumentCommitResult commitResult;
+    std::thread committer([&] {
+        commitResult = document().collaborationService().commitEdit(session.sessionId(), prepared);
+    });
+
+    const bool waitedOnSetter = entered && blocked.wait();
+    const int applyCallsWhilePaused = probe->calls.load(std::memory_order_acquire);
+    const long valueWhilePaused = feature->Integer.getValue();
+
+    {
+        Base::PyGILStateLocker gil;
+        Base::Interpreter().runString("_fc784_release.set()\n");
+    }
+    pySetter.join();
+    committer.join();
+
+    ASSERT_TRUE(entered);
+    EXPECT_TRUE(waitedOnSetter) << "prepared edit acquired target while Python setter was paused";
+    EXPECT_EQ(applyCallsWhilePaused, 0) << "prepared edit ran apply() during paused Python setter";
+    EXPECT_EQ(valueWhilePaused, 10) << "raw integer store changed while setter was paused";
+    EXPECT_EQ(commitResult.status, DocumentCommitStatus::Conflict) << commitResult.message;
+    EXPECT_EQ(probe->calls.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(feature->Integer.getValue(), 99);
+    const auto revAfter = document().collaborationRevisions().current(propKey);
+    EXPECT_GT(revAfter, revBefore);
+    const auto conflict = std::find_if(
+        commitResult.conflicts.begin(),
+        commitResult.conflicts.end(),
+        [&](const DocumentRevisionConflict& item) { return item.key == propKey; });
+    ASSERT_NE(conflict, commitResult.conflicts.end());
+    EXPECT_EQ(conflict->expected, revBefore);
+    EXPECT_EQ(conflict->current, revAfter);
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       nativeCppSetterObserverWaitDrainsForeignMutationTargetWithoutRawStoreOverlap)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+
+    std::promise<void> entered;
+    auto enteredFuture = entered.get_future();
+    std::promise<void> release;
+    auto releaseFuture = release.get_future();
+    bool signaled = false;
+
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj != feature || &prop != &feature->Integer || signaled) {
+                return;
+            }
+            signaled = true;
+            entered.set_value();
+            releaseFuture.wait();
+        });
+
+    std::thread setter([&] { feature->Integer.setValue(77); });
+    const auto timeout = tests::scaledTimeout(std::chrono::seconds(5));
+    const bool setterPaused = enteredFuture.wait_for(timeout) == std::future_status::ready;
+
+    std::atomic<bool> targetEntered {false};
+    long observedDuringTarget = -1;
+    std::promise<std::thread::id> targetIdPromise;
+    auto targetIdFuture = targetIdPromise.get_future();
+    std::promise<void> startTarget;
+    auto startTargetFuture = startTarget.get_future();
+
+    std::thread targetThread([&] {
+        targetIdPromise.set_value(std::this_thread::get_id());
+        startTargetFuture.wait();
+        beginAtomicPresentationMutationTarget(document());
+        targetEntered.store(true, std::memory_order_release);
+        observedDuringTarget = feature->Integer.getValue();
+        endAtomicPresentationMutationTarget(document());
+    });
+
+    SetterSpanWaitProbe blocked(targetIdFuture.get());
+    startTarget.set_value();
+
+    const bool targetWaited = setterPaused && blocked.wait();
+    const bool enteredBeforeRelease = targetEntered.load(std::memory_order_acquire);
+    const long valueBeforeRelease = feature->Integer.getValue();
+
+    release.set_value();
+    setter.join();
+    targetThread.join();
+    connection.disconnect();
+
+    ASSERT_TRUE(setterPaused);
+    EXPECT_TRUE(targetWaited);
+    EXPECT_FALSE(enteredBeforeRelease);
+    EXPECT_EQ(valueBeforeRelease, 10);
+    EXPECT_TRUE(targetEntered.load(std::memory_order_acquire));
+    EXPECT_EQ(observedDuringTarget, 77);
+    EXPECT_EQ(feature->Integer.getValue(), 77);
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       beforeChangeObserverCannotReenterMutationTargetOnSameThread)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+
+    bool sawBeforeChange = false;
+    bool writeTargetRejected = false;
+    bool readOnlyTargetRejected = false;
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj != feature || &prop != &feature->Integer) {
+                return;
+            }
+            sawBeforeChange = true;
+            try {
+                beginAtomicPresentationMutationTarget(document());
+                endAtomicPresentationMutationTarget(document());
+            }
+            catch (const Base::RuntimeError&) {
+                writeTargetRejected = true;
+            }
+            try {
+                beginCollaborationReadOnlyMutationTarget(document());
+                endCollaborationReadOnlyMutationTarget(document());
+            }
+            catch (const Base::RuntimeError&) {
+                readOnlyTargetRejected = true;
+            }
+        });
+
+    EXPECT_NO_THROW(feature->Integer.setValue(33));
+    connection.disconnect();
+
+    EXPECT_TRUE(sawBeforeChange);
+    EXPECT_TRUE(writeTargetRejected);
+    EXPECT_TRUE(readOnlyTargetRejected);
+    EXPECT_EQ(feature->Integer.getValue(), 33);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       guiThreadRefusesMutationTargetImmediatelyWhileForeignSetterIsActive)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+
+    std::promise<void> entered;
+    auto enteredFuture = entered.get_future();
+    std::promise<void> release;
+    auto releaseFuture = release.get_future();
+
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj != feature || &prop != &feature->Integer) {
+                return;
+            }
+            entered.set_value();
+            releaseFuture.wait();
+        });
+
+    std::thread setter([&] { feature->Integer.setValue(44); });
+    const bool setterPaused =
+        enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        == std::future_status::ready;
+
+    bool guiRejected = false;
+    if (setterPaused) {
+        ScopedSetterSpanGuiHooks gui;
+        ASSERT_TRUE(DocumentWouldBlock::isGuiThread());
+        try {
+            beginAtomicPresentationMutationTarget(document());
+            endAtomicPresentationMutationTarget(document());
+        }
+        catch (const Base::RuntimeError&) {
+            guiRejected = true;
+        }
+    }
+
+    release.set_value();
+    setter.join();
+    connection.disconnect();
+
+    ASSERT_TRUE(setterPaused);
+    EXPECT_TRUE(guiRejected);
+    EXPECT_EQ(feature->Integer.getValue(), 44);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       propertyTouchAndStatusObserversHoldSetterSpanUntilCompletion)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+
+    {
+        std::promise<void> entered;
+        auto enteredFuture = entered.get_future();
+        std::promise<void> release;
+        auto releaseFuture = release.get_future();
+        auto connection = feature->signalEarlyChanged.connect(
+            [&](const DocumentObject&, const Property& prop) {
+                if (&prop != &feature->Integer) {
+                    return;
+                }
+                entered.set_value();
+                releaseFuture.wait();
+            });
+
+        std::thread toucher([&] { feature->Integer.touch(); });
+        const bool paused =
+            enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+            == std::future_status::ready;
+
+        std::promise<std::thread::id> idPromise;
+        auto idFuture = idPromise.get_future();
+        std::promise<void> startTarget;
+        auto startTargetFuture = startTarget.get_future();
+        std::atomic<bool> targetEntered {false};
+        std::thread targetThread([&] {
+            idPromise.set_value(std::this_thread::get_id());
+            startTargetFuture.wait();
+            beginAtomicPresentationMutationTarget(document());
+            targetEntered.store(true, std::memory_order_release);
+            endAtomicPresentationMutationTarget(document());
+        });
+
+        SetterSpanWaitProbe blocked(idFuture.get());
+        startTarget.set_value();
+        const bool waited = paused && blocked.wait();
+        const bool enteredWhilePaused = targetEntered.load(std::memory_order_acquire);
+
+        release.set_value();
+        toucher.join();
+        targetThread.join();
+        connection.disconnect();
+
+        ASSERT_TRUE(paused);
+        EXPECT_TRUE(waited);
+        EXPECT_FALSE(enteredWhilePaused);
+        EXPECT_TRUE(targetEntered.load(std::memory_order_acquire));
+    }
+
+    {
+        std::promise<void> entered;
+        auto enteredFuture = entered.get_future();
+        std::promise<void> release;
+        auto releaseFuture = release.get_future();
+        auto connection = GetApplication().signalChangePropertyEditor.connect(
+            [&](const Document&, const Property& prop) {
+                if (&prop != &feature->Integer) {
+                    return;
+                }
+                entered.set_value();
+                releaseFuture.wait();
+            });
+
+        std::thread statusSetter([&] { feature->Integer.setStatus(Property::ReadOnly, true); });
+        const bool paused =
+            enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+            == std::future_status::ready;
+
+        std::promise<std::thread::id> idPromise;
+        auto idFuture = idPromise.get_future();
+        std::promise<void> startTarget;
+        auto startTargetFuture = startTarget.get_future();
+        std::atomic<bool> targetEntered {false};
+        std::thread targetThread([&] {
+            idPromise.set_value(std::this_thread::get_id());
+            startTargetFuture.wait();
+            beginAtomicPresentationMutationTarget(document());
+            targetEntered.store(true, std::memory_order_release);
+            endAtomicPresentationMutationTarget(document());
+        });
+
+        SetterSpanWaitProbe blocked(idFuture.get());
+        startTarget.set_value();
+        const bool waited = paused && blocked.wait();
+        const bool enteredWhilePaused = targetEntered.load(std::memory_order_acquire);
+
+        release.set_value();
+        statusSetter.join();
+        targetThread.join();
+        connection.disconnect();
+
+        ASSERT_TRUE(paused);
+        EXPECT_TRUE(waited);
+        EXPECT_FALSE(enteredWhilePaused);
+        EXPECT_TRUE(targetEntered.load(std::memory_order_acquire));
+        EXPECT_TRUE(feature->Integer.isReadOnly());
+    }
+
+    // purgeTouched() also acquires a setter span and enforces target admission.
+    feature->Integer.touch();
+    ASSERT_TRUE(feature->Integer.isTouched());
+    beginCollaborationReadOnlyMutationTarget(document());
+    EXPECT_THROW(feature->Integer.purgeTouched(), Base::RuntimeError);
+    endCollaborationReadOnlyMutationTarget(document());
+    EXPECT_TRUE(feature->Integer.isTouched());
+    EXPECT_NO_THROW(feature->Integer.purgeTouched());
+    EXPECT_FALSE(feature->Integer.isTouched());
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       throwingBeforeChangeAndChangedObserversReleaseSetterSpan)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+
+    auto beforeConnection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj == feature && &prop == &feature->Integer) {
+                throw std::runtime_error("before-change failed");
+            }
+        });
+    EXPECT_THROW(feature->Integer.setValue(88), std::runtime_error);
+    beforeConnection.disconnect();
+    EXPECT_EQ(feature->Integer.getValue(), 10);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+
+    auto changedConnection = feature->Integer.signalChanged.connect([](const Property&) {
+        throw std::runtime_error("changed failed");
+    });
+    EXPECT_THROW(feature->Integer.setValue(89), std::runtime_error);
+    changedConnection.disconnect();
+    EXPECT_EQ(feature->Integer.getValue(), 89);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       crossDocumentSetterDrainsBeforeForeignMutationTarget)
+{
+    const auto otherName = GetApplication().getUniqueDocumentName("CrossDocSetterOther");
+    auto* other = GetApplication().newDocument(otherName.c_str());
+    ASSERT_NE(other, nullptr);
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+
+    std::promise<void> entered;
+    auto enteredFuture = entered.get_future();
+    std::promise<void> release;
+    auto releaseFuture = release.get_future();
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj == feature && &prop == &feature->Integer) {
+                entered.set_value();
+                releaseFuture.wait();
+            }
+        });
+
+    std::thread setter([&] { feature->Integer.setValue(55); });
+    const bool paused =
+        enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        == std::future_status::ready;
+
+    std::promise<std::thread::id> idPromise;
+    auto idFuture = idPromise.get_future();
+    std::promise<void> startTarget;
+    auto startTargetFuture = startTarget.get_future();
+    std::atomic<bool> targetEntered {false};
+    std::thread targetThread([&] {
+        idPromise.set_value(std::this_thread::get_id());
+        startTargetFuture.wait();
+        beginAtomicPresentationMutationTarget(*other);
+        targetEntered.store(true, std::memory_order_release);
+        endAtomicPresentationMutationTarget(*other);
+    });
+
+    SetterSpanWaitProbe blocked(idFuture.get());
+    startTarget.set_value();
+    const bool waited = paused && blocked.wait();
+    const bool enteredBeforeRelease = targetEntered.load(std::memory_order_acquire);
+
+    release.set_value();
+    setter.join();
+    targetThread.join();
+    connection.disconnect();
+
+    ASSERT_TRUE(paused);
+    EXPECT_TRUE(waited);
+    EXPECT_FALSE(enteredBeforeRelease);
+    EXPECT_TRUE(targetEntered.load(std::memory_order_acquire));
+    EXPECT_EQ(feature->Integer.getValue(), 55);
+    GetApplication().closeDocument(otherName.c_str());
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       readOnlyTargetCannotNestWhileOwnerSetterIsActive)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+
+    beginAtomicPresentationMutationTarget(document());
+    {
+        CollaborationPropertyMutationScope ownerSetter(document());
+        EXPECT_THROW(beginCollaborationReadOnlyMutationTarget(document()), Base::RuntimeError);
+    }
+    EXPECT_NO_THROW({
+        beginCollaborationReadOnlyMutationTarget(document());
+        endCollaborationReadOnlyMutationTarget(document());
+    });
+    endAtomicPresentationMutationTarget(document());
+
+    // A real property setter inside an admitted compatibility commit succeeds cleanly.
+    const auto commitResult = document().collaborationService().commitCompatibilityMutation(
+        {CollaborationCompatibilityScope::ObjectModel,
+         "Target",
+         document().collaborationObjectIdentity(*feature),
+         "Integer"},
+        [&] { feature->Integer.setValue(66); });
+    EXPECT_EQ(commitResult.status, DocumentCommitStatus::Committed) << commitResult.message;
+    EXPECT_EQ(feature->Integer.getValue(), 66);
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       mutationTargetWaitReleasesGilForForeignPropertySetter)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+
+    std::promise<void> entered;
+    auto enteredFuture = entered.get_future();
+    std::promise<void> release;
+    auto releaseFuture = release.get_future();
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj == feature && &prop == &feature->Integer) {
+                entered.set_value();
+                releaseFuture.wait();
+            }
+        });
+
+    std::thread setter([&] { feature->Integer.setValue(123); });
+    const bool paused =
+        enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        == std::future_status::ready;
+
+    std::promise<std::thread::id> idPromise;
+    auto idFuture = idPromise.get_future();
+    std::promise<void> startTarget;
+    auto startTargetFuture = startTarget.get_future();
+    std::promise<void> gilAcquired;
+    auto gilFuture = gilAcquired.get_future();
+
+    Base::PyGILStateLocker gil;
+    Base::PyGILStateRelease releaseMainGil;
+
+    std::thread targetThread([&] {
+        idPromise.set_value(std::this_thread::get_id());
+        startTargetFuture.wait();
+        Base::PyGILStateLocker workerGil;
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+
+    SetterSpanWaitProbe blocked(idFuture.get());
+    startTarget.set_value();
+    const bool waited = paused && blocked.wait();
+
+    std::thread gilContender([&] {
+        Base::PyGILStateLocker contenderGil;
+        gilAcquired.set_value();
+    });
+    const bool gilAcquiredWhileWaiting =
+        gilFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        == std::future_status::ready;
+
+    release.set_value();
+    setter.join();
+    targetThread.join();
+    gilContender.join();
+    connection.disconnect();
+
+    ASSERT_TRUE(paused);
+    EXPECT_TRUE(waited);
+    EXPECT_TRUE(gilAcquiredWhileWaiting);
+    EXPECT_EQ(feature->Integer.getValue(), 123);
+}
+
+class OpenSpanProbeProperty final: public PropertyInteger,
+                                   public AtomicPropertyChangeInterface<OpenSpanProbeProperty>
+{
+public:
+    using atomic_change = AtomicPropertyChangeInterface<OpenSpanProbeProperty>::AtomicPropertyChange;
+    friend atomic_change;
+
+    void beginOpenSpan()
+    {
+        aboutToSetValue();
+    }
+
+    void finishOpenSpan()
+    {
+        hasSetValue();
+    }
+
+    void openAndCancelAtomic()
+    {
+        atomic_change outer(*this);
+        {
+            atomic_change inner(*this);
+            inner.cancel();
+        }
+        outer.cancel();
+    }
+};
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       propertyMutationScopeUnwindsDanglingSpansAndSupportsOwnerLaneHop)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+
+    // Null scope is inert and does not block admission.
+    {
+        CollaborationPropertyMutationScope inert(nullptr);
+        EXPECT_NO_THROW({
+            beginAtomicPresentationMutationTarget(document());
+            endAtomicPresentationMutationTarget(document());
+        });
+    }
+
+    // Nested scopes keep admission out until the outermost scope exits.
+    {
+        CollaborationPropertyMutationScope outer(document());
+        EXPECT_THROW(beginAtomicPresentationMutationTarget(document()), Base::RuntimeError);
+        {
+            CollaborationPropertyMutationScope inner(&document());
+            EXPECT_THROW(beginAtomicPresentationMutationTarget(document()), Base::RuntimeError);
+        }
+        EXPECT_THROW(beginAtomicPresentationMutationTarget(document()), Base::RuntimeError);
+    }
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+
+    // Watermark unwinds a pending aboutToSetValue() span when an exception skips hasSetValue().
+    OpenSpanProbeProperty probe;
+    probe.setContainer(feature);
+    EXPECT_THROW(
+        [&] {
+            CollaborationPropertyMutationScope scope(document());
+            probe.beginOpenSpan();
+            // Standalone property destruction while another span is pending must not disturb it.
+            {
+                PropertyInteger standalone;
+                standalone.setValue(1);
+            }
+            throw std::runtime_error("aborted before hasSetValue");
+        }(),
+        std::runtime_error);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+
+    // AtomicPropertyChange::cancel() releases its pending span cleanly.
+    probe.openAndCancelAtomic();
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+
+    // Deleting a property while its pending span is open releases the span via ~Property().
+    {
+        auto doomed = std::make_unique<OpenSpanProbeProperty>();
+        doomed->setContainer(feature);
+        doomed->beginOpenSpan();
+        EXPECT_THROW(beginAtomicPresentationMutationTarget(document()), Base::RuntimeError);
+        doomed.reset();
+    }
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+
+    // Thread exit cleans up an unclosed pending span and unblocks waiting target admission.
+    std::promise<void> leakedEntered;
+    auto leakedEnteredFuture = leakedEntered.get_future();
+    std::promise<void> allowExit;
+    auto allowExitFuture = allowExit.get_future();
+    std::thread leakyWorker([&] {
+        Internal::beginPropertyValueMutationAdmission(&document(), &feature->Integer);
+        leakedEntered.set_value();
+        allowExitFuture.wait();
+    });
+    ASSERT_EQ(leakedEnteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
+              std::future_status::ready);
+
+    std::promise<std::thread::id> waiterId;
+    auto waiterIdFuture = waiterId.get_future();
+    std::promise<void> startWaiter;
+    auto startWaiterFuture = startWaiter.get_future();
+    std::atomic<bool> waiterEntered {false};
+    std::thread waiter([&] {
+        waiterId.set_value(std::this_thread::get_id());
+        startWaiterFuture.wait();
+        beginAtomicPresentationMutationTarget(document());
+        waiterEntered.store(true, std::memory_order_release);
+        endAtomicPresentationMutationTarget(document());
+    });
+    SetterSpanWaitProbe blocked(waiterIdFuture.get());
+    startWaiter.set_value();
+    EXPECT_TRUE(blocked.wait());
+    EXPECT_FALSE(waiterEntered.load(std::memory_order_acquire));
+    allowExit.set_value();
+    leakyWorker.join();
+    waiter.join();
+    EXPECT_TRUE(waiterEntered.load(std::memory_order_acquire));
+
+    // Null arguments to internal begin/end helpers are safe no-ops.
+    EXPECT_NO_THROW(Internal::beginPropertyValueMutationAdmission(nullptr, &feature->Integer));
+    EXPECT_NO_THROW(Internal::beginPropertyValueMutationAdmission(&document(), nullptr));
+    EXPECT_NO_THROW(Internal::endPropertyValueMutationAdmission(nullptr));
+
+    // Foreign thread and owner-lane hop enforcement while a target is active.
+    auto* lane = document().executionLane();
+    ASSERT_NE(lane, nullptr);
+    beginAtomicPresentationMutationTarget(document());
+    bool foreignRejected = false;
+    std::thread foreign([&] {
+        try {
+            CollaborationPropertyMutationScope scope(document());
+        }
+        catch (const Base::RuntimeError&) {
+            foreignRejected = true;
+        }
+    });
+    foreign.join();
+    EXPECT_TRUE(foreignRejected);
+    bool laneHopAdmitted = false;
+    lane->dispatchToOwner([&] {
+        CollaborationPropertyMutationScope scope(document());
+        CollaborationPropertyMutationScope nested(document());
+        laneHopAdmitted = true;
+    });
+    EXPECT_TRUE(laneHopAdmitted);
+    endAtomicPresentationMutationTarget(document());
 }
 
 }  // namespace

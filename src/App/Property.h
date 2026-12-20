@@ -639,6 +639,11 @@ public:
     fastsignals::signal<void(const App::Property&)> signalChanged;
 };
 
+namespace Internal
+{
+AppExport void endPropertyValueMutationAdmission(const Property* property) noexcept;
+}  // namespace Internal
+
 /**
  * @brief A template class to inhibit nested calls for setting values.
  *
@@ -797,6 +802,9 @@ public:
         /** Restore the pre-guard notification state after rolling back this guard's mutation. */
         void cancel() noexcept
         {
+            if (mProp.hasChanged && !mWasChanged) {
+                Internal::endPropertyValueMutationAdmission(&mProp);
+            }
             mProp.hasChanged = mWasChanged;
         }
 
