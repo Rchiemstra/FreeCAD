@@ -1044,6 +1044,16 @@ DocumentCommitResult DocumentCommitCoordinator::commitOnDocumentThreadWithOption
                                        exception.what()));
     }
 
+    // Revalidate expected revisions once the mutation target owns the process,
+    // so any writer drained during target acquisition causes Conflict before
+    // recompute settlement, transaction open, or operation.apply().
+    conflicts = _document.collaborationRevisions().validate(edit.expectedRevisions());
+    if (!conflicts.empty()) {
+        return makeConflictResult(edit,
+                                  "one or more semantic revisions changed before commit",
+                                  std::move(conflicts));
+    }
+
     // The eager recompute below is scoped to transaction-owned new objects
     // and work made pending by operation.apply(), plus downstream dependents.
     // Start only from a clean boundary so that scoped capture is complete.
