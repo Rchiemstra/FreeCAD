@@ -179,27 +179,65 @@ TEST(ApplicationCommandLineTest, QueuedTranslatorOperationsReleasePromises)
 
     QCoreApplication* app = QCoreApplication::instance();
     ASSERT_NE(app, nullptr);
-    auto runCancelled = [app](auto operation) {
-        auto result = std::async(std::launch::async, std::move(operation));
-        const auto deadline = std::chrono::steady_clock::now() + 5s;
-        while (result.wait_for(5ms) != std::future_status::ready
-               && std::chrono::steady_clock::now() < deadline) {
-            QCoreApplication::removePostedEvents(app, QEvent::MetaCall);
+    struct SwallowAppMetaCall final : QObject
+    {
+        QObject* target;
+        int swallowed = 0;
+
+        explicit SwallowAppMetaCall(QObject* targetObject)
+            : target(targetObject)
+        {}
+
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == target && event->type() == QEvent::MetaCall) {
+                ++swallowed;
+                return true;
+            }
+            return QObject::eventFilter(watched, event);
         }
-        return result;
+    };
+    auto expectCancelled = [app](auto operation) {
+        SwallowAppMetaCall filter(app);
+        app->installEventFilter(&filter);
+        auto removeFilter = qScopeGuard([app, &filter] {
+            app->removeEventFilter(&filter);
+        });
+
+        bool timedOut = false;
+        QEventLoop cancelLoop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &cancelLoop, [&cancelLoop, &timedOut] {
+            timedOut = true;
+            cancelLoop.quit();
+        });
+        auto result = std::async(
+            std::launch::async,
+            [&cancelLoop, operation = std::move(operation)]() mutable {
+                auto quitLoop = qScopeGuard([&cancelLoop] {
+                    QMetaObject::invokeMethod(&cancelLoop, &QEventLoop::quit, Qt::QueuedConnection);
+                });
+                return operation();
+            }
+        );
+        timeout.start(5000);
+        if (result.wait_for(0s) != std::future_status::ready) {
+            cancelLoop.exec();
+        }
+        timeout.stop();
+        ASSERT_FALSE(timedOut);
+        ASSERT_EQ(result.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(filter.swallowed, 1);
+        EXPECT_FALSE(result.get());
     };
 
-    auto cancelledInstall = runCancelled([missingFile] {
+    ASSERT_NO_FATAL_FAILURE(expectCancelled([missingFile] {
         return Base::Translation::installTranslator(missingFile);
-    });
-    ASSERT_EQ(cancelledInstall.wait_for(0s), std::future_status::ready);
-    EXPECT_FALSE(cancelledInstall.get());
-
-    auto cancelledRemove = runCancelled([] {
+    }));
+    ASSERT_NO_FATAL_FAILURE(expectCancelled([] {
         return Base::Translation::removeTranslators({});
-    });
-    ASSERT_EQ(cancelledRemove.wait_for(0s), std::future_status::ready);
-    EXPECT_FALSE(cancelledRemove.get());
+    }));
 }
 
 TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
