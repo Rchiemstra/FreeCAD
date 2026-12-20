@@ -521,8 +521,14 @@ private:
     bool checkTransactionID(bool undo, int iSteps);
     /// Ask for user interaction if saving has failed
     bool askIfSavingFailed(const QString&);
-    /// Warn if saving a document from an older FreeCAD version (returns false if user cancels)
-    bool warnIfOlderVersion();
+    enum class OlderVersionSaveResult
+    {
+        Continue,
+        SavedAs,
+        Cancelled
+    };
+    /// Warn if saving a document from an older FreeCAD version
+    OlderVersionSaveResult warnIfOlderVersion();
     void syncSharedPresentationIdentity() const;
 
     struct DocumentP* d;

@@ -3192,18 +3192,18 @@ bool Document::askIfSavingFailed(const QString& error)
     return false;
 }
 
-bool Document::warnIfOlderVersion()
+Document::OlderVersionSaveResult Document::warnIfOlderVersion()
 {
     // Skip warning if no GUI (headless/scripted mode)
     if (!getMainWindow()) {
-        return true;
+        return OlderVersionSaveResult::Continue;
     }
 
     // Check if version checking is disabled in preferences
     if (App::GetApplication()
             .GetParameterGroupByPath("User parameter:BaseApp/Preferences/Document")
             ->GetBool("DisableVersionCheckOnSave", false)) {
-        return true;
+        return OlderVersionSaveResult::Continue;
     }
 
     // Get document version info
@@ -3226,7 +3226,7 @@ bool Document::warnIfOlderVersion()
         currentMinor = std::stoi(config["BuildVersionMinor"]);
     }
     else {
-        return true;
+        return OlderVersionSaveResult::Continue;
     }
 
     // Warn if the document was created with an older version or has no version info
@@ -3269,15 +3269,15 @@ bool Document::warnIfOlderVersion()
             }
         }
         else if (msgBox.clickedButton() == saveAsButton) {
-            saveAs();
-            return false;
+            return saveAs() ? OlderVersionSaveResult::SavedAs
+                            : OlderVersionSaveResult::Cancelled;
         }
 
         if (ret == QMessageBox::Cancel) {
-            return false;
+            return OlderVersionSaveResult::Cancelled;
         }
     }
-    return true;
+    return OlderVersionSaveResult::Continue;
 }
 
 /// Save the document
@@ -3285,8 +3285,12 @@ bool Document::save()
 {
     if (d->_pcDocument->isSaved()) {
         // Warn if this document was created with an older FreeCAD version
-        if (!warnIfOlderVersion()) {
+        const auto olderVersionResult = warnIfOlderVersion();
+        if (olderVersionResult == OlderVersionSaveResult::Cancelled) {
             return false;
+        }
+        if (olderVersionResult == OlderVersionSaveResult::SavedAs) {
+            return true;
         }
 
         try {
