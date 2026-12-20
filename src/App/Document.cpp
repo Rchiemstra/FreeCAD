@@ -673,13 +673,9 @@ bool filterGuiDocumentForExistingObjects(const std::string& xml,
     }
 
     std::vector<std::pair<std::string::size_type, std::string::size_type>> removals;
-    std::string::size_type scan = dataTagEnd + 1;
+    auto vpPos = xml.find("<ViewProvider ", dataTagEnd + 1);
     int kept = 0;
-    while (scan < dataEnd) {
-        const auto vpPos = xml.find("<ViewProvider ", scan);
-        if (vpPos == std::string::npos || vpPos >= dataEnd) {
-            break;
-        }
+    while (vpPos != std::string::npos && vpPos < dataEnd) {
         const auto tagEnd = xml.find('>', vpPos);
         const auto nameAttr = xml.find("name=\"", vpPos);
         const auto nameStart = nameAttr == std::string::npos ? nameAttr : nameAttr + 6;
@@ -702,7 +698,7 @@ bool filterGuiDocumentForExistingObjects(const std::string& xml,
         else {
             removals.emplace_back(vpPos, blockEnd);
         }
-        scan = blockEnd;
+        vpPos = xml.find("<ViewProvider ", blockEnd);
     }
 
     if (removals.empty()) {
