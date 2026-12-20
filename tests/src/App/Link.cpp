@@ -20,6 +20,7 @@
 #include <Base/Interpreter.h>
 #include <App/Document.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentObjectGroup.h>
 #include <App/Link.h>
 #include <Base/Placement.h>
 #include <Base/Vector3D.h>
@@ -574,6 +575,91 @@ TEST_F(LinkTest, documentRootWrappersRetainObjectsDuringConversion)
     EXPECT_EQ(PyList_GetItem(ignoring.ptr(), 1), linkWrapper.ptr());
     EXPECT_TRUE(root->sawAdmission);
     EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(LinkTest, linkSearchHandlesDetachedTargetsLimitsAndAdmissionRejection)
+{
+    auto& application = App::GetApplication();
+    const int limit = application.checkLinkDepth(0, App::MessageOption::Quiet);
+    EXPECT_EQ(application.checkLinkDepth(limit + 1, App::MessageOption::Quiet), 0);
+    EXPECT_EQ(application.checkLinkDepth(limit + 1, App::MessageOption::Error), 0);
+    EXPECT_THROW(application.checkLinkDepth(limit + 1, App::MessageOption::Throw),
+                 Base::RuntimeError);
+
+    App::DocumentObject detached;
+    EXPECT_TRUE(application.getLinksTo(&detached, 0, 0).empty());
+    {
+        Base::PyGILStateLocker lock;
+        const Py::Object docWrapper(_doc->getPyObject(), true);
+        const Py::Object detachedWrapper(detached.getPyObject(), true);
+        auto* raw = PyObject_CallMethod(docWrapper.ptr(), "getLinksTo", "Oii",
+                                        detachedWrapper.ptr(), 0, 0);
+        ASSERT_NE(raw, nullptr);
+        const Py::Tuple links(raw, true);
+        EXPECT_EQ(links.size(), 0);
+    }
+
+    auto* target = _doc->addObject<App::DocumentObject>("Target");
+    auto* group = _doc->addObject<App::DocumentObjectGroup>("Group");
+    auto* child = _doc->addObject<App::DocumentObject>("Child");
+    auto* link1 = addLink(_doc);
+    auto* link2 = addLink(_doc);
+    auto* subLink = addLink(_doc);
+    ASSERT_TRUE(target && group && child && link1 && link2 && subLink);
+    ASSERT_FALSE(group->addObject(child).empty());
+    link1->LinkedObject.setValue(target);
+    link2->LinkedObject.setValue(link1);
+    subLink->LinkedObject.setValue(group, "Child.");
+
+    const auto otherName = application.getUniqueDocumentName("LinkLimitOther");
+    auto* other = application.newDocument(otherName.c_str());
+    ASSERT_NE(other, nullptr);
+    const auto closeOther = qScopeGuard([&] { application.closeDocument(otherName.c_str()); });
+    auto* otherTarget = other->addObject<App::DocumentObject>("OtherTarget");
+    auto* otherLink = addLink(other);
+    ASSERT_TRUE(otherTarget && otherLink);
+    otherLink->LinkedObject.setValue(otherTarget);
+
+    EXPECT_EQ(application.getLinksTo(nullptr, 0, 1).size(), 1U);
+    EXPECT_EQ(application.getLinksTo(target, 0, 100), (std::set<App::DocumentObject*> {link1}));
+
+    struct LinkBaseExtensionAccess : App::LinkBaseExtension
+    {
+        static App::DocumentObject* call(
+            const App::LinkBaseExtension* ext, bool recurse, Base::Matrix4D* mat, int depth,
+            bool noElement, const std::function<bool(const App::DocumentObject*)>& admit)
+        {
+            using Fn = App::DocumentObject* (App::LinkBaseExtension::*)(
+                bool, Base::Matrix4D*, int, bool,
+                const std::function<bool(const App::DocumentObject*)>&) const;
+            constexpr Fn fn = static_cast<Fn>(&LinkBaseExtensionAccess::getTrueLinkedObject);
+            return (ext->*fn)(recurse, mat, depth, noElement, admit);
+        }
+    };
+
+    const int overflowDepth = application.checkLinkDepth(0, App::MessageOption::Quiet) + 1;
+    auto* ext1 = link1->getExtensionByType<App::LinkBaseExtension>();
+    auto* ext2 = link2->getExtensionByType<App::LinkBaseExtension>();
+    auto* subExt = subLink->getExtensionByType<App::LinkBaseExtension>();
+    ASSERT_TRUE(ext1 && ext2 && subExt);
+    EXPECT_EQ(ext1->getLink(overflowDepth), nullptr);
+    EXPECT_EQ(LinkBaseExtensionAccess::call(
+                  ext1, false, nullptr, 0, true,
+                  [](const App::DocumentObject*) { return false; }),
+              nullptr);
+    EXPECT_EQ(LinkBaseExtensionAccess::call(
+                  subExt, false, nullptr, 0, true,
+                  [child](const App::DocumentObject* object) { return object != child; }),
+              nullptr);
+    EXPECT_EQ(LinkBaseExtensionAccess::call(
+                  ext2, true, nullptr, 0, true,
+                  [target](const App::DocumentObject* object) { return object != target; }),
+              nullptr);
+    subLink->LinkedObject.setValue(group, "Missing.");
+    EXPECT_EQ(LinkBaseExtensionAccess::call(
+                  subExt, false, nullptr, 0, true,
+                  [](const App::DocumentObject*) { return true; }),
+              nullptr);
 }
 
 // -- getScaleVector --

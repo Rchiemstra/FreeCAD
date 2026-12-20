@@ -5,7 +5,6 @@ import json
 import os
 import subprocess
 import textwrap
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -91,35 +90,51 @@ class ModelDiffGuiTests(unittest.TestCase):
         import shutil
 
         shutil.copyfile(self.local, self.remote)
-        ticks = []
-        timer = QtCore.QTimer()
-        timer.timeout.connect(lambda: ticks.append(time.monotonic()))
-        timer.start(10)
-        try:
-            # No GUI-process document restore, extraction or live input reads.
-            with patch.object(
-                Diff, "_restore", side_effect=AssertionError("GUI restore")
-            ), patch.object(
-                Diff, "_geometry", side_effect=AssertionError("GUI geometry")
-            ), patch.object(
-                App, "listDocuments", side_effect=AssertionError("live documents")
-            ):
-                start = time.monotonic()
-                job = Diff.compare_files_async(self.local, self.remote)
-                self.assertLess(time.monotonic() - start, 0.2)
-                _pump_gui_until(lambda: job.done, 60)
-                self.assertIsNone(job.error)
-                self.assertTrue(job.result.identical)
-                job = Diff.compare_objects_async(self.local, self.remote, "Box")
-                _pump_gui_until(lambda: job.done, 60)
-            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
-            self.assertTrue(job.done)
+
+        class GuardedQProcess(QtCore.QProcess):
+            def waitForStarted(self, *args, **kwargs):
+                raise AssertionError("synchronous QProcess.waitForStarted")
+
+            def waitForReadyRead(self, *args, **kwargs):
+                raise AssertionError("synchronous QProcess.waitForReadyRead")
+
+            def waitForBytesWritten(self, *args, **kwargs):
+                raise AssertionError("synchronous QProcess.waitForBytesWritten")
+
+            def waitForFinished(self, *args, **kwargs):
+                raise AssertionError("synchronous QProcess.waitForFinished")
+
+        def compare_and_wait(start):
+            job = start()
+            self.assertFalse(job.done)
+            self.assertIsNone(job.result)
             self.assertIsNone(job.error)
+            serviced = []
+            QtCore.QTimer.singleShot(0, lambda: serviced.append(True))
+            _pump_gui_until(lambda: job.done and serviced, 60)
+            self.assertEqual(serviced, [True])
+            self.assertIsNone(job.error, str(job.error))
             self.assertTrue(job.result.identical)
-            self.assertEqual({visual.name for visual in job.result.visuals}, {"Box"})
-            self.assertGreaterEqual(len(ticks), 2)
-        finally:
-            timer.stop()
+            return job
+
+        # No GUI-process document restore, extraction, live input reads, or
+        # synchronous QProcess waits while running the real comparisons.
+        with patch.object(QtCore, "QProcess", GuardedQProcess), patch.object(
+            Diff, "_restore", side_effect=AssertionError("GUI restore")
+        ), patch.object(
+            Diff, "_geometry", side_effect=AssertionError("GUI geometry")
+        ), patch.object(
+            App, "listDocuments", side_effect=AssertionError("live documents")
+        ):
+            compare_and_wait(lambda: Diff.compare_files_async(self.local, self.remote))
+            job = compare_and_wait(
+                lambda: Diff.compare_objects_async(self.local, self.remote, "Box")
+            )
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        self.assertTrue(job.done)
+        self.assertIsNone(job.error)
+        self.assertTrue(job.result.identical)
+        self.assertEqual({visual.name for visual in job.result.visuals}, {"Box"})
 
     def test_async_job_is_destroyed_on_gui_thread(self):
         import threading

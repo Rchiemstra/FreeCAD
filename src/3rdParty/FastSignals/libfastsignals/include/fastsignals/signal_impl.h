@@ -284,6 +284,7 @@ private:
 		return true;
 	}
 
+	friend struct signal_impl_test_access;
 	mutable spin_mutex m_mutex;
 	// Keep this exact element representation and member order. FastSignals is
 	// statically linked into binary extension modules, whose historical

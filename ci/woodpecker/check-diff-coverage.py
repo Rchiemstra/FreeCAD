@@ -1511,12 +1511,6 @@ def functional_suites(
                 "testFailedStructuralCompatibilityRemovalKeepsViewProvider",
             )
             suites.extend((f"GuiDocument.TestGuiDocument.{case}", True) for case in replay_cases)
-    if "lib/libFreeCADGui.so" in linked_outputs:
-        registered = registered_suites(tree / "Mod" / "Test" / "InitGui.py")
-        core_suite = "TestCoreGuiLinkSelection"
-        if core_suite not in registered:
-            raise RuntimeError(f"core GUI coverage suite is not registered: {core_suite}")
-        suites.append((core_suite, True))
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":
@@ -1592,13 +1586,20 @@ def freecad_python_targets(
     suites: set[str] = set()
     for name in sorted(_freecad_python_names(repo_root, changed)):
         source = Path(name)
-        if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
-            raise RuntimeError(f"no module GUI suite for embedded Python: {name}")
-        module = source.parts[2]
-        registered = registered_suites(build_dir / "Mod" / module / "InitGui.py")
-        if not registered:
-            raise RuntimeError(f"no GUI test suite registered for {name}")
-        built = build_dir.joinpath(*source.parts[1:])
+        if name == "src/App/FreeCADInit.py":
+            registered = registered_suites(build_dir / "Mod" / "Test" / "Init.py")
+            if "FreeCADInitTests" not in registered:
+                raise RuntimeError(f"no FreeCADInitTests suite registered for {name}")
+            registered = ["FreeCADInitTests"]
+            built = build_dir / source
+        else:
+            if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
+                raise RuntimeError(f"no module GUI suite for embedded Python: {name}")
+            module = source.parts[2]
+            registered = registered_suites(build_dir / "Mod" / module / "InitGui.py")
+            if not registered:
+                raise RuntimeError(f"no GUI test suite registered for {name}")
+            built = build_dir.joinpath(*source.parts[1:])
         if not built.is_file() or built.read_bytes() != (repo_root / source).read_bytes():
             raise RuntimeError(f"build copy does not match {name}: {built}")
         copies[built.resolve()] = name

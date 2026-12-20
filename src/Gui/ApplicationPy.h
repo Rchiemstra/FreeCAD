@@ -155,6 +155,7 @@ public:
 private:
     friend class ApplicationPyTestAccess;
     static void setThreadedGuiStartupTestHook(void (*hook)(detail::ThreadedGuiStartupPhase));
+    static void setExecLoopTestHook(void (*hook)());
 };
 
 }  // namespace Gui

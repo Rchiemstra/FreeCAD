@@ -52,6 +52,19 @@ class TestActiveObject(unittest.TestCase):
         finally:
             FreeCADGui.Control.closeDialog()
 
+        standalone_doc = FreeCAD.newDocument("PartDesignStandaloneBody")
+        self.addCleanup(close_document_by_name, standalone_doc.Name)
+        standalone_body = standalone_doc.addObject("PartDesign::Body", "StandaloneBody")
+        recompute_document(standalone_doc)
+        standalone_view = FreeCADGui.getDocument(standalone_doc.Name).activeView()
+        standalone_view.setActiveObject("pdbody", None)
+        FreeCADGui.Selection.clearSelection()
+        try:
+            FreeCADGui.runCommand("PartDesign_NewSketch")
+            self.assertEqual(standalone_view.getActiveObject("pdbody"), standalone_body)
+        finally:
+            FreeCADGui.Control.closeDialog()
+
     def testNewSketchAutoactivatesBodyWithForeignLink(self):
         part = self.doc.addObject("App::Part", "Part")
         body = self.doc.addObject("PartDesign::Body", "Body")
@@ -81,6 +94,7 @@ class TestActiveObject(unittest.TestCase):
                 FreeCADGui.Control.closeDialog()
         finally:
             close_document_by_name(foreign.Name)
+
 
     def testPartBody(self):
         self.doc.openTransaction("Create part")
