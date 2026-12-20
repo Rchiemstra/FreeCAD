@@ -3541,7 +3541,7 @@ void PropertyLinkSubList::Restore(Base::XMLReader& reader)
                 }
             }
             if (reader.hasAttribute(ATTR_MAPPED)) {
-                mapped.push_back(i);
+                mapped.push_back(static_cast<int>(values.size()) - 1);
             }
         }
         else if (reader.isVerbose()) {
