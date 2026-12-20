@@ -96,8 +96,9 @@ TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
     for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
         environment.insert(QString::fromLatin1(name), directory.path());
     }
-    for (const auto& arguments : {QStringList {QStringLiteral("--response-file"),
-                                             QStringLiteral("version.rsp")},
+    for (const auto& arguments : {QStringList {QStringLiteral("--version")},
+                                  QStringList {QStringLiteral("--response-file"),
+                                               QStringLiteral("version.rsp")},
                                   QStringList {QStringLiteral("@version.rsp")}}) {
         SCOPED_TRACE(arguments.join(' ').toStdString());
         QProcess process;
@@ -159,7 +160,10 @@ TEST(ApplicationCommandLineTest, ResponseFileHelpMatchesDirectHelp)
 
     for (const auto& arguments : {QStringList {QStringLiteral("--response-file"),
                                              QStringLiteral("help.rsp")},
-                                  QStringList {QStringLiteral("@help.rsp")}}) {
+                                  QStringList {QStringLiteral("@help.rsp")},
+                                  QStringList {QStringLiteral("--help"),
+                                               QStringLiteral("--response-file"),
+                                               QStringLiteral("missing.rsp")}}) {
         SCOPED_TRACE(arguments.join(' ').toStdString());
         const auto result = run(arguments);
         EXPECT_EQ(result.exitStatus, direct.exitStatus);
