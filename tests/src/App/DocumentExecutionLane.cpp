@@ -798,7 +798,11 @@ TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)
         std::this_thread::sleep_for(5ms);
     } while (std::chrono::steady_clock::now() < deadline);
 
-    EXPECT_TRUE(snapshot.terminal());
+    ASSERT_EQ(snapshot.state, App::DocumentCommandState::Completed) << snapshot.diagnostic;
+    ASSERT_TRUE(snapshot.recompute);
+    EXPECT_EQ(snapshot.recompute->state, App::DocumentCommandRecomputeState::Completed);
+    App::RecomputeHandle direct(*doc(), snapshot.recompute->id);
+    EXPECT_EQ(direct.status().state, App::DocumentRecomputeState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)
