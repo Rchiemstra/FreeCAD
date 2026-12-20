@@ -180,6 +180,14 @@ foreach (exe ${TestExecutables})
     endif()
 endforeach()
 
+# Named GUI builds must include the Material resource copy targets.
+if(BUILD_GUI AND BUILD_MATERIAL)
+    get_target_property(gui_dependencies FreeCADGui MANUALLY_ADDED_DEPENDENCIES)
+    add_test(NAME FreeCADGui_material_resource_dependency
+        COMMAND ${CMAKE_COMMAND} "-DGUI_DEPENDENCIES=${gui_dependencies}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/GuiMaterialResourceDependency.cmake")
+endif()
+
 # Verify the named command-line target in both bundled and external builds.
 add_test(NAME FreeCADCmd_pivy_target_dependency
     COMMAND ${Python3_EXECUTABLE}

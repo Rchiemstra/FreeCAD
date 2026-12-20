@@ -1532,6 +1532,15 @@ endif ()
 target_sources(FreeCADGui PRIVATE ${FreeCADGui_SRCS})
 target_link_libraries(FreeCADGui PUBLIC ${FreeCADGui_LIBS})
 
+# Named GUI builds do not build every ALL target, so keep the Material resource
+# copy targets as dependencies of the shared GUI library used by FreeCADMain
+# and Gui_tests_run. Guard the Material-disabled configuration.
+if(BUILD_MATERIAL)
+    add_dependencies(FreeCADGui
+        MaterialLib FluidMaterialLib AppearanceLib PatternLib MachiningLib
+        MaterialTestLib MaterialModelLib)
+endif()
+
 if(ENABLE_DEVELOPER_TESTS)
     # Keep the test-only hook identity accessor out of production, exactly like
     # the matching FreeCADApp test accessor.
