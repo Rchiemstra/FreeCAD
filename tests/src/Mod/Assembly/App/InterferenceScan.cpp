@@ -5,8 +5,10 @@
 #include <BRepBndLib.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <Bnd_Box.hxx>
+#include <Precision.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
@@ -21,7 +23,9 @@
 #include <tuple>
 #include <utility>
 
+#include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/Link.h>
 #include <App/Part.h>
@@ -37,6 +41,7 @@
 #include <Mod/Assembly/App/InterferenceScanSession.h>
 #include <Mod/Assembly/App/ReviewNote.h>
 #include <Mod/Part/App/FeaturePartBox.h>
+#include <Mod/Part/App/PartFeature.h>
 #include <Mod/PartDesign/App/Body.h>
 #include <Mod/Spreadsheet/App/Sheet.h>
 #include <src/App/InitApplication.h>
@@ -5571,4 +5576,97 @@ TEST_F(InterferenceScanTest, badClearanceSheetsAvoidHostLeafCollection)
     EXPECT_EQ(stats.hostLeafCollectionPasses, 0);
     EXPECT_EQ(stats.structuralOccurrenceTraversalPasses, 0);
     EXPECT_EQ(stats.leafShapeExtractions, 0);
+}
+
+TEST_F(InterferenceScanTest, resolveInterferenceHostKeepsParentAdmissionActive)
+{
+    class ObservedInterferencePart final: public App::Part
+    {
+    public:
+        Base::Type getTypeId() const override
+        {
+            if (observing) {
+                if (auto* doc = getDocument()) {
+                    ++typeIdCalls;
+                    if (!doc->collaborationService().closeAdmissionActive()) {
+                        sawUnadmittedAccess = true;
+                    }
+                }
+            }
+            return App::Part::getTypeId();
+        }
+
+        mutable bool observing {false};
+        mutable int typeIdCalls {0};
+        mutable bool sawUnadmittedAccess {false};
+    };
+
+    auto ownedRoot = std::make_unique<ObservedInterferencePart>();
+    auto* observedRoot = ownedRoot.get();
+    ASSERT_TRUE(_doc->addObject(observedRoot, "ObservedHostRoot"));
+    ownedRoot.release();
+
+    auto* compA = _doc->addObject<App::Part>("ObservedCompA");
+    auto* boxA = makeBox(_doc, "ObservedBoxA", Base::Vector3d(0, 0, 0), 10, 10, 10);
+    compA->addObject(boxA);
+    auto* compB = _doc->addObject<App::Part>("ObservedCompB");
+    auto* boxB = makeBox(_doc, "ObservedBoxB", Base::Vector3d(5, 0, 0), 10, 10, 10);
+    compB->addObject(boxB);
+    observedRoot->addObject(compA);
+    observedRoot->addObject(compB);
+    _doc->recompute();
+
+    observedRoot->typeIdCalls = 0;
+    observedRoot->sawUnadmittedAccess = false;
+    observedRoot->observing = true;
+    std::vector<Assembly::InterferenceSelectionHandle> handles {{compA, {}}, {compB, {}}};
+    auto* host = Assembly::resolveInterferenceHostFromHandles(handles, nullptr);
+    observedRoot->observing = false;
+    EXPECT_EQ(host, observedRoot);
+    EXPECT_GE(observedRoot->typeIdCalls, 2);
+    EXPECT_FALSE(observedRoot->sawUnadmittedAccess);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(InterferenceScanTest, overlappingSolidBoundsPenetrationReportsZeroSolidDistance)
+{
+    const std::string path = App::Application::getHomePath() + "/tests/brepfiles/";
+    BRep_Builder builder;
+    TopoDS_Shape body;
+    TopoDS_Shape tool;
+    ASSERT_TRUE(BRepTools::Read(body, (path + "interference25158-body.brep").c_str(), builder));
+    ASSERT_TRUE(BRepTools::Read(tool, (path + "interference25158-tool.brep").c_str(), builder));
+
+    auto* bodyFeature = _doc->addObject<Part::Feature>("OverlapBody");
+    bodyFeature->Shape.setValue(body);
+    auto* toolFeature = _doc->addObject<Part::Feature>("OverlapTool");
+    toolFeature->Shape.setValue(tool);
+    _assembly->addObject(bodyFeature);
+    _assembly->addObject(toolFeature);
+    _doc->recompute();
+
+    const auto leavesA =
+        Assembly::collectInterferenceLeavesUnderPrefix(_assembly, "OverlapBody.", true);
+    const auto leavesB =
+        Assembly::collectInterferenceLeavesUnderPrefix(_assembly, "OverlapTool.", true);
+    ASSERT_EQ(leavesA.size(), 1u);
+    ASSERT_EQ(leavesB.size(), 1u);
+
+    Assembly::InterferenceScanOptions options;
+    options.measureSelectedPairDistances = true;
+    const auto result = Assembly::runInterferenceScanBetweenLeafSets(leavesA, leavesB, options);
+    ASSERT_TRUE(result.complete);
+    EXPECT_EQ(result.counts.penetrations, 1);
+    ASSERT_EQ(result.pairs.size(), 1u);
+    const auto& pair = result.pairs.front();
+    EXPECT_TRUE(pair.distanceMeasured);
+    EXPECT_EQ(pair.solidDetection.kind, Part::InterferenceKind::Penetration);
+    EXPECT_GT(pair.solidDetection.overlapVolume, 1.0);
+    EXPECT_TRUE(std::isfinite(pair.solidDetection.minimumDistance));
+    EXPECT_GE(pair.solidDetection.minimumDistance, 0.0);
+    EXPECT_LE(pair.solidDetection.minimumDistance, Precision::Confusion());
+    EXPECT_EQ(pair.detection.kind, Part::InterferenceKind::Penetration);
+    EXPECT_TRUE(std::isfinite(pair.detection.minimumDistance));
+    EXPECT_GE(pair.detection.minimumDistance, 0.0);
+    EXPECT_LE(pair.detection.minimumDistance, Precision::Confusion());
 }

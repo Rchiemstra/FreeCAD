@@ -65,6 +65,7 @@ endfunction()
 set(TestExecutables
     App_tests_run
     Base_tests_run
+    FastSignals_tests_run
     Zipios_tests_run
 )
 
@@ -178,3 +179,17 @@ foreach (exe ${TestExecutables})
         gtest_discover_tests(${exe})
     endif()
 endforeach()
+
+# Verify the named command-line target in both bundled and external builds.
+add_test(NAME FreeCADCmd_pivy_target_dependency
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_cmd_pivy_target_dependency.py
+        ${CMAKE_SOURCE_DIR} ${CMAKE_COMMAND})
+
+# Check the normal command-line initialization, including the bundled Python binding.
+if(TARGET pivy)
+    add_test(NAME FreeCADCmd_bundled_pivy_startup
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_cmd_bundled_pivy_startup.py
+            $<TARGET_FILE:FreeCADMainCmd> ${CMAKE_BINARY_DIR}/Mod/pivy)
+endif()

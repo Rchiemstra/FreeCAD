@@ -34,6 +34,35 @@ class TestActiveObject(unittest.TestCase):
     def setUp(self):
         self.doc = FreeCAD.newDocument("PartDesignTestSketch")
 
+    def testNewSketchAutoactivatesNestedBody(self):
+        FreeCADGui.activateWorkbench("PartDesignWorkbench")
+        part = self.doc.addObject("App::Part", "Part")
+        body = self.doc.addObject("PartDesign::Body", "Body")
+        part.addObject(body)
+        recompute_document(self.doc)
+        view = FreeCADGui.activeDocument().activeView()
+        view.setActiveObject("pdbody", None)
+        FreeCADGui.Selection.clearSelection()
+        try:
+            FreeCADGui.runCommand("PartDesign_NewSketch")
+            self.assertEqual(view.getActiveObject("pdbody"), body)
+            self.assertEqual(body.getParentGeoFeatureGroup(), part)
+        finally:
+            FreeCADGui.Control.closeDialog()
+
+        standalone_doc = FreeCAD.newDocument("PartDesignStandaloneBody")
+        self.addCleanup(close_document_by_name, standalone_doc.Name)
+        standalone_body = standalone_doc.addObject("PartDesign::Body", "StandaloneBody")
+        recompute_document(standalone_doc)
+        standalone_view = FreeCADGui.getDocument(standalone_doc.Name).activeView()
+        standalone_view.setActiveObject("pdbody", None)
+        FreeCADGui.Selection.clearSelection()
+        try:
+            FreeCADGui.runCommand("PartDesign_NewSketch")
+            self.assertEqual(standalone_view.getActiveObject("pdbody"), standalone_body)
+        finally:
+            FreeCADGui.Control.closeDialog()
+
     def testPartBody(self):
         self.doc.openTransaction("Create part")
         part = self.doc.addObject("App::Part", "Part")

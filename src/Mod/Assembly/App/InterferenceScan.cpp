@@ -2138,7 +2138,8 @@ App::DocumentObject* resolveInterferenceHostFromHandles(
         endpoints.push_back(&handle);
     }
 
-    auto candidateRootsFor = [](App::DocumentObject* obj) {
+    auto candidateRootsFor = [](App::DocumentObject* obj,
+                                const App::DocumentObject::AdmittedParents& parents) {
         std::vector<App::DocumentObject*> roots;
         if (!obj || !obj->isAttachedToDocument()) {
             return roots;
@@ -2146,7 +2147,7 @@ App::DocumentObject* resolveInterferenceHostFromHandles(
         if (isInterferenceRoot(obj)) {
             roots.push_back(obj);
         }
-        for (const auto& parent : obj->getParents()) {
+        for (const auto& parent : parents.paths) {
             if (parent.first && isInterferenceRoot(parent.first)
                 && parent.first->isAttachedToDocument()) {
                 roots.push_back(parent.first);
@@ -2164,8 +2165,10 @@ App::DocumentObject* resolveInterferenceHostFromHandles(
     if (endpoints.size() == 2) {
         const auto& ha = *endpoints[0];
         const auto& hb = *endpoints[1];
-        auto rootsA = candidateRootsFor(ha.object);
-        auto rootsB = candidateRootsFor(hb.object);
+        const auto parentsA = ha.object->readParents();
+        const auto parentsB = hb.object->readParents();
+        auto rootsA = candidateRootsFor(ha.object, parentsA);
+        auto rootsB = candidateRootsFor(hb.object, parentsB);
 
         App::DocumentObject* bestRoot = nullptr;
         int bestDepth = -1;

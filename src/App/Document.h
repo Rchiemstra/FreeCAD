@@ -2339,8 +2339,8 @@ private:
     class LinkSearchReads;
 
     [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
-    readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
-                         const DocumentObject* expected = nullptr);
+    readAttachedObject(const Internal::RecomputeObjectAttachment& attachment,
+                       const DocumentObject* expected);
     [[nodiscard]] static std::unique_ptr<XLinkObjectRead>
     readAttachedObject(const DocumentObject* object);
     void visitLinksTo(

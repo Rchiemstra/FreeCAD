@@ -161,6 +161,8 @@ def _build_resource_mod_dir(freecad_exe: Path) -> Path | None:
 def _link_or_copy_dir(source: Path, target: Path) -> None:
     if target.exists():
         return
+    if _is_reparse_point(target):
+        _remove_link(target)
 
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -640,11 +642,19 @@ def _link_points_to(path: Path, source: Path) -> bool:
         return False
 
 
+def _remove_link(path: Path) -> None:
+    """Remove a symlink or Windows directory junction without its target."""
+    if os.name == "nt":
+        os.rmdir(path)
+    else:
+        path.unlink()
+
+
 def _remove_install(path: Path) -> None:
     """Remove an existing install without following a link into its target."""
     if _is_reparse_point(path):
         # Drop the link itself only; never recurse into the source contents.
-        os.rmdir(path)
+        _remove_link(path)
     elif path.is_dir():
         shutil.rmtree(path)
     elif path.exists():

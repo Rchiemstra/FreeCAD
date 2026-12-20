@@ -56,6 +56,8 @@
 #include "OpenGLViewportResize.h"
 #include "MainWindow.h"
 #include "SpaceballEvent.h"
+#include "DockWidget.h"
+#include "WslgMenu.h"
 
 
 using namespace Gui;
@@ -63,6 +65,9 @@ using namespace Gui;
 GUIApplication::GUIApplication(int& argc, char** argv)
     : GUIApplicationNativeEventAware(argc, argv)
 {
+#if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
+    WslgMenuEventFilter::install(this, usesWslgX11());
+#endif
     connect(
         this,
         &GUIApplication::commitDataRequest,

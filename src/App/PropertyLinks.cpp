@@ -402,7 +402,7 @@ bool PropertyLinkBase::isSame(const Property& other) const
     if (&other == this) {
         return true;
     }
-    if (other.isDerivedFrom<PropertyLinkBase>()
+    if (!other.isDerivedFrom<PropertyLinkBase>()
         || getScope() != static_cast<const PropertyLinkBase*>(&other)->getScope()) {
         return false;
     }

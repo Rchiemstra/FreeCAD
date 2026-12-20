@@ -942,6 +942,17 @@ void DocumentExecutionLane::threadMain()
     drainDispatchQueue(true);
 }
 
+void DocumentExecutionLane::enqueueIdleDispatch(
+    std::function<void(const std::function<void()>&)> task)
+{
+    std::lock_guard lock(_mutex);
+    if (ownerDispatchRejectedLocked()) {
+        throw DocumentWouldBlock("document execution lane is closing or shutting down");
+    }
+    _idleDispatchQueue.push_back(std::move(task));
+    _workAvailable.notify_one();
+}
+
 void DocumentExecutionLane::drainDispatchQueue(const bool allowIdleWork)
 {
     while (true) {
@@ -1644,6 +1655,18 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         if (!diagnostic.empty()) {
             _active->snapshot.diagnostic = std::move(diagnostic);
         }
+        // A terminal command result is authoritative for its recompute observation.
+        if (_active->snapshot.recompute) {
+            auto& recompute = *_active->snapshot.recompute;
+            if (state == DocumentCommandState::Failed) {
+                recompute.state = DocumentCommandRecomputeState::PartialFailure;
+                recompute.diagnostic = _active->snapshot.diagnostic;
+            }
+            else if (state == DocumentCommandState::Cancelled) {
+                recompute.state = DocumentCommandRecomputeState::Cancelled;
+                recompute.diagnostic = _active->snapshot.diagnostic;
+            }
+        }
         if (_telemetry) {
             _telemetry->endWatchdog();
             _telemetry->clearProgress();
@@ -1756,6 +1779,7 @@ DocumentRecomputeSnapshot DocumentExecutionLane::recomputeSnapshotFromObservatio
     snapshot.completedFeatures = observation.completedFeatures;
     snapshot.failedFeatures = observation.failedFeatures;
     snapshot.totalFeatures = observation.totalFeatures;
+    snapshot.ownerThreadFeatures = observation.ownerThreadFeatures;
     snapshot.progress = observation.progress;
     snapshot.diagnostic = observation.diagnostic;
     snapshot.features.reserve(observation.features.size());
@@ -1766,6 +1790,7 @@ DocumentRecomputeSnapshot DocumentExecutionLane::recomputeSnapshotFromObservatio
             static_cast<DocumentRecomputeFeatureState>(static_cast<int>(feature.state));
         copied.diagnostic = feature.diagnostic;
         copied.executed = feature.executed;
+        copied.ownerThreadExecution = feature.ownerThreadExecution;
         snapshot.features.push_back(std::move(copied));
     }
     return snapshot;
@@ -1781,6 +1806,7 @@ DocumentCommandRecomputeObservation DocumentExecutionLane::makeRecomputeObservat
     observation.completedFeatures = recompute.completedFeatures;
     observation.failedFeatures = recompute.failedFeatures;
     observation.totalFeatures = recompute.totalFeatures;
+    observation.ownerThreadFeatures = recompute.ownerThreadFeatures;
     observation.progress = recompute.progress;
     observation.diagnostic = recompute.diagnostic;
     observation.features.reserve(recompute.features.size());
@@ -1791,6 +1817,7 @@ DocumentCommandRecomputeObservation DocumentExecutionLane::makeRecomputeObservat
             static_cast<int>(feature.state));
         copied.diagnostic = feature.diagnostic;
         copied.executed = feature.executed;
+        copied.ownerThreadExecution = feature.ownerThreadExecution;
         observation.features.push_back(std::move(copied));
     }
     return observation;
