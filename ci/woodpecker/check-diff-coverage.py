@@ -40,10 +40,14 @@ _HEADER_SUFFIXES = (".h", ".hh", ".hpp", ".hxx")
 _PY_SUFFIXES = (".py", ".pyi")
 _SOURCE_SUFFIXES = _CPP_SUFFIXES + _HEADER_SUFFIXES + _PY_SUFFIXES
 _SKIP_PREFIXES = ("src/3rdParty/", "src/3rdparty/")
-# These C/C++ files belong to isolated build fixtures. The CI controls compile
-# ci/ fixtures directly; the multi-config fixture verifies generated target
-# locations in a separate CMake configure, outside the main native build graph.
-_NATIVE_SKIP_PREFIXES = ("ci/", "tests/multiconfig/fixture/")
+# C/C++ under ci/ are gate fixtures such as the Valgrind controls. The gate
+# scripts compile them with g++ outside CMake, so this tool cannot
+# instrument them; their own positive and negative controls exercise them.
+_NATIVE_SKIP_PREFIXES = ("ci/",)
+# The multi-config CMake build fixture is measured by its own isolated run,
+# not skipped or treated as unscored test code.
+_MULTICONFIG_FIXTURE_PREFIX = "tests/multiconfig/fixture/"
+_MULTICONFIG_FEATURE_TEST = "tests/multiconfig/test_cmd_imports.py"
 # Scored groups. Each must reach the threshold on its own, so well-tested CI
 # tooling cannot carry untested FreeCAD code over the line, or the reverse.
 GROUPS = ("freecad", "tooling")
@@ -176,7 +180,13 @@ def _repo_key(candidate: str, repo_root: Path | None, known: set[str]) -> str:
 
 
 def is_test_file(name: str) -> bool:
-    parts = name.replace("\\", "/").split("/")
+    posix = name.replace("\\", "/")
+    if (
+        posix.startswith(_MULTICONFIG_FIXTURE_PREFIX)
+        and Path(posix).suffix.lower() in _CPP_SUFFIXES + _HEADER_SUFFIXES
+    ):
+        return False
+    parts = posix.split("/")
     if any(_TEST_DIR.fullmatch(part) for part in parts[:-1]):
         return True
     return bool(_TEST_FILE.match(parts[-1]))
@@ -1700,13 +1710,22 @@ def run_freecad_python_coverage(
         "include =\n" + "".join(f"    {path}\n" for path in sorted(copies)),
         encoding="utf-8",
     )
-    runs = [(suite, suite != "FreeCADInitTests", None, suite) for suite in suites]
-    if "src/App/FreeCADInit.py" in copies.values():
+    runs = [
+        (suite, suite != "FreeCADInitTests", None, suite, None) for suite in suites
+    ]
+    if (
+        "src/App/FreeCADInit.py" in copies.values()
+        and (repo_root / _MULTICONFIG_FEATURE_TEST).is_file()
+    ):
         executable = stage_multiconfig_runtime(build_dir, private / "multiconfig")
-        runs.append(("FreeCADInitTests", False, executable, "FreeCADInitTests-multiconfig"))
-    for suite, gui, executable, run_name in runs:
+        runs.append((
+            "FreeCADInitTests", False, executable, "FreeCADInitTests-multiconfig", "Release",
+        ))
+    for suite, gui, executable, run_name, expected_config in runs:
         home = private / run_name
         env = private_home(dict(os.environ), home)
+        if expected_config is not None:
+            env["FREECAD_TEST_BUILD_TREE_CONFIG"] = expected_config
         env["COVERAGE_PROCESS_START"] = str(rc_path)
         # Interpreter.cpp uses PyConfig_InitIsolatedConfig: PYTHONPATH is
         # ignored, but user_site_directory=1 enables this private user site.
@@ -1732,6 +1751,82 @@ def run_freecad_python_coverage(
 # Test programs that run at once in the coverage step. The step shares the
 # machine with the other test steps of the pipeline.
 _CPP_RUN_JOBS = 3
+
+
+def collect_gcov_coverage(
+    gcda_files: list[Path], repo_root: Path, known: set[str],
+) -> dict[str, dict[int, LineCov]]:
+    """Run gcov on collected counter files and merge their JSON line maps."""
+    gcov = _which(("gcov",))
+    if gcov is None:
+        raise RuntimeError("gcov is required to collect native coverage")
+    coverage: dict[str, dict[int, LineCov]] = {}
+    for gcda in gcda_files:
+        _run([gcov, "--json-format", "-b", "-p", gcda.name], cwd=gcda.parent)
+        for produced in gcda.parent.glob("*.gcov.json*"):
+            coverage = merge_coverage(
+                coverage,
+                load_gcov_json(load_json_path(produced), repo_root, known),
+            )
+            produced.unlink(missing_ok=True)
+    return coverage
+
+
+def _multiconfig_fixture_sources(changed: set[str]) -> set[str]:
+    return {
+        name for name in changed
+        if name.startswith(_MULTICONFIG_FIXTURE_PREFIX)
+        and Path(name).suffix.lower() in _CPP_SUFFIXES + _HEADER_SUFFIXES
+    }
+
+
+def run_multiconfig_fixture_coverage(
+    repo_root: Path, changed: set[str],
+) -> dict[str, dict[int, LineCov]]:
+    """Measure the isolated CMake graph fixture through its normal probe."""
+    sources = _multiconfig_fixture_sources(changed)
+    if not sources:
+        return {}
+    fixture = repo_root / "tests" / "multiconfig" / "fixture"
+    cmake_lists = fixture / "CMakeLists.txt"
+    if not cmake_lists.is_file():
+        raise RuntimeError(f"changed fixture source has no CMake fixture: {cmake_lists}")
+    cmake = _which(("cmake",))
+    gcc = _which(("gcc",))
+    gcov = _which(("gcov",))
+    missing = [
+        name for name, found in (("cmake", cmake), ("gcc", gcc), ("gcov", gcov))
+        if found is None
+    ]
+    if missing:
+        raise RuntimeError("isolated fixture coverage needs " + ", ".join(missing))
+    with tempfile.TemporaryDirectory(prefix="fc-multiconfig-fixture-") as tmp_name:
+        build = Path(tmp_name)
+        _run([
+            cmake, "-S", str(fixture), "-B", str(build),
+            f"-DCMAKE_C_COMPILER={gcc}", "-DCMAKE_BUILD_TYPE=Debug",
+            f"-DFREECAD_SOURCE_DIR={repo_root.resolve()}",
+            "-DCMAKE_C_FLAGS=--coverage -fprofile-update=atomic",
+            "-DCMAKE_EXE_LINKER_FLAGS=--coverage",
+        ], cwd=repo_root)
+        _run([cmake, "--build", str(build), "--target", "probe"], cwd=repo_root)
+        probe = build / "bin" / "FreeCADCmd"
+        if not probe.is_file():
+            raise RuntimeError(f"isolated fixture probe is missing: {probe}")
+        print("isolated multiconfig fixture coverage: running probe", flush=True)
+        _run([str(probe)], cwd=build)
+        gcda_files = sorted(build.rglob("*.gcda"))
+        # The probe has no gtest summary; a successful run is one execution.
+        require_cpp_execution(gcda_files, 1)
+        coverage = collect_gcov_coverage(gcda_files, repo_root, sources)
+    missing_sources = sorted(sources - set(coverage))
+    if missing_sources:
+        raise RuntimeError(
+            "isolated fixture coverage is missing: " + ", ".join(missing_sources)
+        )
+    if not any(line.count > 0 for name in sources for line in coverage[name].values()):
+        raise RuntimeError("isolated fixture probe executed zero measured lines")
+    return {name: coverage[name] for name in sorted(sources)}
 
 
 def run_cpp_coverage(
@@ -1837,16 +1932,7 @@ def run_cpp_coverage(
     gcda_files = list((private / "obj").rglob("*.gcda"))
     require_cpp_execution(gcda_files, executed_tests)
     print(f"diff-line coverage: executed {executed_tests} c++ test cases", flush=True)
-    coverage: dict[str, dict[int, LineCov]] = {}
-    for gcda in gcda_files:
-        _run([_which(("gcov",)) or "gcov", "--json-format", "-b", "-p", gcda.name], cwd=gcda.parent)
-        for produced in gcda.parent.glob("*.gcov.json*"):
-            coverage = merge_coverage(
-                coverage,
-                load_gcov_json(load_json_path(produced), repo_root, changed),
-            )
-            produced.unlink(missing_ok=True)
-    return coverage
+    return collect_gcov_coverage(gcda_files, repo_root, changed)
 
 
 # Python coverage works here, inside the checkout: build/ may be a build slot
@@ -1954,7 +2040,12 @@ def enforce(
             repo_root, build_dir, py_names, repo_root / PYTHON_SCRATCH / "gui" / "coverage.json",
         ))
     if cpp_names:
-        maps.append(run_cpp_coverage(repo_root, build_dir, cpp_names, jobs))
+        fixture_names = _multiconfig_fixture_sources(cpp_names)
+        if fixture_names:
+            maps.append(run_multiconfig_fixture_coverage(repo_root, fixture_names))
+        native_names = cpp_names - fixture_names
+        if native_names:
+            maps.append(run_cpp_coverage(repo_root, build_dir, native_names, jobs))
     result = evaluate_gate(changed, merge_coverage(*maps), _read_sources(repo_root, changed), percent)
     print(format_gate(result, percent))
     return 0 if result.ok else 1
