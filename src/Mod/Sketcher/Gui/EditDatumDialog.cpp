@@ -396,18 +396,17 @@ bool isVisibleUpTo(
     const App::DocumentObject* lastParent
 )
 {
-    if (!obj) {
-        return true;
-    }
-    auto [keys, complete] = obj->getFirstParentKeys(lastParent);
-    for (const auto& [key, incarnation] : keys) {
-        auto parentviewprovider = doc->getViewProvider(key, incarnation);
+    App::DocumentObject::AttachedObjectRead parentRead;
+    while (obj && obj != lastParent) {
+        auto parentviewprovider = doc->getViewProvider(obj);
 
         if (!parentviewprovider || !parentviewprovider->isVisible()) {
             return false;
         }
+        parentRead = obj->readFirstParent();
+        obj = parentRead.object;
     }
-    return complete;
+    return true;
 }
 bool hasVisualFeature(App::DocumentObject* obj, App::DocumentObject* rootObj, Gui::Document* doc)
 {

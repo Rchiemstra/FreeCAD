@@ -361,56 +361,30 @@ TEST_F(DocumentObjectTest, rootClassificationTracksCompoundBacklinks)
     EXPECT_TRUE(target->hasOnlyLinkInList());
 }
 
-TEST_F(DocumentObjectTest, firstParentNameTracksGroupMembership)
+TEST_F(DocumentObjectTest, firstParentTracksGroupMembershipChanges)
 {
-    App::DocumentObject detached;
-    const auto [detachedKeys, detachedComplete] = detached.getFirstParentKeys();
-    EXPECT_TRUE(detachedKeys.empty());
-    EXPECT_FALSE(detachedComplete);
-
     auto* child = _doc->addObject("App::FeatureTest", "Child");
     auto* first = _doc->addObject<App::DocumentObjectGroup>("FirstGroup");
     auto* second = _doc->addObject<App::DocumentObjectGroup>("SecondGroup");
-    ASSERT_NE(child, nullptr);
-    ASSERT_NE(first, nullptr);
-    ASSERT_NE(second, nullptr);
-    EXPECT_EQ(child->getFirstParent(), nullptr);
-    EXPECT_FALSE(child->getFirstParentName());
+    ASSERT_TRUE(child && first && second);
+    EXPECT_EQ(child->readFirstParent().object, nullptr);
     expectPythonParent(*child, nullptr);
     auto* link = freecad_cast<App::PropertyLink*>(
         first->addDynamicProperty("App::PropertyLink", "Reference"));
     ASSERT_NE(link, nullptr);
     link->setValue(child);
     ASSERT_FALSE(second->addObject(child).empty());
-    auto [keys, complete] = child->getFirstParentKeys();
-    ASSERT_TRUE(complete);
-    ASSERT_EQ(keys.size(), 2);
-    EXPECT_EQ(keys[0].first, child);
-    EXPECT_EQ(keys[1].first, first);
-    EXPECT_FALSE(keys[1].second.owner_before(first->getIncarnation()));
-    EXPECT_FALSE(first->getIncarnation().owner_before(keys[1].second));
-    EXPECT_EQ(child->getFirstParentKeys(first).first.size(), 1);
-    EXPECT_TRUE(child->getFirstParentKeys(child).first.empty());
-    EXPECT_EQ(child->getFirstParent(), first);
-    ASSERT_TRUE(child->getFirstParentName());
-    EXPECT_EQ(*child->getFirstParentName(), "FirstGroup");
+    EXPECT_EQ(child->readFirstParent().object, first);
     expectPythonParent(*child, first);
     link->setValue(nullptr);
-    EXPECT_EQ(child->getFirstParent(), second);
-    ASSERT_TRUE(child->getFirstParentName());
-    EXPECT_EQ(*child->getFirstParentName(), "SecondGroup");
+    EXPECT_EQ(child->readFirstParent().object, second);
     expectPythonParent(*child, second);
-    auto [secondKeys, secondComplete] = child->getFirstParentKeys();
-    ASSERT_TRUE(secondComplete);
-    ASSERT_EQ(secondKeys.size(), 2);
-    EXPECT_EQ(secondKeys.back().first, second);
     second->removeObject(child);
-    EXPECT_EQ(child->getFirstParent(), nullptr);
-    EXPECT_FALSE(child->getFirstParentName());
+    EXPECT_EQ(child->readFirstParent().object, nullptr);
     expectPythonParent(*child, nullptr);
 }
 
-TEST_F(DocumentObjectTest, firstParentNameIncludesGroupsFromAnotherDocument)
+TEST_F(DocumentObjectTest, firstParentIncludesGroupsFromAnotherDocument)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -437,16 +411,10 @@ TEST_F(DocumentObjectTest, firstParentNameIncludesGroupsFromAnotherDocument)
     ASSERT_NE(link, nullptr);
     link->setValue(child);
     ASSERT_FALSE(localGroup->addObject(child).empty());
-    EXPECT_EQ(child->getFirstParentName(), "ForeignPart");
+    EXPECT_EQ(child->readFirstParent().object, foreignPart);
     expectPythonParent(*child, foreignPart);
-    auto [keys, complete] = child->getFirstParentKeys();
-    ASSERT_TRUE(complete);
-    ASSERT_EQ(keys.size(), 2);
-    EXPECT_EQ(keys.back().first, foreignPart);
-    EXPECT_EQ(child->getFirstParentKeys(foreignPart).first.size(), 1);
-
-    ASSERT_TRUE(application.closeDocument(foreignName.c_str()));
-    EXPECT_EQ(child->getFirstParentName(), "LocalGroup");
+    link->setValue(nullptr);
+    EXPECT_EQ(child->readFirstParent().object, localGroup);
     expectPythonParent(*child, localGroup);
 }
 

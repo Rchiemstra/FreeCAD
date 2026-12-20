@@ -193,7 +193,6 @@ struct DocumentP
     /// List of all registered views
     std::list<Gui::BaseView*> passiveViews;
     std::map<const App::DocumentObject*, ViewProviderDocumentObject*> _ViewProviderMap;
-    std::map<const App::DocumentObject*, App::DocumentObject::Incarnation> _viewProviderIncarnations;
     std::map<SoSeparator*, ViewProviderDocumentObject*> _CoinMap;
     std::map<std::string, ViewProvider*> _ViewProviderMapAnnotation;
     std::list<ViewProviderDocumentObject*> _redoViewProviders;
@@ -1045,19 +1044,6 @@ ViewProvider* Document::getViewProvider(const App::DocumentObject* Feat) const
     return ((it != d->_ViewProviderMap.end()) ? it->second : 0);
 }
 
-ViewProvider* Document::getViewProvider(
-    const App::DocumentObject* object,
-    const App::DocumentObject::Incarnation& incarnation) const
-{
-    auto identity = d->_viewProviderIncarnations.find(object);
-    if (identity == d->_viewProviderIncarnations.end()
-        || identity->second.owner_before(incarnation)
-        || incarnation.owner_before(identity->second)) {
-        return nullptr;
-    }
-    return getViewProvider(object);
-}
-
 std::vector<ViewProvider*> Document::getViewProvidersOfType(const Base::Type& typeId) const
 {
     std::vector<ViewProvider*> Objects;
@@ -1167,7 +1153,6 @@ void Document::slotNewObject(const App::DocumentObject& Obj)
             }
         }
 
-        d->_viewProviderIncarnations[&Obj] = Obj.getIncarnation();
         d->_ViewProviderMap[&Obj] = pcProvider;
         d->_CoinMap[pcProvider->getRoot()] = pcProvider;
         pcProvider->setStatus(Gui::ViewStatus::TouchDocument, d->_changeViewTouchDocument);
@@ -1371,7 +1356,6 @@ void Document::slotTransactionRemove(const App::DocumentObject& obj, App::Transa
         }
 
         d->_ViewProviderMap.erase(&obj);
-        d->_viewProviderIncarnations.erase(&obj);
         // transaction being a nullptr indicates that undo/redo is off and the object
         // can be safely deleted
         if (transaction) {
@@ -1756,9 +1740,6 @@ void Document::addViewProvider(Gui::ViewProviderDocumentObject* vp)
     // object can be there only once
     assert(d->_ViewProviderMap.find(vp->getObject()) == d->_ViewProviderMap.end());
     vp->setStatus(Detach, false);
-    auto* object = vp->getObject();
-    d->_viewProviderIncarnations[object]
-        = object ? object->getIncarnation() : App::DocumentObject::Incarnation {};
     d->_ViewProviderMap[vp->getObject()] = vp;
     d->_CoinMap[vp->getRoot()] = vp;
 }

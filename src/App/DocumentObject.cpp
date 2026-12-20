@@ -27,6 +27,7 @@
 #include <atomic>
 #include <stack>
 #include <memory>
+#include <optional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -2126,42 +2127,6 @@ DocumentObject::AttachedObjectRead DocumentObject::readFirstParent() const
         }
     });
     return result;
-}
-
-std::optional<std::string> DocumentObject::getFirstParentName() const
-{
-    const auto parent = readFirstParent();
-    if (parent) {
-        if (const auto* name = parent.object->getNameInDocument()) {
-            return std::string(name);
-        }
-    }
-    return std::nullopt;
-}
-
-std::pair<std::vector<DocumentObject::ParentKey>, bool>
-DocumentObject::getFirstParentKeys(const DocumentObject* stop) const
-{
-    std::vector<ParentKey> keys;
-    auto current = readAttachedObject(this);
-    if (!current) {
-        return {std::move(keys), false};
-    }
-
-    const auto* owner = current.object->getDocument();
-    std::set<Incarnation, std::owner_less<Incarnation>> visited;
-    while (current && current.object != stop) {
-        const auto incarnation = current.object->getIncarnation();
-        if (!visited.insert(incarnation).second) {
-            return {std::move(keys), false};
-        }
-        keys.emplace_back(current.object, incarnation);
-        if (current.object->getDocument() != owner) {
-            break;
-        }
-        current = current.object->readFirstParent();
-    }
-    return {std::move(keys), true};
 }
 
 DocumentObject* DocumentObject::getLinkedObject(bool recursive,
