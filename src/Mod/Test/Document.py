@@ -54,6 +54,19 @@ class MyFeature:
             obj.removeProperty("propLink")
 
 
+class CountingSequence:
+    def __init__(self, objects):
+        self.objects = objects
+        self.reads = [0] * len(objects)
+
+    def __len__(self):
+        return len(self.objects)
+
+    def __getitem__(self, index):
+        self.reads[index] += 1
+        return self.objects[index]
+
+
 class DocumentBasicCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("CreateTest")
@@ -102,6 +115,33 @@ class DocumentBasicCases(unittest.TestCase):
         self.assertEqual(self.Doc.getObject("Unknown"), None)
         self.assertEqual(self.Doc.getObject(obj.ID), obj)
         self.assertEqual(self.Doc.getObject(obj.ID + 1), None)
+
+    def testLinkSearchDistinguishesArrayElementsAndLinkedSubobjects(self):
+        get_array_elements = 2  # GetLinkArrayElement
+        get_linked_objects = 4  # GetLinkedObject
+        source = self.Doc.addObject("App::Part", "Source")
+        child = self.Doc.addObject("App::FeaturePython", "Child")
+        source.addObject(child)
+        array = self.Doc.addObject("App::Link", "Array")
+        array.LinkedObject = source
+        array.ShowElement = True
+        array.ElementCount = 3
+        self.Doc.recompute()
+        elements = array.ElementList
+        self.assertEqual(len(elements), 3)
+
+        self.assertCountEqual(self.Doc.getLinksTo(source), [array])
+        self.assertCountEqual(self.Doc.getLinksTo(source, get_array_elements), elements)
+        self.assertCountEqual(FreeCAD.getLinksTo(source), [array])
+        self.assertCountEqual(FreeCAD.getLinksTo(source, get_array_elements), elements)
+
+        sublink = self.Doc.addObject("App::Link", "SubLink")
+        sublink.setLink(source, "Child.")
+        self.Doc.recompute()
+        self.assertEqual(sublink.getLinkedObject(False), child)
+        self.assertCountEqual(self.Doc.getLinksTo(child), [sublink])
+        self.assertCountEqual(self.Doc.getLinksTo(child, get_linked_objects), [child])
+        self.assertCountEqual(self.Doc.getLinksTo(None), [array, sublink])
 
     def testCreateDestroy(self):
         # FIXME: Causes somehow a ref count error but it's _not_ FreeCAD.getDocument()!!!
@@ -328,6 +368,76 @@ class DocumentBasicCases(unittest.TestCase):
         cpy = self.Doc.copyObject(obj)
         self.assertListEqual(obj.PlmList, cpy.PlmList)
 
+    def testCopyObjectSelectionSequenceReadsOnce(self):
+        first = self.Doc.addObject("App::FeatureTest", "First")
+        second = self.Doc.addObject("App::FeatureTest", "Second")
+        selection = CountingSequence([first, second])
+        copies = self.Doc.copyObject(selection)
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(selection.reads, [1, 1])
+        with self.assertRaises(TypeError):
+            self.Doc.copyObject([None])
+
+    def testImportLinksSelectionSequenceReadsOnce(self):
+        source = FreeCAD.newDocument("ImportLinksSource")
+        try:
+            source_obj = source.addObject("App::FeatureTest", "SourceObject")
+            with tempfile.TemporaryDirectory() as tmp:
+                source.saveAs(os.path.join(tmp, "source.FCStd"))
+                self.Doc.saveAs(os.path.join(tmp, "dest.FCStd"))
+                link = self.Doc.addObject("App::Link", "ExternalLink")
+                link.LinkedObject = source_obj
+                selection = CountingSequence([link])
+                imported = self.Doc.importLinks(selection)
+                self.assertEqual([obj.Label for obj in imported], ["SourceObject"])
+                self.assertEqual(imported[0].Document, self.Doc)
+                self.assertEqual(selection.reads, [1])
+                with self.assertRaises(TypeError):
+                    self.Doc.importLinks([None])
+        finally:
+            FreeCAD.closeDocument(source.Name)
+
+    def testRecomputeSelectionSequenceReadsOnce(self):
+        L1 = self.Doc.addObject("App::FeatureTest", "Label_1")
+        L2 = self.Doc.addObject("App::FeatureTest", "Label_2")
+        L3 = self.Doc.addObject("App::FeatureTest", "Label_3")
+        L1.Integer += 1
+        L2.Integer += 1
+        self.Doc.recompute()
+        initial = (L1.ExecCount, L2.ExecCount, L3.ExecCount)
+        selected = [L1, L2]
+
+        for make_selection in (CountingSequence, list, tuple):
+            with self.subTest(selection=make_selection.__name__, entry="sync"):
+                selection = make_selection(selected)
+                self.assertEqual(self.Doc.recompute(selection, True), 2)
+                initial = (initial[0] + 1, initial[1] + 1, initial[2])
+                self.assertEqual((L1.ExecCount, L2.ExecCount, L3.ExecCount), initial)
+                if isinstance(selection, CountingSequence):
+                    self.assertEqual(selection.reads, [1, 1])
+
+            with self.subTest(selection=make_selection.__name__, entry="async"):
+                selection = make_selection(selected)
+                status = self.Doc.recomputeAsync(selection, True).wait(10.0)
+                recompute = status.get("recompute", status)
+                self.assertEqual(str(recompute.get("state", "")).lower(), "completed", status)
+                initial = (initial[0] + 1, initial[1] + 1, initial[2])
+                self.assertEqual((L1.ExecCount, L2.ExecCount, L3.ExecCount), initial)
+                if isinstance(selection, CountingSequence):
+                    self.assertEqual(selection.reads, [1, 1])
+
+    def testRecomputeSelectionRejectsNonObject(self):
+        L1 = self.Doc.addObject("App::FeatureTest", "Label_1")
+        L2 = self.Doc.addObject("App::FeatureTest", "Label_2")
+        L3 = self.Doc.addObject("App::FeatureTest", "Label_3")
+        self.Doc.recompute()
+        initial = (L1.ExecCount, L2.ExecCount, L3.ExecCount)
+        for name, entry in (("sync", self.Doc.recompute), ("async", self.Doc.recomputeAsync)):
+            with self.subTest(entry=name):
+                with self.assertRaises(TypeError):
+                    entry([None], True)
+                self.assertEqual((L1.ExecCount, L2.ExecCount, L3.ExecCount), initial)
+
     def testRawAxis(self):
         obj = self.Doc.addObject("App::FeaturePython", "Label")
         obj.addProperty("App::PropertyPlacement", "Plm")
@@ -375,6 +485,42 @@ class DocumentBasicCases(unittest.TestCase):
         else:
             self.assertTrue(False)
         del L2
+
+    def testSharedLinkGraphSurvivesRestore(self):
+        leaf = self.Doc.addObject("App::FeaturePython", "Leaf")
+        left = self.Doc.addObject("App::FeaturePython", "Left")
+        right = self.Doc.addObject("App::FeaturePython", "Right")
+        root = self.Doc.addObject("App::FeaturePython", "Root")
+        for node in (left, right):
+            node.addProperty("App::PropertyLink", "Source")
+            node.Source = leaf
+        root.addProperty("App::PropertyLinkList", "Sources")
+        root.Sources = [left, right]
+        self.Doc.recompute()
+
+        def verify():
+            leaf = self.Doc.getObject("Leaf")
+            root = self.Doc.getObject("Root")
+            self.assertCountEqual([obj.Name for obj in leaf.InList], ["Left", "Right"])
+            self.assertCountEqual([obj.Name for obj in leaf.InListRecursive], ["Left", "Right", "Root"])
+            self.assertCountEqual([obj.Name for obj in root.OutList], ["Left", "Right"])
+            self.assertCountEqual([obj.Name for obj in root.OutListRecursive], ["Leaf", "Left", "Right"])
+
+        verify()
+        self.saveAndRestore()
+        verify()
+
+    def testSubObjectListReturnsNestedPath(self):
+        root = self.Doc.addObject("App::Part", "RootPart")
+        nested = self.Doc.addObject("App::Part", "NestedPart")
+        child = self.Doc.addObject("App::FeaturePython", "ChildFeature")
+        root.addObject(nested)
+        nested.addObject(child)
+        self.Doc.recompute()
+
+        self.assertEqual(root.getSubObjectList(""), [root])
+        path = f"{nested.Name}.{child.Name}."
+        self.assertEqual(root.getSubObjectList(path), [root, nested, child])
 
     def testSubObject(self):
         obj = self.Doc.addObject("App::Origin", "Origin")

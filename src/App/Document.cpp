@@ -94,6 +94,7 @@
 #include "DocumentWouldBlock.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/DocumentP.h"
+#include "private/LinkSearchReads.h"
 #include "private/RecomputeBacklinkTarget.h"
 #include "private/PropertyLinkSetterScope.h"
 #include "Application.h"
@@ -1120,6 +1121,21 @@ bool Document::collaborationNestedRecomputeCaptureBlocked() const noexcept
 bool Document::collaborationLifecycleMutationBlocked() const noexcept
 {
     return d->collaborationLifecycleMutationBlockDepth.load(std::memory_order_acquire) != 0;
+}
+
+Document::ModelReadScope::ModelReadScope(Document& document, const char* busyMessage)
+    : document(document)
+    , commitLock(document.collaborationCommitMutex(), std::try_to_lock)
+{
+    if (!commitLock.owns_lock()) {
+        throw Base::RuntimeError(busyMessage);
+    }
+    document.beginCollaborationStableReadCapture();
+}
+
+Document::ModelReadScope::~ModelReadScope()
+{
+    document.finishCollaborationStableReadCapture();
 }
 
 void Document::beginCollaborationStableReadCapture()
@@ -2400,7 +2416,37 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // Selection, view-provider teardown, or later deletion observers. Keep
     // ordinary signal delivery unchanged and marshal the entire resilient
     // delivery synchronously before releasing retirement ownership.
-    const auto emitDeletion = [&](auto& signal, auto&&... args) {
+    struct ScopedDeletedName
+    {
+        DocumentObject& object;
+        const std::string* previousName {nullptr};
+        const std::string* previousBacklinkName {nullptr};
+
+        ScopedDeletedName(DocumentObject& obj, const std::string& name)
+            : object(obj)
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            previousName = object.pcNameInDocument;
+            previousBacklinkName = object._recomputeBacklinkTarget->nameInDocument;
+            if (!previousName && !name.empty()) {
+                object.pcNameInDocument = &name;
+                object._recomputeBacklinkTarget->nameInDocument = &name;
+            }
+        }
+
+        ~ScopedDeletedName()
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            object.pcNameInDocument = previousName;
+            object._recomputeBacklinkTarget->nameInDocument = previousBacklinkName;
+        }
+    };
+    const auto emitDeletion = [&](const CollaborationDeferredNotification& notification,
+                                  auto& signal, auto&&... args) {
+        auto& object = *notification.object;
+        // Keep the retired object's name available through the synchronous
+        // signal, including when a receiver runs on the main thread.
+        ScopedDeletedName deletedName(object, notification.text);
         auto deliver = [&] {
             signal.underlying().emit_resilient(
                 [&](std::exception_ptr failure) {
@@ -2414,7 +2460,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
                         reportNotificationFailure("deletion observer", nullptr);
                     }
                 },
-                args...);
+                object, args...);
         };
         if (MainThreadSignalConfig::isMainThread()) {
             deliver();
@@ -2571,40 +2617,15 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
             case CollaborationDeferredNotificationKind::NewObject:
                 signalNewObject(*notification.object);
                 break;
-            case CollaborationDeferredNotificationKind::DeletedObject: {
-                const auto* previousName = notification.object->pcNameInDocument;
-                if (!previousName && !notification.text.empty()) {
-                    notification.object->pcNameInDocument = &notification.text;
-                }
-                try {
-                    emitDeletion(signalDeletedObject, *notification.object);
-                }
-                catch (...) {
-                    notification.object->pcNameInDocument = previousName;
-                    throw;
-                }
-                notification.object->pcNameInDocument = previousName;
+            case CollaborationDeferredNotificationKind::DeletedObject:
+                emitDeletion(notification, signalDeletedObject);
                 break;
-            }
             case CollaborationDeferredNotificationKind::TransactionAppendObject:
                 signalTransactionAppend(*notification.object, notification.transaction);
                 break;
-            case CollaborationDeferredNotificationKind::TransactionRemoveObject: {
-                const auto* previousName = notification.object->pcNameInDocument;
-                if (!previousName && !notification.text.empty()) {
-                    notification.object->pcNameInDocument = &notification.text;
-                }
-                try {
-                    emitDeletion(signalTransactionRemove, *notification.object,
-                                 notification.transaction);
-                }
-                catch (...) {
-                    notification.object->pcNameInDocument = previousName;
-                    throw;
-                }
-                notification.object->pcNameInDocument = previousName;
+            case CollaborationDeferredNotificationKind::TransactionRemoveObject:
+                emitDeletion(notification, signalTransactionRemove, notification.transaction);
                 break;
-            }
             case CollaborationDeferredNotificationKind::ActivatedObject:
                 signalActivatedObject(*notification.object);
                 break;
@@ -7928,10 +7949,83 @@ void Document::getLinksTo(std::set<DocumentObject*>& links,
                           const int maxCount,
                           const std::vector<DocumentObject*>& objs) const
 {
-    std::map<const DocumentObject*, std::vector<DocumentObject*>> linkMap;
+    collectLinksTo(links, obj, options, maxCount, objs.empty() ? d->objectArray : objs, {});
+}
 
-    for (auto o : !objs.empty() ? objs : d->objectArray) {
-        if (o == obj) {
+void Document::LinkSearchReads::capture(
+    const DocumentObject* object, const Internal::RecomputeObjectAttachment& attachment)
+{
+    captured.try_emplace(object, attachment);
+}
+
+bool Document::LinkSearchReads::admit(const DocumentObject* object)
+{
+    if (admitted.contains(object)) {
+        return true;
+    }
+    const auto snapshot = captured.find(object);
+    auto read = snapshot == captured.end()
+        ? Document::readAttachedObject(object)
+        : Document::readAttachedObject(snapshot->second, object);
+    if (!read) {
+        return false;
+    }
+    admitted.emplace(object, std::move(read));
+    return true;
+}
+
+void Document::LinkSearchReads::retainResults(
+    const DocumentObject* queried, const std::set<DocumentObject*>& results)
+{
+    std::erase_if(admitted, [&](const auto& entry) {
+        return entry.first != queried && !results.contains(entry.second->object());
+    });
+}
+
+void Document::visitLinksTo(
+    const DocumentObject* object, int options, int maxCount,
+    const std::function<void(const std::set<DocumentObject*>&)>& visitor) const
+{
+    std::set<DocumentObject*> links;
+    auto& document = *const_cast<Document*>(this);
+    auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(document.collaborationService()).lock());
+    if (!pin) {
+        throw Base::RuntimeError("Link search document is closing");
+    }
+    LinkSearchReads reads;
+    const auto admit = [&](const DocumentObject* candidate) { return reads.admit(candidate); };
+    if (object && !admit(object)) {
+        visitor(links);
+        return;
+    }
+    {
+        ModelReadScope read(document, "Link search document is busy. Retry when its edit finishes.");
+        std::vector<DocumentObject*> candidates;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            candidates.reserve(d->objectArray.size());
+            for (auto* candidate : d->objectArray) {
+                const auto& token = candidate->_recomputeBacklinkTarget;
+                if (!token->attached || token->ownerDocument != this) {
+                    continue;
+                }
+                candidates.push_back(candidate);
+                reads.capture(candidate, {token, token->lifetimeGate, this, token->attachmentId});
+            }
+        }
+        collectLinksTo(links, object, options, maxCount, candidates, admit);
+    }
+    visitor(links);
+}
+
+void Document::collectLinksTo(
+    std::set<DocumentObject*>& links, const DocumentObject* obj, const int options,
+    const int maxCount, const std::vector<DocumentObject*>& candidates,
+    const std::function<bool(const DocumentObject*)>& admit) const
+{
+    std::map<const DocumentObject*, std::vector<DocumentObject*>> linkMap;
+    for (auto o : candidates) {
+        if (o == obj || (admit && !admit(o))) {
             continue;
         }
         auto linked = o;
@@ -7941,10 +8035,11 @@ void Document::getLinksTo(std::set<DocumentObject*>& links,
         else {
             const auto ext = o->getExtensionByType<LinkBaseExtension>(true);
             linked =
-                ext ? ext->getTrueLinkedObject(false, nullptr, 0, true) : o->getLinkedObject(false);
+                ext ? ext->getTrueLinkedObject(false, nullptr, 0, true, admit)
+                    : o->getLinkedObject(false);
         }
 
-        if (linked && linked != o) {
+        if (linked && linked != o && (!admit || admit(linked))) {
             if ((options & GetLinkRecursive) != 0) {
                 linkMap[linked].push_back(o);
             }
@@ -7970,10 +8065,8 @@ void Document::getLinksTo(std::set<DocumentObject*>& links,
     }
 
     std::vector<const DocumentObject*> current(1, obj);
-    for (int depth = 0; !current.empty(); ++depth) {
-        if (GetApplication().checkLinkDepth(depth, MessageOption::Error) == 0) {
-            break;
-        }
+    // Only newly discovered links enter the next pass, even in a cycle.
+    while (!current.empty()) {
         std::vector<const DocumentObject*> next;
         for (const DocumentObject* o : current) {
             auto iter = linkMap.find(o);
@@ -9488,7 +9581,11 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
         d->objectNameManager.addExactName(ObjectName);
         // Cache the pointer to the name string in the Object (for performance of
         // DocumentObject::getNameInDocument()).
-        pcObject->pcNameInDocument = &(d->objectMap.find(ObjectName)->first);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            pcObject->pcNameInDocument = &(d->objectMap.find(ObjectName)->first);
+            pcObject->_recomputeBacklinkTarget->nameInDocument = pcObject->pcNameInDocument;
+        }
         registerLabel(pcObject->Label.getStrValue());
 
         if (pcObject->_Id == 0) {
@@ -9878,7 +9975,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
 
         // In case the object gets deleted the pointer must be nullified
         if (tobedestroyed || creationPending) {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
             pcObject->pcNameInDocument = nullptr;
+            pcObject->_recomputeBacklinkTarget->nameInDocument = nullptr;
         }
 
         if (creationPending && tobedestroyed) {
@@ -9894,7 +9993,11 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
 
         // Erase last to avoid invalidating pcObject->pcNameInDocument
         // when it is still needed in Transaction::addObjectNew
-        d->objectMap.erase(pos);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            pcObject->_recomputeBacklinkTarget->nameInDocument = nullptr;
+            d->objectMap.erase(pos);
+        }
         d->collaborationImportNewObjects.erase(pcObject);
         if (transientObject) {
             static_cast<void>(discardCollaborationTransientObjectNotifications(*pcObject));
@@ -10077,16 +10180,30 @@ std::unique_ptr<Document::XLinkObjectRead> Document::admitXLinkObjectLocked(
 }
 
 std::unique_ptr<Document::XLinkObjectRead>
-Document::readObjectAttachment(const Internal::RecomputeObjectAttachment& attachment,
-                               const DocumentObject* expected)
+Document::readAttachedObject(const DocumentObject* object)
 {
-    auto pin = DocumentCollaborationService::LifecyclePin::acquireForXLink(
-        attachment.lifetimeGate.lock(), std::optional{attachment.ownerDocument});
+    const auto attachment = Internal::recomputeObjectAttachment(object);
+    return attachment ? readAttachedObject(*attachment, object) : nullptr;
+}
+
+std::unique_ptr<Document::XLinkObjectRead>
+Document::readAttachedObject(const Internal::RecomputeObjectAttachment& attachment,
+                             const DocumentObject* expected)
+{
+    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
+        attachment.lifetimeGate.lock());
     auto* document = pin->document();
+    if (!document || document != attachment.ownerDocument) {
+        return {};
+    }
     std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    document->requireReadableXLinkObjectsLocked();
-    auto target = Internal::resolveRecomputeAttachmentLocked(attachment, *document, expected);
-    return target ? document->admitXLinkObjectLocked(pin, std::move(target)) : nullptr;
+    auto target = Internal::lockRecomputeBindingLocked(attachment.target, attachment.incarnation);
+    if (!Internal::isReadableXLinkAttachmentLocked(target.get())
+        || target->ownerDocument != document || (expected && target->object != expected)
+        || document->d->clearingXLinkObjects) {
+        return {};
+    }
+    return std::make_unique<XLinkObjectRead>(*document, std::move(pin), std::move(target));
 }
 
 std::vector<DocumentObject*>
@@ -10477,6 +10594,31 @@ std::vector<DocumentObject*> Document::getRootObjectsIgnoreLinks() const
     }
 
     return ret;
+}
+
+void Document::visitRootObjects(
+    bool ignoreLinks, const std::function<void(const std::vector<DocumentObject*>&)>& visitor) const
+{
+    auto& document = *const_cast<Document*>(this);
+    auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(document.collaborationService()).lock());
+    if (!pin) {
+        throw Base::RuntimeError("Root search document is closing");
+    }
+    std::vector<DocumentObject*> roots;
+    std::vector<std::unique_ptr<XLinkObjectRead>> admitted;
+    {
+        ModelReadScope read(document, "Root search document is busy. Retry when its edit finishes.");
+        const auto candidates = ignoreLinks ? getRootObjectsIgnoreLinks() : getRootObjects();
+        roots.reserve(candidates.size());
+        admitted.reserve(candidates.size());
+        for (auto* object : candidates) {
+            if (auto objectRead = readAttachedObject(object)) {
+                roots.push_back(object);
+                admitted.push_back(std::move(objectRead));
+            }
+        }
+    }
+    visitor(roots);
 }
 
 void DocumentP::findAllPathsAt(const std::vector<Node>& all_nodes,

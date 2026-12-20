@@ -58,6 +58,18 @@ class DocumentExecutionLaneTestAccess
 public:
     using Hook = void (*)();
 
+    static DocumentCommandRecomputeObservation observe(
+        const DocumentExecutionLane& lane, const DocumentRecomputeSnapshot& snapshot)
+    {
+        return lane.makeRecomputeObservation(snapshot);
+    }
+
+    static DocumentRecomputeSnapshot restore(
+        const DocumentExecutionLane& lane, const DocumentCommandRecomputeObservation& observation)
+    {
+        return lane.recomputeSnapshotFromObservation(observation);
+    }
+
     static bool isCollaborationOwnerThread(const Document& document) noexcept
     {
         return document.isCollaborationOwnerThread();
@@ -786,7 +798,11 @@ TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)
         std::this_thread::sleep_for(5ms);
     } while (std::chrono::steady_clock::now() < deadline);
 
-    EXPECT_TRUE(snapshot.terminal());
+    ASSERT_EQ(snapshot.state, App::DocumentCommandState::Completed) << snapshot.diagnostic;
+    ASSERT_TRUE(snapshot.recompute);
+    EXPECT_EQ(snapshot.recompute->state, App::DocumentCommandRecomputeState::Completed);
+    App::RecomputeHandle direct(*doc(), snapshot.recompute->id);
+    EXPECT_EQ(direct.status().state, App::DocumentRecomputeState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)
@@ -1047,6 +1063,41 @@ TEST_F(DocumentExecutionLaneTest, StatusObservationReturnsStableIdentity)
     EXPECT_NE(first.state, App::DocumentCommandState::Failed);
 }
 
+TEST_F(DocumentExecutionLaneTest, PureConversionRecomputeAffinityRoundTrip)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    App::DocumentRecomputeSnapshot input;
+    input.ownerThreadFeatures = 1;
+    input.features.resize(2);
+    input.features[0].featureId = "owner";
+    input.features[0].ownerThreadExecution = true;
+    input.features[1].featureId = "worker";
+    input.features[1].ownerThreadExecution = false;
+    const auto observation = App::Internal::DocumentExecutionLaneTestAccess::observe(*lane, input);
+    EXPECT_EQ(observation.ownerThreadFeatures, 1U);
+    ASSERT_EQ(observation.features.size(), 2U);
+    EXPECT_TRUE(observation.features[0].ownerThreadExecution);
+    EXPECT_FALSE(observation.features[1].ownerThreadExecution);
+    const auto restored = App::Internal::DocumentExecutionLaneTestAccess::restore(*lane, observation);
+    EXPECT_EQ(restored.ownerThreadFeatures, 1U);
+    ASSERT_EQ(restored.features.size(), 2U);
+    EXPECT_TRUE(restored.features[0].ownerThreadExecution);
+    EXPECT_FALSE(restored.features[1].ownerThreadExecution);
+
+    input.ownerThreadFeatures = 0;
+    input.features[0].ownerThreadExecution = false;
+    const auto workerObservation =
+        App::Internal::DocumentExecutionLaneTestAccess::observe(*lane, input);
+    const auto workerRestored =
+        App::Internal::DocumentExecutionLaneTestAccess::restore(*lane, workerObservation);
+    EXPECT_EQ(workerObservation.ownerThreadFeatures, 0U);
+    EXPECT_EQ(workerRestored.ownerThreadFeatures, 0U);
+    ASSERT_EQ(workerRestored.features.size(), 2U);
+    EXPECT_FALSE(workerRestored.features[0].ownerThreadExecution);
+    EXPECT_FALSE(workerRestored.features[1].ownerThreadExecution);
+}
+
 TEST_F(DocumentExecutionLaneTest, CancelRemainsCallableWhileActive)
 {
     _blocking->reset();
@@ -1224,6 +1275,22 @@ TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitRespectsIdsAndDeadlines)
     ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
     EXPECT_FALSE(lane->waitForActiveRecompute(id, std::chrono::steady_clock::now() + 1s));
     EXPECT_TRUE(recompute.wait(0ms).terminal());
+}
+
+TEST_F(DocumentExecutionLaneTest, IdleDispatchWaitsForActiveRecomputeToFinish)
+{
+    auto [command, id] = startBlockedRecompute();
+    auto* lane = doc()->executionLane();
+    auto deferred = lane->postToOwnerWhenIdle([command] { return command.status(); });
+    auto ordinary = lane->postToOwner([command] { return command.status(); });
+
+    ASSERT_EQ(ordinary.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    EXPECT_FALSE(ordinary.get().terminal());
+    EXPECT_EQ(deferred.wait_for(0ms), std::future_status::timeout);
+
+    _blocking->release();
+    ASSERT_EQ(deferred.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    EXPECT_EQ(deferred.get().state, App::DocumentCommandState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, ActiveRecomputeWaitOnOwnerReturnsWithoutBlockingThePump)
@@ -2791,6 +2858,7 @@ TEST_F(DocumentExecutionLaneTest, DrainDispatchQueueSkipsSubsequentTasksAfterRee
     auto task2Future = lanePin->postToOwner([&task2Ran] {
         task2Ran.store(true, std::memory_order_release);
     });
+    auto idleFuture = lanePin->postToOwnerWhenIdle([] {});
 
     {
         std::lock_guard lock(batchGate->mutex);
@@ -2813,6 +2881,9 @@ TEST_F(DocumentExecutionLaneTest, DrainDispatchQueueSkipsSubsequentTasksAfterRee
         << "drainDispatchQueue must not execute subsequent queued tasks after a task "
            "closes the owning document";
     EXPECT_TRUE(task2Dropped);
+    ASSERT_EQ(idleFuture.wait_for(0ms), std::future_status::ready);
+    EXPECT_THROW(idleFuture.get(), std::future_error);
+    EXPECT_THROW(static_cast<void>(lanePin->postToOwnerWhenIdle([] {})), App::DocumentWouldBlock);
     EXPECT_EQ(App::GetApplication().getDocument(closeDocName.c_str()), nullptr);
 }
 

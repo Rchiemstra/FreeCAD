@@ -24,6 +24,8 @@ struct RecoverySnapshotSaveOptions;
 namespace Gui
 {
 
+class Document;
+
 /** Tracks the one in-flight undo/redo command observed by passive completion. */
 struct GuiExport UndoRedoCompletionAnchor
 {
@@ -127,6 +129,26 @@ GuiExport bool scheduleRecoverySnapshotWrite(
     const App::RecoverySnapshotSaveOptions& options,
     std::function<void(bool written, std::exception_ptr failure)> onFinished);
 
+/** Continuation decision for one observed Save command state. */
+enum class SaveCommandCompletionAction
+{
+    Wait,
+    Failed,
+    Completed
+};
+
+/** Nonterminal observations, including a watchdog Stalled observation, keep waiting. */
+[[nodiscard]] inline SaveCommandCompletionAction saveCommandCompletionAction(
+    const App::DocumentCommandSnapshot& snapshot) noexcept
+{
+    if (!snapshot.terminal()) {
+        return SaveCommandCompletionAction::Wait;
+    }
+    return snapshot.state == App::DocumentCommandState::Completed
+        ? SaveCommandCompletionAction::Completed
+        : SaveCommandCompletionAction::Failed;
+}
+
 /** Poll Save command status without waiting; update GUI modified state on terminal. */
 GuiExport void scheduleSaveCommandCompletion(
     const char* appDocumentName,
@@ -144,6 +166,13 @@ GuiExport void reportDocumentSaveDeferred(App::Document& document);
 
 /** Report that save was admitted and is executing on the document lane. */
 GuiExport void reportDocumentSaveAdmitted(App::Document& document);
+
+/**
+ * Ask whether to skip a document whose execution lane is stalled. A yes answer
+ * marks the document skip-save-on-close, clears any pending lane close, and
+ * returns true.
+ */
+GuiExport bool offerSkipStalledDocument(Gui::Document& guiDocument);
 
 /** Admit document close on the GUI thread without blocking on the lane. */
 GuiExport bool submitDocumentClose(App::Document& document, bool allowApplicationClose = true);
