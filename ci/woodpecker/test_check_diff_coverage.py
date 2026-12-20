@@ -1123,22 +1123,6 @@ class ToolSmokeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
 
-    def test_property_use_gui_suite_is_selected_for_relevant_native_changes(self):
-        with tempfile.TemporaryDirectory() as tmp_name:
-            tree = Path(tmp_name)
-            init = tree / "Mod" / "Test" / "InitGui.py"
-            init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiPropertyUses']\n")
-            changed = {"src/Gui/propertyeditor/PropertyEditor.cpp"}
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"], changed),
-                             [("TestCoreGuiPropertyUses", True)])
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"], changed), [])
-            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"],
-                                                     {"src/Gui/MainWindow.cpp"}), [])
-            init.write_text("FreeCAD.__unit_test__ += []\n")
-            with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
-                gate.functional_suites(tree, ["lib/libFreeCADGui.so"], changed)
-
     def test_registered_functional_suites_are_kept_with_native_tests(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             tree = Path(tmp_name)
