@@ -3066,13 +3066,17 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
         throw Base::UnknownProgramOption(str.str());
     }
 
-    if (vm.contains("help")) {
+    auto printHelp = [&exe, &visible]() {
         std::stringstream str;
         str << exe << '\n' << '\n';
         str << "For a detailed description see https://www.freecad.org/wiki/Start_up_and_Configuration" << '\n'<<'\n';
         str << "Usage: " << exe << " [options] File1 File2 ..." << '\n' << '\n';
         str << visible << '\n';
         throw Base::ProgramInformation(str.str());
+    };
+
+    if (vm.contains("help")) {
+        printHelp();
     }
 
     if (vm.contains("response-file")) {
@@ -3097,6 +3101,9 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
         // Parse the file and store the options
         store( boost::program_options::command_line_parser(args2).
                options(cmdline_options).positional(p).extra_parser(Util::customSyntax).run(), vm);
+        if (vm.contains("help")) {
+            printHelp();
+        }
     }
 }
 
