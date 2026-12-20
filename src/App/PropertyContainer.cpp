@@ -201,8 +201,8 @@ void PropertyContainer::setPropertyStatus(unsigned char bit, bool value)
 
     Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
     Document* const document = documentFromPropertyContainer(this);
+    CollaborationPropertyMutationScope mutationScope(document);
     if (document) {
-        enforceAtomicPresentationMutationTarget(document);
         for (const auto& change : changes) {
             Internal::CollaborationStructuralMutationRecorder::
                 ensurePropertyStatusMutationAllowed(
