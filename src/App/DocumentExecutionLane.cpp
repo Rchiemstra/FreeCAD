@@ -1645,6 +1645,9 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         _recomputeFinished.notify_all();
         _workAvailable.notify_all();
     }
+    if (const auto hook = _terminalSnapshotVisibleTestHook.load(std::memory_order_acquire)) {
+        hook();
+    }
 }
 
 void DocumentExecutionLane::publishActiveSnapshotLocked(

@@ -672,6 +672,7 @@ private:
     inline static std::atomic<PumpTestHook> _pumpSnapshotCaptureTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _prePublishActiveSnapshotTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _preCancelSnapshotMutationTestHook {nullptr};
+    inline static std::atomic<PumpTestHook> _terminalSnapshotVisibleTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _beforeApplicationCloseWakeTestHook {nullptr};
 };
 
