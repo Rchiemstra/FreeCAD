@@ -5,6 +5,7 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
+#include <App/DocumentObjectGroup.h>
 #include <App/Part.h>
 #include <Base/Interpreter.h>
 #include <Mod/Part/App/PartFeature.h>
@@ -22,6 +23,9 @@
 #include <QThread>
 
 #include <chrono>
+#include <future>
+#include <mutex>
+#include <thread>
 
 namespace {
 
@@ -131,12 +135,16 @@ TEST_F(GeometryCompletion, PublishesBeforeProducerReturns)
 TEST_F(GeometryCompletion, MeasuresReferencesInsideAndOutsidePart)
 {
     auto* part = doc->addObject<App::Part>("Part");
+    auto* group = doc->addObject<App::DocumentObjectGroup>("Group");
     auto* grouped = doc->addObject<Part::Feature>("GroupedEdge");
+    auto* plainGrouped = doc->addObject<Part::Feature>("PlainGroupedEdge");
     auto* standalone = doc->addObject<Part::Feature>("StandaloneEdge");
     auto* dimension = doc->addObject<TechDraw::DrawViewDimension>("Dimension");
     grouped->Shape.setValue(BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(12, 0, 0)).Edge());
+    plainGrouped->Shape.setValue(BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(10, 0, 0)).Edge());
     standalone->Shape.setValue(BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(8, 0, 0)).Edge());
     ASSERT_FALSE(part->addObject(grouped).empty());
+    ASSERT_FALSE(group->addObject(plainGrouped).empty());
     dimension->Type.setValue("Distance");
 
     dimension->setReferences3d({{grouped, "Edge1"}});
@@ -144,6 +152,22 @@ TEST_F(GeometryCompletion, MeasuresReferencesInsideAndOutsidePart)
     ASSERT_EQ(groupedReferences.size(), 1U);
     EXPECT_EQ(groupedReferences.front().getObject(), grouped);
     EXPECT_DOUBLE_EQ(dimension->getTrueDimValue(), 12.0);
+
+    dimension->setReferences3d({{plainGrouped, "Edge1"}});
+    EXPECT_DOUBLE_EQ(dimension->getTrueDimValue(), 10.0);
+
+    std::promise<void> locked;
+    std::promise<void> release;
+    auto releaseFuture = release.get_future();
+    std::thread foreignEdit([&] {
+        const auto hold = App::DocumentObject::readAttachedObject(plainGrouped);
+        locked.set_value();
+        releaseFuture.wait();
+    });
+    locked.get_future().wait();
+    EXPECT_THROW(dimension->setAll3DMeasurement(), Base::RuntimeError);
+    release.set_value();
+    foreignEdit.join();
 
     dimension->setReferences3d({{standalone, "Edge1"}});
     auto standaloneReferences = dimension->getReferences3d();

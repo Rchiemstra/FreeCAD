@@ -1874,20 +1874,23 @@ void TreeWidget::selectAllLinks(App::DocumentObject* obj)
         _updateStatus(false);
     }
 
-    App::GetApplication().visitLinksTo(obj, App::GetLinkRecursive, 0, [&](const auto& links) {
-        for (auto* link : links) {
-            auto vp = freecad_cast<ViewProviderDocumentObject*>(
-                Application::Instance->getViewProvider(link)
-            );
-            if (!vp) {
-                TREE_ERR("invalid view provider of the linked object");
-                continue;
-            }
-            for (auto& v : DocumentMap) {
-                v.second->selectAllInstances(*vp);
-            }
+    auto admittedLinks = App::GetApplication().readLinksTo(obj, App::GetLinkRecursive);
+    for (auto link : admittedLinks.links) {
+        if (!link || !link->isAttachedToDocument()) {
+            TREE_ERR("invalid linked object");
+            continue;
         }
-    });
+        auto vp = freecad_cast<ViewProviderDocumentObject*>(
+            Application::Instance->getViewProvider(link)
+        );
+        if (!vp) {
+            TREE_ERR("invalid view provider of the linked object");
+            continue;
+        }
+        for (auto& v : DocumentMap) {
+            v.second->selectAllInstances(*vp);
+        }
+    }
 }
 
 void TreeWidget::onSearchObjects()
@@ -5280,31 +5283,31 @@ void TreeWidget::updateChildren(
         // When a property is marked as output, it will not touch its object,
         // and thus, its property change will not be propagated through
         // recomputation. So we have to manually check for each links here.
-        App::GetApplication().visitLinksTo(obj, App::GetLinkRecursive, 0, [&](const auto& links) {
-            for (auto* link : links) {
-                if (ChangedObjects.contains(link)) {
-                    continue;
-                }
-                DocumentObjectDataPtr found;
-                auto it = ObjectTable.find(link);
-                if (it == ObjectTable.end()) {
-                    continue;
-                }
-                for (auto data : it->second) {
-                    if (!found) {
-                        found = data;
-                        if (!found->updateChildren(false)) {
-                            break;
-                        }
+        auto admittedLinks = App::GetApplication().readLinksTo(obj, App::GetLinkRecursive);
+        for (auto link : admittedLinks.links) {
+            if (ChangedObjects.contains(link)) {
+                continue;
+            }
+            std::vector<App::DocumentObject*> linkedChildren;
+            DocumentObjectDataPtr found;
+            auto it = ObjectTable.find(link);
+            if (it == ObjectTable.end()) {
+                continue;
+            }
+            for (auto data : it->second) {
+                if (!found) {
+                    found = data;
+                    if (!found->updateChildren(false)) {
+                        break;
                     }
-                    data->updateChildren(found);
-                    DocumentItem* docItem = data->docItem;
-                    for (auto item : data->items) {
-                        docItem->populateItem(item, true);
-                    }
+                }
+                data->updateChildren(found);
+                DocumentItem* docItem = data->docItem;
+                for (auto item : data->items) {
+                    docItem->populateItem(item, true);
                 }
             }
-        });
+        }
     }
 
     if (childrenChanged) {

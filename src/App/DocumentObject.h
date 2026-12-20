@@ -1030,6 +1030,42 @@ public:
     [[nodiscard]] static std::shared_ptr<DocumentObject> retainAttachedObject(
         const DocumentObject* object);
 
+    struct AppExport AttachedObjectRead
+    {
+        const DocumentObject* object {nullptr};
+        std::shared_ptr<const void> admission;
+
+        explicit operator bool() const noexcept
+        {
+            return object != nullptr;
+        }
+    };
+
+    struct AppExport AdmittedParents
+    {
+        const DocumentObject* root {nullptr};
+        ParentPaths paths;
+        std::shared_ptr<const void> admission;
+
+        explicit operator bool() const noexcept
+        {
+            return root != nullptr;
+        }
+    };
+
+    /** Admit an attached object and its document model until the guard is destroyed. */
+    [[nodiscard]] static AttachedObjectRead readAttachedObject(const DocumentObject* object);
+
+    /** Admit the attached root and returned parents until the guard is destroyed. */
+    [[nodiscard]] static AdmittedParents readAttachedParents(
+        const DocumentObject* object, int depth = 0);
+
+    /** Return parents with this object and returned parents admitted until destroyed. */
+    [[nodiscard]] AdmittedParents readParents(int depth = 0) const;
+
+    /** Return the first group parent admitted until destroyed. */
+    [[nodiscard]] AttachedObjectRead readFirstParent() const;
+
     /** Read an attached object while its attachment and model are admitted.
      * An unavailable object is skipped. Copy values needed after the callback.
      */
@@ -1062,9 +1098,6 @@ public:
      * parent exists.
      */
      App::DocumentObject* getFirstParent() const;
-
-    /** Return a new Python reference to the first group parent. Requires the GIL. */
-    [[nodiscard]] PyObject* getFirstParentPyObject() const;
 
     /** Copy the internal name of the first parent group. Unnamed groups yield no name. */
     std::optional<std::string> getFirstParentName() const;
@@ -1182,7 +1215,6 @@ public:
     friend class Application;
     friend class Document;
     friend class PropertyXLink;
-    friend class ExtensionContainer;
     friend class DocumentObjectPy;
     void visitInList(bool recursive, const std::function<void(DocumentObject&)>& visitor) const;
     friend class Transaction;

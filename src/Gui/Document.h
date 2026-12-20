@@ -192,8 +192,16 @@ public:
     {
         None,
         Document,
-        Application
+        Application,
+        AllDocuments
     };
+
+    /** Which close intent a Close All pass records for an accepted lane Save. */
+    [[nodiscard]] static constexpr PendingLaneCloseKind closeAllPendingLaneCloseKind(
+        bool closeDocuments) noexcept
+    {
+        return closeDocuments ? PendingLaneCloseKind::AllDocuments : PendingLaneCloseKind::Application;
+    }
 
     unsigned int getMemSize() const override;
     /// Save the document
@@ -461,6 +469,7 @@ public:
 
     /** Mark this document to close after the in-flight lane Save completes. */
     void setPendingLaneCloseAfterSave(PendingLaneCloseKind kind) noexcept;
+    void cancelPendingLaneClose(PendingLaneCloseKind kind) noexcept;
     /** Return true if a close is waiting on an in-flight lane Save. */
     bool isPendingLaneClose() const noexcept;
     /** Return and clear the pending close. None if nothing was pending. */

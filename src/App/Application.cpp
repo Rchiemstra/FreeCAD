@@ -1860,24 +1860,21 @@ int Application::checkLinkDepth(int depth, MessageOption option)
 std::set<DocumentObject*> Application::getLinksTo(
     const DocumentObject* object, int options, int maxCount) const
 {
-    std::set<DocumentObject*> links;
-    visitLinksTo(object, options, maxCount, [&](const auto& result) { links = result; });
-    return links;
+    return readLinksTo(object, options, maxCount).links;
 }
 
-void Application::visitLinksTo(
-    const DocumentObject* object, int options, int maxCount,
-    const std::function<void(const std::set<DocumentObject*>&)>& visitor) const
+Application::AdmittedLinks Application::readLinksTo(
+    const DocumentObject* object, int options, int maxCount) const
 {
-    std::set<DocumentObject*> links;
-    Document::LinkSearchReads reads;
-    const auto admit = [&](const DocumentObject* candidate) { return reads.admit(candidate); };
+    AdmittedLinks result;
+    auto& links = result.links;
+    auto reads = std::make_shared<Document::LinkSearchReads>();
+    const auto admit = [&](const DocumentObject* candidate) { return reads->admit(candidate); };
 
     std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>> documents;
     if (object) {
         if (!admit(object)) {
-            visitor(links);
-            return;
+            return result;
         }
         std::set<const Document*> seen;
         std::lock_guard lock(Internal::recomputeBacklinkMutex());
@@ -1916,8 +1913,8 @@ void Application::visitLinksTo(
                     continue;
                 }
                 ordered.emplace_back(token->attachmentId, token->object);
-                reads.capture(token->object,
-                              {token, token->lifetimeGate, document, token->attachmentId});
+                reads->capture(token->object,
+                               {token, token->lifetimeGate, document, token->attachmentId});
             }
         }
         // Attachment IDs are assigned in the order objects enter the document.
@@ -1934,8 +1931,17 @@ void Application::visitLinksTo(
     }
     // Search candidates outside the result do not need to be held through
     // callbacks that may run GUI or Python observers.
-    reads.retainResults(object, links);
-    visitor(links);
+    reads->retainResults(object, links);
+    result.admission = std::move(reads);
+    return result;
+}
+
+void Application::visitLinksTo(
+    const DocumentObject* object, int options, int maxCount,
+    const std::function<void(const std::set<DocumentObject*>&)>& visitor) const
+{
+    auto result = readLinksTo(object, options, maxCount);
+    visitor(result.links);
 }
 
 bool Application::hasLinksTo(const DocumentObject *obj) const {
@@ -3583,7 +3589,13 @@ void Application::initApplication()
     Base::Console().log("Run App init script\n");
     try {
         Base::Interpreter().runString(Base::ScriptFactory().ProduceScript("CMakeVariables"));
-        Base::Interpreter().runString(Base::ScriptFactory().ProduceScript("FreeCADInit"));
+        // Keep a stable source filename for the embedded Python bootstrap.
+        Base::Interpreter().runStringWithKey(
+            "exec(compile(embedded_source, 'src/App/FreeCADInit.py', 'exec'), globals())\n"
+            "embedded_source = ''\n",
+            "embedded_source",
+            Base::ScriptFactory().ProduceScript("FreeCADInit")
+        );
     }
     catch (const Base::Exception& e) {
         e.reportException();

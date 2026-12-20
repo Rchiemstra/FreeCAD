@@ -5047,6 +5047,13 @@ void Document::setPendingLaneCloseAfterSave(const PendingLaneCloseKind kind) noe
     d->_pendingLaneClose = kind;
 }
 
+void Document::cancelPendingLaneClose(const PendingLaneCloseKind kind) noexcept
+{
+    if (d->_pendingLaneClose == kind) {
+        d->_pendingLaneClose = PendingLaneCloseKind::None;
+    }
+}
+
 bool Document::isPendingLaneClose() const noexcept
 {
     return d->_pendingLaneClose != PendingLaneCloseKind::None;

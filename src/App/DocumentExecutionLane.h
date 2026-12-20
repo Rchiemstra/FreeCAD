@@ -221,15 +221,7 @@ public:
     [[nodiscard]] auto postToOwnerWhenIdle(Fn&& fn) -> std::future<std::invoke_result_t<Fn>>
     {
         auto [future, task] = makeDispatchTask(std::forward<Fn>(fn));
-        {
-            std::lock_guard lock(_mutex);
-            if (ownerDispatchRejectedLocked()) {
-                throw DocumentWouldBlock(
-                    "document execution lane is closing or shutting down");
-            }
-            _idleDispatchQueue.push_back(std::move(task));
-            _workAvailable.notify_one();
-        }
+        enqueueIdleDispatch(std::move(task));
         return std::move(future);
     }
 
@@ -622,6 +614,7 @@ private:
     void startOwnerThread();
 
     void threadMain();
+    void enqueueIdleDispatch(std::function<void(const std::function<void()>&)> task);
     /** True when a non-owner close would destroy the document under a running dispatch. */
     [[nodiscard]] bool unpinnedOwnerDispatchBlocksForeignClose() const noexcept;
     void drainDispatchQueue(bool allowIdleWork = false);

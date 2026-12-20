@@ -675,6 +675,31 @@ protected:
     App::FeatureTest* _ownerC {nullptr};
 };
 
+TEST_F(PropertyLinksReferenceRegistryTest, IsSameComparesDistinctLinks)
+{
+    auto& first = _ownerA->Link;
+    auto& second = _ownerB->Link;
+    first.setValue(_group);
+    second.setValue(_group);
+
+    EXPECT_TRUE(first.isSame(first));
+    EXPECT_TRUE(first.isSame(second));
+    EXPECT_TRUE(second.isSame(first));
+
+    second.setValue(_child);
+    EXPECT_FALSE(first.isSame(second));
+
+    second.setValue(_group);
+    second.setScope(App::LinkScope::Global);
+    EXPECT_FALSE(first.isSame(second));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, IsSameRejectsNonLinkProperty)
+{
+    _ownerA->Link.setValue(_group);
+    EXPECT_FALSE(_ownerA->Link.isSame(_ownerA->Integer));
+}
+
 TEST_F(PropertyLinksReferenceRegistryTest, ValidatesAttachmentMetadata)
 {
     using App::Internal::RecomputeBacklinkTarget;

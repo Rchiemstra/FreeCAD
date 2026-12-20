@@ -390,7 +390,11 @@ void EditDatumDialog::formEditorOpened(bool state)
 
 // This function checks an object's visible flag recursively in a Gui::Document
 // assuming that lastParent (if provided) is visible
-bool isVisibleUpTo(App::DocumentObject* obj, Gui::Document* doc, App::DocumentObject* lastParent)
+bool isVisibleUpTo(
+    const App::DocumentObject* obj,
+    Gui::Document* doc,
+    const App::DocumentObject* lastParent
+)
 {
     if (!obj) {
         return true;
