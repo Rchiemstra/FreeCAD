@@ -46,6 +46,7 @@ add_executable(Gui_tests_run
         DocumentExecutionWaitTestHelpers.cpp
         DeferredDocumentObserverDelivery.cpp
         ApplicationExecLoopGil.cpp
+        GuiApplicationLines.cpp
         GuiPythonGate.cpp
         DocumentObserverPython.cpp
         UpdateGuiThread.cpp
