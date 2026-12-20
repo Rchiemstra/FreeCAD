@@ -237,7 +237,7 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         DocumentWouldBlock::throwIfGuiThread("RecomputeHandle::wait()", "RecomputeHandle::poll()");
     }
 
-    const auto waitOnOwner = [&]() -> DocumentRecomputeSnapshot {
+    const auto waitStepOnOwner = [&]() -> DocumentRecomputeSnapshot {
         // Register executing-thread admission on the lane owner thread so
         // synchronous callbacks during poll/finalization (e.g. headless
         // signalRecomputed -> closeDocument) are refused instead of deadlocking
@@ -247,40 +247,48 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         if (!pinnedOwner) {
             return closedDocumentSnapshot();
         }
-        while (true) {
-            // Pump coordinator work on the owner thread only inside wait().
-            static_cast<void>(pinnedOwner->recomputeCoordinator().poll(_id));
-            auto coordinatorSnapshot = pinnedOwner->recomputeCoordinator().status(_id);
-            if (!coordinatorSnapshot) {
-                return closedDocumentSnapshot();
-            }
-            finalizeIfTerminal(*pinnedOwner, *coordinatorSnapshot);
-            const auto snapshot = status();
-            if (snapshot.terminal() || std::chrono::steady_clock::now() >= deadline) {
-                return snapshot;
-            }
-            if (QCoreApplication::instance()) {
-                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 5);
-            }
-            std::this_thread::sleep_for(2ms);
-        }
-    };
-    if (lane && !owner->isCollaborationOwnerThread()) {
-        try {
-            return lane->dispatchToOwner(waitOnOwner, true, true);
-        }
-        catch (const std::future_error&) {
+        // Pump one coordinator round on the owner thread only inside wait().
+        static_cast<void>(pinnedOwner->recomputeCoordinator().poll(_id));
+        auto coordinatorSnapshot = pinnedOwner->recomputeCoordinator().status(_id);
+        if (!coordinatorSnapshot) {
             return closedDocumentSnapshot();
         }
-        catch (const DocumentWouldBlock&) {
-            if (lane->isClosingOrShuttingDown()
-                || !DocumentCollaborationService::LifecyclePin(_lifetimeGate)) {
+        finalizeIfTerminal(*pinnedOwner, *coordinatorSnapshot);
+        const auto snapshot = status();
+        if (snapshot.terminal() || std::chrono::steady_clock::now() >= deadline) {
+            return snapshot;
+        }
+        if (QCoreApplication::instance()) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 5);
+        }
+        std::this_thread::sleep_for(2ms);
+        return snapshot;
+    };
+    const bool dispatchViaLane = lane && !owner->isCollaborationOwnerThread();
+    while (true) {
+        DocumentRecomputeSnapshot snapshot;
+        if (dispatchViaLane) {
+            try {
+                snapshot = lane->dispatchToOwner(waitStepOnOwner, true, true);
+            }
+            catch (const std::future_error&) {
                 return closedDocumentSnapshot();
             }
-            throw;
+            catch (const DocumentWouldBlock&) {
+                if (lane->isClosingOrShuttingDown()
+                    || !DocumentCollaborationService::LifecyclePin(_lifetimeGate)) {
+                    return closedDocumentSnapshot();
+                }
+                throw;
+            }
+        }
+        else {
+            snapshot = waitStepOnOwner();
+        }
+        if (snapshot.terminal() || std::chrono::steady_clock::now() >= deadline) {
+            return snapshot;
         }
     }
-    return waitOnOwner();
 }
 
 }  // namespace App
