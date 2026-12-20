@@ -20,6 +20,8 @@
 #include <sstream>
 #include <algorithm>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -31,6 +33,7 @@
 #include <App/Part.h>
 #include <App/PropertyLinks.h>
 #include <App/Range.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Writer.h>
 #include <Base/Interpreter.h>
 #include <Base/Placement.h>
@@ -48,6 +51,40 @@
 
 namespace
 {
+
+class LinkWithObservedSelection final : public App::Link
+{
+public:
+    App::DocumentObject* getLinkedObject(bool recurse = true,
+                                        Base::Matrix4D* mat = nullptr,
+                                        bool transform = false,
+                                        int depth = 0) const override
+    {
+        if (observe && !rootAdmitted.has_value()) {
+            rootAdmitted = hasReadAdmission(root);
+            selectedAdmitted = hasReadAdmission(selected);
+        }
+        return App::Link::getLinkedObject(recurse, mat, transform, depth);
+    }
+
+    const App::DocumentObject* root = nullptr;
+    const App::DocumentObject* selected = nullptr;
+    bool observe = false;
+    mutable std::optional<bool> rootAdmitted;
+    mutable std::optional<bool> selectedAdmitted;
+
+private:
+    static bool hasReadAdmission(const App::DocumentObject* object)
+    {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!attachment) {
+            return false;
+        }
+        std::lock_guard lock(App::Internal::recomputeBacklinkMutex());
+        const auto token = attachment->target.lock();
+        return token && token->xlinkReaders != 0;
+    }
+};
 
 Assembly::InterferenceLeaf makeLeaf(
     const char* path,
@@ -1239,19 +1276,34 @@ TEST_F(InterferenceScanTest, selectedPairResolvesForeignSourceAndLocalComponent)
     ASSERT_TRUE(_doc->save());
     ASSERT_TRUE(external.doc()->save());
 
-    auto* instance = _doc->addObject<App::Link>("ForeignInstance");
-    ASSERT_NE(instance, nullptr);
+    auto ownedInstance = std::make_unique<LinkWithObservedSelection>();
+    auto* instance = ownedInstance.get();
+    ASSERT_TRUE(_doc->addObject(instance, "ForeignInstance"));
+    ownedInstance.release();
     instance->setLink(-1, source);
     _assembly->addObject(instance);
     _assembly->addObject(local);
     _doc->recompute();
 
+    instance->root = _assembly;
+    instance->selected = source;
+    instance->observe = true;
     InterferenceComponentOccurrence occurrence;
-    ASSERT_TRUE(resolveInterferenceComponentOccurrence(_assembly, source, "Face1", occurrence));
+    const bool resolved = resolveInterferenceComponentOccurrence(_assembly, source, "Face1", occurrence);
+    instance->observe = false;
+    ASSERT_TRUE(resolved);
+    EXPECT_EQ(instance->rootAdmitted, true);
+    EXPECT_EQ(instance->selectedAdmitted, true);
     EXPECT_EQ(occurrence.component, instance);
     EXPECT_EQ(occurrence.occurrencePrefix, "ForeignInstance.");
 
+    instance->rootAdmitted.reset();
+    instance->selectedAdmitted.reset();
+    instance->observe = true;
     const auto scope = resolveInterferenceSelectionScope(_assembly, {{source, "Face1"}, {local, "Face2"}});
+    instance->observe = false;
+    EXPECT_EQ(instance->rootAdmitted, true);
+    EXPECT_EQ(instance->selectedAdmitted, true);
     ASSERT_EQ(scope.mode, InterferenceScanScopeMode::SelectedPair);
     EXPECT_EQ(scope.subelementHandleCount, 2);
     EXPECT_EQ(scope.first.occurrencePrefix, "ForeignInstance.");

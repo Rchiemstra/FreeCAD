@@ -2198,34 +2198,27 @@ InterferenceHostSelection selectInterferenceHost(
             ? editModeAssemblyOrNull->getDocument() : nullptr;
         InterferenceHostSelection selected;
         int bestDepth = -1;
-        // Keep both parent results admitted throughout root ranking and pair resolution.
-        App::DocumentObject::visitAttachedParents(
-            first,
-            0,
-            [&](const App::DocumentObject&, const App::DocumentObject::ParentPaths& parentsA) {
-                App::DocumentObject::visitAttachedParents(
-                    second,
-                    0,
-                    [&](const App::DocumentObject&, const App::DocumentObject::ParentPaths& parentsB) {
-                        const auto rootsA = interferenceRootCandidates(first, parentsA);
-                        const auto rootsB = interferenceRootCandidates(second, parentsB);
-                        for (auto* root : rootsA) {
-                            if ((editDocument && root->getDocument() != editDocument)
-                                || std::find(rootsB.begin(), rootsB.end(), root) == rootsB.end()) {
-                                continue;
-                            }
-                            auto scope = resolveInterferenceSelectionScope(root, handles);
-                            if (scope.mode != InterferenceScanScopeMode::SelectedPair) {
-                                continue;
-                            }
-                            const int depth = static_cast<int>(root->getParents().size());
-                            if (depth > bestDepth) {
-                                bestDepth = depth;
-                                selected = {root, std::move(scope)};
-                            }
-                        }
-                    });
-            });
+        const auto parentsA = first->readParents();
+        const auto parentsB = second->readParents();
+        if (parentsA && parentsB) {
+            const auto rootsA = interferenceRootCandidates(first, parentsA.paths);
+            const auto rootsB = interferenceRootCandidates(second, parentsB.paths);
+            for (auto* root : rootsA) {
+                if ((editDocument && root->getDocument() != editDocument)
+                    || std::find(rootsB.begin(), rootsB.end(), root) == rootsB.end()) {
+                    continue;
+                }
+                auto scope = resolveInterferenceSelectionScope(root, handles);
+                if (scope.mode != InterferenceScanScopeMode::SelectedPair) {
+                    continue;
+                }
+                const int depth = static_cast<int>(root->getParents().size());
+                if (depth > bestDepth) {
+                    bestDepth = depth;
+                    selected = {root, std::move(scope)};
+                }
+            }
+        }
         if (selected.host) {
             return selected;
         }
