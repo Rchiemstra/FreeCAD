@@ -21,6 +21,8 @@
 namespace
 {
 
+using App::TranslationQtBridgeDetail::queueOnObject;
+
 struct InstalledTranslator
 {
     std::unique_ptr<QTranslator> translator;
@@ -77,21 +79,7 @@ public:
         // Never use Qt::BlockingQueuedConnection: a document-owner caller would
         // stall while the GUI thread is waiting on the lane. Queue + future keeps
         // the wait on the caller without a blocking queued cross-thread invoke.
-        auto promise = std::make_shared<std::promise<bool>>();
-        auto future = promise->get_future();
-        QMetaObject::invokeMethod(
-            app,
-            [promise, file]() {
-                try {
-                    promise->set_value(installTranslatorImpl(file));
-                }
-                catch (...) {
-                    promise->set_exception(std::current_exception());
-                }
-            },
-            Qt::QueuedConnection
-        );
-        return future.get();
+        return queueOnObject(app, [file] { return installTranslatorImpl(file); }).get();
     }
 
     bool removeTranslators(const std::vector<std::string>& filenames) const override
@@ -108,21 +96,7 @@ public:
                 /*blocking=*/true);
             return removed;
         }
-        auto promise = std::make_shared<std::promise<bool>>();
-        auto future = promise->get_future();
-        QMetaObject::invokeMethod(
-            app,
-            [promise, filenames]() {
-                try {
-                    promise->set_value(removeTranslatorsImpl(filenames));
-                }
-                catch (...) {
-                    promise->set_exception(std::current_exception());
-                }
-            },
-            Qt::QueuedConnection
-        );
-        return future.get();
+        return queueOnObject(app, [filenames] { return removeTranslatorsImpl(filenames); }).get();
     }
 };
 
@@ -177,6 +151,30 @@ bool removeTranslatorsImpl(const std::vector<std::string>& filenames)
 }
 
 }  // namespace
+
+namespace App::TranslationQtBridgeDetail
+{
+
+std::future<bool> queueOnObject(QObject* receiver, std::function<bool()> operation)
+{
+    auto promise = std::make_shared<std::promise<bool>>();
+    auto future = promise->get_future();
+    QMetaObject::invokeMethod(
+        receiver,
+        [promise = std::move(promise), operation = std::move(operation)]() mutable {
+            try {
+                promise->set_value(operation());
+            }
+            catch (...) {
+                promise->set_exception(std::current_exception());
+            }
+        },
+        Qt::QueuedConnection
+    );
+    return future;
+}
+
+}  // namespace App::TranslationQtBridgeDetail
 
 namespace App
 {
