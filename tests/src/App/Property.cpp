@@ -27,6 +27,10 @@
 
 #include <FCConfig.h>
 
+#include <algorithm>
+
+#include <Base/Base64.h>
+#include <Base/Console.h>
 #include <Base/Writer.h>
 #include <Base/Reader.h>
 #include <Base/Interpreter.h>
@@ -35,6 +39,7 @@
 #include <App/Document.h>
 #include <App/Expression.h>
 #include <App/ObjectIdentifier.h>
+#include <App/PropertyContainer.h>
 #include <App/PropertyLinks.h>
 #include <App/PropertyPythonObject.h>
 #include <App/PropertyStandard.h>
@@ -463,6 +468,197 @@ TEST(PropertyPythonObject, RestoreUnencodedKeepsOnlyNewlineEscapes)
     PyObject* answer = PyDict_GetItemString(value.ptr(), "answer");
     ASSERT_NE(answer, nullptr);
     EXPECT_EQ(PyLong_AsLong(answer), 42);
+}
+
+TEST(PropertyPythonObject, RestoreFailurePreservesSavedProxyState)
+{
+    tests::initApplication();
+    XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
+    Base::PyGILStateLocker lock;
+
+    struct WarningLog final: Base::ILogger
+    {
+        std::vector<std::string> warnings;
+        void sendLog(
+            const std::string&,
+            const std::string& message,
+            Base::LogStyle level,
+            Base::IntendedRecipient,
+            Base::ContentType
+        ) override
+        {
+            if (level == Base::LogStyle::Warning) {
+                warnings.push_back(message);
+            }
+        }
+        const char* name() override
+        {
+            return "Issue986WarningLog";
+        }
+    } warnings;
+    Base::Console().attachObserver(&warnings);
+    struct Detach
+    {
+        Base::ILogger& logger;
+        ~Detach()
+        {
+            Base::Console().detachObserver(&logger);
+        }
+    } detach {warnings};
+
+    auto restore = [](App::PropertyPythonObject& property, const std::string& xml) {
+        std::stringstream data;
+        data << "<Property>" << xml << "</Property>";
+        Base::XMLReader reader("Document.xml", data);
+        property.Restore(reader);
+    };
+    auto save = [](const App::PropertyPythonObject& property) {
+        Base::StringWriter writer;
+        property.Save(writer);
+        return writer.getString();
+    };
+    auto encode = [](const std::string& value) {
+        return Base::base64_encode(
+            reinterpret_cast<const unsigned char*>(value.data()),
+            value.size()
+        );
+    };
+
+    const std::string missingModule = "_freecad_test_issue986_missing_addon";
+    const std::string state = R"({"kind": "demo"})";
+    const std::string original = "<Python value=\"" + encode(state)
+        + "\" encoded=\"yes\" module=\"" + missingModule + "\" class=\"Demo\"/>";
+    const std::string nullValue = "<Python value=\"bnVsbA==\" encoded=\"yes\" json=\"yes\"/>";
+
+    App::PropertyContainer container;
+    auto* propertyPtr = dynamic_cast<App::PropertyPythonObject*>(
+        container.addDynamicProperty("App::PropertyPythonObject", "Proxy")
+    );
+    ASSERT_NE(propertyPtr, nullptr);
+    auto& property = *propertyPtr;
+    restore(property, original);
+    EXPECT_TRUE(property.getValue().isNone());
+
+    bool warnedAboutMissingAddon = false;
+    for (const auto& warning : warnings.warnings) {
+        if (warning.find(missingModule) != std::string::npos
+            && warning.find("missing") != std::string::npos) {
+            warnedAboutMissingAddon = true;
+        }
+    }
+    EXPECT_TRUE(warnedAboutMissingAddon);
+    ASSERT_EQ(save(property), original + "\n");
+    {
+        Base::StringWriter docWriter;
+        property.SaveDocFile(docWriter);
+        EXPECT_EQ(docWriter.getString(), state);
+    }
+
+    std::unique_ptr<App::Property> copy(property.Copy());
+    auto* copied = dynamic_cast<App::PropertyPythonObject*>(copy.get());
+    ASSERT_NE(copied, nullptr);
+    EXPECT_EQ(save(*copied), original + "\n");
+
+    App::PropertyPythonObject pasted;
+    pasted.Paste(*copied);
+    EXPECT_EQ(save(pasted), original + "\n");
+
+    App::PropertyPythonObject replacement;
+    replacement.setValue(Py::None());
+    pasted.Paste(replacement);
+    EXPECT_EQ(save(pasted), nullValue + "\n");
+
+    property.setValue(Py::None());
+    EXPECT_EQ(save(property), nullValue + "\n");
+    restore(property, original);
+    property.setPyObject(Py::None().ptr());
+    EXPECT_EQ(save(property), nullValue + "\n");
+    restore(property, original);
+    property.fromString("[1, 2]");
+    {
+        App::PropertyPythonObject expected;
+        expected.fromString("[1, 2]");
+        EXPECT_EQ(save(property), save(expected));
+        Base::StringWriter docWriter;
+        expected.SaveDocFile(docWriter);
+        EXPECT_EQ(docWriter.getString(), "[1, 2]");
+    }
+    restore(property, original);
+    {
+        std::istringstream input("[3]");
+        Base::Reader reader(input, "Payload.json", 1);
+        property.RestoreDocFile(reader);
+    }
+    {
+        App::PropertyPythonObject expected;
+        expected.fromString("[3]");
+        EXPECT_EQ(save(property), save(expected));
+    }
+
+    const std::string liveModule = "_freecad_test_issue986";
+    PyObject* module = PyImport_AddModule(liveModule.c_str());
+    ASSERT_NE(module, nullptr);
+    struct ModuleCleanup
+    {
+        const char* name;
+        ~ModuleCleanup()
+        {
+            PyDict_DelItemString(PyImport_GetModuleDict(), name);
+            PyErr_Clear();
+        }
+    } cleanup {liveModule.c_str()};
+    PyObject* dict = PyModule_GetDict(module);
+    PyObject* result = PyRun_String("class Demo:\n    pass\n", Py_file_input, dict, dict);
+    ASSERT_NE(result, nullptr);
+    Py_DECREF(result);
+
+    const std::string liveState = R"({"kind": "live"})";
+    const std::string liveXml = "<Python value=\"" + encode(liveState)
+        + "\" encoded=\"yes\" module=\"" + liveModule + "\" class=\"Demo\"/>";
+    restore(property, liveXml);
+    ASSERT_FALSE(property.getValue().isNone());
+    EXPECT_EQ(save(property), liveXml + "\n");
+
+    const std::string missingClassState = R"({"kind": "missing-class"})";
+    const std::string missingClassXml = "<Python value=\"" + encode(missingClassState)
+        + "\" encoded=\"yes\" module=\"" + liveModule + "\" class=\"Missing\"/>";
+    App::PropertyPythonObject missingClass;
+    restore(missingClass, missingClassXml);
+    EXPECT_TRUE(missingClass.getValue().isNone());
+    EXPECT_EQ(save(missingClass), missingClassXml + "\n");
+    EXPECT_TRUE(std::any_of(
+        warnings.warnings.begin(),
+        warnings.warnings.end(),
+        [&](const std::string& warning) {
+            return warning.find(liveModule) != std::string::npos
+                && warning.find("missing") != std::string::npos;
+        }
+    ));
+
+    App::PropertyPythonObject malformedState;
+    restore(
+        malformedState,
+        "<Python value=\"" + encode("{") + "\" encoded=\"yes\" module=\"" + liveModule
+            + "\" class=\"Demo\"/>"
+    );
+    EXPECT_TRUE(malformedState.getValue().isNone());
+    EXPECT_EQ(
+        save(malformedState),
+        "<Python value=\"" + encode("{") + "\" encoded=\"yes\" module=\"" + liveModule
+            + "\" class=\"Demo\"/>\n"
+    );
+
+    App::PropertyPythonObject malformedJson;
+    malformedJson.setValue(Py::None());
+    restore(malformedJson, "<Python value=\"" + encode("{") + "\" encoded=\"yes\" json=\"yes\"/>");
+    EXPECT_TRUE(malformedJson.getValue().isNone());
+    EXPECT_EQ(save(malformedJson), nullValue + "\n");
+
+    App::PropertyPythonObject standalone;
+    restore(standalone, original);
+    EXPECT_EQ(save(standalone), original + "\n");
+    standalone.setValue(Py::None());
+    EXPECT_EQ(save(standalone), nullValue + "\n");
 }
 
 App::Document* RenameProperty::doc {nullptr};
