@@ -157,16 +157,30 @@ namespace App::TranslationQtBridgeDetail
 
 std::future<bool> queueOnObject(QObject* receiver, std::function<bool()> operation)
 {
-    auto promise = std::make_shared<std::promise<bool>>();
-    auto future = promise->get_future();
+    struct QueuedPromise
+    {
+        std::promise<bool> promise;
+        bool completed = false;
+
+        ~QueuedPromise()
+        {
+            if (!completed) {
+                promise.set_value(false);
+            }
+        }
+    };
+
+    auto state = std::make_shared<QueuedPromise>();
+    auto future = state->promise.get_future();
     QMetaObject::invokeMethod(
         receiver,
-        [promise = std::move(promise), operation = std::move(operation)]() mutable {
+        [state = std::move(state), operation = std::move(operation)]() mutable {
+            state->completed = true;
             try {
-                promise->set_value(operation());
+                state->promise.set_value(operation());
             }
             catch (...) {
-                promise->set_exception(std::current_exception());
+                state->promise.set_exception(std::current_exception());
             }
         },
         Qt::QueuedConnection

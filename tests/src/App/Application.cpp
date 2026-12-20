@@ -37,6 +37,7 @@
 #include <initializer_list>
 #include <list>
 #include <string>
+#include <utility>
 #include <vector>
 
 
@@ -157,13 +158,7 @@ TEST(ApplicationCommandLineTest, QueuedTranslatorOperationsReleasePromises)
     }
     EXPECT_FALSE(invoked);
     ASSERT_EQ(cancelled.wait_for(0s), std::future_status::ready);
-    try {
-        (void)cancelled.get();
-        ADD_FAILURE() << "Expected cancelled queued operation to report broken promise";
-    }
-    catch (const std::future_error& error) {
-        EXPECT_EQ(error.code(), std::make_error_code(std::future_errc::broken_promise));
-    }
+    EXPECT_FALSE(cancelled.get());
 
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -181,6 +176,30 @@ TEST(ApplicationCommandLineTest, QueuedTranslatorOperationsReleasePromises)
     }
     ASSERT_EQ(normal.wait_for(5s), std::future_status::ready);
     EXPECT_TRUE(normal.get());
+
+    QCoreApplication* app = QCoreApplication::instance();
+    ASSERT_NE(app, nullptr);
+    auto runCancelled = [app](auto operation) {
+        auto result = std::async(std::launch::async, std::move(operation));
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (result.wait_for(5ms) != std::future_status::ready
+               && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::removePostedEvents(app, QEvent::MetaCall);
+        }
+        return result;
+    };
+
+    auto cancelledInstall = runCancelled([missingFile] {
+        return Base::Translation::installTranslator(missingFile);
+    });
+    ASSERT_EQ(cancelledInstall.wait_for(0s), std::future_status::ready);
+    EXPECT_FALSE(cancelledInstall.get());
+
+    auto cancelledRemove = runCancelled([] {
+        return Base::Translation::removeTranslators({});
+    });
+    ASSERT_EQ(cancelledRemove.wait_for(0s), std::future_status::ready);
+    EXPECT_FALSE(cancelledRemove.get());
 }
 
 TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
