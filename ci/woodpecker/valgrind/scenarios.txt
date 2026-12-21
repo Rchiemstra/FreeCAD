@@ -35,12 +35,15 @@ Assembly_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	joints a
 AssemblyGui_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	view providers
 AssemblyDragGui_tests_run	native	*	src/Mod/Assembly/* tests/src/Mod/Assembly/*	dragging parts
 CAM_tests_run	native	*	src/Mod/CAM/* tests/src/Mod/CAM/*	toolpaths
+Fem_tests_run	native	*	src/Mod/Fem/* tests/src/Mod/Fem/*	finite element properties
+Inspection_tests_run	native	*	src/Mod/Inspection/* tests/src/Mod/Inspection/*	inspection properties
 Material_tests_run	native	*	src/Mod/Material/* tests/src/Mod/Material/*	material models and libraries
 Measure_tests_run	native	*	src/Mod/Measure/* tests/src/Mod/Measure/*	measurements
 Mesh_tests_run	native	*	src/Mod/Mesh/* tests/src/Mod/Mesh/*	mesh kernel and import
 MeshPart_tests_run	native	*	src/Mod/MeshPart/* tests/src/Mod/MeshPart/*	meshes from shapes
 PartDesign_tests_run	native	*	src/Mod/PartDesign/* tests/src/Mod/PartDesign/*	bodies and features
 Points_tests_run	native	*	src/Mod/Points/* tests/src/Mod/Points/*	point clouds
+Robot_tests_run	native	*	src/Mod/Robot/* tests/src/Mod/Robot/*	robot trajectory properties
 Spreadsheet_tests_run	native	*	src/Mod/Spreadsheet/* tests/src/Mod/Spreadsheet/*	cells and expressions
 Start_tests_run	native	*	src/Mod/Start/* tests/src/Mod/Start/*	recent files and thumbnails
 TechDraw_tests_run	native	*	src/Mod/TechDraw/* tests/src/Mod/TechDraw/*	drawing geometry
