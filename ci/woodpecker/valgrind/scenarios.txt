@@ -38,6 +38,7 @@ CAM_tests_run	native	*	src/Mod/CAM/* tests/src/Mod/CAM/*	toolpaths
 Material_tests_run	native	*	src/Mod/Material/* tests/src/Mod/Material/*	material models and libraries
 Measure_tests_run	native	*	src/Mod/Measure/* tests/src/Mod/Measure/*	measurements
 Mesh_tests_run	native	*	src/Mod/Mesh/* tests/src/Mod/Mesh/*	mesh kernel and import
+MeshGui_tests_run	native	*	src/Mod/Mesh/* tests/src/Mod/Mesh/*	mesh view providers
 MeshPart_tests_run	native	*	src/Mod/MeshPart/* tests/src/Mod/MeshPart/*	meshes from shapes
 PartDesign_tests_run	native	*	src/Mod/PartDesign/* tests/src/Mod/PartDesign/*	bodies and features
 Points_tests_run	native	*	src/Mod/Points/* tests/src/Mod/Points/*	point clouds
