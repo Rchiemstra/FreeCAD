@@ -32,6 +32,7 @@
 #include <App/DocumentObject.h>
 #include <App/MutationClassification.h>
 #include <App/PropertyStandard.h>
+#include <Base/Exception.h>
 #include <Base/Tools.h>
 #include <Base/Interpreter.h>
 #include <Base/Quantity.h>
@@ -88,6 +89,16 @@ TEST_F(TestMaterial, PropertyMaterialCopyAndAppearanceReleaseNotification)
     ASSERT_NO_THROW(property = dynamic_cast<Materials::PropertyMaterial*>(
         owner->addDynamicProperty("Materials::PropertyMaterial", "ScopeMaterial")));
     ASSERT_NE(property, nullptr);
+    unsigned int completedChanges = 0;
+    auto connection = property->signalChanged.connect([&](const App::Property&) {
+        ++completedChanges;
+        EXPECT_THROW({
+            App::beginAtomicPresentationMutationTarget(*document);
+            App::endAtomicPresentationMutationTarget(*document);
+        }, Base::RuntimeError);
+    });
+    Base::ScopeGuard disconnect([&] { connection.disconnect(); });
+
     Materials::Material material;
     material.setName(QStringLiteral("Notification test material"));
     ASSERT_NO_THROW(property->setValue(material));
@@ -107,6 +118,7 @@ TEST_F(TestMaterial, PropertyMaterialCopyAndAppearanceReleaseNotification)
     App::PropertyInteger invalid;
     EXPECT_THROW(property->Paste(invalid), std::bad_cast);
     ASSERT_NO_THROW(property->Paste(copied));
+    EXPECT_EQ(completedChanges, 3U);
     EXPECT_EQ(property->getValue().getMaterialAppearance().diffuseColor.getPackedValue(),
               appearance.diffuseColor.getPackedValue());
     EXPECT_NO_THROW({
