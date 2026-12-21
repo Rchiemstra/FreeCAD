@@ -375,13 +375,15 @@ struct PropertyCleaner
             removedProperties.push_back(prop);
         }
     }
-    static void add(Property* prop)
-    {
-        removedProperties.push_back(prop);
-    }
+    static void add(Property* prop);
 
     Property* prop;
 };
+
+void PropertyCleaner::add(Property* prop)
+{
+    removedProperties.push_back(prop);
+}
 }  // namespace App
 
 void Property::destroy(Property* p)
