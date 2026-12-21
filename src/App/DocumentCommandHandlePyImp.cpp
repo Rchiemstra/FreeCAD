@@ -60,17 +60,18 @@ const char* documentCommandRecomputeFeatureStateName(
     return "unknown";
 }
 
+constexpr std::array<const char*, 6> revisionConflictKindNames {
+    "ObjectExistence",
+    "ObjectModel",
+    "ObjectStructure",
+    "DocumentStructure",
+    "UnknownModelMutation",
+    "ObjectProperty",
+};
+
 const char* revisionConflictKindName(const DocumentRevisionKind kind) noexcept
 {
-    static constexpr std::array<const char*, 6> names {
-        "ObjectExistence",
-        "ObjectModel",
-        "ObjectStructure",
-        "DocumentStructure",
-        "UnknownModelMutation",
-        "ObjectProperty",
-    };
-    return names[static_cast<std::size_t>(kind)];
+    return revisionConflictKindNames[static_cast<std::size_t>(kind)];
 }
 
 PyObject* commandSnapshotToPython(const DocumentCommandSnapshot& snapshot)
