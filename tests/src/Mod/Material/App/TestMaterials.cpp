@@ -21,12 +21,18 @@
  **************************************************************************/
 
 #include <gtest/gtest.h>
+#include <typeinfo>
 
 #include <QLocale>
 #include <QMetaType>
 #include <QString>
 
 #include <App/Application.h>
+#include <App/Document.h>
+#include <App/DocumentObject.h>
+#include <App/MutationClassification.h>
+#include <App/PropertyStandard.h>
+#include <Base/Tools.h>
 #include <Base/Interpreter.h>
 #include <Base/Quantity.h>
 #include <Gui/MetaTypes.h>
@@ -39,6 +45,7 @@
 #include <Mod/Material/App/Model.h>
 #include <Mod/Material/App/ModelManager.h>
 #include <Mod/Material/App/ModelUuids.h>
+#include <Mod/Material/App/PropertyMaterial.h>
 
 #ifdef _MSC_VER
 # pragma warning(disable : 4834)
@@ -64,6 +71,49 @@ class TestMaterial : public ::testing::Test {
   Materials::ModelManager* _modelManager;
   Materials::MaterialManager* _materialManager;
 };
+
+TEST_F(TestMaterial, PropertyMaterialCopyAndAppearanceReleaseNotification)
+{
+    App::Document* document = nullptr;
+    ASSERT_NO_THROW(document = App::GetApplication().newDocument("MaterialNotificationScope"));
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    Base::ScopeGuard close([&] { App::GetApplication().closeDocument(name.c_str()); });
+    App::DocumentObject* owner = nullptr;
+    ASSERT_NO_THROW(owner = document->addObject<App::DocumentObject>("Owner"));
+    ASSERT_NE(owner, nullptr);
+
+    ASSERT_NO_THROW(Base::Interpreter().runString("import Materials"));
+    Materials::PropertyMaterial* property = nullptr;
+    ASSERT_NO_THROW(property = dynamic_cast<Materials::PropertyMaterial*>(
+        owner->addDynamicProperty("Materials::PropertyMaterial", "ScopeMaterial")));
+    ASSERT_NE(property, nullptr);
+    Materials::Material material;
+    material.setName(QStringLiteral("Notification test material"));
+    ASSERT_NO_THROW(property->setValue(material));
+    EXPECT_EQ(property->getValue().getName(), material.getName());
+
+    App::Material appearance;
+    appearance.diffuseColor = Base::Color(0.25F, 0.5F, 0.75F, 1.0F);
+    ASSERT_NO_THROW(property->setValue(appearance));
+    EXPECT_EQ(property->getValue().getMaterialAppearance().diffuseColor.getPackedValue(),
+              appearance.diffuseColor.getPackedValue());
+
+    Materials::PropertyMaterial copied;
+    ASSERT_NO_THROW(copied.Paste(*property));
+    EXPECT_EQ(copied.getValue().getMaterialAppearance().diffuseColor.getPackedValue(),
+              appearance.diffuseColor.getPackedValue());
+
+    App::PropertyInteger invalid;
+    EXPECT_THROW(property->Paste(invalid), std::bad_cast);
+    ASSERT_NO_THROW(property->Paste(copied));
+    EXPECT_EQ(property->getValue().getMaterialAppearance().diffuseColor.getPackedValue(),
+              appearance.diffuseColor.getPackedValue());
+    EXPECT_NO_THROW({
+        App::beginAtomicPresentationMutationTarget(*document);
+        App::endAtomicPresentationMutationTarget(*document);
+    });
+}
 
 TEST_F(TestMaterial, TestInstallation)
 {

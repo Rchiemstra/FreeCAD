@@ -22,6 +22,8 @@
 # ***************************************************************************
 
 import math
+import os
+import tempfile
 
 import FreeCAD
 import Path
@@ -29,6 +31,35 @@ from CAMTests.PathTestUtils import PathTestBase
 
 
 class TestPathCore(PathTestBase):
+    def test_path_property_copy_and_document_roundtrip(self):
+        doc = FreeCAD.newDocument("PathPropertyRoundtrip")
+        name = doc.Name
+        self.addCleanup(
+            lambda: FreeCAD.closeDocument(name) if name in FreeCAD.listDocuments() else None
+        )
+        feature = doc.addObject("Path::Feature", "Toolpath")
+        toolpath = Path.Path(
+            [Path.Command("G0", {"X": 1}), Path.Command("G1", {"X": 2, "Y": 3})]
+        )
+        expected = toolpath.toGCode()
+        feature.Path = toolpath
+        copied = doc.copyObject(feature, False)
+        copied_name = copied.Name
+        self.assertEqual(feature.Path.toGCode(), expected)
+        self.assertEqual(copied.Path.toGCode(), expected)
+        doc.recompute()
+
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, "path.FCStd")
+            doc.saveAs(filename)
+            FreeCAD.closeDocument(name)
+            restored = FreeCAD.openDocument(filename)
+            try:
+                self.assertEqual(restored.Toolpath.Path.toGCode(), expected)
+                self.assertEqual(restored.getObject(copied_name).Path.toGCode(), expected)
+            finally:
+                FreeCAD.closeDocument(restored.Name)
+
     def test00(self):
         """Test Path command core functionality"""
         # create empty command
