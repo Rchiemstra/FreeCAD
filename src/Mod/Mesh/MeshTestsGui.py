@@ -152,3 +152,94 @@ class PivyTestCases(unittest.TestCase):
     def tearDown(self):
         if self.doc.Name in FreeCAD.listDocuments():
             close_document(self.doc)
+
+
+class MeshTaskCommandTests(unittest.TestCase):
+    def setUp(self):
+        import MeshGui  # noqa: F401 - register the Mesh commands
+
+        self.doc = FreeCAD.newDocument("MeshTaskCommand")
+        self.addCleanup(self.close_document)
+        self.feature = self.doc.addObject("Mesh::Feature", "Mesh")
+        triangles = []
+        for x in range(8):
+            for y in range(8):
+                triangles.extend([
+                    [(x, y, 0), (x + 1, y, 0), (x + 1, y + 1, 0)],
+                    [(x, y, 0), (x + 1, y + 1, 0), (x, y + 1, 0)],
+                ])
+        self.feature.Mesh = Mesh.Mesh(triangles)
+        recompute_document(self.doc)
+        FreeCADGui.Selection.clearSelection()
+        FreeCADGui.Selection.addSelection(self.doc.Name, self.feature.Name)
+
+    def close_document(self):
+        if FreeCADGui.Control.activeDialog():
+            FreeCADGui.Control.closeDialog()
+        FreeCADGui.Selection.clearSelection()
+        if self.doc.Name in FreeCAD.listDocuments():
+            close_document(self.doc)
+
+    def accept_task(self, command, configure=None):
+        from PySide import QtCore, QtWidgets
+
+        FreeCADGui.runCommand(command)
+        deadline = time.monotonic() + 5.0
+        box = None
+        ready = False
+        control_name = {
+            "Mesh_Smoothing": "checkBoxSelection",
+            "Mesh_Segmentation": "numPln",
+            "Mesh_SegmentationBestFit": "numPln",
+        }[command]
+        while time.monotonic() < deadline:
+            FreeCADGui.updateGui()
+            window = FreeCADGui.getMainWindow()
+            controls = window.findChildren(QtWidgets.QWidget, control_name)
+            boxes = window.findChildren(QtWidgets.QDialogButtonBox)
+            box = next((b for b in boxes if b.isVisible()
+                        and b.button(QtWidgets.QDialogButtonBox.Ok)), None)
+            if any(w.isVisible() for w in controls) and box and FreeCADGui.Control.activeDialog():
+                ready = True
+                break
+            QtCore.QCoreApplication.processEvents()
+            time.sleep(0.01)
+        self.assertTrue(ready, "Task dialog did not open: " + command)
+        if configure:
+            configure()
+        box.button(QtWidgets.QDialogButtonBox.Ok).click()
+        deadline = time.monotonic() + 5.0
+        while FreeCADGui.Control.activeDialog() and time.monotonic() < deadline:
+            FreeCADGui.updateGui()
+            time.sleep(0.01)
+        self.assertFalse(FreeCADGui.Control.activeDialog(), "Task dialog did not close: " + command)
+
+    def test_smoothing_task(self):
+        facets = self.feature.Mesh.CountFacets
+        self.accept_task("Mesh_Smoothing")
+        self.assertEqual(self.feature.Mesh.CountFacets, facets)
+
+    def configure_planar_segmentation(self):
+        from PySide import QtWidgets
+
+        window = FreeCADGui.getMainWindow()
+        for name in ("groupBoxPln", "groupBoxCyl", "groupBoxSph", "groupBoxFree"):
+            widget = window.findChild(QtWidgets.QGroupBox, name)
+            if widget and widget.isVisible():
+                widget.setChecked(name == "groupBoxPln")
+        controls = [w for w in window.findChildren(QtWidgets.QSpinBox, "numPln") if w.isVisible()]
+        self.assertEqual(len(controls), 1)
+        controls[0].setValue(5)
+
+    def check_planar_segmentation(self, command):
+        self.accept_task(command, self.configure_planar_segmentation)
+        group = self.doc.getObject("Segments_Mesh")
+        self.assertIsNotNone(group)
+        self.assertGreater(len(group.Group), 0)
+        self.assertGreater(sum(item.Mesh.CountFacets for item in group.Group), 0)
+
+    def test_segmentation_task(self):
+        self.check_planar_segmentation("Mesh_Segmentation")
+
+    def test_best_fit_segmentation_task(self):
+        self.check_planar_segmentation("Mesh_SegmentationBestFit")
