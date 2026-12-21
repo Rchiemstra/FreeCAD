@@ -1225,6 +1225,7 @@ void PropertyLink::resetLink()
     if (!_pcLink) {
         return;
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     resetLinkNoNotify();
     hasSetValue();
@@ -1270,6 +1271,7 @@ void PropertyLink::setValue(App::DocumentObject* lValue)
         closeScope.emplace(*parent->getDocument());
     }
     Internal::PropertyLinkSetterScope setterScope(parent, this);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // maintain the back link in the DocumentObject class if it is from a document object
@@ -1970,6 +1972,7 @@ void PropertyLinkSub::setValue(App::DocumentObject* lValue,
             throw Base::ValueError("PropertyLinkSub does not support external object");
         }
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     if (parent) {
@@ -2220,6 +2223,7 @@ void PropertyLinkSub::onContainerRestored()
 
 void PropertyLinkSub::updateElementReference(DocumentObject* feature, bool reverse, bool notify)
 {
+    ValueChangeGuard valueChange(*this);
     if (!updateLinkReference(this,
                              feature,
                              reverse,
@@ -2864,6 +2868,7 @@ void PropertyLinkSubList::setSize(int newSize)
     if (newSize == getSize()) {
         return;
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(newSize);
     _lSubList.resize(newSize);
@@ -2880,6 +2885,7 @@ void PropertyLinkSubList::setValue(DocumentObject* lValue, const char* SubName)
 {
     auto parent = freecad_cast<App::DocumentObject*>(getContainer());
     verifyObject(lValue, parent);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // maintain backlinks
@@ -2927,6 +2933,7 @@ void PropertyLinkSubList::setValues(const std::vector<DocumentObject*>& lValue,
         throw Base::ValueError(
             "PropertyLinkSubList::setValues: size of subelements list != size of objects list");
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // maintain backlinks.
@@ -2988,6 +2995,7 @@ void PropertyLinkSubList::setValues(std::vector<DocumentObject*>&& lValue,
         throw Base::ValueError(
             "PropertyLinkSubList::setValues: size of subelements list != size of objects list");
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // maintain backlinks.
@@ -3031,6 +3039,7 @@ void PropertyLinkSubList::setValue(DocumentObject* lValue, const std::vector<std
 {
     auto parent = dynamic_cast<App::DocumentObject*>(getContainer());
     verifyObject(lValue, parent);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // maintain backlinks.
@@ -3079,6 +3088,7 @@ void PropertyLinkSubList::addValue(App::DocumentObject* obj,
 {
     auto parent = freecad_cast<App::DocumentObject*>(getContainer());
     verifyObject(obj, parent);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // maintain backlinks.
@@ -3391,6 +3401,7 @@ void PropertyLinkSubList::onContainerRestored()
 
 void PropertyLinkSubList::updateElementReference(DocumentObject* feature, bool reverse, bool notify)
 {
+    ValueChangeGuard valueChange(*this);
     if (!feature) {
         _ShadowSubList.clear();
         unregisterElementReference();
@@ -4299,6 +4310,7 @@ public:
             restoreLink(link);
         }
         for (auto& v : parentLinks) {
+            Property::ValueChangeGuard valueChange(v.first);
             v.first->setFlag(PropertyLinkBase::LinkRestoring);
             v.first->aboutToSetValue();
             for (auto link : v.second) {
@@ -4464,6 +4476,7 @@ public:
             }
         }
         for (auto& v : parentLinks) {
+            Property::ValueChangeGuard valueChange(v.first);
             if (v.first) {
                 v.first->setFlag(PropertyLinkBase::LinkDetached);
                 v.first->aboutToSetValue();
@@ -4606,11 +4619,23 @@ void PropertyXLink::unlink()
 void PropertyXLink::detach()
 {
     if (docInfo && _pcLink) {
+        ValueChangeGuard valueChange(valueChangeGuardOwner());
         aboutToSetValue();
         resetLinkNoNotify();
         updateElementReference(nullptr);
         hasSetValue();
     }
+}
+
+const Property* PropertyXLink::valueChangeGuardOwner() const noexcept
+{
+    if (auto* list = dynamic_cast<PropertyXLinkSubList*>(parentProp)) {
+        if (list->signalCounter != 0) {
+            // The outermost AtomicPropertyChange owns the parent's admission.
+            return nullptr;
+        }
+    }
+    return parentProp ? static_cast<const Property*>(parentProp) : this;
 }
 
 void PropertyXLink::aboutToSetValue()
@@ -4644,6 +4669,7 @@ void PropertyXLink::setSubName(const char* subname)
 
 void PropertyXLink::setSubValues(std::vector<std::string>&& subs, std::vector<ShadowSub>&& shadows)
 {
+    ValueChangeGuard valueChange(valueChangeGuardOwner());
     aboutToSetValue();
     setSubValuesNoNotify(std::move(subs), std::move(shadows));
     hasSetValue();
@@ -4691,6 +4717,7 @@ void PropertyXLink::restoreLink(App::DocumentObject* lValue, const App::Document
     bool touched = owner->isTouched();
     setFlag(LinkDetached, false);
     setFlag(LinkRestoring);
+    ValueChangeGuard valueChange(valueChangeGuardOwner());
     aboutToSetValue();
 
     if (!owner->testStatus(ObjectStatus::Destroy) && _pcScope != LinkScope::Hidden) {
@@ -4773,7 +4800,12 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
 
     auto attachment = prepareXLinkAttachment(
         *this, lValue ? lValue->_recomputeBacklinkTarget : nullptr);
-    CollaborationPropertyMutationScope mutationScope(ownerDocument);
+    const auto* changeOwner = valueChangeGuardOwner();
+    std::optional<CollaborationPropertyMutationScope> mutationScope;
+    if (changeOwner) {
+        mutationScope.emplace(ownerDocument);
+    }
+    ValueChangeGuard valueChange(changeOwner);
     aboutToSetValue();
 
     DocInfoPtr info;
@@ -4863,7 +4895,12 @@ void PropertyXLink::setValue(std::string&& filename,
         return;
     }
     setFlag(LinkDetached, false);
-    CollaborationPropertyMutationScope mutationScope(owner->getDocument());
+    const auto* changeOwner = valueChangeGuardOwner();
+    std::optional<CollaborationPropertyMutationScope> mutationScope;
+    if (changeOwner) {
+        mutationScope.emplace(owner->getDocument());
+    }
+    ValueChangeGuard valueChange(changeOwner);
     aboutToSetValue();
     if (binding.info) {
         binding.registerLink(*this, targetAccess ? targetAccess->document() : nullptr);
@@ -4926,6 +4963,7 @@ void PropertyXLink::breakLink(App::DocumentObject* obj, bool clear)
 
     // Preserve objectName (and DocInfo/filePath) so Manage Exclusions / restore UIs can still
     // show same-document deleted endpoints and cross-doc detached identity.
+    ValueChangeGuard valueChange(valueChangeGuardOwner());
     aboutToSetValue();
     if (objectName.empty() && obj && obj->isAttachedToDocument() && obj->getNameInDocument()) {
         objectName = obj->getNameInDocument();
@@ -5025,6 +5063,7 @@ void PropertyXLink::onContainerRestored()
 
 void PropertyXLink::updateElementReference(DocumentObject* feature, bool reverse, bool notify)
 {
+    ValueChangeGuard valueChange(valueChangeGuardOwner());
     if (!updateLinkReference(this,
                              feature,
                              reverse,
@@ -6429,6 +6468,7 @@ void PropertyXLinkSubList::Paste(const Property& from)
         throw Base::TypeError("Incompatible property to paste to");
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Links.clear();
     for (auto& l : static_cast<const PropertyXLinkSubList&>(from)._Links) {
@@ -6880,6 +6920,7 @@ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
             StatusBits.set(Property::Touched);
             return;
         }
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         onBreakLink(obj);
         if (obj->getDocument() != owner->getDocument()) {

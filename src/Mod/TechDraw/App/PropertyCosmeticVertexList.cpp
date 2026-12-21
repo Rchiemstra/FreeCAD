@@ -69,6 +69,7 @@ int PropertyCosmeticVertexList::getSize() const
 void PropertyCosmeticVertexList::setValue(CosmeticVertex* lValue)
 {
     if (lValue) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValueList.resize(1);
         _lValueList[0] = lValue;
@@ -78,6 +79,7 @@ void PropertyCosmeticVertexList::setValue(CosmeticVertex* lValue)
 
 void PropertyCosmeticVertexList::setValues(const std::vector<CosmeticVertex*>& lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(lValue.size());
     for (unsigned int i = 0; i < lValue.size(); i++)

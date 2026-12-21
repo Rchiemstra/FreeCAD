@@ -67,6 +67,7 @@ void PropertyColumnWidths::Paste(const App::Property& from)
 
 void PropertyColumnWidths::setValues(const std::map<int, int>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     std::map<int, int>::const_iterator i;
@@ -102,6 +103,7 @@ void PropertyColumnWidths::setValues(const std::map<int, int>& values)
 void PropertyColumnWidths::setValue(int col, int width)
 {
     if (width >= 0) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         operator[](col) = width;
         dirty.insert(col);

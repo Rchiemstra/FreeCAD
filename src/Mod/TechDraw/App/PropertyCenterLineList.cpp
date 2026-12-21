@@ -69,6 +69,7 @@ int PropertyCenterLineList::getSize() const
 void PropertyCenterLineList::setValue(CenterLine* lValue)
 {
     if (lValue) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValueList.resize(1);
         _lValueList[0] = lValue;
@@ -78,6 +79,7 @@ void PropertyCenterLineList::setValue(CenterLine* lValue)
 
 void PropertyCenterLineList::setValues(const std::vector<CenterLine*>& lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(lValue.size());
     for (unsigned int i = 0; i < lValue.size(); i++)

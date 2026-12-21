@@ -116,6 +116,7 @@ int PropertyConstraintList::getSize() const
 void PropertyConstraintList::set1Value(const int idx, const Constraint* lValue)
 {
     if (lValue) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         Constraint* oldVal = _lValueList[idx];
         Constraint* newVal = lValue->clone();
@@ -140,6 +141,7 @@ void PropertyConstraintList::set1Value(const int idx, const Constraint* lValue)
 void PropertyConstraintList::setValue(const Constraint* lValue)
 {
     if (lValue) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         Constraint* newVal = lValue->clone();
         std::set<App::ObjectIdentifier> removed;
@@ -193,6 +195,7 @@ void PropertyConstraintList::setValues(const std::vector<Constraint*>& lValue)
 
 void PropertyConstraintList::setValues(std::vector<Constraint*>&& lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     applyValues(std::move(lValue));
     hasSetValue();
@@ -392,6 +395,7 @@ void PropertyConstraintList::acceptGeometry(const std::vector<Part::Geometry*>& 
     // values are untouched; callbacks on other properties remain tracked.
     Base::ObjectStatusLocker<App::Property::Status, App::Property> cacheChange(
         App::Property::NoModify, this);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     validGeometryKeys.clear();
     validGeometryKeys.reserve(GeoList.size());
@@ -555,6 +559,7 @@ void PropertyConstraintList::setPathValue(const ObjectIdentifier& path, const bo
             default:
                 break;
         }
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValueList[index]->setValue(dvalue);
         hasSetValue();
@@ -574,6 +579,7 @@ void PropertyConstraintList::setPathValue(const ObjectIdentifier& path, const bo
                     default:
                         break;
                 }
+                ValueChangeGuard valueChange(*this);
                 aboutToSetValue();
                 _lValueList[index]->setValue(dvalue);
                 hasSetValue();
