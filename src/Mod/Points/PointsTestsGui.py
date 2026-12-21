@@ -79,11 +79,13 @@ class PointsCommandTests(unittest.TestCase):
             deadline = time.monotonic() + 15.0
 
             def answer_dialogs():
+                if time.monotonic() >= deadline:
+                    dialog = QtWidgets.QApplication.activeModalWidget()
+                    if isinstance(dialog, QtWidgets.QDialog):
+                        dialog.reject()
+                    return
                 for widget in QtWidgets.QApplication.topLevelWidgets():
                     if isinstance(widget, QtWidgets.QFileDialog) and widget.isVisible():
-                        if time.monotonic() >= deadline:
-                            widget.reject()
-                            continue
                         edit = widget.findChild(QtWidgets.QLineEdit, "fileNameEdit")
                         box = widget.findChild(QtWidgets.QDialogButtonBox)
                         if edit is not None and box is not None:
@@ -93,9 +95,6 @@ class PointsCommandTests(unittest.TestCase):
                                 responded["file"] = True
                                 button.click()
                     elif isinstance(widget, QtWidgets.QMessageBox) and widget.isVisible():
-                        if time.monotonic() >= deadline:
-                            widget.reject()
-                            continue
                         button = widget.button(QtWidgets.QMessageBox.Yes)
                         if button is not None:
                             responded["center"] = True

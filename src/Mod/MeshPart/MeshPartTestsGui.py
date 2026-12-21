@@ -39,13 +39,30 @@ class TrimByPlaneTest(unittest.TestCase):
             buttons = [button for button in dialog.buttons()
                        if dialog.buttonRole(button) == QtWidgets.QMessageBox.ActionRole]
             if len(buttons) == 3:
+                poll.stop()
                 clicked.append(button_index)
                 buttons[button_index].click()
             else:
                 dialog.reject()
 
-        QtCore.QTimer.singleShot(0, choose_side)
-        FreeCADGui.runCommand("MeshPart_TrimByPlane")
+        poll = QtCore.QTimer()
+        watchdog = QtCore.QTimer()
+        watchdog.setSingleShot(True)
+
+        def reject_unanswered_dialog():
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            if isinstance(dialog, QtWidgets.QDialog):
+                dialog.reject()
+
+        poll.timeout.connect(choose_side)
+        watchdog.timeout.connect(reject_unanswered_dialog)
+        poll.start(10)
+        watchdog.start(15000)
+        try:
+            FreeCADGui.runCommand("MeshPart_TrimByPlane")
+        finally:
+            poll.stop()
+            watchdog.stop()
         self.assertEqual(clicked, [button_index])
 
     def test_trim_below(self):
