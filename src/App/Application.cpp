@@ -822,8 +822,27 @@ bool Application::closeDocument(const char* name)
     if (_isClosingAll) {
         return false;
     }
+    // Resolve through registered lifetime gates before dereferencing a document.
+    std::unique_ptr<DocumentCollaborationService::LifecyclePin> provisionalPin;
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> targetGate;
+    for (const auto& gate : activeCollaborationServiceLifetimeGates()) {
+        // Metadata is installed before activation and its document name is immutable.
+        if (!gate->fileNameState || gate->fileNameState->documentName != name) {
+            continue;
+        }
+        auto candidate = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+        if (*candidate) {
+            provisionalPin = std::move(candidate);
+            targetGate = gate;
+            break;
+        }
+    }
+    if (!provisionalPin) {
+        return false;
+    }
     const auto pos = DocMap.find(name);
-    if (pos == DocMap.end() || DocumentCloseAdmission::isBlocked(*pos->second)) {
+    if (pos == DocMap.end() || pos->second != provisionalPin->document()
+        || DocumentCloseAdmission::isBlocked(*pos->second)) {
         return false;
     }
     const bool onGuiThread =
@@ -834,8 +853,25 @@ bool Application::closeDocument(const char* name)
     }
 
     DocumentCloseAdmission admission(*this, *pos->second);
-    if (!admission.tryClaim(onGuiThread)) {
-        return false;
+    {
+        // Handoff the lookup pin under serialization, retaining it if a prior
+        // close already published Closing and is draining admitted accesses.
+        std::unique_lock serialized(admission.document.collaborationCommitMutex(), std::try_to_lock);
+        if (!serialized) {
+            return false;
+        }
+        {
+            std::lock_guard lock(targetGate->mutex);
+            if (targetGate->sealed) {
+                return false;
+            }
+        }
+        provisionalPin.reset();
+        // The commit mutex is recursive; admission keeps its own lock after
+        // this scoped handoff lock is released.
+        if (!admission.tryClaim(onGuiThread)) {
+            return false;
+        }
     }
     if (const auto hook = _preCollaborationClosingTestHook.load(std::memory_order_acquire)) {
         hook();

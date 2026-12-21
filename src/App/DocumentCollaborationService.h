@@ -227,6 +227,12 @@ public:
         std::string operationId,
         const CollaborativeOperationIntent& intent,
         std::string provenance);
+    [[nodiscard]] PreparedEditExecutionId prepareEditAsync(
+        const std::string& sessionId,
+        std::string operationId,
+        const CollaborativeOperationIntent& intent,
+        std::string provenance,
+        std::vector<DocumentRevisionObservation> expectedRevisions);
     [[nodiscard]] std::optional<PreparedEditExecutionSnapshot> preparedEditStatus(
         PreparedEditExecutionId executionId) const;
     [[nodiscard]] bool cancelPreparedEdit(PreparedEditExecutionId executionId);
@@ -359,7 +365,8 @@ private:
         const std::string& sessionId,
         std::string operationId,
         const CollaborativeOperationIntent& intent,
-        std::string provenance);
+        std::string provenance,
+        const std::vector<DocumentRevisionObservation>* expectedRevisionFence = nullptr);
     [[nodiscard]] std::optional<CollaborationPreparedEditResult>
     takePreparedEditOnDocumentThread(const std::string& sessionId,
                                      PreparedEditExecutionId executionId,

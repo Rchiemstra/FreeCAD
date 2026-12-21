@@ -120,6 +120,43 @@ std::vector<App::DocumentRevisionKey> canonicalKeys(
     return keys;
 }
 
+std::vector<App::DocumentRevisionObservation> captureExpectedForDependencies(
+    const App::Document& document,
+    const std::vector<App::DocumentRevisionKey>& dependencyUnion,
+    const std::vector<App::DocumentRevisionObservation>* expectedRevisionFence)
+{
+    if (expectedRevisionFence == nullptr || expectedRevisionFence->empty()) {
+        return document.collaborationRevisions().capture(dependencyUnion);
+    }
+    std::unordered_map<App::DocumentRevisionKey,
+                       App::DocumentRevision,
+                       App::DocumentRevisionKeyHash>
+        fencedRevisions;
+    fencedRevisions.reserve(expectedRevisionFence->size());
+    for (const auto& observation : *expectedRevisionFence) {
+        if (!observation.key.valid()) {
+            throw std::invalid_argument("expected revision fence contains an invalid key");
+        }
+        const auto [inserted, unique] =
+            fencedRevisions.emplace(observation.key, observation.revision);
+        if (!unique) {
+            throw std::invalid_argument("expected revision fence contains duplicate keys");
+        }
+    }
+    std::vector<App::DocumentRevisionObservation> expected;
+    expected.reserve(dependencyUnion.size());
+    for (const auto& key : dependencyUnion) {
+        const auto found = fencedRevisions.find(key);
+        if (found != fencedRevisions.end()) {
+            expected.emplace_back(key, found->second);
+        }
+        else {
+            expected.emplace_back(key, document.collaborationRevisions().current(key));
+        }
+    }
+    return expected;
+}
+
 App::DocumentCommitResult rejectedCommit(App::DocumentCommitStatus status,
                                          const App::PreparedEdit& edit,
                                          std::string message)
@@ -939,37 +976,8 @@ PreparedEdit DocumentCollaborationService::prepareEditOnDocumentThread(
     dependencyUnion.erase(std::unique(dependencyUnion.begin(), dependencyUnion.end()),
                           dependencyUnion.end());
 
-    std::vector<DocumentRevisionObservation> expected;
-    if (expectedRevisionFence != nullptr && !expectedRevisionFence->empty()) {
-        std::unordered_map<DocumentRevisionKey,
-                           DocumentRevision,
-                           DocumentRevisionKeyHash>
-            fencedRevisions;
-        fencedRevisions.reserve(expectedRevisionFence->size());
-        for (const auto& observation : *expectedRevisionFence) {
-            if (!observation.key.valid()) {
-                throw std::invalid_argument("expected revision fence contains an invalid key");
-            }
-            const auto [inserted, unique] =
-                fencedRevisions.emplace(observation.key, observation.revision);
-            if (!unique) {
-                throw std::invalid_argument("expected revision fence contains duplicate keys");
-            }
-        }
-        expected.reserve(dependencyUnion.size());
-        for (const auto& key : dependencyUnion) {
-            const auto found = fencedRevisions.find(key);
-            if (found != fencedRevisions.end()) {
-                expected.emplace_back(key, found->second);
-            }
-            else {
-                expected.emplace_back(key, _document.collaborationRevisions().current(key));
-            }
-        }
-    }
-    else {
-        expected = _document.collaborationRevisions().capture(dependencyUnion);
-    }
+    auto expected =
+        captureExpectedForDependencies(_document, dependencyUnion, expectedRevisionFence);
 
     return PreparedEdit(PreparedEdit::ConstructionKey {},
                         preparation.registrationId,
@@ -991,6 +999,20 @@ PreparedEditExecutionId DocumentCollaborationService::prepareEditAsync(
     const CollaborativeOperationIntent& intent,
     std::string provenance)
 {
+    return prepareEditAsync(sessionId,
+                            std::move(operationId),
+                            intent,
+                            std::move(provenance),
+                            {});
+}
+
+PreparedEditExecutionId DocumentCollaborationService::prepareEditAsync(
+    const std::string& sessionId,
+    std::string operationId,
+    const CollaborativeOperationIntent& intent,
+    std::string provenance,
+    std::vector<DocumentRevisionObservation> expectedRevisions)
+{
     auto lifecyclePin = pinDocumentAccess();
     if (!lifecyclePin) {
         throw Base::RuntimeError(
@@ -1002,11 +1024,13 @@ PreparedEditExecutionId DocumentCollaborationService::prepareEditAsync(
          sessionId,
          operationId = std::move(operationId),
          intent,
-         provenance = std::move(provenance)]() mutable {
+         provenance = std::move(provenance),
+         expectedRevisions = std::move(expectedRevisions)]() mutable {
             return prepareEditAsyncOnDocumentThread(sessionId,
                                                     std::move(operationId),
                                                     intent,
-                                                    std::move(provenance));
+                                                    std::move(provenance),
+                                                    &expectedRevisions);
         });
 }
 
@@ -1014,7 +1038,8 @@ PreparedEditExecutionId DocumentCollaborationService::prepareEditAsyncOnDocument
     const std::string& sessionId,
     std::string operationId,
     const CollaborativeOperationIntent& intent,
-    std::string provenance)
+    std::string provenance,
+    const std::vector<DocumentRevisionObservation>* expectedRevisionFence)
 {
     if (!_document.isCollaborationOwnerThread()) {
         throw Base::RuntimeError(
@@ -1089,7 +1114,7 @@ PreparedEditExecutionId DocumentCollaborationService::prepareEditAsyncOnDocument
         pending.lifecycleEpoch = identity.lifecycleEpoch;
         pending.operationType = intent.operationType;
         pending.expectedRevisions =
-            _document.collaborationRevisions().capture(dependencyUnion);
+            captureExpectedForDependencies(_document, dependencyUnion, expectedRevisionFence);
         pending.readSet = std::move(preparation.readSet);
         pending.writeSet = std::move(preparation.writeSet);
         pending.publicationEffects = std::move(preparation.publicationEffects);

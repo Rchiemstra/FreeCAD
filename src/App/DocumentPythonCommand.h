@@ -15,6 +15,10 @@ AppExport PyObject* makeDocumentSaveOutcomePy(const DocumentSaveOutcome& outcome
 
 AppExport PyObject* makeDocumentCommandHandlePy(const DocumentCommandHandle& handle);
 
+/** Build the Python conflict list shared by terminal command and recompute handles. */
+AppExport PyObject* makeRevisionConflictsPy(
+    const std::vector<DocumentRevisionConflict>& conflicts);
+
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 namespace Internal
 {

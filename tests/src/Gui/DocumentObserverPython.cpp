@@ -390,6 +390,11 @@ protected:
         if (_document) {
             event.document = _document->collaborationRevisions().documentIdentity().value_or(
                 App::DocumentRevisionIdentityBinding {});
+            if (auto* liveObject = _document->getObject(object.c_str())) {
+                event.payloadJson.pop_back();
+                event.payloadJson += R"(,"objectIdentity":")"
+                    + _document->collaborationObjectIdentity(*liveObject) + R"("})";
+            }
         }
         Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
     }
@@ -942,6 +947,86 @@ TEST_F(GuiDocumentObserverPythonTest, DeferredDocumentEventRejectsReplacementWit
     {
         Base::PyGILStateLocker gil;
         EXPECT_EQ(readLogAndClear(), (EventLog {{"ReplacementDoc", _docName}}));
+    }
+}
+
+TEST_F(GuiDocumentObserverPythonTest, DeferredCreatedObjectRejectsReplacementWithSameName)
+{
+    {
+        Base::PyGILStateLocker gil;
+        ASSERT_TRUE(runScript(
+            "import FreeCADGui as Gui\n"
+            "log = []\n"
+            "cleanup = []\n"
+            "class RecordingObserver:\n"
+            "    def slotCreatedObject(self, vp):\n"
+            "        log.append((vp.Object.Name, vp.Object.Label))\n"
+            "obs = RecordingObserver()\n"
+            "cleanup.append(obs)\n"
+            "Gui.addDocumentObserver(obs)\n"));
+    }
+
+    std::string originalIdentity;
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        auto* original = _document->addObject("App::FeatureTest", "Reused");
+        ASSERT_NE(original, nullptr);
+        originalIdentity = _document->collaborationObjectIdentity(*original);
+        ASSERT_FALSE(originalIdentity.empty());
+    }
+    _document->removeObject("Reused");
+    {
+        Base::PyGILStateLocker gil;
+        auto* replacement = _document->addObject("App::FeatureTest", "Reused");
+        ASSERT_NE(replacement, nullptr);
+        ASSERT_STREQ(replacement->getNameInDocument(), "Reused");
+        EXPECT_NE(_document->collaborationObjectIdentity(*replacement), originalIdentity);
+        EXPECT_EQ(readLogAndClear(), (EventLog {{"Reused", "Reused"}}));
+    }
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_TRUE(readLogAndClear().empty());
+    }
+
+    const auto token = tokenFor("obs");
+    auto unbound = makeCreatedObjectEvent(_docName, "Reused", token);
+    unbound.document = _document->collaborationRevisions().documentIdentity().value_or(
+        App::DocumentRevisionIdentityBinding {});
+    Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(unbound));
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_TRUE(readLogAndClear().empty());
+    }
+
+    enqueueFor("Reused", token);
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(readLogAndClear(), (EventLog {{"Reused", "Reused"}}));
+    }
+
+    std::string removedIdentity;
+    {
+        Base::PyGILStateLocker gil;
+        auto* removed = _document->addObject("App::FeatureTest", "Removed");
+        ASSERT_NE(removed, nullptr);
+        removedIdentity = _document->collaborationObjectIdentity(*removed);
+        EXPECT_EQ(readLogAndClear(), (EventLog {{"Removed", "Removed"}}));
+    }
+    _document->removeObject("Removed");
+    auto removedEvent = makeCreatedObjectEvent(_docName, "Removed", token);
+    removedEvent.document = _document->collaborationRevisions().documentIdentity().value_or(
+        App::DocumentRevisionIdentityBinding {});
+    removedEvent.payloadJson.pop_back();
+    removedEvent.payloadJson += R"(,"objectIdentity":")" + removedIdentity + R"("})";
+    Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(removedEvent));
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_TRUE(readLogAndClear().empty());
     }
 }
 

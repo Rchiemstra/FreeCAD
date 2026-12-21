@@ -18,6 +18,7 @@
 #include <App/MainThreadSignal.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
+#include <App/RecomputeHandlePy.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
@@ -1842,6 +1843,57 @@ TEST_F(DocumentExecutionLaneTest, CloseHandleStaysCompletedAfterLaneGone)
     EXPECT_EQ(terminal.kind, App::DocumentCommandKind::Close);
 }
 
+TEST_F(DocumentExecutionLaneTest, AcceptedCloseHonorsVetoChangedBeforeOwnerDispatchAndCanRetry)
+{
+    auto* originalDocument = doc();
+    auto handle = originalDocument->executionHandle();
+    GuiCloseDispatcher dispatcher;
+    int admissions = 0;
+    int lifecycleAdmissions = 0;
+    const fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](App::Document& document) { if (&document == originalDocument) { ++admissions; } });
+    const fastsignals::scoped_connection lifecycleAdmission =
+        App::GetApplication().signalBeforeCloseDocumentLifecycleAdmission.connect(
+            [&](App::Document& document) { if (&document == originalDocument) { ++lifecycleAdmissions; } });
+    App::DocumentCommandSubmitOutcome outcome;
+    originalDocument->executionLane()->dispatchToOwner([&] {
+        auto command = makeKindCommand(App::DocumentCommandKind::Close);
+        command.notifyBeforeClose = true;
+        outcome = handle.trySubmit(std::move(command));
+        originalDocument->setClosable(false);
+    });
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+    App::DocumentCommandHandle first(outcome.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(tests::scaledTimeout(5s)));
+    ASSERT_TRUE(waitForTerminal(first));
+    EXPECT_EQ(admissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+    const auto rejected = first.status();
+    auto* liveDocument = App::GetApplication().getDocument(_docName.c_str());
+    if (liveDocument != originalDocument) {
+        _doc = nullptr;
+    }
+    ASSERT_EQ(liveDocument, originalDocument);
+    EXPECT_EQ(rejected.kind, App::DocumentCommandKind::Close);
+    EXPECT_EQ(rejected.state, App::DocumentCommandState::Failed) << rejected.diagnostic;
+
+    liveDocument->setClosable(true);
+    const auto retry = handle.trySubmit(makeKindCommand(App::DocumentCommandKind::Close));
+    ASSERT_EQ(retry.result, App::DocumentCommandSubmitResult::Accepted) << retry.diagnostic;
+    App::DocumentCommandHandle second(retry.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(tests::scaledTimeout(5s)));
+    ASSERT_TRUE(waitForTerminal(second));
+    EXPECT_EQ(lifecycleAdmissions, 1);
+    auto* afterRetry = App::GetApplication().getDocument(_docName.c_str());
+    if (!afterRetry) {
+        _doc = nullptr;
+    }
+    EXPECT_EQ(second.status().state, App::DocumentCommandState::Completed);
+    EXPECT_EQ(first.status().state, App::DocumentCommandState::Failed);
+    EXPECT_EQ(afterRetry, nullptr);
+}
+
 // M5: Work admitted before shutdown completes while the document stays alive.
 TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
 {
@@ -1996,6 +2048,36 @@ App::DocumentCommand fencedIntegerEdit(App::Document& document,
     command.edit->operationId = "fenced-integer-edit";
     command.edit->propertyValues.push_back(integerEdit(document, object, value));
     return command;
+}
+
+TEST_F(DocumentExecutionLaneTest, FencedRecomputeCommitsWithMatchingCommandFence)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "FencedMatchingNode"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    const auto integerKey =
+        App::DocumentRevisionKey::objectProperty("FencedMatchingNode", "Integer");
+    const auto modelKey =
+        App::DocumentRevisionKey::objectModel("FencedMatchingNode");
+    const auto structureKey = App::DocumentRevisionKey::documentStructure();
+    auto command = makeRecomputeCommand("fenced-matching-recompute");
+    command.recompute->featureIds = {"FencedMatchingNode"};
+    command.recompute->force = true;
+    command.expectedRevisions =
+        doc()->collaborationRevisions().capture({integerKey, modelKey, structureKey});
+    const auto expectedExecutions = feature->ExecCount.getValue();
+
+    auto handle = doc()->executionHandle();
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted)
+        << outcome.diagnostic;
+    App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(waitForTerminal(commandHandle, tests::scaledTimeout(30s)));
+    const auto snapshot = commandHandle.status();
+    EXPECT_EQ(snapshot.state, App::DocumentCommandState::Completed) << snapshot.diagnostic;
+    EXPECT_EQ(feature->Integer.getValue(), 1);
+    EXPECT_EQ(feature->ExecCount.getValue(), expectedExecutions + 1);
 }
 
 TEST_F(DocumentExecutionLaneTest, ExpectedRevisionFenceAcceptsMatchingAndRejectsStaleKeys)
@@ -2172,6 +2254,120 @@ TEST_F(DocumentExecutionLaneTest, QueuedMutationRejectsFencedCloseBeforeClosingD
     ASSERT_EQ(liveDocument, originalDocument);
     EXPECT_NE(snapshot.diagnostic.find("stale"), std::string::npos) << snapshot.diagnostic;
     EXPECT_EQ(feature->Integer.getValue(), 2);
+}
+
+TEST_F(DocumentExecutionLaneTest, FencedRecomputeEnforcesCommandFenceInDetachedNodeCommit)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "FencedNode"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    const auto integerKey =
+        App::DocumentRevisionKey::objectProperty("FencedNode", "Integer");
+    const auto modelKey = App::DocumentRevisionKey::objectModel("FencedNode");
+    const auto fence = doc()->collaborationRevisions().capture({integerKey, modelKey});
+    const auto expectedExecutions = feature->ExecCount.getValue();
+
+    auto command = makeRecomputeCommand("fenced-detached-recompute");
+    command.recompute->featureIds = {"FencedNode"};
+    command.recompute->force = true;
+    command.expectedRevisions = fence;
+    std::atomic<int> mutations {0};
+    fastsignals::scoped_connection connection = doc()->signalBeforeRecompute.connect(
+        [&](const App::Document&) {
+            if (mutations.fetch_add(1, std::memory_order_relaxed) == 0) {
+                feature->Integer.setValue(2);
+            }
+        });
+    auto handle = doc()->executionHandle();
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted)
+        << outcome.diagnostic;
+    App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(waitForTerminal(commandHandle, tests::scaledTimeout(30s)));
+    const auto snapshot = commandHandle.status();
+    EXPECT_EQ(mutations.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(feature->Integer.getValue(), 2);
+    EXPECT_EQ(feature->ExecCount.getValue(), expectedExecutions);
+    EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+    ASSERT_TRUE(snapshot.recompute.has_value());
+    EXPECT_EQ(snapshot.recompute->state, App::DocumentCommandRecomputeState::PartialFailure);
+    ASSERT_EQ(snapshot.recompute->features.size(), 1U);
+    EXPECT_EQ(snapshot.recompute->features.front().state,
+              App::DocumentCommandRecomputeFeatureState::Stale);
+
+    Base::PyGILStateLocker gil;
+    auto checkConflicts = [&](PyObject* statusObject, const char* key) {
+        ASSERT_NE(statusObject, nullptr);
+        PyObject* conflicts = PyDict_GetItemString(statusObject, key);
+        ASSERT_NE(conflicts, nullptr);
+        ASSERT_TRUE(PyList_Check(conflicts));
+        ASSERT_EQ(PyList_Size(conflicts), 2);
+        bool sawInteger = false;
+        bool sawModel = false;
+        for (Py_ssize_t index = 0; index < PyList_Size(conflicts); ++index) {
+            PyObject* item = PyList_GetItem(conflicts, index);
+            ASSERT_NE(item, nullptr);
+            ASSERT_TRUE(PyDict_Check(item));
+            const char* kind = PyUnicode_AsUTF8(PyDict_GetItemString(item, "kind"));
+            const char* subject =
+                PyUnicode_AsUTF8(PyDict_GetItemString(item, "subject"));
+            ASSERT_NE(kind, nullptr);
+            ASSERT_NE(subject, nullptr);
+            EXPECT_STREQ(subject, "FencedNode");
+            const auto expected =
+                PyLong_AsUnsignedLongLong(PyDict_GetItemString(item, "expected"));
+            const auto current =
+                PyLong_AsUnsignedLongLong(PyDict_GetItemString(item, "current"));
+            EXPECT_LT(expected, current);
+            if (std::string_view(kind) == "ObjectProperty") {
+                const char* property =
+                    PyUnicode_AsUTF8(PyDict_GetItemString(item, "property_name"));
+                ASSERT_NE(property, nullptr);
+                EXPECT_STREQ(property, "Integer");
+                sawInteger = true;
+            }
+            else if (std::string_view(kind) == "ObjectModel") {
+                sawModel = true;
+            }
+        }
+        EXPECT_TRUE(sawInteger);
+        EXPECT_TRUE(sawModel);
+    };
+
+    PyObject* pyCommand = App::makeDocumentCommandHandlePy(commandHandle);
+    ASSERT_NE(pyCommand, nullptr);
+    PyObject* commandStatus = PyObject_CallMethod(pyCommand, "status", nullptr);
+    checkConflicts(commandStatus, "conflicts");
+    if (commandStatus) {
+        PyObject* recompute = PyDict_GetItemString(commandStatus, "recompute");
+        ASSERT_NE(recompute, nullptr);
+        checkConflicts(recompute, "conflicts");
+        PyObject* features = PyDict_GetItemString(recompute, "features");
+        ASSERT_NE(features, nullptr);
+        ASSERT_TRUE(PyList_Check(features));
+        ASSERT_EQ(PyList_Size(features), 1);
+        checkConflicts(PyList_GetItem(features, 0), "conflicts");
+    }
+    Py_XDECREF(commandStatus);
+    Py_DECREF(pyCommand);
+
+    ASSERT_NE(snapshot.recompute->id, 0U);
+    PyObject* pyRecompute = new App::RecomputeHandlePy(new App::RecomputeHandle(
+        *doc(),
+        App::RecomputeCommandHandle(commandHandle, snapshot.recompute->id)));
+    ASSERT_NE(pyRecompute, nullptr);
+    PyObject* recomputeStatus = PyObject_CallMethod(pyRecompute, "status", nullptr);
+    checkConflicts(recomputeStatus, "conflicts");
+    if (recomputeStatus) {
+        PyObject* features = PyDict_GetItemString(recomputeStatus, "features");
+        ASSERT_NE(features, nullptr);
+        ASSERT_TRUE(PyList_Check(features));
+        ASSERT_EQ(PyList_Size(features), 1);
+        checkConflicts(PyList_GetItem(features, 0), "conflicts");
+    }
+    Py_XDECREF(recomputeStatus);
+    Py_DECREF(pyRecompute);
 }
 
 // M2: a real property change followed by an unknown identity rolls back, and a
