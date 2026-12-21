@@ -22,6 +22,7 @@
 #include <deque>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 using namespace std::chrono_literals;
@@ -217,7 +218,6 @@ bool recomputeCommandsCoalesce(const DocumentCommand& left, const DocumentComman
     const auto& first = *left.recompute;
     const auto& second = *right.recompute;
     // A key opts in to joining, but all execution inputs must still agree.
-    // Comparing expected revisions here does not validate the revision fence.
     return !first.coalescingKey.empty()
         && first.coalescingKey == second.coalescingKey
         && left.expectedRevisions == right.expectedRevisions
@@ -226,6 +226,51 @@ bool recomputeCommandsCoalesce(const DocumentCommand& left, const DocumentComman
         && first.force == second.force
         && first.refreshRevisionFenceAfterEachCommit == second.refreshRevisionFenceAfterEachCommit
         && first.declaresCrossDocumentSnapshots == second.declaresCrossDocumentSnapshots;
+}
+
+enum class ExpectedRevisionFenceStatus
+{
+    Matched,
+    Stale,
+    Invalid
+};
+
+struct ExpectedRevisionFenceCheck
+{
+    ExpectedRevisionFenceStatus status;
+    std::string diagnostic;
+};
+
+ExpectedRevisionFenceCheck checkExpectedRevisionFence(
+    const Document& document,
+    const std::vector<DocumentRevisionObservation>& expectedRevisions)
+{
+    if (expectedRevisions.empty()) {
+        return {ExpectedRevisionFenceStatus::Matched, {}};
+    }
+    std::unordered_set<DocumentRevisionKey, DocumentRevisionKeyHash> seen;
+    seen.reserve(expectedRevisions.size());
+    for (const auto& observation : expectedRevisions) {
+        if (!observation.key.valid()) {
+            return {ExpectedRevisionFenceStatus::Invalid,
+                    "expected revision fence contains an invalid key"};
+        }
+        if (!seen.insert(observation.key).second) {
+            return {ExpectedRevisionFenceStatus::Invalid,
+                    "expected revision fence contains duplicate keys"};
+        }
+    }
+    const auto conflicts = document.collaborationRevisions().validate(expectedRevisions);
+    if (conflicts.empty()) {
+        return {ExpectedRevisionFenceStatus::Matched, {}};
+    }
+    std::ostringstream diagnostic;
+    diagnostic << "expected revision fence is stale";
+    for (const auto& conflict : conflicts) {
+        diagnostic << "; expected " << conflict.expected << " but current is "
+                   << conflict.current;
+    }
+    return {ExpectedRevisionFenceStatus::Stale, diagnostic.str()};
 }
 
 bool commandRequiresBusyWhileActive(DocumentCommandKind kind) noexcept
@@ -609,6 +654,18 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         if (rejectBusyCommandKinds(command.kind)) {
             return outcome;
         }
+    }
+
+    const auto fence = checkExpectedRevisionFence(_document, command.expectedRevisions);
+    if (fence.status == ExpectedRevisionFenceStatus::Invalid) {
+        outcome.result = DocumentCommandSubmitResult::Unsupported;
+        outcome.diagnostic = fence.diagnostic;
+        return outcome;
+    }
+    if (fence.status == ExpectedRevisionFenceStatus::Stale) {
+        outcome.result = DocumentCommandSubmitResult::Conflict;
+        outcome.diagnostic = fence.diagnostic;
+        return outcome;
     }
 
     switch (command.kind) {
@@ -1075,6 +1132,9 @@ void DocumentExecutionLane::executeActiveCommand()
             // Run anything already queued while the document is still alive.
             // postToOwner rejects new work for the rest of this Close.
             drainDispatchQueue();
+            if (!enforceActiveCommandExpectedRevisions(*_active)) {
+                return;
+            }
             DocumentCommandState finalState = DocumentCommandState::Failed;
             std::string finalDiagnostic = "close failed";
             // H2: Marshal Application::closeDocument to the GUI thread via
@@ -1083,8 +1143,10 @@ void DocumentExecutionLane::executeActiveCommand()
             bool closedResult = false;
             bool closeCallDone = false;
             std::string closeException;
+            const bool notifyBeforeClose = _active->command.notifyBeforeClose;
             MainThreadSignalConfig::invoke(
-                [this, &documentName, &closedResult, &closeCallDone, &closeException]() {
+                [this, &documentName, &closedResult, &closeCallDone, &closeException,
+                 notifyBeforeClose]() {
                     struct Admission
                     {
                         DocumentExecutionLane& lane;
@@ -1099,6 +1161,9 @@ void DocumentExecutionLane::executeActiveCommand()
                         }
                     } admission {*this};
                     try {
+                        if (notifyBeforeClose) {
+                            GetApplication().signalBeforeCloseDocumentAdmission(_document);
+                        }
                         closedResult = GetApplication().closeDocument(documentName.c_str());
                     }
                     catch (const Base::Exception& ex) {
@@ -1135,6 +1200,9 @@ void DocumentExecutionLane::executeActiveCommand()
             return;
         }
 
+        if (!enforceActiveCommandExpectedRevisions(*_active)) {
+            return;
+        }
         try {
             const bool succeeded = executeInstantCommand(*_active);
             completeActiveCommand(succeeded ? DocumentCommandState::Completed
@@ -1189,6 +1257,9 @@ void DocumentExecutionLane::executeActiveRecompute()
         }
 
         if (submitNeeded) {
+            if (!enforceActiveCommandExpectedRevisions(*_active)) {
+                return;
+            }
             const auto& coalescingKey = _active->command.recompute
                 ? _active->command.recompute->coalescingKey
                 : std::string {};
@@ -1398,6 +1469,17 @@ void DocumentExecutionLane::executeActiveRecompute()
         drainDispatchQueue();
         std::this_thread::sleep_for(1ms);
     }
+}
+
+bool DocumentExecutionLane::enforceActiveCommandExpectedRevisions(ActiveCommand& command)
+{
+    const auto fence =
+        checkExpectedRevisionFence(_document, command.command.expectedRevisions);
+    if (fence.status == ExpectedRevisionFenceStatus::Matched) {
+        return true;
+    }
+    completeActiveCommand(DocumentCommandState::Failed, fence.diagnostic);
+    return false;
 }
 
 bool DocumentExecutionLane::executeInstantCommand(ActiveCommand& command)

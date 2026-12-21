@@ -24,6 +24,7 @@
 namespace Gui
 {
 class Document;
+class DocumentObserverPython;
 class RecoveryWriteExecutor;
 namespace Test
 {
@@ -268,6 +269,7 @@ private:
 
     friend class DocumentRecomputeCoordinator;
     friend class Gui::Document;
+    friend class Gui::DocumentObserverPython;
     friend class Gui::RecoveryWriteExecutor;
     friend class Application;
     friend class Internal::PreparedLabelReferenceUpdates;

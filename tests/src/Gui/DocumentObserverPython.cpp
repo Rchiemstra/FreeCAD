@@ -21,6 +21,7 @@
 #include <Gui/DocumentObserverPython.h>
 #include <Gui/GuiPythonGate.h>
 #include <Gui/ViewProvider.h>
+#include <Gui/ViewProviderDocumentObject.h>
 #include "QtApplicationEnvironment.h"
 
 #include <Python.h>
@@ -47,6 +48,18 @@ class DocumentObserverPythonLifetimeTestAccess
 public:
     static std::string token(PyObject* object)
     { return DocumentObserverPython::observerTokenForTest(object); }
+};
+}
+
+namespace App::Internal
+{
+class DocumentCollaborationServiceTestAccess
+{
+public:
+    static void setPreClosingHook(void (*hook)())
+    {
+        App::Application::_preCollaborationClosingTestHook.store(hook, std::memory_order_release);
+    }
 };
 }
 
@@ -254,6 +267,20 @@ private:
 
 using EventLog = std::vector<std::pair<std::string, std::string>>;
 
+struct PinFailurePumpState
+{
+    std::size_t pumped {0};
+};
+
+PinFailurePumpState* g_pinFailurePumpState = nullptr;
+
+void pumpDeferredDuringClosing()
+{
+    if (g_pinFailurePumpState) {
+        g_pinFailurePumpState->pumped = Gui::GuiPythonGate::pumpQueuedCallbacks(1);
+    }
+}
+
 class GuiDocumentObserverPythonTest: public ::testing::Test
 {
 protected:
@@ -359,7 +386,12 @@ protected:
 
     void enqueueFor(const std::string& object, const std::string& token)
     {
-        Gui::GuiPythonGate::enqueueObserverValueEvent(makeCreatedObjectEvent(_docName, object, token));
+        auto event = makeCreatedObjectEvent(_docName, object, token);
+        if (_document) {
+            event.document = _document->collaborationRevisions().documentIdentity().value_or(
+                App::DocumentRevisionIdentityBinding {});
+        }
+        Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
     }
 
     std::size_t pumpCount(std::size_t count)
@@ -836,6 +868,211 @@ TEST_F(GuiDocumentObserverPythonTest, DeferredRecursiveDeliveryHonorsImmediateRe
         {"C", "FirstObj"},
     };
     EXPECT_EQ(combinedLog, expected);
+}
+
+TEST_F(GuiDocumentObserverPythonTest, DeferredDocumentEventRejectsReplacementWithSameName)
+{
+    {
+        Base::PyGILStateLocker gil;
+        ASSERT_TRUE(runScript(
+            "import FreeCADGui as Gui\n"
+            "log = []\n"
+            "cleanup = []\n"
+            "\n"
+            "class RecordingObserver:\n"
+            "    def slotRelabelDocument(self, doc):\n"
+            "        log.append((doc.Document.Label, doc.Document.Name))\n"
+            "\n"
+            "obs = RecordingObserver()\n"
+            "cleanup.append(obs)\n"
+            "Gui.addDocumentObserver(obs)\n"));
+    }
+    const auto token = tokenFor("obs");
+
+    ASSERT_FALSE(PyGILState_Check());
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        Gui::Application::Instance->signalRelabelDocument(*_guiDocument);
+    }
+
+    // Close the document after its event was queued, then recreate another
+    // document with the same name and a distinct identity.
+    ASSERT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
+    ASSERT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    _document = nullptr;
+    _guiDocument = nullptr;
+
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    _document = App::GetApplication().newDocument(_docName.c_str(), "ReplacementDoc", flags);
+    ASSERT_NE(_document, nullptr);
+    ASSERT_STREQ(_document->getName(), _docName.c_str());
+    _guiDocument = Gui::Application::Instance->getDocument(_document);
+    ASSERT_NE(_guiDocument, nullptr);
+
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_TRUE(readLogAndClear().empty());
+    }
+
+    // An event without a live instance/generation binding must not fall back
+    // to resolving the document by name.
+    {
+        Gui::GuiPythonObserverValueEvent unbound;
+        unbound.observerToken = token;
+        unbound.eventKind = "RelabelDocument";
+        unbound.payloadJson = std::string(R"({"document":")") + _docName + R"("})";
+        Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(unbound));
+    }
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_TRUE(readLogAndClear().empty());
+    }
+
+    // The replacement still receives its own identity-bound event.
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        Gui::Application::Instance->signalRelabelDocument(*_guiDocument);
+    }
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(readLogAndClear(), (EventLog {{"ReplacementDoc", _docName}}));
+    }
+}
+
+TEST_F(GuiDocumentObserverPythonTest, DeferredPropertyEventKeepsDocumentIdentity)
+{
+    {
+        Base::PyGILStateLocker gil;
+        ASSERT_TRUE(runScript(
+            "import FreeCADGui as Gui\n"
+            "log = []\n"
+            "cleanup = []\n"
+            "\n"
+            "class RecordingObserver:\n"
+            "    def slotChangedObject(self, vp, prop):\n"
+            "        log.append((vp.Object.Name, prop))\n"
+            "\n"
+            "obs = RecordingObserver()\n"
+            "cleanup.append(obs)\n"
+            "Gui.addDocumentObserver(obs)\n"));
+    }
+    auto* viewProvider = _guiDocument->getViewProvider(_firstObject);
+    ASSERT_NE(viewProvider, nullptr);
+    auto* property = viewProvider->getPropertyByName("Visibility");
+    ASSERT_NE(property, nullptr);
+
+    ASSERT_FALSE(PyGILState_Check());
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        Gui::Application::Instance->signalChangedObject(*viewProvider, *property);
+    }
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(
+            readLogAndClear(),
+            (EventLog {{"FirstObj", "Visibility"}}));
+    }
+}
+
+TEST_F(GuiDocumentObserverPythonTest, DeferredDeliverySkipsSealedDocument)
+{
+    {
+        Base::PyGILStateLocker gil;
+        ASSERT_TRUE(runScript(
+            "import FreeCADGui as Gui\n"
+            "log = []\n"
+            "cleanup = []\n"
+            "\n"
+            "class RecordingObserver:\n"
+            "    def slotRelabelDocument(self, doc):\n"
+            "        log.append((doc.Document.Label, doc.Document.Name))\n"
+            "\n"
+            "obs = RecordingObserver()\n"
+            "cleanup.append(obs)\n"
+            "Gui.addDocumentObserver(obs)\n"));
+    }
+
+    ASSERT_FALSE(PyGILState_Check());
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        Gui::Application::Instance->signalRelabelDocument(*_guiDocument);
+    }
+
+    PinFailurePumpState state;
+    g_pinFailurePumpState = &state;
+    struct ClearHook
+    {
+        ~ClearHook()
+        {
+            g_pinFailurePumpState = nullptr;
+            App::Internal::DocumentCollaborationServiceTestAccess::setPreClosingHook(nullptr);
+        }
+    } clearHook;
+    App::Internal::DocumentCollaborationServiceTestAccess::setPreClosingHook(
+        &pumpDeferredDuringClosing);
+
+    ASSERT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
+    EXPECT_EQ(state.pumped, 1U);
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_TRUE(readLogAndClear().empty());
+    }
+    _document = nullptr;
+    _guiDocument = nullptr;
+}
+
+TEST_F(GuiDocumentObserverPythonTest, DeferredInEditObserverCanCloseDocument)
+{
+    {
+        Base::PyGILStateLocker gil;
+        const std::string script =
+            "import FreeCAD\n"
+            "import FreeCADGui as Gui\n"
+            "log = []\n"
+            "cleanup = []\n"
+            "\n"
+            "class ClosingObserver:\n"
+            "    def slotInEdit(self, vp):\n"
+            "        try:\n"
+            "            FreeCAD.closeDocument('" + _docName + "')\n"
+            "            log.append(('closed', '" + _docName + "'))\n"
+            "        except Exception as error:\n"
+            "            log.append(('error', str(error)))\n"
+            "\n"
+            "obs = ClosingObserver()\n"
+            "cleanup.append(obs)\n"
+            "Gui.addDocumentObserver(obs)\n";
+        ASSERT_TRUE(runScript(script.c_str()));
+    }
+    auto* viewProvider = dynamic_cast<Gui::ViewProviderDocumentObject*>(
+        _guiDocument->getViewProvider(_firstObject));
+    ASSERT_NE(viewProvider, nullptr);
+
+    ASSERT_FALSE(PyGILState_Check());
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        Gui::Application::Instance->signalInEdit(*viewProvider);
+    }
+
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(readLogAndClear(), (EventLog {{"closed", _docName}}));
+    }
+    _document = nullptr;
+    _guiDocument = nullptr;
 }
 
 TEST_F(GuiDocumentObserverPythonTest, SynchronousAndDeferredNativeSignalLifecycleIsGilSafe)
