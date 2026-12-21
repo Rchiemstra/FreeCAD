@@ -2646,7 +2646,7 @@ TEST_F(DocumentCollaborationServiceTest, PythonCloseReleasesGilWhileDrainingAdmi
         });
         std::optional<Base::PyGILStateRelease> mainGil;
         if (PyGILState_Check()) mainGil.emplace();
-        if (enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5))) != std::future_status::ready) std::_Exit(97);
+        if (enteredFuture.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) std::_Exit(97);
         const std::string script = "import FreeCAD\nFreeCAD.closeDocument('" + _documentName + "')\n";
         auto closing = std::async(std::launch::async, [&] {
             Base::PyGILStateLocker gil;
@@ -2656,7 +2656,7 @@ TEST_F(DocumentCollaborationServiceTest, PythonCloseReleasesGilWhileDrainingAdmi
         if (!markedClosing.waitUntilEntered(5s)) std::_Exit(98);
         requestPython.set_value();
         markedClosing.release();
-        if (closing.wait_for(tests::scaledTimeout(std::chrono::seconds(5))) != std::future_status::ready || !closing.get()) std::_Exit(99);
+        if (closing.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready || !closing.get()) std::_Exit(99);
         pinOwner.join();
         Internal::DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(nullptr);
         mainGil.reset();
@@ -9392,7 +9392,7 @@ TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitReleasesGILForForeignLea
         gilAcquired.set_value();
     });
     const bool acquiredBeforeRelease =
-        acquired.wait_for(tests::scaledTimeout(std::chrono::seconds(5))) == std::future_status::ready;
+        acquired.wait_for(tests::scaledTimeout(5s)) == std::future_status::ready;
     lease.reset();
     target.join();
     contender.join();
