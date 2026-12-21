@@ -70,6 +70,7 @@ void PropertyCosmeticEdgeList::setValue(CosmeticEdge* lValue)
 {
 //    Base::Console().message("PCEL::setValue() - current values: {} lValue: {}\n", _lValueList.size(), lValue ? "valid" : "null");
     if (lValue) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValueList.resize(1);
         _lValueList[0] = lValue;
@@ -80,6 +81,7 @@ void PropertyCosmeticEdgeList::setValue(CosmeticEdge* lValue)
 void PropertyCosmeticEdgeList::setValues(const std::vector<CosmeticEdge*>& lValue)
 {
 //    Base::Console().message("PCEL::seValues() - in values: {} current values: {}\n", lValue.size(), _lValueList.size());
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(lValue.size());
     if (!lValue.empty()) {
