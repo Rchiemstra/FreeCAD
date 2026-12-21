@@ -1333,16 +1333,49 @@ Document* Application::openDocument(const char * FileName, DocumentInitFlags ini
 Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCanonical) const {
     if(Base::Tools::isNullOrEmpty(path))
         return nullptr;
+    std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>> gates;
+    bool gatesLoaded = false;
+    const auto loadGates = [&] {
+        if (!gatesLoaded) {
+            gates = activeCollaborationServiceLifetimeGates();
+            std::erase_if(gates, [](const auto& gate) { return !gate->fileNameState; });
+            std::ranges::sort(gates, {}, [](const auto& gate) -> const std::string& {
+                return gate->fileNameState->documentName;
+            });
+            gatesLoaded = true;
+        }
+    };
+    decltype(DocFileMap) temporaryFileMap;
+    const auto* fileMap = &DocFileMap;
+    std::vector<std::unique_ptr<DocumentCollaborationService::LifecyclePin>> cachePins;
     if (DocFileMap.empty()) {
-        for(const auto &v : DocMap) {
-            const auto &file = v.second->FileName.getStrValue();
-            if(!file.empty())
-                DocFileMap[Base::FileInfo(file.c_str()).filePath()] = v.second;
+        loadGates();
+        bool allAdmitted = true;
+        for (const auto& gate : gates) {
+            auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+            auto* document = pin->document();
+            if (!document) {
+                allAdmitted = false;
+                continue;
+            }
+            const auto& file = document->FileName.getStrValue();
+            if (!file.empty()) {
+                temporaryFileMap[Base::FileInfo(file.c_str()).filePath()] = document;
+                cachePins.push_back(std::move(pin));
+            }
+        }
+        if (allAdmitted) {
+            DocFileMap = std::move(temporaryFileMap);
+        }
+        else {
+            // Retry the cache population after the sealed document is available.
+            fileMap = &temporaryFileMap;
         }
     }
-    const auto it = DocFileMap.find(Base::FileInfo(path).filePath());
-    if(it != DocFileMap.end())
+    const auto it = fileMap->find(Base::FileInfo(path).filePath());
+    if(it != fileMap->end())
         return it->second;
+    cachePins.clear();
 
     if (checkCanonical == PathMatchMode::MatchAbsolute) {
         return nullptr;
@@ -1350,17 +1383,23 @@ Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCa
 
     const std::string filepath = Base::FileInfo(path).filePath();
     const QString canonicalPath = QFileInfo(QString::fromUtf8(path)).canonicalFilePath();
-    for (const auto &v : DocMap) {
-        QFileInfo fi(QString::fromUtf8(v.second->FileName.getValue()));
+    loadGates();
+    for (const auto& gate : gates) {
+        DocumentCollaborationService::LifecyclePin pin(gate);
+        auto* document = pin.document();
+        if (!document) {
+            continue;
+        }
+        QFileInfo fi(QString::fromUtf8(document->FileName.getValue()));
         if (canonicalPath == fi.canonicalFilePath()) {
             if (checkCanonical == PathMatchMode::MatchCanonical) {
-                return v.second;
+                return document;
             }
             const bool samePath = (canonicalPath == QString::fromUtf8(filepath.c_str()));
             FC_WARN("Identical physical path '" << canonicalPath.toUtf8().constData() << "'\n"
                     << (samePath?"":"  for file '") << (samePath?"":filepath.c_str()) << (samePath?"":"'\n")
-                    << "  with existing document '" << v.second->Label.getValue()
-                    << "' in path: '" << v.second->FileName.getValue() << "'");
+                    << "  with existing document '" << document->Label.getValue()
+                    << "' in path: '" << document->FileName.getValue() << "'");
             break;
         }
     }
