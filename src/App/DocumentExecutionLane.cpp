@@ -239,6 +239,7 @@ struct ExpectedRevisionFenceCheck
 {
     ExpectedRevisionFenceStatus status;
     std::string diagnostic;
+    std::vector<DocumentRevisionConflict> conflicts;
 };
 
 ExpectedRevisionFenceCheck checkExpectedRevisionFence(
@@ -246,23 +247,25 @@ ExpectedRevisionFenceCheck checkExpectedRevisionFence(
     const std::vector<DocumentRevisionObservation>& expectedRevisions)
 {
     if (expectedRevisions.empty()) {
-        return {ExpectedRevisionFenceStatus::Matched, {}};
+        return {ExpectedRevisionFenceStatus::Matched, {}, {}};
     }
     std::unordered_set<DocumentRevisionKey, DocumentRevisionKeyHash> seen;
     seen.reserve(expectedRevisions.size());
     for (const auto& observation : expectedRevisions) {
         if (!observation.key.valid()) {
             return {ExpectedRevisionFenceStatus::Invalid,
-                    "expected revision fence contains an invalid key"};
+                    "expected revision fence contains an invalid key",
+                    {}};
         }
         if (!seen.insert(observation.key).second) {
             return {ExpectedRevisionFenceStatus::Invalid,
-                    "expected revision fence contains duplicate keys"};
+                    "expected revision fence contains duplicate keys",
+                    {}};
         }
     }
-    const auto conflicts = document.collaborationRevisions().validate(expectedRevisions);
+    auto conflicts = document.collaborationRevisions().validate(expectedRevisions);
     if (conflicts.empty()) {
-        return {ExpectedRevisionFenceStatus::Matched, {}};
+        return {ExpectedRevisionFenceStatus::Matched, {}, {}};
     }
     std::ostringstream diagnostic;
     diagnostic << "expected revision fence is stale";
@@ -270,7 +273,7 @@ ExpectedRevisionFenceCheck checkExpectedRevisionFence(
         diagnostic << "; expected " << conflict.expected << " but current is "
                    << conflict.current;
     }
-    return {ExpectedRevisionFenceStatus::Stale, diagnostic.str()};
+    return {ExpectedRevisionFenceStatus::Stale, diagnostic.str(), std::move(conflicts)};
 }
 
 bool commandRequiresBusyWhileActive(DocumentCommandKind kind) noexcept
@@ -665,6 +668,7 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
     if (fence.status == ExpectedRevisionFenceStatus::Stale) {
         outcome.result = DocumentCommandSubmitResult::Conflict;
         outcome.diagnostic = fence.diagnostic;
+        outcome.conflicts = fence.conflicts;
         return outcome;
     }
 
@@ -1360,7 +1364,12 @@ void DocumentExecutionLane::executeActiveRecompute()
                             _active->snapshot.recompute->id);
                     }
                     auto handle = _document.recomputeAsync(
-                        objects, force, options, RecomputeVenue::OwnerThread, admissionId);
+                        objects,
+                        force,
+                        options,
+                        RecomputeVenue::OwnerThread,
+                        admissionId,
+                        _active->command.expectedRevisions);
                     const auto submittedId = handle->id();
                     std::lock_guard lock(_mutex);
                     if (_active) {
@@ -1468,10 +1477,13 @@ void DocumentExecutionLane::executeActiveRecompute()
 
 bool DocumentExecutionLane::enforceActiveCommandExpectedRevisions(ActiveCommand& command)
 {
-    const auto fence =
-        checkExpectedRevisionFence(_document, command.command.expectedRevisions);
+    auto fence = checkExpectedRevisionFence(_document, command.command.expectedRevisions);
     if (fence.status == ExpectedRevisionFenceStatus::Matched) {
         return true;
+    }
+    {
+        std::lock_guard lock(_mutex);
+        _active->snapshot.conflicts = std::move(fence.conflicts);
     }
     completeActiveCommand(DocumentCommandState::Failed, fence.diagnostic);
     return false;
@@ -1673,6 +1685,7 @@ void DocumentExecutionLane::pumpActiveRecompute(ActiveCommand& command)
 
     snapshot.progress = recomputeSnapshot->progress;
     snapshot.diagnostic = recomputeSnapshot->diagnostic;
+    snapshot.conflicts = recomputeSnapshot->conflicts;
     snapshot.recompute = makeRecomputeObservation(*recomputeSnapshot);
     const bool cancelRequested = command.cancelRequested.load(std::memory_order_acquire);
     if (!recomputeSnapshot->terminal()) {
@@ -1858,6 +1871,7 @@ DocumentRecomputeSnapshot DocumentExecutionLane::recomputeSnapshotFromObservatio
     snapshot.ownerThreadFeatures = observation.ownerThreadFeatures;
     snapshot.progress = observation.progress;
     snapshot.diagnostic = observation.diagnostic;
+    snapshot.conflicts = observation.conflicts;
     snapshot.features.reserve(observation.features.size());
     for (const auto& feature : observation.features) {
         DocumentRecomputeFeatureSnapshot copied;
@@ -1867,6 +1881,7 @@ DocumentRecomputeSnapshot DocumentExecutionLane::recomputeSnapshotFromObservatio
         copied.diagnostic = feature.diagnostic;
         copied.executed = feature.executed;
         copied.ownerThreadExecution = feature.ownerThreadExecution;
+        copied.conflicts = feature.conflicts;
         snapshot.features.push_back(std::move(copied));
     }
     return snapshot;
@@ -1885,6 +1900,7 @@ DocumentCommandRecomputeObservation DocumentExecutionLane::makeRecomputeObservat
     observation.ownerThreadFeatures = recompute.ownerThreadFeatures;
     observation.progress = recompute.progress;
     observation.diagnostic = recompute.diagnostic;
+    observation.conflicts = recompute.conflicts;
     observation.features.reserve(recompute.features.size());
     for (const auto& feature : recompute.features) {
         DocumentCommandRecomputeFeatureObservation copied;
@@ -1894,6 +1910,7 @@ DocumentCommandRecomputeObservation DocumentExecutionLane::makeRecomputeObservat
         copied.diagnostic = feature.diagnostic;
         copied.executed = feature.executed;
         copied.ownerThreadExecution = feature.ownerThreadExecution;
+        copied.conflicts = feature.conflicts;
         observation.features.push_back(std::move(copied));
     }
     return observation;

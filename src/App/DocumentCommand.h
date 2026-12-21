@@ -143,6 +143,7 @@ struct AppExport DocumentCommandSubmitOutcome
     DocumentCommandSubmitResult result {DocumentCommandSubmitResult::Unsupported};
     DocumentCommandId commandId {0};
     std::string diagnostic;
+    std::vector<DocumentRevisionConflict> conflicts;
 
     [[nodiscard]] bool accepted() const noexcept
     {

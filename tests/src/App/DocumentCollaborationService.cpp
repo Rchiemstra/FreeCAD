@@ -2402,6 +2402,66 @@ TEST_F(DocumentCollaborationServiceTest, dirtyLiveDocumentKeepsStatusAndCancella
         _session.sessionId(), "dirty document cancellation"));
 }
 
+TEST_F(DocumentCollaborationServiceTest,
+       asyncPreparationAppliesExpectedRevisionFenceAndRejectsMalformedFences)
+{
+    auto& service = _document->collaborationService();
+    const auto modelKey = DocumentRevisionKey::objectModel("Target");
+    const auto current = _document->collaborationRevisions().current(modelKey);
+    const std::vector<DocumentRevisionObservation> fence {
+        {modelKey, current + 7}};
+
+    const auto executionId = service.prepareEditAsync(
+        _session.sessionId(),
+        "fenced-async-preparation",
+        detachedIntent("After"),
+        "native-detached-fence-test",
+        fence);
+    std::optional<PreparedEditExecutionSnapshot> status;
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(std::chrono::seconds(5));
+    do {
+        status = service.preparedEditStatus(executionId);
+        if (status && status->status == PreparedEditExecutionStatus::Completed) {
+            break;
+        }
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    ASSERT_TRUE(status.has_value());
+    ASSERT_EQ(status->status, PreparedEditExecutionStatus::Completed);
+
+    auto result = service.takePreparedEdit(_session.sessionId(), executionId);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->status, PreparedEditExecutionStatus::Completed);
+    ASSERT_NE(result->preparedEdit, nullptr);
+    const auto& expected = result->preparedEdit->expectedRevisions();
+    const auto found = std::find_if(
+        expected.begin(), expected.end(), [&](const auto& observation) {
+            return observation.key == modelKey;
+        });
+    ASSERT_NE(found, expected.end());
+    EXPECT_EQ(found->revision, current + 7);
+
+    const std::vector<DocumentRevisionObservation> invalid {
+        {DocumentRevisionKey::objectProperty("Target", ""), 1}};
+    EXPECT_THROW(static_cast<void>(service.prepareEditAsync(
+                     _session.sessionId(),
+                     "invalid-fence-preparation",
+                     detachedIntent("After"),
+                     "native-detached-fence-test",
+                     invalid)),
+                 std::invalid_argument);
+
+    const std::vector<DocumentRevisionObservation> duplicate {
+        {modelKey, current}, {modelKey, current + 1}};
+    EXPECT_THROW(static_cast<void>(service.prepareEditAsync(
+                     _session.sessionId(),
+                     "duplicate-fence-preparation",
+                     detachedIntent("After"),
+                     "native-detached-fence-test",
+                     duplicate)),
+                 std::invalid_argument);
+}
+
 TEST_F(DocumentCollaborationServiceTest, rejectsUnregisteredIntentBeforePreparation)
 {
     CollaborativeOperationIntent spoofed;
@@ -2586,7 +2646,7 @@ TEST_F(DocumentCollaborationServiceTest, PythonCloseReleasesGilWhileDrainingAdmi
         });
         std::optional<Base::PyGILStateRelease> mainGil;
         if (PyGILState_Check()) mainGil.emplace();
-        if (enteredFuture.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) std::_Exit(97);
+        if (enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5))) != std::future_status::ready) std::_Exit(97);
         const std::string script = "import FreeCAD\nFreeCAD.closeDocument('" + _documentName + "')\n";
         auto closing = std::async(std::launch::async, [&] {
             Base::PyGILStateLocker gil;
@@ -2596,7 +2656,7 @@ TEST_F(DocumentCollaborationServiceTest, PythonCloseReleasesGilWhileDrainingAdmi
         if (!markedClosing.waitUntilEntered(5s)) std::_Exit(98);
         requestPython.set_value();
         markedClosing.release();
-        if (closing.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready || !closing.get()) std::_Exit(99);
+        if (closing.wait_for(tests::scaledTimeout(std::chrono::seconds(5))) != std::future_status::ready || !closing.get()) std::_Exit(99);
         pinOwner.join();
         Internal::DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(nullptr);
         mainGil.reset();
@@ -9332,7 +9392,7 @@ TEST_F(DeferredExternalRecomputeTest, mutationTargetWaitReleasesGILForForeignLea
         gilAcquired.set_value();
     });
     const bool acquiredBeforeRelease =
-        acquired.wait_for(tests::scaledTimeout(5s)) == std::future_status::ready;
+        acquired.wait_for(tests::scaledTimeout(std::chrono::seconds(5))) == std::future_status::ready;
     lease.reset();
     target.join();
     contender.join();
