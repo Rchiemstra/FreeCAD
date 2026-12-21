@@ -2,20 +2,21 @@
 
 #include <gtest/gtest.h>
 
-#include <QAbstractButton>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
-#include <QMessageBox>
 #include <QPointer>
 #include <QScopeGuard>
+#include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QTreeWidget>
 #include <QtTest/QTest>
 
 #include <App/Application.h>
@@ -24,6 +25,7 @@
 #include <Gui/Application.h>
 #include <Gui/Document.h>
 #include <Gui/MainWindow.h>
+#include <Gui/NotificationArea.h>
 #include <src/App/InitApplication.h>
 
 #include "CollaborationGuiTestHelpers.h"
@@ -37,29 +39,28 @@ namespace
 class ExternalChangePromptHandler: public QObject
 {
 public:
-    enum class Answer
-    {
-        Yes,
-        No
-    };
-
-    explicit ExternalChangePromptHandler(Answer initial)
-        : answer(initial)
+    ExternalChangePromptHandler()
     {
         qApp->installEventFilter(this);
+        auto* status = Gui::getMainWindow()->statusBar();
+        connect(status, &QStatusBar::messageChanged, this, [this, status](const QString& message) {
+            if (!message.contains(QStringLiteral("Your open document is unchanged."))) {
+                return;
+            }
+            ++prompts;
+            messages.append(message);
+            EXPECT_EQ(QApplication::activeModalWidget(), nullptr);
+            EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0)
+                << "A notification shown during polling must not start another poll";
+            // Allow identical messages for later file versions to emit messageChanged.
+            QTimer::singleShot(0, this, [status] { status->clearMessage(); });
+        });
     }
 
-    ~ExternalChangePromptHandler() override
-    {
-        qApp->removeEventFilter(this);
-    }
+    ~ExternalChangePromptHandler() override { qApp->removeEventFilter(this); }
 
-    Answer answer;
     int prompts {0};
-    QStringList titles;
     QStringList messages;
-    QPointer<QMessageBox> visibleWarning;
-    bool dismissAutomatically {true};
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override
@@ -67,47 +68,12 @@ protected:
         auto* dialog = qobject_cast<QDialog*>(watched);
         if (event->type() == QEvent::Show && dialog &&
             (dialog->isModal() || dialog->windowTitle() == QStringLiteral("File changed on disk"))) {
-            if (dialog->windowTitle() == QStringLiteral("File changed on disk")) {
-                EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0)
-                    << "A warning shown during polling must not start another poll";
-            }
             QPointer<QDialog> guardedDialog(dialog);
-            QTimer::singleShot(0, this, [this, guardedDialog] {
-                if (!guardedDialog) {
-                    return;
-                }
-                auto* box = qobject_cast<QMessageBox*>(guardedDialog.data());
-                if (!box || box->windowTitle() != QStringLiteral("File changed on disk")) {
-                    ADD_FAILURE() << "Unexpected modal dialog: "
+            QTimer::singleShot(0, this, [guardedDialog] {
+                if (guardedDialog) {
+                    ADD_FAILURE() << "Unexpected dialog: "
                                   << guardedDialog->windowTitle().toStdString();
                     guardedDialog->reject();
-                    return;
-                }
-                ++prompts;
-                titles.append(box->windowTitle());
-                messages.append(box->text());
-                visibleWarning = box;
-                EXPECT_TRUE(box->isVisible());
-                EXPECT_FALSE(box->isModal());
-                EXPECT_EQ(QApplication::activeModalWidget(), nullptr);
-                EXPECT_TRUE(box->testAttribute(Qt::WA_ShowWithoutActivating));
-                EXPECT_EQ(box->textFormat(), Qt::PlainText);
-                EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0)
-                    << "The same change must not open another warning";
-                if (!dismissAutomatically && !box->isModal()) {
-                    return;
-                }
-                const auto button = answer == Answer::Yes ? QMessageBox::Yes
-                                                          : QMessageBox::No;
-                auto* target = box->button(button);
-                if (!target) {
-                    target = box->button(QMessageBox::Ok);
-                }
-                if (target) {
-                    target->click();
-                }
-                else {
-                    box->reject();
                 }
             });
         }
@@ -196,6 +162,7 @@ protected:
             new Gui::Application(true);
         }
         if (!Gui::MainWindow::getInstance()) {
+            EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
             new Gui::MainWindow();
         }
     }
@@ -237,8 +204,7 @@ TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFil
         }
     });
 
-    ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::Yes);
-    prompts.dismissAutomatically = false;
+    ExternalChangePromptHandler prompts;
 
     // Touching the file without changing its bytes must not prompt.
     QFile touched(QString::fromStdString(original));
@@ -250,19 +216,56 @@ TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFil
     EXPECT_EQ(prompts.prompts, 0);
     EXPECT_EQ(featureValue(documentName), 10);
 
+    const auto* focusBefore = QApplication::focusWidget();
     replaceFileWithNewerVersion(newer, original, 30);
     ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
     EXPECT_EQ(featureValue(documentName), 10);
     ASSERT_EQ(prompts.prompts, 1);
-    ASSERT_EQ(prompts.titles.size(), 1);
-    EXPECT_NE(prompts.titles.front().indexOf(QStringLiteral("changed on disk")), -1);
     ASSERT_EQ(prompts.messages.size(), 1);
+    EXPECT_TRUE(prompts.messages.front().contains(QString::fromStdString(original)));
     EXPECT_NE(prompts.messages.front().indexOf(QStringLiteral("open document is unchanged")), -1);
-    ASSERT_TRUE(prompts.visibleWarning);
-    QTest::qWait(100);
-    EXPECT_TRUE(prompts.visibleWarning->isVisible());
     EXPECT_EQ(QApplication::activeModalWidget(), nullptr);
-    prompts.visibleWarning->close();
+    EXPECT_EQ(QApplication::focusWidget(), focusBefore);
+    for (auto* box : Gui::getMainWindow()->findChildren<QDialogButtonBox*>()) {
+        EXPECT_FALSE(box->isVisible());
+    }
+
+    // The existing notification panel retains the full path and message.
+    auto* area = dynamic_cast<Gui::NotificationArea*>(
+        Gui::getMainWindow()->statusBar()->findChild<QWidget*>(QStringLiteral("notificationArea")));
+    ASSERT_NE(area, nullptr);
+    auto* mainWindow = Gui::getMainWindow();
+    const bool wasVisible = mainWindow->isVisible();
+    const auto restoreVisibility = qScopeGuard([&] {
+        if (!wasVisible) {
+            mainWindow->hide();
+        }
+    });
+    auto* panel = mainWindow->findChild<QWidget*>(QStringLiteral("Notifications"));
+    ASSERT_NE(panel, nullptr);
+    const bool panelWasHidden = panel->isHidden();
+    const auto restorePanelVisibility = qScopeGuard([&] {
+        if (panelWasHidden) {
+            panel->hide();
+        }
+    });
+    mainWindow->show();
+    QCoreApplication::processEvents();
+    area->showNotificationsPanel();
+    QCoreApplication::processEvents();
+    panel->show();
+    QCoreApplication::processEvents();
+    auto* list = panel->findChild<QTreeWidget*>();
+    ASSERT_NE(list, nullptr);
+    bool found = false;
+    for (int i = 0; i < list->topLevelItemCount(); ++i) {
+        auto* item = list->topLevelItem(i);
+        if (item->text(1) == QStringLiteral("File changed on disk")
+            && item->text(2).contains(QString::fromStdString(original))) {
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found);
     EXPECT_NE(Gui::Application::Instance->getDocument(
                   App::GetApplication().getDocument(documentName.c_str())),
               nullptr);
@@ -292,7 +295,7 @@ TEST_F(DocumentExternalChangeTest, missingFileWarningPreservesDocumentAndUndo)
     const auto undoBefore = document->getAvailableUndos();
     ASSERT_GT(undoBefore, 0);
 
-    ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::Yes);
+    ExternalChangePromptHandler prompts;
     ASSERT_TRUE(QFile::remove(QString::fromStdString(original)));
     ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
     QTest::qWait(1300);
@@ -306,6 +309,21 @@ TEST_F(DocumentExternalChangeTest, missingFileWarningPreservesDocumentAndUndo)
     ASSERT_GT(invalid.write("not a FreeCAD document"), 0);
     invalid.close();
     ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 2; }, 5000));
+    EXPECT_EQ(featureValue(documentName), 42);
+    EXPECT_EQ(document->getAvailableUndos(), undoBefore);
+
+    // A disabled notification area still leaves a visible status-bar warning.
+    auto* area = Gui::getMainWindow()->statusBar()->findChild<QWidget*>(
+        QStringLiteral("notificationArea"));
+    ASSERT_NE(area, nullptr);
+    area->setObjectName(QStringLiteral("notificationAreaTemporarilyUnavailable"));
+    const auto restoreAreaName = qScopeGuard([&] {
+        area->setObjectName(QStringLiteral("notificationArea"));
+    });
+    ASSERT_TRUE(invalid.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_GT(invalid.write("another invalid document"), 0);
+    invalid.close();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 3; }, 5000));
     EXPECT_EQ(featureValue(documentName), 42);
     EXPECT_EQ(document->getAvailableUndos(), undoBefore);
 }
@@ -336,7 +354,7 @@ TEST_F(DocumentExternalChangeTest, warningIsSuppressedUntilNextChange)
     });
     ASSERT_EQ(featureValue(documentName), 10);
 
-    ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::Yes);
+    ExternalChangePromptHandler prompts;
     replaceFileWithNewerVersion(newer, original, 10);
     ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
     EXPECT_EQ(featureValue(documentName), 10);

@@ -88,6 +88,7 @@
 
 #include "Application.h"
 #include "AutoSaver.h"
+#include "NotificationArea.h"
 #include "DocumentPresentationCapture.h"
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 #include "private/GuiMainThreadSignalTestHooks.h"
@@ -3857,7 +3858,8 @@ App::Document* Application::reopen(App::Document* doc)
 
 int Application::checkExternalFileChanges()
 {
-    if (d->isClosing || d->checkingExternalFileChanges) {
+    auto* mainWindow = getMainWindow();
+    if (!mainWindow || d->isClosing || d->checkingExternalFileChanges) {
         return 0;
     }
     d->checkingExternalFileChanges = true;
@@ -3892,18 +3894,16 @@ int Application::checkExternalFileChanges()
     }
 
     for (const auto& file : changedFiles) {
-        auto* warning = new QMessageBox(
-            QMessageBox::Information,
-            QObject::tr("File changed on disk"),
+        const auto message =
             QObject::tr("The file '%1' has changed on disk. Your open document is unchanged.")
-                .arg(file),
-            QMessageBox::Ok,
-            getMainWindow());
-        warning->setTextFormat(Qt::PlainText);
-        warning->setWindowModality(Qt::NonModal);
-        warning->setAttribute(Qt::WA_ShowWithoutActivating);
-        warning->setAttribute(Qt::WA_DeleteOnClose);
-        warning->show();
+                .arg(file);
+        auto* status = mainWindow->statusBar();
+        if (auto* area = dynamic_cast<NotificationArea*>(
+                status->findChild<QWidget*>(QStringLiteral("notificationArea")))) {
+            area->pushNotification(QObject::tr("File changed on disk"), message,
+                                   Base::LogStyle::Notification);
+        }
+        status->showMessage(message);
     }
     return static_cast<int>(changedFiles.size());
 }
