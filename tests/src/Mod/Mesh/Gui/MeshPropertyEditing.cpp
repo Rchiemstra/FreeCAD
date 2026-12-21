@@ -82,6 +82,10 @@ protected:
     static void SetUpTestSuite()
     {
         if (!QApplication::instance()) {
+            if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")
+                && qEnvironmentVariableIsEmpty("DISPLAY")) {
+                qputenv("QT_QPA_PLATFORM", "offscreen");
+            }
             static int argc = 1;
             static char executable[] = "MeshGui_tests_run";
             static char* argv[] = {executable, nullptr};
