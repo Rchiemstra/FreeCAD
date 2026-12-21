@@ -8,6 +8,9 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentCommandHandle.h>
+#include <App/DocumentExecutionLane.h>
+#include <App/DocumentHandle.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/FeatureTest.h>
@@ -509,6 +512,81 @@ TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncCanRetryAfterAForeignFram
     EXPECT_TRUE(reachedClosing);
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
     EXPECT_EQ(closeAdmissions, 1);
+}
+
+TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncNotifiesOnlyAfterBusyCommandRetires)
+{
+    GuiThreadSignalHarness gui;
+    struct OwnerTaskCleanup
+    {
+        std::promise<void> release;
+        std::future<void> held;
+        bool released {false};
+
+        void releaseAndWait()
+        {
+            if (!released) {
+                released = true;
+                release.set_value();
+            }
+            if (held.valid()) {
+                held.wait();
+            }
+        }
+        ~OwnerTaskCleanup() { releaseAndWait(); }
+    } ownerTask;
+    int admissions = 0;
+    bool notifiedBeforeClosing = false;
+    fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](const App::Document& document) {
+                if (&document == _doc) {
+                    ++admissions;
+                    notifiedBeforeClosing =
+                        App::GetApplication().getDocument(_docName.c_str()) == _doc;
+                }
+            });
+    auto lane = _doc->executionLane();
+    ASSERT_TRUE(lane);
+    auto ownerStarted = std::make_shared<std::promise<void>>();
+    auto started = ownerStarted->get_future();
+    auto released = ownerTask.release.get_future().share();
+    ownerTask.held = lane->postToOwner([ownerStarted, released] {
+        ownerStarted->set_value();
+        released.wait();
+    });
+    const auto timeout = tests::scaledTimeout(std::chrono::seconds(5));
+    ASSERT_EQ(started.wait_for(timeout), std::future_status::ready);
+
+    auto execution = _doc->executionHandle();
+    App::DocumentCommand command;
+    command.kind = App::DocumentCommandKind::Undo;
+    command.document = execution.identity();
+    const auto outcome = execution.trySubmit(std::move(command));
+    ASSERT_TRUE(outcome.accepted());
+    App::DocumentCommandHandle busyCommand(outcome.commandId, execution.identity());
+    const std::string getDocument = "import FreeCAD\ndoc = FreeCAD.getDocument('"
+        + _docName + "')\n";
+    runPython(getDocument +
+              "try:\n"
+              "    doc.closeAsync()\n"
+              "except RuntimeError as error:\n"
+              "    assert 'lane is busy' in str(error), error\n"
+              "else:\n"
+              "    raise AssertionError('Close was admitted while a command was active')\n");
+    EXPECT_EQ(admissions, 0);
+    ownerTask.releaseAndWait();
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!busyCommand.status().terminal() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(busyCommand.status().terminal());
+
+    runPython(getDocument + "close_handle = doc.closeAsync()\n");
+    ASSERT_TRUE(gui.drainPendingTask(timeout));
+    EXPECT_EQ(admissions, 1);
+    EXPECT_TRUE(notifiedBeforeClosing);
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
 }
 
 TEST_F(PropertyMutationCloseGuardTest, SingleCloseDrainsForeignLifecyclePinWithGilHeld)

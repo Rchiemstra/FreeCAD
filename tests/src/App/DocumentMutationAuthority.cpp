@@ -10,6 +10,7 @@
 #include <App/FeatureTest.h>
 #include <App/MutationClassification.h>
 #include <App/PropertyLinks.h>
+#include <App/RecoveryAdmission.h>
 #include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Exception.h>
 #include <Base/Tools.h>
@@ -189,6 +190,118 @@ TEST_F(CollaborationAuthorityRemovalTest,
     });
     LivePresentationRefreshScope afterUnwind;
     EXPECT_TRUE(afterUnwind.acquired());
+}
+
+struct AdmissionContender
+{
+    explicit AdmissionContender(Document& document)
+        : _thread([this, &document] {
+            while (!_stop.load(std::memory_order_relaxed)) {
+                try {
+                    beginAtomicPresentationMutationTarget(document);
+                    endAtomicPresentationMutationTarget(document);
+                    _admitted.fetch_add(1, std::memory_order_relaxed);
+                }
+                catch (const LivePresentationRefreshInProgress&) {
+                    _attempts.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        })
+    {}
+
+    ~AdmissionContender()
+    {
+        _stop.store(true, std::memory_order_relaxed);
+        _thread.join();
+    }
+
+    void waitForContention() const
+    {
+        while (_attempts.load(std::memory_order_relaxed) < 10) {
+            std::this_thread::yield();
+        }
+    }
+
+    int admitted() const
+    {
+        return _admitted.load(std::memory_order_relaxed);
+    }
+
+    std::atomic<bool> _stop {false};
+    std::atomic<int> _attempts {0};
+    std::atomic<int> _admitted {0};
+    std::thread _thread;
+};
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       nestedLivePresentationRefreshSucceedsUnderAdmissionMutexContention)
+{
+    {
+        LivePresentationRefreshScope outer;
+        ASSERT_TRUE(outer.acquired());
+        AdmissionContender contender(document());
+        contender.waitForContention();
+
+        int nestedFailures = 0;
+        for (int i = 0; i < 5000; ++i) {
+            LivePresentationRefreshScope inner;
+            if (!inner.acquired()) {
+                ++nestedFailures;
+            }
+            else {
+                LivePresentationRefreshScope deep;
+                if (!deep.acquired()) {
+                    ++nestedFailures;
+                }
+            }
+        }
+        EXPECT_EQ(nestedFailures, 0);
+        EXPECT_EQ(contender.admitted(), 0);
+    }
+
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       nestedLivePresentationRefreshInsideRecoveryAdmissionUnderContention)
+{
+    const auto verifyNestedScopes = [&] {
+        AdmissionContender contender(document());
+        contender.waitForContention();
+        int nestedFailures = 0;
+        for (int i = 0; i < 5000; ++i) {
+            LivePresentationRefreshScope inner;
+            if (!inner.acquired()) {
+                ++nestedFailures;
+            }
+        }
+        EXPECT_EQ(nestedFailures, 0);
+        EXPECT_EQ(contender.admitted(), 0);
+    };
+
+    {
+        RecoveryAdmission recovery;
+        ASSERT_TRUE(recovery.tryAcquire());
+        verifyNestedScopes();
+    }
+
+    std::atomic<bool> workerDone {false};
+    std::thread worker([&] {
+        RecoveryAdmission recovery;
+        recovery.acquire();
+        verifyNestedScopes();
+        workerDone.store(true, std::memory_order_release);
+    });
+    worker.join();
+    EXPECT_TRUE(workerDone.load(std::memory_order_acquire));
+
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
 }
 
 TEST_F(CollaborationAuthorityRemovalTest,
