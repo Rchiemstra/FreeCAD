@@ -247,6 +247,8 @@ struct DocumentP
     // so periodic external-change polling can skip hashing unchanged files.
     // Synchronizes canonical file identity and metadata with GUI polling.
     mutable std::mutex canonicalFileMetadataMutex;
+    // Defers external-change polls until save bookkeeping has finished.
+    unsigned int fileSavesInProgress {0};
     std::int64_t canonicalFileSize {-1};
     std::int64_t canonicalFileModifiedMs {-1};
     std::optional<TransactionFileChangeState> activeTransactionFileChanges;

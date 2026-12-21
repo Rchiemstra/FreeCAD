@@ -29,11 +29,36 @@
 
 #include "CollaborationGuiTestHelpers.h"
 
+#include <atomic>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 
 namespace
 {
+
+// The checkpoint runs on the saving owner thread after installation and before
+// canonical metadata is updated; it never calls GUI code from that thread.
+std::atomic<App::Document*> saveCheckpointDocument {nullptr};
+std::atomic<int> saveCheckpointDeferred {-1};
+
+void failPostSaveMaintenance(App::Internal::DocumentPostDurableSaveCheckpoint checkpoint)
+{
+    if (checkpoint == App::Internal::DocumentPostDurableSaveCheckpoint::BeforeProgramVersionUpdate) {
+        throw std::runtime_error("test post-save maintenance failure");
+    }
+}
+
+void observeInstalledSave(App::Internal::DocumentPostDurableSaveCheckpoint checkpoint)
+{
+    if (checkpoint != App::Internal::DocumentPostDurableSaveCheckpoint::BeforeProgramVersionUpdate) {
+        return;
+    }
+    if (auto* document = saveCheckpointDocument.load()) {
+        const auto result = document->externalFileChange({});
+        saveCheckpointDeferred.store(!result.has_value() ? 1 : 0);
+    }
+}
 
 class ExternalChangePromptHandler: public QObject
 {
@@ -388,6 +413,117 @@ TEST_F(DocumentExternalChangeTest, warningIsSuppressedUntilNextChange)
     ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
     EXPECT_EQ(prompts.prompts, 3);
     EXPECT_EQ(featureValue(documentName), 10);
+}
+
+TEST_F(DocumentExternalChangeTest, installedOwnSaveIsDeferredUntilMetadataCommit)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto original = saveFeatureDocument(directory, "original.FCStd", 10);
+    const auto newer = saveFeatureDocument(directory, "newer.FCStd", 99);
+    ASSERT_FALSE(original.empty());
+    ASSERT_FALSE(newer.empty());
+
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    auto* document = App::GetApplication().openDocument(original.c_str(), flags);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    const auto closeDocument = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(name.c_str())) {
+            App::GetApplication().closeDocument(name.c_str());
+        }
+    });
+    document->openTransaction("local edit");
+    static_cast<App::FeatureTest*>(document->getObject("Box"))->Integer.setValue(42);
+    document->commitTransaction();
+    const auto undoBefore = document->getAvailableUndos();
+    ASSERT_GT(undoBefore, 0);
+    ExternalChangePromptHandler prompts;
+
+    saveCheckpointDeferred.store(-1);
+    saveCheckpointDocument.store(document);
+    App::Internal::setDocumentPostDurableSaveCheckpointHookForTesting(observeInstalledSave);
+    const auto resetHook = qScopeGuard([] {
+        App::Internal::setDocumentPostDurableSaveCheckpointHookForTesting(nullptr);
+        saveCheckpointDocument.store(nullptr);
+    });
+    const auto outcome = Gui::Test::saveWithOutcomeWithoutBlockingGui(*document);
+    App::Internal::setDocumentPostDurableSaveCheckpointHookForTesting(nullptr);
+    saveCheckpointDocument.store(nullptr);
+
+    EXPECT_EQ(outcome.disposition, App::DocumentSaveDisposition::Written);
+    EXPECT_EQ(saveCheckpointDeferred.load(), 1)
+        << "polling must defer after this document's bytes are installed";
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
+    EXPECT_EQ(prompts.prompts, 0);
+    EXPECT_EQ(featureValue(name), 42);
+    EXPECT_EQ(document->getAvailableUndos(), undoBefore);
+
+    // saveCopy is synchronous on the calling thread. Its start notification
+    // lets the GUI poll deterministically without any cross-thread scheduling.
+    auto* guiDocument = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(guiDocument, nullptr);
+    guiDocument->acknowledgeExternalFileChange("previously acknowledged");
+    int duringCopy = -1;
+    auto connection = document->signalStartSave.connect(
+        [&](const App::Document&, const std::string&) {
+            duringCopy = Gui::Application::Instance->checkExternalFileChanges();
+        });
+    const auto disconnect = qScopeGuard([&] { connection.disconnect(); });
+    const auto copy = QDir(directory.path()).filePath("copy.FCStd").toStdString();
+    EXPECT_TRUE(document->saveCopy(copy.c_str()));
+    connection.disconnect();
+    EXPECT_EQ(duringCopy, 0);
+    EXPECT_EQ(guiDocument->acknowledgedExternalFileChangeSignature(), "previously acknowledged");
+    EXPECT_EQ(featureValue(name), 42);
+    EXPECT_EQ(document->getAvailableUndos(), undoBefore);
+
+    // An existing post-install failure hook verifies the save marker retires
+    // after late maintenance failures, once durable metadata is recorded.
+    document->openTransaction("second local edit");
+    static_cast<App::FeatureTest*>(document->getObject("Box"))->Integer.setValue(43);
+    document->commitTransaction();
+    const auto secondUndoCount = document->getAvailableUndos();
+    App::Internal::setDocumentPostDurableSaveCheckpointHookForTesting(failPostSaveMaintenance);
+    const auto warned = Gui::Test::saveWithOutcomeWithoutBlockingGui(*document);
+    App::Internal::setDocumentPostDurableSaveCheckpointHookForTesting(nullptr);
+    EXPECT_EQ(warned.disposition, App::DocumentSaveDisposition::Written);
+    EXPECT_FALSE(warned.warnings.empty());
+    const auto unchanged = document->externalFileChange({});
+    ASSERT_TRUE(unchanged.has_value());
+    EXPECT_TRUE(unchanged->second.empty());
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
+    EXPECT_EQ(featureValue(name), 43);
+    EXPECT_EQ(document->getAvailableUndos(), secondUndoCount);
+
+    replaceFileWithNewerVersion(newer, original, 20);
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
+    EXPECT_EQ(prompts.prompts, 1);
+    EXPECT_EQ(featureValue(name), 43);
+    EXPECT_EQ(document->getAvailableUndos(), secondUndoCount);
+
+    // A conflicting save still refuses to replace the external version, and
+    // retiring its marker must allow subsequent polls to see that version.
+    document->openTransaction("edit after external change");
+    static_cast<App::FeatureTest*>(document->getObject("Box"))->Integer.setValue(44);
+    document->commitTransaction();
+    const auto conflictUndoCount = document->getAvailableUndos();
+    const auto conflict = Gui::Test::saveWithOutcomeWithoutBlockingGui(*document);
+    EXPECT_EQ(conflict.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_EQ(conflict.errorCode, "DESTINATION_CHANGED");
+    const auto changed = document->externalFileChange({});
+    ASSERT_TRUE(changed.has_value());
+    EXPECT_FALSE(changed->second.empty());
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
+    EXPECT_EQ(prompts.prompts, 1);
+    EXPECT_EQ(featureValue(name), 44);
+    EXPECT_EQ(document->getAvailableUndos(), conflictUndoCount);
+    QFile disk(QString::fromStdString(original));
+    QFile expected(QString::fromStdString(newer));
+    ASSERT_TRUE(disk.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(expected.open(QIODevice::ReadOnly));
+    EXPECT_EQ(disk.readAll(), expected.readAll());
 }
 
 }  // namespace

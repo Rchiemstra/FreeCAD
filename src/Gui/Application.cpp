@@ -3877,8 +3877,11 @@ int Application::checkExternalFileChanges()
             if (guiDoc->isAboutToClose()) {
                 continue;
             }
-            const auto [filePath, signature] =
-                appDoc->externalFileChange(guiDoc->externalFileChangePath());
+            const auto change = appDoc->externalFileChange(guiDoc->externalFileChangePath());
+            if (!change) {
+                continue;
+            }
+            const auto& [filePath, signature] = *change;
             if (signature.empty()) {
                 if (!guiDoc->acknowledgedExternalFileChangeSignature().empty()) {
                     guiDoc->acknowledgeExternalFileChange({});

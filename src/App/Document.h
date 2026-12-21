@@ -591,8 +591,9 @@ public:
     /// Return whether the last canonical save attempt failed.
     [[nodiscard]] bool lastCanonicalSaveFailed() const;
 
-    /// Return the canonical file path and changed-content signature, or an empty pair.
-    [[nodiscard]] std::pair<std::string, std::string> externalFileChange(
+    /// Return no result while a save is in progress, an empty pair when unchanged,
+    /// or the canonical file path and changed-content signature.
+    [[nodiscard]] std::optional<std::pair<std::string, std::string>> externalFileChange(
         const std::string& guiPath) const;
 
     /// Return the intent of the serialization currently emitting legacy save signals.
