@@ -9,11 +9,18 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/MainThreadSignal.h>
+#include <App/TranslationQtBridge.h>
+#include <Base/Translation.h>
 #include <Base/PyObjectBase.h>
 #include <stdexcept>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 
+#include <QCoreApplication>
+#include <QEvent>
+#include <QEventLoop>
+#include <QTimer>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -23,10 +30,14 @@
 #include <QTemporaryDir>
 
 #include <algorithm>
+#include <chrono>
+#include <future>
+#include <memory>
 #include <filesystem>
 #include <initializer_list>
 #include <list>
 #include <string>
+#include <utility>
 #include <vector>
 
 
@@ -80,6 +91,154 @@ TEST_F(ApplicationTest, fCustomSyntaxEmptyIn)
     Spr exp {"", ""};
     EXPECT_EQ(res, exp);
 };
+
+TEST(ApplicationCommandLineTest, QueuedTranslatorOperationsReleasePromises)
+{
+    using namespace std::chrono_literals;
+    int argc = 1;
+    char executable[] = "App_tests_run";
+    char* argv[] = {executable, nullptr};
+    std::unique_ptr<QCoreApplication> application;
+    if (!QCoreApplication::instance()) {
+        application = std::make_unique<QCoreApplication>(argc, argv);
+    }
+
+    constexpr auto childMarker = "FREECAD_TEST_TRANSLATOR_QUEUE_CHILD";
+    if (!qEnvironmentVariableIsSet(childMarker)) {
+        QTemporaryDir directory;
+        ASSERT_TRUE(directory.isValid());
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QString::fromLatin1(childMarker), QStringLiteral("1"));
+        for (const auto* name : {"HOME", "FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
+            environment.insert(QString::fromLatin1(name), directory.path());
+        }
+        environment.remove(QStringLiteral("GTEST_TOTAL_SHARDS"));
+        environment.remove(QStringLiteral("GTEST_SHARD_INDEX"));
+        environment.remove(QStringLiteral("GTEST_SHARD_STATUS_FILE"));
+        QProcess child;
+        child.setProcessEnvironment(environment);
+        child.start(QCoreApplication::applicationFilePath(),
+                    {QStringLiteral("--gtest_filter=ApplicationCommandLineTest.QueuedTranslatorOperationsReleasePromises")});
+        ASSERT_TRUE(child.waitForStarted());
+        if (!child.waitForFinished(15000)) {
+            child.kill();
+            child.waitForFinished();
+            FAIL() << "Normal queued translation test did not finish";
+        }
+        auto output = child.readAllStandardOutput() + child.readAllStandardError();
+        ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << output.toStdString();
+        EXPECT_EQ(child.exitCode(), 0) << output.toStdString();
+        EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.toStdString();
+        return;
+    }
+
+    tests::initApplication();
+    ASSERT_FALSE(App::MainThreadSignalConfig::hasHooks());
+    using App::TranslationQtBridgeDetail::queueOnObject;
+    QObject receiver;
+    bool invoked = false;
+    auto result = queueOnObject(&receiver, [&invoked] { invoked = true; return true; });
+    ASSERT_EQ(result.wait_for(0s), std::future_status::timeout);
+    QCoreApplication::sendPostedEvents(&receiver, QEvent::MetaCall);
+    ASSERT_EQ(result.wait_for(0s), std::future_status::ready);
+    EXPECT_TRUE(result.get());
+    EXPECT_TRUE(invoked);
+
+    auto failure = queueOnObject(&receiver, []() -> bool { throw std::runtime_error("queued failure"); });
+    QCoreApplication::sendPostedEvents(&receiver, QEvent::MetaCall);
+    ASSERT_EQ(failure.wait_for(0s), std::future_status::ready);
+    EXPECT_THROW(failure.get(), std::runtime_error);
+
+    std::future<bool> cancelled;
+    invoked = false;
+    {
+        QObject localReceiver;
+        cancelled = queueOnObject(&localReceiver, [&invoked] { invoked = true; return true; });
+        ASSERT_EQ(cancelled.wait_for(0s), std::future_status::timeout);
+    }
+    EXPECT_FALSE(invoked);
+    ASSERT_EQ(cancelled.wait_for(0s), std::future_status::ready);
+    EXPECT_FALSE(cancelled.get());
+
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto missingFile = directory.filePath(QStringLiteral("absent.qm")).toStdString();
+    QEventLoop loop;
+    auto normal = std::async(std::launch::async, [&loop, missingFile] {
+        const bool installed = Base::Translation::installTranslator(missingFile);
+        const bool removed = Base::Translation::removeTranslators({});
+        QMetaObject::invokeMethod(&loop, &QEventLoop::quit, Qt::QueuedConnection);
+        return !installed && removed;
+    });
+    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+    if (normal.wait_for(0s) != std::future_status::ready) {
+        loop.exec();
+    }
+    ASSERT_EQ(normal.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(normal.get());
+
+    QCoreApplication* app = QCoreApplication::instance();
+    ASSERT_NE(app, nullptr);
+    struct SwallowAppMetaCall final : QObject
+    {
+        QObject* target;
+        int swallowed = 0;
+
+        explicit SwallowAppMetaCall(QObject* targetObject)
+            : target(targetObject)
+        {}
+
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (watched == target && event->type() == QEvent::MetaCall) {
+                ++swallowed;
+                return true;
+            }
+            return QObject::eventFilter(watched, event);
+        }
+    };
+    auto expectCancelled = [app](auto operation) {
+        SwallowAppMetaCall filter(app);
+        app->installEventFilter(&filter);
+        auto removeFilter = qScopeGuard([app, &filter] {
+            app->removeEventFilter(&filter);
+        });
+
+        bool timedOut = false;
+        QEventLoop cancelLoop;
+        QTimer timeout;
+        timeout.setSingleShot(true);
+        QObject::connect(&timeout, &QTimer::timeout, &cancelLoop, [&cancelLoop, &timedOut] {
+            timedOut = true;
+            cancelLoop.quit();
+        });
+        auto result = std::async(
+            std::launch::async,
+            [&cancelLoop, operation = std::move(operation)]() mutable {
+                auto quitLoop = qScopeGuard([&cancelLoop] {
+                    QMetaObject::invokeMethod(&cancelLoop, &QEventLoop::quit, Qt::QueuedConnection);
+                });
+                return operation();
+            }
+        );
+        timeout.start(5000);
+        if (result.wait_for(0s) != std::future_status::ready) {
+            cancelLoop.exec();
+        }
+        timeout.stop();
+        ASSERT_FALSE(timedOut);
+        ASSERT_EQ(result.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(filter.swallowed, 1);
+        EXPECT_FALSE(result.get());
+    };
+
+    ASSERT_NO_FATAL_FAILURE(expectCancelled([missingFile] {
+        return Base::Translation::installTranslator(missingFile);
+    }));
+    ASSERT_NO_FATAL_FAILURE(expectCancelled([] {
+        return Base::Translation::removeTranslators({});
+    }));
+}
 
 TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
 {

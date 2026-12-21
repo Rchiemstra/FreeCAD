@@ -249,6 +249,7 @@ private:
     void slotChangedViewObject(const Gui::ViewProvider&, const App::Property&);
     void slotStartOpenDocument();
     void slotFinishOpenDocument();
+    void deleteObjectItems();
     void _slotDeleteObject(const Gui::ViewProviderDocumentObject&, DocumentItem* deletingDoc);
     void slotDeleteObject(const Gui::ViewProviderDocumentObject&);
     void slotChangeObject(const Gui::ViewProviderDocumentObject&, const App::Property& prop);

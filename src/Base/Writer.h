@@ -97,6 +97,8 @@ public:
     //@{
     /// add a write request of a persistent object
     std::string addFile(const char* Name, const Base::Persistence* Object);
+    /// check whether a file with this name is already scheduled for writing
+    bool hasFile(const std::string& Name) const;
     /// process the requested file storing
     virtual void writeFiles() = 0;
     /// Set mode

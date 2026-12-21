@@ -92,6 +92,32 @@ TEST_F(CollaborationAuthorityRemovalTest, ordinaryDocumentOperationsNeedNoExtern
     EXPECT_NO_THROW(document().removeObject(object->getNameInDocument()));
 }
 
+TEST_F(CollaborationAuthorityRemovalTest, failedUnsavedExternalLinkReleasesSetterAdmission)
+{
+    auto* owner = document().addObject<DocumentObject>("Owner");
+    auto* localTarget = document().addObject<DocumentObject>("LocalTarget");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NE(localTarget, nullptr);
+    auto* link = dynamic_cast<PropertyXLink*>(
+        owner->addDynamicProperty("App::PropertyXLink", "Target"));
+    ASSERT_NE(link, nullptr);
+
+    const auto foreignName = GetApplication().getUniqueDocumentName("UnsavedLinkTarget");
+    auto* foreign = GetApplication().newDocument(foreignName.c_str());
+    ASSERT_NE(foreign, nullptr);
+    Base::ScopeGuard closeForeign([&] { GetApplication().closeDocument(foreignName.c_str()); });
+    auto* foreignTarget = foreign->addObject<DocumentObject>("Target");
+    ASSERT_NE(foreignTarget, nullptr);
+    EXPECT_THROW(link->setValue(foreignTarget), Base::RuntimeError);
+
+    EXPECT_NO_THROW(link->setValue(localTarget));
+    EXPECT_EQ(link->getValue(), localTarget);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
 TEST_F(CollaborationAuthorityRemovalTest, atomicPresentationStillRejectsCrossDocumentMutation)
 {
     const std::string otherName = "CollaborationAuthorityRemovalOther";

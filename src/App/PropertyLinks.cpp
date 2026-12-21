@@ -4773,6 +4773,7 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
 
     auto attachment = prepareXLinkAttachment(
         *this, lValue ? lValue->_recomputeBacklinkTarget : nullptr);
+    CollaborationPropertyMutationScope mutationScope(ownerDocument);
     aboutToSetValue();
 
     DocInfoPtr info;
@@ -4862,6 +4863,7 @@ void PropertyXLink::setValue(std::string&& filename,
         return;
     }
     setFlag(LinkDetached, false);
+    CollaborationPropertyMutationScope mutationScope(owner->getDocument());
     aboutToSetValue();
     if (binding.info) {
         binding.registerLink(*this, targetAccess ? targetAccess->document() : nullptr);
