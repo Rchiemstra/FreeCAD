@@ -3,8 +3,22 @@
 #ifndef APP_TRANSLATIONQTBRIDGE_H
 #define APP_TRANSLATIONQTBRIDGE_H
 
+#include <FCGlobal.h>
+
+#include <functional>
+#include <future>
+
+class QObject;
+
 namespace App
 {
+
+namespace TranslationQtBridgeDetail
+{
+
+AppExport std::future<bool> queueOnObject(QObject* receiver, std::function<bool()> operation);
+
+}  // namespace TranslationQtBridgeDetail
 
 void installTranslationQtBridge();
 

@@ -490,6 +490,64 @@ TEST_F(RecomputeHandleTest, zeroTimeoutObservesNonterminalWorkAndCancellationTer
     EXPECT_FALSE(handle->cancel("already terminal"));
 }
 
+TEST_F(RecomputeHandleTest, concurrentLongWaitDoesNotExtendShorterWaitTimeout)
+{
+    auto handle = blockingHandle();
+    ASSERT_TRUE(_blocking->waitUntilStarted());
+
+    std::jthread longWaiter([&] {
+        static_cast<void>(handle->wait(tests::scaledTimeout(5s)));
+    });
+    // Let the long waiter occupy the owner with a wait round.
+    std::this_thread::sleep_for(tests::scaledTimeout(100ms));
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool shortReturned {false};
+    App::DocumentRecomputeSnapshot shortSnapshot;
+    std::jthread shortWaiter([&] {
+        const auto snapshot = handle->wait(tests::scaledTimeout(50ms));
+        {
+            std::lock_guard lock(mutex);
+            shortSnapshot = snapshot;
+            shortReturned = true;
+        }
+        changed.notify_all();
+    });
+    bool returnedWithinBudget = false;
+    {
+        std::unique_lock lock(mutex);
+        returnedWithinBudget = changed.wait_for(
+            lock, tests::scaledTimeout(400ms), [&] { return shortReturned; });
+    }
+
+    _blocking->release();
+    longWaiter.join();
+    shortWaiter.join();
+
+    EXPECT_TRUE(returnedWithinBudget)
+        << "the short wait was held behind the long waiter's timeout";
+    EXPECT_FALSE(shortSnapshot.terminal());
+}
+
+TEST_F(RecomputeHandleTest, waitReportsClosedSnapshotAfterCoordinatorEvictsPlan)
+{
+    const auto id = _document->recomputeCoordinator().submit({});
+    App::RecomputeHandle handle(*_document, id);
+    for (int attempt = 0;
+         attempt < 256 && _document->recomputeCoordinator().status(id).has_value();
+         ++attempt) {
+        static_cast<void>(_document->recomputeCoordinator().submit({}));
+    }
+    ASSERT_FALSE(_document->recomputeCoordinator().status(id).has_value());
+
+    const auto snapshot = handle.wait(0ms);
+    EXPECT_EQ(snapshot.id, id);
+    EXPECT_TRUE(snapshot.terminal());
+    EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Cancelled);
+    EXPECT_EQ(snapshot.diagnostic, "recompute document is no longer live");
+}
+
 TEST_F(RecomputeHandleTest, canonicalSaveRefusesActiveRecomputeWithoutReplacingTheFile)
 {
     auto* feature = _document->addObject<App::FeatureTestColumn>("PendingSaveFeature");
