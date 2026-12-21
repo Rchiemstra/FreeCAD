@@ -83,10 +83,10 @@ public:
     void importFrom(const char* FileName, const char* DocName, const char* Module);
     /// Export objects from the document DocName to a single file
     void exportTo(const char* FileName, const char* DocName, const char* Module);
-    /// Reload a document from disk, partially or in full.
+    /// Reload a partial opened document
     App::Document* reopen(App::Document* doc);
-    /// Prompt to reload open documents whose canonical file changed on disk.
-    /// Returns the number of prompts shown.
+    /// Warn when an open document's canonical file changed on disk.
+    /// Returns the number of warnings shown.
     int checkExternalFileChanges();
     /// Prompt about recomputing if needed
     static void checkForRecomputes();

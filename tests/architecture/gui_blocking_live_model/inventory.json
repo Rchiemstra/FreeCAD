@@ -344,14 +344,6 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
-      "evidence": "App::Document* appDoc = App::GetApplication().getDocument(name.c_str());"
-    },
-    {
-      "path": "src/Gui/Application.cpp",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "Gui",
-      "disposition": "investigate",
       "evidence": "App::Document* child = App::GetApplication().getDocument(cand.name.c_str());"
     },
     {
@@ -385,14 +377,6 @@
       "subsystem": "Gui",
       "disposition": "investigate",
       "evidence": "for (auto doc : App::GetApplication().getDocuments()) {"
-    },
-    {
-      "path": "src/Gui/Application.cpp",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "Gui",
-      "disposition": "investigate",
-      "evidence": "for (const auto* appDoc : App::GetApplication().getDocuments()) {"
     },
     {
       "path": "src/Gui/Application.cpp",

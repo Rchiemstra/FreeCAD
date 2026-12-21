@@ -76,7 +76,11 @@ protected:
                 messages.append(box->text());
                 const auto button = answer == Answer::Yes ? QMessageBox::Yes
                                                           : QMessageBox::No;
-                if (auto* target = box->button(button)) {
+                auto* target = box->button(button);
+                if (!target) {
+                    target = box->button(QMessageBox::Ok);
+                }
+                if (target) {
                     target->click();
                 }
                 else {
@@ -150,11 +154,6 @@ int featureValue(const std::string& documentName)
     return static_cast<App::FeatureTest*>(object)->Integer.getValue();
 }
 
-bool waitForFeatureValue(const std::string& documentName, int expected)
-{
-    return QTest::qWaitFor([&] { return featureValue(documentName) == expected; }, 5000);
-}
-
 class DocumentExternalChangeTest: public ::testing::Test
 {
 protected:
@@ -179,38 +178,7 @@ protected:
     }
 };
 
-TEST_F(DocumentExternalChangeTest, reopenReloadsFullDocumentFromDisk)
-{
-    QTemporaryDir directory;
-    ASSERT_TRUE(directory.isValid());
-    const auto original = saveFeatureDocument(directory, "original.FCStd", 10);
-    const auto newer = saveFeatureDocument(directory, "newer.FCStd", 99);
-    ASSERT_FALSE(original.empty());
-    ASSERT_FALSE(newer.empty());
-
-    App::DocumentInitFlags flags;
-    flags.createView = false;
-    auto* document = App::GetApplication().openDocument(original.c_str(), flags);
-    ASSERT_NE(document, nullptr);
-    const std::string documentName = document->getName();
-    const auto closeDocument = qScopeGuard([&] {
-        if (App::GetApplication().getDocument(documentName.c_str())) {
-            App::GetApplication().closeDocument(documentName.c_str());
-        }
-    });
-    ASSERT_EQ(featureValue(documentName), 10);
-
-    ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::No);
-    replaceFileWithNewerVersion(newer, original, 10);
-
-    auto* reloaded = Gui::Application::Instance->reopen(
-        App::GetApplication().getDocument(documentName.c_str()));
-    ASSERT_NE(reloaded, nullptr);
-    EXPECT_EQ(featureValue(documentName), 99);
-    EXPECT_NE(Gui::Application::Instance->getDocument(reloaded), nullptr);
-}
-
-TEST_F(DocumentExternalChangeTest, timerPromptsAndReloadsFullDocumentWhenFileChangedOnDisk)
+TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFileChangedOnDisk)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -257,18 +225,19 @@ TEST_F(DocumentExternalChangeTest, timerPromptsAndReloadsFullDocumentWhenFileCha
     EXPECT_EQ(featureValue(documentName), 10);
 
     replaceFileWithNewerVersion(newer, original, 30);
-    ASSERT_TRUE(waitForFeatureValue(documentName, 99));
+    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
+    EXPECT_EQ(featureValue(documentName), 10);
     ASSERT_EQ(prompts.prompts, 1);
     ASSERT_EQ(prompts.titles.size(), 1);
     EXPECT_NE(prompts.titles.front().indexOf(QStringLiteral("changed on disk")), -1);
     ASSERT_EQ(prompts.messages.size(), 1);
-    EXPECT_NE(prompts.messages.front().indexOf(QStringLiteral("Reload it?")), -1);
+    EXPECT_NE(prompts.messages.front().indexOf(QStringLiteral("has not been reloaded")), -1);
     EXPECT_NE(Gui::Application::Instance->getDocument(
                   App::GetApplication().getDocument(documentName.c_str())),
               nullptr);
 }
 
-TEST_F(DocumentExternalChangeTest, missingFileReloadFailureIsAcknowledged)
+TEST_F(DocumentExternalChangeTest, missingFileWarningPreservesDocumentAndUndo)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -286,14 +255,31 @@ TEST_F(DocumentExternalChangeTest, missingFileReloadFailureIsAcknowledged)
         }
     });
 
+    document->openTransaction("local edit");
+    static_cast<App::FeatureTest*>(document->getObject("Box"))->Integer.setValue(42);
+    document->commitTransaction();
+    const auto undoBefore = document->getAvailableUndos();
+    ASSERT_GT(undoBefore, 0);
+
     ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::Yes);
     ASSERT_TRUE(QFile::remove(QString::fromStdString(original)));
     ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
     QTest::qWait(1300);
     EXPECT_EQ(prompts.prompts, 1);
+    EXPECT_EQ(featureValue(documentName), 42);
+    EXPECT_EQ(document->getAvailableUndos(), undoBefore);
+
+    // Invalid replacement bytes also produce a warning without opening them.
+    QFile invalid(QString::fromStdString(original));
+    ASSERT_TRUE(invalid.open(QIODevice::WriteOnly));
+    ASSERT_GT(invalid.write("not a FreeCAD document"), 0);
+    invalid.close();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 2; }, 5000));
+    EXPECT_EQ(featureValue(documentName), 42);
+    EXPECT_EQ(document->getAvailableUndos(), undoBefore);
 }
 
-TEST_F(DocumentExternalChangeTest, decliningReloadSuppressesRepeatUntilNextChange)
+TEST_F(DocumentExternalChangeTest, warningIsSuppressedUntilNextChange)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -324,7 +310,7 @@ TEST_F(DocumentExternalChangeTest, decliningReloadSuppressesRepeatUntilNextChang
     ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
     EXPECT_EQ(featureValue(documentName), 10);
 
-    // Declining keeps the document unchanged and suppresses the same change.
+    // The warning leaves the document unchanged and suppresses the same change.
     QTest::qWait(1300);
     EXPECT_EQ(prompts.prompts, 1);
 
@@ -341,10 +327,9 @@ TEST_F(DocumentExternalChangeTest, decliningReloadSuppressesRepeatUntilNextChang
     EXPECT_EQ(prompts.prompts, 2);
 
     // The previously acknowledged bytes prompt again after that reset.
-    prompts.answer = ExternalChangePromptHandler::Answer::Yes;
     replaceFileWithNewerVersion(newest, original, 40);
-    ASSERT_TRUE(waitForFeatureValue(documentName, 77));
-    EXPECT_EQ(prompts.prompts, 3);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 3; }, 5000));
+    EXPECT_EQ(featureValue(documentName), 10);
 }
 
 }  // namespace

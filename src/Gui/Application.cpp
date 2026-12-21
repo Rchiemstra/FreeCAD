@@ -3803,20 +3803,20 @@ App::Document* Application::reopen(App::Document* doc)
             }
         }
 
+        if (docs.empty()) {
+            Document* gdoc = getDocument(doc);
+            if (gdoc) {
+                setActiveDocument(gdoc);
+                if (!gdoc->setActiveView()) {
+                    gdoc->setActiveView(nullptr, View3DInventor::getClassTypeId());
+                }
+            }
+            return doc;
+        }
+
         for (auto& file : docs) {
             App::DocumentInitFlags initFlags {.createView = false};
             App::GetApplication().openDocument(file.c_str(), initFlags);
-        }
-
-        // A full document is reloaded in place; restore() emits the delete/new
-        // document signals that rebuild the Gui::Document and its views.
-        if (auto* oldGui = getDocument(doc)) {
-            untouchedDocs.erase(oldGui);
-        }
-        doc->restore();
-        if (Document* gdoc = getDocument(doc)) {
-            setActiveDocument(gdoc);
-            gdoc->setActiveView(nullptr, View3DInventor::getClassTypeId());
         }
     }
 
@@ -3863,60 +3863,41 @@ int Application::checkExternalFileChanges()
     d->checkingExternalFileChanges = true;
     auto reset = qScopeGuard([this] { d->checkingExternalFileChanges = false; });
 
-    std::vector<std::string> names;
-    for (const auto* appDoc : App::GetApplication().getDocuments()) {
-        const auto* guiDoc = getDocument(appDoc);
-        if (guiDoc && !guiDoc->isAboutToClose()) {
-            names.emplace_back(appDoc->getName());
+    std::vector<QString> changedFiles;
+    {
+        // Defer this optional read while model mutations are active. Copy the
+        // filenames and acknowledge the changes before showing a modal dialog,
+        // which can process events that close or replace documents.
+        App::LivePresentationRefreshScope refresh;
+        if (!refresh.acquired()) {
+            return 0;
         }
-    }
-
-    int prompted = 0;
-    for (const auto& name : names) {
-        App::Document* appDoc = App::GetApplication().getDocument(name.c_str());
-        Gui::Document* guiDoc = getDocument(appDoc);
-        if (!appDoc || !guiDoc || guiDoc->isAboutToClose()) {
-            continue;
-        }
-        const std::string signature = appDoc->externalFileChangeSignature();
-        if (signature.empty()) {
-            if (!guiDoc->acknowledgedExternalFileChangeSignature().empty()) {
-                guiDoc->acknowledgeExternalFileChange({});
+        for (const auto& [appDoc, guiDoc] : d->documents) {
+            if (guiDoc->isAboutToClose()) {
+                continue;
             }
-            continue;
-        }
-        if (guiDoc->acknowledgedExternalFileChangeSignature() == signature) {
-            continue;
-        }
-
-        ++prompted;
-        const auto answer = QMessageBox::question(
-            getMainWindow(),
-            QObject::tr("File changed on disk"),
-            QObject::tr("The file '%1' has changed on disk.\n\nReload it?")
-                .arg(QString::fromStdString(appDoc->FileName.getStrValue())),
-            QMessageBox::Yes | QMessageBox::No,
-            QMessageBox::Yes);
-        if (answer == QMessageBox::Yes) {
-            try {
-                reopen(appDoc);
-            }
-            catch (const Base::Exception& e) {
-                e.reportException();
-                if (auto* currentGui = getDocument(name.c_str())) {
-                    currentGui->acknowledgeExternalFileChange(signature);
+            const std::string signature = appDoc->externalFileChangeSignature();
+            if (signature.empty()) {
+                if (!guiDoc->acknowledgedExternalFileChangeSignature().empty()) {
+                    guiDoc->acknowledgeExternalFileChange({});
                 }
+                continue;
             }
-            catch (const std::exception& e) {
-                Base::Console().error("Failed to reload document '{}': {}\n", name, e.what());
-                if (auto* currentGui = getDocument(name.c_str())) {
-                    currentGui->acknowledgeExternalFileChange(signature);
-                }
+            if (guiDoc->acknowledgedExternalFileChangeSignature() == signature) {
+                continue;
             }
-        }
-        else {
+            changedFiles.push_back(QString::fromStdString(appDoc->FileName.getStrValue()));
             guiDoc->acknowledgeExternalFileChange(signature);
         }
     }
-    return prompted;
+
+    for (const auto& file : changedFiles) {
+        QMessageBox::information(
+            getMainWindow(),
+            QObject::tr("File changed on disk"),
+            QObject::tr("The file '%1' has changed on disk. The open document has not been reloaded.")
+                .arg(file),
+            QMessageBox::Ok);
+    }
+    return static_cast<int>(changedFiles.size());
 }
