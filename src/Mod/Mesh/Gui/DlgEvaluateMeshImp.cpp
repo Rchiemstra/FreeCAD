@@ -1072,6 +1072,7 @@ void DlgEvaluateMeshImp::onRepairSelfIntersectionButtonClicked()
         Gui::Document* doc = Gui::Application::Instance->getDocument(docName);
         doc->openCommand(QT_TRANSLATE_NOOP("Command", "Fix self-intersections"));
 
+        App::Property::ValueChangeGuard valueChange(d->meshFeature->Mesh);
         Mesh::MeshObject* mesh = d->meshFeature->Mesh.startEditing();
         mesh->removeSelfIntersections(d->self_intersections);
         d->meshFeature->Mesh.finishEditing();
