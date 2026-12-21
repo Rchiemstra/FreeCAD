@@ -317,6 +317,8 @@ struct ExpectedMutatorInventory
 // These are wrappers, rejected setters, attachment helpers, or metadata-only configuration.
 // Storage writers are intentionally absent: they must bracket, publish, or reject themselves.
 constexpr std::array reviewedDelegations {
+    // Retirement queues an already removed property; schema removal owns the receipt.
+    ReviewedDelegation {"Property.cpp:PropertyCleaner::add", "removedProperties.push_back(prop)", 1},
     ReviewedDelegation {"Property.cpp:Property::setContainer", "this->father = father", 1},
     ReviewedDelegation {"Property.cpp:Property::setPathValue", "path.setValue", 1},
     ReviewedDelegation {"Property.cpp:Property::setReadOnly", "setStatus(", 1},
@@ -563,6 +565,7 @@ constexpr std::array reviewedHeaderDelegations {
 };
 
 constexpr std::array expectedSourceMutators {
+    ExpectedMutatorInventory {"Property.cpp", "collection", 1},
     ExpectedMutatorInventory {"Property.cpp", "setter", 5},
     ExpectedMutatorInventory {"Property.cpp", "purge", 1},
     ExpectedMutatorInventory {"Property.cpp", "touch", 1},
