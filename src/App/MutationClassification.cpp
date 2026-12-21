@@ -236,11 +236,13 @@ struct PendingPropertySpan
 {
     const App::Property* property {nullptr};
     bool ambient {false};
+    std::size_t sequence {0};
 };
 
 struct PropertyMutationAdmissionThreadState
 {
     std::vector<PendingPropertySpan> pending;
+    std::size_t nextSequence {0};
 
     ~PropertyMutationAdmissionThreadState() noexcept
     {
@@ -794,16 +796,37 @@ App::CollaborationPropertyMutationScope::~CollaborationPropertyMutationScope() n
     }
 }
 
+App::Property::ValueChangeGuard::ValueChangeGuard(const Property& property) noexcept
+    : ValueChangeGuard(&property)
+{}
+
+App::Property::ValueChangeGuard::ValueChangeGuard(const Property* property) noexcept
+    : _property(property)
+    , _firstSequence(propertyMutationAdmissionThreadState().nextSequence)
+{}
+
+App::Property::ValueChangeGuard::~ValueChangeGuard() noexcept
+{
+    auto& pending = propertyMutationAdmissionThreadState().pending;
+    std::erase_if(pending, [this](const PendingPropertySpan& span) {
+        if (span.property == _property && span.sequence >= _firstSequence) {
+            releasePropertySetterAdmission(span.ambient);
+            return true;
+        }
+        return false;
+    });
+}
+
 void App::Internal::beginPropertyValueMutationAdmission(const Document* document,
                                                         const Property* property)
 {
     if (!document || !property) {
         return;
     }
-    auto& pending = propertyMutationAdmissionThreadState().pending;
-    pending.reserve(pending.size() + 1);
+    auto& state = propertyMutationAdmissionThreadState();
+    state.pending.reserve(state.pending.size() + 1);
     const bool ambient = acquirePropertySetterAdmission(*document);
-    pending.push_back({property, ambient});
+    state.pending.push_back({property, ambient, state.nextSequence++});
 }
 
 void App::Internal::endPropertyValueMutationAdmission(const Property* property) noexcept

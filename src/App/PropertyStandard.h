@@ -454,6 +454,7 @@ public:
         if (_lValueSet.contains(value)) {
             return;
         }
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValueSet.insert(value);
         hasSetValue();

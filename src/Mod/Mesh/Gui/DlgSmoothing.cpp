@@ -186,6 +186,7 @@ bool TaskSmoothing::accept()
                 hasSelection = true;
             }
         }
+        App::Property::ValueChangeGuard valueChange(mesh->Mesh);
         Mesh::MeshObject* mm = mesh->Mesh.startEditing();
         switch (widget->method()) {
             case MeshGui::DlgSmoothing::Taubin: {

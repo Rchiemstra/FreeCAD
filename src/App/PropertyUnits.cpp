@@ -122,6 +122,7 @@ void PropertyQuantity::setPyObject(PyObject* value)
     if (PyObject_TypeCheck(value, &(UnitPy::Type))) {
         Base::UnitPy* pcObject = static_cast<Base::UnitPy*>(value);
         Base::Unit unit = *(pcObject->getUnitPtr());
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _Unit = unit;
         hasSetValue();
@@ -145,6 +146,7 @@ void PropertyQuantity::setPyObject(PyObject* value)
 void PropertyQuantity::setPathValue(const ObjectIdentifier& /*path*/, const boost::any& value)
 {
     auto q = App::anyToQuantity(value);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     if (!q.isDimensionless()) {
         _Unit = q.getUnit();

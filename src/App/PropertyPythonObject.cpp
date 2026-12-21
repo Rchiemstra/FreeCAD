@@ -225,6 +225,7 @@ void PropertyPythonObject::setValue(const Py::Object& py)
     Document::PropertyMutationFrameGuard frameGuard(
         getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
     );
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     discardUnresolvedProxy();
     this->object = py;
@@ -247,6 +248,7 @@ void PropertyPythonObject::setPyObject(PyObject* obj)
     Document::PropertyMutationFrameGuard frameGuard(
         getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
     );
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     discardUnresolvedProxy();
     this->object = obj;
@@ -314,6 +316,7 @@ void PropertyPythonObject::fromString(const std::string& repr)
         return;
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     discardUnresolvedProxy();
     applyParsedString(parsed);
@@ -645,6 +648,7 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
             load_failed = true;
         }
 
+        ValueChangeGuard valueChange(*this);
         if (load_json) {
             Py::Object parsed;
             if (!parseString(buffer, parsed)) {
@@ -706,6 +710,7 @@ void PropertyPythonObject::RestoreDocFile(Base::Reader& reader)
     if (!parseString(buffer, parsed)) {
         return;
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     discardUnresolvedProxy();
     applyParsedString(parsed);
@@ -738,6 +743,7 @@ void PropertyPythonObject::Paste(const Property& from)
         Document::PropertyMutationFrameGuard frameGuard(
             getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
         );
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         const auto& source = static_cast<const PropertyPythonObject&>(from);
         this->object = source.object;

@@ -14,6 +14,7 @@
 #include <App/MainThreadSignal.h>
 #include <App/MutationClassification.h>
 #include <App/ObjectIdentifier.h>
+#include <App/PropertyFile.h>
 #include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
 #include <App/PropertyUnits.h>
@@ -31,6 +32,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -112,6 +114,33 @@ TEST_F(CollaborationAuthorityRemovalTest, failedUnsavedExternalLinkReleasesSette
 
     EXPECT_NO_THROW(link->setValue(localTarget));
     EXPECT_EQ(link->getValue(), localTarget);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
+TEST_F(CollaborationAuthorityRemovalTest, failedIncludedFileRenameReleasesSetterAdmission)
+{
+    auto* owner = document().addObject<DocumentObject>("Owner");
+    ASSERT_NE(owner, nullptr);
+    auto* file = dynamic_cast<PropertyFileIncluded*>(
+        owner->addDynamicProperty("App::PropertyFileIncluded", "File"));
+    ASSERT_NE(file, nullptr);
+
+    const auto source = std::filesystem::path(document().TransientDir.getValue()) / "Source.txt";
+    {
+        std::ofstream output(source);
+        output << "ordinary included file";
+        ASSERT_TRUE(output.good());
+    }
+
+    // The destination parent directory does not exist.
+    EXPECT_THROW(file->setValue(source.string().c_str(), "MissingDirectory/Embedded.txt"),
+                 Base::FileSystemError);
+    ASSERT_TRUE(std::filesystem::is_regular_file(source));
+    EXPECT_NO_THROW(file->setValue(source.string().c_str(), "Embedded.txt"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(file->getValue()));
     EXPECT_NO_THROW({
         beginAtomicPresentationMutationTarget(document());
         endAtomicPresentationMutationTarget(document());
@@ -1733,7 +1762,43 @@ public:
         }
         outer.cancel();
     }
+
+    bool failCompletion {false};
+
+protected:
+    void hasSetValue() override
+    {
+        if (failCompletion) {
+            throw std::runtime_error("property completion failed");
+        }
+        PropertyInteger::hasSetValue();
+    }
 };
+
+TEST_F(CollaborationAuthorityRemovalTest, atomicGroupCompletionFailureReleasesPendingSpan)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    OpenSpanProbeProperty probe;
+    probe.setContainer(feature);
+
+    OpenSpanProbeProperty::atomic_change outer(probe, false);
+    {
+        OpenSpanProbeProperty::atomic_change inner(probe);
+    }
+    // The first change was opened by the nested guard but owned by the outer group.
+    EXPECT_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    }, Base::RuntimeError);
+
+    probe.failCompletion = true;
+    EXPECT_THROW(outer.tryInvoke(), std::runtime_error);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
 
 TEST_F(CollaborationAuthorityRemovalTest,
        propertyMutationScopeUnwindsDanglingSpansAndSupportsOwnerLaneHop)

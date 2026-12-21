@@ -64,7 +64,9 @@
 
 #include <QCryptographicHash>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QFile>
+#include <QFileInfo>
 #include <QEventLoop>
 #include <QString>
 
@@ -267,6 +269,33 @@ std::string sha256FileForSaveGuard(const std::string& path)
     static_cast<void>(hash.addData(&file));
     return hash.result().toHex().toStdString();
 }
+
+void rememberCanonicalFileMetadata(DocumentP& document)
+{
+    const QFileInfo info(QString::fromUtf8(document.canonicalSavePath.c_str()));
+    document.canonicalFileSize = info.size();
+    document.canonicalFileModifiedMs = info.lastModified().toMSecsSinceEpoch();
+}
+
+class ScopedExternalChangeSave
+{
+public:
+    explicit ScopedExternalChangeSave(DocumentP& document) : document(document)
+    {
+        const std::lock_guard lock(document.canonicalFileMetadataMutex);
+        ++document.fileSavesInProgress;
+    }
+    ~ScopedExternalChangeSave()
+    {
+        const std::lock_guard lock(document.canonicalFileMetadataMutex);
+        --document.fileSavesInProgress;
+    }
+    ScopedExternalChangeSave(const ScopedExternalChangeSave&) = delete;
+    ScopedExternalChangeSave& operator=(const ScopedExternalChangeSave&) = delete;
+
+private:
+    DocumentP& document;
+};
 
 bool isSerializedPropertyStatusDelta(const Property& property, const unsigned long oldStatus)
 {
@@ -6343,6 +6372,7 @@ DocumentSaveOutcome Document::saveCopyWithOutcomeImpl(const std::string& path,
                                                       const bool captureErrors)
 {
     ensureCollaborationSaveAllowed();
+    const ScopedExternalChangeSave externalChangeSave(*d);
     DocumentSaveOutcome outcome;
     outcome.intent = DocumentSaveIntent::Copy;
     outcome.canonicalPath = FileName.getStrValue();
@@ -6600,6 +6630,7 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
                                                   std::string expectedDestinationSha256)
 {
     ensureCollaborationSaveAllowed();
+    const ScopedExternalChangeSave externalChangeSave(*d);
     DocumentSaveOutcome outcome;
     outcome.intent = intent;
     outcome.canonicalPath = FileName.getStrValue();
@@ -6949,7 +6980,9 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
             // The bytes were installed and verified before a later failure.
             // Track them so the retry compares against the real disk content
             // instead of misreporting FreeCAD's own write as an external edit.
+            const std::lock_guard lock(d->canonicalFileMetadataMutex);
             d->canonicalFileSha256 = replacement.installedSha256;
+            rememberCanonicalFileMetadata(*d);
         }
         if (replacement.fileWritten) {
             runPostDurableSaveMaintenance(
@@ -7323,6 +7356,36 @@ bool Document::lastCanonicalSaveFailed() const
     return d->lastCanonicalSaveFailed;
 }
 
+std::optional<std::pair<std::string, std::string>> Document::externalFileChange(const std::string& guiPath) const
+{
+    const std::lock_guard lock(d->canonicalFileMetadataMutex);
+    if (d->fileSavesInProgress != 0) {
+        return std::nullopt;
+    }
+    if (d->canonicalSavePath.empty() || d->canonicalFileSha256.empty()
+        || (!guiPath.empty() && guiPath != d->canonicalSavePath)) {
+        return std::pair<std::string, std::string> {};
+    }
+    const QFileInfo info(QString::fromUtf8(d->canonicalSavePath.c_str()));
+    if (!info.exists() || !info.isFile()) {
+        return std::pair<std::string, std::string> {d->canonicalSavePath, "<missing>"};
+    }
+    const qint64 size = info.size();
+    const qint64 modifiedMs = info.lastModified().toMSecsSinceEpoch();
+    if (size == d->canonicalFileSize && modifiedMs == d->canonicalFileModifiedMs) {
+        return std::pair<std::string, std::string> {};
+    }
+    const std::string current = sha256FileForSaveGuard(d->canonicalSavePath);
+    if (current.empty() || current == d->canonicalFileSha256) {
+        // Metadata-only change (for example a touch): refresh the cache so
+        // later polls stay cheap.
+        d->canonicalFileSize = size;
+        d->canonicalFileModifiedMs = modifiedMs;
+        return std::pair<std::string, std::string> {};
+    }
+    return std::pair<std::string, std::string> {d->canonicalSavePath, current};
+}
+
 DocumentSaveIntent Document::getActiveSaveIntent() const noexcept
 {
     return d->activeSaveIntents.empty() ? DocumentSaveIntent::Canonical
@@ -7541,8 +7604,12 @@ void Document::establishCanonicalSavepoint(const std::array<std::uint64_t, 6> to
     const auto previousChanges = getPendingFileChanges();
     const bool previousFailure = d->lastCanonicalSaveFailed;
     d->canonicalSaveTokens = fileChangeTokensFromArray(tokens);
-    d->canonicalSavePath.swap(canonicalPath);
-    d->canonicalFileSha256.swap(canonicalFileSha256);
+    {
+        const std::lock_guard lock(d->canonicalFileMetadataMutex);
+        d->canonicalSavePath.swap(canonicalPath);
+        d->canonicalFileSha256.swap(canonicalFileSha256);
+        rememberCanonicalFileMetadata(*d);
+    }
     if (clearFailure) {
         d->lastCanonicalSaveFailed = false;
     }
