@@ -154,6 +154,7 @@ void PropertyFileIncluded::setValue(const char* sFile, const char* sName)
             throw Base::FileSystemError(str.str());
         }
 
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();  // undo/redo by moving the file away with temp name
 
         // keep the path to the original file
@@ -436,6 +437,7 @@ void PropertyFileIncluded::Restore(Base::XMLReader& reader)
             // initiate a file read
             reader.addFile(file.c_str(), this);
             // is in the document transient path
+            ValueChangeGuard valueChange(*this);
             aboutToSetValue();
             _cValue = getDocTransientPath() + "/" + file;
             _BaseFileName = file;
@@ -451,6 +453,7 @@ void PropertyFileIncluded::Restore(Base::XMLReader& reader)
                     "PropertyFileIncluded::Restore(): rejected unsafe embedded file name");
             }
             // is in the document transient path
+            ValueChangeGuard valueChange(*this);
             aboutToSetValue();
             _cValue = getDocTransientPath() + "/" + file;
             reader.readBinFile(_cValue.c_str());
@@ -523,6 +526,7 @@ void PropertyFileIncluded::RestoreDocFile(Base::Reader& reader)
         Base::FileInfo dst(owned);
         dst.setPermissions(Base::FileInfo::ReadOnly);
         _cValue.clear();
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _cValue = owned;
         _BaseFileName = dst.fileName();
@@ -538,6 +542,7 @@ void PropertyFileIncluded::RestoreDocFile(Base::Reader& reader)
     }
 
     // copy plain data
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     std::array<char, includedFileBufferSize> buffer {};
     while (reader) {
@@ -619,6 +624,7 @@ Property* PropertyFileIncluded::Copy() const
 
 void PropertyFileIncluded::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     const PropertyFileIncluded& prop = dynamic_cast<const PropertyFileIncluded&>(from);
     // make sure that source and destination file are different

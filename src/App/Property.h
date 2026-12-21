@@ -595,9 +595,32 @@ protected:
      * @brief Callback for when the value of the property is about to change.
      *
      * This is called by all setValue() methods before the value has changed.
+     * Setter methods may retain a ValueChangeGuard through completion so an
+     * exception between aboutToSetValue() and hasSetValue() releases the
+     * property's writer span.
      */
     virtual void aboutToSetValue();
 
+public:
+    /**
+     * Owns unfinished writer spans opened for this property by
+     * aboutToSetValue() during one lexical setter invocation.
+     */
+    class AppExport ValueChangeGuard final
+    {
+    public:
+        explicit ValueChangeGuard(const Property& property);
+        explicit ValueChangeGuard(const Property* property);
+        ValueChangeGuard(const ValueChangeGuard&) = delete;
+        ValueChangeGuard& operator=(const ValueChangeGuard&) = delete;
+        ~ValueChangeGuard() noexcept;
+
+    private:
+        const Property* _property {nullptr};
+        std::size_t _firstSequence {0};
+    };
+
+protected:
     /**
      * @brief Verify a path for the current property.
      *
@@ -706,6 +729,9 @@ public:
             : mProp(prop)
             , mWasChanged(prop.hasChanged)
         {
+            if (mProp.signalCounter == 0) {
+                mValueChange.emplace(mProp);
+            }
             mProp.signalCounter++;
             try {
                 if (markChange) {
@@ -785,12 +811,14 @@ public:
                 catch (...) {
                     --mProp.signalCounter;
                     mProp.hasChanged = mWasChanged;
+                    mValueChange.reset();
                     throw;
                 }
                 if (mProp.signalCounter > 0) {
                     --mProp.signalCounter;
                 }
                 mProp.hasChanged = false;
+                mValueChange.reset();
             }
         }
 
@@ -803,6 +831,7 @@ public:
     private:
         P& mProp; /**< Referenced to property we work on */
         bool mWasChanged;
+        std::optional<Property::ValueChangeGuard> mValueChange;
     };
 
 protected:

@@ -35,6 +35,7 @@
 #include "PropertyTouchPublication.h"
 #include "Document.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
+#include "private/DocumentP.h"
 #include "ObjectIdentifier.h"
 #include "PropertyContainer.h"
 #include "DocumentObject.h"
@@ -48,6 +49,59 @@ namespace
 {
 
 thread_local const Property* suppressedTouchPublication = nullptr;
+
+struct PendingWriterSpan
+{
+    const App::Property* property {nullptr};
+    std::shared_ptr<App::DocumentWriterGate> gate;
+    std::size_t sequence {0};
+};
+
+struct WriterSpanThreadState
+{
+    std::vector<PendingWriterSpan> pending;
+    std::size_t nextSequence {0};
+};
+
+WriterSpanThreadState& writerSpanThreadState()
+{
+    thread_local WriterSpanThreadState state;
+    return state;
+}
+
+void releaseWriterSpanGate(const std::shared_ptr<App::DocumentWriterGate>& gate) noexcept
+{
+    std::lock_guard lock(gate->mutex);
+    --gate->activeWriterSpans;
+}
+
+void releaseLatestWriterSpan(const App::Property* property) noexcept
+{
+    auto& pending = writerSpanThreadState().pending;
+    for (auto it = pending.end(); it != pending.begin();) {
+        --it;
+        if (it->property == property) {
+            auto gate = std::move(it->gate);
+            pending.erase(it);
+            releaseWriterSpanGate(gate);
+            return;
+        }
+    }
+}
+
+void releaseWriterSpansSince(const App::Property* property,
+                             const std::size_t firstSequence) noexcept
+{
+    auto& pending = writerSpanThreadState().pending;
+    for (auto it = pending.end(); it != pending.begin();) {
+        --it;
+        if (it->property == property && it->sequence >= firstSequence) {
+            auto gate = std::move(it->gate);
+            pending.erase(it);
+            releaseWriterSpanGate(gate);
+        }
+    }
+}
 
 // Touch is the only event PropertyTouchPublicationSuppressor may skip.
 // Value (including purgeTouched) and status stay publishable for that
@@ -184,7 +238,26 @@ Property::Property()
     : _id(++_PropID)
 {}
 
-Property::~Property() = default;
+Property::~Property()
+{
+    releaseWriterSpansSince(this, 0);
+}
+
+Property::ValueChangeGuard::ValueChangeGuard(const Property& property)
+    : ValueChangeGuard(&property)
+{}
+
+Property::ValueChangeGuard::ValueChangeGuard(const Property* property)
+    : _property(property)
+    , _firstSequence(writerSpanThreadState().nextSequence)
+{}
+
+Property::ValueChangeGuard::~ValueChangeGuard() noexcept
+{
+    if (_property) {
+        releaseWriterSpansSince(_property, _firstSequence);
+    }
+}
 
 const char* Property::getName() const
 {
@@ -417,12 +490,14 @@ void Property::touch()
     Document::PropertyMutationFrameGuard frameGuard(
         father ? father->propertyMutationGuardDocument() : nullptr
     );
-    PropertyCleaner guard(this);
+    std::optional<Document::WriterSpanScope> writerScope;
     if (father) {
         if (Document* doc = documentFromPropertyContainer(father)) {
+            writerScope.emplace(*doc);
             enforceAtomicPresentationMutationTarget(doc);
         }
     }
+    PropertyCleaner guard(this);
     StatusBits.set(Touched);
     publishPropertyMutation(*this, PropertyPublication::Touch);
     if (father && isNotifyEnabled()) {
@@ -436,8 +511,10 @@ void Property::purgeTouched()
     if (!isTouched()) {
         return;
     }
+    std::optional<Document::WriterSpanScope> writerScope;
     if (father) {
         if (Document* doc = documentFromPropertyContainer(father)) {
+            writerScope.emplace(*doc);
             enforceAtomicPresentationMutationTarget(doc);
         }
     }
@@ -455,6 +532,9 @@ void Property::hasSetValue()
     Document::PropertyMutationFrameGuard frameGuard(
         father ? father->propertyMutationGuardDocument() : nullptr
     );
+    Base::ScopeGuard releaseWriterSpan([this]() noexcept {
+        releaseLatestWriterSpan(this);
+    });
     PropertyCleaner guard(this);
     publishPropertyMutation(*this, PropertyPublication::Value);
     if (father) {
@@ -480,10 +560,33 @@ void Property::aboutToSetValue()
         father ? father->propertyMutationGuardDocument() : nullptr
     );
     if (father) {
-        if (Document* doc = documentFromPropertyContainer(father)) {
-            enforceAtomicPresentationMutationTarget(doc);
+        auto* document = documentFromPropertyContainer(father);
+        std::shared_ptr<DocumentWriterGate> writerGate;
+        if (document) {
+            writerGate = document->d->writerGate;
+            auto& state = writerSpanThreadState();
+            state.pending.reserve(state.pending.size() + 1);
+            {
+                std::lock_guard lock(writerGate->mutex);
+                const auto caller = std::this_thread::get_id();
+                if (writerGate->exclusiveOwner != std::thread::id {} && writerGate->exclusiveOwner != caller) {
+                    throw Base::RuntimeError(
+                        "property mutation is unavailable while an admitted command is executing");
+                }
+                ++writerGate->activeWriterSpans;
+            }
+            state.pending.push_back({this, writerGate, state.nextSequence++});
         }
-        father->onBeforeChange(this);
+        try {
+            if (document) {
+                enforceAtomicPresentationMutationTarget(document);
+            }
+            father->onBeforeChange(this);
+        }
+        catch (...) {
+            releaseLatestWriterSpan(this);
+            throw;
+        }
     }
 }
 
@@ -534,9 +637,11 @@ void Property::setStatusValue(unsigned long status)
     Document::PropertyMutationFrameGuard frameGuard(
         father ? father->propertyMutationGuardDocument() : nullptr
     );
+    std::optional<Document::WriterSpanScope> writerScope;
     const bool onlyRuntimeLockerBits = ((status ^ oldStatus) & ~runtimeLockerMask) == 0;
     if (status != oldStatus && father && !onlyRuntimeLockerBits) {
         if (auto* document = documentFromPropertyContainer(father)) {
+            writerScope.emplace(*document);
             enforceAtomicPresentationMutationTarget(document);
             // User3/Touched and other non-schema flags are temporary lockers
             // (e.g. GeoFeatureGroupExtension::extensionOnChanged). Persistence

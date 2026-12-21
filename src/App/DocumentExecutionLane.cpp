@@ -1136,6 +1136,12 @@ void DocumentExecutionLane::executeActiveCommand()
             // Run anything already queued while the document is still alive.
             // postToOwner rejects new work for the rest of this Close.
             drainDispatchQueue();
+            Document::WriterExclusionScope writerScope(_document);
+            if (!writerScope.acquired()) {
+                completeActiveCommand(DocumentCommandState::Failed,
+                                      "document writer is active; close was not executed");
+                return;
+            }
             if (!enforceActiveCommandExpectedRevisions(*_active)) {
                 return;
             }
@@ -1204,26 +1210,42 @@ void DocumentExecutionLane::executeActiveCommand()
             return;
         }
 
-        if (!enforceActiveCommandExpectedRevisions(*_active)) {
-            return;
+        bool succeeded = false;
+        bool failed = false;
+        std::string failureDiagnostic;
+        {
+            Document::WriterExclusionScope writerScope(_document);
+            if (!writerScope.acquired()) {
+                completeActiveCommand(DocumentCommandState::Failed,
+                                      "document writer is active; command was not executed");
+                return;
+            }
+            if (!enforceActiveCommandExpectedRevisions(*_active)) {
+                return;
+            }
+            try {
+                succeeded = executeInstantCommand(*_active);
+            }
+            catch (const Base::Exception& exception) {
+                failed = true;
+                failureDiagnostic = commandExceptionDiagnostic(exception);
+            }
+            catch (const std::exception& exception) {
+                failed = true;
+                failureDiagnostic = commandExceptionDiagnostic(exception);
+            }
+            catch (...) {
+                failed = true;
+                failureDiagnostic = "command failed with an unknown exception";
+            }
         }
-        try {
-            const bool succeeded = executeInstantCommand(*_active);
+        if (failed) {
+            completeActiveCommand(DocumentCommandState::Failed, std::move(failureDiagnostic));
+        }
+        else {
             completeActiveCommand(succeeded ? DocumentCommandState::Completed
                                             : DocumentCommandState::Failed,
                                   succeeded ? "completed" : "command failed");
-        }
-        catch (const Base::Exception& exception) {
-            completeActiveCommand(DocumentCommandState::Failed,
-                                  commandExceptionDiagnostic(exception));
-        }
-        catch (const std::exception& exception) {
-            completeActiveCommand(DocumentCommandState::Failed,
-                                  commandExceptionDiagnostic(exception));
-        }
-        catch (...) {
-            completeActiveCommand(DocumentCommandState::Failed,
-                                  "command failed with an unknown exception");
         }
         return;
     }
@@ -1261,6 +1283,12 @@ void DocumentExecutionLane::executeActiveRecompute()
         }
 
         if (submitNeeded) {
+            Document::WriterExclusionScope writerScope(_document);
+            if (!writerScope.acquired()) {
+                completeActiveCommand(DocumentCommandState::Failed,
+                                      "document writer is active; recompute was not submitted");
+                return;
+            }
             if (!enforceActiveCommandExpectedRevisions(*_active)) {
                 return;
             }

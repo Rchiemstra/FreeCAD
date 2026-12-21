@@ -127,6 +127,7 @@ PropertyInteger::~PropertyInteger() = default;
 
 void PropertyInteger::setValue(long lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValue = lValue;
     hasSetValue();
@@ -146,6 +147,7 @@ void PropertyInteger::setPyObject(PyObject* value)
 {
     if (PyLong_Check(value)) {
         const long converted = checkedPythonLong(value);
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValue = converted;
         hasSetValue();
@@ -179,6 +181,7 @@ Property* PropertyInteger::Copy() const
 
 void PropertyInteger::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValue = dynamic_cast<const PropertyInteger&>(from)._lValue;
     hasSetValue();
@@ -233,6 +236,7 @@ PropertyPath::~PropertyPath() = default;
 
 void PropertyPath::setValue(const std::filesystem::path& Path)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cValue = Path;
     hasSetValue();
@@ -240,6 +244,7 @@ void PropertyPath::setValue(const std::filesystem::path& Path)
 
 void PropertyPath::setValue(const char* Path)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cValue = std::filesystem::path(Path);
     hasSetValue();
@@ -306,6 +311,7 @@ Property* PropertyPath::Copy() const
 
 void PropertyPath::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cValue = dynamic_cast<const PropertyPath&>(from)._cValue;
     hasSetValue();
@@ -345,6 +351,7 @@ void PropertyEnumeration::setEnums(const char** plEnums)
     // any document (i.e. its full name starts with '?'), do not notify, or
     // else existing code may crash.
     bool notify = !boost::starts_with(getFullName(), "?");
+    ValueChangeGuard valueChange(*this);
     if (notify) {
         aboutToSetValue();
     }
@@ -361,6 +368,7 @@ void PropertyEnumeration::setEnums(const std::vector<std::string>& Enums)
 
 void PropertyEnumeration::setValue(const char* value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _enum.setValue(value);
     hasSetValue();
@@ -368,6 +376,7 @@ void PropertyEnumeration::setValue(const char* value)
 
 void PropertyEnumeration::setValue(long value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _enum.setValue(value);
     hasSetValue();
@@ -375,6 +384,7 @@ void PropertyEnumeration::setValue(long value)
 
 void PropertyEnumeration::setValue(const Enumeration& source)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _enum = source;
     hasSetValue();
@@ -419,6 +429,7 @@ void PropertyEnumeration::setEnumVector(const std::vector<std::string>& values)
     // any document (i.e. its full name starts with '?'), do not notify, or
     // else existing code may crash.
     bool notify = !boost::starts_with(getFullName(), "?");
+    ValueChangeGuard valueChange(*this);
     if (notify) {
         aboutToSetValue();
     }
@@ -466,6 +477,7 @@ void PropertyEnumeration::Restore(Base::XMLReader& reader)
     // get the value of my Attribute
     long val = reader.getAttribute<long>("value");
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     if (reader.hasAttribute("CustomEnum")) {
@@ -514,6 +526,7 @@ void PropertyEnumeration::setPyObject(PyObject* value)
             if (val < 0 || val >= _enum.countItems()) {
                 throw Base::ValueError("Out of range");
             }
+            ValueChangeGuard valueChange(*this);
             aboutToSetValue();
             _enum.setValue(val, true);
             hasSetValue();
@@ -527,6 +540,7 @@ void PropertyEnumeration::setPyObject(PyObject* value)
         }
         std::string str(encoded);
         if (_enum.contains(str.c_str())) {
+            ValueChangeGuard valueChange(*this);
             aboutToSetValue();
             _enum.setValue(str);
             hasSetValue();
@@ -563,6 +577,7 @@ void PropertyEnumeration::setPyObject(PyObject* value)
             if (idx >= 0 && static_cast<std::size_t>(idx) >= values.size()) {
                 throw Base::ValueError("Out of range");
             }
+            ValueChangeGuard valueChange(*this);
             aboutToSetValue();
             _enum.setEnums(values);
             if (idx >= 0) {
@@ -764,6 +779,7 @@ void PropertyIntegerConstraint::setPyObject(PyObject* value)
             }
         }
 
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValue = temp;
         hasSetValue();
@@ -822,6 +838,7 @@ void PropertyIntegerConstraint::setPyObject(PyObject* value)
         }
         setConstraints(c);
 
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValue = valConstr[0];
         hasSetValue();
@@ -1093,6 +1110,7 @@ PropertyIntegerSet::~PropertyIntegerSet() = default;
 
 void PropertyIntegerSet::setValue(long lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueSet.clear();
     _lValueSet.insert(lValue);
@@ -1101,6 +1119,7 @@ void PropertyIntegerSet::setValue(long lValue)
 
 void PropertyIntegerSet::setValues(const std::set<long>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueSet = values;
     hasSetValue();
@@ -1184,6 +1203,7 @@ Property* PropertyIntegerSet::Copy() const
 
 void PropertyIntegerSet::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueSet = dynamic_cast<const PropertyIntegerSet&>(from)._lValueSet;
     hasSetValue();
@@ -1218,6 +1238,7 @@ PropertyFloat::~PropertyFloat() = default;
 
 void PropertyFloat::setValue(double lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _dValue = lValue;
     hasSetValue();
@@ -1237,12 +1258,14 @@ void PropertyFloat::setPyObject(PyObject* value)
 {
     if (PyFloat_Check(value)) {
         const double converted = checkedPythonFloat(value);
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _dValue = converted;
         hasSetValue();
     }
     else if (PyLong_Check(value)) {
         const long converted = checkedPythonLong(value);
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _dValue = converted;
         hasSetValue();
@@ -1276,6 +1299,7 @@ Property* PropertyFloat::Copy() const
 
 void PropertyFloat::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _dValue = dynamic_cast<const PropertyFloat&>(from)._dValue;
     hasSetValue();
@@ -1386,6 +1410,7 @@ void PropertyFloatConstraint::setPyObject(PyObject* value)
             }
         }
 
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _dValue = temp;
         hasSetValue();
@@ -1401,6 +1426,7 @@ void PropertyFloatConstraint::setPyObject(PyObject* value)
             }
         }
 
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _dValue = temp;
         hasSetValue();
@@ -1465,6 +1491,7 @@ void PropertyFloatConstraint::setPyObject(PyObject* value)
         }
         setConstraints(c);
 
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _dValue = valConstr[0];
         hasSetValue();
@@ -1722,6 +1749,7 @@ void PropertyString::setValue(const char* newValue)
         }
         Internal::PreparedLabelReferenceUpdates::activate(*obj->getDocument());
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     if (auto* document = freecad_cast<Document*>(getContainer());
         document && (this == &document->Label || this == &document->FileName
@@ -1830,6 +1858,7 @@ void PropertyString::Restore(Base::XMLReader& reader)
         if (reader.hasAttribute("restore")) {
             int restore = reader.getAttribute<long>("restore");
             if (restore == 1) {
+                ValueChangeGuard valueChange(*this);
                 aboutToSetValue();
                 _cValue = reader.getAttribute<const char*>("value");
                 hasSetValue();
@@ -1894,6 +1923,7 @@ PropertyUUID::~PropertyUUID() = default;
 
 void PropertyUUID::setValue(const Base::Uuid& id)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _uuid = id;
     hasSetValue();
@@ -1902,6 +1932,7 @@ void PropertyUUID::setValue(const Base::Uuid& id)
 void PropertyUUID::setValue(const char* sString)
 {
     if (sString) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _uuid.setValue(sString);
         hasSetValue();
@@ -1910,6 +1941,7 @@ void PropertyUUID::setValue(const char* sString)
 
 void PropertyUUID::setValue(const std::string& sString)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _uuid.setValue(sString);
     hasSetValue();
@@ -1976,6 +2008,7 @@ Property* PropertyUUID::Copy() const
 
 void PropertyUUID::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _uuid = dynamic_cast<const PropertyUUID&>(from)._uuid;
     hasSetValue();
@@ -2135,6 +2168,7 @@ const std::map<std::string, std::string>& PropertyMap::getValue() const
 
 void PropertyMap::setValue()
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     auto docObj = freecad_cast<DocumentObject*>(getContainer());
@@ -2151,6 +2185,7 @@ void PropertyMap::setValue()
 
 void PropertyMap::setValue(const std::map<std::string, std::string>& map)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     auto docObj = freecad_cast<DocumentObject*>(getContainer());
@@ -2169,6 +2204,7 @@ void PropertyMap::setValue(const std::map<std::string, std::string>& map)
 
 void PropertyMap::setValue(std::map<std::string, std::string>&& map)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     auto docObj = freecad_cast<DocumentObject*>(getContainer());
@@ -2193,6 +2229,7 @@ std::string PropertyMap::getValue(const std::string& key) const
 
 void PropertyMap::setValue(const std::string& key, const std::string& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList[key] = value;
     hasSetValue();
@@ -2204,6 +2241,7 @@ bool PropertyMap::deleteValue(const std::string& key)
         return false;
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     auto docObj = freecad_cast<DocumentObject*>(getContainer());
@@ -2398,6 +2436,7 @@ Property* PropertyMap::Copy() const
 
 void PropertyMap::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyMap&>(from)._lValueList;
     hasSetValue();
@@ -2426,6 +2465,7 @@ PropertyBool::~PropertyBool() = default;
 
 void PropertyBool::setValue(bool lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValue = lValue;
     hasSetValue();
@@ -2484,6 +2524,7 @@ Property* PropertyBool::Copy() const
 
 void PropertyBool::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValue = dynamic_cast<const PropertyBool&>(from)._lValue;
     hasSetValue();
@@ -2657,6 +2698,7 @@ PropertyColor::~PropertyColor() = default;
 
 void PropertyColor::setValue(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cCol = col;
     hasSetValue();
@@ -2664,6 +2706,7 @@ void PropertyColor::setValue(const Base::Color& col)
 
 void PropertyColor::setValue(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cCol.setPackedValue(rgba);
     hasSetValue();
@@ -2671,6 +2714,7 @@ void PropertyColor::setValue(uint32_t rgba)
 
 void PropertyColor::setValue(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cCol.set(r, g, b, a);
     hasSetValue();
@@ -2802,6 +2846,7 @@ Property* PropertyColor::Copy() const
 
 void PropertyColor::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cCol = dynamic_cast<const PropertyColor&>(from)._cCol;
     hasSetValue();
@@ -2937,6 +2982,7 @@ PropertyMaterial::~PropertyMaterial() = default;
 
 void PropertyMaterial::setValue(const Material& mat)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat = mat;
     hasSetValue();
@@ -2964,6 +3010,7 @@ const Material& PropertyMaterial::getValue() const
 
 void PropertyMaterial::setAmbientColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.ambientColor = col;
     hasSetValue();
@@ -2971,6 +3018,7 @@ void PropertyMaterial::setAmbientColor(const Base::Color& col)
 
 void PropertyMaterial::setAmbientColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.ambientColor.set(r, g, b, a);
     hasSetValue();
@@ -2978,6 +3026,7 @@ void PropertyMaterial::setAmbientColor(float r, float g, float b, float a)
 
 void PropertyMaterial::setAmbientColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.ambientColor.setPackedValue(rgba);
     hasSetValue();
@@ -2985,6 +3034,7 @@ void PropertyMaterial::setAmbientColor(uint32_t rgba)
 
 void PropertyMaterial::setDiffuseColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.diffuseColor = col;
     hasSetValue();
@@ -2992,6 +3042,7 @@ void PropertyMaterial::setDiffuseColor(const Base::Color& col)
 
 void PropertyMaterial::setDiffuseColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.diffuseColor.set(r, g, b, a);
     hasSetValue();
@@ -2999,6 +3050,7 @@ void PropertyMaterial::setDiffuseColor(float r, float g, float b, float a)
 
 void PropertyMaterial::setDiffuseColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.diffuseColor.setPackedValue(rgba);
     hasSetValue();
@@ -3006,6 +3058,7 @@ void PropertyMaterial::setDiffuseColor(uint32_t rgba)
 
 void PropertyMaterial::setSpecularColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.specularColor = col;
     hasSetValue();
@@ -3013,6 +3066,7 @@ void PropertyMaterial::setSpecularColor(const Base::Color& col)
 
 void PropertyMaterial::setSpecularColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.specularColor.set(r, g, b, a);
     hasSetValue();
@@ -3020,6 +3074,7 @@ void PropertyMaterial::setSpecularColor(float r, float g, float b, float a)
 
 void PropertyMaterial::setSpecularColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.specularColor.setPackedValue(rgba);
     hasSetValue();
@@ -3027,6 +3082,7 @@ void PropertyMaterial::setSpecularColor(uint32_t rgba)
 
 void PropertyMaterial::setEmissiveColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.emissiveColor = col;
     hasSetValue();
@@ -3034,6 +3090,7 @@ void PropertyMaterial::setEmissiveColor(const Base::Color& col)
 
 void PropertyMaterial::setEmissiveColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.emissiveColor.set(r, g, b, a);
     hasSetValue();
@@ -3041,6 +3098,7 @@ void PropertyMaterial::setEmissiveColor(float r, float g, float b, float a)
 
 void PropertyMaterial::setEmissiveColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.emissiveColor.setPackedValue(rgba);
     hasSetValue();
@@ -3048,6 +3106,7 @@ void PropertyMaterial::setEmissiveColor(uint32_t rgba)
 
 void PropertyMaterial::setShininess(float val)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.shininess = val;
     hasSetValue();
@@ -3055,6 +3114,7 @@ void PropertyMaterial::setShininess(float val)
 
 void PropertyMaterial::setTransparency(float val)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.transparency = val;
     hasSetValue();
@@ -3127,6 +3187,7 @@ void PropertyMaterial::Restore(Base::XMLReader& reader)
     // read my Element
     reader.readElement("PropertyMaterial");
     // get the value of my Attribute
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat.ambientColor.setPackedValue(reader.getAttribute<unsigned long>("ambientColor"));
     _cMat.diffuseColor.setPackedValue(reader.getAttribute<unsigned long>("diffuseColor"));
@@ -3166,6 +3227,7 @@ Property* PropertyMaterial::Copy() const
 
 void PropertyMaterial::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat = dynamic_cast<const PropertyMaterial&>(from)._cMat;
     hasSetValue();
@@ -3196,6 +3258,7 @@ void PropertyMaterialList::setValues(const std::vector<App::Material>& newValues
         PropertyListsT<Material>::setValues(newValues);
     }
     else {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _lValueList.resize(1);
         hasSetValue();
@@ -3248,6 +3311,7 @@ void PropertyMaterialList::setValue()
 
 void PropertyMaterialList::setValue(const Material& mat)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     for (auto& material : _lValueList) {
@@ -3260,6 +3324,7 @@ void PropertyMaterialList::setValue(int index, const Material& mat)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index] = mat;
@@ -3268,6 +3333,7 @@ void PropertyMaterialList::setValue(int index, const Material& mat)
 
 void PropertyMaterialList::setAmbientColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3278,6 +3344,7 @@ void PropertyMaterialList::setAmbientColor(const Base::Color& col)
 
 void PropertyMaterialList::setAmbientColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3288,6 +3355,7 @@ void PropertyMaterialList::setAmbientColor(float r, float g, float b, float a)
 
 void PropertyMaterialList::setAmbientColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3300,6 +3368,7 @@ void PropertyMaterialList::setAmbientColor(int index, const Base::Color& col)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].ambientColor = col;
@@ -3310,6 +3379,7 @@ void PropertyMaterialList::setAmbientColor(int index, float r, float g, float b,
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].ambientColor.set(r, g, b, a);
@@ -3320,6 +3390,7 @@ void PropertyMaterialList::setAmbientColor(int index, uint32_t rgba)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].ambientColor.setPackedValue(rgba);
@@ -3328,6 +3399,7 @@ void PropertyMaterialList::setAmbientColor(int index, uint32_t rgba)
 
 void PropertyMaterialList::setDiffuseColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3338,6 +3410,7 @@ void PropertyMaterialList::setDiffuseColor(const Base::Color& col)
 
 void PropertyMaterialList::setDiffuseColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3348,6 +3421,7 @@ void PropertyMaterialList::setDiffuseColor(float r, float g, float b, float a)
 
 void PropertyMaterialList::setDiffuseColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3360,6 +3434,7 @@ void PropertyMaterialList::setDiffuseColor(int index, const Base::Color& col)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].diffuseColor = col;
@@ -3370,6 +3445,7 @@ void PropertyMaterialList::setDiffuseColor(int index, float r, float g, float b,
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].diffuseColor.set(r, g, b, a);
@@ -3380,6 +3456,7 @@ void PropertyMaterialList::setDiffuseColor(int index, uint32_t rgba)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].diffuseColor.setPackedValue(rgba);
@@ -3388,6 +3465,7 @@ void PropertyMaterialList::setDiffuseColor(int index, uint32_t rgba)
 
 void PropertyMaterialList::setDiffuseColors(const std::vector<Base::Color>& colors)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(colors.size(), _lValueList[0]);
 
@@ -3399,6 +3477,7 @@ void PropertyMaterialList::setDiffuseColors(const std::vector<Base::Color>& colo
 
 void PropertyMaterialList::setSpecularColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3409,6 +3488,7 @@ void PropertyMaterialList::setSpecularColor(const Base::Color& col)
 
 void PropertyMaterialList::setSpecularColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3419,6 +3499,7 @@ void PropertyMaterialList::setSpecularColor(float r, float g, float b, float a)
 
 void PropertyMaterialList::setSpecularColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3431,6 +3512,7 @@ void PropertyMaterialList::setSpecularColor(int index, const Base::Color& col)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].specularColor = col;
@@ -3441,6 +3523,7 @@ void PropertyMaterialList::setSpecularColor(int index, float r, float g, float b
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].specularColor.set(r, g, b, a);
@@ -3451,6 +3534,7 @@ void PropertyMaterialList::setSpecularColor(int index, uint32_t rgba)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].specularColor.setPackedValue(rgba);
@@ -3459,6 +3543,7 @@ void PropertyMaterialList::setSpecularColor(int index, uint32_t rgba)
 
 void PropertyMaterialList::setEmissiveColor(const Base::Color& col)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3469,6 +3554,7 @@ void PropertyMaterialList::setEmissiveColor(const Base::Color& col)
 
 void PropertyMaterialList::setEmissiveColor(float r, float g, float b, float a)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3479,6 +3565,7 @@ void PropertyMaterialList::setEmissiveColor(float r, float g, float b, float a)
 
 void PropertyMaterialList::setEmissiveColor(uint32_t rgba)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3491,6 +3578,7 @@ void PropertyMaterialList::setEmissiveColor(int index, const Base::Color& col)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].emissiveColor = col;
@@ -3501,6 +3589,7 @@ void PropertyMaterialList::setEmissiveColor(int index, float r, float g, float b
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].emissiveColor.set(r, g, b, a);
@@ -3511,6 +3600,7 @@ void PropertyMaterialList::setEmissiveColor(int index, uint32_t rgba)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].emissiveColor.setPackedValue(rgba);
@@ -3519,6 +3609,7 @@ void PropertyMaterialList::setEmissiveColor(int index, uint32_t rgba)
 
 void PropertyMaterialList::setShininess(float val)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3531,6 +3622,7 @@ void PropertyMaterialList::setShininess(int index, float val)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].shininess = val;
@@ -3539,6 +3631,7 @@ void PropertyMaterialList::setShininess(int index, float val)
 
 void PropertyMaterialList::setTransparency(float val)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     setMinimumSizeOne();
     for (auto& material : _lValueList) {
@@ -3551,6 +3644,7 @@ void PropertyMaterialList::setTransparency(int index, float val)
 {
     verifyIndex(index);
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     index = resizeByOneIfNeeded(index);
     _lValueList[index].transparency = val;
@@ -3559,6 +3653,7 @@ void PropertyMaterialList::setTransparency(int index, float val)
 
 void PropertyMaterialList::setTransparencies(const std::vector<float>& transparencies)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(transparencies.size(), _lValueList[0]);
 
@@ -3892,6 +3987,7 @@ void PropertyPersistentObject::Paste(const Property& from)
 {
     const auto& prop = dynamic_cast<const PropertyPersistentObject&>(from);
     if (_cValue != prop._cValue || _pObject != prop._pObject) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _cValue = prop._cValue;
         _pObject = prop._pObject;
@@ -3919,6 +4015,7 @@ void PropertyPersistentObject::setValue(const char* type)
             return;
         }
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _pObject.reset();
     _cValue = type;

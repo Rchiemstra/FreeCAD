@@ -6,6 +6,9 @@
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentCommitCoordinator.h>
+#include <App/DocumentCommandHandle.h>
+#include <App/DocumentExecutionLane.h>
+#include <App/DocumentHandle.h>
 #include <App/DocumentObserverPython.h>
 #include <App/DocumentRevisionIndex.h>
 #include <App/Expression.h>
@@ -33,6 +36,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace App::Internal
 {
@@ -52,6 +56,15 @@ public:
 
 namespace
 {
+std::string dumpIntegerCommandValue(long value)
+{
+    App::PropertyInteger property;
+    property.setValue(value);
+    std::ostringstream stream(std::ios::binary);
+    property.dumpToStream(stream, 1);
+    return stream.str();
+}
+
 
 std::atomic<const App::DocumentObject*> cacheForeignProbe {nullptr};
 std::atomic<const App::DocumentObject*> cacheLocalProbe {nullptr};
@@ -1735,4 +1748,70 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, cellHistoryRetiresAddressMappi
             EXPECT_EQ(actual, alias);
         }
     }
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest,
+       PythonRangeSetHoldsWriterFenceAcrossCommandEffects)
+{
+    _failure->Integer.setValue(1);
+    const auto key = App::DocumentRevisionKey::objectProperty("Failure", "Integer");
+    auto handle = _document->executionHandle();
+    App::DocumentCommand command;
+    command.kind = App::DocumentCommandKind::Edit;
+    command.document = handle.identity();
+    command.expectedRevisions = _document->collaborationRevisions().capture({key});
+    command.edit = App::DocumentCommandEditPayload {};
+    command.edit->operationId = "spreadsheet-range-writer";
+    App::DocumentCommandPropertyValue value;
+    value.stableObjectIdentity = _document->collaborationObjectIdentity(*_failure);
+    value.propertyName = "Integer";
+    value.copiedValue = dumpIntegerCommandValue(7);
+    command.edit->propertyValues.push_back(std::move(value));
+
+    bool accepted = false;
+    bool terminal = false;
+    App::DocumentCommandSnapshot snapshot;
+    std::atomic<bool> handled {false};
+    fastsignals::scoped_connection connection = _sheet->signalBeforeChange.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            if (property.getName() == nullptr || std::strcmp(property.getName(), "cells") != 0
+                || handled.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            const auto outcome = handle.trySubmit(std::move(command));
+            accepted = outcome.accepted();
+            if (!accepted) {
+                return;
+            }
+            App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            do {
+                snapshot = commandHandle.status();
+                if (snapshot.terminal()) {
+                    terminal = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            } while (std::chrono::steady_clock::now() < deadline);
+        });
+    Base::PyGILStateLocker gil;
+    PyObjectRef sheet(_sheet->getPyObject());
+    ASSERT_NE(sheet.get(), nullptr);
+    PyObjectRef result(PyObject_CallMethod(sheet.get(), "set", "ss", "A1:B1", "5"));
+    ASSERT_NE(result.get(), nullptr);
+    connection.disconnect();
+
+    EXPECT_TRUE(accepted);
+    EXPECT_TRUE(terminal);
+    EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+    EXPECT_NE(snapshot.diagnostic.find("writer"), std::string::npos) << snapshot.diagnostic;
+    EXPECT_EQ(_failure->Integer.getValue(), 1);
+    EXPECT_NE(_sheet->getCell(App::CellAddress("A1")), nullptr);
+    EXPECT_NE(_sheet->getCell(App::CellAddress("B1")), nullptr);
+
+    _sheet->setCell("C1", "1");
+    _sheet->setAlias(App::CellAddress("C1"), "AliasTarget");
+    PyObjectRef aliasResult(PyObject_CallMethod(sheet.get(), "set", "ss", "AliasTarget", "9"));
+    ASSERT_NE(aliasResult.get(), nullptr);
+    EXPECT_NE(_sheet->getCell(App::CellAddress("C1")), nullptr);
 }

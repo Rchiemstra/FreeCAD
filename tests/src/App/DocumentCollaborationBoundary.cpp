@@ -461,7 +461,6 @@ constexpr std::array reviewedDelegations {
         1
     },
     ReviewedDelegation {"PropertyStandard.cpp:PropertyMaterialList::setValue", "setValue(", 1},
-    ReviewedDelegation {"PropertyUnits.cpp:PropertyQuantity::setPathValue", "setValue(", 1},
     ReviewedDelegation {
         "PropertyUnits.cpp:PropertyQuantityConstraint::setConstraints",
         "_ConstStruct =",

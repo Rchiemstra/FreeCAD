@@ -1426,6 +1426,7 @@ protected:
     mutable std::string tmpShadow;
 
 private:
+    const Property* valueChangeGuardOwner() const noexcept;
     struct ResolvedTarget;
     void setResolvedValue(ResolvedTarget target,
                           std::vector<std::string>&& subs,
@@ -1625,6 +1626,7 @@ protected:
 
 private:
     friend class DocumentObject;
+    friend class PropertyXLink;
     void collectAttachedLinks(std::vector<DocumentObject*>& objects, bool all,
                              std::vector<const PropertyLinkBase*>* sources) const;
 };

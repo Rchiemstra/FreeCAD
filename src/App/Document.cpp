@@ -1760,6 +1760,53 @@ Document::PropertyMutationFrameGuard::PropertyMutationFrameGuard(Document& docum
     : PropertyMutationFrameGuard(&document)
 {}
 
+Document::WriterExclusionScope::WriterExclusionScope(Document& document)
+{
+    _gate = document.d->writerGate;
+    std::lock_guard lock(_gate->mutex);
+    if (_gate->exclusiveOwner == std::thread::id {} && _gate->activeWriterSpans == 0) {
+        _gate->exclusiveOwner = std::this_thread::get_id();
+        _acquired = true;
+    }
+}
+
+Document::WriterExclusionScope::~WriterExclusionScope() noexcept
+{
+    if (!_acquired) {
+        return;
+    }
+    std::lock_guard lock(_gate->mutex);
+    _gate->exclusiveOwner = std::thread::id {};
+}
+
+Document::WriterSpanScope::WriterSpanScope(Document* document)
+{
+    if (!document) {
+        return;
+    }
+    _gate = document->d->writerGate;
+    std::lock_guard lock(_gate->mutex);
+    const auto caller = std::this_thread::get_id();
+    if (_gate->exclusiveOwner != std::thread::id {} && _gate->exclusiveOwner != caller) {
+        throw Base::RuntimeError(
+            "document mutation is unavailable while an admitted command is executing");
+    }
+    ++_gate->activeWriterSpans;
+}
+
+Document::WriterSpanScope::WriterSpanScope(Document& document)
+    : WriterSpanScope(&document)
+{}
+
+Document::WriterSpanScope::~WriterSpanScope() noexcept
+{
+    if (!_gate) {
+        return;
+    }
+    std::lock_guard lock(_gate->mutex);
+    --_gate->activeWriterSpans;
+}
+
 Document::PropertyMutationFrameGuard::~PropertyMutationFrameGuard() noexcept
 {
     if (!_depth) {
