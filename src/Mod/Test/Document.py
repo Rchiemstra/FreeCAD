@@ -438,6 +438,64 @@ class DocumentBasicCases(unittest.TestCase):
                     entry([None], True)
                 self.assertEqual((L1.ExecCount, L2.ExecCount, L3.ExecCount), initial)
 
+    def testRecomputeAsyncSelectionRejectsInvalidNonemptySelection(self):
+        foreign_doc = FreeCAD.newDocument("ForeignRecomputeSelection")
+        try:
+            local = self.Doc.addObject("App::FeatureTest", "Local")
+            unrelated = self.Doc.addObject("App::FeatureTest", "Unrelated")
+            foreign = foreign_doc.addObject("App::FeatureTest", "Foreign")
+            deleted = self.Doc.addObject("App::FeatureTest", "Deleted")
+            self.Doc.removeObject(deleted.Name)
+
+            counts = lambda: (local.ExecCount, unrelated.ExecCount, foreign.ExecCount)
+
+            def reject_async(selection):
+                try:
+                    handle = self.Doc.recomputeAsync(selection, True)
+                except ValueError as exc:
+                    self.assertRegex(str(exc), "from this document")
+                else:
+                    handle.wait(10.0)
+                    self.fail("expected ValueError for invalid recompute selection")
+
+            self.Doc.openTransaction("DetachForRecomputeSelection")
+            try:
+                detached = self.Doc.addObject("App::FeatureTest", "Detached")
+                self.Doc.removeObject(detached.Name)
+                invalid = (
+                    ("foreign", [foreign]),
+                    ("deleted", [deleted]),
+                    ("detached", [detached]),
+                )
+                for label, selection in invalid:
+                    with self.subTest(selection=label, entry="sync"):
+                        self.assertEqual(self.Doc.recompute(selection, True), 0)
+                        self.assertEqual(counts(), (0, 0, 0))
+                for label, selection in invalid:
+                    with self.subTest(selection=label, entry="async"):
+                        reject_async(selection)
+                        self.assertEqual(counts(), (0, 0, 0))
+            finally:
+                self.Doc.abortTransaction()
+
+            self.assertEqual(self.Doc.recompute([local, foreign], True), 1)
+            self.assertEqual(counts(), (1, 0, 0))
+
+            status = self.Doc.recomputeAsync([local, foreign], True).wait(10.0)
+            recompute = status.get("recompute", status)
+            self.assertEqual(str(recompute.get("state", "")).lower(), "completed", status)
+            self.assertEqual(counts(), (2, 0, 0))
+
+            self.assertEqual(self.Doc.recompute([], True), 2)
+            self.assertEqual(counts(), (3, 1, 0))
+
+            status = self.Doc.recomputeAsync([], True).wait(10.0)
+            recompute = status.get("recompute", status)
+            self.assertEqual(str(recompute.get("state", "")).lower(), "completed", status)
+            self.assertEqual(counts(), (4, 2, 0))
+        finally:
+            FreeCAD.closeDocument(foreign_doc.Name)
+
     def testRawAxis(self):
         obj = self.Doc.addObject("App::FeaturePython", "Label")
         obj.addProperty("App::PropertyPlacement", "Plm")

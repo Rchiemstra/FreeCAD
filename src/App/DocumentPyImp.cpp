@@ -246,6 +246,9 @@ PyObject* submitRecomputeCommand(Document& document,
             command.recompute->featureIds.emplace_back(object->getNameInDocument());
         }
     }
+    if (!objects.empty() && command.recompute->featureIds.empty()) {
+        throw Base::ValueError("Recompute selection contains no objects from this document");
+    }
 
     const auto outcome = document.executionHandle().trySubmit(std::move(command));
     if (!outcome.accepted()) {

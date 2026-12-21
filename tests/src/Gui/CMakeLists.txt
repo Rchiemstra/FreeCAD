@@ -70,6 +70,7 @@ add_executable(Gui_tests_run
         InputHintTest.cpp
         MainWindow.cpp
         TreeDocumentRename.cpp
+        TreeWidgetDestruction.cpp
         NotificationAreaReentrancy.cpp
         NotificationClipboardTest.cpp
         View3DCallbacks.cpp
