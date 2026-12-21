@@ -181,6 +181,12 @@ class DocumentCollaborationServiceTestAccess
 public:
     using Hook = void (*)();
 
+    static auto makeLifecyclePin(
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate)
+    {
+        return std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+    }
+
     static void setPostSubmitHook(Hook hook)
     {
         DocumentCollaborationService::_postSubmitTestHook.store(
@@ -1446,6 +1452,133 @@ TEST_F(DocumentCollaborationServiceTest, lifetimeGateMetadataTracksDocumentLabel
     _document->Label.setValue("Renamed service document");
     EXPECT_EQ(metadata->documentName, _documentName);
     EXPECT_EQ(metadata->labelSnapshot(), "Renamed service document");
+}
+
+TEST_F(DocumentCollaborationServiceTest, closeLookupPinsPreflightAndReleasesBeforeObservers)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    auto& application = GetApplication();
+    const auto gate = Access::lifetimeGate(_document->collaborationService());
+    ASSERT_TRUE(gate);
+    BlockingTestDispatcher dispatcher;
+    bool hookCalled = false;
+    bool preflightPinned = false;
+    bool recursiveResult = true;
+    bool observerCalled = false;
+    bool observerPinned = true;
+    auto before = application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+        [&](Document& document) {
+            if (&document != _document || hookCalled) return;
+            hookCalled = true;
+            {
+                std::lock_guard lock(gate->mutex);
+                const auto owner = gate->accessOwners.find(std::this_thread::get_id());
+                preflightPinned = owner != gate->accessOwners.end() && owner->second > 0;
+            }
+            // Do not invoke a destructive recursive close on an unprotected baseline.
+            if (preflightPinned) {
+                recursiveResult = application.closeDocument(_documentName.c_str());
+            }
+        });
+    auto deleted = application.signalDeleteDocument.connect([&](const Document& document) {
+        if (&document != _document) return;
+        observerCalled = true;
+        std::lock_guard lock(gate->mutex);
+        observerPinned = gate->accessOwners.contains(std::this_thread::get_id());
+    });
+    const Base::ScopeGuard disconnect([&] { before.disconnect(); deleted.disconnect(); });
+
+    EXPECT_FALSE(application.closeDocument("NoSuchDocumentForCloseLookup"));
+    {
+        Document::PropertyMutationFrameGuard frame(*_document);
+        EXPECT_FALSE(application.closeDocument(_documentName.c_str()));
+    }
+    {
+        // A caller pin keeps this synthetic sealed-gate refusal safe on the baseline.
+        const auto callerPin = Access::pinDocumentAccess(_document->collaborationService());
+        ASSERT_TRUE(callerPin);
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = true;
+        }
+        const Base::ScopeGuard unseal([&] {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = false;
+            gate->changed.notify_all();
+        });
+        EXPECT_FALSE(application.closeDocument(_documentName.c_str()));
+    }
+    {
+        const auto callerPin = Access::pinDocumentAccess(_document->collaborationService());
+        ASSERT_TRUE(callerPin);
+        EXPECT_FALSE(application.closeDocument(_documentName.c_str()));
+    }
+    hookCalled = false;
+    preflightPinned = false;
+    recursiveResult = true;
+    ASSERT_TRUE(application.closeDocument(_documentName.c_str()));
+    EXPECT_TRUE(hookCalled);
+    EXPECT_TRUE(preflightPinned);
+    EXPECT_FALSE(recursiveResult);
+    EXPECT_TRUE(observerCalled);
+    EXPECT_FALSE(observerPinned);
+    _document = nullptr;
+}
+
+TEST_F(DocumentCollaborationServiceTest, closeRefusesGateSealedDuringPreflight)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    auto& application = GetApplication();
+    const auto gate = Access::lifetimeGate(_document->collaborationService());
+    ASSERT_TRUE(gate);
+    BlockingTestDispatcher dispatcher;
+    bool hookCalled = false;
+    bool closed = false;
+    auto before = application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+        [&](Document& document) {
+            if (&document != _document) return;
+            hookCalled = true;
+            std::lock_guard lock(gate->mutex);
+            // Avoid fabricating a sealed gate around an unpinned baseline close.
+            if (gate->accessOwners.contains(std::this_thread::get_id())) {
+                gate->sealed = true;
+            }
+        });
+    const Base::ScopeGuard restore([&] {
+        before.disconnect();
+        std::lock_guard lock(gate->mutex);
+        if (!closed) gate->sealed = false;
+        gate->changed.notify_all();
+    });
+    closed = application.closeDocument(_documentName.c_str());
+    EXPECT_FALSE(closed);
+    EXPECT_TRUE(hookCalled);
+    if (closed) _document = nullptr;
+}
+
+TEST_F(DocumentCollaborationServiceTest, closePreflightCanRetireCallerPin)
+{
+    using Access = Internal::DocumentCollaborationServiceTestAccess;
+    auto& application = GetApplication();
+    const auto gate = Access::lifetimeGate(_document->collaborationService());
+    ASSERT_TRUE(gate);
+    BlockingTestDispatcher dispatcher;
+    auto callerPin = Access::makeLifecyclePin(gate);
+    ASSERT_TRUE(*callerPin);
+    bool hookCalled = false;
+    auto before = application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+        [&](Document& document) {
+            if (&document == _document) {
+                hookCalled = true;
+                callerPin.reset();
+            }
+        });
+    const Base::ScopeGuard disconnect([&] { before.disconnect(); });
+    const bool closed = application.closeDocument(_documentName.c_str());
+    EXPECT_TRUE(closed);
+    EXPECT_TRUE(hookCalled);
+    EXPECT_FALSE(callerPin);
+    if (closed) _document = nullptr;
 }
 
 TEST_F(DocumentCollaborationServiceTest, lifecyclePinRequiresTheExpectedDocument)
