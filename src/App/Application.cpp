@@ -2930,6 +2930,17 @@ void Application::initTypes()
 
 namespace {
 
+[[noreturn]] void throwProgramHelp(
+    const std::string& exe, const boost::program_options::options_description& visible)
+{
+    std::stringstream str;
+    str << exe << '\n' << '\n';
+    str << "For a detailed description see https://www.freecad.org/wiki/Start_up_and_Configuration" << '\n'<<'\n';
+    str << "Usage: " << exe << " [options] File1 File2 ..." << '\n' << '\n';
+    str << visible << '\n';
+    throw Base::ProgramInformation(str.str());
+}
+
 void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::program_options::variables_map& vm)
 {
     // Declare a group of options that will be
@@ -3067,12 +3078,7 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
     }
 
     if (vm.contains("help")) {
-        std::stringstream str;
-        str << exe << '\n' << '\n';
-        str << "For a detailed description see https://www.freecad.org/wiki/Start_up_and_Configuration" << '\n'<<'\n';
-        str << "Usage: " << exe << " [options] File1 File2 ..." << '\n' << '\n';
-        str << visible << '\n';
-        throw Base::ProgramInformation(str.str());
+        throwProgramHelp(exe, visible);
     }
 
     if (vm.contains("response-file")) {
@@ -3097,6 +3103,9 @@ void parseProgramOptions(int ac, char ** av, const std::string& exe, boost::prog
         // Parse the file and store the options
         store( boost::program_options::command_line_parser(args2).
                options(cmdline_options).positional(p).extra_parser(Util::customSyntax).run(), vm);
+        if (vm.contains("help")) {
+            throwProgramHelp(exe, visible);
+        }
     }
 }
 
