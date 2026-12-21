@@ -31,6 +31,7 @@
 #include "ViewProviderDocumentObject.h"
 
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObject.h>
 
 #include <algorithm>
@@ -133,36 +134,54 @@ std::string jsonStringField(const std::string& payloadJson, const char* key)
     return value;
 }
 
-std::string makeDocumentPayloadJson(const Gui::Document& doc)
+struct ObserverValuePayload
+{
+    std::string json;
+    App::DocumentRevisionIdentityBinding document;
+};
+
+ObserverValuePayload makeDocumentPayloadJson(const Gui::Document& doc)
 {
     std::string documentName;
+    App::DocumentRevisionIdentityBinding documentIdentity;
     if (const auto* appDocument = doc.getDocument()) {
         documentName = appDocument->getName();
+        documentIdentity = appDocument->collaborationRevisions().documentIdentity().value_or(
+            App::DocumentRevisionIdentityBinding {});
     }
-    return std::string(R"({"document":")") + escapeJsonString(documentName) + R"("})";
+    return {
+        std::string(R"({"document":")") + escapeJsonString(documentName) + R"("})",
+        documentIdentity};
 }
 
-std::string makeObjectPayloadJson(const Gui::ViewProvider& view)
+ObserverValuePayload makeObjectPayloadJson(const Gui::ViewProvider& view)
 {
     std::string documentName;
     std::string objectName;
+    App::DocumentRevisionIdentityBinding documentIdentity;
     if (const auto* objectView = dynamic_cast<const ViewProviderDocumentObject*>(&view)) {
         if (const auto* object = objectView->getObject()) {
             if (const auto* document = object->getDocument()) {
                 documentName = document->getName();
                 objectName = object->getNameInDocument();
+                documentIdentity = document->collaborationRevisions().documentIdentity().value_or(
+                    App::DocumentRevisionIdentityBinding {});
             }
         }
     }
-    return std::string(R"({"document":")") + escapeJsonString(documentName) + R"(","object":")"
-        + escapeJsonString(objectName) + R"("})";
+    return {
+        std::string(R"({"document":")") + escapeJsonString(documentName) + R"(","object":")"
+            + escapeJsonString(objectName) + R"("})",
+        documentIdentity};
 }
 
-std::string makePropertyPayloadJson(const Gui::ViewProvider& view, const char* propName)
+ObserverValuePayload makePropertyPayloadJson(const Gui::ViewProvider& view, const char* propName)
 {
-    const std::string payload = makeObjectPayloadJson(view);
-    return payload.substr(0, payload.size() - 1) + R"(,"property":")" + escapeJsonString(propName)
-        + R"("})";
+    const ObserverValuePayload payload = makeObjectPayloadJson(view);
+    return {
+        payload.json.substr(0, payload.json.size() - 1) + R"(,"property":")"
+            + escapeJsonString(propName) + R"("})",
+        payload.document};
 }
 
 void invokeDocumentSlot(const Py::Object& slotCallable, const Gui::Document& doc)
@@ -240,7 +259,7 @@ void invokeEditSlot(const Py::Object& slotCallable, const Gui::ViewProviderDocum
 }
 
 template<typename Fn>
-void admitObserverDelivery(Fn&& fn, const char* eventKind, const std::string& payloadJson,
+void admitObserverDelivery(Fn&& fn, const char* eventKind, const ObserverValuePayload& payload,
                            const std::string& observerToken = {})
 {
     const auto outcome = GuiPythonGate::tryAdmit(
@@ -251,9 +270,10 @@ void admitObserverDelivery(Fn&& fn, const char* eventKind, const std::string& pa
             beforeDeferredIdentityCopyForTest();
         }
         GuiPythonObserverValueEvent event;
+        event.document = payload.document;
         event.observerToken = observerToken;
         event.eventKind = eventKind;
-        event.payloadJson = payloadJson;
+        event.payloadJson = payload.json;
         GuiPythonGate::enqueueObserverValueEvent(std::move(event));
     }
 }
@@ -263,7 +283,7 @@ void admitRegisteredObserverDelivery(
     const std::uint64_t registrationId,
     Fn&& fn,
     const char* eventKind,
-    const std::string& payloadJson)
+    const ObserverValuePayload& payload)
 {
     admitObserverDelivery(
         [registrationId, &fn]() {
@@ -281,7 +301,7 @@ void admitRegisteredObserverDelivery(
             // tryAdmit()'s existing GilTryLock scope.
         },
         eventKind,
-        payloadJson,
+        payload,
         std::to_string(registrationId));
 }
 
@@ -747,6 +767,14 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
     if (!appDocument || !Application::Instance) {
         return;
     }
+    auto lifecyclePin = std::make_unique<App::DocumentCollaborationService::LifecyclePin>(
+        appDocument->collaborationService());
+    if (!*lifecyclePin) {
+        return;
+    }
+    if (appDocument->collaborationRevisions().documentIdentity() != event.document) {
+        return;
+    }
     auto* guiDocument = Application::Instance->getDocument(appDocument);
     if (!guiDocument) {
         return;
@@ -757,6 +785,10 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
     if (callable.isNone()) {
         return;
     }
+    const auto invokeSlot = [&](const Py::Tuple& args) {
+        lifecyclePin.reset();
+        Base::pyCall(callable.ptr(), args.ptr());
+    };
 
     try {
         if (event.eventKind == "CreatedDocument" || event.eventKind == "DeletedDocument"
@@ -764,7 +796,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
             || event.eventKind == "ActivateDocument") {
             Py::Tuple args(1);
             args.setItem(0, Py::asObject(guiDocument->getPyObject()));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
             return;
         }
 
@@ -784,7 +816,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
         if (event.eventKind == "CreatedObject" || event.eventKind == "DeletedObject") {
             Py::Tuple args(1);
             args.setItem(0, Py::asObject(viewProvider->getPyObject()));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
             return;
         }
 
@@ -796,7 +828,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
             Py::Tuple args(2);
             args.setItem(0, Py::asObject(viewProvider->getPyObject()));
             args.setItem(1, Py::String(propertyName));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
             return;
         }
 
@@ -807,7 +839,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
             }
             Py::Tuple args(1);
             args.setItem(0, Py::asObject(objectView->getPyObject()));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
         }
     }
     catch (Py::Exception&) {
