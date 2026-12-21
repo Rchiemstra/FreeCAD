@@ -2487,7 +2487,7 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
         }
         // Object creation holds close exclusion until its notifications return.
         // Reject before recovery cancellation or command submission.
-        if (getDocumentPtr()->isCloseExcluded()) {
+        if (!getDocumentPtr()->isClosable() || getDocumentPtr()->isCloseExcluded()) {
             PyErr_Format(
                 PyExc_RuntimeError,
                 "The document '%s' is not closable for the moment",
