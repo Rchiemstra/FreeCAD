@@ -164,8 +164,14 @@ ObserverValuePayload makeObjectPayloadJson(const Gui::ViewProvider& view)
         if (const auto* object = objectView->getObject()) {
             if (const auto* document = object->getDocument()) {
                 documentName = document->getName();
-                objectName = object->getNameInDocument();
-                objectIdentity = document->collaborationObjectIdentity(*object);
+                if (const char* name = object->getNameInDocument()) {
+                    objectName = name;
+                    // Deletion replay retains the object and its name after its
+                    // identity has been removed. Only live members have one.
+                    if (document->getObject(name) == object) {
+                        objectIdentity = document->collaborationObjectIdentity(*object);
+                    }
+                }
                 documentIdentity = document->collaborationRevisions().documentIdentity().value_or(
                     App::DocumentRevisionIdentityBinding {});
             }
