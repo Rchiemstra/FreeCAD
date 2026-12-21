@@ -46,7 +46,6 @@ PropertyMaterial::~PropertyMaterial() = default;
 
 void PropertyMaterial::setValue(const Material& mat)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material = mat;
     hasSetValue();
@@ -54,7 +53,6 @@ void PropertyMaterial::setValue(const Material& mat)
 
 void PropertyMaterial::setValue(const App::Material& mat)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material = mat;
     hasSetValue();
@@ -115,7 +113,6 @@ App::Property* PropertyMaterial::Copy() const
 
 void PropertyMaterial::Paste(const App::Property& from)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material = dynamic_cast<const PropertyMaterial&>(from)._material;
     hasSetValue();

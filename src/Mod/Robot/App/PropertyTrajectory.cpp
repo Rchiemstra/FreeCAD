@@ -42,7 +42,6 @@ PropertyTrajectory::~PropertyTrajectory() = default;
 
 void PropertyTrajectory::setValue(const Trajectory& sh)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Trajectory = sh;
     hasSetValue();
@@ -110,7 +109,6 @@ App::Property* PropertyTrajectory::Copy() const
 
 void PropertyTrajectory::Paste(const App::Property& from)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Trajectory = dynamic_cast<const PropertyTrajectory&>(from)._Trajectory;
     hasSetValue();

@@ -45,7 +45,6 @@ PropertyPointKernel::PropertyPointKernel()
 
 void PropertyPointKernel::setValue(const PointKernel& m)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     *_cPoints = m;
     hasSetValue();
@@ -115,7 +114,6 @@ void PropertyPointKernel::Restore(Base::XMLReader& reader)
         Base::Matrix4D mtrx;
         mtrx.fromString(Matrix);
 
-        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _cPoints->setTransform(mtrx);
         hasSetValue();
@@ -130,7 +128,6 @@ void PropertyPointKernel::SaveDocFile(Base::Writer& writer) const
 
 void PropertyPointKernel::RestoreDocFile(Base::Reader& reader)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cPoints->RestoreDocFile(reader);
     hasSetValue();
@@ -145,7 +142,6 @@ App::Property* PropertyPointKernel::Copy() const
 
 void PropertyPointKernel::Paste(const App::Property& from)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     const PropertyPointKernel& prop = dynamic_cast<const PropertyPointKernel&>(from);
     *(this->_cPoints) = *(prop._cPoints);
@@ -202,7 +198,6 @@ void PropertyPointKernel::removeIndices(const std::vector<unsigned long>& uIndic
 
 void PropertyPointKernel::transformGeometry(const Base::Matrix4D& rclMat)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cPoints->transformGeometry(rclMat);
     hasSetValue();

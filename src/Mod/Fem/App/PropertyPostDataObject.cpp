@@ -120,7 +120,6 @@ void PropertyPostDataObject::scaleDataObject(vtkDataObject* dataObject, double s
 void PropertyPostDataObject::scale(double s)
 {
     if (m_dataObject) {
-        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         scaleDataObject(m_dataObject, s);
         hasSetValue();
@@ -129,7 +128,6 @@ void PropertyPostDataObject::scale(double s)
 
 void PropertyPostDataObject::setValue(const vtkSmartPointer<vtkDataObject>& ds)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     if (ds) {
@@ -199,7 +197,6 @@ void PropertyPostDataObject::setPyObject([[maybe_unused]] PyObject* value)
     auto dobj = static_cast<vtkDataObject*>(obj);
     createDataObjectByExternalType(dobj);
 
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     m_dataObject->DeepCopy(dobj);
     hasSetValue();
@@ -260,7 +257,6 @@ void PropertyPostDataObject::createDataObjectByExternalType(vtkSmartPointer<vtkD
 
 void PropertyPostDataObject::Paste(const App::Property& from)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     m_dataObject = dynamic_cast<const PropertyPostDataObject&>(from).m_dataObject;
     hasSetValue();
@@ -582,7 +578,6 @@ void PropertyPostDataObject::RestoreDocFile(Base::Reader& reader)
                 }
             }
             else {
-                ValueChangeGuard valueChange(*this);
                 aboutToSetValue();
                 createDataObjectByExternalType(xmlReader->GetOutputDataObject(0));
                 m_dataObject->DeepCopy(xmlReader->GetOutputDataObject(0));

@@ -122,7 +122,6 @@ void CmdPointsImport::activated(int iMsg)
                 auto ret = msgBox.exec();
 
                 if (ret == QMessageBox::Yes) {
-                    App::Property::ValueChangeGuard valueChange(pcFtr->Points);
                     Points::PointKernel* kernel = pcFtr->Points.startEditing();
                     kernel->moveGeometry(-center);
                     pcFtr->Points.finishEditing();
@@ -354,7 +353,6 @@ void CmdPointsMerge::activated(int iMsg)
     App::Document* doc = App::GetApplication().getActiveDocument();
     doc->openTransaction("Merge point clouds");
     Points::Feature* pts = doc->addObject<Points::Feature>("Merged Points");
-    App::Property::ValueChangeGuard valueChange(pts->Points);
     Points::PointKernel* kernel = pts->Points.startEditing();
 
     std::vector<App::DocumentObject*> docObj = Gui::Selection().getObjectsOfType(
@@ -432,7 +430,6 @@ void CmdPointsStructure::activated(int iMsg)
         if (it->isDerivedFrom<Points::Structured>()) {
             Points::Structured* input = static_cast<Points::Structured*>(it);
 
-            App::Property::ValueChangeGuard valueChange(output->Points);
             Points::PointKernel* kernel = output->Points.startEditing();
             const Points::PointKernel& k = input->Points.getValue();
 
@@ -448,7 +445,6 @@ void CmdPointsStructure::activated(int iMsg)
         else {
             Points::Feature* input = static_cast<Points::Feature*>(it);
 
-            App::Property::ValueChangeGuard valueChange(output->Points);
             Points::PointKernel* kernel = output->Points.startEditing();
             const Points::PointKernel& k = input->Points.getValue();
 

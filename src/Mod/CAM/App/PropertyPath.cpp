@@ -45,7 +45,6 @@ PropertyPath::~PropertyPath()
 
 void PropertyPath::setValue(const Toolpath& pa)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Path = pa;
     hasSetValue();
@@ -85,7 +84,6 @@ App::Property* PropertyPath::Copy() const
 
 void PropertyPath::Paste(const App::Property& from)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Path = dynamic_cast<const PropertyPath&>(from)._Path;
     hasSetValue();
@@ -141,7 +139,6 @@ void PropertyPath::RestoreDocFile(Base::Reader& reader)
         obj->setStatus(App::ObjectStatus::Restore, true);
     }
 
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Path.RestoreDocFile(reader);
     hasSetValue();

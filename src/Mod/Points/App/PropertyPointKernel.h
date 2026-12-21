@@ -81,7 +81,6 @@ public:
 
     /** @name Modification */
     //@{
-    // Keep a Property::ValueChangeGuard alive through the matching finishEditing().
     PointKernel* startEditing();
     void finishEditing();
     /// Transform the real 3d point kernel

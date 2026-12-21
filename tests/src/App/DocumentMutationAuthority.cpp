@@ -147,6 +147,119 @@ TEST_F(CollaborationAuthorityRemovalTest, failedIncludedFileRenameReleasesSetter
     });
 }
 
+TEST_F(CollaborationAuthorityRemovalTest, ordinaryIntegerSetAndMaterialSettersPreserveValues)
+{
+    auto* object = document().addObject<DocumentObject>("Properties");
+    ASSERT_NE(object, nullptr);
+    auto* numbers = dynamic_cast<PropertyIntegerSet*>(
+        object->addDynamicProperty("App::PropertyIntegerSet", "Numbers"));
+    auto* material = dynamic_cast<PropertyMaterial*>(
+        object->addDynamicProperty("App::PropertyMaterial", "Material"));
+    auto* materials = dynamic_cast<PropertyMaterialList*>(
+        object->addDynamicProperty("App::PropertyMaterialList", "Materials"));
+    ASSERT_NE(numbers, nullptr);
+    ASSERT_NE(material, nullptr);
+    ASSERT_NE(materials, nullptr);
+
+    numbers->addValue(7);
+    numbers->addValue(3);
+    numbers->addValue(7);
+    EXPECT_EQ(numbers->getValues(), (std::set<long>{3, 7}));
+    numbers->setValue(9);
+    EXPECT_EQ(numbers->getValues(), (std::set<long>{9}));
+
+    const Base::Color color(0.25F, 0.5F, 0.75F, 1.0F);
+    const uint32_t packed = 0x336699ff;
+    Base::Color packedColor;
+    packedColor.setPackedValue(packed);
+#define CHECK_MATERIAL_COLOR(Name) \
+    material->set##Name##Color(color); \
+    EXPECT_EQ(material->get##Name##Color().getPackedValue(), color.getPackedValue()); \
+    material->set##Name##Color(0.25F, 0.5F, 0.75F, 1.0F); \
+    EXPECT_EQ(material->get##Name##Color().getPackedValue(), color.getPackedValue()); \
+    material->set##Name##Color(packed); \
+    EXPECT_EQ(material->get##Name##Color().getPackedValue(), packedColor.getPackedValue())
+    CHECK_MATERIAL_COLOR(Ambient);
+    CHECK_MATERIAL_COLOR(Diffuse);
+    CHECK_MATERIAL_COLOR(Specular);
+    CHECK_MATERIAL_COLOR(Emissive);
+#undef CHECK_MATERIAL_COLOR
+    material->setShininess(0.4F);
+    material->setTransparency(0.3F);
+    EXPECT_FLOAT_EQ(material->getShininess(), 0.4F);
+    EXPECT_FLOAT_EQ(material->getTransparency(), 0.3F);
+
+    materials->setValues({});
+    EXPECT_EQ(materials->getSize(), 1);
+    materials->setValue(0, material->getValue());
+    EXPECT_FLOAT_EQ(materials->getTransparency(0), 0.3F);
+#define CHECK_MATERIAL_LIST_COLOR(Name) \
+    materials->set##Name##Color(color); \
+    EXPECT_EQ(materials->get##Name##Color(0).getPackedValue(), color.getPackedValue()); \
+    materials->set##Name##Color(0.25F, 0.5F, 0.75F, 1.0F); \
+    EXPECT_EQ(materials->get##Name##Color(0).getPackedValue(), color.getPackedValue()); \
+    materials->set##Name##Color(packed); \
+    EXPECT_EQ(materials->get##Name##Color(0).getPackedValue(), packedColor.getPackedValue()); \
+    materials->set##Name##Color(0, color); \
+    EXPECT_EQ(materials->get##Name##Color(0).getPackedValue(), color.getPackedValue()); \
+    materials->set##Name##Color(0, 0.25F, 0.5F, 0.75F, 1.0F); \
+    EXPECT_EQ(materials->get##Name##Color(0).getPackedValue(), color.getPackedValue()); \
+    materials->set##Name##Color(0, packed); \
+    EXPECT_EQ(materials->get##Name##Color(0).getPackedValue(), packedColor.getPackedValue())
+    CHECK_MATERIAL_LIST_COLOR(Ambient);
+    CHECK_MATERIAL_LIST_COLOR(Diffuse);
+    CHECK_MATERIAL_LIST_COLOR(Specular);
+    CHECK_MATERIAL_LIST_COLOR(Emissive);
+#undef CHECK_MATERIAL_LIST_COLOR
+    materials->setShininess(0.6F);
+    EXPECT_FLOAT_EQ(materials->getShininess(0), 0.6F);
+    materials->setShininess(0, 0.7F);
+    EXPECT_FLOAT_EQ(materials->getShininess(0), 0.7F);
+    materials->setTransparency(0.2F);
+    EXPECT_FLOAT_EQ(materials->getTransparency(0), 0.2F);
+    materials->setTransparency(0, 0.8F);
+    EXPECT_FLOAT_EQ(materials->getTransparency(0), 0.8F);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
+TEST_F(CollaborationAuthorityRemovalTest, ordinaryPathAndMapMutationsPreserveValues)
+{
+    auto* object = document().addObject<DocumentObject>("Properties");
+    ASSERT_NE(object, nullptr);
+    auto* path = dynamic_cast<PropertyPath*>(
+        object->addDynamicProperty("App::PropertyPath", "Path"));
+    auto* map = dynamic_cast<PropertyMap*>(
+        object->addDynamicProperty("App::PropertyMap", "Entries"));
+    auto* first = dynamic_cast<PropertyIntegerSet*>(
+        object->addDynamicProperty("App::PropertyIntegerSet", "First"));
+    auto* second = dynamic_cast<PropertyIntegerSet*>(
+        object->addDynamicProperty("App::PropertyIntegerSet", "Second"));
+    ASSERT_NE(path, nullptr);
+    ASSERT_NE(map, nullptr);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    const std::filesystem::path expectedPath("directory/example.txt");
+    path->setValue(expectedPath);
+    EXPECT_EQ(path->getValue(), expectedPath);
+    map->setValue(std::map<std::string, std::string>{{"one", "1"}, {"two", "2"}});
+    map->setValue(std::string("one"), std::string("updated"));
+    EXPECT_EQ(map->getValue("one"), "updated");
+    EXPECT_TRUE(map->deleteValue("two"));
+    EXPECT_FALSE(map->deleteValue("missing"));
+    EXPECT_EQ(map->getSize(), 1);
+    first->setValues({2, 4});
+    second->Paste(*first);
+    EXPECT_EQ(second->getValues(), (std::set<long>{2, 4}));
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
 TEST_F(CollaborationAuthorityRemovalTest, atomicPresentationStillRejectsCrossDocumentMutation)
 {
     const std::string otherName = "CollaborationAuthorityRemovalOther";
