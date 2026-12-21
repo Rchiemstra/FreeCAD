@@ -22,6 +22,7 @@ add_executable(App_tests_run
         DocumentCrossDocumentSnapshot.cpp
         DocumentExecutionStall.cpp
         DocumentExecutionTelemetry.cpp
+        DocumentGuiPreservation.cpp
         DocumentHandle.cpp
         DocumentCollaborationBoundary.cpp
         DocumentMutationAuthority.cpp

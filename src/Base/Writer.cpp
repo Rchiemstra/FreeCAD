@@ -316,6 +316,16 @@ std::string Writer::addFile(const char* Name, const Base::Persistence* Object)
     return temp.FileName;
 }
 
+bool Writer::hasFile(const std::string& Name) const
+{
+    for (const auto& entry : FileList) {
+        if (entry.FileName == Name) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void Writer::incInd()
 {
     if (indent < 1020) {
