@@ -1448,6 +1448,59 @@ TEST_F(DocumentCollaborationServiceTest, lifetimeGateMetadataTracksDocumentLabel
     EXPECT_EQ(metadata->labelSnapshot(), "Renamed service document");
 }
 
+TEST_F(DocumentCollaborationServiceTest, canonicalDocumentLookupRequiresLifecycleAdmission)
+{
+    tests::TempDirectory files {"fc_canonical_lookup"};
+    const auto path = Base::FileInfo::pathToString(files.path() / "Target.FCStd");
+    const auto alias = Base::FileInfo::pathToString(files.path() / "Alias.FCStd");
+    ASSERT_TRUE(_document->saveAs(path.c_str()));
+    std::error_code error;
+    std::filesystem::create_symlink(path, alias, error);
+    if (error) {
+        GTEST_SKIP() << "Cannot create symbolic link: " << error.message();
+    }
+
+    auto& app = GetApplication();
+    using Mode = Application::PathMatchMode;
+    const auto otherName = app.getUniqueDocumentName("LookupOther");
+    auto* other = app.newDocument(otherName.c_str());
+    ASSERT_NE(other, nullptr);
+    const Base::ScopeGuard closeOther([&] { app.closeDocument(otherName.c_str()); });
+    const auto otherPath = Base::FileInfo::pathToString(files.path() / "Other.FCStd");
+    ASSERT_TRUE(other->saveAs(otherPath.c_str()));
+    const auto gate = Internal::DocumentCollaborationServiceTestAccess::lifetimeGate(
+        _document->collaborationService());
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    {
+        const Base::ScopeGuard unseal([&] {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = false;
+        });
+        EXPECT_EQ(app.getDocumentByPath(path.c_str()), nullptr);
+        EXPECT_EQ(app.getDocumentByPath(otherPath.c_str()), other);
+        EXPECT_EQ(app.getDocumentByPath(alias.c_str(), Mode::MatchCanonical), nullptr);
+    }
+    ASSERT_EQ(app.getDocumentByPath(path.c_str()), _document);
+    EXPECT_EQ(app.getDocumentByPath(alias.c_str(), Mode::MatchAbsolute), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(alias.c_str(), Mode::MatchCanonical), _document);
+    EXPECT_EQ(app.getDocumentByPath(alias.c_str(), Mode::MatchCanonicalWarning), nullptr);
+
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    const Base::ScopeGuard unseal([&] {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+    });
+    EXPECT_EQ(app.getDocumentByPath(alias.c_str(), Mode::MatchCanonical), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(alias.c_str(), Mode::MatchCanonicalWarning), nullptr);
+}
+
 TEST_F(DocumentCollaborationServiceTest, lifecyclePinRequiresTheExpectedDocument)
 {
     using Access = Internal::DocumentCollaborationServiceTestAccess;
