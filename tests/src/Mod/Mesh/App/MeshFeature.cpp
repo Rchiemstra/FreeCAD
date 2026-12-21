@@ -3,6 +3,12 @@
 #include "gtest/gtest.h"
 #include <src/App/InitApplication.h>
 #include <Mod/Mesh/App/MeshFeature.h>
+#include <App/Application.h>
+#include <App/Document.h>
+#include <App/MutationClassification.h>
+#include <Base/Exception.h>
+#include <Base/Interpreter.h>
+#include <Base/Tools.h>
 #include <Base/Reader.h>
 #include <Base/Writer.h>
 #include <sstream>
@@ -42,6 +48,38 @@ TEST_F(MeshFeatureTest, getComplexElementTypes)
     EXPECT_EQ(types.size(), 2);
     EXPECT_STREQ(types[0], "Mesh");
     EXPECT_STREQ(types[1], "Segment");
+}
+
+TEST_F(MeshFeatureTest, AttachedNormalNotificationKeepsSetterAdmission)
+{
+    auto* document = App::GetApplication().newDocument("MeshPropertyNotification");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    Base::ScopeGuard close([&] { App::GetApplication().closeDocument(name.c_str()); });
+    auto* owner = document->addObject<App::DocumentObject>("Owner");
+    ASSERT_NE(owner, nullptr);
+    ASSERT_NO_THROW(Base::Interpreter().runString("import Mesh"));
+    auto* property = dynamic_cast<Mesh::PropertyNormalList*>(
+        owner->addDynamicProperty("Mesh::PropertyNormalList", "Normals"));
+    ASSERT_NE(property, nullptr);
+
+    unsigned int notifications = 0;
+    auto connection = property->signalChanged.connect([&](const App::Property&) {
+        ++notifications;
+        EXPECT_THROW({
+            App::beginAtomicPresentationMutationTarget(*document);
+            App::endAtomicPresentationMutationTarget(*document);
+        }, Base::RuntimeError);
+    });
+    Base::ScopeGuard disconnect([&] { connection.disconnect(); });
+    property->setValue(0, 1, 0);
+    EXPECT_EQ(notifications, 1U);
+    ASSERT_EQ(property->getSize(), 1);
+    EXPECT_FLOAT_EQ((*property)[0].y, 1.0F);
+    EXPECT_NO_THROW({
+        App::beginAtomicPresentationMutationTarget(*document);
+        App::endAtomicPresentationMutationTarget(*document);
+    });
 }
 
 TEST_F(MeshFeatureTest, NormalAndCurvaturePropertyValuesAndCopies)
