@@ -1143,8 +1143,10 @@ void DocumentExecutionLane::executeActiveCommand()
             bool closedResult = false;
             bool closeCallDone = false;
             std::string closeException;
+            const bool notifyBeforeClose = _active->command.notifyBeforeClose;
             MainThreadSignalConfig::invoke(
-                [this, &documentName, &closedResult, &closeCallDone, &closeException]() {
+                [this, &documentName, &closedResult, &closeCallDone, &closeException,
+                 notifyBeforeClose]() {
                     struct Admission
                     {
                         DocumentExecutionLane& lane;
@@ -1159,6 +1161,9 @@ void DocumentExecutionLane::executeActiveCommand()
                         }
                     } admission {*this};
                     try {
+                        if (notifyBeforeClose) {
+                            GetApplication().signalBeforeCloseDocumentAdmission(_document);
+                        }
                         closedResult = GetApplication().closeDocument(documentName.c_str());
                     }
                     catch (const Base::Exception& ex) {
