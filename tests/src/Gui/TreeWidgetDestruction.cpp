@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QTreeWidgetItemIterator>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -9,6 +10,7 @@
 #include <Gui/Application.h>
 #include <Gui/Document.h>
 #include <Gui/MainWindow.h>
+#include <Gui/Selection/Selection.h>
 #include <Gui/Tree.h>
 #include <src/App/InitApplication.h>
 
@@ -62,6 +64,7 @@ protected:
     void TearDown() override
     {
         tree.reset();
+        Gui::Selection().clearSelection();
         if (doc && App::GetApplication().getDocument(name.c_str())) {
             App::GetApplication().closeDocument(name.c_str());
             QApplication::processEvents();
@@ -87,5 +90,26 @@ TEST_F(TreeWidgetDestructionTest, destroysTreeWithOpenDocumentAndObjects)
     EXPECT_NE(doc->getObject("Group"), nullptr);
     EXPECT_NE(doc->getObject("Child"), nullptr);
     EXPECT_EQ(doc->getObject("Child")->getDocument(), doc);
+}
+
+TEST_F(TreeWidgetDestructionTest, destroyingTreeWithSelectedItemKeepsSelection)
+{
+    Gui::Selection().clearSelection();
+    tree->clearSelection();
+    QTreeWidgetItem* selectedItem = nullptr;
+    for (QTreeWidgetItemIterator it(tree.get()); *it; ++it) {
+        if ((*it)->type() == Gui::TreeWidget::ObjectType) {
+            selectedItem = *it;
+            break;
+        }
+    }
+    ASSERT_NE(selectedItem, nullptr);
+    selectedItem->setSelected(true);
+    QApplication::processEvents();
+    ASSERT_TRUE(Gui::Selection().hasSelection());
+
+    tree.reset();
+
+    EXPECT_TRUE(Gui::Selection().hasSelection());
 }
 }  // namespace

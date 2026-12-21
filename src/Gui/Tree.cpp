@@ -761,18 +761,7 @@ TreeWidget::TreeWidget(const char* name, QWidget* parent)
 
 TreeWidget::~TreeWidget()
 {
-    // Delete the object items while the owning DocumentItem (and this widget)
-    // is still alive. QTreeWidgetItem's destructor would otherwise delete them
-    // after DocumentItem's maps and vectors have already been destroyed.
-    for (const auto& v : DocumentMap) {
-        auto docItem = v.second;
-        for (const auto& w : docItem->ObjectMap) {
-            for (auto item : w.second->items) {
-                item->myOwner = nullptr;
-            }
-        }
-        qDeleteAll(docItem->takeChildren());
-    }
+    deleteObjectItems();
     connectNewDocument.disconnect();
     connectDelDocument.disconnect();
     connectRenDocument.disconnect();
@@ -3557,6 +3546,23 @@ struct UpdateDisabler
         }
     }
 };
+
+void TreeWidget::deleteObjectItems()
+{
+    UpdateDisabler disabler(*this, updateBlocked);
+    // Delete the object items while the owning DocumentItem (and this widget)
+    // is still alive. QTreeWidgetItem's destructor would otherwise delete them
+    // after DocumentItem's maps and vectors have already been destroyed.
+    for (const auto& v : DocumentMap) {
+        auto docItem = v.second;
+        for (const auto& w : docItem->ObjectMap) {
+            for (auto item : w.second->items) {
+                item->myOwner = nullptr;
+            }
+        }
+        qDeleteAll(docItem->takeChildren());
+    }
+}
 
 void TreeWidget::applyCommittedPresentationTreeReading()
 {
