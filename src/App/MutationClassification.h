@@ -209,6 +209,25 @@ namespace Internal
 AppExport void beginPropertyValueMutationAdmission(const Document* document,
                                                    const Property* property);
 AppExport void endPropertyValueMutationAdmission(const Property* property) noexcept;
+
+/**
+ * Marks a thread holding an ambient property setter span as waiting for the
+ * document owner to run synchronous work (for example a nested recompute).
+ * While that wait is registered, the owner may service the setter's target
+ * without draining the span that is itself blocked on the owner.
+ */
+class AppExport SetterOwnerDispatchScope final
+{
+public:
+    explicit SetterOwnerDispatchScope(const Document& document);
+    SetterOwnerDispatchScope(const SetterOwnerDispatchScope&) = delete;
+    SetterOwnerDispatchScope& operator=(const SetterOwnerDispatchScope&) = delete;
+    ~SetterOwnerDispatchScope() noexcept;
+
+private:
+    const Document* _document {nullptr};
+    bool _registered {false};
+};
 }  // namespace Internal
 /** True while a mutation target is bound to \p document in this process. */
 [[nodiscard]] AppExport bool atomicPresentationMutationAdmissionHeldFor(

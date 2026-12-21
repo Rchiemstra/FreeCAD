@@ -1843,5 +1843,95 @@ TEST_F(CollaborationAuthorityRemovalTest,
     endAtomicPresentationMutationTarget(document());
 }
 
+TEST_F(CollaborationAuthorityRemovalTest,
+       setterObserverSynchronousFeatureRecomputeCompletes)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+    feature->enforceRecompute();
+    const long executionsBefore = feature->ExecCount.getValue();
+
+    bool observerRan = false;
+    bool recomputed = false;
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj != feature || &prop != &feature->Integer) {
+                return;
+            }
+            observerRan = true;
+            recomputed = feature->recomputeFeature(false);
+        });
+
+    EXPECT_NO_THROW(feature->Integer.setValue(77));
+    connection.disconnect();
+
+    EXPECT_TRUE(observerRan);
+    EXPECT_TRUE(recomputed);
+    EXPECT_EQ(feature->Integer.getValue(), 77);
+    EXPECT_EQ(feature->ExecCount.getValue(), executionsBefore + 1);
+    EXPECT_FALSE(atomicPresentationMutationAdmissionActive());
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       setterObserverSynchronousDocumentRecomputeCompletes)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+    feature->enforceRecompute();
+    const long executionsBefore = feature->ExecCount.getValue();
+
+    bool observerRan = false;
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj != feature || &prop != &feature->Integer) {
+                return;
+            }
+            observerRan = true;
+            document().recompute();
+        });
+
+    EXPECT_NO_THROW(feature->Integer.setValue(88));
+    connection.disconnect();
+
+    EXPECT_TRUE(observerRan);
+    EXPECT_EQ(feature->Integer.getValue(), 88);
+    EXPECT_EQ(feature->ExecCount.getValue(), executionsBefore + 1);
+    EXPECT_FALSE(atomicPresentationMutationAdmissionActive());
+}
+
+TEST_F(CollaborationAuthorityRemovalTest,
+       setterObserverGuiSynchronousFeatureRecomputeCompletes)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(10);
+    feature->enforceRecompute();
+    const long executionsBefore = feature->ExecCount.getValue();
+
+    ScopedSetterSpanGuiHooks gui;
+    ASSERT_TRUE(DocumentWouldBlock::isGuiThread());
+    bool observerRan = false;
+    bool recomputed = false;
+    auto connection = document().signalBeforeChangeObject.connect(
+        [&](const DocumentObject& obj, const Property& prop) {
+            if (&obj != feature || &prop != &feature->Integer) {
+                return;
+            }
+            observerRan = true;
+            recomputed = feature->recomputeFeature(false);
+        });
+
+    EXPECT_NO_THROW(feature->Integer.setValue(55));
+    connection.disconnect();
+
+    EXPECT_TRUE(observerRan);
+    EXPECT_TRUE(recomputed);
+    EXPECT_EQ(feature->Integer.getValue(), 55);
+    EXPECT_EQ(feature->ExecCount.getValue(), executionsBefore + 1);
+    EXPECT_FALSE(atomicPresentationMutationAdmissionActive());
+}
+
 }  // namespace
 }  // namespace App

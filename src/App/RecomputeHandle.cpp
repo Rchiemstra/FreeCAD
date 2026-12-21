@@ -8,6 +8,7 @@
 #include "DocumentExecutionLane.h"
 #include "DocumentObserver.h"
 #include "DocumentWouldBlock.h"
+#include "MutationClassification.h"
 
 #include <Base/Interpreter.h>
 
@@ -267,6 +268,7 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
     };
     if (lane && !owner->isCollaborationOwnerThread()) {
         try {
+            Internal::SetterOwnerDispatchScope setterOwnerDispatch(*owner);
             return lane->dispatchToOwner(waitOnOwner, true, true);
         }
         catch (const std::future_error&) {

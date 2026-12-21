@@ -70,6 +70,12 @@ struct AtomicPresentationMutationAdmission
         unsigned int targetDepth {0};
     };
     std::vector<PropertySetterCount> activePropertySetters;
+    struct SetterOwnerDispatch
+    {
+        std::thread::id threadId;
+        const App::Document* document {nullptr};
+    };
+    std::vector<SetterOwnerDispatch> setterOwnerDispatches;
 };
 
 thread_local const App::DocumentRevisionIndex* coordinatorRevisionGrantIndex {nullptr};
@@ -107,19 +113,45 @@ bool hasCallerAmbientSetter(const AtomicPresentationMutationAdmission& admission
                        });
 }
 
-bool hasForeignAmbientSetter(const AtomicPresentationMutationAdmission& admission,
-                             std::thread::id caller) noexcept
+bool isSetterWaitingForOwnerDispatch(const AtomicPresentationMutationAdmission& admission,
+                                     const App::Document* document,
+                                     std::thread::id threadId) noexcept
 {
-    return std::any_of(admission.activePropertySetters.begin(),
-                       admission.activePropertySetters.end(),
-                       [caller](const auto& entry) {
-                           return entry.threadId != caller && entry.ambientDepth != 0;
+    return std::any_of(admission.setterOwnerDispatches.begin(),
+                       admission.setterOwnerDispatches.end(),
+                       [document, threadId](const auto& entry) {
+                           return entry.threadId == threadId && entry.document == document;
                        });
 }
 
-bool hasAnyPropertySetter(const AtomicPresentationMutationAdmission& admission) noexcept
+bool hasForeignAmbientSetter(const AtomicPresentationMutationAdmission& admission,
+                             const App::Document& document,
+                             std::thread::id caller) noexcept
 {
-    return !admission.activePropertySetters.empty();
+    const bool ownerServicingSetter = document.isCollaborationOwnerThread();
+    return std::any_of(admission.activePropertySetters.begin(),
+                       admission.activePropertySetters.end(),
+                       [&](const auto& entry) {
+                           return entry.threadId != caller && entry.ambientDepth != 0
+                               && !(ownerServicingSetter
+                                    && isSetterWaitingForOwnerDispatch(
+                                        admission, &document, entry.threadId));
+                       });
+}
+
+bool hasBlockingPropertySetter(const AtomicPresentationMutationAdmission& admission,
+                               const App::Document& document,
+                               std::thread::id caller) noexcept
+{
+    const bool ownerServicingSetter = document.isCollaborationOwnerThread();
+    return std::any_of(admission.activePropertySetters.begin(),
+                       admission.activePropertySetters.end(),
+                       [&](const auto& entry) {
+                           return entry.threadId == caller
+                               || !(ownerServicingSetter && entry.ambientDepth != 0
+                                    && isSetterWaitingForOwnerDispatch(
+                                        admission, &document, entry.threadId));
+                       });
 }
 
 void enforceAtomicPresentationMutationTargetLocked(
@@ -276,7 +308,7 @@ void beginMutationTarget(App::Document& document, bool prepared, bool readOnly)
     std::unique_lock lock(admission.mutex);
     const auto caller = std::this_thread::get_id();
     const auto foreignSetterBlocks = [&] {
-        return !admission.target && hasForeignAmbientSetter(admission, caller);
+        return !admission.target && hasForeignAmbientSetter(admission, document, caller);
     };
     const auto foreignExternalTouchBlocks = [&] {
         return admission.externalTouchDepth != 0 && admission.externalTouchOwner != caller;
@@ -304,7 +336,7 @@ void beginMutationTarget(App::Document& document, bool prepared, bool readOnly)
             admission.refreshOwner != caller && !App::DocumentWouldBlock::isGuiThread());
     }
     if ((!admission.target && hasCallerAmbientSetter(admission, caller))
-        || (readOnly && hasAnyPropertySetter(admission))) {
+        || (readOnly && hasBlockingPropertySetter(admission, document, caller))) {
         throw Base::RuntimeError(
             "an atomic presentation mutation target cannot begin while a property setter is active");
     }
@@ -785,6 +817,40 @@ void App::Internal::endPropertyValueMutationAdmission(const Property* property) 
             releasePropertySetterAdmission(ambient);
             return;
         }
+    }
+}
+
+App::Internal::SetterOwnerDispatchScope::SetterOwnerDispatchScope(
+    const Document& document)
+{
+    auto& admission = atomicPresentationMutationAdmission();
+    std::lock_guard lock(admission.mutex);
+    const auto caller = std::this_thread::get_id();
+    if (!hasCallerAmbientSetter(admission, caller)) {
+        return;
+    }
+    admission.setterOwnerDispatches.push_back({caller, &document});
+    _document = &document;
+    _registered = true;
+    admission.refreshChanged.notify_all();
+}
+
+App::Internal::SetterOwnerDispatchScope::~SetterOwnerDispatchScope() noexcept
+{
+    if (!_registered) {
+        return;
+    }
+    auto& admission = atomicPresentationMutationAdmission();
+    std::lock_guard lock(admission.mutex);
+    const auto caller = std::this_thread::get_id();
+    auto it = std::find_if(admission.setterOwnerDispatches.rbegin(),
+                           admission.setterOwnerDispatches.rend(),
+                           [&](const auto& entry) {
+                               return entry.threadId == caller
+                                   && entry.document == _document;
+                           });
+    if (it != admission.setterOwnerDispatches.rend()) {
+        admission.setterOwnerDispatches.erase(std::next(it).base());
     }
 }
 
