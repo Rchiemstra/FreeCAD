@@ -6,8 +6,11 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/MutationClassification.h>
+#include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Base/Matrix.h>
+#include <Base/Tools.h>
 #include <Base/ViewProj.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
@@ -138,7 +141,17 @@ protected:
 TEST_F(MeshViewProviderEditTest, removesSelectedFacet)
 {
     _feature->Mesh.setValue(separatedTriangles());
+    unsigned int completedChanges = 0;
+    auto connection = _feature->Mesh.signalChanged.connect([&](const App::Property&) {
+        ++completedChanges;
+        EXPECT_THROW({
+            App::beginAtomicPresentationMutationTarget(*_document);
+            App::endAtomicPresentationMutationTarget(*_document);
+        }, Base::RuntimeError);
+    });
+    Base::ScopeGuard disconnect([&] { connection.disconnect(); });
     _provider->removeFacets({0});
+    EXPECT_EQ(completedChanges, 1U);
     EXPECT_EQ(mesh().countFacets(), 1);
     EXPECT_GE(mesh().getBoundBox().MinX, 3.0);
 }
