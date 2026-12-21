@@ -483,10 +483,13 @@ void Property::aboutToSetValue()
         father ? father->propertyMutationGuardDocument() : nullptr
     );
     if (father) {
-        Internal::beginPropertyValueMutationAdmission(
-            documentFromPropertyContainer(father),
-            this
-        );
+        auto* document = documentFromPropertyContainer(father);
+        if (ValueChangeGuard::owns(*this)) {
+            Internal::beginPropertyValueMutationAdmission(document, this);
+        }
+        else {
+            enforceAtomicPresentationMutationTarget(document);
+        }
         try {
             father->onBeforeChange(this);
         }
