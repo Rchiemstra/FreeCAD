@@ -24,6 +24,44 @@ from os.path import join
 # ---------------------------------------------------------------------------
 
 
+class MeshFeatureEditTestCases(unittest.TestCase):
+    def test_feature_edit_operations_on_valid_mesh(self):
+        operations = (
+            ("harmonizeNormals", ()),
+            ("smooth", (1,)),
+            ("decimate", (0.01, 0.1)),
+            ("decimate", (8,)),
+            ("removeNonManifolds", ()),
+            ("removeNonManifoldPoints", ()),
+            ("fixIndices", ()),
+            ("fixDegenerations", ()),
+            ("removeDuplicatedFacets", ()),
+            ("removeDuplicatedPoints", ()),
+            ("fixSelfIntersections", ()),
+            ("removeFoldsOnSurface", ()),
+            ("removeInvalidPoints", ()),
+        )
+        doc = FreeCAD.newDocument("MeshFeatureEdits")
+        try:
+            for index, (method, args) in enumerate(operations):
+                with self.subTest(method=method, args=args):
+                    feature = doc.addObject("Mesh::Feature", "MeshEdit%d" % index)
+                    feature.Mesh = Mesh.createBox(2.0, 3.0, 4.0)
+                    self.assertEqual(feature.countFacets(), 12)
+                    getattr(feature, method)(*args)
+                    result = feature.Mesh
+                    self.assertGreater(result.CountFacets, 0)
+                    self.assertGreater(result.CountPoints, 0)
+                    self.assertFalse(result.hasPointsOutOfRange())
+                    self.assertFalse(result.hasFacetsOutOfRange())
+                    self.assertFalse(result.hasCorruptedFacets())
+                    if method not in ("smooth", "decimate"):
+                        self.assertEqual(result.CountFacets, 12)
+                        self.assertTrue(result.isSolid())
+        finally:
+            FreeCAD.closeDocument(doc.Name)
+
+
 class MeshTopoTestCases(unittest.TestCase):
     def setUp(self):
         # set up a planar face with 18 triangles
