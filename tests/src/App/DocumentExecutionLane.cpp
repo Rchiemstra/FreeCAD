@@ -1983,6 +1983,197 @@ App::DocumentCommandPropertyValue integerEdit(App::Document& document,
     return propertyValue;
 }
 
+App::DocumentCommand fencedIntegerEdit(App::Document& document,
+                                         App::DocumentObject& object,
+                                         const long value,
+                                         std::vector<App::DocumentRevisionObservation> expected)
+{
+    App::DocumentCommand command;
+    command.kind = App::DocumentCommandKind::Edit;
+    command.document = document.executionHandle().identity();
+    command.expectedRevisions = std::move(expected);
+    command.edit = App::DocumentCommandEditPayload {};
+    command.edit->operationId = "fenced-integer-edit";
+    command.edit->propertyValues.push_back(integerEdit(document, object, value));
+    return command;
+}
+
+TEST_F(DocumentExecutionLaneTest, ExpectedRevisionFenceAcceptsMatchingAndRejectsStaleKeys)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "FencedObject"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    auto handle = doc()->executionHandle();
+
+    const std::array<App::DocumentRevisionKey, 6> keys {
+        App::DocumentRevisionKey::objectExistence("FencedObject"),
+        App::DocumentRevisionKey::objectModel("FencedObject"),
+        App::DocumentRevisionKey::objectStructure("FencedObject"),
+        App::DocumentRevisionKey::documentStructure(),
+        App::DocumentRevisionKey::unknownModelMutation(),
+        App::DocumentRevisionKey::objectProperty("FencedObject", "Integer"),
+    };
+
+    long expectedValue = 1;
+    for (const auto& key : keys) {
+        const auto current = doc()->collaborationRevisions().current(key);
+        auto matching = fencedIntegerEdit(*doc(), *feature, ++expectedValue, {{key, current}});
+        const auto accepted = handle.trySubmit(std::move(matching));
+        ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+        App::DocumentCommandHandle command(accepted.commandId, handle.identity());
+        ASSERT_TRUE(waitForTerminal(command));
+        ASSERT_EQ(command.status().state, App::DocumentCommandState::Completed)
+            << command.status().diagnostic;
+        ASSERT_EQ(feature->Integer.getValue(), expectedValue);
+
+        const auto staleRevision = doc()->collaborationRevisions().current(key);
+        auto stale = fencedIntegerEdit(
+            *doc(), *feature, expectedValue + 100, {{key, staleRevision + 1}});
+        const auto rejected = handle.trySubmit(std::move(stale));
+        ASSERT_EQ(rejected.result, App::DocumentCommandSubmitResult::Conflict)
+            << rejected.diagnostic;
+        EXPECT_EQ(rejected.commandId, 0U);
+        EXPECT_NE(rejected.diagnostic.find("stale"), std::string::npos)
+            << rejected.diagnostic;
+        EXPECT_EQ(feature->Integer.getValue(), expectedValue);
+    }
+
+    std::vector<App::DocumentRevisionObservation> multiStale;
+    for (const auto& key : keys) {
+        multiStale.emplace_back(
+            key, doc()->collaborationRevisions().current(key) + 1);
+    }
+    const auto rejected =
+        handle.trySubmit(fencedIntegerEdit(*doc(), *feature, 999, std::move(multiStale)));
+    EXPECT_EQ(rejected.result, App::DocumentCommandSubmitResult::Conflict)
+        << rejected.diagnostic;
+    EXPECT_NE(rejected.diagnostic.find("stale"), std::string::npos);
+    EXPECT_EQ(feature->Integer.getValue(), expectedValue);
+}
+
+TEST_F(DocumentExecutionLaneTest, ExpectedRevisionFenceRejectsMalformedObservations)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "FencedMalformed"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    auto handle = doc()->executionHandle();
+
+    auto invalid = fencedIntegerEdit(
+        *doc(),
+        *feature,
+        2,
+        {{App::DocumentRevisionKey::objectProperty("FencedMalformed", ""), 1}});
+    const auto invalidOutcome = handle.trySubmit(std::move(invalid));
+    EXPECT_EQ(invalidOutcome.result, App::DocumentCommandSubmitResult::Unsupported);
+    EXPECT_EQ(invalidOutcome.commandId, 0U);
+    EXPECT_NE(invalidOutcome.diagnostic.find("invalid key"), std::string::npos)
+        << invalidOutcome.diagnostic;
+
+    const auto key = App::DocumentRevisionKey::documentStructure();
+    const auto revision = doc()->collaborationRevisions().current(key);
+    auto duplicate = fencedIntegerEdit(*doc(), *feature, 2, {{key, revision}, {key, revision}});
+    const auto duplicateOutcome = handle.trySubmit(std::move(duplicate));
+    EXPECT_EQ(duplicateOutcome.result, App::DocumentCommandSubmitResult::Unsupported);
+    EXPECT_EQ(duplicateOutcome.commandId, 0U);
+    EXPECT_NE(duplicateOutcome.diagnostic.find("duplicate"), std::string::npos)
+        << duplicateOutcome.diagnostic;
+    EXPECT_EQ(feature->Integer.getValue(), 1);
+}
+
+TEST_F(DocumentExecutionLaneTest, QueuedMutationRejectsFencedEditBeforeEffects)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "QueuedEdit"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    const auto key = App::DocumentRevisionKey::objectProperty("QueuedEdit", "Integer");
+    auto command = fencedIntegerEdit(
+        *doc(),
+        *feature,
+        7,
+        doc()->collaborationRevisions().capture({key}));
+    auto handle = doc()->executionHandle();
+
+    App::DocumentCommandSubmitOutcome outcome;
+    doc()->executionLane()->dispatchToOwner([&] {
+        outcome = handle.trySubmit(std::move(command));
+        feature->Integer.setValue(2);
+    });
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted)
+        << outcome.diagnostic;
+    App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(waitForTerminal(commandHandle));
+    const auto snapshot = commandHandle.status();
+    EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+    EXPECT_NE(snapshot.diagnostic.find("stale"), std::string::npos) << snapshot.diagnostic;
+    EXPECT_EQ(feature->Integer.getValue(), 2);
+}
+
+TEST_F(DocumentExecutionLaneTest, QueuedMutationRejectsFencedRecomputeBeforeSubmission)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "QueuedRecompute"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    const auto key = App::DocumentRevisionKey::objectProperty("QueuedRecompute", "Integer");
+    auto command = makeRecomputeCommand("queued-stale-recompute");
+    command.recompute->featureIds = {"QueuedRecompute"};
+    command.expectedRevisions = doc()->collaborationRevisions().capture({key});
+    auto handle = doc()->executionHandle();
+    std::atomic<int> beforeRecompute {0};
+    ::fastsignals::scoped_connection connection = doc()->signalBeforeRecompute.connect(
+        [&](const App::Document&) { beforeRecompute.fetch_add(1, std::memory_order_relaxed); });
+
+    App::DocumentCommandSubmitOutcome outcome;
+    doc()->executionLane()->dispatchToOwner([&] {
+        outcome = handle.trySubmit(std::move(command));
+        feature->Integer.setValue(2);
+    });
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted)
+        << outcome.diagnostic;
+    App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(waitForTerminal(commandHandle));
+    const auto snapshot = commandHandle.status();
+    EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+    EXPECT_NE(snapshot.diagnostic.find("stale"), std::string::npos) << snapshot.diagnostic;
+    EXPECT_EQ(beforeRecompute.load(std::memory_order_relaxed), 0);
+    EXPECT_EQ(feature->Integer.getValue(), 2);
+}
+
+TEST_F(DocumentExecutionLaneTest, QueuedMutationRejectsFencedCloseBeforeClosingDocument)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "QueuedClose"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    const auto key = App::DocumentRevisionKey::objectProperty("QueuedClose", "Integer");
+    auto command = makeKindCommand(App::DocumentCommandKind::Close);
+    command.expectedRevisions = doc()->collaborationRevisions().capture({key});
+    auto handle = doc()->executionHandle();
+    auto* originalDocument = doc();
+
+    App::DocumentCommandSubmitOutcome outcome;
+    doc()->executionLane()->dispatchToOwner([&] {
+        outcome = handle.trySubmit(std::move(command));
+        feature->Integer.setValue(2);
+    });
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted)
+        << outcome.diagnostic;
+    App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(waitForTerminal(commandHandle));
+    const auto snapshot = commandHandle.status();
+    auto* liveDocument = App::GetApplication().getDocument(_docName.c_str());
+    if (liveDocument != originalDocument) {
+        _doc = nullptr;
+    }
+    ASSERT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+    ASSERT_EQ(liveDocument, originalDocument);
+    EXPECT_NE(snapshot.diagnostic.find("stale"), std::string::npos) << snapshot.diagnostic;
+    EXPECT_EQ(feature->Integer.getValue(), 2);
+}
+
 // M2: a real property change followed by an unknown identity rolls back, and a
 // successful edit is named "Edit" in the undo list.
 TEST_F(DocumentExecutionLaneTest, EditCommandRollsBackOnUnknownObject)
