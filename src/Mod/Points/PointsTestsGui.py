@@ -21,8 +21,7 @@ class PointsCommandTests(unittest.TestCase):
 
     def tearDown(self):
         Gui.Selection.clearSelection()
-        if self.doc.Name in App.listDocuments():
-            close_document(self.doc)
+        close_document(self.doc)
 
     def make_cloud(self, name, coordinates, structured=False):
         kind = "Points::Structured" if structured else "Points::Feature"
@@ -75,6 +74,7 @@ class PointsCommandTests(unittest.TestCase):
             path = Path(directory) / "cloud.asc"
             path.write_text("10 20 30\n12 22 32\n", encoding="utf-8")
             responded = {"file": False, "center": False}
+            dialog_errors = []
             timer = QtCore.QTimer()
             deadline = time.monotonic() + 15.0
 
@@ -88,17 +88,28 @@ class PointsCommandTests(unittest.TestCase):
                     if isinstance(widget, QtWidgets.QFileDialog) and widget.isVisible():
                         edit = widget.findChild(QtWidgets.QLineEdit, "fileNameEdit")
                         box = widget.findChild(QtWidgets.QDialogButtonBox)
-                        if edit is not None and box is not None:
+                        try:
+                            self.assertIsNotNone(edit, "file name control missing")
+                            self.assertIsNotNone(box, "file dialog buttons missing")
                             button = box.button(QtWidgets.QDialogButtonBox.Open)
-                            if button is not None:
-                                edit.setText(str(path))
-                                responded["file"] = True
-                                button.click()
+                            self.assertIsNotNone(button, "file dialog Open button missing")
+                        except AssertionError as error:
+                            dialog_errors.append(str(error))
+                            widget.reject()
+                            return
+                        edit.setText(str(path))
+                        responded["file"] = True
+                        button.click()
                     elif isinstance(widget, QtWidgets.QMessageBox) and widget.isVisible():
                         button = widget.button(QtWidgets.QMessageBox.Yes)
-                        if button is not None:
-                            responded["center"] = True
-                            button.click()
+                        try:
+                            self.assertIsNotNone(button, "center confirmation Yes button missing")
+                        except AssertionError as error:
+                            dialog_errors.append(str(error))
+                            widget.reject()
+                            return
+                        responded["center"] = True
+                        button.click()
 
             timer.timeout.connect(answer_dialogs)
             timer.start(50)
@@ -107,6 +118,7 @@ class PointsCommandTests(unittest.TestCase):
                 Gui.runCommand("Points_Import")
             finally:
                 timer.stop()
+            self.assertEqual(dialog_errors, [])
             self.assertEqual(responded, {"file": True, "center": True})
             added = [obj for obj in self.doc.Objects if obj.Name not in before]
             self.assertEqual(len(added), 1)

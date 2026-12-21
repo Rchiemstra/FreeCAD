@@ -6,6 +6,7 @@ import unittest
 import FreeCAD
 import FreeCADGui
 import Mesh
+from Test.GuiRecompute import close_document
 
 
 class ComponentSegmentationTest(unittest.TestCase):
@@ -36,7 +37,7 @@ class ComponentSegmentationTest(unittest.TestCase):
             self.assertAlmostEqual(bounds[1] - bounds[0], 10.0)
         finally:
             FreeCADGui.Selection.clearSelection()
-            FreeCAD.closeDocument(doc.Name)
+            close_document(doc)
 
 
 class TaskSegmentationTest(unittest.TestCase):
@@ -53,11 +54,9 @@ class TaskSegmentationTest(unittest.TestCase):
         FreeCADGui.Selection.addSelection(self.source)
 
     def tearDown(self):
-        if FreeCADGui.Control.activeDialog():
-            FreeCADGui.Control.closeDialog()
+        FreeCADGui.Control.closeDialog(FreeCADGui.getDocument(self.doc.Name))
         FreeCADGui.Selection.clearSelection()
-        if self.doc.Name in FreeCAD.listDocuments():
-            FreeCAD.closeDocument(self.doc.Name)
+        close_document(self.doc)
 
     def control(self, cls, name):
         deadline = time.monotonic() + 5.0

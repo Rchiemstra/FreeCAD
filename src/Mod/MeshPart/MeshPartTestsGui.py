@@ -7,6 +7,7 @@ import FreeCADGui
 import Mesh
 import MeshPartGui  # noqa: F401 - registers the command
 from PySide import QtCore, QtWidgets
+from Test.GuiRecompute import close_document
 
 
 class TrimByPlaneTest(unittest.TestCase):
@@ -26,11 +27,11 @@ class TrimByPlaneTest(unittest.TestCase):
 
     def close_document(self):
         FreeCADGui.Selection.clearSelection()
-        if self.doc.Name in FreeCAD.listDocuments():
-            FreeCAD.closeDocument(self.doc.Name)
+        close_document(self.doc)
 
     def trim(self, button_index):
         clicked = []
+        action_counts = []
 
         def choose_side():
             dialog = QtWidgets.QApplication.activeModalWidget()
@@ -38,8 +39,9 @@ class TrimByPlaneTest(unittest.TestCase):
                 return
             buttons = [button for button in dialog.buttons()
                        if dialog.buttonRole(button) == QtWidgets.QMessageBox.ActionRole]
+            poll.stop()
+            action_counts.append(len(buttons))
             if len(buttons) == 3:
-                poll.stop()
                 clicked.append(button_index)
                 buttons[button_index].click()
             else:
@@ -63,6 +65,7 @@ class TrimByPlaneTest(unittest.TestCase):
         finally:
             poll.stop()
             watchdog.stop()
+        self.assertEqual(action_counts, [3])
         self.assertEqual(clicked, [button_index])
 
     def test_trim_below(self):
