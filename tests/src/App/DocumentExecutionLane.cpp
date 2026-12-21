@@ -1842,6 +1842,57 @@ TEST_F(DocumentExecutionLaneTest, CloseHandleStaysCompletedAfterLaneGone)
     EXPECT_EQ(terminal.kind, App::DocumentCommandKind::Close);
 }
 
+TEST_F(DocumentExecutionLaneTest, AcceptedCloseHonorsVetoChangedBeforeOwnerDispatchAndCanRetry)
+{
+    auto* originalDocument = doc();
+    auto handle = originalDocument->executionHandle();
+    GuiCloseDispatcher dispatcher;
+    int admissions = 0;
+    int lifecycleAdmissions = 0;
+    const fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](App::Document& document) { if (&document == originalDocument) { ++admissions; } });
+    const fastsignals::scoped_connection lifecycleAdmission =
+        App::GetApplication().signalBeforeCloseDocumentLifecycleAdmission.connect(
+            [&](App::Document& document) { if (&document == originalDocument) { ++lifecycleAdmissions; } });
+    App::DocumentCommandSubmitOutcome outcome;
+    originalDocument->executionLane()->dispatchToOwner([&] {
+        auto command = makeKindCommand(App::DocumentCommandKind::Close);
+        command.notifyBeforeClose = true;
+        outcome = handle.trySubmit(std::move(command));
+        originalDocument->setClosable(false);
+    });
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+    App::DocumentCommandHandle first(outcome.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(tests::scaledTimeout(5s)));
+    ASSERT_TRUE(waitForTerminal(first));
+    EXPECT_EQ(admissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+    const auto rejected = first.status();
+    auto* liveDocument = App::GetApplication().getDocument(_docName.c_str());
+    if (liveDocument != originalDocument) {
+        _doc = nullptr;
+    }
+    ASSERT_EQ(liveDocument, originalDocument);
+    EXPECT_EQ(rejected.kind, App::DocumentCommandKind::Close);
+    EXPECT_EQ(rejected.state, App::DocumentCommandState::Failed) << rejected.diagnostic;
+
+    liveDocument->setClosable(true);
+    const auto retry = handle.trySubmit(makeKindCommand(App::DocumentCommandKind::Close));
+    ASSERT_EQ(retry.result, App::DocumentCommandSubmitResult::Accepted) << retry.diagnostic;
+    App::DocumentCommandHandle second(retry.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(tests::scaledTimeout(5s)));
+    ASSERT_TRUE(waitForTerminal(second));
+    EXPECT_EQ(lifecycleAdmissions, 1);
+    auto* afterRetry = App::GetApplication().getDocument(_docName.c_str());
+    if (!afterRetry) {
+        _doc = nullptr;
+    }
+    EXPECT_EQ(second.status().state, App::DocumentCommandState::Completed);
+    EXPECT_EQ(first.status().state, App::DocumentCommandState::Failed);
+    EXPECT_EQ(afterRetry, nullptr);
+}
+
 // M5: Work admitted before shutdown completes while the document stays alive.
 TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
 {

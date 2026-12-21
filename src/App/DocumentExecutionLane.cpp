@@ -1161,10 +1161,15 @@ void DocumentExecutionLane::executeActiveCommand()
                         }
                     } admission {*this};
                     try {
-                        if (notifyBeforeClose) {
-                            GetApplication().signalBeforeCloseDocumentAdmission(_document);
+                        if (!_document.isClosable()) {
+                            closeException = "document is not closable for the moment";
                         }
-                        closedResult = GetApplication().closeDocument(documentName.c_str());
+                        else {
+                            if (notifyBeforeClose) {
+                                GetApplication().signalBeforeCloseDocumentAdmission(_document);
+                            }
+                            closedResult = GetApplication().closeDocument(documentName.c_str());
+                        }
                     }
                     catch (const Base::Exception& ex) {
                         closeException = ex.what();

@@ -514,6 +514,66 @@ TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncCanRetryAfterAForeignFram
     EXPECT_EQ(closeAdmissions, 1);
 }
 
+TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncInitialVetoHasNoAdmissionEffects)
+{
+    GuiThreadSignalHarness gui;
+    int admissions = 0;
+    int lifecycleAdmissions = 0;
+    const fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](App::Document& document) { if (&document == _doc) { ++admissions; } });
+    const fastsignals::scoped_connection lifecycleAdmission =
+        App::GetApplication().signalBeforeCloseDocumentLifecycleAdmission.connect(
+            [&](App::Document& document) { if (&document == _doc) { ++lifecycleAdmissions; } });
+    struct OwnerTaskCleanup
+    {
+        std::promise<void> release;
+        std::future<void> held;
+        bool released {false};
+        void finish()
+        {
+            if (!released) {
+                released = true;
+                release.set_value();
+            }
+            if (held.valid()) {
+                held.wait();
+            }
+        }
+        ~OwnerTaskCleanup() { finish(); }
+    } ownerTask;
+    auto entered = std::make_shared<std::promise<void>>();
+    auto started = entered->get_future();
+    auto released = ownerTask.release.get_future().share();
+    ownerTask.held = _doc->executionLane()->postToOwner([entered, released] {
+        entered->set_value();
+        released.wait();
+    });
+    ASSERT_EQ(started.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
+              std::future_status::ready);
+    _doc->setClosable(false);
+    runPython("import FreeCAD\n"
+              "doc = FreeCAD.getDocument('" + _docName + "')\n"
+              "try:\n"
+              "    handle = doc.closeAsync()\n"
+              "except RuntimeError as error:\n"
+              "    assert 'not closable' in str(error), error\n"
+              "else:\n"
+              "    handle.cancel()\n"
+              "    raise AssertionError('vetoed close was accepted')\n");
+    EXPECT_EQ(admissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), _doc);
+    _doc->setClosable(true);
+    ownerTask.finish();
+    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(std::chrono::seconds(5));
+    while (!_doc->executionLane()->permitsApplicationClose()
+           && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(_doc->executionLane()->permitsApplicationClose());
+}
+
 TEST_F(PropertyMutationCloseGuardTest, PythonCloseAsyncNotifiesOnlyAfterBusyCommandRetires)
 {
     GuiThreadSignalHarness gui;
