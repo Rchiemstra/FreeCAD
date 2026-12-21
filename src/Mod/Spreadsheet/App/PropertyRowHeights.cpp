@@ -59,7 +59,6 @@ void PropertyRowHeights::Paste(const Property& from)
 
 void PropertyRowHeights::setValues(const std::map<int, int>& values)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     std::map<int, int>::const_iterator i;
@@ -111,7 +110,6 @@ void PropertyRowHeights::Save(Base::Writer& writer) const
 void PropertyRowHeights::setValue(int row, int height)
 {
     if (height >= 0) {
-        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         operator[](row) = height;
         dirty.insert(row);

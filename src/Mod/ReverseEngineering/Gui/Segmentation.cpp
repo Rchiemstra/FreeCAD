@@ -163,7 +163,6 @@ void Segmentation::accept()
             Mesh::Feature* feaSegm = static_cast<Mesh::Feature*>(
                 group->addObject("Mesh::Feature", "Segment")
             );
-            App::Property::ValueChangeGuard valueChange(feaSegm->Mesh);
             Mesh::MeshObject* feaMesh = feaSegm->Mesh.startEditing();
             feaMesh->swap(*segment);
             feaSegm->Mesh.finishEditing();
@@ -245,7 +244,6 @@ void Segmentation::accept()
             Mesh::Feature* feaSegm = static_cast<Mesh::Feature*>(
                 group->addObject("Mesh::Feature", "Unused")
             );
-            App::Property::ValueChangeGuard valueChange(feaSegm->Mesh);
             Mesh::MeshObject* feaMesh = feaSegm->Mesh.startEditing();
             feaMesh->swap(*segment);
             feaSegm->Mesh.finishEditing();

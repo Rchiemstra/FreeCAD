@@ -1766,7 +1766,6 @@ void CmdMeshMerge::activated(int)
 
     openCommand(QT_TRANSLATE_NOOP("Command", "Mesh merge"));
     Mesh::Feature* pcFeature = pcDoc->addObject<Mesh::Feature>("Mesh");
-    App::Property::ValueChangeGuard valueChange(pcFeature->Mesh);
     Mesh::MeshObject* newMesh = pcFeature->Mesh.startEditing();
     std::vector<App::DocumentObject*> objs = Gui::Selection().getObjectsOfType(
         Mesh::Feature::getClassTypeId()
@@ -1883,7 +1882,6 @@ void CmdMeshScale::activated(int)
     Base::Matrix4D mat;
     mat.scale(factor, factor, factor);
     for (auto obj : objs) {
-        App::Property::ValueChangeGuard valueChange(static_cast<Mesh::Feature*>(obj)->Mesh);
         MeshObject* mesh = static_cast<Mesh::Feature*>(obj)->Mesh.startEditing();
         MeshCore::MeshKernel& kernel = mesh->getKernel();
         kernel.Transform(mat);

@@ -63,7 +63,6 @@ PyObject* MeshFeaturePy::harmonizeNormals(PyObject* args)
 
     PY_TRY
     {
-        App::Property::ValueChangeGuard valueChange(getFeaturePtr()->Mesh);
         Mesh::MeshObject* mesh = getFeaturePtr()->Mesh.startEditing();
         mesh->harmonizeNormals();
         getFeaturePtr()->Mesh.finishEditing();
@@ -84,7 +83,6 @@ PyObject* MeshFeaturePy::smooth(PyObject* args)
     PY_TRY
     {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->smooth(iter, d_max);
         obj->Mesh.finishEditing();
@@ -102,7 +100,6 @@ PyObject* MeshFeaturePy::decimate(PyObject* args)
         PY_TRY
         {
             Mesh::Feature* obj = getFeaturePtr();
-            App::Property::ValueChangeGuard valueChange(obj->Mesh);
             MeshObject* kernel = obj->Mesh.startEditing();
             kernel->decimate(fTol, fRed);
             obj->Mesh.finishEditing();
@@ -118,7 +115,6 @@ PyObject* MeshFeaturePy::decimate(PyObject* args)
         PY_TRY
         {
             Mesh::Feature* obj = getFeaturePtr();
-            App::Property::ValueChangeGuard valueChange(obj->Mesh);
             MeshObject* kernel = obj->Mesh.startEditing();
             kernel->decimate(targetSize);
             obj->Mesh.finishEditing();
@@ -141,7 +137,6 @@ PyObject* MeshFeaturePy::removeNonManifolds(PyObject* args)
         return nullptr;
     }
     Mesh::Feature* obj = getFeaturePtr();
-    App::Property::ValueChangeGuard valueChange(obj->Mesh);
     MeshObject* kernel = obj->Mesh.startEditing();
     kernel->removeNonManifolds();
     obj->Mesh.finishEditing();
@@ -154,7 +149,6 @@ PyObject* MeshFeaturePy::removeNonManifoldPoints(PyObject* args)
         return nullptr;
     }
     Mesh::Feature* obj = getFeaturePtr();
-    App::Property::ValueChangeGuard valueChange(obj->Mesh);
     MeshObject* kernel = obj->Mesh.startEditing();
     kernel->removeNonManifoldPoints();
     obj->Mesh.finishEditing();
@@ -170,7 +164,6 @@ PyObject* MeshFeaturePy::fixIndices(PyObject* args)
     PY_TRY
     {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->validateIndices();
         obj->Mesh.finishEditing();
@@ -190,7 +183,6 @@ PyObject* MeshFeaturePy::fixDegenerations(PyObject* args)
     PY_TRY
     {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->validateDegenerations(fEpsilon);
         obj->Mesh.finishEditing();
@@ -209,7 +201,6 @@ PyObject* MeshFeaturePy::removeDuplicatedFacets(PyObject* args)
     PY_TRY
     {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->removeDuplicatedFacets();
         obj->Mesh.finishEditing();
@@ -228,7 +219,6 @@ PyObject* MeshFeaturePy::removeDuplicatedPoints(PyObject* args)
     PY_TRY
     {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->removeDuplicatedPoints();
         obj->Mesh.finishEditing();
@@ -245,7 +235,6 @@ PyObject* MeshFeaturePy::fixSelfIntersections(PyObject* args)
     }
     try {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->removeSelfIntersections();
         obj->Mesh.finishEditing();
@@ -264,7 +253,6 @@ PyObject* MeshFeaturePy::removeFoldsOnSurface(PyObject* args)
     }
     try {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->removeFoldsOnSurface();
         obj->Mesh.finishEditing();
@@ -283,7 +271,6 @@ PyObject* MeshFeaturePy::removeInvalidPoints(PyObject* args)
     }
     try {
         Mesh::Feature* obj = getFeaturePtr();
-        App::Property::ValueChangeGuard valueChange(obj->Mesh);
         MeshObject* kernel = obj->Mesh.startEditing();
         kernel->removeInvalidPoints();
         obj->Mesh.finishEditing();

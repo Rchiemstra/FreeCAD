@@ -280,7 +280,6 @@ void SegmentationManual::createSegment()
 
             std::unique_ptr<Mesh::MeshObject> segment(mesh.meshFromSegment(facets));
             auto* feaSegm = adoc->addObject<Mesh::Feature>("Segment");
-            App::Property::ValueChangeGuard valueChange(feaSegm->Mesh);
             Mesh::MeshObject* feaMesh = feaSegm->Mesh.startEditing();
             feaMesh->swap(*segment);
             feaMesh->clearFacetSelection();
@@ -291,7 +290,6 @@ void SegmentationManual::createSegment()
             }
 
             if (ui->checkBoxCutSegm->isChecked()) {
-                App::Property::ValueChangeGuard valueChange(it->Mesh);
                 Mesh::MeshObject* editmesh = it->Mesh.startEditing();
                 editmesh->deleteFacets(facets);
                 it->Mesh.finishEditing();

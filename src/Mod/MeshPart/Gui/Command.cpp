@@ -141,7 +141,6 @@ void CmdMeshPartTrimByPlane::activated(int)
         plnPlacement.getRotation().multVec(normal, normal);
         Base::Vector3d base = plnPlacement.getPosition();
 
-        App::Property::ValueChangeGuard valueChange(static_cast<Mesh::Feature*>(it)->Mesh);
         Mesh::MeshObject* mesh = static_cast<Mesh::Feature*>(it)->Mesh.startEditing();
 
         Base::Vector3f plnBase = Base::convertTo<Base::Vector3f>(base);
@@ -164,7 +163,6 @@ void CmdMeshPartTrimByPlane::activated(int)
             App::Document* doc = it->getDocument();
             Mesh::Feature* fea = doc->addObject<Mesh::Feature>();
             fea->Label.setValue(it->Label.getValue());
-            App::Property::ValueChangeGuard valueChange(fea->Mesh);
             Mesh::MeshObject* feamesh = fea->Mesh.startEditing();
             feamesh->swap(copy);
             fea->Mesh.finishEditing();

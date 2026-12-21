@@ -1604,7 +1604,6 @@ void ViewProviderMesh::trimMesh(
 )
 {
     Mesh::PropertyMeshKernel& prop = getMeshProperty();
-    App::Property::ValueChangeGuard valueChange(prop);
     Mesh::MeshObject* mesh = prop.startEditing();
 
     Base::Polygon2d polygon2d;
@@ -1681,7 +1680,6 @@ void ViewProviderMesh::segmentMesh(
         indices = complementary;
     }
 
-    App::Property::ValueChangeGuard valueChange(meshProp);
     Mesh::MeshObject* kernel = meshProp.startEditing();
     kernel->addSegment(indices);
     meshProp.finishEditing();
@@ -2003,7 +2001,6 @@ void ViewProviderMesh::fillHole(Mesh::FacetIndex uFacet)
         QT_TRANSLATE_NOOP("Command", "Fill hole")
     );
     auto& prop = getMeshProperty();
-    App::Property::ValueChangeGuard valueChange(prop);
     Mesh::MeshObject* kernel = prop.startEditing();
     kernel->addFacets(newFacets, newPoints, true);
     prop.finishEditing();
@@ -2050,7 +2047,6 @@ void ViewProviderMesh::removeFacets(const std::vector<Mesh::FacetIndex>& facets)
 {
     // Get the attached mesh property
     Mesh::PropertyMeshKernel& meshProp = getMeshProperty();
-    App::Property::ValueChangeGuard valueChange(meshProp);
     Mesh::MeshObject* kernel = meshProp.startEditing();
 
     // get the colour property if there

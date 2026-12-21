@@ -75,7 +75,6 @@ void PropertyTopoShapeList::setValue()
 
 void PropertyTopoShapeList::setValue(const TopoShape& ts)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = ts;
@@ -84,7 +83,6 @@ void PropertyTopoShapeList::setValue(const TopoShape& ts)
 
 void PropertyTopoShapeList::setValues(const std::vector<TopoShape>& lValue)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(lValue.size());
     for (unsigned int i = 0; i < lValue.size(); i++) {
@@ -96,7 +94,6 @@ void PropertyTopoShapeList::setValues(const std::vector<TopoShape>& lValue)
 // clean out the list
 void PropertyTopoShapeList::clear()
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.clear();
     _lValueList.resize(0);
@@ -106,7 +103,6 @@ void PropertyTopoShapeList::clear()
 // populate the lists with the TopoShapes that have now finished restoring
 void PropertyTopoShapeList::afterRestore()
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.clear();
     for (auto& entry : m_restorePointers) {

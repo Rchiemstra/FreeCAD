@@ -235,7 +235,6 @@ void MeshFaceAddition::addFace()
     Mesh::Feature* mf = faceView->mesh->getObject<Mesh::Feature>();
     App::Document* doc = mf->getDocument();
     doc->openTransaction("Add triangle");
-    App::Property::ValueChangeGuard valueChange(mf->Mesh);
     Mesh::MeshObject* mesh = mf->Mesh.startEditing();
     MeshCore::MeshFacet f;
     f._aulPoints[0] = faceView->index[0];
@@ -564,7 +563,6 @@ void MeshFillHole::closeBridge()
 
         App::Document* doc = myMesh->getDocument();
         doc->openTransaction("Bridge && Fill hole");
-        App::Property::ValueChangeGuard valueChange(myMesh->Mesh);
         Mesh::MeshObject* pMesh = myMesh->Mesh.startEditing();
         bool ok = myHoleFiller.fillHoles(*pMesh, bounds, myVertex1, myVertex2);
         myMesh->Mesh.finishEditing();

@@ -49,7 +49,6 @@ void PropertyFemMesh::setValuePtr(FemMesh* mesh)
     // use the tmp. object to guarantee that the referenced mesh is not destroyed
     // before calling hasSetValue()
     Base::Reference<FemMesh> tmp(_FemMesh);
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _FemMesh = mesh;
     hasSetValue();
@@ -57,7 +56,6 @@ void PropertyFemMesh::setValuePtr(FemMesh* mesh)
 
 void PropertyFemMesh::setValue(const FemMesh& sh)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     // Replace the kernel instead of assigning in place. Copy() must not share
     // a mutable FemMesh with the live property, or undo/rollback restores a
@@ -93,7 +91,6 @@ Base::Matrix4D PropertyFemMesh::getTransform() const
 
 void PropertyFemMesh::transformGeometry(const Base::Matrix4D& rclMat)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _FemMesh->transformGeometry(rclMat);
     hasSetValue();
@@ -132,7 +129,6 @@ App::Property* PropertyFemMesh::Copy() const
 
 void PropertyFemMesh::Paste(const App::Property& from)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _FemMesh = dynamic_cast<const PropertyFemMesh&>(from)._FemMesh;
     hasSetValue();
@@ -160,7 +156,6 @@ void PropertyFemMesh::SaveDocFile(Base::Writer& writer) const
 
 void PropertyFemMesh::RestoreDocFile(Base::Reader& reader)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _FemMesh->RestoreDocFile(reader);
     hasSetValue();

@@ -71,7 +71,6 @@ int PropertyGeomFormatList::getSize() const
 void PropertyGeomFormatList::setValue(const GeomFormat* lValue)
 {
     if (lValue) {
-        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         GeomFormat* newVal = lValue->clone();
         for (unsigned int i = 0; i < _lValueList.size(); i++)
@@ -84,7 +83,6 @@ void PropertyGeomFormatList::setValue(const GeomFormat* lValue)
 
 void PropertyGeomFormatList::setValues(const std::vector<GeomFormat*>& lValue)
 {
-    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     std::vector<GeomFormat*> oldVals(_lValueList);
     _lValueList.resize(lValue.size());
