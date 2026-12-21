@@ -130,6 +130,9 @@ struct AppExport DocumentCommand
     std::optional<DocumentCommandTransactionPayload> transaction;
     std::optional<DocumentCommandSavePayload> save;
     std::string diagnostic;
+    // Python GUI close requests cancel recovery work on the GUI thread after
+    // the lane accepts the command and before the document is closed.
+    bool notifyBeforeClose {false};
 
     [[nodiscard]] bool pointerFree() const noexcept
     {
