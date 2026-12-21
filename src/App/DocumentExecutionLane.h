@@ -622,6 +622,7 @@ private:
     void drainDispatchQueueUntil(const std::atomic<bool>& done);
     void executeActiveCommand();
     void executeActiveRecompute();
+    [[nodiscard]] bool enforceActiveCommandExpectedRevisions(ActiveCommand& command);
     [[nodiscard]] bool executeInstantCommand(ActiveCommand& command);
     void pumpActiveRecompute(ActiveCommand& command);
     [[nodiscard]] bool activeRecomputeMatchesLocked(DocumentRecomputeId id) const;
