@@ -596,7 +596,9 @@ protected:
      * @brief Callback for when the value of the property is about to change.
      *
      * This is called by all setValue() methods before the value has changed.
-     * Callers must retain a ValueChangeGuard through the matching completion.
+     * Callers that acquire a setter span must retain a ValueChangeGuard
+     * through the matching completion. Legacy brackets still perform the
+     * mutation-target admission check.
      */
     virtual void aboutToSetValue();
 
@@ -611,13 +613,16 @@ public:
     class AppExport ValueChangeGuard final
     {
     public:
-        explicit ValueChangeGuard(const Property& property) noexcept;
-        explicit ValueChangeGuard(const Property* property) noexcept;
+        explicit ValueChangeGuard(const Property& property);
+        explicit ValueChangeGuard(const Property* property);
         ValueChangeGuard(const ValueChangeGuard&) = delete;
         ValueChangeGuard& operator=(const ValueChangeGuard&) = delete;
         ~ValueChangeGuard() noexcept;
 
     private:
+        friend class Property;
+        static bool owns(const Property& property) noexcept;
+
         const Property* _property;
         std::size_t _firstSequence;
     };
