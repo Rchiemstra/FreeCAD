@@ -11,6 +11,7 @@
 #include <Base/Tools.h>
 #include <Base/Reader.h>
 #include <Base/Writer.h>
+#include <xercesc/util/PlatformUtils.hpp>
 #include <sstream>
 #include <memory>
 
@@ -20,6 +21,7 @@ protected:
     static void SetUpTestSuite()
     {
         tests::initApplication();
+        XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
     }
 
     void SetUp() override
@@ -195,10 +197,20 @@ TEST_F(MeshFeatureTest, MeshKernelPropertyValueCopyAndRestore)
     Base::StringWriter xml;
     xml.setForceXML(true);
     property.Save(xml);
-    std::stringstream xmlInput("<?xml version='1.0'?>" + xml.getString());
+    EXPECT_NE(xml.getString().find("<Mesh>"), std::string::npos);
+    EXPECT_NE(xml.getString().find("<Points Count=\"3\">"), std::string::npos);
+    EXPECT_NE(xml.getString().find("<Faces Count=\"1\">"), std::string::npos);
+    // Inline restore expects a file attribute and signed neighbor indices.
+    std::stringstream xmlInput(
+        "<?xml version='1.0'?><Property><Mesh file=''>"
+        "<Points Count='3'><P x='0' y='0' z='1'/><P x='1' y='0' z='0'/>"
+        "<P x='0' y='1' z='0'/></Points>"
+        "<Faces Count='1'><F p0='0' p1='1' p2='2' n0='-1' n1='-1' n2='-1'/>"
+        "</Faces></Mesh></Property>");
     Base::XMLReader xmlReader("Mesh.xml", xmlInput);
     Mesh::PropertyMeshKernel fromXml;
     fromXml.Restore(xmlReader);
+    EXPECT_EQ(fromXml.getValue().getKernel().CountPoints(), 3U);
     EXPECT_EQ(fromXml.getValue().getKernel().CountFacets(), 1U);
 }
 

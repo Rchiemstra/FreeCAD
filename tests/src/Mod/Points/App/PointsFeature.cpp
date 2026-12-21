@@ -5,6 +5,7 @@
 #include <Mod/Points/App/PointsFeature.h>
 #include <Base/Reader.h>
 #include <Base/Writer.h>
+#include <xercesc/util/PlatformUtils.hpp>
 #include <sstream>
 #include <Mod/Points/App/Properties.h>
 #include <memory>
@@ -15,6 +16,7 @@ protected:
     static void SetUpTestSuite()
     {
         tests::initApplication();
+        XERCES_CPP_NAMESPACE::XMLPlatformUtils::Initialize();
     }
 
     void SetUp() override
@@ -114,7 +116,8 @@ TEST_F(PointsFeatureTest, PointKernelPropertyValueCopyAndRestore)
     EXPECT_DOUBLE_EQ(fromFile.getValue().getPoint(1).y, 5.0);
 
     std::stringstream xml;
-    xml << "<?xml version='1.0'?><Points file='' mtrx='" << identity.toString() << "'/>";
+    xml << "<?xml version='1.0'?><Property><Points file='' mtrx='"
+        << identity.toString() << "'/></Property>";
     Base::XMLReader xmlReader("Points.xml", xml);
     xmlReader.DocumentSchema = 4;
     fromFile.Restore(xmlReader);
