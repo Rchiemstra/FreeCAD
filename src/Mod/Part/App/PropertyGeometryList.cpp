@@ -76,6 +76,7 @@ int PropertyGeometryList::getSize() const
 void PropertyGeometryList::setValue(const Geometry* lValue)
 {
     if (lValue) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         Geometry* newVal = lValue->clone();
         for (auto it : _lValueList) {
@@ -90,6 +91,7 @@ void PropertyGeometryList::setValue(const Geometry* lValue)
 void PropertyGeometryList::setValues(const std::vector<Geometry*>& lValue)
 {
     auto copy = lValue;
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     std::sort(_lValueList.begin(), _lValueList.end());
     for (auto& geo : copy) {
@@ -114,6 +116,7 @@ void PropertyGeometryList::setValues(std::vector<Geometry*>&& lValue)
 {
     // Unlike above, the moved version of setValues() indicates the caller want
     // us to manager the memory of the passed in values. So no need clone.
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     std::sort(_lValueList.begin(), _lValueList.end());
     for (auto geo : lValue) {
@@ -135,6 +138,7 @@ void PropertyGeometryList::set1Value(int idx, std::unique_ptr<Geometry>&& lValue
     if (idx >= (int)_lValueList.size()) {
         throw Base::IndexError("Index out of bound");
     }
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     if (idx < 0) {
         _lValueList.push_back(lValue.release());
