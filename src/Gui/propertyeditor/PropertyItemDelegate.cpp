@@ -286,7 +286,7 @@ QWidget* PropertyItemDelegate::createEditor(
                 return false;
             }
             view->openEditor(persistent);
-            return true;
+            return !read.nestedReadRefused();
         });
         return nullptr;
     }
@@ -361,7 +361,11 @@ void PropertyItemDelegate::setEditorData(QWidget* editor, const QModelIndex& ind
     }
     auto childItem = static_cast<PropertyItem*>(index.internalPointer());
     PropertyReadGuard read(childItem);
-    if (!read.readable()) {
+    QVariant data;
+    if (read.readable()) {
+        data = index.data(Qt::EditRole);
+    }
+    if (!read.readable() || read.nestedReadRefused()) {
         // Existing editors own their contents. Only initialisation needs retrying.
         if (!editor->property("propertyEditorInitialised").toBool()) {
             const QPersistentModelIndex persistent(index);
@@ -376,12 +380,11 @@ void PropertyItemDelegate::setEditorData(QWidget* editor, const QModelIndex& ind
                     return false;
                 }
                 delegate->setEditorData(editor, persistent);
-                return true;
+                return !read.nestedReadRefused();
             });
         }
         return;
     }
-    QVariant data = index.data(Qt::EditRole);
     const QSignalBlocker blocker(editor);
     if (expressionEditor == editor) {
         childItem->setExpressionEditorData(editor, data);
@@ -392,7 +395,9 @@ void PropertyItemDelegate::setEditorData(QWidget* editor, const QModelIndex& ind
     else {
         childItem->setEditorData(editor, data);
     }
-    editor->setProperty("propertyEditorInitialised", true);
+    if (!read.nestedReadRefused()) {
+        editor->setProperty("propertyEditorInitialised", true);
+    }
 }
 
 void PropertyItemDelegate::setModelData(
