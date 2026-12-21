@@ -181,6 +181,9 @@ struct DocumentP
     // Gui::Application's legacy relabel path.
     std::string appliedIdentityFileName;
     std::string appliedIdentityLabel;
+    // External-change signature the user declined to reload, so polling does
+    // not keep prompting for the same bytes on disk.
+    std::string acknowledgedExternalFileChange;
     Base::Matrix4D _editingTransform;
     View3DInventorViewer* _editingViewer;
     std::set<const App::DocumentObject*> _editObjs;
@@ -1829,6 +1832,21 @@ bool Document::isModified() const
 {
     return d->_pcDocument->hasPendingFileChanges()
         || d->_pcDocument->lastCanonicalSaveFailed();
+}
+
+const std::string& Document::externalFileChangePath() const
+{
+    return d->appliedIdentityFileName;
+}
+
+const std::string& Document::acknowledgedExternalFileChangeSignature() const
+{
+    return d->acknowledgedExternalFileChange;
+}
+
+void Document::acknowledgeExternalFileChange(std::string signature)
+{
+    d->acknowledgedExternalFileChange.swap(signature);
 }
 void Document::setWorkbench(const std::string& name)
 {
