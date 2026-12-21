@@ -3866,8 +3866,7 @@ int Application::checkExternalFileChanges()
     std::vector<QString> changedFiles;
     {
         // Defer this optional read while model mutations are active. Copy the
-        // filenames and acknowledge the changes before showing a modal dialog,
-        // which can process events that close or replace documents.
+        // filenames and acknowledge the changes before showing the warnings.
         App::LivePresentationRefreshScope refresh;
         if (!refresh.acquired()) {
             return 0;
@@ -3893,12 +3892,18 @@ int Application::checkExternalFileChanges()
     }
 
     for (const auto& file : changedFiles) {
-        QMessageBox::information(
-            getMainWindow(),
+        auto* warning = new QMessageBox(
+            QMessageBox::Information,
             QObject::tr("File changed on disk"),
             QObject::tr("The file '%1' has changed on disk. Your open document is unchanged.")
                 .arg(file),
-            QMessageBox::Ok);
+            QMessageBox::Ok,
+            getMainWindow());
+        warning->setTextFormat(Qt::PlainText);
+        warning->setWindowModality(Qt::NonModal);
+        warning->setAttribute(Qt::WA_ShowWithoutActivating);
+        warning->setAttribute(Qt::WA_DeleteOnClose);
+        warning->show();
     }
     return static_cast<int>(changedFiles.size());
 }

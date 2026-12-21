@@ -12,6 +12,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -57,25 +58,45 @@ public:
     int prompts {0};
     QStringList titles;
     QStringList messages;
+    QPointer<QMessageBox> visibleWarning;
+    bool dismissAutomatically {true};
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
         auto* dialog = qobject_cast<QDialog*>(watched);
-        if (event->type() == QEvent::Show && dialog && dialog->isModal()) {
-            QTimer::singleShot(0, dialog, [this, dialog] {
-                auto* box = qobject_cast<QMessageBox*>(dialog);
-                if (!box) {
+        if (event->type() == QEvent::Show && dialog &&
+            (dialog->isModal() || dialog->windowTitle() == QStringLiteral("File changed on disk"))) {
+            if (dialog->windowTitle() == QStringLiteral("File changed on disk")) {
+                EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0)
+                    << "A warning shown during polling must not start another poll";
+            }
+            QPointer<QDialog> guardedDialog(dialog);
+            QTimer::singleShot(0, this, [this, guardedDialog] {
+                if (!guardedDialog) {
+                    return;
+                }
+                auto* box = qobject_cast<QMessageBox*>(guardedDialog.data());
+                if (!box || box->windowTitle() != QStringLiteral("File changed on disk")) {
                     ADD_FAILURE() << "Unexpected modal dialog: "
-                                  << dialog->windowTitle().toStdString();
-                    dialog->reject();
+                                  << guardedDialog->windowTitle().toStdString();
+                    guardedDialog->reject();
                     return;
                 }
                 ++prompts;
                 titles.append(box->windowTitle());
                 messages.append(box->text());
+                visibleWarning = box;
+                EXPECT_TRUE(box->isVisible());
+                EXPECT_FALSE(box->isModal());
+                EXPECT_EQ(QApplication::activeModalWidget(), nullptr);
+                EXPECT_TRUE(box->testAttribute(Qt::WA_ShowWithoutActivating));
+                EXPECT_EQ(box->textFormat(), Qt::PlainText);
                 EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0)
-                    << "A modal warning must not open another warning";
+                    << "The same change must not open another warning";
+                if (!dismissAutomatically && !box->isModal()) {
+                    return;
+                }
                 const auto button = answer == Answer::Yes ? QMessageBox::Yes
                                                           : QMessageBox::No;
                 auto* target = box->button(button);
@@ -217,6 +238,7 @@ TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFil
     });
 
     ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::Yes);
+    prompts.dismissAutomatically = false;
 
     // Touching the file without changing its bytes must not prompt.
     QFile touched(QString::fromStdString(original));
@@ -236,6 +258,11 @@ TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFil
     EXPECT_NE(prompts.titles.front().indexOf(QStringLiteral("changed on disk")), -1);
     ASSERT_EQ(prompts.messages.size(), 1);
     EXPECT_NE(prompts.messages.front().indexOf(QStringLiteral("open document is unchanged")), -1);
+    ASSERT_TRUE(prompts.visibleWarning);
+    QTest::qWait(100);
+    EXPECT_TRUE(prompts.visibleWarning->isVisible());
+    EXPECT_EQ(QApplication::activeModalWidget(), nullptr);
+    prompts.visibleWarning->close();
     EXPECT_NE(Gui::Application::Instance->getDocument(
                   App::GetApplication().getDocument(documentName.c_str())),
               nullptr);
