@@ -64,6 +64,8 @@ struct AppExport DocumentCommandRecomputeFeatureObservation
     bool executed {true};
     /** True when this node may execute on the document owner thread. */
     bool ownerThreadExecution {false};
+    /** Revision conflicts observed when this node refused its commit fence. */
+    std::vector<DocumentRevisionConflict> conflicts;
 };
 
 /**
@@ -84,6 +86,8 @@ struct AppExport DocumentCommandRecomputeObservation
     std::vector<DocumentCommandRecomputeFeatureObservation> features;
     /** Number of nodes that may execute on the document owner thread. */
     std::size_t ownerThreadFeatures {0};
+    /** Aggregated revision conflicts observed on failed feature commits. */
+    std::vector<DocumentRevisionConflict> conflicts;
 
     [[nodiscard]] bool terminal() const noexcept
     {
@@ -108,6 +112,8 @@ struct AppExport DocumentCommandSnapshot
     double progress {0.0};
     std::string diagnostic;
     std::optional<DocumentCommandRecomputeObservation> recompute;
+    /** Revision conflicts that refused the command fence or a detached commit. */
+    std::vector<DocumentRevisionConflict> conflicts;
 
     [[nodiscard]] bool terminal() const noexcept
     {

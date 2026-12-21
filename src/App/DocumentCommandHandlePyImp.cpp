@@ -8,6 +8,7 @@
 
 #include <Base/Interpreter.h>
 
+#include <array>
 #include <sstream>
 
 using namespace App;
@@ -59,6 +60,20 @@ const char* documentCommandRecomputeFeatureStateName(
     return "unknown";
 }
 
+constexpr std::array<const char*, 6> revisionConflictKindNames {
+    "ObjectExistence",
+    "ObjectModel",
+    "ObjectStructure",
+    "DocumentStructure",
+    "UnknownModelMutation",
+    "ObjectProperty",
+};
+
+const char* revisionConflictKindName(const DocumentRevisionKind kind) noexcept
+{
+    return revisionConflictKindNames[static_cast<std::size_t>(kind)];
+}
+
 PyObject* commandSnapshotToPython(const DocumentCommandSnapshot& snapshot)
 {
     Py::Dict result;
@@ -68,6 +83,8 @@ PyObject* commandSnapshotToPython(const DocumentCommandSnapshot& snapshot)
     result.setItem("progress", Py::Float(snapshot.progress));
     result.setItem("diagnostic", Py::String(snapshot.diagnostic));
     result.setItem("terminal", Py::Boolean(snapshot.terminal()));
+    result.setItem("conflicts",
+                   Py::Object(makeRevisionConflictsPy(snapshot.conflicts), true));
 
     if (snapshot.recompute) {
         Py::Dict recompute;
@@ -81,6 +98,9 @@ PyObject* commandSnapshotToPython(const DocumentCommandSnapshot& snapshot)
         recompute.setItem("progress", Py::Float(snapshot.recompute->progress));
         recompute.setItem("diagnostic", Py::String(snapshot.recompute->diagnostic));
         recompute.setItem("terminal", Py::Boolean(snapshot.recompute->terminal()));
+        recompute.setItem(
+            "conflicts",
+            Py::Object(makeRevisionConflictsPy(snapshot.recompute->conflicts), true));
 
         Py::List features;
         for (const auto& feature : snapshot.recompute->features) {
@@ -91,6 +111,9 @@ PyObject* commandSnapshotToPython(const DocumentCommandSnapshot& snapshot)
                 Py::String(documentCommandRecomputeFeatureStateName(feature.state)));
             item.setItem("diagnostic", Py::String(feature.diagnostic));
             item.setItem("executed", Py::Boolean(feature.executed));
+            item.setItem(
+                "conflicts",
+                Py::Object(makeRevisionConflictsPy(feature.conflicts), true));
             features.append(item);
         }
         recompute.setItem("features", features);
@@ -197,4 +220,22 @@ PyObject* App::makeDocumentCommandHandlePy(const DocumentCommandHandle& handle)
 {
     ensureDocumentCommandHandleTypeRegistered();
     return new DocumentCommandHandlePy(new DocumentCommandHandle(handle));
+}
+
+PyObject* App::makeRevisionConflictsPy(
+    const std::vector<DocumentRevisionConflict>& conflicts)
+{
+    Py::List result;
+    for (const auto& conflict : conflicts) {
+        Py::Dict item;
+        item.setItem("kind", Py::String(revisionConflictKindName(conflict.key.kind)));
+        item.setItem("subject", Py::String(conflict.key.subject));
+        if (conflict.key.kind == DocumentRevisionKind::ObjectProperty) {
+            item.setItem("property_name", Py::String(conflict.key.propertyName));
+        }
+        item.setItem("expected", Py::Long(conflict.expected));
+        item.setItem("current", Py::Long(conflict.current));
+        result.append(item);
+    }
+    return Py::new_reference_to(result);
 }

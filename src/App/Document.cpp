@@ -8896,11 +8896,17 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     const bool force,
     const int options,
     const RecomputeVenue venue,
-    const DocumentRecomputeId admissionId)
+    const DocumentRecomputeId admissionId,
+    std::vector<DocumentRevisionObservation> expectedRevisions)
 {
     if (d->executionLane && !isCollaborationOwnerThread()) {
         return d->executionLane->dispatchToOwner([&] {
-            return recomputeAsync(objs, force, options, venue, admissionId);
+            return recomputeAsync(objs,
+                                  force,
+                                  options,
+                                  venue,
+                                  admissionId,
+                                  std::move(expectedRevisions));
         });
     }
 
@@ -9047,6 +9053,7 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
             node.intent.arguments.emplace("derived_coordinator_recompute", "1");
         }
     }
+    request.expectedRevisions = std::move(expectedRevisions);
     request.coalescingKey += force ? "force;" : "normal;";
     request.coalescingKey += "options=" + std::to_string(options) + ";";
     const auto id = recomputeCoordinator().submit(std::move(request), admissionId);

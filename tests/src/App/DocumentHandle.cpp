@@ -101,7 +101,9 @@ TEST(DocumentCommandHandleContractTest, recomputeObservationIsObservationOnly)
         DocumentCommandRecomputeFeatureObservation {"feature-a",
                                                     DocumentCommandRecomputeFeatureState::Waiting,
                                                     "waiting",
-                                                    true});
+                                                    true,
+                                                    false,
+                                                    {}});
 
     const auto copied = observation;
     EXPECT_EQ(copied.id, 9U);
