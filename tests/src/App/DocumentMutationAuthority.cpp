@@ -1888,6 +1888,25 @@ protected:
     }
 };
 
+TEST_F(CollaborationAuthorityRemovalTest, unownedNotificationFailureLeavesAdmissionAvailable)
+{
+    auto* feature = document().addObject<FeatureTest>("Target");
+    ASSERT_NE(feature, nullptr);
+    OpenSpanProbeProperty probe;
+    probe.setContainer(feature);
+
+    EXPECT_THROW(
+        [&] {
+            probe.beginOpenSpan();
+            throw std::runtime_error("aborted before hasSetValue");
+        }(),
+        std::runtime_error);
+    EXPECT_NO_THROW({
+        beginAtomicPresentationMutationTarget(document());
+        endAtomicPresentationMutationTarget(document());
+    });
+}
+
 TEST_F(CollaborationAuthorityRemovalTest, atomicGroupCompletionFailureReleasesPendingSpan)
 {
     auto* feature = document().addObject<FeatureTest>("Target");
@@ -1946,6 +1965,7 @@ TEST_F(CollaborationAuthorityRemovalTest,
     // Watermark unwinds a pending aboutToSetValue() span when an exception skips hasSetValue().
     OpenSpanProbeProperty probe;
     probe.setContainer(feature);
+    Property::ValueChangeGuard valueChange(probe);
     EXPECT_THROW(
         [&] {
             CollaborationPropertyMutationScope scope(document());
@@ -1974,6 +1994,7 @@ TEST_F(CollaborationAuthorityRemovalTest,
     {
         auto doomed = std::make_unique<OpenSpanProbeProperty>();
         doomed->setContainer(feature);
+        Property::ValueChangeGuard valueChange(*doomed);
         doomed->beginOpenSpan();
         EXPECT_THROW(beginAtomicPresentationMutationTarget(document()), Base::RuntimeError);
         doomed.reset();

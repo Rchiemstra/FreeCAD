@@ -242,6 +242,7 @@ struct PendingPropertySpan
 struct PropertyMutationAdmissionThreadState
 {
     std::vector<PendingPropertySpan> pending;
+    std::vector<const App::Property*> owners;
     std::size_t nextSequence {0};
 
     ~PropertyMutationAdmissionThreadState() noexcept
@@ -796,19 +797,34 @@ App::CollaborationPropertyMutationScope::~CollaborationPropertyMutationScope() n
     }
 }
 
-App::Property::ValueChangeGuard::ValueChangeGuard(const Property& property) noexcept
+App::Property::ValueChangeGuard::ValueChangeGuard(const Property& property)
     : ValueChangeGuard(&property)
 {}
 
-App::Property::ValueChangeGuard::ValueChangeGuard(const Property* property) noexcept
+App::Property::ValueChangeGuard::ValueChangeGuard(const Property* property)
     : _property(property)
     , _firstSequence(propertyMutationAdmissionThreadState().nextSequence)
-{}
+{
+    if (_property) {
+        propertyMutationAdmissionThreadState().owners.push_back(_property);
+    }
+}
+
+bool App::Property::ValueChangeGuard::owns(const Property& property) noexcept
+{
+    const auto& owners = propertyMutationAdmissionThreadState().owners;
+    return std::find(owners.begin(), owners.end(), &property) != owners.end();
+}
 
 App::Property::ValueChangeGuard::~ValueChangeGuard() noexcept
 {
-    auto& pending = propertyMutationAdmissionThreadState().pending;
-    std::erase_if(pending, [this](const PendingPropertySpan& span) {
+    if (!_property) {
+        return;
+    }
+    auto& state = propertyMutationAdmissionThreadState();
+    const auto owner = std::find(state.owners.rbegin(), state.owners.rend(), _property);
+    state.owners.erase(std::next(owner).base());
+    std::erase_if(state.pending, [this](const PendingPropertySpan& span) {
         if (span.property == _property && span.sequence >= _firstSequence) {
             releasePropertySetterAdmission(span.ambient);
             return true;
