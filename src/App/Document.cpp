@@ -53,6 +53,8 @@
 #include <boost/bimap.hpp>
 #include <boost/graph/strong_components.hpp>
 #include <boost/graph/topological_sort.hpp>
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/xml_parser.hpp>
 #include <boost/scope_exit.hpp>
 
 #include <boost/regex.hpp>
@@ -76,6 +78,7 @@
 #include <Base/TimeInfo.h>
 #include <Base/Reader.h>
 #include <Base/Writer.h>
+#include <Base/Persistence.h>
 #include <Base/Profiler.h>
 #include <Base/Tools.h>
 #include <Base/XMLTools.h>
@@ -589,6 +592,261 @@ void publishCanonicalSaveMetadataSafely(Document& document,
     if (modifiedByChanged) {
         publishSaveBookkeepingPropertySafely(
             document, document.LastModifiedBy, "LastModifiedBy");
+    }
+}
+
+class PreservedGuiFile final: public Base::Persistence
+{
+public:
+    explicit PreservedGuiFile(std::string data)
+        : data(std::move(data))
+    {}
+
+    unsigned int getMemSize() const override
+    {
+        return static_cast<unsigned int>(data.size());
+    }
+    void Save(Base::Writer&) const override
+    {}
+    void Restore(Base::XMLReader&) override
+    {}
+    void SaveDocFile(Base::Writer& writer) const override
+    {
+        writer.Stream().write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+
+private:
+    std::string data;
+};
+
+bool readArchiveEntry(zipios::ZipFile& archive,
+                      const zipios::ConstEntryPointer& entry,
+                      std::string& data)
+{
+    std::unique_ptr<std::istream> stream(archive.getInputStream(entry));
+    if (!stream) {
+        return false;
+    }
+    data.assign(std::istreambuf_iterator<char>(*stream), std::istreambuf_iterator<char>());
+    return !stream->bad();
+}
+
+void collectGuiFileReferences(const boost::property_tree::ptree& node,
+                              std::set<std::string>& files)
+{
+    for (const auto& [key, child] : node) {
+        if (key == "<xmlattr>") {
+            for (const auto& [attribute, value] : child) {
+                if (attribute == "file") {
+                    const std::string file = value.get_value<std::string>();
+                    if (!file.empty()) {
+                        files.insert(file);
+                    }
+                }
+            }
+        }
+        else {
+            collectGuiFileReferences(child, files);
+        }
+    }
+}
+
+void collectGuiFileReferences(const std::string& xml, std::set<std::string>& files)
+{
+    boost::property_tree::ptree tree;
+    std::istringstream stream(xml);
+    boost::property_tree::read_xml(stream, tree);
+    collectGuiFileReferences(tree, files);
+}
+
+bool filterGuiDocumentForExistingObjects(const std::string& xml,
+                                         const App::Document& document,
+                                         std::string& filteredXml,
+                                         std::string& error)
+{
+    const std::string dataTag = "<ViewProviderData";
+    const std::string closeTag = "</ViewProvider>";
+    const auto dataPos = xml.find(dataTag);
+    if (dataPos == std::string::npos) {
+        filteredXml = xml;
+        return true;
+    }
+    const auto dataTagEnd = xml.find('>', dataPos);
+    if (dataTagEnd == std::string::npos) {
+        error = "GuiDocument.xml is malformed: unterminated ViewProviderData start tag";
+        return false;
+    }
+    const auto dataEnd = xml.find("</ViewProviderData>", dataTagEnd);
+    if (dataEnd == std::string::npos) {
+        error = "GuiDocument.xml is malformed: missing ViewProviderData end tag";
+        return false;
+    }
+
+    std::vector<std::pair<std::string::size_type, std::string::size_type>> removals;
+    auto vpPos = xml.find("<ViewProvider ", dataTagEnd + 1);
+    int kept = 0;
+    while (vpPos != std::string::npos && vpPos < dataEnd) {
+        const auto tagEnd = xml.find('>', vpPos);
+        const auto nameAttr = xml.find("name=\"", vpPos);
+        const auto nameStart = nameAttr == std::string::npos ? nameAttr : nameAttr + 6;
+        const auto nameEnd = nameStart == std::string::npos ? nameStart : xml.find('"', nameStart);
+        if (tagEnd >= dataEnd || nameStart == std::string::npos || nameEnd == std::string::npos
+            || nameStart > tagEnd || nameEnd > tagEnd) {
+            error = "GuiDocument.xml is malformed: invalid ViewProvider start tag";
+            return false;
+        }
+        const auto closePos = xml.find(closeTag, tagEnd);
+        if (closePos == std::string::npos || closePos >= dataEnd) {
+            error = "GuiDocument.xml is malformed: unterminated ViewProvider element";
+            return false;
+        }
+        const auto blockEnd = closePos + closeTag.size();
+        const std::string name = xml.substr(nameStart, nameEnd - nameStart);
+        if (document.getObject(name.c_str())) {
+            ++kept;
+        }
+        else {
+            removals.emplace_back(vpPos, blockEnd);
+        }
+        vpPos = xml.find("<ViewProvider ", blockEnd);
+    }
+
+    if (removals.empty()) {
+        filteredXml = xml;
+        return true;
+    }
+
+    const auto countAttr = xml.find("Count=\"", dataPos);
+    if (countAttr == std::string::npos || countAttr > dataTagEnd) {
+        error = "GuiDocument.xml is malformed: ViewProviderData has no Count attribute";
+        return false;
+    }
+    const auto countStart = countAttr + 7;
+    const auto countEnd = xml.find('"', countStart);
+    if (countEnd == std::string::npos || countEnd > dataTagEnd) {
+        error = "GuiDocument.xml is malformed: unterminated ViewProviderData Count attribute";
+        return false;
+    }
+
+    std::string result;
+    result.reserve(xml.size());
+    std::string::size_type cursor = 0;
+    for (const auto& [removeStart, removeEnd] : removals) {
+        result.append(xml, cursor, removeStart - cursor);
+        cursor = removeEnd;
+    }
+    result.append(xml, cursor, xml.size() - cursor);
+    result.replace(countStart, countEnd - countStart, std::to_string(kept));
+    filteredXml = std::move(result);
+    return true;
+}
+
+void appendGuiPreservationWarning(const App::Document& document,
+                                  const std::string& reason,
+                                  std::vector<std::string>& warnings)
+{
+    std::string message = "Cannot preserve GUI display data (GuiDocument.xml) of document '"
+        + std::string(document.Label.getStrValue()) + "': " + reason
+        + ". Colors, transparency and visibility will be lost in the saved file.";
+    Base::Console().warning("{}\n", message);
+    warnings.push_back(std::move(message));
+}
+
+void preserveGuiDocumentData(const App::Document& document,
+                             Base::Writer& writer,
+                             const std::string& sourcePath,
+                             std::vector<std::unique_ptr<PreservedGuiFile>>& storage,
+                             std::vector<std::string>& warnings)
+{
+    if (writer.hasFile("GuiDocument.xml") || sourcePath.empty()) {
+        return;
+    }
+
+    const auto fail = [&](const std::string& reason) {
+        appendGuiPreservationWarning(document, reason, warnings);
+    };
+
+    Base::FileInfo sourceInfo(sourcePath.c_str());
+    if (!sourceInfo.exists()) {
+        fail("source file '" + sourcePath + "' is not available");
+        return;
+    }
+
+    try {
+        zipios::ZipFile archive(sourcePath);
+        zipios::ConstEntryPointer guiEntry = archive.getEntry("GuiDocument.xml");
+        if (!guiEntry || !guiEntry->isValid()) {
+            return;
+        }
+        std::string guiXml;
+        if (!readArchiveEntry(archive, guiEntry, guiXml)) {
+            fail("GuiDocument.xml could not be read from the source archive");
+            return;
+        }
+
+        std::string filteredXml;
+        std::string filterError;
+        if (!filterGuiDocumentForExistingObjects(guiXml, document, filteredXml, filterError)) {
+            fail(filterError);
+            return;
+        }
+
+        std::map<std::string, std::string> files;
+        files.emplace("GuiDocument.xml", filteredXml);
+
+        std::set<std::string> referenced;
+        try {
+            collectGuiFileReferences(filteredXml, referenced);
+        }
+        catch (const std::exception& exception) {
+            fail(std::string("GuiDocument.xml is not valid XML: ") + exception.what());
+            return;
+        }
+
+        for (const auto& name : referenced) {
+            if (name == "Document.xml" || name == "GuiDocument.xml") {
+                fail("GuiDocument.xml references the reserved archive entry '" + name + "'");
+                return;
+            }
+            zipios::ConstEntryPointer entry = archive.getEntry(name);
+            if (!entry || !entry->isValid()) {
+                fail("referenced file '" + name + "' is missing from the source archive");
+                return;
+            }
+            std::string data;
+            if (!readArchiveEntry(archive, entry, data)) {
+                fail("referenced file '" + name + "' could not be read from the source archive");
+                return;
+            }
+            files.emplace(name, std::move(data));
+        }
+
+        zipios::ConstEntryPointer thumbnail = archive.getEntry("thumbnails/Thumbnail.png");
+        if (thumbnail && thumbnail->isValid()) {
+            std::string data;
+            if (!readArchiveEntry(archive, thumbnail, data)) {
+                fail("thumbnail 'thumbnails/Thumbnail.png' could not be read from the source archive");
+                return;
+            }
+            files.emplace("thumbnails/Thumbnail.png", std::move(data));
+        }
+
+        for (const auto& [name, data] : files) {
+            if (writer.hasFile(name)) {
+                fail("archive entry '" + name + "' is already being written by the document");
+                return;
+            }
+        }
+
+        for (auto& [name, data] : files) {
+            auto raw = std::make_unique<PreservedGuiFile>(std::move(data));
+            writer.addFile(name.c_str(), raw.get());
+            storage.push_back(std::move(raw));
+        }
+    }
+    catch (const std::exception& exception) {
+        fail(std::string("source archive '") + sourcePath + "' could not be read: "
+             + exception.what());
     }
 }
 
@@ -6823,6 +7081,8 @@ Internal::DocumentFileReplacementResult Document::saveToFileWithPolicy(
     request.allowReadOnlyDestination = intent == DocumentSaveIntent::Force;
 
     Internal::DocumentFileWriter fileWriter(std::move(request));
+    std::vector<std::unique_ptr<PreservedGuiFile>> preservedGuiFiles;
+    std::vector<std::string> guiPreservationWarnings;
 
     // ZipWriter must finish while the retained native serialization handle is
     // still in serialization mode. DocumentFileWriter seals and verifies that
@@ -6850,6 +7110,13 @@ Internal::DocumentFileReplacementResult Document::saveToFileWithPolicy(
 
         // Special handling for Gui document.
         signalSaveDocument(writer);
+        // Without a GUI document subscriber (FreeCADCmd), carry the existing
+        // GUI document and the files it references over unchanged.
+        preserveGuiDocumentData(*this,
+                                writer,
+                                d->canonicalSavePath,
+                                preservedGuiFiles,
+                                guiPreservationWarnings);
 
         // write additional files
         writer.writeFiles();
@@ -6866,6 +7133,11 @@ Internal::DocumentFileReplacementResult Document::saveToFileWithPolicy(
     }
 
     auto replacement = fileWriter.commit();
+    runPostDurableSaveMaintenance(replacement.warnings, "GUI preservation warning", [&] {
+        replacement.warnings.insert(replacement.warnings.end(),
+                                    guiPreservationWarnings.begin(),
+                                    guiPreservationWarnings.end());
+    });
     if (!replacement.succeeded()) {
         if (replacement.displacedFileLease) {
             // Transfer cleanup ownership before any diagnostic allocation. A
