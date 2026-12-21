@@ -237,7 +237,7 @@ enum class ExpectedRevisionFenceStatus
 
 struct ExpectedRevisionFenceCheck
 {
-    ExpectedRevisionFenceStatus status {ExpectedRevisionFenceStatus::Matched};
+    ExpectedRevisionFenceStatus status;
     std::string diagnostic;
 };
 
@@ -246,7 +246,7 @@ ExpectedRevisionFenceCheck checkExpectedRevisionFence(
     const std::vector<DocumentRevisionObservation>& expectedRevisions)
 {
     if (expectedRevisions.empty()) {
-        return {};
+        return {ExpectedRevisionFenceStatus::Matched, {}};
     }
     std::unordered_set<DocumentRevisionKey, DocumentRevisionKeyHash> seen;
     seen.reserve(expectedRevisions.size());
@@ -262,7 +262,7 @@ ExpectedRevisionFenceCheck checkExpectedRevisionFence(
     }
     const auto conflicts = document.collaborationRevisions().validate(expectedRevisions);
     if (conflicts.empty()) {
-        return {};
+        return {ExpectedRevisionFenceStatus::Matched, {}};
     }
     std::ostringstream diagnostic;
     diagnostic << "expected revision fence is stale";
