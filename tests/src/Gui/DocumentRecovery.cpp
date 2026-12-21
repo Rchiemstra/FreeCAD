@@ -1047,10 +1047,25 @@ TEST_F(AutoSaverRecoveryTest, WorkerAdmissionRaceWaitsWithoutReportingFailedWrit
 {
     using namespace std::chrono_literals;
     auto* lane = document->executionLane();
-    std::promise<void> entered, release;
-    auto enteredFuture = entered.get_future();
-    auto released = release.get_future();
-    auto blocker = lane->postToOwner([&] { entered.set_value(); released.wait(); });
+    auto entered = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    auto enteredFuture = entered->get_future();
+    auto released = release.get_future().share();
+    auto blocker = lane->postToOwner([entered, released] {
+        entered->set_value();
+        released.wait();
+    });
+    bool didRelease = false;
+    const auto releaseWorker = [&] {
+        if (!didRelease) {
+            release.set_value();
+            didRelease = true;
+        }
+    };
+    const auto cleanup = qScopeGuard([&] {
+        releaseWorker();
+        blocker.wait();
+    });
     ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
     bool completed = false, written = false;
     App::DocumentInitFlags flags;
@@ -1062,7 +1077,7 @@ TEST_F(AutoSaverRecoveryTest, WorkerAdmissionRaceWaitsWithoutReportingFailedWrit
         written = result;
         EXPECT_EQ(failure, nullptr);
     });
-    release.set_value();
+    releaseWorker();
     blocker.wait();
     // Old code returns false from the worker while admission is held. A fair
     // reservation retains the write instead of declaring an IO failure.
