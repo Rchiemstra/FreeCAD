@@ -1928,7 +1928,8 @@ protected:
     void prepareCanonicalSaveMetadata();
     void establishCanonicalSavepoint(std::array<std::uint64_t, 6> tokens,
                                      bool clearFailure,
-                                     std::string canonicalPath) noexcept;
+                                     std::string canonicalPath,
+                                     std::string canonicalFileSha256 = {}) noexcept;
     void restoreTransactionFileState(int transactionId, bool after);
     void discardTransactionFileState(int transactionId);
     [[nodiscard]] bool shouldTrackFileChange(const Property* property) const;

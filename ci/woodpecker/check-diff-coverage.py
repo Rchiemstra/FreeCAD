@@ -1521,6 +1521,15 @@ def functional_suites(
                 "testFailedStructuralCompatibilityRemovalKeepsViewProvider",
             )
             suites.extend((f"GuiDocument.TestGuiDocument.{case}", True) for case in replay_cases)
+    property_editor = "src/Gui/propertyeditor/PropertyEditor.cpp"
+    property_use_sources = {"src/App/DocumentObject.cpp", "src/App/DocumentObject.h", property_editor}
+    if "lib/libFreeCADGui.so" in linked_outputs and changed and changed & property_use_sources:
+        core_suite = "TestCoreGuiPropertyUses"
+        test_module = tree / "Mod" / "Test"
+        if core_suite in registered_suites(test_module / "InitGui.py"):
+            suites.append((core_suite, True))
+        elif (test_module / f"{core_suite}.py").is_file():
+            raise RuntimeError(f"core GUI coverage suite is not registered: {core_suite}")
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":

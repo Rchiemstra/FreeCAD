@@ -13,8 +13,10 @@
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
 #include <App/MutationClassification.h>
+#include <App/ObjectIdentifier.h>
 #include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
+#include <App/PropertyUnits.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/MainThreadSignalTestHooks.h>
 #include <App/private/RecomputeBacklinkTarget.h>
@@ -762,6 +764,24 @@ Property* staticFloat(DocumentObject& object)
     EXPECT_NE(property, nullptr);
     EXPECT_FALSE(property->testStatus(Property::PropDynamic));
     return property;
+}
+
+TEST_F(CollaborationAuthorityRemovalTest, quantityPathValueCompletesOrdinaryCommit)
+{
+    auto* object = document().addObject("App::FeatureTest", "Feature");
+    ASSERT_NE(object, nullptr);
+    auto* length = dynamic_cast<PropertyLength*>(
+        object->addDynamicProperty("App::PropertyLength", "TestLength"));
+    ASSERT_NE(length, nullptr);
+    const ObjectIdentifier path(*length);
+
+    const auto result = commitStructuralStatus(document(), [&] {
+        length->setPathValue(path, Base::Quantity(12.0, Base::Unit::Length));
+    });
+
+    ASSERT_EQ(result.status, DocumentCommitStatus::Committed) << result.message;
+    EXPECT_DOUBLE_EQ(length->getValue(), 12.0);
+    EXPECT_EQ(length->getUnit(), Base::Unit::Length);
 }
 
 TEST_F(CollaborationAuthorityRemovalTest, staticPropertyStatusChangesOutsideACommit)

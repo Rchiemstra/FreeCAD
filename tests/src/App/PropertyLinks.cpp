@@ -30,6 +30,7 @@
 #include <Base/ConsoleObserver.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
+#include <Base/Reader.h>
 #include <Base/Tools.h>
 #include "App/DocumentObserverPython.h"
 
@@ -3348,4 +3349,24 @@ TEST_F(PropertyLinksReferenceRegistryTest, RemovingXLinkContainerPropertyRetires
     EXPECT_EQ(_doc->getObject("OwnerA"), nullptr);
     EXPECT_TRUE(target->getInList().empty());
     EXPECT_TRUE(target->getInListProp().empty());
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, RestoreMappedSubListAfterMissingObjectKeepsMappingIndex)
+{
+    auto* target = _doc->addObject("App::GeoFeature", "RestoreMappedTarget");
+    ASSERT_NE(target, nullptr);
+    std::stringstream data;
+    data << "<Property name='LinkSubList' type='App::PropertyLinkSubList'>"
+            "<LinkSubList count='2'>"
+            "<Link obj='Missing' sub='Edge0'/>"
+            "<Link obj='RestoreMappedTarget' sub='Edge1' mapped='1'/>"
+            "</LinkSubList>"
+            "</Property>";
+    Base::XMLReader reader("Document.xml", data);
+    _ownerA->LinkSubList.Restore(reader);
+
+    ASSERT_EQ(_ownerA->LinkSubList.getSize(), 1);
+    ASSERT_TRUE(_ownerA->LinkSubList.referenceChanged());
+    _ownerA->LinkSubList.updateElementReference(target, true);
+    EXPECT_TRUE(_ownerA->LinkSubList.referenceChanged());
 }

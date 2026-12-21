@@ -150,7 +150,7 @@ void PropertyQuantity::setPathValue(const ObjectIdentifier& /*path*/, const boos
         _Unit = q.getUnit();
     }
     _dValue = q.getValue();
-    setValue(q.getValue());
+    hasSetValue();
 }
 
 const boost::any PropertyQuantity::getPathValue(const ObjectIdentifier& /*path*/) const

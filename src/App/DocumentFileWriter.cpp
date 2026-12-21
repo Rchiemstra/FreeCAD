@@ -4322,6 +4322,7 @@ DocumentFileReplacementResult DocumentFileWriter::commit()
             }
 #endif
             result.replacementVerified = true;
+            result.installedSha256 = serializedHash.value;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
             if (_impl->request.testFault == DocumentFileWriterTestFault::BeforeDurabilityFlush) {
                 return fail("TEST_INJECTED_DURABILITY_FAILURE",
@@ -4453,6 +4454,7 @@ DocumentFileReplacementResult DocumentFileWriter::commit()
                     "filesystem did not report a stable file identity across the replacement.");
             }
             result.replacementVerified = true;
+            result.installedSha256 = serializedHash.value;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
             if (_impl->request.testFault == DocumentFileWriterTestFault::BeforeDurabilityFlush) {
                 return fail("TEST_INJECTED_DURABILITY_FAILURE",
