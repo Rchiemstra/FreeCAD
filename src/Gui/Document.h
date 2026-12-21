@@ -231,6 +231,8 @@ public:
     /// Observer message from the App doc
     void setModified(bool);
     bool isModified() const;
+    /// Last document filename delivered to the GUI identity state.
+    [[nodiscard]] const std::string& externalFileChangePath() const;
     /// External-change signature already reported to the user (empty if none).
     [[nodiscard]] const std::string& acknowledgedExternalFileChangeSignature() const;
     void acknowledgeExternalFileChange(std::string signature);

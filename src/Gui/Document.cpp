@@ -1834,6 +1834,11 @@ bool Document::isModified() const
         || d->_pcDocument->lastCanonicalSaveFailed();
 }
 
+const std::string& Document::externalFileChangePath() const
+{
+    return d->appliedIdentityFileName;
+}
+
 const std::string& Document::acknowledgedExternalFileChangeSignature() const
 {
     return d->acknowledgedExternalFileChange;

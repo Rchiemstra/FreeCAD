@@ -74,6 +74,8 @@ protected:
                 ++prompts;
                 titles.append(box->windowTitle());
                 messages.append(box->text());
+                EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0)
+                    << "A modal warning must not open another warning";
                 const auto button = answer == Answer::Yes ? QMessageBox::Yes
                                                           : QMessageBox::No;
                 auto* target = box->button(button);
@@ -198,6 +200,8 @@ TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFil
         }
     });
     ASSERT_EQ(featureValue(documentName), 10);
+    document->Label.setValue("External change example");
+    QCoreApplication::processEvents();
 
     App::DocumentInitFlags unsavedFlags;
     unsavedFlags.createView = false;
@@ -231,7 +235,7 @@ TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFil
     ASSERT_EQ(prompts.titles.size(), 1);
     EXPECT_NE(prompts.titles.front().indexOf(QStringLiteral("changed on disk")), -1);
     ASSERT_EQ(prompts.messages.size(), 1);
-    EXPECT_NE(prompts.messages.front().indexOf(QStringLiteral("has not been reloaded")), -1);
+    EXPECT_NE(prompts.messages.front().indexOf(QStringLiteral("open document is unchanged")), -1);
     EXPECT_NE(Gui::Application::Instance->getDocument(
                   App::GetApplication().getDocument(documentName.c_str())),
               nullptr);
@@ -305,7 +309,7 @@ TEST_F(DocumentExternalChangeTest, warningIsSuppressedUntilNextChange)
     });
     ASSERT_EQ(featureValue(documentName), 10);
 
-    ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::No);
+    ExternalChangePromptHandler prompts(ExternalChangePromptHandler::Answer::Yes);
     replaceFileWithNewerVersion(newer, original, 10);
     ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
     EXPECT_EQ(featureValue(documentName), 10);

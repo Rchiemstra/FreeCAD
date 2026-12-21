@@ -245,6 +245,8 @@ struct DocumentP
     std::string canonicalFileSha256;
     // Cached metadata for the canonical bytes described by canonicalFileSha256,
     // so periodic external-change polling can skip hashing unchanged files.
+    // Synchronizes canonical file identity and metadata with GUI polling.
+    mutable std::mutex canonicalFileMetadataMutex;
     std::int64_t canonicalFileSize {-1};
     std::int64_t canonicalFileModifiedMs {-1};
     std::optional<TransactionFileChangeState> activeTransactionFileChanges;

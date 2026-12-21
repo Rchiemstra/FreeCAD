@@ -3876,7 +3876,8 @@ int Application::checkExternalFileChanges()
             if (guiDoc->isAboutToClose()) {
                 continue;
             }
-            const std::string signature = appDoc->externalFileChangeSignature();
+            const auto [filePath, signature] =
+                appDoc->externalFileChange(guiDoc->externalFileChangePath());
             if (signature.empty()) {
                 if (!guiDoc->acknowledgedExternalFileChangeSignature().empty()) {
                     guiDoc->acknowledgeExternalFileChange({});
@@ -3886,7 +3887,7 @@ int Application::checkExternalFileChanges()
             if (guiDoc->acknowledgedExternalFileChangeSignature() == signature) {
                 continue;
             }
-            changedFiles.push_back(QString::fromStdString(appDoc->FileName.getStrValue()));
+            changedFiles.push_back(QString::fromStdString(filePath));
             guiDoc->acknowledgeExternalFileChange(signature);
         }
     }
@@ -3895,7 +3896,7 @@ int Application::checkExternalFileChanges()
         QMessageBox::information(
             getMainWindow(),
             QObject::tr("File changed on disk"),
-            QObject::tr("The file '%1' has changed on disk. The open document has not been reloaded.")
+            QObject::tr("The file '%1' has changed on disk. Your open document is unchanged.")
                 .arg(file),
             QMessageBox::Ok);
     }

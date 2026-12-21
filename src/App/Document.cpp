@@ -6700,6 +6700,7 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
             // The bytes were installed and verified before a later failure.
             // Track them so the retry compares against the real disk content
             // instead of misreporting FreeCAD's own write as an external edit.
+            const std::lock_guard lock(d->canonicalFileMetadataMutex);
             d->canonicalFileSha256 = replacement.installedSha256;
             rememberCanonicalFileMetadata(*d);
         }
@@ -7061,15 +7062,16 @@ bool Document::lastCanonicalSaveFailed() const
     return d->lastCanonicalSaveFailed;
 }
 
-std::string Document::externalFileChangeSignature() const
+std::pair<std::string, std::string> Document::externalFileChange(const std::string& guiPath) const
 {
+    const std::lock_guard lock(d->canonicalFileMetadataMutex);
     if (d->canonicalSavePath.empty() || d->canonicalFileSha256.empty()
-        || FileName.getStrValue() != d->canonicalSavePath) {
+        || (!guiPath.empty() && guiPath != d->canonicalSavePath)) {
         return {};
     }
     const QFileInfo info(QString::fromUtf8(d->canonicalSavePath.c_str()));
     if (!info.exists() || !info.isFile()) {
-        return "<missing>";
+        return {d->canonicalSavePath, "<missing>"};
     }
     const qint64 size = info.size();
     const qint64 modifiedMs = info.lastModified().toMSecsSinceEpoch();
@@ -7084,7 +7086,7 @@ std::string Document::externalFileChangeSignature() const
         d->canonicalFileModifiedMs = modifiedMs;
         return {};
     }
-    return current;
+    return {d->canonicalSavePath, current};
 }
 
 DocumentSaveIntent Document::getActiveSaveIntent() const noexcept
@@ -7305,9 +7307,12 @@ void Document::establishCanonicalSavepoint(const std::array<std::uint64_t, 6> to
     const auto previousChanges = getPendingFileChanges();
     const bool previousFailure = d->lastCanonicalSaveFailed;
     d->canonicalSaveTokens = fileChangeTokensFromArray(tokens);
-    d->canonicalSavePath.swap(canonicalPath);
-    d->canonicalFileSha256.swap(canonicalFileSha256);
-    rememberCanonicalFileMetadata(*d);
+    {
+        const std::lock_guard lock(d->canonicalFileMetadataMutex);
+        d->canonicalSavePath.swap(canonicalPath);
+        d->canonicalFileSha256.swap(canonicalFileSha256);
+        rememberCanonicalFileMetadata(*d);
+    }
     if (clearFailure) {
         d->lastCanonicalSaveFailed = false;
     }
