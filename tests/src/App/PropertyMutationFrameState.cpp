@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <functional>
 #include <future>
 #include <optional>
@@ -675,6 +676,24 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
     auto* object = _doc->addObject<App::FeatureTest>("Target");
     ASSERT_NE(object, nullptr);
 
+    const auto reportWorkerException = [](const char* stage, const std::exception_ptr& error) {
+        if (!error) {
+            return;
+        }
+        try {
+            std::rethrow_exception(error);
+        }
+        catch (const Base::Exception& exc) {
+            ADD_FAILURE() << stage << ": " << exc.what();
+        }
+        catch (const std::exception& exc) {
+            ADD_FAILURE() << stage << ": " << exc.what();
+        }
+        catch (...) {
+            ADD_FAILURE() << stage << ": unknown exception";
+        }
+    };
+
     // 1. addDynamicProperty paused in signalAppendDynamicProperty
     {
         std::promise<void> entered;
@@ -691,8 +710,14 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
             });
 
         App::Property* added = nullptr;
+        std::exception_ptr addError;
         std::thread adder([&] {
-            added = object->addDynamicProperty("App::PropertyInteger", "DynamicSpanProp");
+            try {
+                added = object->addDynamicProperty("App::PropertyInteger", "DynamicSpanProp");
+            }
+            catch (...) {
+                addError = std::current_exception();
+            }
         });
         const bool paused =
             enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
@@ -703,12 +728,18 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
         std::promise<void> startTarget;
         auto startTargetFuture = startTarget.get_future();
         std::atomic<bool> targetEntered {false};
+        std::exception_ptr targetError;
         std::thread targetThread([&] {
-            idPromise.set_value(std::this_thread::get_id());
-            startTargetFuture.wait();
-            App::beginAtomicPresentationMutationTarget(*_doc);
-            targetEntered.store(true, std::memory_order_release);
-            App::endAtomicPresentationMutationTarget(*_doc);
+            try {
+                idPromise.set_value(std::this_thread::get_id());
+                startTargetFuture.wait();
+                App::beginAtomicPresentationMutationTarget(*_doc);
+                targetEntered.store(true, std::memory_order_release);
+                App::endAtomicPresentationMutationTarget(*_doc);
+            }
+            catch (...) {
+                targetError = std::current_exception();
+            }
         });
 
         SiblingAdmissionWaitProbe blocked(idFuture.get());
@@ -720,6 +751,8 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
         adder.join();
         targetThread.join();
         connection.disconnect();
+        reportWorkerException("add worker", addError);
+        reportWorkerException("add target worker", targetError);
 
         ASSERT_TRUE(paused);
         ASSERT_NE(added, nullptr);
@@ -746,8 +779,14 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
             });
 
         bool renamedOk = false;
+        std::exception_ptr renameError;
         std::thread renamer([&] {
-            renamedOk = object->renameDynamicProperty(prop, "RenamedSpanProp");
+            try {
+                renamedOk = object->renameDynamicProperty(prop, "RenamedSpanProp");
+            }
+            catch (...) {
+                renameError = std::current_exception();
+            }
         });
         const bool paused =
             enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
@@ -758,12 +797,18 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
         std::promise<void> startTarget;
         auto startTargetFuture = startTarget.get_future();
         std::atomic<bool> targetEntered {false};
+        std::exception_ptr targetError;
         std::thread targetThread([&] {
-            idPromise.set_value(std::this_thread::get_id());
-            startTargetFuture.wait();
-            App::beginAtomicPresentationMutationTarget(*_doc);
-            targetEntered.store(true, std::memory_order_release);
-            App::endAtomicPresentationMutationTarget(*_doc);
+            try {
+                idPromise.set_value(std::this_thread::get_id());
+                startTargetFuture.wait();
+                App::beginAtomicPresentationMutationTarget(*_doc);
+                targetEntered.store(true, std::memory_order_release);
+                App::endAtomicPresentationMutationTarget(*_doc);
+            }
+            catch (...) {
+                targetError = std::current_exception();
+            }
         });
 
         SiblingAdmissionWaitProbe blocked(idFuture.get());
@@ -775,6 +820,8 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
         renamer.join();
         targetThread.join();
         connection.disconnect();
+        reportWorkerException("rename worker", renameError);
+        reportWorkerException("rename target worker", targetError);
 
         ASSERT_TRUE(paused);
         EXPECT_TRUE(renamedOk);
@@ -801,8 +848,14 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
             });
 
         bool removedOk = false;
+        std::exception_ptr removeError;
         std::thread remover([&] {
-            removedOk = object->removeDynamicProperty("RenamedSpanProp");
+            try {
+                removedOk = object->removeDynamicProperty("RenamedSpanProp");
+            }
+            catch (...) {
+                removeError = std::current_exception();
+            }
         });
         const bool paused =
             enteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
@@ -814,13 +867,25 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
         auto startTargetFuture = startTarget.get_future();
         std::atomic<bool> targetEntered {false};
         const App::Property* observedDuringTarget = prop;
+        std::exception_ptr targetError;
         std::thread targetThread([&] {
-            idPromise.set_value(std::this_thread::get_id());
-            startTargetFuture.wait();
-            App::beginAtomicPresentationMutationTarget(*_doc);
-            targetEntered.store(true, std::memory_order_release);
-            observedDuringTarget = object->getPropertyByName("RenamedSpanProp");
-            App::endAtomicPresentationMutationTarget(*_doc);
+            bool targetStarted = false;
+            try {
+                idPromise.set_value(std::this_thread::get_id());
+                startTargetFuture.wait();
+                App::beginAtomicPresentationMutationTarget(*_doc);
+                targetStarted = true;
+                targetEntered.store(true, std::memory_order_release);
+                observedDuringTarget = object->getPropertyByName("RenamedSpanProp");
+                App::endAtomicPresentationMutationTarget(*_doc);
+                targetStarted = false;
+            }
+            catch (...) {
+                if (targetStarted) {
+                    App::endAtomicPresentationMutationTarget(*_doc);
+                }
+                targetError = std::current_exception();
+            }
         });
 
         SiblingAdmissionWaitProbe blocked(idFuture.get());
@@ -832,6 +897,8 @@ TEST_F(PropertyMutationFrameStateTest, DynamicPropertyRemoveAddRenameHoldSetterS
         remover.join();
         targetThread.join();
         connection.disconnect();
+        reportWorkerException("remove worker", removeError);
+        reportWorkerException("remove target worker", targetError);
 
         ASSERT_TRUE(paused);
         EXPECT_TRUE(removedOk);
