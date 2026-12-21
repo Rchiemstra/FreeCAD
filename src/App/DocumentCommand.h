@@ -115,6 +115,15 @@ struct AppExport DocumentCommand
 {
     DocumentCommandKind kind {DocumentCommandKind::Recompute};
     DocumentRevisionIdentityBinding document;
+    /**
+     * Revision observations captured before submission.
+     *
+     * A nonempty fence must match the live semantic revisions when the command
+     * is admitted (stale observations return Conflict) and again on the owner
+     * thread before the command has effects (stale observations fail the
+     * command). Invalid or duplicate observation keys return Unsupported. An
+     * empty fence leaves command admission and execution unconditional.
+     */
     std::vector<DocumentRevisionObservation> expectedRevisions;
     std::optional<DocumentCommandRecomputePayload> recompute;
     std::optional<DocumentCommandEditPayload> edit;
