@@ -762,6 +762,7 @@ void PropertyMeshKernel::setValuePtr(MeshObject* mesh)
     // use the tmp. object to guarantee that the referenced mesh is not destroyed
     // before calling hasSetValue()
     Base::Reference<MeshObject> tmp(_meshObject);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _meshObject = mesh;
     hasSetValue();
@@ -769,6 +770,7 @@ void PropertyMeshKernel::setValuePtr(MeshObject* mesh)
 
 void PropertyMeshKernel::setValue(const MeshObject& mesh)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     *_meshObject = mesh;
     hasSetValue();
@@ -776,6 +778,7 @@ void PropertyMeshKernel::setValue(const MeshObject& mesh)
 
 void PropertyMeshKernel::setValue(const MeshCore::MeshKernel& mesh)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _meshObject->setKernel(mesh);
     hasSetValue();
@@ -783,6 +786,7 @@ void PropertyMeshKernel::setValue(const MeshCore::MeshKernel& mesh)
 
 void PropertyMeshKernel::swapMesh(MeshObject& mesh)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _meshObject->swap(mesh);
     hasSetValue();
@@ -790,6 +794,7 @@ void PropertyMeshKernel::swapMesh(MeshObject& mesh)
 
 void PropertyMeshKernel::swapMesh(MeshCore::MeshKernel& mesh)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _meshObject->swap(mesh);
     hasSetValue();
@@ -836,6 +841,7 @@ void PropertyMeshKernel::finishEditing()
 
 void PropertyMeshKernel::transformGeometry(const Base::Matrix4D& rclMat)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _meshObject->transformGeometry(rclMat);
     hasSetValue();
@@ -843,6 +849,7 @@ void PropertyMeshKernel::transformGeometry(const Base::Matrix4D& rclMat)
 
 void PropertyMeshKernel::setPointIndices(const std::vector<std::pair<PointIndex, Base::Vector3f>>& inds)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     MeshCore::MeshKernel& kernel = _meshObject->getKernel();
     for (const auto& it : inds) {
@@ -927,6 +934,7 @@ void PropertyMeshKernel::Restore(Base::XMLReader& reader)
         MeshCore::MeshFacetArray facets;
         kernel.Adopt(points, facets);
 
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _meshObject->getKernel().Adopt(points, facets);
         hasSetValue();
@@ -944,6 +952,7 @@ void PropertyMeshKernel::SaveDocFile(Base::Writer& writer) const
 
 void PropertyMeshKernel::RestoreDocFile(Base::Reader& reader)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _meshObject->load(reader);
     hasSetValue();
@@ -960,6 +969,7 @@ App::Property* PropertyMeshKernel::Copy() const
 void PropertyMeshKernel::Paste(const App::Property& from)
 {
     // Note: Copy the content, do NOT reference the same mesh object
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     const PropertyMeshKernel& prop = dynamic_cast<const PropertyMeshKernel&>(from);
     *(this->_meshObject) = *(prop._meshObject);

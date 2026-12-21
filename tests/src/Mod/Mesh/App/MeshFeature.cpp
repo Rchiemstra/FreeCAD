@@ -3,6 +3,9 @@
 #include "gtest/gtest.h"
 #include <src/App/InitApplication.h>
 #include <Mod/Mesh/App/MeshFeature.h>
+#include <Base/Reader.h>
+#include <Base/Writer.h>
+#include <sstream>
 #include <memory>
 
 class MeshFeatureTest: public ::testing::Test
@@ -109,6 +112,56 @@ TEST_F(MeshFeatureTest, MaterialPropertyValuesAndCopy)
     EXPECT_EQ(restored.getBinding(), MeshCore::MeshIO::PER_VERTEX);
     EXPECT_EQ(restored.getDiffuseColor()[0].getPackedValue(), color[0].getPackedValue());
     EXPECT_EQ(restored.getTransparency(), (std::vector<float>{0.3F}));
+}
+
+TEST_F(MeshFeatureTest, MeshKernelPropertyValueCopyAndRestore)
+{
+    Mesh::MeshObject mesh;
+    mesh.addFacet(MeshCore::MeshGeomFacet(Base::Vector3f(0, 0, 0),
+                                         Base::Vector3f(1, 0, 0),
+                                         Base::Vector3f(0, 1, 0)));
+    Mesh::PropertyMeshKernel property;
+    property.setValue(mesh);
+    EXPECT_EQ(property.getValue().getKernel().CountFacets(), 1U);
+    MeshCore::MeshKernel kernel = mesh.getKernel();
+    property.setValue(kernel);
+    EXPECT_EQ(property.getValue().getKernel().CountPoints(), 3U);
+    Mesh::MeshObject swapped;
+    property.swapMesh(swapped);
+    EXPECT_EQ(property.getValue().getKernel().CountFacets(), 0U);
+    EXPECT_EQ(swapped.getKernel().CountFacets(), 1U);
+    property.swapMesh(swapped);
+    MeshCore::MeshKernel swappedKernel;
+    property.swapMesh(swappedKernel);
+    EXPECT_EQ(property.getValue().getKernel().CountFacets(), 0U);
+    property.swapMesh(swappedKernel);
+    property.setValuePtr(new Mesh::MeshObject(mesh));
+    EXPECT_EQ(property.getValue().getKernel().CountFacets(), 1U);
+    property.setPointIndices({{0, Base::Vector3f(0, 0, 1)}});
+    Base::Matrix4D identity;
+    identity.setToUnity();
+    property.transformGeometry(identity);
+    std::unique_ptr<App::Property> copy(property.Copy());
+    Mesh::PropertyMeshKernel restored;
+    restored.Paste(*copy);
+    EXPECT_EQ(restored.getValue().getKernel().CountFacets(), 1U);
+
+    Base::StringWriter binary;
+    property.SaveDocFile(binary);
+    std::istringstream input(binary.getString());
+    Base::Reader reader(input, "Mesh.bms", 1);
+    Mesh::PropertyMeshKernel fromFile;
+    fromFile.RestoreDocFile(reader);
+    EXPECT_EQ(fromFile.getValue().getKernel().CountFacets(), 1U);
+
+    Base::StringWriter xml;
+    xml.setForceXML(true);
+    property.Save(xml);
+    std::stringstream xmlInput("<?xml version='1.0'?>" + xml.getString());
+    Base::XMLReader xmlReader("Mesh.xml", xmlInput);
+    Mesh::PropertyMeshKernel fromXml;
+    fromXml.Restore(xmlReader);
+    EXPECT_EQ(fromXml.getValue().getKernel().CountFacets(), 1U);
 }
 
 // NOLINTEND(cppcoreguidelines-*,readability-*)
