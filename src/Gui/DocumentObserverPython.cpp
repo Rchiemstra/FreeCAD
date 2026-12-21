@@ -767,8 +767,9 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
     if (!appDocument || !Application::Instance) {
         return;
     }
-    auto lifecyclePin = appDocument->collaborationService().pinDocumentAccess();
-    if (!lifecyclePin) {
+    auto lifecyclePin = std::make_unique<App::DocumentCollaborationService::LifecyclePin>(
+        appDocument->collaborationService());
+    if (!*lifecyclePin) {
         return;
     }
     if (appDocument->collaborationRevisions().documentIdentity() != event.document) {
@@ -784,6 +785,10 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
     if (callable.isNone()) {
         return;
     }
+    const auto invokeSlot = [&](const Py::Tuple& args) {
+        lifecyclePin.reset();
+        Base::pyCall(callable.ptr(), args.ptr());
+    };
 
     try {
         if (event.eventKind == "CreatedDocument" || event.eventKind == "DeletedDocument"
@@ -791,7 +796,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
             || event.eventKind == "ActivateDocument") {
             Py::Tuple args(1);
             args.setItem(0, Py::asObject(guiDocument->getPyObject()));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
             return;
         }
 
@@ -811,7 +816,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
         if (event.eventKind == "CreatedObject" || event.eventKind == "DeletedObject") {
             Py::Tuple args(1);
             args.setItem(0, Py::asObject(viewProvider->getPyObject()));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
             return;
         }
 
@@ -823,7 +828,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
             Py::Tuple args(2);
             args.setItem(0, Py::asObject(viewProvider->getPyObject()));
             args.setItem(1, Py::String(propertyName));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
             return;
         }
 
@@ -834,7 +839,7 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
             }
             Py::Tuple args(1);
             args.setItem(0, Py::asObject(objectView->getPyObject()));
-            Base::pyCall(callable.ptr(), args.ptr());
+            invokeSlot(args);
         }
     }
     catch (Py::Exception&) {

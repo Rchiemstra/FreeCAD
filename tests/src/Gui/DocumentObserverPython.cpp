@@ -21,6 +21,7 @@
 #include <Gui/DocumentObserverPython.h>
 #include <Gui/GuiPythonGate.h>
 #include <Gui/ViewProvider.h>
+#include <Gui/ViewProviderDocumentObject.h>
 #include "QtApplicationEnvironment.h"
 
 #include <Python.h>
@@ -1025,6 +1026,50 @@ TEST_F(GuiDocumentObserverPythonTest, DeferredDeliverySkipsSealedDocument)
     {
         Base::PyGILStateLocker gil;
         EXPECT_TRUE(readLogAndClear().empty());
+    }
+    _document = nullptr;
+    _guiDocument = nullptr;
+}
+
+TEST_F(GuiDocumentObserverPythonTest, DeferredInEditObserverCanCloseDocument)
+{
+    {
+        Base::PyGILStateLocker gil;
+        const std::string script =
+            "import FreeCAD\n"
+            "import FreeCADGui as Gui\n"
+            "log = []\n"
+            "cleanup = []\n"
+            "\n"
+            "class ClosingObserver:\n"
+            "    def slotInEdit(self, vp):\n"
+            "        try:\n"
+            "            FreeCAD.closeDocument('" + _docName + "')\n"
+            "            log.append(('closed', '" + _docName + "'))\n"
+            "        except Exception as error:\n"
+            "            log.append(('error', str(error)))\n"
+            "\n"
+            "obs = ClosingObserver()\n"
+            "cleanup.append(obs)\n"
+            "Gui.addDocumentObserver(obs)\n";
+        ASSERT_TRUE(runScript(script.c_str()));
+    }
+    auto* viewProvider = dynamic_cast<Gui::ViewProviderDocumentObject*>(
+        _guiDocument->getViewProvider(_firstObject));
+    ASSERT_NE(viewProvider, nullptr);
+
+    ASSERT_FALSE(PyGILState_Check());
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        Gui::Application::Instance->signalInEdit(*viewProvider);
+    }
+
+    EXPECT_EQ(pumpOneWithinDeadline(), 1U);
+    EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(readLogAndClear(), (EventLog {{"closed", _docName}}));
     }
     _document = nullptr;
     _guiDocument = nullptr;
