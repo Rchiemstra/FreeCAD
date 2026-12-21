@@ -60,6 +60,7 @@ int PropertyNormalList::getSize() const
 
 void PropertyNormalList::setValue(const Base::Vector3f& lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = lValue;
@@ -68,6 +69,7 @@ void PropertyNormalList::setValue(const Base::Vector3f& lValue)
 
 void PropertyNormalList::setValue(float x, float y, float z)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0].Set(x, y, z);
@@ -76,6 +78,7 @@ void PropertyNormalList::setValue(float x, float y, float z)
 
 void PropertyNormalList::setValues(const std::vector<Base::Vector3f>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = values;
     hasSetValue();
@@ -175,6 +178,7 @@ App::Property* PropertyNormalList::Copy() const
 
 void PropertyNormalList::Paste(const App::Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyNormalList&>(from)._lValueList;
     hasSetValue();
@@ -207,6 +211,7 @@ void PropertyNormalList::transformGeometry(const Base::Matrix4D& mat)
         }
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // Rotate the normal vectors
@@ -223,6 +228,7 @@ PropertyCurvatureList::PropertyCurvatureList() = default;
 
 void PropertyCurvatureList::setValue(const CurvatureInfo& lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = lValue;
@@ -231,6 +237,7 @@ void PropertyCurvatureList::setValue(const CurvatureInfo& lValue)
 
 void PropertyCurvatureList::setValues(const std::vector<CurvatureInfo>& lValues)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = lValues;
     hasSetValue();
@@ -303,6 +310,7 @@ void PropertyCurvatureList::transformGeometry(const Base::Matrix4D& mat)
         }
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // Rotate the principal directions
@@ -399,6 +407,7 @@ App::Property* PropertyCurvatureList::Copy() const
 
 void PropertyCurvatureList::Paste(const App::Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyCurvatureList&>(from)._lValueList;
     hasSetValue();
@@ -448,6 +457,7 @@ const std::vector<float>& PropertyMaterial::getTransparency() const
 
 void PropertyMaterial::setValue(const MeshCore::Material& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material = value;
     hasSetValue();
@@ -455,6 +465,7 @@ void PropertyMaterial::setValue(const MeshCore::Material& value)
 
 void PropertyMaterial::setAmbientColor(const std::vector<Base::Color>& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material.ambientColor = value;
     hasSetValue();
@@ -462,6 +473,7 @@ void PropertyMaterial::setAmbientColor(const std::vector<Base::Color>& value)
 
 void PropertyMaterial::setDiffuseColor(const std::vector<Base::Color>& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material.diffuseColor = value;
     hasSetValue();
@@ -469,6 +481,7 @@ void PropertyMaterial::setDiffuseColor(const std::vector<Base::Color>& value)
 
 void PropertyMaterial::setSpecularColor(const std::vector<Base::Color>& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material.specularColor = value;
     hasSetValue();
@@ -476,6 +489,7 @@ void PropertyMaterial::setSpecularColor(const std::vector<Base::Color>& value)
 
 void PropertyMaterial::setEmissiveColor(const std::vector<Base::Color>& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material.emissiveColor = value;
     hasSetValue();
@@ -483,6 +497,7 @@ void PropertyMaterial::setEmissiveColor(const std::vector<Base::Color>& value)
 
 void PropertyMaterial::setShininess(const std::vector<float>& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material.shininess = value;
     hasSetValue();
@@ -490,6 +505,7 @@ void PropertyMaterial::setShininess(const std::vector<float>& value)
 
 void PropertyMaterial::setTransparency(const std::vector<float>& value)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material.transparency = value;
     hasSetValue();
@@ -497,6 +513,7 @@ void PropertyMaterial::setTransparency(const std::vector<float>& value)
 
 void PropertyMaterial::setBinding(MeshCore::MeshIO::Binding bind)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _material.binding = bind;
     hasSetValue();
@@ -693,6 +710,7 @@ App::Property* PropertyMaterial::Copy() const
 
 void PropertyMaterial::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     using ObjectType = std::remove_pointer<decltype(this)>::type;
     _material = dynamic_cast<const ObjectType&>(from)._material;
