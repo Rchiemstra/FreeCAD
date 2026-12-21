@@ -1493,6 +1493,13 @@ DocumentCommitResult DocumentCollaborationService::commitEdit(const std::string&
     if (auto rejected = rejectSerializedCompatibilityDispatch(edit.operationId())) {
         return std::move(*rejected);
     }
+    // A setter observer cannot synchronously dispatch a commit: the owner
+    // would wait for the setter span that is waiting for this dispatch.
+    if (!collaborationOwnerThread(_document) && Internal::callerHasAmbientPropertySetter()) {
+        return rejectedCommit(DocumentCommitStatus::Busy,
+                              edit,
+                              "a property setter on this thread prevents synchronous commit");
+    }
     // Always hop through the document owner (lane / MainThreadSignal). A headless
     // short-circuit to _coordinator.commit would skip session cancel / stale checks
     // in commitEditOnDocumentThread and let a queued cancel lose the race.

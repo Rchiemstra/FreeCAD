@@ -876,6 +876,13 @@ void App::Internal::endPropertyValueMutationAdmission(const Property* property) 
     }
 }
 
+bool App::Internal::callerHasAmbientPropertySetter()
+{
+    auto& admission = atomicPresentationMutationAdmission();
+    std::lock_guard lock(admission.mutex);
+    return hasCallerAmbientSetter(admission, std::this_thread::get_id());
+}
+
 App::Internal::SetterOwnerDispatchScope::SetterOwnerDispatchScope(
     const Document& document)
 {

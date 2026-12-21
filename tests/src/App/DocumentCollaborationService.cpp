@@ -4716,6 +4716,40 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
     }
 }
 
+TEST_F(DocumentCollaborationServiceTest, workerSetterObserverCommitIsRefused)
+{
+    RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS(
+        "workerSetterObserverCommitIsRefused",
+        "workerSetterObserverCommitIsRefused",
+        std::chrono::seconds(15)
+    );
+    ASSERT_NE(_document->executionLane(), nullptr);
+    auto prepared = prepare("setter-observer-commit", "Committed");
+    std::atomic<bool> observed {false};
+    DocumentCommitStatus status = DocumentCommitStatus::Busy;
+    auto connection = _target->signalBeforeChange.connect(
+        [&](const DocumentObject&, const Property& property) {
+            if (&property == &_target->Label) {
+                observed.store(true);
+                status = _document->collaborationService()
+                             .commitEdit(_session.sessionId(), prepared).status;
+            }
+        });
+    auto worker = std::async(std::launch::async, [&] { _target->Label.setValue("Setter"); });
+    if (worker.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        != std::future_status::ready) {
+        terminateIsolatedChildOnTimeout("setter observer commit deadlocked");
+    }
+    worker.get();
+    EXPECT_TRUE(observed.load());
+    EXPECT_EQ(status, DocumentCommitStatus::Busy);
+    EXPECT_STREQ(_target->Label.getValue(), "Setter");
+    connection.disconnect();
+    auto retry = prepare("setter-observer-retry", "Committed");
+    const auto result = _document->collaborationService().commitEdit(_session.sessionId(), retry);
+    EXPECT_EQ(result.status, DocumentCommitStatus::Committed);
+}
+
 #undef RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS
 
 TEST_F(DocumentCollaborationServiceTest, pythonFacadeReturnsOpaquePreparedHandleAndStructuredResults)
