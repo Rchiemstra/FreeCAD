@@ -77,6 +77,78 @@ class PivyTestCases(unittest.TestCase):
         mesh_tc = pc.getTriangleCount() - pre_mesh_tc
         self.assertEqual(mesh_tc, 2)
 
+    def test_merge_mesh_command(self):
+        import MeshGui  # noqa: F401 - register the Mesh commands.
+
+        first = self.doc.addObject("Mesh::Feature", "First")
+        second = self.doc.addObject("Mesh::Feature", "Second")
+        first.Mesh = Mesh.createBox(1, 1, 1)
+        second.Mesh = Mesh.createBox(1, 1, 1)
+        second.Placement = FreeCAD.Placement(FreeCAD.Vector(2, 0, 0), FreeCAD.Rotation())
+        recompute_document(self.doc)
+
+        FreeCADGui.Selection.clearSelection()
+        self.addCleanup(FreeCADGui.Selection.clearSelection)
+        FreeCADGui.Selection.addSelection(self.doc.Name, first.Name)
+        FreeCADGui.Selection.addSelection(self.doc.Name, second.Name)
+        previous = {obj.Name for obj in self.doc.Objects}
+        FreeCADGui.runCommand("Mesh_Merge")
+
+        merged = [obj for obj in self.doc.Objects if obj.Name not in previous]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(
+            merged[0].Mesh.CountFacets, first.Mesh.CountFacets + second.Mesh.CountFacets
+        )
+        self.assertAlmostEqual(merged[0].Mesh.BoundBox.XLength, 3.0)
+
+    def test_scale_mesh_command(self):
+        import MeshGui  # noqa: F401 - register the Mesh commands.
+        from PySide import QtCore, QtWidgets
+
+        feature = self.doc.addObject("Mesh::Feature", "Scaled")
+        feature.Mesh = Mesh.createBox(1, 2, 3)
+        recompute_document(self.doc)
+        facets = feature.Mesh.CountFacets
+        bounds = feature.Mesh.BoundBox
+
+        FreeCADGui.Selection.clearSelection()
+        self.addCleanup(FreeCADGui.Selection.clearSelection)
+        FreeCADGui.Selection.addSelection(self.doc.Name, feature.Name)
+
+        accepted = []
+        poll = QtCore.QTimer()
+        watchdog = QtCore.QTimer()
+        watchdog.setSingleShot(True)
+
+        def accept_scaling():
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            if isinstance(dialog, QtWidgets.QInputDialog):
+                poll.stop()
+                dialog.setDoubleValue(2.0)
+                accepted.append(True)
+                dialog.accept()
+
+        def reject_unanswered_dialog():
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            if isinstance(dialog, QtWidgets.QDialog):
+                dialog.reject()
+
+        poll.timeout.connect(accept_scaling)
+        watchdog.timeout.connect(reject_unanswered_dialog)
+        poll.start(10)
+        watchdog.start(5000)
+        try:
+            FreeCADGui.runCommand("Mesh_Scale")
+        finally:
+            poll.stop()
+            watchdog.stop()
+
+        self.assertEqual(accepted, [True])
+        self.assertEqual(feature.Mesh.CountFacets, facets)
+        self.assertAlmostEqual(feature.Mesh.BoundBox.XLength, 2 * bounds.XLength)
+        self.assertAlmostEqual(feature.Mesh.BoundBox.YLength, 2 * bounds.YLength)
+        self.assertAlmostEqual(feature.Mesh.BoundBox.ZLength, 2 * bounds.ZLength)
+
     def tearDown(self):
         if self.doc.Name in FreeCAD.listDocuments():
             close_document(self.doc)
