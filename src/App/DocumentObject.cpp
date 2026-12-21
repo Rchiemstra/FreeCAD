@@ -2801,47 +2801,49 @@ bool DocumentObject::canPropBeReferenced(const App::Property* prop)
     return obj && obj->isAttachedToDocument();
 }
 
-static void getPropertyUsesObj(std::set<ObjectIdentifier>& uses,
-                               App::DocumentObject* obj,
-                               const App::Property* prop)
+std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const Property* prop)
 {
-    if (!obj || !obj->isAttachedToDocument()) {
+    std::set<ObjectIdentifier> uses;
+    visitPropertyUses(prop, [&](const DocumentObject*, const auto& result) { uses = result; });
+    return uses;
+}
+
+void DocumentObject::visitPropertyUses(
+    const Property* prop,
+    const std::function<void(const DocumentObject*, const std::set<ObjectIdentifier>&)>& visitor)
+{
+    auto* owner = prop ? freecad_cast<DocumentObject*>(prop->getContainer()) : nullptr;
+    const auto ownerRead = readAttachedObject(owner);
+    if (!ownerRead) {
         return;
     }
 
-    auto idIsProp = [prop](const std::pair<App::ObjectIdentifier, bool>& idPair) {
-        return idPair.first.getProperty() == prop;
-    };
-
-    auto referencesProperty = [&idIsProp](const App::Expression* expr) {
-        if (!expr) {
-            return false;
-        }
-
-        return std::ranges::any_of(expr->getIdentifiers(), idIsProp);
-    };
-
-    std::map<App::ObjectIdentifier, const App::Expression*> exprs =
-        obj->ExpressionEngine.getExpressions();
-
-    for (const auto& [id, expr] : exprs) {
-        if (referencesProperty(expr)) {
-            uses.insert(id);
-        }
-    }
-}
-
-std::set<ObjectIdentifier> DocumentObject::getPropertyUses(const App::Property *prop)
-{
     std::set<ObjectIdentifier> uses;
-    if (!canPropBeReferenced(prop)) {
-        return uses;
-    }
+    std::vector<AttachedObjectRead> sourceReads;
+    ObjectIdentifier::ReadScope resolution;
+    ownerRead.object->visitInList(false, [&](DocumentObject& source) {
+        auto read = readAttachedObject(&source);
+        if (!read) {
+            return;
+        }
+        // Retain the source and document admission through the presentation callback.
+        sourceReads.push_back(std::move(read));
 
-    auto* objProp = freecad_cast<DocumentObject*>(prop->getContainer());
-    objProp->visitInList(false, [&](DocumentObject& obj) {
-        getPropertyUsesObj(uses, &obj, prop);
+        std::vector<std::pair<ObjectIdentifier, ExpressionPtr>> bindings;
+        const auto expressions = source.ExpressionEngine.getExpressions();
+        bindings.reserve(expressions.size());
+        for (const auto& [id, expression] : expressions) {
+            if (expression) {
+                bindings.emplace_back(id, expression->copy());
+            }
+        }
+        for (const auto& [id, expression] : bindings) {
+            if (std::ranges::any_of(expression->getIdentifiers(), [prop](const auto& identifier) {
+                    return identifier.first.getProperty() == prop;
+                })) {
+                uses.insert(id);
+            }
+        }
     });
-
-    return uses;
+    visitor(ownerRead.object, uses);
 }

@@ -3192,7 +3192,7 @@ bool Document::askIfSavingFailed(const QString& error)
     return false;
 }
 
-bool Document::warnIfOlderVersion()
+bool Document::warnIfOlderVersion(bool& saveAsHandled)
 {
     // Skip warning if no GUI (headless/scripted mode)
     if (!getMainWindow()) {
@@ -3269,8 +3269,8 @@ bool Document::warnIfOlderVersion()
             }
         }
         else if (msgBox.clickedButton() == saveAsButton) {
-            saveAs();
-            return false;
+            saveAsHandled = true;
+            return saveAs();
         }
 
         if (ret == QMessageBox::Cancel) {
@@ -3285,8 +3285,10 @@ bool Document::save()
 {
     if (d->_pcDocument->isSaved()) {
         // Warn if this document was created with an older FreeCAD version
-        if (!warnIfOlderVersion()) {
-            return false;
+        bool saveAsHandled = false;
+        const bool saveResult = warnIfOlderVersion(saveAsHandled);
+        if (!saveResult || saveAsHandled) {
+            return saveResult;
         }
 
         try {

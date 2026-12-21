@@ -155,7 +155,9 @@ bool isAllowedModule(const std::string& moduleName)
     if (!freecad.hasAttr("__ModDirs__") or !freecad.hasAttr("__MacroDirs__")) {
         throw Py::RuntimeError("FreeCAD.__ModDirs__ or FreeCAD.__MacroDirs__ not set -- FreeCADInit.py has not run yet");
     }
-    Py::List allowedDirs(freecad.getAttr("__ModDirs__"));
+    // Build a fresh list so the process-wide module directory list is not mutated.
+    Py::List allowedDirs;
+    allowedDirs.extend(freecad.getAttr("__ModDirs__"));
     allowedDirs.extend(freecad.getAttr("__MacroDirs__"));
     const int allowedDirsSize = static_cast<int>(allowedDirs.size());
 
@@ -196,13 +198,20 @@ bool isAllowedModule(const std::string& moduleName)
 
 TYPESYSTEM_SOURCE(App::PropertyPythonObject, App::Property)
 
-PropertyPythonObject::PropertyPythonObject() = default;
+PropertyPythonObject::PropertyPythonObject()
+    : gilGuard(std::in_place)
+{
+    // The member is constructed while gilGuard holds the GIL, then the guard is
+    // released until destruction needs it again.
+    gilGuard.reset();
+}
 
 PropertyPythonObject::~PropertyPythonObject()
 {
-    // this is needed because the release of the pickled object may need the
-    // GIL. Thus, we grab the GIL and replace the pickled with an empty object
-    Base::PyGILStateLocker lock;
+    // Hold the GIL from before this destructor runs until after the member is
+    // destroyed, since both releasing the pickled object and releasing the
+    // member's reference may call into Python.
+    gilGuard.emplace();
     try {
         this->object = Py::Object();
     } catch (Py::TypeError &) {
@@ -217,6 +226,7 @@ void PropertyPythonObject::setValue(const Py::Object& py)
         getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
     );
     aboutToSetValue();
+    discardUnresolvedProxy();
     this->object = py;
     hasSetValue();
 }
@@ -238,6 +248,7 @@ void PropertyPythonObject::setPyObject(PyObject* obj)
         getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
     );
     aboutToSetValue();
+    discardUnresolvedProxy();
     this->object = obj;
     hasSetValue();
 }
@@ -304,6 +315,7 @@ void PropertyPythonObject::fromString(const std::string& repr)
     }
 
     aboutToSetValue();
+    discardUnresolvedProxy();
     applyParsedString(parsed);
     hasSetValue();
 }
@@ -422,12 +434,12 @@ void PropertyPythonObject::saveObject(Base::Writer& writer) const
     Base::PyGILStateLocker lock;
     try {
         PropertyContainer* parent = this->getContainer();
-        if (parent->isDerivedFrom(Base::Type::fromName("App::DocumentObject"))) {
+        if (parent && parent->isDerivedFrom(Base::Type::fromName("App::DocumentObject"))) {
             if (this->object.hasAttr("__object__")) {
                 writer.Stream() << " object=\"yes\"";
             }
         }
-        if (parent->isDerivedFrom(Base::Type::fromName("Gui::ViewProvider"))) {
+        if (parent && parent->isDerivedFrom(Base::Type::fromName("Gui::ViewProvider"))) {
             if (this->object.hasAttr("__vobject__")) {
                 writer.Stream() << " vobject=\"yes\"";
             }
@@ -467,8 +479,53 @@ void PropertyPythonObject::restoreObject(Base::XMLReader& reader)
     }
 }
 
+void PropertyPythonObject::preserveUnresolvedProxy(
+    const std::string& module,
+    const std::string& className,
+    const std::string& value,
+    bool hasObject,
+    bool hasVobject
+)
+{
+    unresolvedModule = module;
+    unresolvedClass = className;
+    unresolvedValue = value;
+    unresolvedHasObject = hasObject;
+    unresolvedHasVobject = hasVobject;
+    hasUnresolvedProxy = true;
+}
+
+void PropertyPythonObject::discardUnresolvedProxy()
+{
+    unresolvedModule.clear();
+    unresolvedClass.clear();
+    unresolvedValue.clear();
+    unresolvedHasObject = false;
+    unresolvedHasVobject = false;
+    hasUnresolvedProxy = false;
+}
+
 void PropertyPythonObject::Save(Base::Writer& writer) const
 {
+    if (hasUnresolvedProxy) {
+        std::string repr = Base::base64_encode(
+            reinterpret_cast<const unsigned char*>(unresolvedValue.c_str()),
+            unresolvedValue.size()
+        );
+        writer.Stream() << writer.ind() << "<Python value=\"" << repr
+                        << R"(" encoded="yes")"
+                        << " module=\"" << unresolvedModule << "\""
+                        << " class=\"" << unresolvedClass << "\"";
+        if (unresolvedHasObject) {
+            writer.Stream() << " object=\"yes\"";
+        }
+        if (unresolvedHasVobject) {
+            writer.Stream() << " vobject=\"yes\"";
+        }
+        writer.Stream() << "/>" << std::endl;
+        return;
+    }
+
     std::string repr = this->toString();
     repr = Base::base64_encode((const unsigned char*)repr.c_str(), repr.size());
     std::string val = /*encodeValue*/ (repr);
@@ -509,6 +566,9 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         bool load_json = false;
         bool load_failed = false;
         bool replace_object = false;
+        bool has_proxy = false;
+        std::string proxy_module;
+        std::string proxy_class;
         std::string buffer = reader.getAttribute<const char*>("value");
         if (reader.hasAttribute("encoded") && strcmp(reader.getAttribute<const char*>("encoded"), "yes") == 0) {
             buffer = Base::base64_decode(buffer);
@@ -516,6 +576,10 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         else {
             buffer = decodeValue(buffer);
         }
+        const bool savedObject = reader.hasAttribute("object")
+            && strcmp(reader.getAttribute<const char*>("object"), "yes") == 0;
+        const bool savedVobject = reader.hasAttribute("vobject")
+            && strcmp(reader.getAttribute<const char*>("vobject"), "yes") == 0;
 
         Base::PyGILStateLocker lock;
         Document::PropertyMutationFrameGuard frameGuard(
@@ -524,28 +588,29 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         Py::Object restored_object;
         try {
             if (reader.hasAttribute("module") && reader.hasAttribute("class")) {
-                std::string moduleName = reader.getAttribute<const char*>("module");
-                if (!isAllowedModule(moduleName)) {
+                proxy_module = reader.getAttribute<const char*>("module");
+                proxy_class = reader.getAttribute<const char*>("class");
+                has_proxy = true;
+                if (!isAllowedModule(proxy_module)) {
                     Base::Console().warning(
                         "PropertyPythonObject::Restore: blocked import of module '{}' during"
                         " document restore. Only modules from FreeCAD or installed addons"
                         " are permitted.\n",
-                        moduleName);
-                    throw Py::ImportError("module not permitted: " + moduleName);
+                        proxy_module);
+                    throw Py::ImportError("module not permitted: " + proxy_module);
                 }
-                Py::Module mod(PyImport_ImportModule(moduleName.c_str()), true);
+                Py::Module mod(PyImport_ImportModule(proxy_module.c_str()), true);
                 if (mod.isNull()) {
                     throw Py::Exception();
                 }
-                std::string className = reader.getAttribute<const char*>("class");
                 // Keep the looked-up object alive through the type check and allocation.
                 // getAttr() returns a new reference; taking .ptr() off the temporary
                 // drops it before PyType_Check when the attribute has no other owner.
-                Py::Object clsObj = mod.getAttr(className);
+                Py::Object clsObj = mod.getAttr(proxy_class);
                 PyObject* cls = clsObj.ptr();
                 if (!cls) {
                     std::stringstream s;
-                    s << "Module " << moduleName << " has no class " << className;
+                    s << "Module " << proxy_module << " has no class " << proxy_class;
                     throw Py::AttributeError(s.str());
                 }
                 if (PyType_Check(cls)) {
@@ -568,6 +633,13 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         catch (Py::Exception&) {
             Base::PyException e;  // extract the Python error text
             e.reportException();
+            Base::Console().warning(
+                "PropertyPythonObject::Restore: cannot restore proxy '{}' from module '{}':"
+                " the addon may be missing or failed to load. Keeping the saved proxy"
+                " state so saving does not remove it.\n",
+                proxy_class,
+                proxy_module);
+            preserveUnresolvedProxy(proxy_module, proxy_class, buffer, savedObject, savedVobject);
             restored_object = Py::None();
             replace_object = true;
             load_failed = true;
@@ -576,6 +648,15 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
         if (load_json) {
             Py::Object parsed;
             if (!parseString(buffer, parsed)) {
+                if (has_proxy) {
+                    preserveUnresolvedProxy(
+                        proxy_module,
+                        proxy_class,
+                        buffer,
+                        savedObject,
+                        savedVobject
+                    );
+                }
                 return;
             }
             aboutToSetValue();
@@ -583,6 +664,7 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
                 this->object = restored_object;
             }
             applyParsedString(parsed);
+            discardUnresolvedProxy();
         }
         else if (!load_failed) {
             aboutToSetValue();
@@ -603,7 +685,7 @@ void PropertyPythonObject::Restore(Base::XMLReader& reader)
 
 void PropertyPythonObject::SaveDocFile(Base::Writer& writer) const
 {
-    std::string buffer = this->toString();
+    std::string buffer = hasUnresolvedProxy ? unresolvedValue : this->toString();
     for (char it : buffer) {
         writer.Stream().put(it);
     }
@@ -625,6 +707,7 @@ void PropertyPythonObject::RestoreDocFile(Base::Reader& reader)
         return;
     }
     aboutToSetValue();
+    discardUnresolvedProxy();
     applyParsedString(parsed);
     hasSetValue();
 }
@@ -639,6 +722,12 @@ Property* PropertyPythonObject::Copy() const
     PropertyPythonObject* p = new PropertyPythonObject();
     Base::PyGILStateLocker lock;
     p->object = this->object;
+    p->unresolvedModule = unresolvedModule;
+    p->unresolvedClass = unresolvedClass;
+    p->unresolvedValue = unresolvedValue;
+    p->unresolvedHasObject = unresolvedHasObject;
+    p->unresolvedHasVobject = unresolvedHasVobject;
+    p->hasUnresolvedProxy = hasUnresolvedProxy;
     return p;
 }
 
@@ -650,7 +739,14 @@ void PropertyPythonObject::Paste(const Property& from)
             getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
         );
         aboutToSetValue();
-        this->object = static_cast<const PropertyPythonObject&>(from).object;
+        const auto& source = static_cast<const PropertyPythonObject&>(from);
+        this->object = source.object;
+        this->unresolvedModule = source.unresolvedModule;
+        this->unresolvedClass = source.unresolvedClass;
+        this->unresolvedValue = source.unresolvedValue;
+        this->unresolvedHasObject = source.unresolvedHasObject;
+        this->unresolvedHasVobject = source.unresolvedHasVobject;
+        this->hasUnresolvedProxy = source.hasUnresolvedProxy;
         hasSetValue();
     }
 }

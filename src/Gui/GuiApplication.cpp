@@ -52,6 +52,7 @@
 #include <Base/Exception.h>
 
 #include "GuiApplication.h"
+#include "private/SingleInstanceLine.h"
 #include "Application.h"
 #include "OpenGLViewportResize.h"
 #include "MainWindow.h"
@@ -340,11 +341,9 @@ void GUISingleApplication::readFromSocket()
 {
     auto socket = qobject_cast<QLocalSocket*>(sender());
     if (socket) {
-        QTextStream in(socket);
-        in.setEncoding(QStringConverter::Utf8);
         while (socket->canReadLine()) {
             d_ptr->timer->stop();
-            QString message = in.readLine();
+            QString message = Internal::readCompleteLine(*socket);
             Base::Console().log("Received message: {}\n", message.toStdString());
             d_ptr->messages.push_back(message);
             d_ptr->timer->start(1000);
