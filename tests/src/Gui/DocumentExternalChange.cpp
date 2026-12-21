@@ -17,7 +17,6 @@
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QTreeWidget>
-#include <QtTest/QTest>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -168,7 +167,7 @@ protected:
     }
 };
 
-TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFileChangedOnDisk)
+TEST_F(DocumentExternalChangeTest, pollWarnsWithoutReloadingFullDocumentWhenFileChangedOnDisk)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -212,13 +211,13 @@ TEST_F(DocumentExternalChangeTest, timerWarnsWithoutReloadingFullDocumentWhenFil
     ASSERT_TRUE(touched.setFileTime(QDateTime::currentDateTime().addSecs(20),
                                     QFileDevice::FileModificationTime));
     touched.close();
-    QTest::qWait(1300);
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
     EXPECT_EQ(prompts.prompts, 0);
     EXPECT_EQ(featureValue(documentName), 10);
 
     const auto* focusBefore = QApplication::focusWidget();
     replaceFileWithNewerVersion(newer, original, 30);
-    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
+    ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
     EXPECT_EQ(featureValue(documentName), 10);
     ASSERT_EQ(prompts.prompts, 1);
     ASSERT_EQ(prompts.messages.size(), 1);
@@ -297,21 +296,25 @@ TEST_F(DocumentExternalChangeTest, missingFileWarningPreservesDocumentAndUndo)
 
     ExternalChangePromptHandler prompts;
     ASSERT_TRUE(QFile::remove(QString::fromStdString(original)));
-    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
-    QTest::qWait(1300);
+    ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
     EXPECT_EQ(prompts.prompts, 1);
     EXPECT_EQ(featureValue(documentName), 42);
     EXPECT_EQ(document->getAvailableUndos(), undoBefore);
 
+    // Clear the prior status message before reporting another version.
+    QCoreApplication::processEvents();
     // Invalid replacement bytes also produce a warning without opening them.
     QFile invalid(QString::fromStdString(original));
     ASSERT_TRUE(invalid.open(QIODevice::WriteOnly));
     ASSERT_GT(invalid.write("not a FreeCAD document"), 0);
     invalid.close();
-    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 2; }, 5000));
+    ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
+    EXPECT_EQ(prompts.prompts, 2);
     EXPECT_EQ(featureValue(documentName), 42);
     EXPECT_EQ(document->getAvailableUndos(), undoBefore);
 
+    QCoreApplication::processEvents();
     // A disabled notification area still leaves a visible status-bar warning.
     auto* area = Gui::getMainWindow()->statusBar()->findChild<QWidget*>(
         QStringLiteral("notificationArea"));
@@ -323,7 +326,8 @@ TEST_F(DocumentExternalChangeTest, missingFileWarningPreservesDocumentAndUndo)
     ASSERT_TRUE(invalid.open(QIODevice::WriteOnly | QIODevice::Truncate));
     ASSERT_GT(invalid.write("another invalid document"), 0);
     invalid.close();
-    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 3; }, 5000));
+    ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
+    EXPECT_EQ(prompts.prompts, 3);
     EXPECT_EQ(featureValue(documentName), 42);
     EXPECT_EQ(document->getAvailableUndos(), undoBefore);
 }
@@ -356,28 +360,33 @@ TEST_F(DocumentExternalChangeTest, warningIsSuppressedUntilNextChange)
 
     ExternalChangePromptHandler prompts;
     replaceFileWithNewerVersion(newer, original, 10);
-    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 1; }, 5000));
+    ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
     EXPECT_EQ(featureValue(documentName), 10);
 
     // The warning leaves the document unchanged and suppresses the same change.
-    QTest::qWait(1300);
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
     EXPECT_EQ(prompts.prompts, 1);
 
+    // Clear the prior status message before reporting another version.
+    QCoreApplication::processEvents();
     // A different external version prompts again.
     replaceFileWithNewerVersion(newest, original, 20);
-    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 2; }, 5000));
+    ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
+    EXPECT_EQ(prompts.prompts, 2);
     EXPECT_EQ(featureValue(documentName), 10);
-    QTest::qWait(1300);
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
     EXPECT_EQ(prompts.prompts, 2);
 
     // Restoring the original bytes clears the acknowledged external signature.
     replaceFileWithNewerVersion(backup, original, 30);
-    QTest::qWait(1300);
+    EXPECT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 0);
     EXPECT_EQ(prompts.prompts, 2);
 
     // The previously acknowledged bytes prompt again after that reset.
+    QCoreApplication::processEvents();
     replaceFileWithNewerVersion(newest, original, 40);
-    ASSERT_TRUE(QTest::qWaitFor([&] { return prompts.prompts == 3; }, 5000));
+    ASSERT_EQ(Gui::Application::Instance->checkExternalFileChanges(), 1);
+    EXPECT_EQ(prompts.prompts, 3);
     EXPECT_EQ(featureValue(documentName), 10);
 }
 
