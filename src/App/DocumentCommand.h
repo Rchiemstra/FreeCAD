@@ -115,12 +115,24 @@ struct AppExport DocumentCommand
 {
     DocumentCommandKind kind {DocumentCommandKind::Recompute};
     DocumentRevisionIdentityBinding document;
+    /**
+     * Revision observations captured before submission.
+     *
+     * A nonempty fence must match the live semantic revisions when the command
+     * is admitted (stale observations return Conflict) and again on the owner
+     * thread before the command has effects (stale observations fail the
+     * command). Invalid or duplicate observation keys return Unsupported. An
+     * empty fence leaves command admission and execution unconditional.
+     */
     std::vector<DocumentRevisionObservation> expectedRevisions;
     std::optional<DocumentCommandRecomputePayload> recompute;
     std::optional<DocumentCommandEditPayload> edit;
     std::optional<DocumentCommandTransactionPayload> transaction;
     std::optional<DocumentCommandSavePayload> save;
     std::string diagnostic;
+    // Python GUI close requests cancel recovery work on the GUI thread after
+    // the lane accepts the command and before the document is closed.
+    bool notifyBeforeClose {false};
 
     [[nodiscard]] bool pointerFree() const noexcept
     {
@@ -134,6 +146,7 @@ struct AppExport DocumentCommandSubmitOutcome
     DocumentCommandSubmitResult result {DocumentCommandSubmitResult::Unsupported};
     DocumentCommandId commandId {0};
     std::string diagnostic;
+    std::vector<DocumentRevisionConflict> conflicts;
 
     [[nodiscard]] bool accepted() const noexcept
     {
