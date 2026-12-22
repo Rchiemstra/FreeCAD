@@ -295,7 +295,8 @@ std::string commandExceptionDiagnostic(const std::exception& exception)
 }
 
 DocumentRecomputeId submitLaneTestBlockingRecompute(Document& document,
-                                                      std::string_view token)
+                                                      std::string_view token,
+                                                      DocumentRecomputeId admissionId)
 {
     DocumentRecomputeFeatureRequest feature;
     feature.featureId = "lane-stall-probe";
@@ -307,7 +308,7 @@ DocumentRecomputeId submitLaneTestBlockingRecompute(Document& document,
     DocumentRecomputeRequest request;
     request.coalescingKey = std::string(laneTestBlockingCoalescingPrefix) + std::string(token);
     request.features.push_back(std::move(feature));
-    return document.recomputeCoordinator().submit(std::move(request));
+    return document.recomputeCoordinator().submit(std::move(request), admissionId);
 }
 
 DocumentCommandState mapRecomputeState(DocumentRecomputeState state)
@@ -1312,7 +1313,8 @@ void DocumentExecutionLane::executeActiveRecompute()
                 if (coalescingKey.starts_with(laneTestBlockingCoalescingPrefix)) {
                     const auto submittedId = submitLaneTestBlockingRecompute(
                         _document,
-                        coalescingKey.substr(laneTestBlockingCoalescingPrefix.size()));
+                        coalescingKey.substr(laneTestBlockingCoalescingPrefix.size()),
+                        _active->recomputeId.value_or(0));
                     std::lock_guard lock(_mutex);
                     if (_active) {
                         _active->recomputeId = submittedId;
