@@ -2,7 +2,6 @@
 
 import unittest
 import tempfile
-import time
 from pathlib import Path
 
 from PySide import QtCore, QtWidgets
@@ -76,14 +75,10 @@ class PointsCommandTests(unittest.TestCase):
             responded = {"file": False, "center": False}
             dialog_errors = []
             timer = QtCore.QTimer()
-            deadline = time.monotonic() + 15.0
+            watchdog = QtCore.QTimer()
+            watchdog.setSingleShot(True)
 
             def answer_dialogs():
-                if time.monotonic() >= deadline:
-                    dialog = QtWidgets.QApplication.activeModalWidget()
-                    if isinstance(dialog, QtWidgets.QDialog):
-                        dialog.reject()
-                    return
                 for widget in QtWidgets.QApplication.topLevelWidgets():
                     if isinstance(widget, QtWidgets.QFileDialog) and widget.isVisible():
                         edit = widget.findChild(QtWidgets.QLineEdit, "fileNameEdit")
@@ -111,13 +106,23 @@ class PointsCommandTests(unittest.TestCase):
                         responded["center"] = True
                         button.click()
 
+            def reject_unanswered_dialog():
+                timer.stop()
+                dialog = QtWidgets.QApplication.activeModalWidget()
+                if isinstance(dialog, QtWidgets.QDialog):
+                    dialog.reject()
+                watchdog.start(50)
+
             timer.timeout.connect(answer_dialogs)
+            watchdog.timeout.connect(reject_unanswered_dialog)
             timer.start(50)
+            watchdog.start(15000)
             try:
                 before = {obj.Name for obj in self.doc.Objects}
                 Gui.runCommand("Points_Import")
             finally:
                 timer.stop()
+                watchdog.stop()
             self.assertEqual(dialog_errors, [])
             self.assertEqual(responded, {"file": True, "center": True})
             added = [obj for obj in self.doc.Objects if obj.Name not in before]

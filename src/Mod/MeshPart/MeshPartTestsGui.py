@@ -31,7 +31,7 @@ class TrimByPlaneTest(unittest.TestCase):
 
     def trim(self, button_index):
         clicked = []
-        action_counts = []
+        dialog_errors = []
 
         def choose_side():
             dialog = QtWidgets.QApplication.activeModalWidget()
@@ -40,12 +40,14 @@ class TrimByPlaneTest(unittest.TestCase):
             buttons = [button for button in dialog.buttons()
                        if dialog.buttonRole(button) == QtWidgets.QMessageBox.ActionRole]
             poll.stop()
-            action_counts.append(len(buttons))
-            if len(buttons) == 3:
-                clicked.append(button_index)
-                buttons[button_index].click()
-            else:
+            try:
+                self.assertEqual(len(buttons), 3, "unexpected action button count")
+            except AssertionError as error:
+                dialog_errors.append(str(error))
                 dialog.reject()
+                return
+            clicked.append(button_index)
+            buttons[button_index].click()
 
         poll = QtCore.QTimer()
         watchdog = QtCore.QTimer()
@@ -65,7 +67,7 @@ class TrimByPlaneTest(unittest.TestCase):
         finally:
             poll.stop()
             watchdog.stop()
-        self.assertEqual(action_counts, [3])
+        self.assertEqual(dialog_errors, [])
         self.assertEqual(clicked, [button_index])
 
     def test_trim_below(self):
