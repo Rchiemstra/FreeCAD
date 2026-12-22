@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 
 import FreeCAD as App
 import FreeCADGui as Gui
+import Part
 
 
 MODULE = "test_view_proxy_persistence_fixture_997"
@@ -45,8 +46,12 @@ class ViewProxyPersistenceGuiTests(unittest.TestCase):
                 original = os.path.join(directory, "original.FCStd")
                 copied = os.path.join(directory, "copied.FCStd")
                 doc = App.newDocument("ViewProxyPersistence997")
-                obj = doc.addObject("App::FeaturePython", "WithProxy")
+                obj = doc.addObject("Part::FeaturePython", "WithProxy")
+                obj.Shape = Part.makeBox(1, 1, 1)
                 obj.ViewObject.Proxy = module.ViewProxy(obj.ViewObject)
+                obj.ViewObject.Proxy = module.ViewProxy(obj.ViewObject)
+                self.assertIn("Flat Lines", obj.ViewObject.getEnumerationsOfProperty("DisplayMode"))
+                self.assertTrue(obj.ViewObject.Visibility)
                 doc.addObject("App::FeaturePython", "EmptyProxy")
                 doc.recompute()
                 doc.saveAs(original)
@@ -65,6 +70,9 @@ class ViewProxyPersistenceGuiTests(unittest.TestCase):
                 del sys.modules[MODULE]
                 doc = App.openDocument(original)
                 self.assertIsNone(doc.getObject("WithProxy").ViewObject.Proxy)
+                view = doc.getObject("WithProxy").ViewObject
+                self.assertIn("Flat Lines", view.getEnumerationsOfProperty("DisplayMode"))
+                self.assertTrue(view.Visibility)
                 self.assertEqual(doc.getObject("EmptyProxy").ViewObject.Proxy, 1)
                 doc.saveAs(copied)
                 App.closeDocument(doc.Name)
