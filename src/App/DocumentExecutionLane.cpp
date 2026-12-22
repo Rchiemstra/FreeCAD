@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "DocumentExecutionLane.h"
+#include "private/DocumentCommandReceipt.h"
 
 #include "Application.h"
 #include "Document.h"
@@ -22,6 +23,7 @@
 #include <deque>
 #include <mutex>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
 
 using namespace std::chrono_literals;
@@ -55,6 +57,8 @@ DocumentExecutionLaneGuiDispatchPumpScope::~DocumentExecutionLaneGuiDispatchPump
 namespace
 {
 
+static_assert(std::is_nothrow_move_constructible_v<DocumentCommandSnapshot>);
+
 struct TerminalArchive
 {
     static constexpr std::size_t kLruCap = 64;
@@ -70,19 +74,86 @@ struct TerminalArchive
     mutable std::mutex mutex;
     std::unordered_map<DocumentInstanceId, std::deque<Entry>> perInstance;
     std::deque<DocumentInstanceId> closedOrder;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    std::atomic<bool> failNextBind {false};
+#endif
+    std::unordered_map<DocumentInstanceId,
+        std::unordered_map<DocumentCommandId, std::weak_ptr<Internal::DocumentCommandReceipt>>> receipts;
 
-    void add(DocumentInstanceId instanceId,
-             DocumentCommandId commandId,
-             const DocumentCommandSnapshot& snapshot,
-             std::shared_ptr<const DocumentSaveOutcome> save = {})
+    std::shared_ptr<Internal::DocumentCommandReceipt> bind(
+        DocumentInstanceId instance, DocumentCommandId command,
+        const std::shared_ptr<Internal::DocumentCommandReceipt>& receipt)
     {
         std::lock_guard lock(mutex);
-        auto& bucket = perInstance[instanceId];
-        // Evict oldest entries when over the cap.
-        while (bucket.size() >= kLruCap) {
-            bucket.pop_front();
+        try {
+            auto& bucket = receipts[instance];
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+            if (failNextBind.exchange(false)) {
+                throw std::bad_alloc();
+            }
+#endif
+            auto& entry = bucket[command];
+            if (auto existing = entry.lock()) {
+                return existing;
+            }
+            entry = receipt;
+            return receipt;
         }
-        bucket.push_back({commandId, snapshot, std::move(save)});
+        catch (...) {
+            auto found = receipts.find(instance);
+            if (found != receipts.end() && found->second.empty()) {
+                receipts.erase(found);
+            }
+            throw;
+        }
+    }
+
+    std::shared_ptr<Internal::DocumentCommandReceipt> add(
+        DocumentInstanceId instanceId, DocumentCommandId commandId,
+        DocumentCommandSnapshot& snapshot,
+        std::shared_ptr<const DocumentSaveOutcome> save = {})
+    {
+        std::lock_guard lock(mutex);
+        std::shared_ptr<Internal::DocumentCommandReceipt> receipt;
+        auto instance = receipts.find(instanceId);
+        if (instance != receipts.end()) {
+            auto command = instance->second.find(commandId);
+            if (command != instance->second.end()) {
+                receipt = command->second.lock();
+                instance->second.erase(command);
+            }
+            if (instance->second.empty()) {
+                receipts.erase(instance);
+            }
+        }
+        const DocumentCommandSnapshot* terminal = &snapshot;
+        if (receipt) {
+            std::lock_guard receiptLock(receipt->mutex);
+            // Transfer the already-built observation: publication must not need
+            // to allocate in order to preserve an accepted receipt.
+            receipt->terminal.emplace(std::move(snapshot));
+            receipt->save = save;
+            terminal = &*receipt->terminal;
+        }
+        auto archive = [&] {
+            auto& bucket = perInstance[instanceId];
+            while (bucket.size() >= kLruCap) {
+                bucket.pop_front();
+            }
+            bucket.push_back({commandId, *terminal, std::move(save)});
+        };
+        if (receipt) {
+            try {
+                archive();
+            }
+            catch (...) {
+                // The owned receipt is authoritative; transient history is best effort.
+            }
+        }
+        else {
+            archive();
+        }
+        return receipt;
     }
 
     /** Remember a closed document and drop the oldest closed buckets past the cap. */
@@ -139,6 +210,21 @@ TerminalArchive& getTerminalArchive()
 }
 
 }  // namespace
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+void Internal::failNextReceiptBindingForTesting() noexcept
+{
+    getTerminalArchive().failNextBind = true;
+}
+
+std::size_t Internal::pendingReceiptsForTesting(DocumentInstanceId instance)
+{
+    auto& archive = getTerminalArchive();
+    std::lock_guard lock(archive.mutex);
+    const auto found = archive.receipts.find(instance);
+    return found == archive.receipts.end() ? 0 : found->second.size();
+}
+#endif
 
 std::optional<DocumentCommandSnapshot>
 findTerminalCommandSnapshot(DocumentInstanceId instanceId,
@@ -217,7 +303,6 @@ bool recomputeCommandsCoalesce(const DocumentCommand& left, const DocumentComman
     const auto& first = *left.recompute;
     const auto& second = *right.recompute;
     // A key opts in to joining, but all execution inputs must still agree.
-    // Comparing expected revisions here does not validate the revision fence.
     return !first.coalescingKey.empty()
         && first.coalescingKey == second.coalescingKey
         && left.expectedRevisions == right.expectedRevisions
@@ -226,6 +311,54 @@ bool recomputeCommandsCoalesce(const DocumentCommand& left, const DocumentComman
         && first.force == second.force
         && first.refreshRevisionFenceAfterEachCommit == second.refreshRevisionFenceAfterEachCommit
         && first.declaresCrossDocumentSnapshots == second.declaresCrossDocumentSnapshots;
+}
+
+enum class ExpectedRevisionFenceStatus
+{
+    Matched,
+    Stale,
+    Invalid
+};
+
+struct ExpectedRevisionFenceCheck
+{
+    ExpectedRevisionFenceStatus status;
+    std::string diagnostic;
+    std::vector<DocumentRevisionConflict> conflicts;
+};
+
+ExpectedRevisionFenceCheck checkExpectedRevisionFence(
+    const Document& document,
+    const std::vector<DocumentRevisionObservation>& expectedRevisions)
+{
+    if (expectedRevisions.empty()) {
+        return {ExpectedRevisionFenceStatus::Matched, {}, {}};
+    }
+    std::unordered_set<DocumentRevisionKey, DocumentRevisionKeyHash> seen;
+    seen.reserve(expectedRevisions.size());
+    for (const auto& observation : expectedRevisions) {
+        if (!observation.key.valid()) {
+            return {ExpectedRevisionFenceStatus::Invalid,
+                    "expected revision fence contains an invalid key",
+                    {}};
+        }
+        if (!seen.insert(observation.key).second) {
+            return {ExpectedRevisionFenceStatus::Invalid,
+                    "expected revision fence contains duplicate keys",
+                    {}};
+        }
+    }
+    auto conflicts = document.collaborationRevisions().validate(expectedRevisions);
+    if (conflicts.empty()) {
+        return {ExpectedRevisionFenceStatus::Matched, {}, {}};
+    }
+    std::ostringstream diagnostic;
+    diagnostic << "expected revision fence is stale";
+    for (const auto& conflict : conflicts) {
+        diagnostic << "; expected " << conflict.expected << " but current is "
+                   << conflict.current;
+    }
+    return {ExpectedRevisionFenceStatus::Stale, diagnostic.str(), std::move(conflicts)};
 }
 
 bool commandRequiresBusyWhileActive(DocumentCommandKind kind) noexcept
@@ -247,7 +380,8 @@ std::string commandExceptionDiagnostic(const std::exception& exception)
 }
 
 DocumentRecomputeId submitLaneTestBlockingRecompute(Document& document,
-                                                      std::string_view token)
+                                                      std::string_view token,
+                                                      DocumentRecomputeId admissionId)
 {
     DocumentRecomputeFeatureRequest feature;
     feature.featureId = "lane-stall-probe";
@@ -259,7 +393,7 @@ DocumentRecomputeId submitLaneTestBlockingRecompute(Document& document,
     DocumentRecomputeRequest request;
     request.coalescingKey = std::string(laneTestBlockingCoalescingPrefix) + std::string(token);
     request.features.push_back(std::move(feature));
-    return document.recomputeCoordinator().submit(std::move(request));
+    return document.recomputeCoordinator().submit(std::move(request), admissionId);
 }
 
 DocumentCommandState mapRecomputeState(DocumentRecomputeState state)
@@ -554,6 +688,12 @@ bool DocumentExecutionLane::isWatchdogStalled() const noexcept
 
 DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand command)
 {
+    return trySubmitRetained(std::move(command), nullptr);
+}
+
+DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmitRetained(
+    DocumentCommand command, std::shared_ptr<Internal::DocumentCommandReceipt>* receipt)
+{
     DocumentCommandSubmitOutcome outcome;
     outcome.result = DocumentCommandSubmitResult::Closed;
     outcome.diagnostic = "document execution lane is closed";
@@ -596,10 +736,50 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         }
     }
 
+    // Bind named targets before coalescing so a new request cannot join a
+    // command whose target was removed or replaced after its admission.
+    if (command.kind == DocumentCommandKind::Recompute && command.recompute) {
+        std::vector<DocumentRevisionKey> targetKeys;
+        targetKeys.reserve(command.recompute->featureIds.size());
+        for (const auto& featureId : command.recompute->featureIds) {
+            targetKeys.push_back(DocumentRevisionKey::objectExistence(featureId));
+        }
+        try {
+            auto observations = _document.collaborationRevisions().capture(targetKeys);
+            for (auto& observation : observations) {
+                const auto alreadySupplied = std::ranges::any_of(
+                    command.expectedRevisions, [&](const auto& expected) {
+                        return expected.key == observation.key;
+                    });
+                if (!alreadySupplied) {
+                    command.expectedRevisions.push_back(std::move(observation));
+                }
+            }
+        }
+        catch (const std::invalid_argument& exception) {
+            outcome.result = DocumentCommandSubmitResult::Unsupported;
+            outcome.diagnostic = exception.what();
+            return outcome;
+        }
+    }
+
     if (_active) {
         if (command.kind == DocumentCommandKind::Recompute
             && _active->command.kind == DocumentCommandKind::Recompute
             && recomputeCommandsCoalesce(command, _active->command)) {
+            const auto fence = checkExpectedRevisionFence(_document, command.expectedRevisions);
+            if (fence.status != ExpectedRevisionFenceStatus::Matched) {
+                outcome.result = fence.status == ExpectedRevisionFenceStatus::Invalid
+                    ? DocumentCommandSubmitResult::Unsupported
+                    : DocumentCommandSubmitResult::Conflict;
+                outcome.diagnostic = fence.diagnostic;
+                outcome.conflicts = fence.conflicts;
+                return outcome;
+            }
+            if (receipt) {
+                *receipt = getTerminalArchive().bind(
+                    _identity.documentInstanceId, _active->id, *receipt);
+            }
             outcome.result = DocumentCommandSubmitResult::Accepted;
             outcome.commandId = _active->id;
             outcome.diagnostic = "joined active identical recompute";
@@ -609,6 +789,19 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
         if (rejectBusyCommandKinds(command.kind)) {
             return outcome;
         }
+    }
+
+    const auto fence = checkExpectedRevisionFence(_document, command.expectedRevisions);
+    if (fence.status == ExpectedRevisionFenceStatus::Invalid) {
+        outcome.result = DocumentCommandSubmitResult::Unsupported;
+        outcome.diagnostic = fence.diagnostic;
+        return outcome;
+    }
+    if (fence.status == ExpectedRevisionFenceStatus::Stale) {
+        outcome.result = DocumentCommandSubmitResult::Conflict;
+        outcome.diagnostic = fence.diagnostic;
+        outcome.conflicts = fence.conflicts;
+        return outcome;
     }
 
     switch (command.kind) {
@@ -675,6 +868,20 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmit(DocumentCommand co
     publishActiveSnapshotLocked(_active->snapshot);
     if (_telemetry) {
         _telemetry->beginWatchdog(documentCommandKindName(_active->command.kind));
+    }
+    try {
+        if (receipt) {
+            *receipt = getTerminalArchive().bind(
+                _identity.documentInstanceId, _active->id, *receipt);
+        }
+    }
+    catch (...) {
+        if (_telemetry) {
+            _telemetry->endWatchdog();
+            _telemetry->clearProgress();
+        }
+        _active.reset();
+        throw;
     }
 
     outcome.result = DocumentCommandSubmitResult::Accepted;
@@ -1075,6 +1282,9 @@ void DocumentExecutionLane::executeActiveCommand()
             // Run anything already queued while the document is still alive.
             // postToOwner rejects new work for the rest of this Close.
             drainDispatchQueue();
+            if (!enforceActiveCommandExpectedRevisions(*_active)) {
+                return;
+            }
             DocumentCommandState finalState = DocumentCommandState::Failed;
             std::string finalDiagnostic = "close failed";
             // H2: Marshal Application::closeDocument to the GUI thread via
@@ -1083,8 +1293,10 @@ void DocumentExecutionLane::executeActiveCommand()
             bool closedResult = false;
             bool closeCallDone = false;
             std::string closeException;
+            const bool notifyBeforeClose = _active->command.notifyBeforeClose;
             MainThreadSignalConfig::invoke(
-                [this, &documentName, &closedResult, &closeCallDone, &closeException]() {
+                [this, &documentName, &closedResult, &closeCallDone, &closeException,
+                 notifyBeforeClose]() {
                     struct Admission
                     {
                         DocumentExecutionLane& lane;
@@ -1099,7 +1311,15 @@ void DocumentExecutionLane::executeActiveCommand()
                         }
                     } admission {*this};
                     try {
-                        closedResult = GetApplication().closeDocument(documentName.c_str());
+                        if (!_document.isClosable()) {
+                            closeException = "document is not closable for the moment";
+                        }
+                        else {
+                            if (notifyBeforeClose) {
+                                GetApplication().signalBeforeCloseDocumentAdmission(_document);
+                            }
+                            closedResult = GetApplication().closeDocument(documentName.c_str());
+                        }
                     }
                     catch (const Base::Exception& ex) {
                         closeException = ex.what();
@@ -1135,6 +1355,9 @@ void DocumentExecutionLane::executeActiveCommand()
             return;
         }
 
+        if (!enforceActiveCommandExpectedRevisions(*_active)) {
+            return;
+        }
         try {
             const bool succeeded = executeInstantCommand(*_active);
             completeActiveCommand(succeeded ? DocumentCommandState::Completed
@@ -1189,6 +1412,9 @@ void DocumentExecutionLane::executeActiveRecompute()
         }
 
         if (submitNeeded) {
+            if (!enforceActiveCommandExpectedRevisions(*_active)) {
+                return;
+            }
             const auto& coalescingKey = _active->command.recompute
                 ? _active->command.recompute->coalescingKey
                 : std::string {};
@@ -1196,7 +1422,8 @@ void DocumentExecutionLane::executeActiveRecompute()
                 if (coalescingKey.starts_with(laneTestBlockingCoalescingPrefix)) {
                     const auto submittedId = submitLaneTestBlockingRecompute(
                         _document,
-                        coalescingKey.substr(laneTestBlockingCoalescingPrefix.size()));
+                        coalescingKey.substr(laneTestBlockingCoalescingPrefix.size()),
+                        _active->recomputeId.value_or(0));
                     std::lock_guard lock(_mutex);
                     if (_active) {
                         _active->recomputeId = submittedId;
@@ -1208,9 +1435,13 @@ void DocumentExecutionLane::executeActiveRecompute()
                     if (_active->command.recompute) {
                         objects.reserve(_active->command.recompute->featureIds.size());
                         for (const auto& featureId : _active->command.recompute->featureIds) {
-                            if (auto* object = _document.getObject(featureId.c_str())) {
-                                objects.push_back(object);
+                            auto* object = _document.getObject(featureId.c_str());
+                            if (!object) {
+                                completeActiveCommand(DocumentCommandState::Failed,
+                                                      "recompute target not found: " + featureId);
+                                return;
                             }
+                            objects.push_back(object);
                         }
                     }
 
@@ -1294,7 +1525,12 @@ void DocumentExecutionLane::executeActiveRecompute()
                             _active->snapshot.recompute->id);
                     }
                     auto handle = _document.recomputeAsync(
-                        objects, force, options, RecomputeVenue::OwnerThread, admissionId);
+                        objects,
+                        force,
+                        options,
+                        RecomputeVenue::OwnerThread,
+                        admissionId,
+                        _active->command.expectedRevisions);
                     const auto submittedId = handle->id();
                     std::lock_guard lock(_mutex);
                     if (_active) {
@@ -1398,6 +1634,20 @@ void DocumentExecutionLane::executeActiveRecompute()
         drainDispatchQueue();
         std::this_thread::sleep_for(1ms);
     }
+}
+
+bool DocumentExecutionLane::enforceActiveCommandExpectedRevisions(ActiveCommand& command)
+{
+    auto fence = checkExpectedRevisionFence(_document, command.command.expectedRevisions);
+    if (fence.status == ExpectedRevisionFenceStatus::Matched) {
+        return true;
+    }
+    {
+        std::lock_guard lock(_mutex);
+        _active->snapshot.conflicts = std::move(fence.conflicts);
+    }
+    completeActiveCommand(DocumentCommandState::Failed, fence.diagnostic);
+    return false;
 }
 
 bool DocumentExecutionLane::executeInstantCommand(ActiveCommand& command)
@@ -1596,6 +1846,7 @@ void DocumentExecutionLane::pumpActiveRecompute(ActiveCommand& command)
 
     snapshot.progress = recomputeSnapshot->progress;
     snapshot.diagnostic = recomputeSnapshot->diagnostic;
+    snapshot.conflicts = recomputeSnapshot->conflicts;
     snapshot.recompute = makeRecomputeObservation(*recomputeSnapshot);
     const bool cancelRequested = command.cancelRequested.load(std::memory_order_acquire);
     if (!recomputeSnapshot->terminal()) {
@@ -1670,11 +1921,21 @@ void DocumentExecutionLane::completeActiveCommand(DocumentCommandState state,
         // Make the archived save outcome available before observers can see a
         // terminal lane snapshot. The archive also retains the terminal snapshot
         // for command handles that outlive the lane.
-        getTerminalArchive().add(_identity.documentInstanceId,
-                                 _active->id,
-                                 _active->snapshot,
-                                 std::move(_active->saveOutcome));
-        rememberTerminalSnapshotLocked(_active->id, _active->snapshot);
+        const auto receipt = getTerminalArchive().add(_identity.documentInstanceId,
+                                                     _active->id,
+                                                     _active->snapshot,
+                                                     std::move(_active->saveOutcome));
+        if (receipt) {
+            try {
+                rememberTerminalSnapshotLocked(_active->id, *receipt->terminal);
+            }
+            catch (...) {
+                // Receipt publication already succeeded; lane history is best effort.
+            }
+        }
+        else {
+            rememberTerminalSnapshotLocked(_active->id, _active->snapshot);
+        }
         _active.reset();
         _recomputeFinished.notify_all();
         _workAvailable.notify_all();
@@ -1781,6 +2042,7 @@ DocumentRecomputeSnapshot DocumentExecutionLane::recomputeSnapshotFromObservatio
     snapshot.ownerThreadFeatures = observation.ownerThreadFeatures;
     snapshot.progress = observation.progress;
     snapshot.diagnostic = observation.diagnostic;
+    snapshot.conflicts = observation.conflicts;
     snapshot.features.reserve(observation.features.size());
     for (const auto& feature : observation.features) {
         DocumentRecomputeFeatureSnapshot copied;
@@ -1790,6 +2052,7 @@ DocumentRecomputeSnapshot DocumentExecutionLane::recomputeSnapshotFromObservatio
         copied.diagnostic = feature.diagnostic;
         copied.executed = feature.executed;
         copied.ownerThreadExecution = feature.ownerThreadExecution;
+        copied.conflicts = feature.conflicts;
         snapshot.features.push_back(std::move(copied));
     }
     return snapshot;
@@ -1808,6 +2071,7 @@ DocumentCommandRecomputeObservation DocumentExecutionLane::makeRecomputeObservat
     observation.ownerThreadFeatures = recompute.ownerThreadFeatures;
     observation.progress = recompute.progress;
     observation.diagnostic = recompute.diagnostic;
+    observation.conflicts = recompute.conflicts;
     observation.features.reserve(recompute.features.size());
     for (const auto& feature : recompute.features) {
         DocumentCommandRecomputeFeatureObservation copied;
@@ -1817,6 +2081,7 @@ DocumentCommandRecomputeObservation DocumentExecutionLane::makeRecomputeObservat
         copied.diagnostic = feature.diagnostic;
         copied.executed = feature.executed;
         copied.ownerThreadExecution = feature.ownerThreadExecution;
+        copied.conflicts = feature.conflicts;
         observation.features.push_back(std::move(copied));
     }
     return observation;

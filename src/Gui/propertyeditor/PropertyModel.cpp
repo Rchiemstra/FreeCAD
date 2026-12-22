@@ -126,6 +126,10 @@ QVariant PropertyModel::data(const QModelIndex& index, int role) const
         return safeValues.value(key).value(role);
     }
     const auto value = item->data(index.column(), role);
+    if (read.nestedReadRefused()) {
+        deferRead(index);
+        return safeValues.value(key).value(role);
+    }
     safeValues[key].insert(role, value);
     return value;
 }

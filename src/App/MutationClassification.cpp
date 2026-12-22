@@ -80,6 +80,7 @@ struct AtomicPresentationMutationAdmission
 
 thread_local const App::DocumentRevisionIndex* coordinatorRevisionGrantIndex {nullptr};
 thread_local unsigned int coordinatorRevisionGrantDepth {0};
+thread_local unsigned int callingThreadRefreshDepth {0};
 
 AtomicPresentationMutationAdmission& atomicPresentationMutationAdmission()
 {
@@ -555,6 +556,7 @@ bool App::RecoveryAdmission::tryAcquire()
     admission.recoveryQueue.pop_front();
     admission.refreshOwner = std::this_thread::get_id();
     admission.refreshDepth = 1;
+    callingThreadRefreshDepth = 1;
     acquired = true;
     return true;
 }
@@ -583,6 +585,7 @@ void App::RecoveryAdmission::acquire()
         admission.recoveryQueue.pop_front();
         admission.refreshOwner = std::this_thread::get_id();
         admission.refreshDepth = 1;
+        callingThreadRefreshDepth = 1;
         acquired = true;
         return true;
     });
@@ -600,6 +603,7 @@ App::RecoveryAdmission::~RecoveryAdmission() noexcept
                 || admission.refreshDepth != 1) {
                 std::terminate();
             }
+            callingThreadRefreshDepth = 0;
             admission.refreshDepth = 0;
             admission.refreshOwner = {};
         }
@@ -618,6 +622,13 @@ App::RecoveryAdmission::~RecoveryAdmission() noexcept
 
 App::LivePresentationRefreshScope::LivePresentationRefreshScope() noexcept
 {
+    if (callingThreadRefreshDepth != 0) {
+        // This thread already holds the process refresh reservation; nested
+        // guards must not fail try_to_lock under admission.mutex contention.
+        ++callingThreadRefreshDepth;
+        _acquired = true;
+        return;
+    }
     try {
         auto& admission = atomicPresentationMutationAdmission();
         std::unique_lock lock(admission.mutex, std::try_to_lock);
@@ -630,6 +641,7 @@ App::LivePresentationRefreshScope::LivePresentationRefreshScope() noexcept
         }
         admission.refreshOwner = caller;
         ++admission.refreshDepth;
+        callingThreadRefreshDepth = 1;
         _acquired = true;
     }
     catch (...) {
@@ -642,6 +654,10 @@ App::LivePresentationRefreshScope::~LivePresentationRefreshScope() noexcept
     if (!_acquired) {
         return;
     }
+    if (callingThreadRefreshDepth > 1) {
+        --callingThreadRefreshDepth;
+        return;
+    }
     try {
         std::vector<std::function<void()>> deferred;
         {
@@ -651,6 +667,7 @@ App::LivePresentationRefreshScope::~LivePresentationRefreshScope() noexcept
                 || admission.refreshDepth == 0) {
                 return;
             }
+            callingThreadRefreshDepth = 0;
             if (--admission.refreshDepth == 0) {
                 admission.refreshOwner = std::thread::id {};
                 admission.refreshChanged.notify_all();
@@ -857,6 +874,13 @@ void App::Internal::endPropertyValueMutationAdmission(const Property* property) 
             return;
         }
     }
+}
+
+bool App::Internal::callerHasAmbientPropertySetter()
+{
+    auto& admission = atomicPresentationMutationAdmission();
+    std::lock_guard lock(admission.mutex);
+    return hasCallerAmbientSetter(admission, std::this_thread::get_id());
 }
 
 App::Internal::SetterOwnerDispatchScope::SetterOwnerDispatchScope(

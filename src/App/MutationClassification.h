@@ -210,6 +210,9 @@ AppExport void beginPropertyValueMutationAdmission(const Document* document,
                                                    const Property* property);
 AppExport void endPropertyValueMutationAdmission(const Property* property) noexcept;
 
+/** Whether the calling thread currently holds an ambient property setter. */
+[[nodiscard]] AppExport bool callerHasAmbientPropertySetter();
+
 /**
  * Marks a thread holding an ambient property setter span as waiting for the
  * document owner to run synchronous work (for example a nested recompute).

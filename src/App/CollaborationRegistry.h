@@ -22,6 +22,10 @@ class Application;
 namespace Internal
 {
 class CollaborationRegistryTestAccess;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+AppExport void setDocumentRegistrationTestHook(void (*hook)(int)) noexcept;
+AppExport void invokeDocumentRegistrationTestHook(int stage);
+#endif
 }
 
 using DocumentInstanceId = std::uint64_t;
@@ -93,6 +97,7 @@ public:
 
 private:
     friend class Application;
+    void discardUnpublishedDocument(const Document& document) noexcept;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
     friend class Internal::CollaborationRegistryTestAccess;
 #endif
