@@ -437,6 +437,13 @@ TEST_F(AssemblyObjectTest, pythonBoundaryTranslatesExceptions)  // NOLINT
         throw Py::Exception();
     }, PyExc_ValueError, "preserved Python error", preserved);
     Py_DECREF(preserved);
+    PyObject* interrupt = PyObject_CallFunction(PyExc_KeyboardInterrupt, "s", "interrupted");
+    ASSERT_NE(interrupt, nullptr);
+    check([interrupt] {
+        PyErr_SetObject(PyExc_KeyboardInterrupt, interrupt);
+        throw Py::BaseException();
+    }, PyExc_KeyboardInterrupt, "interrupted", interrupt);
+    Py_DECREF(interrupt);
     check([] { throw std::runtime_error("standard error"); }, PyExc_RuntimeError, "standard error");
     check([] { throw 1; }, PyExc_RuntimeError, "Unknown C++ exception in Assembly binding");
 }

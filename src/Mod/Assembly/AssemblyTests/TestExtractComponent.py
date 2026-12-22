@@ -72,6 +72,9 @@ class TestExtractComponent(unittest.TestCase):
     def test_reference_binding_reports_invalid_owners(self):
         import AssemblyApp
 
+        report = AssemblyApp._extractionReferences([self.part], [])
+        self.assertEqual(report, {"redirected": [], "leftover": [], "referenced": [], "shapes": []})
+
         other = App.newDocument("OtherExtractionDocument")
         try:
             foreign = other.addObject("App::FeaturePython", "Foreign")

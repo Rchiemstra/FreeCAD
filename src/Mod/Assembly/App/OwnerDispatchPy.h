@@ -16,7 +16,7 @@ PyObject* pythonBoundary(Fn&& fn)
     catch (const Base::Exception& e) {
         e.setPyException();
     }
-    catch (const Py::Exception&) {
+    catch (const Py::BaseException&) {
         // Preserve the Python exception.
     }
     catch (const std::exception& e) {
