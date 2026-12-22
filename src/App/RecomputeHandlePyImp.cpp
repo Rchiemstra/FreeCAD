@@ -5,6 +5,7 @@
 #include "DocumentWouldBlock.h"
 #include "DocumentCommandHandle.h"
 #include "private/DocumentCommandReceipt.h"
+#include "private/DocumentRecomputeObservation.h"
 
 #include <cmath>
 #include <limits>
@@ -46,6 +47,28 @@ public:
         : RecomputeHandlePy(handle), receipt(std::move(token)) {}
     std::shared_ptr<Internal::DocumentCommandReceipt> receipt;
 };
+
+std::optional<DocumentRecomputeSnapshot> retainedSnapshot(RecomputeHandlePy* wrapper)
+{
+    auto* retained = dynamic_cast<RetainedRecomputeHandlePy*>(wrapper);
+    if (!retained || !retained->receipt) return std::nullopt;
+    std::lock_guard lock(retained->receipt->mutex);
+    if (!retained->receipt->terminal) return std::nullopt;
+    const auto& command = *retained->receipt->terminal;
+    DocumentRecomputeSnapshot result;
+    result.id = retained->receipt->recomputeId;
+    if (command.recompute) {
+        result = Internal::recomputeSnapshotFromObservation(*command.recompute);
+    }
+    if (!command.recompute || command.state == DocumentCommandState::Failed
+        || command.state == DocumentCommandState::Cancelled) {
+        result.state = command.state == DocumentCommandState::Cancelled
+            ? DocumentRecomputeState::Cancelled : DocumentRecomputeState::PartialFailure;
+        result.diagnostic = command.diagnostic;
+        if (!command.recompute) result.conflicts = command.conflicts;
+    }
+    return result;
+}
 
 PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
 {
@@ -127,6 +150,7 @@ PyObject* RecomputeHandlePy::status(PyObject* args)
     }
     PY_TRY
     {
+        if (auto snapshot = retainedSnapshot(this)) return snapshotToPython(*snapshot);
         return snapshotToPython(getRecomputeHandlePtr()->status());
     }
     PY_CATCH;
@@ -139,6 +163,7 @@ PyObject* RecomputeHandlePy::progress(PyObject* args)
     }
     PY_TRY
     {
+        if (auto snapshot = retainedSnapshot(this)) return PyFloat_FromDouble(snapshot->progress);
         return PyFloat_FromDouble(getRecomputeHandlePtr()->status().progress);
     }
     PY_CATCH;
@@ -151,6 +176,7 @@ PyObject* RecomputeHandlePy::done(PyObject* args)
     }
     PY_TRY
     {
+        if (auto snapshot = retainedSnapshot(this)) return PyBool_FromLong(snapshot->terminal());
         return PyBool_FromLong(getRecomputeHandlePtr()->status().terminal());
     }
     PY_CATCH;
@@ -163,6 +189,7 @@ PyObject* RecomputeHandlePy::poll(PyObject* args)
     }
     PY_TRY
     {
+        if (auto snapshot = retainedSnapshot(this)) return PyBool_FromLong(snapshot->terminal());
         if (DocumentWouldBlock::isGuiThread()) {
             return PyBool_FromLong(getRecomputeHandlePtr()->status().terminal());
         }
@@ -203,7 +230,13 @@ PyObject* RecomputeHandlePy::wait(PyObject* args)
         DocumentRecomputeSnapshot snapshot;
         {
             Base::PyGILStateRelease gilRelease;
-            snapshot = getRecomputeHandlePtr()->wait(std::chrono::milliseconds(milliseconds));
+            if (auto retained = retainedSnapshot(this)) {
+                snapshot = std::move(*retained);
+            }
+            else {
+                snapshot = getRecomputeHandlePtr()->wait(std::chrono::milliseconds(milliseconds));
+                if (auto retained = retainedSnapshot(this)) snapshot = std::move(*retained);
+            }
         }
         return snapshotToPython(snapshot);
     }
