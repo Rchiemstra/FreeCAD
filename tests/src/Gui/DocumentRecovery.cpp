@@ -1451,6 +1451,26 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerIngressCloseCancelsPendingWrite)
     EXPECT_FALSE(called);
 }
 
+TEST_F(RecoveryGuiTest, IngressClosesDocumentWithoutExecutionLane)
+{
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto name = App::GetApplication().getUniqueDocumentName("recoverySynchronousClose");
+    auto* doc = App::GetApplication().newDocument(name.c_str(), "synchronous close", flags);
+    ASSERT_NE(doc, nullptr);
+    const auto cleanup = qScopeGuard([&] {
+        if (auto* remaining = App::GetApplication().getDocument(name.c_str())) {
+            remaining->setClosable(true);
+            App::GetApplication().closeDocument(name.c_str());
+        }
+    });
+    doc->shutdownExecutionLane();
+    ASSERT_EQ(doc->executionLane(), nullptr);
+    doc->setClosable(false);
+    EXPECT_TRUE(Gui::submitDocumentClose(*doc, /*allowApplicationClose=*/false));
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+}
+
 TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
 {
     using namespace std::chrono_literals;

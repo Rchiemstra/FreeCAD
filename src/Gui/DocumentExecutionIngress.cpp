@@ -611,14 +611,13 @@ bool submitDocumentClose(App::Document& document, const bool allowApplicationClo
     if (document.isCloseExcluded() || document.propertyMutationFrameActive()) {
         return false;
     }
-    const bool onGuiThread = App::DocumentWouldBlock::isGuiThread();
-    if (onGuiThread && document.executionLane() && !document.isClosable()) {
-        return false;
-    }
-    if (onGuiThread) {
+    if (App::DocumentWouldBlock::isGuiThread()) {
+        if (document.executionLane() && !document.isClosable()) {
+            return false;
+        }
         AutoSaver::instance()->cancelRecoveryWrite(document);
     }
-    if (!onGuiThread || !document.executionLane()) {
+    if (!App::DocumentWouldBlock::isGuiThread() || !document.executionLane()) {
         return App::GetApplication().closeDocument(&document);
     }
     const auto outcome =
