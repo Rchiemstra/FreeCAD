@@ -23,7 +23,7 @@ class WslgMenuTest: public ::testing::Test
 protected:
     static void SetUpTestSuite()
     {
-        if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
+        if (!qEnvironmentVariableIsSet("FC_MENU_X11_CHILD")) {
             qputenv("QT_QPA_PLATFORM", "offscreen");
         }
         static int argc = 1;
@@ -66,6 +66,11 @@ protected:
     QMenu* file = bar.addMenu(QStringLiteral("File"));
     QMenu* edit = bar.addMenu(QStringLiteral("Edit"));
 };
+
+TEST_F(WslgMenuTest, usesOffscreenPlatform)
+{
+    EXPECT_EQ(QGuiApplication::platformName(), QLatin1String("offscreen"));
+}
 
 TEST_F(WslgMenuTest, rapidSweepReleasesEachDropdownBeforeMappingTheNext)
 {
@@ -186,11 +191,10 @@ TEST_F(WslgMenuTest, ignoresHideWithoutAMatchingShow)
 #if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
 TEST_F(WslgMenuTest, doesNotInstallNativeFilterOnOffscreenPlatform)
 {
-    if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
-        const auto count = qApp->children().size();
-        EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true));
-        EXPECT_EQ(qApp->children().size(), count);
-    }
+    ASSERT_EQ(QGuiApplication::platformName(), QLatin1String("offscreen"));
+    const auto count = qApp->children().size();
+    EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true));
+    EXPECT_EQ(qApp->children().size(), count);
 }
 
 TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
@@ -224,6 +228,7 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
         return;
     }
 
+    ASSERT_EQ(QGuiApplication::platformName(), QLatin1String("xcb"));
     qApp->removeEventFilter(&filter);
     auto* native = qApp->nativeInterface<QNativeInterface::QX11Application>();
     ASSERT_NE(native, nullptr);
