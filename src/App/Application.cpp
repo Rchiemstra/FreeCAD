@@ -47,6 +47,7 @@
 # include <utility>
 # include <set>
 # include <string>
+# include <string_view>
 # include <list>
 # include <algorithm>
 # include <iostream>
@@ -137,6 +138,7 @@
 #include "DocumentPy.h"
 #include "DocumentSettingsPy.h"
 #include "DocumentCollaborationService.h"
+#include "DocumentLifetimeSnapshot.h"
 #include "MutationClassification.h"
 #include "ExpressionParser.h"
 #include "FeatureTest.h"
@@ -558,7 +560,7 @@ Document* Application::newDocument(const char * proposedName, const char * propo
         }
     }
 
-    if (_isClosingAll) {
+    if (isClosingAll()) {
         throw Base::RuntimeError("Cannot create a document while closing all documents");
     }
 
@@ -848,7 +850,7 @@ private:
 
 bool Application::closeDocument(const char* name)
 {
-    if (_isClosingAll) {
+    if (isClosingAll()) {
         return false;
     }
     // Resolve through registered lifetime gates before dereferencing a document.
@@ -1068,30 +1070,141 @@ DocumentIdentity Application::advanceDocumentCollaborationEpoch(
     return advancedIdentity;
 }
 
+struct Internal::DocumentLifetimeHandle::Impl
+{
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+    std::string name;
+};
+
+struct Internal::DocumentLifetimeAdmission::Impl
+{
+    explicit Impl(std::shared_ptr<Internal::CollaborationServiceLifetimeGate> lifetimeGate)
+        : gate(std::move(lifetimeGate)), pin(gate)
+    {}
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+    DocumentCollaborationService::LifecyclePin pin;
+    DocumentIdentity identity;
+};
+
+Internal::DocumentLifetimeHandle::DocumentLifetimeHandle(std::shared_ptr<Impl> value)
+    : impl(std::move(value))
+{}
+
+const std::string& Internal::DocumentLifetimeHandle::name() const noexcept
+{
+    return impl->name;
+}
+
+std::unique_ptr<Internal::DocumentLifetimeAdmission> Internal::DocumentLifetimeHandle::admit(
+    std::optional<DocumentIdentity> expected) const
+{
+    auto access = std::make_unique<DocumentLifetimeAdmission::Impl>(impl->gate);
+    auto* document = access->pin.document();
+    if (!document) {
+        return {};
+    }
+    const auto identity = GetApplication().collaborationRegistry().identity(*document);
+    if (!identity || identity->state != DocumentLifecycleState::Live
+        || (expected && *identity != *expected)) {
+        return {};
+    }
+    access->identity = *identity;
+    return std::unique_ptr<DocumentLifetimeAdmission>(
+        new DocumentLifetimeAdmission(std::move(access)));
+}
+
+Internal::DocumentLifetimeAdmission::DocumentLifetimeAdmission(std::unique_ptr<Impl> value)
+    : impl(std::move(value))
+{}
+
+Internal::DocumentLifetimeAdmission::~DocumentLifetimeAdmission() = default;
+
+Document* Internal::DocumentLifetimeAdmission::document() const noexcept
+{
+    return impl->pin.document();
+}
+
+const DocumentIdentity& Internal::DocumentLifetimeAdmission::identity() const noexcept
+{
+    return impl->identity;
+}
+
+bool Internal::DocumentLifetimeAdmission::sealed() const
+{
+    std::lock_guard lock(impl->gate->mutex);
+    return impl->gate->sealed;
+}
+
+std::vector<Internal::DocumentLifetimeHandle>
+Internal::DocumentLifetimeHandle::snapshot(Application& application)
+{
+    auto gates = application.activeCollaborationServiceLifetimeGates();
+    std::vector<DocumentLifetimeHandle> handles;
+    handles.reserve(gates.size());
+    for (auto& gate : gates) {
+        auto value = std::make_shared<DocumentLifetimeHandle::Impl>();
+        value->gate = std::move(gate);
+        if (value->gate->fileNameState) {
+            value->name = value->gate->fileNameState->documentName;
+        }
+        handles.push_back(DocumentLifetimeHandle(std::move(value)));
+    }
+    std::ranges::sort(handles, {}, &DocumentLifetimeHandle::name);
+    return handles;
+}
+
 bool Application::closeAllDocuments()
 {
-    if (_isClosingAll) {
-        return false;
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        if (_isClosingAll) {
+            return false;
+        }
+        _isClosingAll = true;
     }
-    if (DocMap.empty()) {
-        return true;
-    }
-    Base::FlagToggler<bool> flag(_isClosingAll);
+    BOOST_SCOPE_EXIT_ALL(this) {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        _isClosingAll = false;
+    };
     const bool onGuiThread =
         MainThreadSignalConfig::hasHooks() && MainThreadSignalConfig::isMainThread();
     struct CloseEntry
     {
-        decltype(DocMap)::iterator position;
+        std::string name;
         std::array<std::uint64_t, 6> fileChangeTokens;
         std::unique_ptr<DocumentCloseAdmission> admission;
+        std::unique_ptr<Internal::DocumentLifetimeAdmission> pin;
     };
     std::vector<CloseEntry> entries;
     std::vector<CollaborationRegistry::DocumentCloseTarget> targets;
-    entries.reserve(DocMap.size());
-    targets.reserve(DocMap.size());
+    auto handles = Internal::DocumentLifetimeHandle::snapshot(*this);
+    entries.reserve(handles.size());
+    targets.reserve(handles.size());
 
-    for (auto pos = DocMap.begin(); pos != DocMap.end(); ++pos) {
-        auto& document = *pos->second;
+    // Admit the entire snapshot before inspecting the document map.
+    for (const auto& handle : handles) {
+        auto pin = handle.admit();
+        if (handle.name().empty() || !pin) {
+            return false;
+        }
+        entries.push_back({handle.name(), {}, {}, std::move(pin)});
+    }
+    {
+        // The same mutex protects publication of a new gate and its map entry.
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        // Both the snapshot and DocMap are ordered by document name.
+        const auto entryIdentity = [](const auto& entry) {
+            return std::pair<std::string_view, Document*>{entry.name, entry.pin->document()};
+        };
+        const auto documentIdentity = [](const auto& document) {
+            return std::pair<std::string_view, Document*>{document.first, document.second};
+        };
+        if (!std::ranges::equal(entries, DocMap, {}, entryIdentity, documentIdentity)) {
+            return false;
+        }
+    }
+    for (auto& entry : entries) {
+        auto& document = *entry.pin->document();
         if (DocumentCloseAdmission::isBlocked(document)) {
             return false;
         }
@@ -1099,20 +1212,33 @@ bool Application::closeAllDocuments()
         if (!identity || identity->state != DocumentLifecycleState::Live) {
             return false;
         }
-        entries.push_back({pos, document.getPersistentFileChangeTokens(), {}});
+        entry.fileChangeTokens = document.getPersistentFileChangeTokens();
         targets.push_back({&document, *identity});
+    }
+    if (entries.empty()) {
+        return true;
     }
 
     // Retire completed recovery work before taking any serialization locks.
     // The batch flag prevents callbacks from replacing documents in the set.
     if (onGuiThread) {
         for (const auto& entry : entries) {
-            signalBeforeCloseDocumentLifecycleAdmission(*entry.position->second);
+            signalBeforeCloseDocumentLifecycleAdmission(*entry.pin->document());
         }
     }
     for (auto& entry : entries) {
-        auto& document = *entry.position->second;
+        auto& document = *entry.pin->document();
         entry.admission = std::make_unique<DocumentCloseAdmission>(*this, document);
+        // Transfer the provisional lookup pin under the same serialization
+        // boundary used by a single-document close.
+        std::unique_lock serialized(document.collaborationCommitMutex(), std::try_to_lock);
+        if (!serialized) {
+            return false;
+        }
+        if (entry.pin->sealed()) {
+            return false;
+        }
+        entry.pin.reset();
         if (!entry.admission->tryClaim(onGuiThread)
             || entry.fileChangeTokens != document.getPersistentFileChangeTokens()) {
             return false;
@@ -1148,8 +1274,9 @@ bool Application::closeAllDocuments()
     Base::ConsoleRefreshDisabler disabler;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const auto& entry = entries[i];
+        const auto position = DocMap.find(entry.name);
         finalizePreparedDocumentClose(
-            entry.position, entry.admission->filePath, (*prepared)[i], entry.admission->service);
+            position, entry.admission->filePath, (*prepared)[i], entry.admission->service);
     }
     return true;
 }
@@ -1240,6 +1367,7 @@ bool Application::isRestoring() const {
 }
 
 bool Application::isClosingAll() const {
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
     return _isClosingAll;
 }
 
@@ -1286,6 +1414,10 @@ void Application::activateCollaborationServiceLifetime(
     // Active gate snapshots share this mutex. Until the document map insertion
     // succeeds, no other lane can acquire the newly inserted active gate.
     std::lock_guard lock(_collaborationServiceLifetimeMutex);
+    // A creation that passed its initial check must not join an active batch.
+    if (_isClosingAll) {
+        throw Base::RuntimeError("Cannot create a document while closing all documents");
+    }
     // The newly constructed service has never been activated.
     const auto active = _activeCollaborationServiceLifetimeGates.emplace(
         &service, _collaborationServiceLifetimeGates.at(&service)).first;
