@@ -3242,13 +3242,14 @@ void Document::emitCollaborationChangePropertyEditor(const Property& property)
     signalChangePropertyEditor(*this, property);
 }
 
-bool Document::discardCollaborationTransientObjectNotifications(DocumentObject& object)
+bool Document::discardCollaborationTransientObjectNotifications(
+    const DocumentObject* object, const PropertyContainer* container)
 {
     const bool wasAdded = std::ranges::any_of(
         d->collaborationDeferredNotifications,
-        [&object](const CollaborationDeferredNotification& notification) {
+        [object](const CollaborationDeferredNotification& notification) {
             return notification.kind == CollaborationDeferredNotificationKind::NewObject
-                && notification.object == &object;
+                && notification.object == object;
         });
     if (!wasAdded) {
         return false;
@@ -3257,17 +3258,17 @@ bool Document::discardCollaborationTransientObjectNotifications(DocumentObject& 
     auto& notifications = d->collaborationDeferredNotifications;
     for (auto& notification : notifications) {
         auto& objects = notification.objects;
-        objects.erase(std::remove(objects.begin(), objects.end(), &object), objects.end());
+        objects.erase(std::remove(objects.begin(), objects.end(), object), objects.end());
     }
     notifications.erase(
         std::remove_if(
             notifications.begin(),
             notifications.end(),
-            [&object](const CollaborationDeferredNotification& notification) {
-                if (notification.object == &object) {
+            [object, container](const CollaborationDeferredNotification& notification) {
+                if (notification.object == object) {
                     return true;
                 }
-                return notification.propertyContainer == &object;
+                return notification.propertyContainer == container;
             }),
         notifications.end());
     return true;
@@ -10341,6 +10342,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         const bool replayRetainsCreation =
             creationRecordedByTransaction && d->undoing;
 
+        // Capture the container address while the object is still alive.
+        const PropertyContainer* const objectContainer = pcObject;
+
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {
             if (creationRecordedByTransaction) {
@@ -10399,12 +10403,12 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         // when it is still needed in Transaction::addObjectNew
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            pcObject->_recomputeBacklinkTarget->nameInDocument = nullptr;
+            retiring->nameInDocument = nullptr;
             d->objectMap.erase(pos);
         }
         d->collaborationImportNewObjects.erase(pcObject);
         if (transientObject) {
-            static_cast<void>(discardCollaborationTransientObjectNotifications(*pcObject));
+            static_cast<void>(discardCollaborationTransientObjectNotifications(pcObject, objectContainer));
         }
     }
     catch (...) {
