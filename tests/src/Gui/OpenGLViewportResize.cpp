@@ -56,9 +56,7 @@ class OpenGLViewportResizeTest: public ::testing::Test
 protected:
     static void SetUpTestSuite()
     {
-        if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
-        }
+        qputenv("QT_QPA_PLATFORM", "offscreen");
         static int argc = 1;
         static char executable[] = "ViewDropDocking_tests_run";
         static char* argv[] = {executable, nullptr};
@@ -73,6 +71,11 @@ protected:
     }
 };
 }  // namespace
+
+TEST_F(OpenGLViewportResizeTest, usesOffscreenPlatform)
+{
+    EXPECT_EQ(QGuiApplication::platformName(), QLatin1String("offscreen"));
+}
 
 TEST_F(OpenGLViewportResizeTest, heldPaintDoesNotRepostQueuedWake)
 {
