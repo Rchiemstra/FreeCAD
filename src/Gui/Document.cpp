@@ -45,6 +45,7 @@
 #include <QCoreApplication>
 #include <QBuffer>
 #include <QCheckBox>
+#include <QDir>
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QOpenGLWidget>
@@ -3119,8 +3120,16 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
     }
     for (const auto& access : admissions) {
         auto* doc = access->document();
-        QFileInfo info(QString::fromUtf8(doc->FileName.getValue()));
-        auto& d = paths[info.canonicalFilePath()];
+        const QString fileName = QString::fromUtf8(doc->FileName.getValue());
+        if (fileName.isEmpty()) {
+            continue;
+        }
+        const QFileInfo info(fileName);
+        QString path = info.canonicalFilePath();
+        if (path.isEmpty()) {
+            path = QDir::cleanPath(info.absoluteFilePath());
+        }
+        auto& d = paths[path];
         d.push_back(doc);
         if (!warn && d.size() > 1) {
             if (docs.contains(d.front()) || docs.contains(d.back())) {
