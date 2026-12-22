@@ -52,6 +52,7 @@
 #include "DocumentSettingsPy.h"
 #include "DocumentWouldBlock.h"
 #include "MergeDocuments.h"
+#include "MutationClassification.h"
 #include "PreparedEdit.h"
 #include "RecomputeHandlePy.h"
 
@@ -2224,10 +2225,17 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                                         "wait() result already consumed");
                         return nullptr;
                     }
+                    // The owner may need this setter to finish before admitting
+                    // the async commit. Do not retain the setter while waiting.
+                    const bool callerHasSetter = Internal::callerHasAmbientPropertySetter();
                     // A GUI-thread wait cannot service marshalled owner tasks and
                     // would deadlock if the owner blocks on the GUI thread (N3).
-                    if (DocumentWouldBlock::isGuiThread()) {
+                    if (callerHasSetter || DocumentWouldBlock::isGuiThread()) {
                         PY_TRY {
+                            if (callerHasSetter) {
+                                throw DocumentWouldBlock(
+                                    "async mutation wait would block while a property setter is active");
+                            }
                             DocumentWouldBlock::throwIfGuiThread(
                                 "Document.commitCompatibilityMutationAsync().wait()",
                                 "await the returned wait() callable off the GUI thread");
