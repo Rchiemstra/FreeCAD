@@ -779,6 +779,8 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmitRetained(
             if (receipt) {
                 *receipt = getTerminalArchive().bind(
                     _identity.documentInstanceId, _active->id, *receipt);
+                std::lock_guard receiptLock((*receipt)->mutex);
+                (*receipt)->recomputeId = *_active->recomputeId;
             }
             outcome.result = DocumentCommandSubmitResult::Accepted;
             outcome.commandId = _active->id;
@@ -873,6 +875,10 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmitRetained(
         if (receipt) {
             *receipt = getTerminalArchive().bind(
                 _identity.documentInstanceId, _active->id, *receipt);
+            if (_active->recomputeId) {
+                std::lock_guard receiptLock((*receipt)->mutex);
+                (*receipt)->recomputeId = *_active->recomputeId;
+            }
         }
     }
     catch (...) {

@@ -3,6 +3,8 @@
 #include "RecomputeHandle.h"
 #include "DocumentPythonCommand.h"
 #include "DocumentWouldBlock.h"
+#include "DocumentCommandHandle.h"
+#include "private/DocumentCommandReceipt.h"
 
 #include <cmath>
 #include <limits>
@@ -15,8 +17,35 @@
 
 using namespace App;
 
+namespace App::Internal
+{
+struct RetainedRecomputeFacade
+{
+    static std::unique_ptr<RecomputeHandle> create(Document& document)
+    {
+        auto handle = std::make_unique<RecomputeHandle>(document, DocumentRecomputeId{0});
+        handle->_command = std::make_unique<RecomputeCommandHandle>();
+        return handle;
+    }
+    static void bind(RecomputeHandle& handle, const DocumentCommandHandle& command,
+                     DocumentCommandRecomputeId id)
+    {
+        *handle._command = RecomputeCommandHandle(command, id);
+        handle._id = id;
+    }
+};
+}
+
 namespace
 {
+class RetainedRecomputeHandlePy final : public RecomputeHandlePy
+{
+public:
+    RetainedRecomputeHandlePy(RecomputeHandle* handle,
+                              std::shared_ptr<Internal::DocumentCommandReceipt> token)
+        : RecomputeHandlePy(handle), receipt(std::move(token)) {}
+    std::shared_ptr<Internal::DocumentCommandReceipt> receipt;
+};
 
 PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
 {
@@ -52,6 +81,29 @@ PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
 }
 
 }  // namespace
+
+PyObject* App::Internal::makeRetainedRecomputeHandlePy(
+    Document& document, std::shared_ptr<DocumentCommandReceipt> receipt)
+{
+    auto twin = RetainedRecomputeFacade::create(document);
+    auto* wrapper = new RetainedRecomputeHandlePy(twin.get(), std::move(receipt));
+    twin.release();
+    return wrapper;
+}
+
+void App::Internal::bindRetainedRecomputeHandlePy(
+    PyObject* wrapper, const DocumentCommandHandle& command,
+    std::shared_ptr<DocumentCommandReceipt> receipt)
+{
+    auto* retained = static_cast<RetainedRecomputeHandlePy*>(wrapper);
+    DocumentCommandRecomputeId id;
+    {
+        std::lock_guard lock(receipt->mutex);
+        id = receipt->recomputeId;
+    }
+    RetainedRecomputeFacade::bind(*retained->getRecomputeHandlePtr(), command, id);
+    retained->receipt = std::move(receipt);
+}
 
 std::string RecomputeHandlePy::representation() const
 {
