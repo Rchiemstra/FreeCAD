@@ -65,6 +65,7 @@ class ConsoleObserverFile;
 namespace App
 {
 
+class Application;
 class Document;
 class DocumentObject;
 class DocumentCollaborationService;
@@ -84,6 +85,7 @@ struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
 class DocumentCollaborationServiceTestAccess;
+class DocumentLifetimeHandle;
 class PreparedLabelReferenceUpdates;
 struct CollaborationServiceLifetimeGate;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
@@ -1116,6 +1118,7 @@ private:
     collaborationServiceLifetimeGate(const DocumentCollaborationService& service);
     [[nodiscard]] std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
     activeCollaborationServiceLifetimeGates() const;
+    friend class Internal::DocumentLifetimeHandle;
     friend class ApplicationPy;
     friend class DocumentObject;
     friend class ObjectIdentifier;
