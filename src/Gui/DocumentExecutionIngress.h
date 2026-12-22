@@ -218,6 +218,13 @@ GuiExport App::DocumentCommandSubmitOutcome submitDocumentRecompute(
     App::Document& document,
     const DocumentRecomputeSubmitRequest& request = {});
 
+/** Admit selected objects; a nonempty selection with no local targets is rejected. */
+GuiExport App::DocumentCommandSubmitOutcome submitDocumentRecomputeObjects(
+    App::Document& document,
+    const std::vector<App::DocumentObject*>& objects,
+    bool force = false,
+    int options = 0);
+
 /** Convenience wrapper that reports Busy and other rejections immediately. */
 GuiExport bool requestDocumentRecompute(
     App::Document& document,

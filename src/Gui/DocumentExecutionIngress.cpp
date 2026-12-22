@@ -46,6 +46,7 @@ namespace
 {
 
 DocumentRecomputeSubmitRequest makeRecomputeRequestFromObjects(
+    const App::Document& document,
     const std::vector<App::DocumentObject*>& objects,
     const bool force,
     const int options)
@@ -55,7 +56,7 @@ DocumentRecomputeSubmitRequest makeRecomputeRequestFromObjects(
     request.options = options;
     request.featureIds.reserve(objects.size());
     for (auto* object : objects) {
-        if (object && object->isAttachedToDocument()) {
+        if (object && object->isAttachedToDocument() && object->getDocument() == &document) {
             request.featureIds.emplace_back(object->getNameInDocument());
         }
     }
@@ -754,6 +755,22 @@ App::DocumentCommandSubmitOutcome submitDocumentRecompute(
     return outcome;
 }
 
+App::DocumentCommandSubmitOutcome submitDocumentRecomputeObjects(
+    App::Document& document,
+    const std::vector<App::DocumentObject*>& objects,
+    const bool force,
+    const int options)
+{
+    const auto request = makeRecomputeRequestFromObjects(document, objects, force, options);
+    if (!objects.empty() && request.featureIds.empty()) {
+        App::DocumentCommandSubmitOutcome outcome;
+        outcome.result = App::DocumentCommandSubmitResult::Unsupported;
+        outcome.diagnostic = "Recompute selection contains no objects from this document";
+        return outcome;
+    }
+    return submitDocumentRecompute(document, request);
+}
+
 bool requestDocumentRecompute(
     App::Document& document,
     const std::vector<App::DocumentObject*>& objects,
@@ -762,7 +779,7 @@ bool requestDocumentRecompute(
     const bool quiet)
 {
     const auto outcome =
-        submitDocumentRecompute(document, makeRecomputeRequestFromObjects(objects, force, options));
+        submitDocumentRecomputeObjects(document, objects, force, options);
     if (outcome.accepted()) {
         return true;
     }

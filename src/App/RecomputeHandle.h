@@ -20,6 +20,7 @@ class RecomputeCommandHandle;
 namespace Internal
 {
 struct CollaborationServiceLifetimeGate;
+struct RetainedRecomputeFacade;
 }  // namespace Internal
 
 /**
@@ -69,6 +70,7 @@ public:
         std::chrono::milliseconds timeout = std::chrono::minutes(6));
 
 private:
+    friend struct Internal::RetainedRecomputeFacade;
     [[nodiscard]] Document* document() const noexcept;
     DocumentRecomputeSnapshot closedDocumentSnapshot() const;
     void finalizeIfTerminal(Document& document,
