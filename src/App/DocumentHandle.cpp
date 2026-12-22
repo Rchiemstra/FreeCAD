@@ -3,6 +3,7 @@
 #include "DocumentHandle.h"
 
 #include "DocumentExecutionLane.h"
+#include "private/DocumentCommandReceipt.h"
 
 #include <utility>
 
@@ -198,6 +199,32 @@ DocumentRevisionIdentityBinding DocumentHandle::identity() const noexcept
 
 DocumentCommandSubmitOutcome DocumentHandle::trySubmit(DocumentCommand command)
 {
+    return trySubmitRetained(std::move(command), nullptr);
+}
+
+DocumentCommandSubmitOutcome Internal::RetainedCommandSubmitter::submit(
+    DocumentHandle& handle, DocumentCommand command,
+    std::shared_ptr<DocumentCommandReceipt>& receipt)
+{
+    auto outcome = handle.trySubmitRetained(std::move(command), &receipt);
+    if (!outcome.accepted()) {
+        receipt.reset();
+    }
+    return outcome;
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+DocumentCommandSubmitOutcome Internal::submitRetainedForTesting(
+    DocumentHandle& handle, DocumentCommand command,
+    std::shared_ptr<DocumentCommandReceipt>& receipt)
+{
+    return RetainedCommandSubmitter::submit(handle, std::move(command), receipt);
+}
+#endif
+
+DocumentCommandSubmitOutcome DocumentHandle::trySubmitRetained(
+    DocumentCommand command, std::shared_ptr<Internal::DocumentCommandReceipt>* receipt)
+{
     DocumentCommandSubmitOutcome outcome;
     if (!valid()) {
         outcome.result = DocumentCommandSubmitResult::Closed;
@@ -212,7 +239,7 @@ DocumentCommandSubmitOutcome DocumentHandle::trySubmit(DocumentCommand command)
     }
 
     if (const auto lane = _state->lane.lock()) {
-        return lane->trySubmit(std::move(command));
+        return lane->trySubmitRetained(std::move(command), receipt);
     }
 
     outcome.result = DocumentCommandSubmitResult::Unsupported;
