@@ -554,6 +554,7 @@ Document* Application::newDocument(const char * proposedName, const char * propo
 
     // return the temporary document if it exists
     if (CreateFlags.temporary) {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
         auto it = DocMap.find(name);
         if (it != DocMap.end() && it->second->testStatus(Document::TempDoc)) {
             return it->second;
@@ -573,15 +574,18 @@ Document* Application::newDocument(const char * proposedName, const char * propo
     else {
         label = isUsingDefaultName ? QObject::tr("Unnamed").toStdString() : proposedName;
 
-        if (!DocMap.empty()) {
-            // The assumption here is that there are not many documents and
-            // documents are rarely created so the cost
-            // of building this manager each time is inconsequential
+        bool hasDocuments;
+        {
+            std::lock_guard lock(_collaborationServiceLifetimeMutex);
+            hasDocuments = !DocMap.empty();
+        }
+        if (hasDocuments) {
             Base::UniqueNameManager names;
-            for (const auto& pos : DocMap) {
-                names.addExactName(pos.second->Label.getValue());
+            for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(*this)) {
+                if (auto admission = handle.admit()) {
+                    names.addExactName(admission->document()->Label.getValue());
+                }
             }
-
             label = names.makeUniqueName(label);
         }
     }
@@ -871,19 +875,21 @@ bool Application::closeDocument(const char* name)
     if (!provisionalPin) {
         return false;
     }
-    const auto pos = DocMap.find(name);
-    if (pos == DocMap.end() || pos->second != provisionalPin->document()
-        || DocumentCloseAdmission::isBlocked(*pos->second)) {
+    auto* document = provisionalPin->document();
+    if (getDocument(name) != document) {
+        return false;
+    }
+    if (DocumentCloseAdmission::isBlocked(*document)) {
         return false;
     }
     const bool onGuiThread =
         MainThreadSignalConfig::hasHooks() && MainThreadSignalConfig::isMainThread();
     if (onGuiThread) {
         // Retire completed recovery pins before testing the lifetime gate.
-        signalBeforeCloseDocumentLifecycleAdmission(*pos->second);
+        signalBeforeCloseDocumentLifecycleAdmission(*document);
     }
 
-    DocumentCloseAdmission admission(*this, *pos->second);
+    DocumentCloseAdmission admission(*this, *document);
     {
         // Handoff the lookup pin under serialization, retaining it if a prior
         // close already published Closing and is draining admitted accesses.
@@ -920,24 +926,26 @@ bool Application::closeDocument(const char* name)
     admission.drainAccess();
 
     Base::ConsoleRefreshDisabler disabler;
-    finalizePreparedDocumentClose(pos, admission.filePath, *preparedClose, admission.service);
+    finalizePreparedDocumentClose(name, *document, admission.filePath, *preparedClose, admission.service);
     return true;
 }
 
 void Application::finalizePreparedDocumentClose(
-    std::map<std::string, Document*>::iterator pos,
+    const std::string& documentName,
+    Document& document,
     const std::string& documentFileMapPath,
     const CollaborationRegistry::PreparedDocumentClose& preparedClose,
-    const DocumentCollaborationService* collaborationService)
+    const DocumentCollaborationService* collaborationService
+)
 {
     // Trigger observers before removing the document from the internal map.
     // Some observers might rely on this document still being there.
     runIrrevocableCloseStep("pre-delete observer notification", [&] {
-        notifyDocumentPreDelete(*pos->second);
+        notifyDocumentPreDelete(document);
     });
 
     // For exception-safety use a smart pointer
-    if (_pActiveDoc == pos->second) {
+    if (_pActiveDoc == &document) {
         runIrrevocableCloseStep("active-document reset", [&] {
             setActiveDocumentNoSignal(static_cast<Document*>(nullptr));
         });
@@ -946,8 +954,13 @@ void Application::finalizePreparedDocumentClose(
         // teardown failures.
         _pActiveDoc = nullptr;
     }
-    std::unique_ptr<Document> delDoc(pos->second);
-    DocMap.erase( pos );
+    std::unique_ptr<Document> delDoc(&document);
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        // Close admission excludes another eraser, and publication cannot
+        // replace this name while its entry remains present.
+        DocMap.erase(documentName);
+    }
     DocFileMap.erase(documentFileMapPath);
     std::optional<DocumentIdentity> closedIdentity;
     runIrrevocableCloseStep("Closed tombstone publication", [&] {
@@ -1010,8 +1023,7 @@ DocumentIdentity Application::advanceDocumentCollaborationEpoch(
             "administrative collaboration recovery cannot start while close is sealed");
     }
 
-    const auto found = DocMap.find(document.getName());
-    if (found == DocMap.end() || found->second != &document) {
+    if (getDocument(document.getName()) != &document) {
         throw Base::RuntimeError(
             "administrative collaboration recovery requires a live registered document");
     }
@@ -1274,16 +1286,20 @@ bool Application::closeAllDocuments()
     Base::ConsoleRefreshDisabler disabler;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const auto& entry = entries[i];
-        const auto position = DocMap.find(entry.name);
         finalizePreparedDocumentClose(
-            position, entry.admission->filePath, (*prepared)[i], entry.admission->service);
+            entry.name,
+            entry.admission->document,
+            entry.admission->filePath,
+            (*prepared)[i],
+            entry.admission->service
+        );
     }
     return true;
 }
 
 Document* Application::getDocument(const char *Name) const
 {
-
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
     const auto pos = DocMap.find(Name);
 
     if (pos == DocMap.end())
@@ -1298,6 +1314,7 @@ Document* Application::getDocumentOrActive(const char *Name) const
 
 const char * Application::getDocumentName(const Document* doc) const
 {
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
     for (const auto & it : DocMap) {
         if (it.second == doc) {
             return it.first.c_str();
@@ -1309,6 +1326,7 @@ const char * Application::getDocumentName(const Document* doc) const
 
 std::vector<Document*> Application::getDocuments() const
 {
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
     std::vector<Document*> docs;
     docs.reserve(DocMap.size());
     for (const auto & it : DocMap)
@@ -1323,6 +1341,7 @@ std::string Application::getUniqueDocumentName(const char* Name, bool tempDoc) c
     }
     std::string CleanName = Base::Tools::getIdentifier(Name);
 
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
     // name in use?
     auto pos = DocMap.find(CleanName);
 
@@ -1411,6 +1430,9 @@ void Application::registerCollaborationServiceLifetime(
 void Application::activateCollaborationServiceLifetime(
     DocumentCollaborationService& service, const std::string& name, Document& document)
 {
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    Internal::invokeDocumentRegistrationTestHook(3);
+#endif
     // Active gate snapshots share this mutex. Until the document map insertion
     // succeeds, no other lane can acquire the newly inserted active gate.
     std::lock_guard lock(_collaborationServiceLifetimeMutex);
@@ -1422,12 +1444,11 @@ void Application::activateCollaborationServiceLifetime(
     const auto active = _activeCollaborationServiceLifetimeGates.emplace(
         &service, _collaborationServiceLifetimeGates.at(&service)).first;
     try {
-#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
-        Internal::invokeDocumentRegistrationTestHook(3);
-#endif
         // The name was chosen before construction and creation does not invoke
         // application callbacks until after publication.
-        DocMap.emplace(name, &document);
+        if (!DocMap.emplace(name, &document).second) {
+            throw Base::RuntimeError("Document name was claimed during creation");
+        }
     }
     catch (...) {
         _activeCollaborationServiceLifetimeGates.erase(active);
@@ -1941,8 +1962,8 @@ void Application::setActiveDocument(const char* Name)
         return;
     }
 
-    if (const auto pos = DocMap.find(Name); pos != DocMap.end()) {
-        setActiveDocument(pos->second);
+    if (auto* document = getDocument(Name)) {
+        setActiveDocument(document);
     }
     else {
         std::stringstream s;

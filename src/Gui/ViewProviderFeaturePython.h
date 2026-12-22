@@ -423,6 +423,10 @@ public:
     void finishRestoring() override
     {
         imp->finishRestoring();
+        if (Proxy.hasUnresolvedProxyState() && ViewProviderT::pcObject && !_attached) {
+            attachViewProvider();
+            ViewProviderT::updateView();
+        }
         ViewProviderT::finishRestoring();
     }
     //@}
@@ -619,19 +623,24 @@ public:
     }
 
 protected:
+    void attachViewProvider()
+    {
+        if (!_attached) {
+            _attached = true;
+            imp->attach(ViewProviderT::pcObject);
+            ViewProviderT::attach(ViewProviderT::pcObject);
+            // needed to load the right display mode after they're known now
+            ViewProviderT::DisplayMode.touch();
+            ViewProviderT::setOverrideMode(viewerMode);
+        }
+    }
+
     void onChanged(const App::Property* prop) override
     {
         if (prop == &Proxy) {
             imp->init(Proxy.getValue().ptr());
             if (ViewProviderT::pcObject && !Proxy.getValue().is(Py::_None())) {
-                if (!_attached) {
-                    _attached = true;
-                    imp->attach(ViewProviderT::pcObject);
-                    ViewProviderT::attach(ViewProviderT::pcObject);
-                    // needed to load the right display mode after they're known now
-                    ViewProviderT::DisplayMode.touch();
-                    ViewProviderT::setOverrideMode(viewerMode);
-                }
+                attachViewProvider();
                 if (!this->testStatus(Gui::isRestoring) && !canAddToSceneGraph()) {
                     this->getDocument()->toggleInSceneGraph(this);
                 }
