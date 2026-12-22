@@ -5,6 +5,8 @@
 #include "App/Application.h"
 #include "App/CollaborationRegistry.h"
 #include "App/Document.h"
+#include "App/MainThreadSignal.h"
+#include "Base/Exception.h"
 #include <src/App/InitApplication.h>
 
 #include <algorithm>
@@ -69,6 +71,96 @@ TEST_F(CollaborationRegistryTest, registrationIsIdempotent)
     EXPECT_EQ(first.state, DocumentLifecycleState::Live);
     EXPECT_EQ(registry.identity(document()), first);
     EXPECT_EQ(registry.identity(first.instanceId), first);
+}
+
+TEST_F(CollaborationRegistryTest, ordinaryDocumentLookupAndClose)
+{
+    auto& app = GetApplication();
+    auto* first = app.newDocument("registryLookup");
+    auto* second = app.newDocument("registryLookup");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const std::string firstName = app.getDocumentName(first);
+    const std::string secondName = app.getDocumentName(second);
+    EXPECT_NE(firstName, secondName);
+    EXPECT_STRNE(first->Label.getValue(), second->Label.getValue());
+    EXPECT_EQ(app.getDocument(firstName.c_str()), first);
+    EXPECT_EQ(app.getDocument(secondName.c_str()), second);
+    app.setActiveDocument(firstName.c_str());
+    EXPECT_THROW(app.setActiveDocument("registryMissingDocument"), Base::RuntimeError);
+    const auto documents = app.getDocuments();
+    EXPECT_NE(std::find(documents.begin(), documents.end(), first), documents.end());
+    EXPECT_NE(std::find(documents.begin(), documents.end(), second), documents.end());
+    EXPECT_TRUE(app.closeDocument(secondName.c_str()));
+    EXPECT_EQ(app.getDocument(secondName.c_str()), nullptr);
+    EXPECT_TRUE(app.closeDocument(firstName.c_str()));
+    EXPECT_EQ(app.getDocument(firstName.c_str()), nullptr);
+}
+
+TEST_F(CollaborationRegistryTest, transactionLockRefusesCloseUntilReleased)
+{
+    auto& app = GetApplication();
+    const std::string name = app.getDocumentName(&document());
+    document().lockTransaction();
+    EXPECT_FALSE(app.closeDocument(name.c_str()));
+    EXPECT_EQ(app.getDocument(name.c_str()), &document());
+    document().unlockTransaction();
+    EXPECT_TRUE(app.closeDocument(name.c_str()));
+    EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
+}
+
+TEST_F(CollaborationRegistryTest, closeObserverCanLookUpDocument)
+{
+    auto& app = GetApplication();
+    const std::string name = app.getDocumentName(&document());
+    ASSERT_FALSE(MainThreadSignalConfig::hasHooks());
+    struct Hooks
+    {
+        Hooks()
+        {
+            MainThreadSignalConfig::setHooks(
+                [] { return true; },
+                [](std::function<void()>&& fn, bool) { fn(); }
+            );
+        }
+        ~Hooks()
+        {
+            MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        }
+    } hooks;
+    bool called = false;
+    fastsignals::scoped_connection observer
+        = app.signalBeforeCloseDocumentLifecycleAdmission.connect([&](Document& target) {
+              called = true;
+              EXPECT_EQ(app.getDocument(name.c_str()), &target);
+          });
+    EXPECT_TRUE(app.closeDocument(name.c_str()));
+    EXPECT_TRUE(called);
+    EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
+}
+
+TEST_F(CollaborationRegistryTest, temporaryDocumentCanBeLookedUpAndReused)
+{
+    auto& app = GetApplication();
+    DocumentInitFlags flags;
+    flags.temporary = true;
+    auto* document = app.newDocument("registryTemporary", nullptr, flags);
+    ASSERT_NE(document, nullptr);
+    EXPECT_EQ(app.newDocument("registryTemporary", nullptr, flags), document);
+    EXPECT_TRUE(app.closeDocument("registryTemporary"));
+}
+
+TEST_F(CollaborationRegistryTest, closeAllRemovesRegistryEntries)
+{
+    auto& app = GetApplication();
+    const std::string name = app.getDocumentName(&document());
+    ASSERT_TRUE(app.closeAllDocuments());
+    EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
+    EXPECT_TRUE(app.getDocuments().empty());
+    auto* reopened = app.newDocument("registryDigits123");
+    ASSERT_NE(reopened, nullptr);
+    EXPECT_STREQ(reopened->Label.getValue(), "registryDigits123");
+    EXPECT_TRUE(app.closeDocument("registryDigits123"));
 }
 
 TEST_F(CollaborationRegistryTest, instanceIdsAndEpochsIncreaseMonotonically)
@@ -235,12 +327,22 @@ void failRegistrationStage(int stage)
         throw std::bad_alloc();
     }
 }
+Document* publishedDuringRegistration = nullptr;
+void publishCompetingDocument(int stage)
+{
+    if (stage == 2) {
+        Internal::setDocumentRegistrationTestHook(nullptr);
+        publishedDuringRegistration
+            = GetApplication().newDocument("registrationNameClaim", "registrationNameClaim");
+    }
+}
 struct RegistrationHookReset
 {
     ~RegistrationHookReset()
     {
         Internal::setDocumentRegistrationTestHook(nullptr);
         registrationFailureStage = -1;
+        publishedDuringRegistration = nullptr;
     }
 };
 }
@@ -284,5 +386,20 @@ TEST_F(CollaborationRegistryTest, failedStartupDoesNotPublishDocumentAndCanRetry
         EXPECT_EQ(Internal::documentConstructionLifetimeCountForTesting(), registeredBefore);
         EXPECT_EQ(Internal::documentConstructionActiveLifetimeCountForTesting(), activeBefore);
     }
+}
+
+TEST_F(CollaborationRegistryTest, publicationRejectsNameClaimedDuringConstruction)
+{
+    RegistrationHookReset reset;
+    auto& app = GetApplication();
+    ASSERT_EQ(app.getDocument("registrationNameClaim"), nullptr);
+    Internal::setDocumentRegistrationTestHook(&publishCompetingDocument);
+    EXPECT_THROW(
+        (void)app.newDocument("registrationNameClaim", "registrationNameClaim"),
+        Base::RuntimeError
+    );
+    ASSERT_NE(publishedDuringRegistration, nullptr);
+    EXPECT_EQ(app.getDocument("registrationNameClaim"), publishedDuringRegistration);
+    EXPECT_TRUE(app.closeDocument("registrationNameClaim"));
 }
 #endif
