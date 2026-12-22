@@ -503,8 +503,11 @@ def test_handle_is_pointer_safe_after_close_and_python_timeout_is_bounded() -> N
     python_status = _compact(_body(HANDLE_PYTHON, "RecomputeHandlePy::status"))
     python_progress = _compact(_body(HANDLE_PYTHON, "RecomputeHandlePy::progress"))
     python_done = _compact(_body(HANDLE_PYTHON, "RecomputeHandlePy::done"))
+    python_poll = _compact(_body(HANDLE_PYTHON, "RecomputeHandlePy::poll"))
     python_cancel = _compact(_body(HANDLE_PYTHON, "RecomputeHandlePy::cancel"))
     python_wait = _compact(_body(HANDLE_PYTHON, "RecomputeHandlePy::wait"))
+    observed = _compact(_body(HANDLE_PYTHON, "observedSnapshot"))
+    retained = _compact(_body(HANDLE_PYTHON, "retainedSnapshot"))
 
     assert "usingDocumentRecomputeId=std::uint64_t;" in coordinator
     assert "DocumentRecomputeIdid()constnoexcept;" in header
@@ -527,9 +530,17 @@ def test_handle_is_pointer_safe_after_close_and_python_timeout_is_bounded() -> N
     assert "constautoboundedTimeout=std::max(timeout,0ms)" in wait
 
     assert "PyLong_FromUnsignedLongLong(getRecomputeHandlePtr()->id())" in python_id
-    assert "snapshotToPython(getRecomputeHandlePtr()->status())" in python_status
-    assert "getRecomputeHandlePtr()->status().progress" in python_progress
-    assert "getRecomputeHandlePtr()->status().terminal()" in python_done
+    assert "snapshotToPython(observedSnapshot(this))" in python_status
+    assert "observedSnapshot(this).progress" in python_progress
+    assert "observedSnapshot(this).terminal()" in python_done
+    assert "observedSnapshot(this).terminal()" in python_poll
+    assert "std::shared_ptr<Internal::DocumentCommandReceipt>receipt;" in _compact(_read(HANDLE_PYTHON))
+    assert "std::lock_guardlock(retained->receipt->mutex)" in retained
+    assert "if(!retained->receipt->terminal)returnstd::nullopt" in retained
+    first_receipt = observed.find("retainedSnapshot(wrapper)")
+    native_status = observed.find("wrapper->getRecomputeHandlePtr()->status()", first_receipt)
+    second_receipt = observed.find("retainedSnapshot(wrapper)", native_status)
+    assert 0 <= first_receipt < native_status < second_receipt
     assert "getRecomputeHandlePtr()->cancel(reason)" in python_cancel
 
     finite = python_wait.find("!std::isfinite(timeoutSeconds)")
@@ -539,6 +550,9 @@ def test_handle_is_pointer_safe_after_close_and_python_timeout_is_bounded() -> N
     conversion = python_wait.find("timeoutSeconds*1000.0", error)
     native_wait = python_wait.find("getRecomputeHandlePtr()->wait(", conversion)
     assert 0 <= finite < lower < upper < error < conversion < native_wait
+    first_receipt = python_wait.find("retainedSnapshot(this)", conversion)
+    second_receipt = python_wait.find("retainedSnapshot(this)", native_wait)
+    assert conversion < first_receipt < native_wait < second_receipt
 
 
 def test_application_has_no_removed_recompute_queue_or_worker_api() -> None:
