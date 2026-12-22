@@ -5,6 +5,8 @@
 
 #include <FCGlobal.h>
 
+#include <memory>
+
 struct _object;
 using PyObject = _object;
 
@@ -14,6 +16,16 @@ namespace App
 AppExport PyObject* makeDocumentSaveOutcomePy(const DocumentSaveOutcome& outcome);
 
 AppExport PyObject* makeDocumentCommandHandlePy(const DocumentCommandHandle& handle);
+
+namespace Internal
+{
+struct DocumentCommandReceipt;
+PyObject* makeRetainedDocumentCommandHandlePy(
+    const DocumentCommandHandle& handle, std::shared_ptr<DocumentCommandReceipt> receipt);
+void bindRetainedDocumentCommandHandlePy(
+    PyObject* wrapper, const DocumentCommandHandle& handle,
+    std::shared_ptr<DocumentCommandReceipt> receipt);
+}
 
 /** Build the Python conflict list shared by terminal command and recompute handles. */
 AppExport PyObject* makeRevisionConflictsPy(

@@ -264,6 +264,7 @@ SET(Document_HPP_SRCS
     CollaborationRegistry.h
     private/CollaborationStructuralMutationRecorder.h
     private/LinkSearchReads.h
+    private/DocumentCommandReceipt.h
     CollaborativeOperation.h
     CollaborativeOperationRegistry.h
     CollaborativeSetPropertyOperation.h

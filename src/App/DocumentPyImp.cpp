@@ -43,6 +43,7 @@
 #include "Document.h"
 #include "DocumentCollaborationService.h"
 #include "DocumentCommand.h"
+#include "private/DocumentCommandReceipt.h"
 #include "DocumentExecutionLane.h"
 #include "DocumentHandle.h"
 #include "DocumentObject.h"
@@ -197,13 +198,21 @@ std::string buildRecomputeCoalescingKey(const std::vector<DocumentObject*>& obje
     return key;
 }
 
-PyObject* makeAcceptedCommandHandle(Document& document, const DocumentCommandSubmitOutcome& outcome)
+PyObject* makeAcceptedCommandHandle(Document& document, DocumentCommand command)
 {
+    const auto identity = document.executionHandle().identity();
+    auto execution = document.executionHandle();
+    auto receipt = std::make_shared<Internal::DocumentCommandReceipt>();
+    Py::Object wrapper(Internal::makeRetainedDocumentCommandHandlePy(
+        DocumentCommandHandle(), receipt), true);
+    const auto outcome = Internal::RetainedCommandSubmitter::submit(
+        execution, std::move(command), receipt);
     if (!outcome.accepted()) {
         raiseSubmitOutcome(outcome);
     }
-    const auto identity = document.executionHandle().identity();
-    return makeDocumentCommandHandlePy(DocumentCommandHandle(outcome.commandId, identity));
+    Internal::bindRetainedDocumentCommandHandlePy(
+        wrapper.ptr(), DocumentCommandHandle(outcome.commandId, identity), std::move(receipt));
+    return Py::new_reference_to(wrapper);
 }
 
 PyObject* submitSimpleCommand(Document& document, const DocumentCommandKind kind)
@@ -211,7 +220,7 @@ PyObject* submitSimpleCommand(Document& document, const DocumentCommandKind kind
     DocumentCommand command;
     command.kind = kind;
     command.document = document.executionHandle().identity();
-    return makeAcceptedCommandHandle(document, document.executionHandle().trySubmit(std::move(command)));
+    return makeAcceptedCommandHandle(document, std::move(command));
 }
 
 // The synchronous Python API stays usable on the GUI thread: with an execution
@@ -897,7 +906,7 @@ PyObject* DocumentPy::saveAsync(PyObject* args)
             }
         }
 
-        return makeAcceptedCommandHandle(document, document.executionHandle().trySubmit(std::move(command)));
+        return makeAcceptedCommandHandle(document, std::move(command));
     }
     PY_CATCH;
 }
@@ -1854,9 +1863,7 @@ PyObject* DocumentPy::commitEditAsync(PyObject* args)
             raiseUnsupportedSubmit(
                 "prepared edit cannot be encoded as a pointer-free document command");
         }
-        return makeAcceptedCommandHandle(
-            *getDocumentPtr(),
-            getDocumentPtr()->executionHandle().trySubmit(std::move(*command)));
+        return makeAcceptedCommandHandle(*getDocumentPtr(), std::move(*command));
     }
     PY_CATCH;
 }
@@ -2508,8 +2515,7 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
         command.kind = DocumentCommandKind::Close;
         command.document = document.executionHandle().identity();
         command.notifyBeforeClose = DocumentWouldBlock::isGuiThread();
-        return makeAcceptedCommandHandle(
-            document, document.executionHandle().trySubmit(std::move(command)));
+        return makeAcceptedCommandHandle(document, std::move(command));
     }
     PY_CATCH;
 }
