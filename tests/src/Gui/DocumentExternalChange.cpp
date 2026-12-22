@@ -9,8 +9,10 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QEvent>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QLabel>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QStatusBar>
@@ -519,6 +521,61 @@ TEST_F(DocumentExternalChangeTest, installedOwnSaveIsDeferredUntilMetadataCommit
     EXPECT_EQ(prompts.prompts, 1);
     EXPECT_EQ(featureValue(name), 44);
     EXPECT_EQ(document->getAvailableUndos(), conflictUndoCount);
+    QFile disk(QString::fromStdString(original));
+    QFile expected(QString::fromStdString(newer));
+    ASSERT_TRUE(disk.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(expected.open(QIODevice::ReadOnly));
+    EXPECT_EQ(disk.readAll(), expected.readAll());
+}
+
+TEST_F(DocumentExternalChangeTest, asynchronousSaveReportsConflictAndPreservesBothVersions)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto original = saveFeatureDocument(directory, "original.FCStd", 10);
+    const auto newer = saveFeatureDocument(directory, "newer.FCStd", 99);
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    auto* document = App::GetApplication().openDocument(original.c_str(), flags);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    const auto closeDocument = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(name.c_str())) {
+            App::GetApplication().closeDocument(name.c_str());
+        }
+    });
+    document->openTransaction("local edit");
+    static_cast<App::FeatureTest*>(document->getObject("Box"))->Integer.setValue(42);
+    document->commitTransaction();
+    const auto undoBefore = document->getAvailableUndos();
+    replaceFileWithNewerVersion(newer, original, 20);
+
+    auto* label = Gui::getMainWindow()->findChild<QLabel*>(QStringLiteral("actionLabel"));
+    ASSERT_NE(label, nullptr);
+    auto* guiDocument = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(guiDocument, nullptr);
+    guiDocument->save();
+    const auto prefix = QStringLiteral("Save of document '%1' ").arg(QString::fromStdString(name));
+    QElapsedTimer timer;
+    timer.start();
+    QString message;
+    while (timer.elapsed() < 5000) {
+        QApplication::processEvents();
+        const auto text = label->text();
+        if (text == prefix + QStringLiteral("failed.")
+            || text.startsWith(prefix + QStringLiteral("was cancelled because"))) {
+            message = text;
+            break;
+        }
+    }
+    EXPECT_EQ(
+        message.toStdString(),
+        (prefix
+         + QStringLiteral("was cancelled because the file changed on disk. Use Save As to preserve both versions."))
+            .toStdString()
+    );
+    EXPECT_EQ(featureValue(name), 42);
+    EXPECT_EQ(document->getAvailableUndos(), undoBefore);
     QFile disk(QString::fromStdString(original));
     QFile expected(QString::fromStdString(newer));
     ASSERT_TRUE(disk.open(QIODevice::ReadOnly));

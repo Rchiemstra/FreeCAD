@@ -451,17 +451,26 @@ void scheduleSaveCommandCompletion(
             const auto pendingKind = guiDocument ? guiDocument->consumePendingLaneClose()
                                                  : Gui::Document::PendingLaneCloseKind::None;
             if (action == SaveCommandCompletionAction::Failed) {
+                const auto saveOutcome = commandHandle->saveOutcome();
+                const bool changedOnDisk = saveOutcome
+                    && saveOutcome->errorCode == "DESTINATION_CHANGED";
                 FC_ERR("Document Save "
                        << App::documentCommandStateName(snapshot.state) << ": "
                        << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
                                                        : snapshot.diagnostic));
                 if (auto* window = getMainWindow()) {
-                    window->showMessage(
-                        QCoreApplication::translate(
-                            "Gui::DocumentExecutionIngress",
-                            "Save of document '%1' failed.")
-                            .arg(QString::fromStdString(documentName)),
-                        5000);
+                    const QString message = changedOnDisk
+                        ? QCoreApplication::translate(
+                              "Gui::DocumentExecutionIngress",
+                              "Save of document '%1' was cancelled because the file changed on "
+                              "disk. "
+                              "Use Save As to preserve both versions."
+                          )
+                        : QCoreApplication::translate(
+                              "Gui::DocumentExecutionIngress",
+                              "Save of document '%1' failed."
+                          );
+                    window->showMessage(message.arg(QString::fromStdString(documentName)), 5000);
                 }
                 // Pending close was already cleared. Offer discard of this document
                 // only, or of the application close, matching what was requested.
