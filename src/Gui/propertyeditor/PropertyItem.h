@@ -29,6 +29,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QItemEditorFactory>
+#include <cstdint>
 #include <vector>
 
 #include <App/PropertyStandard.h>
@@ -131,9 +132,11 @@ public:
     explicit PropertyReadGuard(const PropertyItem* item);
     explicit PropertyReadGuard(const App::DocumentObjectT& object);
     bool readable() const { return ownersReadable; }
+    bool nestedReadRefused() const noexcept;
 
 private:
     App::LivePresentationRefreshScope reservation;
+    std::uint64_t refusalsAtEntry = 0;
     bool ownersReadable = false;
 };
 

@@ -634,6 +634,7 @@ DocumentCommitResult DocumentCommitCoordinator::commitWithPreparationPolicyAndOp
         return commitOnOwner();
     }
 
+    Internal::SetterOwnerDispatchScope setterOwnerDispatch(_document);
     std::optional<DocumentCommitResult> result;
     std::exception_ptr failure;
     {

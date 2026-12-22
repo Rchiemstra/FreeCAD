@@ -34,6 +34,7 @@
 #include <App/MainThreadSignal.h>
 
 #include "PropertyContainer.h"
+#include "DocumentRevisionIndex.h"
 #include "PropertyLinks.h"
 #include "PropertyStandard.h"
 #include "ExportInfo.h"
@@ -1269,7 +1270,8 @@ public:
         bool force = false,
         int options = 0,
         RecomputeVenue venue = RecomputeVenue::OwnerThread,
-        DocumentRecomputeId admissionId = 0);
+        DocumentRecomputeId admissionId = 0,
+        std::vector<DocumentRevisionObservation> expectedRevisions = {});
 
     /** Thread-safe GUI-facing document reference for non-blocking command admission. */
     [[nodiscard]] DocumentHandle executionHandle() const;

@@ -2,6 +2,12 @@ macro(SetGlobalCompilerAndLinkerSettings)
     # ================================================================================
     # == Global Compiler and Linker Settings =========================================
 
+    # Re-check after find_package(Qt6) and build options have resolved so a
+    # Conda Qt/dependency prefix discovered later still precedes GCC's private copy.
+    if(COMMAND freecad_prefer_conda_cxx_runtime)
+        freecad_prefer_conda_cxx_runtime()
+    endif()
+
     include_directories(${CMAKE_BINARY_DIR}/src
                         ${CMAKE_SOURCE_DIR}/src)
 

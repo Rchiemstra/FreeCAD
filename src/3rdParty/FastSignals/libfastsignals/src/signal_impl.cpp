@@ -44,8 +44,10 @@ void signal_impl::remove(uint64_t id) noexcept
 
 void signal_impl::remove_all() noexcept
 {
+	// Release callables after unlocking, as their destructors may re-enter.
+	std::vector<packed_function> removed;
 	std::lock_guard lock(m_mutex);
-	m_functions.clear();
+	removed.swap(m_functions);
 	m_ids.clear();
 }
 
