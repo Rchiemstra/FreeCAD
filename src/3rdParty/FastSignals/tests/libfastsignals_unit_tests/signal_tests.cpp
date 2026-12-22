@@ -15,6 +15,12 @@ struct signal_impl_test_access
 		std::unique_lock lock(signal.m_mutex, std::try_to_lock);
 		return lock.owns_lock();
 	}
+
+	// Only call while the signal mutex is held by the current thread.
+	static size_t id_count_locked(const signal_impl& signal) noexcept
+	{
+		return signal.m_ids.size();
+	}
 };
 } // namespace fastsignals::detail
 
@@ -155,6 +161,58 @@ TEST_CASE("Disconnecting a slot releases its capture and retains other slots", "
 	REQUIRE(observed.expired());
 	changed();
 	REQUIRE(remainingCalls == 2);
+}
+
+TEST_CASE("Connect stores its ID before transferring the callable", "[signal]")
+{
+	detail::signal_impl signal;
+	size_t idsWhenTransferred = 0;
+	struct ObservedCallable
+	{
+		detail::signal_impl& signal;
+		size_t& idsWhenTransferred;
+		std::shared_ptr<int> capture;
+
+		ObservedCallable(detail::signal_impl& s, size_t& ids, std::shared_ptr<int> c)
+			: signal(s)
+			, idsWhenTransferred(ids)
+			, capture(std::move(c))
+		{
+		}
+		ObservedCallable(const ObservedCallable&) = default;
+		ObservedCallable(ObservedCallable&& other) noexcept
+			: signal(other.signal)
+			, idsWhenTransferred(other.idsWhenTransferred)
+			, capture(std::move(other.capture))
+		{
+			if (!detail::signal_impl_test_access::mutex_is_available(signal))
+			{
+				idsWhenTransferred = detail::signal_impl_test_access::id_count_locked(signal);
+			}
+		}
+		void operator()() const { ++*capture; }
+	};
+	static_assert(detail::can_use_inplace_buffer<
+		detail::function_proxy_impl<ObservedCallable, void>>);
+
+	auto capture = std::make_shared<int>(0);
+	std::weak_ptr<int> observed = capture;
+	ObservedCallable callback(signal, idsWhenTransferred, capture);
+	detail::packed_function function;
+	function.init<ObservedCallable, void>(std::move(callback));
+	capture.reset();
+
+	const auto id = signal.add(std::move(function));
+	REQUIRE(idsWhenTransferred == 1);
+	REQUIRE(signal.count() == 1);
+	signal.invoke<optional_last_value<void>, void, void()>();
+	auto retained = observed.lock();
+	REQUIRE(retained);
+	REQUIRE(*retained == 1);
+	retained.reset();
+	signal.remove(id);
+	REQUIRE(observed.expired());
+	REQUIRE(signal.count() == 0);
 }
 
 TEST_CASE("Disconnect releases the final capture after unlocking", "[signal]")
