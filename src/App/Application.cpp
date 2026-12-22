@@ -47,6 +47,7 @@
 # include <utility>
 # include <set>
 # include <string>
+# include <string_view>
 # include <list>
 # include <algorithm>
 # include <iostream>
@@ -1191,14 +1192,15 @@ bool Application::closeAllDocuments()
     {
         // The same mutex protects publication of a new gate and its map entry.
         std::lock_guard lock(_collaborationServiceLifetimeMutex);
-        if (DocMap.size() != entries.size()) {
+        // Both the snapshot and DocMap are ordered by document name.
+        const auto entryIdentity = [](const auto& entry) {
+            return std::pair<std::string_view, Document*>{entry.name, entry.pin->document()};
+        };
+        const auto documentIdentity = [](const auto& document) {
+            return std::pair<std::string_view, Document*>{document.first, document.second};
+        };
+        if (!std::ranges::equal(entries, DocMap, {}, entryIdentity, documentIdentity)) {
             return false;
-        }
-        for (const auto& entry : entries) {
-            const auto pos = DocMap.find(entry.name);
-            if (pos == DocMap.end() || pos->second != entry.pin->document()) {
-                return false;
-            }
         }
     }
     for (auto& entry : entries) {
