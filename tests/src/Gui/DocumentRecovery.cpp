@@ -1520,6 +1520,16 @@ TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
     }));
     ASSERT_FALSE(called);
     ASSERT_TRUE(document->isClosable());
+    document->setClosable(false);
+    const auto restoreClosable = qScopeGuard([&] {
+        if (auto* current = App::GetApplication().getDocument(documentName.c_str())) {
+            current->setClosable(true);
+        }
+    });
+    ASSERT_FALSE(Gui::submitDocumentClose(*document, /*allowApplicationClose=*/false));
+    ASSERT_EQ(App::GetApplication().getDocument(documentName.c_str()), document);
+    EXPECT_FALSE(called);
+    document->setClosable(true);
     {
         App::Document::CloseExclusionScope guard(*document);
         ASSERT_TRUE(document->isCloseExcluded());
