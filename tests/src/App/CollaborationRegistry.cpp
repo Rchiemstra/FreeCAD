@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -223,3 +224,65 @@ TEST_F(CollaborationRegistryTest, concurrentCallsPreserveOneIdentityAndUniqueEpo
     EXPECT_GT(epochs.front(), registrations.front().lifecycleEpoch);
     EXPECT_EQ(registry.identity(document())->lifecycleEpoch, epochs.back());
 }
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace
+{
+int registrationFailureStage = -1;
+void failRegistrationStage(int stage)
+{
+    if (stage == registrationFailureStage) {
+        throw std::bad_alloc();
+    }
+}
+struct RegistrationHookReset
+{
+    ~RegistrationHookReset()
+    {
+        Internal::setDocumentRegistrationTestHook(nullptr);
+        registrationFailureStage = -1;
+    }
+};
+}
+
+TEST_F(CollaborationRegistryTest, registrationFailureRollsBackBothIndexesAndCanRetry)
+{
+    RegistrationHookReset reset;
+    for (const int stage : {0, 1}) {
+        CollaborationRegistry registry;
+        registrationFailureStage = stage;
+        Internal::setDocumentRegistrationTestHook(&failRegistrationStage);
+        EXPECT_THROW((void)registry.registerDocument(document()), std::bad_alloc);
+        Internal::setDocumentRegistrationTestHook(nullptr);
+        EXPECT_FALSE(registry.identity(document()));
+        const auto retry = registry.registerDocument(document());
+        EXPECT_EQ(registry.identity(document()), retry);
+        EXPECT_EQ(registry.identity(retry.instanceId), retry);
+        EXPECT_TRUE(registry.closeDocument(document()));
+    }
+}
+
+TEST_F(CollaborationRegistryTest, failedStartupDoesNotPublishDocumentAndCanRetry)
+{
+    RegistrationHookReset reset;
+    auto& app = GetApplication();
+    const auto registeredBefore = Internal::documentConstructionLifetimeCountForTesting();
+    const auto activeBefore = Internal::documentConstructionActiveLifetimeCountForTesting();
+    for (const int stage : {2, 3}) {
+        const auto name = app.getUniqueDocumentName("registrationStartupFailure");
+        registrationFailureStage = stage;
+        Internal::setDocumentRegistrationTestHook(&failRegistrationStage);
+        EXPECT_THROW((void)app.newDocument(name.c_str(), name.c_str()), std::bad_alloc);
+        Internal::setDocumentRegistrationTestHook(nullptr);
+        EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
+        EXPECT_EQ(Internal::documentConstructionLifetimeCountForTesting(), registeredBefore);
+        EXPECT_EQ(Internal::documentConstructionActiveLifetimeCountForTesting(), activeBefore);
+        auto* retry = app.newDocument(name.c_str(), name.c_str());
+        ASSERT_NE(retry, nullptr);
+        EXPECT_EQ(app.getDocument(name.c_str()), retry);
+        EXPECT_TRUE(app.closeDocument(name.c_str()));
+        EXPECT_EQ(Internal::documentConstructionLifetimeCountForTesting(), registeredBefore);
+        EXPECT_EQ(Internal::documentConstructionActiveLifetimeCountForTesting(), activeBefore);
+    }
+}
+#endif

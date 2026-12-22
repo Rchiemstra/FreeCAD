@@ -380,7 +380,8 @@ std::string commandExceptionDiagnostic(const std::exception& exception)
 }
 
 DocumentRecomputeId submitLaneTestBlockingRecompute(Document& document,
-                                                      std::string_view token)
+                                                      std::string_view token,
+                                                      DocumentRecomputeId admissionId)
 {
     DocumentRecomputeFeatureRequest feature;
     feature.featureId = "lane-stall-probe";
@@ -392,7 +393,7 @@ DocumentRecomputeId submitLaneTestBlockingRecompute(Document& document,
     DocumentRecomputeRequest request;
     request.coalescingKey = std::string(laneTestBlockingCoalescingPrefix) + std::string(token);
     request.features.push_back(std::move(feature));
-    return document.recomputeCoordinator().submit(std::move(request));
+    return document.recomputeCoordinator().submit(std::move(request), admissionId);
 }
 
 DocumentCommandState mapRecomputeState(DocumentRecomputeState state)
@@ -735,10 +736,46 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmitRetained(
         }
     }
 
+    // Bind named targets before coalescing so a new request cannot join a
+    // command whose target was removed or replaced after its admission.
+    if (command.kind == DocumentCommandKind::Recompute && command.recompute) {
+        std::vector<DocumentRevisionKey> targetKeys;
+        targetKeys.reserve(command.recompute->featureIds.size());
+        for (const auto& featureId : command.recompute->featureIds) {
+            targetKeys.push_back(DocumentRevisionKey::objectExistence(featureId));
+        }
+        try {
+            auto observations = _document.collaborationRevisions().capture(targetKeys);
+            for (auto& observation : observations) {
+                const auto alreadySupplied = std::ranges::any_of(
+                    command.expectedRevisions, [&](const auto& expected) {
+                        return expected.key == observation.key;
+                    });
+                if (!alreadySupplied) {
+                    command.expectedRevisions.push_back(std::move(observation));
+                }
+            }
+        }
+        catch (const std::invalid_argument& exception) {
+            outcome.result = DocumentCommandSubmitResult::Unsupported;
+            outcome.diagnostic = exception.what();
+            return outcome;
+        }
+    }
+
     if (_active) {
         if (command.kind == DocumentCommandKind::Recompute
             && _active->command.kind == DocumentCommandKind::Recompute
             && recomputeCommandsCoalesce(command, _active->command)) {
+            const auto fence = checkExpectedRevisionFence(_document, command.expectedRevisions);
+            if (fence.status != ExpectedRevisionFenceStatus::Matched) {
+                outcome.result = fence.status == ExpectedRevisionFenceStatus::Invalid
+                    ? DocumentCommandSubmitResult::Unsupported
+                    : DocumentCommandSubmitResult::Conflict;
+                outcome.diagnostic = fence.diagnostic;
+                outcome.conflicts = fence.conflicts;
+                return outcome;
+            }
             if (receipt) {
                 *receipt = getTerminalArchive().bind(
                     _identity.documentInstanceId, _active->id, *receipt);
@@ -1391,7 +1428,8 @@ void DocumentExecutionLane::executeActiveRecompute()
                 if (coalescingKey.starts_with(laneTestBlockingCoalescingPrefix)) {
                     const auto submittedId = submitLaneTestBlockingRecompute(
                         _document,
-                        coalescingKey.substr(laneTestBlockingCoalescingPrefix.size()));
+                        coalescingKey.substr(laneTestBlockingCoalescingPrefix.size()),
+                        _active->recomputeId.value_or(0));
                     std::lock_guard lock(_mutex);
                     if (_active) {
                         _active->recomputeId = submittedId;
@@ -1403,9 +1441,13 @@ void DocumentExecutionLane::executeActiveRecompute()
                     if (_active->command.recompute) {
                         objects.reserve(_active->command.recompute->featureIds.size());
                         for (const auto& featureId : _active->command.recompute->featureIds) {
-                            if (auto* object = _document.getObject(featureId.c_str())) {
-                                objects.push_back(object);
+                            auto* object = _document.getObject(featureId.c_str());
+                            if (!object) {
+                                completeActiveCommand(DocumentCommandState::Failed,
+                                                      "recompute target not found: " + featureId);
+                                return;
                             }
+                            objects.push_back(object);
                         }
                     }
 
