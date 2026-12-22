@@ -271,6 +271,7 @@ SET(Document_HPP_SRCS
     ScopedDocumentMutation.h
     DocumentFileWriter.h
     DocumentCollaborationService.h
+    DocumentLifetimeSnapshot.h
     DocumentCommand.h
     DocumentCommandHandle.h
     DocumentCommitCoordinator.h
