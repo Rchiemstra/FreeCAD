@@ -70,6 +70,15 @@ std::optional<DocumentRecomputeSnapshot> retainedSnapshot(RecomputeHandlePy* wra
     return result;
 }
 
+DocumentRecomputeSnapshot observedSnapshot(RecomputeHandlePy* wrapper)
+{
+    if (auto snapshot = retainedSnapshot(wrapper)) return std::move(*snapshot);
+    auto snapshot = wrapper->getRecomputeHandlePtr()->status();
+    // Publication can race the native lookup or archive eviction.
+    if (auto retained = retainedSnapshot(wrapper)) return std::move(*retained);
+    return snapshot;
+}
+
 PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
 {
     Py::Dict result;
@@ -150,8 +159,7 @@ PyObject* RecomputeHandlePy::status(PyObject* args)
     }
     PY_TRY
     {
-        if (auto snapshot = retainedSnapshot(this)) return snapshotToPython(*snapshot);
-        return snapshotToPython(getRecomputeHandlePtr()->status());
+        return snapshotToPython(observedSnapshot(this));
     }
     PY_CATCH;
 }
@@ -163,8 +171,7 @@ PyObject* RecomputeHandlePy::progress(PyObject* args)
     }
     PY_TRY
     {
-        if (auto snapshot = retainedSnapshot(this)) return PyFloat_FromDouble(snapshot->progress);
-        return PyFloat_FromDouble(getRecomputeHandlePtr()->status().progress);
+        return PyFloat_FromDouble(observedSnapshot(this).progress);
     }
     PY_CATCH;
 }
@@ -176,8 +183,7 @@ PyObject* RecomputeHandlePy::done(PyObject* args)
     }
     PY_TRY
     {
-        if (auto snapshot = retainedSnapshot(this)) return PyBool_FromLong(snapshot->terminal());
-        return PyBool_FromLong(getRecomputeHandlePtr()->status().terminal());
+        return PyBool_FromLong(observedSnapshot(this).terminal());
     }
     PY_CATCH;
 }
@@ -189,11 +195,7 @@ PyObject* RecomputeHandlePy::poll(PyObject* args)
     }
     PY_TRY
     {
-        if (auto snapshot = retainedSnapshot(this)) return PyBool_FromLong(snapshot->terminal());
-        if (DocumentWouldBlock::isGuiThread()) {
-            return PyBool_FromLong(getRecomputeHandlePtr()->status().terminal());
-        }
-        return PyBool_FromLong(getRecomputeHandlePtr()->poll());
+        return PyBool_FromLong(observedSnapshot(this).terminal());
     }
     PY_CATCH;
 }
