@@ -9,16 +9,16 @@ uint64_t signal_impl::add(packed_function fn)
 {
 	std::lock_guard lock(m_mutex);
 
-	m_functions.emplace_back(std::move(fn));
-
+	// Allocate the ID before transferring the callable. If this throws, fn is
+	// destroyed after the lock guard, so its captures may safely re-enter.
+	m_ids.emplace_back(m_nextId);
 	try
 	{
-		m_ids.emplace_back(m_nextId);
+		m_functions.emplace_back(std::move(fn));
 	}
-	catch (const std::bad_alloc& /*e*/)
+	catch (...)
 	{
-		// Remove function since we failed to add its id
-		m_functions.pop_back();
+		m_ids.pop_back();
 		throw;
 	}
 
