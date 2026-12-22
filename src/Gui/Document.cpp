@@ -71,6 +71,7 @@
 #include <App/Document.h>
 #include <App/DocumentHandle.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
@@ -3107,7 +3108,17 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
 {
     std::map<QString, std::vector<App::Document*>> paths;
     bool warn = false;
-    for (auto doc : App::GetApplication().getDocuments()) {
+    std::vector<std::unique_ptr<App::Internal::DocumentLifetimeAdmission>> admissions;
+    for (const auto& handle : App::Internal::DocumentLifetimeHandle::snapshot(App::GetApplication())) {
+        auto access = handle.admit();
+        if (!access) {
+            FC_ERR("Cannot check document paths because a document is unavailable");
+            return false;
+        }
+        admissions.push_back(std::move(access));
+    }
+    for (const auto& access : admissions) {
+        auto* doc = access->document();
         QFileInfo info(QString::fromUtf8(doc->FileName.getValue()));
         auto& d = paths[info.canonicalFilePath()];
         d.push_back(doc);
@@ -3171,6 +3182,10 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
             }
         }
     }
+    // The warning may run a nested event loop.  It owns only the formatted
+    // text, so release document admissions before showing it.
+    paths.clear();
+    admissions.clear();
     int ret = QMessageBox::warning(
         getMainWindow(),
         QObject::tr("Identical physical path"),
@@ -3180,6 +3195,20 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
     );
     return ret == QMessageBox::Yes;
 }
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace Gui::Test
+{
+GuiExport bool canonicalPathCheckForTesting(App::Document* document)
+{
+    std::map<App::Document*, bool> docs;
+    if (document) {
+        docs.emplace(document, false);
+    }
+    return checkCanonicalPath(docs);
+}
+}  // namespace Gui::Test
+#endif
 
 bool Document::askIfSavingFailed(const QString& error)
 {
