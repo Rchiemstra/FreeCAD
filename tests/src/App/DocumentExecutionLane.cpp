@@ -2481,6 +2481,34 @@ TEST_F(DocumentExecutionLaneTest, ReleasedReceiptBeforeCompletionCleansRouting)
     EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 0U);
 }
 
+TEST_F(DocumentExecutionLaneTest, PythonRecomputeBindingFailureDoesNotAdmitCommand)
+{
+    auto execution = doc()->executionHandle();
+    App::Internal::failNextReceiptBindingForTesting();
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+_recompute_binding_rejected = False
+try:
+    _recompute_binding_handle = App.getDocument(")PY") + _docName + R"PY(").recomputeAsync()
+except Exception:
+    _recompute_binding_rejected = True
+else:
+    assert _recompute_binding_handle.wait(30.0)['terminal']
+    del _recompute_binding_handle
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+    // Reset the one-shot seam even when the old path did not consume it.
+    App::Internal::failNextReceiptBindingForTesting();
+    auto receipt = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    EXPECT_THROW(App::Internal::submitRetainedForTesting(
+                     execution, makeKindCommand(App::DocumentCommandKind::Undo), receipt),
+                 std::bad_alloc);
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 0U);
+    EXPECT_NO_THROW(Base::Interpreter().runString(
+        "assert _recompute_binding_rejected\n"
+        "del _recompute_binding_rejected\n"));
+}
+
 TEST_F(DocumentExecutionLaneTest, ReceiptBindingFailureDoesNotAdmitCommand)
 {
     auto execution = doc()->executionHandle();
@@ -2680,6 +2708,44 @@ _receipt509['handle'] = _receipt509['doc'].saveAsync(
     ASSERT_NO_THROW(Base::Interpreter().runString(
         "assert _receipt509['handle'].status() == _receipt509['expected']\n"
         "assert _receipt509['handle'].done()\n"));
+}
+
+TEST_F(DocumentExecutionLaneTest, PythonRecomputeCoalescesAndRejectsBusy)
+{
+    struct Cleanup {
+        ~Cleanup() {
+            try { Base::Interpreter().runString("globals().pop('_coalesced532', None)"); }
+            catch (...) {}
+        }
+    } cleanup;
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY") + _docName + R"PY(")
+first = doc.recomputeAsync()
+second = doc.recomputeAsync()
+assert isinstance(first, App.RecomputeHandle)
+assert isinstance(second, App.RecomputeHandle)
+assert first.id() != 0 and first.id() == second.id()
+try:
+    doc.recomputeAsync([], True)
+except RuntimeError as error:
+    assert 'busy' in str(error).lower(), str(error)
+else:
+    raise AssertionError('different recompute unexpectedly accepted')
+_coalesced532 = {'handle': second}
+del first, second, doc
+)PY";
+    // Both submissions run on the lane owner before it can process the first.
+    ASSERT_NO_THROW(doc()->executionLane()->dispatchToOwner([&] {
+        Base::Interpreter().runString(script.c_str());
+    }));
+    ASSERT_NO_THROW(Base::Interpreter().runString(R"PY(
+handle = _coalesced532['handle']
+result = handle.wait(30.0)
+assert result['terminal'] and result['id'] == handle.id()
+assert handle.status() == result and handle.poll() and handle.done()
+del handle, result
+)PY"));
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)

@@ -259,19 +259,19 @@ PyObject* submitRecomputeCommand(Document& document,
         throw Base::ValueError("Recompute selection contains no objects from this document");
     }
 
-    const auto outcome = document.executionHandle().trySubmit(std::move(command));
+    const auto identity = document.executionHandle().identity();
+    auto execution = document.executionHandle();
+    auto receipt = std::make_shared<Internal::DocumentCommandReceipt>();
+    Py::Object wrapper(Internal::makeRetainedRecomputeHandlePy(document, receipt), true);
+    const auto outcome = Internal::RetainedCommandSubmitter::submit(
+        execution, std::move(command), receipt);
     if (!outcome.accepted()) {
         raiseSubmitOutcome(outcome);
     }
 
-    const auto identity = document.executionHandle().identity();
-    const DocumentCommandHandle commandHandle(outcome.commandId, identity);
-    const auto snapshot = commandHandle.status();
-    if (snapshot.recompute && snapshot.recompute->id != 0) {
-        return new RecomputeHandlePy(
-            new RecomputeHandle(document, RecomputeCommandHandle(commandHandle, snapshot.recompute->id)));
-    }
-    return makeDocumentCommandHandlePy(commandHandle);
+    Internal::bindRetainedRecomputeHandlePy(
+        wrapper.ptr(), DocumentCommandHandle(outcome.commandId, identity), std::move(receipt));
+    return Py::new_reference_to(wrapper);
 }
 
 const char* saveDispositionName(const DocumentSaveDisposition disposition)
