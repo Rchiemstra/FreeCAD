@@ -737,6 +737,7 @@ void ViewProviderHole::updateOverlay()
             auto* threadSwitch = new SoSwitch();
             threadSwitch->ref();
             threadSwitch->addChild(newSep);
+            newSep->unref();
             bodyVp->getRoot()->addChild(threadSwitch);
             threadSwitch->whichChild = SO_SWITCH_ALL;
             m_threadOverlays[hole] = threadSwitch;

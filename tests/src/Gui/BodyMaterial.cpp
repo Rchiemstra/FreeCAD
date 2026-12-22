@@ -7,6 +7,7 @@
 
 #include <QApplication>
 #include <Inventor/nodes/SoSeparator.h>
+#include <Inventor/nodes/SoSwitch.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -166,7 +167,18 @@ TEST_F(PartDesignBodyTest, holeThreadOverlayTracksThreadedPropertyInsideBody)
     cosmetic->setValue(true);
     Gui::Test::recomputeWithoutBlockingGui(*_document);
     holeView->updateData(threaded);
+    ASSERT_EQ(root->getNumChildren(), withoutOverlay + 1);
+    auto* overlay = dynamic_cast<SoSwitch*>(root->getChild(withoutOverlay));
+    ASSERT_NE(overlay, nullptr);
+    ASSERT_EQ(overlay->getNumChildren(), 1);
+    auto* separator = dynamic_cast<SoSeparator*>(overlay->getChild(0));
+    ASSERT_NE(separator, nullptr);
+    // Keep the old subtree alive while checking that replacement releases it.
+    separator->ref();
+    holeView->updateData(threaded);
     EXPECT_EQ(root->getNumChildren(), withoutOverlay + 1);
+    EXPECT_EQ(separator->getRefCount(), 1);
+    separator->unref();
 
     threaded->setValue(false);
     holeView->updateData(threaded);
