@@ -722,6 +722,39 @@ TEST_F(CloseAllDocumentsTest, canonicalPathWarningDoesNotHoldAdmissions)
     EXPECT_TRUE(noAdmissions);
 }
 
+TEST_F(CloseAllDocumentsTest, canonicalPathCheckDistinguishesUnsavedAndMissingFiles)
+{
+    auto* first = createSynchronousDocument("CanonicalPathUnsavedFirst");
+    auto* second = createSynchronousDocument("CanonicalPathUnsavedSecond");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    int warnings = 0;
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        if (auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            ++warnings;
+            warning->done(QMessageBox::No);
+        }
+    });
+    timer.start(0);
+    EXPECT_TRUE(Gui::Test::canonicalPathCheckForTesting(first));
+    EXPECT_EQ(warnings, 0);
+
+    const auto firstPath = directory.filePath("missing-first.FCStd").toUtf8();
+    const auto secondPath = directory.filePath("missing-second.FCStd").toUtf8();
+    first->FileName.setValue(firstPath.constData());
+    second->FileName.setValue(secondPath.constData());
+    EXPECT_TRUE(Gui::Test::canonicalPathCheckForTesting(first));
+    EXPECT_EQ(warnings, 0);
+
+    const auto alias = directory.filePath("./missing-first.FCStd").toUtf8();
+    second->FileName.setValue(alias.constData());
+    EXPECT_FALSE(Gui::Test::canonicalPathCheckForTesting(first));
+    EXPECT_EQ(warnings, 1);
+    timer.stop();
+}
+
 TEST_F(CloseAllDocumentsTest, stableSaveAllSavesAndClosesSynchronousDocuments)
 {
     auto* first = createSynchronousDocument("RepreflightSaveAllFirst");
