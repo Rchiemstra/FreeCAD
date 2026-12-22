@@ -219,6 +219,22 @@ class WorkflowQualityGateTests(unittest.TestCase):
         self.assertNotIn("depends_on", self.load_workflow("ci-build-address.yml"))
         self.assertNotIn("cmake", (CI_SCRIPTS / "freecad-valgrind.sh").read_text(encoding="utf-8"))
 
+    def test_heavy_builds_and_their_tests_are_pinned_to_the_same_host(self):
+        # Artifacts live on the machine that built them, so a consumer on another
+        # agent cannot find them. The plain ci workflow must run on any agent.
+        hosts = {"ci-build-debug.yml": "b6g9wm3"}
+        hosts.update({f"ci-build-{mode}.yml": "b5ywjn3" for mode in ("address", "tsan", "ubsan")})
+        for name, host in hosts.items():
+            self.assertEqual(self.load_workflow(name)["labels"]["host"], host, name)
+        for path in sorted(WOODPECKER.glob("*.yml")):
+            workflow = self.load_workflow(path.name)
+            if path.name in hosts:
+                continue
+            producers = [f"{p}.yml" for p in workflow.get("depends_on", []) if f"{p}.yml" in hosts]
+            expected = {hosts[p] for p in producers}
+            self.assertLessEqual(len(expected), 1, path.name)
+            self.assertEqual({workflow["labels"].get("host")} - {None}, expected, path.name)
+
     def test_test_phase_does_not_compile_and_ubsan_build_uses_its_own_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
