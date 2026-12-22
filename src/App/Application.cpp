@@ -520,6 +520,12 @@ std::size_t Internal::documentConstructionLifetimeCountForTesting()
     std::lock_guard lock(app._collaborationServiceLifetimeMutex);
     return app._collaborationServiceLifetimeGates.size();
 }
+std::size_t Internal::documentConstructionActiveLifetimeCountForTesting()
+{
+    auto& app = GetApplication();
+    std::lock_guard lock(app._collaborationServiceLifetimeMutex);
+    return app._activeCollaborationServiceLifetimeGates.size();
+}
 std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
 Internal::documentConstructionGateForTesting(Document& doc)
 {
@@ -580,18 +586,41 @@ Document* Application::newDocument(const char * proposedName, const char * propo
     // create the FreeCAD document
     // Observers may schedule owner-thread work as soon as the document is published.
     // Install the bootstrap label as constructor state before exposing the document.
-    auto doc = new Document(name.c_str(), label.c_str());
-    doc->setStatus(Document::TempDoc, CreateFlags.temporary);
+    auto deleteUnpublishedDocument = [](Document* value) { delete value; };
+    std::unique_ptr<Document, decltype(deleteUnpublishedDocument)> ownedDocument(
+        new Document(name.c_str(), label.c_str()), deleteUnpublishedDocument);
+    auto* doc = ownedDocument.get();
 
-    // add the document to the internal list
-    DocMap[name] = doc;
-    const auto collaborationIdentity = _collaborationRegistry->registerDocument(*doc);
-    doc->collaborationRevisions().bindDocumentIdentity(collaborationIdentity.instanceId,
-                                                       collaborationIdentity.lifecycleEpoch);
-    doc->startExecutionLane(
-        {collaborationIdentity.instanceId, collaborationIdentity.lifecycleEpoch});
-    doc->setCollaborationRevisionPublicationSuppressed(false);
-    activateCollaborationServiceLifetime(doc->collaborationService());
+    try {
+        doc->setStatus(Document::TempDoc, CreateFlags.temporary);
+        const auto collaborationIdentity = _collaborationRegistry->registerDocument(*doc);
+        doc->collaborationRevisions().bindDocumentIdentity(collaborationIdentity.instanceId,
+                                                           collaborationIdentity.lifecycleEpoch);
+        doc->startExecutionLane(
+            {collaborationIdentity.instanceId, collaborationIdentity.lifecycleEpoch});
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        Internal::invokeDocumentRegistrationTestHook(2);
+#endif
+        doc->setCollaborationRevisionPublicationSuppressed(false);
+        activateCollaborationServiceLifetime(doc->collaborationService(), name, *doc);
+    }
+    catch (...) {
+        auto* service = &doc->collaborationService();
+        auto gate = collaborationServiceLifetimeGate(*service);
+        if (gate) {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = true;
+        }
+        _collaborationRegistry->discardUnpublishedDocument(*doc);
+        ownedDocument.reset();
+        if (gate) {
+            std::lock_guard lock(gate->mutex);
+            gate->document = nullptr;
+        }
+        unregisterCollaborationServiceLifetime(service);
+        throw;
+    }
+    ownedDocument.release();
 
     //NOLINTBEGIN
     // clang-format off
@@ -1251,11 +1280,27 @@ void Application::registerCollaborationServiceLifetime(
     position->second->document = &service.document();
 }
 
-void Application::activateCollaborationServiceLifetime(DocumentCollaborationService& service)
+void Application::activateCollaborationServiceLifetime(
+    DocumentCollaborationService& service, const std::string& name, Document& document)
 {
+    // Active gate snapshots share this mutex. Until the document map insertion
+    // succeeds, no other lane can acquire the newly inserted active gate.
     std::lock_guard lock(_collaborationServiceLifetimeMutex);
-    _activeCollaborationServiceLifetimeGates[&service] =
-        _collaborationServiceLifetimeGates.at(&service);
+    // The newly constructed service has never been activated.
+    const auto active = _activeCollaborationServiceLifetimeGates.emplace(
+        &service, _collaborationServiceLifetimeGates.at(&service)).first;
+    try {
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        Internal::invokeDocumentRegistrationTestHook(3);
+#endif
+        // The name was chosen before construction and creation does not invoke
+        // application callbacks until after publication.
+        DocMap.emplace(name, &document);
+    }
+    catch (...) {
+        _activeCollaborationServiceLifetimeGates.erase(active);
+        throw;
+    }
 }
 
 std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
