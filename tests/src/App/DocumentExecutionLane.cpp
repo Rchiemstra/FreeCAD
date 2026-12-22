@@ -812,6 +812,117 @@ TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)
     EXPECT_EQ(direct.status().state, App::DocumentRecomputeState::Completed);
 }
 
+TEST_F(DocumentExecutionLaneTest, NamedRecomputeRejectsMissingTargetsBeforeAnyExecution)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "ExistingTarget"));
+    ASSERT_NE(feature, nullptr);
+    auto execution = doc()->executionHandle();
+    const auto initialCount = feature->ExecCount.getValue();
+
+    for (const auto& names : std::vector<std::vector<std::string>> {
+             {"MissingTarget"}, {"ExistingTarget", "MissingTarget"}}) {
+        auto command = makeRecomputeCommand("");
+        command.recompute->featureIds = names;
+        command.recompute->force = true;
+        const auto outcome = execution.trySubmit(std::move(command));
+        ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+        App::DocumentCommandHandle receipt(outcome.commandId, execution.identity());
+        ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+        EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Failed);
+        EXPECT_NE(receipt.status().diagnostic.find("MissingTarget"), std::string::npos);
+        EXPECT_EQ(feature->ExecCount.getValue(), initialCount);
+    }
+
+    auto all = makeRecomputeCommand("");
+    all.recompute->force = true;
+    const auto outcome = execution.trySubmit(std::move(all));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+    App::DocumentCommandHandle receipt(outcome.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+    EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Completed)
+        << receipt.status().diagnostic;
+    EXPECT_EQ(feature->ExecCount.getValue(), initialCount + 1);
+}
+
+TEST_F(DocumentExecutionLaneTest, NamedRecomputeRejectsRemovedOrReplacedQueuedTarget)
+{
+    auto* unrelated = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "Unaffected"));
+    ASSERT_NE(unrelated, nullptr);
+    const auto unrelatedCount = unrelated->ExecCount.getValue();
+    auto execution = doc()->executionHandle();
+    std::atomic<int> beforeRecompute {0};
+    ::fastsignals::scoped_connection connection = doc()->signalBeforeRecompute.connect(
+        [&](const App::Document&) { beforeRecompute.fetch_add(1, std::memory_order_relaxed); });
+
+    for (const bool replace : {false, true}) {
+        auto* target = doc()->addObject("App::FeatureTest", "QueuedTarget");
+        ASSERT_NE(target, nullptr);
+        auto command = makeRecomputeCommand("queued-target");
+        command.recompute->featureIds = {"Unaffected", "QueuedTarget"};
+        command.recompute->force = true;
+        auto retry = command;
+        App::DocumentCommandSubmitOutcome outcome;
+        App::DocumentCommandSubmitOutcome retryOutcome;
+        App::FeatureTest* replacement = nullptr;
+        doc()->executionLane()->dispatchToOwner([&] {
+            outcome = execution.trySubmit(std::move(command));
+            doc()->removeObject("QueuedTarget");
+            if (replace) {
+                replacement = dynamic_cast<App::FeatureTest*>(
+                    doc()->addObject("App::FeatureTest", "QueuedTarget"));
+                retryOutcome = execution.trySubmit(std::move(retry));
+            }
+        });
+        ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+        if (replace) {
+            ASSERT_NE(replacement, nullptr);
+            EXPECT_EQ(retryOutcome.result, App::DocumentCommandSubmitResult::Busy);
+        }
+        App::DocumentCommandHandle receipt(outcome.commandId, execution.identity());
+        ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+        const auto snapshot = receipt.status();
+        EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+        EXPECT_FALSE(snapshot.conflicts.empty());
+        EXPECT_EQ(beforeRecompute.load(std::memory_order_relaxed), 0);
+        EXPECT_EQ(unrelated->ExecCount.getValue(), unrelatedCount);
+        if (replacement) {
+            EXPECT_EQ(replacement->ExecCount.getValue(), 0);
+            doc()->removeObject("QueuedTarget");
+        }
+    }
+}
+
+TEST_F(DocumentExecutionLaneTest, NamedRecomputeValidatesCallerObservationsBeforeJoining)
+{
+    auto execution = doc()->executionHandle();
+    auto invalid = makeRecomputeCommand("");
+    invalid.recompute->featureIds = {""};
+    EXPECT_EQ(execution.trySubmit(std::move(invalid)).result,
+              App::DocumentCommandSubmitResult::Unsupported);
+
+    ASSERT_NE(doc()->addObject("App::FeatureTest", "ObservedTarget"), nullptr);
+    auto command = makeRecomputeCommand("observed-target");
+    command.recompute->featureIds = {"ObservedTarget"};
+    command.expectedRevisions = doc()->collaborationRevisions().capture(
+        {App::DocumentRevisionKey::objectExistence("ObservedTarget")});
+    auto retry = command;
+    App::DocumentCommandSubmitOutcome first;
+    App::DocumentCommandSubmitOutcome second;
+    doc()->executionLane()->dispatchToOwner([&] {
+        first = execution.trySubmit(std::move(command));
+        doc()->removeObject("ObservedTarget");
+        second = execution.trySubmit(std::move(retry));
+    });
+    ASSERT_EQ(first.result, App::DocumentCommandSubmitResult::Accepted);
+    EXPECT_EQ(second.result, App::DocumentCommandSubmitResult::Conflict);
+    EXPECT_FALSE(second.conflicts.empty());
+    App::DocumentCommandHandle receipt(first.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+    EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Failed);
+}
+
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)
 {
     auto handle = doc()->executionHandle();
