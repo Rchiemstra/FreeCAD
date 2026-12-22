@@ -65,6 +65,7 @@ class ConsoleObserverFile;
 namespace App
 {
 
+class Application;
 class Document;
 class DocumentObject;
 class DocumentCollaborationService;
@@ -84,6 +85,7 @@ struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
 class DocumentCollaborationServiceTestAccess;
+class DocumentLifetimeHandle;
 class PreparedLabelReferenceUpdates;
 struct CollaborationServiceLifetimeGate;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
@@ -91,6 +93,7 @@ using DocumentConstructionTestHook = void (*)(Document&, int, const char*, void*
 AppExport void setDocumentConstructionTestHook(DocumentConstructionTestHook, void*) noexcept;
 AppExport void setDocumentConstructionDirectoryOutcomeForTesting(int) noexcept;
 AppExport std::size_t documentConstructionLifetimeCountForTesting();
+AppExport std::size_t documentConstructionActiveLifetimeCountForTesting();
 AppExport std::shared_ptr<CollaborationServiceLifetimeGate> documentConstructionGateForTesting(Document&);
 AppExport bool documentConstructionRegisteredForTesting(const DocumentCollaborationService*);
 #endif
@@ -1109,11 +1112,13 @@ private:
     std::map<std::string,std::set<std::string> > _docReloadAttempts;
 
     void registerCollaborationServiceLifetime(DocumentCollaborationService& service);
-    void activateCollaborationServiceLifetime(DocumentCollaborationService& service);
+    void activateCollaborationServiceLifetime(
+        DocumentCollaborationService& service, const std::string& name, Document& document);
     [[nodiscard]] std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
     collaborationServiceLifetimeGate(const DocumentCollaborationService& service);
     [[nodiscard]] std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
     activeCollaborationServiceLifetimeGates() const;
+    friend class Internal::DocumentLifetimeHandle;
     friend class ApplicationPy;
     friend class DocumentObject;
     friend class ObjectIdentifier;
@@ -1131,6 +1136,7 @@ private:
     friend class Internal::PreparedLabelReferenceUpdates;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
     friend std::size_t Internal::documentConstructionLifetimeCountForTesting();
+    friend std::size_t Internal::documentConstructionActiveLifetimeCountForTesting();
     friend std::shared_ptr<Internal::CollaborationServiceLifetimeGate> Internal::documentConstructionGateForTesting(Document&);
     friend bool Internal::documentConstructionRegisteredForTesting(const DocumentCollaborationService*);
 #endif

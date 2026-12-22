@@ -18,7 +18,7 @@ class DocumentCommandHandle(PyObjectBase):
         """Return a read-only snapshot; save_result is present once a Save As returns an outcome.
 
         The result has the same fields as Document.saveAsWithOutcome(). It remains
-        available within the bounded terminal-command archive.
+        available while this Python handle is retained.
         """
         ...
 

@@ -14,6 +14,7 @@ namespace App
 
 class Document;
 class DocumentExecutionLane;
+namespace Internal { struct DocumentCommandReceipt; struct RetainedCommandSubmitter; }
 
 /**
  * Thread-safe, GUI-facing document reference.
@@ -50,6 +51,9 @@ public:
 
 private:
     friend class DocumentExecutionLane;
+    friend struct Internal::RetainedCommandSubmitter;
+    DocumentCommandSubmitOutcome trySubmitRetained(
+        DocumentCommand command, std::shared_ptr<Internal::DocumentCommandReceipt>* receipt);
 
     struct State
     {
