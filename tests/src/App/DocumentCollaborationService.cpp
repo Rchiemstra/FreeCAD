@@ -229,6 +229,14 @@ public:
             hook, std::memory_order_release);
     }
 
+    static DocumentCommitResult commitRecompute(
+        DocumentCollaborationService& service,
+        const std::string& sessionId,
+        const PreparedEdit& edit)
+    {
+        return service.commitRecomputeEdit(sessionId, edit);
+    }
+
     static DocumentCommitResult serializeAtomic(
         DocumentCollaborationService& service,
         CollaborationAtomicCompatibilityCallback callback,
@@ -4941,6 +4949,77 @@ TEST_F(DocumentCollaborationServiceTest, workerSetterObserverCommitIsRefused)
     auto retry = prepare("setter-observer-retry", "Committed");
     const auto result = _document->collaborationService().commitEdit(_session.sessionId(), retry);
     EXPECT_EQ(result.status, DocumentCommitStatus::Committed);
+}
+
+TEST_F(DocumentCollaborationServiceTest, workerSetterObserverCompatibilityCommitIsRefused)
+{
+    RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS(
+        "workerSetterObserverCompatibilityCommitIsRefused",
+        "workerSetterObserverCompatibilityCommitIsRefused",
+        std::chrono::seconds(15)
+    );
+    ASSERT_NE(_document->executionLane(), nullptr);
+    std::atomic<bool> observed {false};
+    std::atomic<int> calls {0};
+    DocumentCommitStatus status = DocumentCommitStatus::Committed;
+    auto connection = _target->signalBeforeChange.connect(
+        [&](const DocumentObject&, const Property& property) {
+            if (&property == &_target->Label) {
+                observed.store(true);
+                status = _document->collaborationService()
+                             .commitCompatibilityMutation({}, [&] { ++calls; }).status;
+            }
+        });
+    auto worker = std::async(std::launch::async, [&] { _target->Label.setValue("Setter"); });
+    if (worker.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        != std::future_status::ready) {
+        terminateIsolatedChildOnTimeout("setter observer compatibility commit deadlocked");
+    }
+    worker.get();
+    EXPECT_TRUE(observed.load());
+    EXPECT_EQ(status, DocumentCommitStatus::Busy);
+    EXPECT_EQ(calls.load(), 0);
+    EXPECT_STREQ(_target->Label.getValue(), "Setter");
+    connection.disconnect();
+    const auto result = _document->collaborationService().commitCompatibilityMutation(
+        {}, [&] { ++calls; });
+    EXPECT_EQ(result.status, DocumentCommitStatus::Committed);
+    EXPECT_EQ(calls.load(), 1);
+}
+
+TEST_F(DocumentCollaborationServiceTest, workerSetterObserverRecomputeCommitIsRefused)
+{
+    RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS(
+        "workerSetterObserverRecomputeCommitIsRefused",
+        "workerSetterObserverRecomputeCommitIsRefused",
+        std::chrono::seconds(15)
+    );
+    ASSERT_NE(_document->executionLane(), nullptr);
+    auto prepared = prepare("setter-observer-recompute", "Committed");
+    std::atomic<bool> observed {false};
+    DocumentCommitStatus status = DocumentCommitStatus::Committed;
+    auto connection = _target->signalBeforeChange.connect(
+        [&](const DocumentObject&, const Property& property) {
+            if (&property == &_target->Label) {
+                observed.store(true);
+                status = Internal::DocumentCollaborationServiceTestAccess::commitRecompute(
+                    _document->collaborationService(), _session.sessionId(), prepared).status;
+            }
+        });
+    auto worker = std::async(std::launch::async, [&] { _target->Label.setValue("Setter"); });
+    if (worker.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        != std::future_status::ready) {
+        terminateIsolatedChildOnTimeout("setter observer recompute commit deadlocked");
+    }
+    worker.get();
+    EXPECT_TRUE(observed.load());
+    EXPECT_EQ(status, DocumentCommitStatus::Busy);
+    EXPECT_STREQ(_target->Label.getValue(), "Setter");
+    connection.disconnect();
+    auto retry = prepare("setter-observer-recompute-retry", "Committed");
+    const auto result = Internal::DocumentCollaborationServiceTestAccess::commitRecompute(
+        _document->collaborationService(), _session.sessionId(), retry);
+    EXPECT_EQ(result.status, DocumentCommitStatus::Committed) << result.message;
 }
 
 #undef RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS

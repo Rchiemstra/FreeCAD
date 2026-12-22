@@ -157,6 +157,13 @@ std::vector<App::DocumentRevisionObservation> captureExpectedForDependencies(
     return expected;
 }
 
+bool setterBlocksSynchronousCommit(const App::Document& document)
+{
+    // The owner cannot drain a setter that is waiting for its dispatch.
+    return !document.isCollaborationOwnerThread()
+        && App::Internal::callerHasAmbientPropertySetter();
+}
+
 App::DocumentCommitResult rejectedCommit(App::DocumentCommitStatus status,
                                          const App::PreparedEdit& edit,
                                          std::string message)
@@ -1518,9 +1525,7 @@ DocumentCommitResult DocumentCollaborationService::commitEdit(const std::string&
     if (auto rejected = rejectSerializedCompatibilityDispatch(edit.operationId())) {
         return std::move(*rejected);
     }
-    // A setter observer cannot synchronously dispatch a commit: the owner
-    // would wait for the setter span that is waiting for this dispatch.
-    if (!collaborationOwnerThread(_document) && Internal::callerHasAmbientPropertySetter()) {
+    if (setterBlocksSynchronousCommit(_document)) {
         return rejectedCommit(DocumentCommitStatus::Busy,
                               edit,
                               "a property setter on this thread prevents synchronous commit");
@@ -1605,6 +1610,11 @@ DocumentCommitResult DocumentCollaborationService::commitRecomputeEdit(
     }
     if (auto rejected = rejectSerializedCompatibilityDispatch(edit.operationId())) {
         return std::move(*rejected);
+    }
+    if (setterBlocksSynchronousCommit(_document)) {
+        return rejectedCommit(DocumentCommitStatus::Busy,
+                              edit,
+                              "a property setter on this thread prevents synchronous commit");
     }
     return DocumentCollaborationService::invokeCollaborationOnDocumentThread<DocumentCommitResult>(
         _document,
@@ -1706,6 +1716,12 @@ DocumentCommitResult DocumentCollaborationService::commitCompatibilityMutationWi
     }
     if (auto rejected = rejectSerializedCompatibilityDispatch(rejectedOperationId)) {
         return std::move(*rejected);
+    }
+    if (setterBlocksSynchronousCommit(_document)) {
+        return rejectedCompatibilityCommit(
+            DocumentCommitStatus::Busy,
+            rejectedOperationId,
+            "a property setter on this thread prevents synchronous commit");
     }
     return DocumentCollaborationService::invokeCollaborationOnDocumentThread<DocumentCommitResult>(
         _document,
