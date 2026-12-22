@@ -20,6 +20,7 @@
 #include <App/RecomputeHandle.h>
 #include <App/RecomputeHandlePy.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
+#include <App/private/DocumentCommandReceipt.h>
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
@@ -502,8 +503,7 @@ protected:
             throw std::runtime_error("blocking lane recompute did not start");
         }
         App::DocumentCommandHandle command(outcome.commandId, execution.identity());
-        // The blocking test adapter submits a coordinator ID of its own.
-        // Observe after the owner's first pump has published that stable ID.
+        // Observe after the owner has submitted the reserved ID to the coordinator.
         auto observed = doc()->executionLane()->postToOwner([command] { return command.status(); });
         if (observed.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) {
             throw std::runtime_error("owner did not publish the blocking recompute");
@@ -810,6 +810,117 @@ TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)
     EXPECT_EQ(snapshot.recompute->state, App::DocumentCommandRecomputeState::Completed);
     App::RecomputeHandle direct(*doc(), snapshot.recompute->id);
     EXPECT_EQ(direct.status().state, App::DocumentRecomputeState::Completed);
+}
+
+TEST_F(DocumentExecutionLaneTest, NamedRecomputeRejectsMissingTargetsBeforeAnyExecution)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "ExistingTarget"));
+    ASSERT_NE(feature, nullptr);
+    auto execution = doc()->executionHandle();
+    const auto initialCount = feature->ExecCount.getValue();
+
+    for (const auto& names : std::vector<std::vector<std::string>> {
+             {"MissingTarget"}, {"ExistingTarget", "MissingTarget"}}) {
+        auto command = makeRecomputeCommand("");
+        command.recompute->featureIds = names;
+        command.recompute->force = true;
+        const auto outcome = execution.trySubmit(std::move(command));
+        ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+        App::DocumentCommandHandle receipt(outcome.commandId, execution.identity());
+        ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+        EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Failed);
+        EXPECT_NE(receipt.status().diagnostic.find("MissingTarget"), std::string::npos);
+        EXPECT_EQ(feature->ExecCount.getValue(), initialCount);
+    }
+
+    auto all = makeRecomputeCommand("");
+    all.recompute->force = true;
+    const auto outcome = execution.trySubmit(std::move(all));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+    App::DocumentCommandHandle receipt(outcome.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+    EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Completed)
+        << receipt.status().diagnostic;
+    EXPECT_EQ(feature->ExecCount.getValue(), initialCount + 1);
+}
+
+TEST_F(DocumentExecutionLaneTest, NamedRecomputeRejectsRemovedOrReplacedQueuedTarget)
+{
+    auto* unrelated = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "Unaffected"));
+    ASSERT_NE(unrelated, nullptr);
+    const auto unrelatedCount = unrelated->ExecCount.getValue();
+    auto execution = doc()->executionHandle();
+    std::atomic<int> beforeRecompute {0};
+    ::fastsignals::scoped_connection connection = doc()->signalBeforeRecompute.connect(
+        [&](const App::Document&) { beforeRecompute.fetch_add(1, std::memory_order_relaxed); });
+
+    for (const bool replace : {false, true}) {
+        auto* target = doc()->addObject("App::FeatureTest", "QueuedTarget");
+        ASSERT_NE(target, nullptr);
+        auto command = makeRecomputeCommand("queued-target");
+        command.recompute->featureIds = {"Unaffected", "QueuedTarget"};
+        command.recompute->force = true;
+        auto retry = command;
+        App::DocumentCommandSubmitOutcome outcome;
+        App::DocumentCommandSubmitOutcome retryOutcome;
+        App::FeatureTest* replacement = nullptr;
+        doc()->executionLane()->dispatchToOwner([&] {
+            outcome = execution.trySubmit(std::move(command));
+            doc()->removeObject("QueuedTarget");
+            if (replace) {
+                replacement = dynamic_cast<App::FeatureTest*>(
+                    doc()->addObject("App::FeatureTest", "QueuedTarget"));
+                retryOutcome = execution.trySubmit(std::move(retry));
+            }
+        });
+        ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+        if (replace) {
+            ASSERT_NE(replacement, nullptr);
+            EXPECT_EQ(retryOutcome.result, App::DocumentCommandSubmitResult::Busy);
+        }
+        App::DocumentCommandHandle receipt(outcome.commandId, execution.identity());
+        ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+        const auto snapshot = receipt.status();
+        EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+        EXPECT_FALSE(snapshot.conflicts.empty());
+        EXPECT_EQ(beforeRecompute.load(std::memory_order_relaxed), 0);
+        EXPECT_EQ(unrelated->ExecCount.getValue(), unrelatedCount);
+        if (replacement) {
+            EXPECT_EQ(replacement->ExecCount.getValue(), 0);
+            doc()->removeObject("QueuedTarget");
+        }
+    }
+}
+
+TEST_F(DocumentExecutionLaneTest, NamedRecomputeValidatesCallerObservationsBeforeJoining)
+{
+    auto execution = doc()->executionHandle();
+    auto invalid = makeRecomputeCommand("");
+    invalid.recompute->featureIds = {""};
+    EXPECT_EQ(execution.trySubmit(std::move(invalid)).result,
+              App::DocumentCommandSubmitResult::Unsupported);
+
+    ASSERT_NE(doc()->addObject("App::FeatureTest", "ObservedTarget"), nullptr);
+    auto command = makeRecomputeCommand("observed-target");
+    command.recompute->featureIds = {"ObservedTarget"};
+    command.expectedRevisions = doc()->collaborationRevisions().capture(
+        {App::DocumentRevisionKey::objectExistence("ObservedTarget")});
+    auto retry = command;
+    App::DocumentCommandSubmitOutcome first;
+    App::DocumentCommandSubmitOutcome second;
+    doc()->executionLane()->dispatchToOwner([&] {
+        first = execution.trySubmit(std::move(command));
+        doc()->removeObject("ObservedTarget");
+        second = execution.trySubmit(std::move(retry));
+    });
+    ASSERT_EQ(first.result, App::DocumentCommandSubmitResult::Accepted);
+    EXPECT_EQ(second.result, App::DocumentCommandSubmitResult::Conflict);
+    EXPECT_FALSE(second.conflicts.empty());
+    App::DocumentCommandHandle receipt(first.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(30s)));
+    EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Failed);
 }
 
 TEST_F(DocumentExecutionLaneTest, SkipRecomputePreservesAdmissionId)
@@ -1224,6 +1335,43 @@ TEST_F(DocumentExecutionLaneTest, RecomputeHandleStatusDoesNotBlockNonOwner)
         std::this_thread::sleep_for(1ms);
     }
     EXPECT_TRUE(statusReturned.load(std::memory_order_acquire));
+}
+
+TEST_F(DocumentExecutionLaneTest, LaneStallRecomputePreservesAdmissionId)
+{
+    _blocking->reset();
+    App::DocumentRecomputeId admittedId {0};
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    auto command = lane->dispatchToOwner([&] {
+        auto execution = doc()->executionHandle();
+        const auto outcome = execution.trySubmit(makeLaneBlockingRecomputeCommand());
+        if (outcome.result != App::DocumentCommandSubmitResult::Accepted) {
+            throw std::runtime_error("blocking lane recompute was not accepted");
+        }
+        App::DocumentCommandHandle admitted(outcome.commandId, execution.identity());
+        const auto snapshot = admitted.status();
+        if (!snapshot.recompute || snapshot.recompute->id == 0) {
+            throw std::runtime_error("blocking lane recompute has no admission id");
+        }
+        admittedId = static_cast<App::DocumentRecomputeId>(snapshot.recompute->id);
+        EXPECT_FALSE(doc()->recomputeCoordinator().status(admittedId).has_value());
+        return admitted;
+    });
+
+    ASSERT_TRUE(_blocking->waitUntilStarted(tests::scaledTimeout(5s)));
+    const auto job = doc()->recomputeCoordinator().status(admittedId);
+    ASSERT_TRUE(job.has_value());
+    EXPECT_EQ(job->id, admittedId);
+    EXPECT_FALSE(job->terminal());
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    const auto snapshot = command.status();
+    ASSERT_TRUE(snapshot.recompute);
+    EXPECT_EQ(snapshot.recompute->id, admittedId);
+    const auto completed = App::RecomputeHandle(*doc(), admittedId).wait(0ms);
+    EXPECT_EQ(completed.id, admittedId);
+    EXPECT_EQ(completed.state, App::DocumentRecomputeState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitDoesNotDeadlockNonOwner)
@@ -2416,6 +2564,291 @@ TEST_F(DocumentExecutionLaneTest, EditCommandRollsBackOnUnknownObject)
     EXPECT_NE(std::find(undoNames.begin(), undoNames.end(), "Edit"), undoNames.end());
     ASSERT_TRUE(doc()->undo());
     EXPECT_EQ(feature->Integer.getValue(), 1);
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(DocumentExecutionLaneTest, StaleCoalescedAdmissionDoesNotBindReceipt)
+{
+    _blocking->reset();
+    auto execution = doc()->executionHandle();
+    auto command = makeLaneBlockingRecomputeCommand();
+    const auto key = App::DocumentRevisionKey::documentStructure();
+    command.expectedRevisions = doc()->collaborationRevisions().capture({key});
+    auto first = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    const auto accepted = App::Internal::submitRetainedForTesting(execution, command, first);
+    ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+    ASSERT_TRUE(_blocking->waitUntilStarted());
+    (void)doc()->collaborationRevisions().publish({key});
+    auto refused = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    const auto result = App::Internal::submitRetainedForTesting(execution, command, refused);
+    EXPECT_EQ(result.result, App::DocumentCommandSubmitResult::Conflict);
+    EXPECT_FALSE(refused);
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 1U);
+    _blocking->release();
+    App::DocumentCommandHandle handle(accepted.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(handle, 30s));
+}
+
+TEST_F(DocumentExecutionLaneTest, RetainedCoalescedAdmissionSharesAndReleasesReceipt)
+{
+    _blocking->reset();
+    auto execution = doc()->executionHandle();
+    auto first = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    auto second = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    const auto accepted = App::Internal::submitRetainedForTesting(
+        execution, makeLaneBlockingRecomputeCommand(), first);
+    ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+    ASSERT_TRUE(_blocking->waitUntilStarted());
+    App::Internal::failNextReceiptBindingForTesting();
+    EXPECT_THROW(App::Internal::submitRetainedForTesting(
+                     execution, makeLaneBlockingRecomputeCommand(), second),
+                 std::bad_alloc);
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 1U);
+    const auto joined = App::Internal::submitRetainedForTesting(
+        execution, makeLaneBlockingRecomputeCommand(), second);
+    ASSERT_TRUE(joined.accepted()) << joined.diagnostic;
+    EXPECT_EQ(joined.commandId, accepted.commandId);
+    EXPECT_EQ(first, second);
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 1U);
+    auto rejectedReceipt = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    const auto rejected = App::Internal::submitRetainedForTesting(
+        execution, makeKindCommand(App::DocumentCommandKind::Undo), rejectedReceipt);
+    EXPECT_EQ(rejected.result, App::DocumentCommandSubmitResult::Busy);
+    EXPECT_FALSE(rejectedReceipt);
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 1U);
+    std::weak_ptr<App::Internal::DocumentCommandReceipt> weak = first;
+    first.reset();
+    _blocking->release();
+    App::DocumentCommandHandle command(accepted.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(command, 30s));
+    {
+        std::lock_guard lock(second->mutex);
+        ASSERT_TRUE(second->terminal);
+        EXPECT_EQ(second->terminal->id, accepted.commandId);
+        EXPECT_TRUE(second->terminal->terminal());
+    }
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 0U);
+    second.reset();
+    EXPECT_TRUE(weak.expired());
+}
+
+TEST_F(DocumentExecutionLaneTest, ReleasedReceiptBeforeCompletionCleansRouting)
+{
+    _blocking->reset();
+    auto execution = doc()->executionHandle();
+    auto receipt = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    const auto accepted = App::Internal::submitRetainedForTesting(
+        execution, makeLaneBlockingRecomputeCommand(), receipt);
+    ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+    ASSERT_TRUE(_blocking->waitUntilStarted());
+    std::weak_ptr<App::Internal::DocumentCommandReceipt> weak = receipt;
+    receipt.reset();
+    EXPECT_TRUE(weak.expired());
+    _blocking->release();
+    App::DocumentCommandHandle command(accepted.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(command, 30s));
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 0U);
+}
+
+TEST_F(DocumentExecutionLaneTest, ReceiptBindingFailureDoesNotAdmitCommand)
+{
+    auto execution = doc()->executionHandle();
+    auto receipt = std::make_shared<App::Internal::DocumentCommandReceipt>();
+    App::Internal::failNextReceiptBindingForTesting();
+    EXPECT_THROW(App::Internal::submitRetainedForTesting(
+                     execution, makeKindCommand(App::DocumentCommandKind::Undo), receipt),
+                 std::bad_alloc);
+    EXPECT_EQ(App::Internal::pendingReceiptsForTesting(execution.instanceId()), 0U);
+    const auto outcome = execution.trySubmit(makeKindCommand(App::DocumentCommandKind::Undo));
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    App::DocumentCommandHandle command(outcome.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(command, 30s));
+}
+#endif
+
+TEST_F(DocumentExecutionLaneTest, PythonCommandReceiptReportsLiveProgress)
+{
+    struct Gate
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered {false};
+        bool release {false};
+    };
+    auto gate = std::make_shared<Gate>();
+    auto held = doc()->executionLane()->postToOwner([gate] {
+        std::unique_lock lock(gate->mutex);
+        gate->entered = true;
+        gate->cv.notify_all();
+        gate->cv.wait(lock, [&] { return gate->release; });
+    });
+    Base::ScopeGuard release([gate] {
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->release = true;
+        }
+        gate->cv.notify_all();
+    });
+    {
+        std::unique_lock lock(gate->mutex);
+        ASSERT_TRUE(gate->cv.wait_for(lock, 30s, [&] { return gate->entered; }));
+    }
+    const auto script = std::string(R"PY(
+import FreeCAD as App
+_receipt509live = App.getDocument(")PY") + _docName + R"PY(").undoAsync()
+assert not _receipt509live.done()
+assert not _receipt509live.status()['terminal']
+assert 0.0 <= _receipt509live.progress() <= 1.0
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+    unsigned long long id = 0;
+    {
+        Base::PyGILStateLocker gil;
+        auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
+        auto* receipt = PyDict_GetItemString(globals, "_receipt509live");
+        ASSERT_NE(receipt, nullptr);
+        auto* value = PyObject_CallMethod(receipt, "id", nullptr);
+        ASSERT_NE(value, nullptr);
+        id = PyLong_AsUnsignedLongLong(value);
+        Py_DECREF(value);
+        ASSERT_FALSE(PyErr_Occurred());
+    }
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->release = true;
+    }
+    gate->cv.notify_all();
+    held.get();
+    App::DocumentCommandHandle command(id, doc()->executionHandle().identity());
+    ASSERT_TRUE(waitForTerminal(command, 30s));
+    ASSERT_NO_THROW(Base::Interpreter().runString(
+        "assert _receipt509live.done()\n"
+        "assert 0.0 <= _receipt509live.progress() <= 1.0\n"
+        "del _receipt509live\n"));
+}
+
+TEST_F(DocumentExecutionLaneTest, PythonCloseReceiptRemainsAvailableAfterClose)
+{
+    const auto name = App::GetApplication().getUniqueDocumentName("receipt509-close");
+    auto* closing = App::GetApplication().newDocument(name.c_str(), "testUser");
+    ASSERT_NE(closing, nullptr);
+    const auto identity = closing->executionHandle().identity();
+    Base::ScopeGuard cleanup([name] { closeDocumentAllowingLaneWait(name.c_str()); });
+    const auto script = std::string(R"PY(
+import FreeCAD as App
+_receipt509close = App.getDocument(")PY") + name + R"PY(").closeAsync()
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+    unsigned long long id = 0;
+    {
+        Base::PyGILStateLocker gil;
+        auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
+        auto* receipt = PyDict_GetItemString(globals, "_receipt509close");
+        ASSERT_NE(receipt, nullptr);
+        auto* value = PyObject_CallMethod(receipt, "id", nullptr);
+        ASSERT_NE(value, nullptr);
+        id = PyLong_AsUnsignedLongLong(value);
+        Py_DECREF(value);
+        ASSERT_FALSE(PyErr_Occurred());
+    }
+    App::DocumentCommandHandle command(id, identity);
+    ASSERT_TRUE(waitForTerminal(command, 30s));
+    ASSERT_NO_THROW(Base::Interpreter().runString(
+        "assert _receipt509close.done()\n"
+        "assert _receipt509close.status()['state'] == 'Completed'\n"
+        "assert 'save_result' not in _receipt509close.status()\n"
+        "del _receipt509close\n"));
+}
+
+TEST_F(DocumentExecutionLaneTest, PythonCommandReceiptRejectsBusyAdmission)
+{
+    _blocking->reset();
+    auto execution = doc()->executionHandle();
+    const auto accepted = execution.trySubmit(makeLaneBlockingRecomputeCommand());
+    ASSERT_TRUE(accepted.accepted());
+    ASSERT_TRUE(_blocking->waitUntilStarted());
+    const auto script = std::string(R"PY(
+import FreeCAD as App
+try:
+    App.getDocument(")PY") + _docName + R"PY(").undoAsync()
+except RuntimeError as error:
+    assert 'busy' in str(error).lower(), str(error)
+else:
+    raise AssertionError('busy command unexpectedly accepted')
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+    _blocking->release();
+    App::DocumentCommandHandle command(accepted.commandId, execution.identity());
+    ASSERT_TRUE(waitForTerminal(command, 30s));
+}
+
+TEST_F(DocumentExecutionLaneTest, PythonCommandReceiptSurvivesHistoryAndClosedDocumentEviction)
+{
+    struct Cleanup
+    {
+        ~Cleanup()
+        {
+            try {
+                Base::Interpreter().runString(
+                    "if '_receipt509' in globals():\n"
+                    "    _receipt509['tmp'].cleanup()\n"
+                    "    del _receipt509\n");
+            }
+            catch (...) {}
+        }
+    } cleanup;
+    const auto identity = doc()->executionHandle().identity();
+    const std::string setup = std::string(R"PY(
+import FreeCAD as App
+import tempfile, os
+_receipt509 = {'tmp': tempfile.TemporaryDirectory(prefix='receipt509-')}
+_receipt509['doc'] = App.getDocument(")PY") + _docName + R"PY(")
+_receipt509['handle'] = _receipt509['doc'].saveAsync(
+    os.path.join(_receipt509['tmp'].name, 'retained.FCStd'))
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(setup.c_str()));
+    unsigned long long id = 0;
+    {
+        Base::PyGILStateLocker gil;
+        auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
+        auto* state = PyDict_GetItemString(globals, "_receipt509");
+        ASSERT_NE(state, nullptr);
+        auto* receipt = PyDict_GetItemString(state, "handle");
+        ASSERT_NE(receipt, nullptr);
+        auto* value = PyObject_CallMethod(receipt, "id", nullptr);
+        ASSERT_NE(value, nullptr);
+        id = PyLong_AsUnsignedLongLong(value);
+        Py_DECREF(value);
+        ASSERT_FALSE(PyErr_Occurred());
+    }
+    App::DocumentCommandHandle first(id, identity);
+    ASSERT_TRUE(waitForTerminal(first, 30s));
+    ASSERT_EQ(first.status().state, App::DocumentCommandState::Completed);
+    ASSERT_NE(first.saveOutcome(), nullptr);
+    ASSERT_NO_THROW(Base::Interpreter().runString(
+        "_receipt509['expected'] = _receipt509['handle'].status()\n"
+        "assert _receipt509['expected']['save_result']['success']\n"));
+
+    auto execution = doc()->executionHandle();
+    for (int i = 0; i < 65; ++i) {
+        auto outcome = execution.trySubmit(makeKindCommand(App::DocumentCommandKind::Undo));
+        ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+        App::DocumentCommandHandle command(outcome.commandId, identity);
+        ASSERT_TRUE(waitForTerminal(command, 30s));
+    }
+    ASSERT_NO_THROW(Base::Interpreter().runString(
+        "assert _receipt509['handle'].status() == _receipt509['expected']\n"
+        "assert _receipt509['handle'].done()\n"));
+    closeDocumentAllowingLaneWait(_docName.c_str());
+    _doc = nullptr;
+    for (int i = 0; i < 33; ++i) {
+        const auto name = App::GetApplication().getUniqueDocumentName("receipt509-churn");
+        ASSERT_NE(App::GetApplication().newDocument(name.c_str(), "testUser"), nullptr);
+        closeDocumentAllowingLaneWait(name.c_str());
+    }
+    ASSERT_NO_THROW(Base::Interpreter().runString(
+        "assert _receipt509['handle'].status() == _receipt509['expected']\n"
+        "assert _receipt509['handle'].done()\n"));
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
