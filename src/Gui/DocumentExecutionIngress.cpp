@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "DocumentExecutionIngress.h"
+#include "DocumentSaveFailureMessage.h"
 
 #include "Application.h"
 #include "AutoSaver.h"
@@ -428,6 +429,34 @@ void resumePendingClose(Gui::Document* guiDocument,
 
 }  // namespace
 
+QString documentSaveFailureMessage(
+    const QString& documentName,
+    const App::DocumentSaveOutcome* outcome,
+    bool pendingClose
+)
+{
+    const bool changedOnDisk = outcome && outcome->errorCode == "DESTINATION_CHANGED";
+    if (changedOnDisk) {
+        const auto message
+            = QCoreApplication::translate(
+                  "Gui::DocumentExecutionIngress",
+                  "Save of document '%1' was cancelled because the file changed on disk. "
+                  "Use Save As to preserve both versions."
+            )
+                  .arg(documentName);
+        return pendingClose ? message + QLatin1Char(' ')
+                + QCoreApplication::translate("Gui::DocumentExecutionIngress", "Close without saving?")
+                            : message;
+    }
+    const auto message = pendingClose
+        ? QCoreApplication::translate(
+              "Gui::DocumentExecutionIngress",
+              "Failed to save document '%1'. Close without saving?"
+          )
+        : QCoreApplication::translate("Gui::DocumentExecutionIngress", "Save of document '%1' failed.");
+    return message.arg(documentName);
+}
+
 void scheduleSaveCommandCompletion(
     const char* appDocumentName,
     App::DocumentRevisionIdentityBinding documentIdentity,
@@ -452,35 +481,28 @@ void scheduleSaveCommandCompletion(
                                                  : Gui::Document::PendingLaneCloseKind::None;
             if (action == SaveCommandCompletionAction::Failed) {
                 const auto saveOutcome = commandHandle->saveOutcome();
-                const bool changedOnDisk = saveOutcome
-                    && saveOutcome->errorCode == "DESTINATION_CHANGED";
                 FC_ERR("Document Save "
                        << App::documentCommandStateName(snapshot.state) << ": "
                        << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
                                                        : snapshot.diagnostic));
                 if (auto* window = getMainWindow()) {
-                    const QString message = changedOnDisk
-                        ? QCoreApplication::translate(
-                              "Gui::DocumentExecutionIngress",
-                              "Save of document '%1' was cancelled because the file changed on "
-                              "disk. "
-                              "Use Save As to preserve both versions."
-                          )
-                        : QCoreApplication::translate(
-                              "Gui::DocumentExecutionIngress",
-                              "Save of document '%1' failed."
-                          );
-                    window->showMessage(message.arg(QString::fromStdString(documentName)), 5000);
+                    window->showMessage(
+                        documentSaveFailureMessage(
+                            QString::fromStdString(documentName),
+                            saveOutcome.get(),
+                            false
+                        ),
+                        5000
+                    );
                 }
                 // Pending close was already cleared. Offer discard of this document
                 // only, or of the application close, matching what was requested.
                 if (pendingKind != Gui::Document::PendingLaneCloseKind::None) {
-                    const QString docName =
-                        QString::fromStdString(documentName);
-                    const QString text = QCoreApplication::translate(
-                        "Gui::DocumentExecutionIngress",
-                        "Failed to save document '%1'. Close without saving?")
-                        .arg(docName);
+                    const QString text = documentSaveFailureMessage(
+                        QString::fromStdString(documentName),
+                        saveOutcome.get(),
+                        true
+                    );
                     QMessageBox box(
                         QMessageBox::Warning,
                         QCoreApplication::translate(

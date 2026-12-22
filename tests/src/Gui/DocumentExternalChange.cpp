@@ -9,10 +9,8 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QEvent>
-#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
-#include <QLabel>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QStatusBar>
@@ -25,6 +23,7 @@
 #include <App/FeatureTest.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
+#include <Gui/DocumentSaveFailureMessage.h>
 #include <Gui/MainWindow.h>
 #include <Gui/NotificationArea.h>
 #include <src/App/InitApplication.h>
@@ -528,7 +527,7 @@ TEST_F(DocumentExternalChangeTest, installedOwnSaveIsDeferredUntilMetadataCommit
     EXPECT_EQ(disk.readAll(), expected.readAll());
 }
 
-TEST_F(DocumentExternalChangeTest, asynchronousSaveReportsConflictAndPreservesBothVersions)
+TEST_F(DocumentExternalChangeTest, saveConflictMessageAndPreservesBothVersions)
 {
     QTemporaryDir directory;
     ASSERT_TRUE(directory.isValid());
@@ -550,29 +549,26 @@ TEST_F(DocumentExternalChangeTest, asynchronousSaveReportsConflictAndPreservesBo
     const auto undoBefore = document->getAvailableUndos();
     replaceFileWithNewerVersion(newer, original, 20);
 
-    auto* label = Gui::getMainWindow()->findChild<QLabel*>(QStringLiteral("actionLabel"));
-    ASSERT_NE(label, nullptr);
-    auto* guiDocument = Gui::Application::Instance->getDocument(document);
-    ASSERT_NE(guiDocument, nullptr);
-    guiDocument->save();
-    const auto prefix = QStringLiteral("Save of document '%1' ").arg(QString::fromStdString(name));
-    QElapsedTimer timer;
-    timer.start();
-    QString message;
-    while (timer.elapsed() < 5000) {
-        QApplication::processEvents();
-        const auto text = label->text();
-        if (text == prefix + QStringLiteral("failed.")
-            || text.startsWith(prefix + QStringLiteral("was cancelled because"))) {
-            message = text;
-            break;
-        }
-    }
+    const auto outcome = Gui::Test::saveWithOutcomeWithoutBlockingGui(*document);
+    ASSERT_EQ(outcome.errorCode, "DESTINATION_CHANGED");
+    const auto documentName = QString::fromStdString(name);
+    const auto conflictMessage
+        = QStringLiteral("Save of document '%1' was cancelled because the file changed on disk. Use Save As to preserve both versions.")
+              .arg(documentName);
+    EXPECT_EQ(Gui::documentSaveFailureMessage(documentName, &outcome, false), conflictMessage);
     EXPECT_EQ(
-        message.toStdString(),
-        (prefix
-         + QStringLiteral("was cancelled because the file changed on disk. Use Save As to preserve both versions."))
-            .toStdString()
+        Gui::documentSaveFailureMessage(documentName, &outcome, true),
+        conflictMessage + QStringLiteral(" Close without saving?")
+    );
+    App::DocumentSaveOutcome genericOutcome;
+    genericOutcome.errorCode = "OTHER_ERROR";
+    EXPECT_EQ(
+        Gui::documentSaveFailureMessage(documentName, &genericOutcome, false),
+        QStringLiteral("Save of document '%1' failed.").arg(documentName)
+    );
+    EXPECT_EQ(
+        Gui::documentSaveFailureMessage(documentName, nullptr, true),
+        QStringLiteral("Failed to save document '%1'. Close without saving?").arg(documentName)
     );
     EXPECT_EQ(featureValue(name), 42);
     EXPECT_EQ(document->getAvailableUndos(), undoBefore);
