@@ -1532,14 +1532,6 @@
     },
     {
       "path": "src/Gui/Document.cpp",
-      "occurrence": 2,
-      "category": "live-app-dereference",
-      "subsystem": "Gui",
-      "disposition": "investigate",
-      "evidence": "for (auto doc : App::GetApplication().getDocuments()) {"
-    },
-    {
-      "path": "src/Gui/Document.cpp",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "Gui",

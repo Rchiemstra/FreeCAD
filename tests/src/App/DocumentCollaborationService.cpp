@@ -1300,6 +1300,41 @@ TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithou
     EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
 }
 
+TEST_F(DocumentCollaborationServiceTest, pythonRecomputeFacadeWithoutLaneKeepsLegacyType)
+{
+    auto document = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument("RawRecompute532", "Raw"),
+        [](Document* raw) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*raw);
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*raw);
+        });
+    ASSERT_EQ(document->executionLane(), nullptr);
+    Base::PyGILStateLocker gil;
+    PyObject* pythonDocument = document->getPyObject();
+    ASSERT_NE(pythonDocument, nullptr);
+    PyObject* handle = PyObject_CallMethod(pythonDocument, "recomputeAsync", nullptr);
+    ASSERT_NE(handle, nullptr);
+    PyObject* module = PyImport_ImportModule("FreeCAD");
+    ASSERT_NE(module, nullptr);
+    PyObject* type = PyObject_GetAttrString(module, "RecomputeHandle");
+    ASSERT_NE(type, nullptr);
+    EXPECT_EQ(PyObject_IsInstance(handle, type), 1);
+    PyObject* id = PyObject_CallMethod(handle, "id", nullptr);
+    ASSERT_NE(id, nullptr);
+    EXPECT_NE(PyLong_AsUnsignedLongLong(id), 0ULL);
+    PyObject* status = PyObject_CallMethod(handle, "status", nullptr);
+    ASSERT_NE(status, nullptr);
+    EXPECT_TRUE(PyDict_Check(status));
+    EXPECT_NE(PyDict_GetItemString(status, "features"), nullptr);
+    EXPECT_EQ(PyDict_GetItemString(status, "recompute"), nullptr);
+    Py_DECREF(status);
+    Py_DECREF(id);
+    Py_DECREF(type);
+    Py_DECREF(module);
+    Py_DECREF(handle);
+    Py_DECREF(pythonDocument);
+}
+
 TEST_F(DocumentCollaborationServiceTest, xlinkReaderRefusesRemovalClearAndRestoreUntilReleased)
 {
     tests::TempDirectory files {"fc_xlink_transition"};
