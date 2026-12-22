@@ -1160,6 +1160,8 @@ class ToolSmokeTests(unittest.TestCase):
                                                      {"src/Gui/MainWindow.cpp"}), [])
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"]), [])
             init.write_text("FreeCAD.__unit_test__ += []\n")
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"],
+                                                     {"src/Gui/ViewProviderFeaturePython.cpp"}), [])
             (init.parent / "TestViewProxyPersistenceGui.py").write_text("# dedicated functional suite\n")
             with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
                 gate.functional_suites(tree, ["lib/libFreeCADGui.so"],
