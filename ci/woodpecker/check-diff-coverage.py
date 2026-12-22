@@ -1530,6 +1530,14 @@ def functional_suites(
             suites.append((core_suite, True))
         elif (test_module / f"{core_suite}.py").is_file():
             raise RuntimeError(f"core GUI coverage suite is not registered: {core_suite}")
+    view_proxy_sources = {"src/App/PropertyPythonObject.h", "src/Gui/ViewProviderFeaturePython.cpp"}
+    if "lib/libFreeCADGui.so" in linked_outputs and changed and changed & view_proxy_sources:
+        core_suite = "TestViewProxyPersistenceGui"
+        test_module = tree / "Mod" / "Test"
+        if core_suite in registered_suites(test_module / "InitGui.py"):
+            suites.append((core_suite, True))
+        elif (test_module / f"{core_suite}.py").is_file():
+            raise RuntimeError(f"core GUI coverage suite is not registered: {core_suite}")
     for output in sorted(linked_outputs):
         library = Path(output)
         if library.parts[0] != "Mod" or library.suffix != ".so":

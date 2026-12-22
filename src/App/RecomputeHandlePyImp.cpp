@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "RecomputeHandle.h"
+#include "DocumentPythonCommand.h"
 #include "DocumentWouldBlock.h"
 
 #include <cmath>
@@ -32,6 +33,8 @@ PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
     // see RecomputeHandle::wait()'s doc comment. Python and MCP callers have
     // no other way to find this out before they wait.
     result.setItem("owner_thread_features", Py::Long(snapshot.ownerThreadFeatures));
+    result.setItem("conflicts",
+                   Py::Object(makeRevisionConflictsPy(snapshot.conflicts), true));
 
     Py::List features;
     for (const auto& feature : snapshot.features) {
@@ -40,6 +43,8 @@ PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
         item.setItem("state", Py::String(documentRecomputeFeatureStateName(feature.state)));
         item.setItem("diagnostic", Py::String(feature.diagnostic));
         item.setItem("owner_thread", Py::Boolean(feature.ownerThreadExecution));
+        item.setItem("conflicts",
+                     Py::Object(makeRevisionConflictsPy(feature.conflicts), true));
         features.append(item);
     }
     result.setItem("features", features);

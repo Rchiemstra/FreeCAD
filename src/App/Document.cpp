@@ -6662,31 +6662,53 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
     // documents. Refuse the save while any document in that exact persistent
     // dependency closure still has active or unresolved executable recompute
     // work; unrelated open documents are deliberately outside this guard.
-    for (auto* dependency : getDependentDocuments(false)) {
-        if (!dependency) {
-            continue;
+    const auto dependencyFailure = [&]() -> std::optional<std::pair<std::string, std::string>> {
+        // The dependency graph contains pointer identities. Admit published documents
+        // before capturing it, and never dereference an identity that was not admitted.
+        std::map<Document*, std::unique_ptr<DocumentCollaborationService::LifecyclePin>> admissions;
+        for (const auto& gate : GetApplication().activeCollaborationServiceLifetimeGates()) {
+            auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+            if (auto* document = pin->document(); document && document != this) {
+                admissions.emplace(document, std::move(pin));
+            }
         }
-        // Only work still in flight can leave a half-written model behind. A
-        // recompute that finished and *failed* is a terminal, resolved answer:
-        // the model legitimately holds an error, which is the most ordinary
-        // state a FreeCAD document is ever in -- a broken constraint, an empty
-        // tip shape, a feature mid-edit. Those documents have always been
-        // saveable, and they must stay saveable: the coordinator keeps a failed
-        // feature in its unresolved set until some later job commits it, so
-        // refusing on that set made a document with an errored feature
-        // impossible to save at all, and DocumentPy::saveAs() drops the result,
-        // so it failed silently.
-        const bool activeRecompute =
-            dependency->recomputeCoordinator().hasPendingWork();
-        if (activeRecompute) {
-            return fail(
-                "RECOMPUTE_PENDING",
-                "Canonical save of document '" + std::string(getName())
-                    + "' refused while dependency document '"
-                    + std::string(dependency->getName())
-                    + "' has pending recompute work",
-                false);
+        const auto dependencies = getDependentDocuments(false);
+        std::erase_if(admissions, [&](const auto& admission) {
+            return std::ranges::find(dependencies, admission.first) == dependencies.end();
+        });
+        for (auto* dependency : dependencies) {
+            if (!dependency) {
+                continue;
+            }
+            if (dependency != this && !admissions.contains(dependency)) {
+                return std::pair{std::string("DEPENDENCY_UNAVAILABLE"),
+                                 std::string("Canonical save refused because a dependency document is unavailable; retry")};
+            }
+            // Only work still in flight can leave a half-written model behind. A
+            // recompute that finished and *failed* is a terminal, resolved answer:
+            // the model legitimately holds an error, which is the most ordinary
+            // state a FreeCAD document is ever in -- a broken constraint, an empty
+            // tip shape, a feature mid-edit. Those documents have always been
+            // saveable, and they must stay saveable: the coordinator keeps a failed
+            // feature in its unresolved set until some later job commits it, so
+            // refusing on that set made a document with an errored feature
+            // impossible to save at all, and DocumentPy::saveAs() drops the result,
+            // so it failed silently.
+            const bool activeRecompute =
+                dependency->recomputeCoordinator().hasPendingWork();
+            if (activeRecompute) {
+                return std::pair{
+                    std::string("RECOMPUTE_PENDING"),
+                    "Canonical save of document '" + std::string(getName())
+                        + "' refused while dependency document '"
+                        + std::string(dependency->getName())
+                        + "' has pending recompute work"};
+            }
         }
+        return std::nullopt;
+    }();
+    if (dependencyFailure) {
+        return fail(dependencyFailure->first, dependencyFailure->second, false);
     }
 
     try {
@@ -8874,11 +8896,17 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     const bool force,
     const int options,
     const RecomputeVenue venue,
-    const DocumentRecomputeId admissionId)
+    const DocumentRecomputeId admissionId,
+    std::vector<DocumentRevisionObservation> expectedRevisions)
 {
     if (d->executionLane && !isCollaborationOwnerThread()) {
         return d->executionLane->dispatchToOwner([&] {
-            return recomputeAsync(objs, force, options, venue, admissionId);
+            return recomputeAsync(objs,
+                                  force,
+                                  options,
+                                  venue,
+                                  admissionId,
+                                  std::move(expectedRevisions));
         });
     }
 
@@ -9025,6 +9053,7 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
             node.intent.arguments.emplace("derived_coordinator_recompute", "1");
         }
     }
+    request.expectedRevisions = std::move(expectedRevisions);
     request.coalescingKey += force ? "force;" : "normal;";
     request.coalescingKey += "options=" + std::to_string(options) + ";";
     const auto id = recomputeCoordinator().submit(std::move(request), admissionId);

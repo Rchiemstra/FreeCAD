@@ -5,15 +5,20 @@
 #include <QEvent>
 #include <QListWidget>
 #include <QMetaObject>
+#include <QScopeGuard>
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
+#include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
+#include <Gui/DocumentObserverPython.h>
+#include <Gui/GuiPythonGate.h>
 #include <Gui/MainWindow.h>
 #include <Gui/ViewProviderDocumentObject.h>
 #include <Gui/Selection/Selection.h>
@@ -37,6 +42,7 @@
 namespace
 {
 std::thread::id deletionMainThread;
+std::optional<bool> synchronousPythonDeletion;
 bool isDeletionMainThread()
 {
     return std::this_thread::get_id() == deletionMainThread;
@@ -57,7 +63,17 @@ void invokeDeletionMainThread(std::function<void()>&& fn, bool blocking)
     QMetaObject::invokeMethod(QApplication::instance(), [&] {
         App::MainThreadSignalConfig::BlockingInvokeScope scope;
         try {
-            fn();
+            if (synchronousPythonDeletion == true) {
+                Base::PyGILStateLocker gil;
+                fn();
+            }
+            else if (synchronousPythonDeletion == false) {
+                App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+                fn();
+            }
+            else {
+                fn();
+            }
         }
         catch (...) {
             failure = std::current_exception();
@@ -160,6 +176,7 @@ protected:
 
     void checkDeletionReplay(bool openTransaction = false, bool reuseName = false,
                              bool throwingObservers = false, bool workerRecompute = true);
+    void checkPythonObserverDeletionReplay(bool synchronous);
 
     App::Document* doc = nullptr;
     RetirementProbe probe;
@@ -378,6 +395,93 @@ TEST_F(SelectionRecomputeDeletionTest, openTransactionCancellationSurvivesDeleti
 TEST_F(SelectionRecomputeDeletionTest, sameNameReplacementDoesNotKeepRetiredSelectionRow)
 {
     checkDeletionReplay(false, true);
+}
+
+void SelectionRecomputeDeletionTest::checkPythonObserverDeletionReplay(bool synchronous)
+{
+    Gui::DocumentObserverPython::installValueEventHandler();
+    PyObject* globals = nullptr;
+    {
+        Base::PyGILStateLocker gil;
+        globals = PyDict_New();
+        ASSERT_NE(globals, nullptr);
+        ASSERT_EQ(PyDict_SetItemString(globals, "__builtins__", PyEval_GetBuiltins()), 0);
+        PyObject* result = PyRun_String(
+            "import FreeCADGui as Gui\n"
+            "events = []\n"
+            "class Observer:\n"
+            "    def slotDeletedObject(self, vp):\n"
+            "        events.append((vp.Object.Name, vp.Object.Label))\n"
+            "observer = Observer()\n"
+            "Gui.addDocumentObserver(observer)\n",
+            Py_file_input, globals, globals);
+        ASSERT_NE(result, nullptr);
+        Py_DECREF(result);
+    }
+    auto cleanup = qScopeGuard([&] {
+        Base::PyGILStateLocker gil;
+        PyObject* result = PyRun_String(
+            "Gui.removeDocumentObserver(observer)", Py_file_input, globals, globals);
+        Py_XDECREF(result);
+        Py_DECREF(globals);
+    });
+    bool deliveredDuringSignal = false;
+    auto* guiDoc = Gui::Application::Instance->getDocument(doc);
+    ASSERT_NE(guiDoc, nullptr);
+    fastsignals::scoped_connection deletion = guiDoc->signalDeletedObject.connect(
+        [&](const Gui::ViewProviderDocumentObject&) {
+            Base::PyGILStateLocker gil;
+            PyObject* events = PyDict_GetItemString(globals, "events");
+            deliveredDuringSignal = events && PyList_Size(events) == 1;
+        });
+
+    struct DeletionWarningLog final: Base::ILogger
+    {
+        std::atomic<int> failures {0};
+        void sendLog(const std::string&, const std::string& message,
+                     Base::LogStyle level, Base::IntendedRecipient,
+                     Base::ContentType) override
+        {
+            if (level == Base::LogStyle::Warning
+                && message.find("Deferred collaboration deletion observer notification failed")
+                    != std::string::npos) {
+                ++failures;
+            }
+        }
+        const char* name() override { return "DeletionWarningLog"; }
+    } deletionWarnings;
+    Base::Console().attachObserver(&deletionWarnings);
+    auto detachWarningLog = qScopeGuard([&] {
+        Base::Console().detachObserver(&deletionWarnings);
+    });
+    synchronousPythonDeletion = synchronous;
+    auto resetGilHook = qScopeGuard([] { synchronousPythonDeletion.reset(); });
+    checkDeletionReplay(false, true);
+    EXPECT_EQ(deliveredDuringSignal, synchronous);
+    EXPECT_EQ(deletionWarnings.failures.load(), 0);
+    static_cast<void>(Gui::GuiPythonGate::pumpQueuedCallbacks(64));
+    {
+        Base::PyGILStateLocker gil;
+        PyObject* events = PyDict_GetItemString(globals, "events");
+        ASSERT_NE(events, nullptr);
+        ASSERT_EQ(PyList_Size(events), synchronous ? 1 : 0);
+        PyObject* result = PyRun_String(
+            "all(event == ('Retiring', 'Original label') for event in events)",
+            Py_eval_input, globals, globals);
+        ASSERT_NE(result, nullptr);
+        EXPECT_EQ(PyObject_IsTrue(result), 1);
+        Py_DECREF(result);
+    }
+}
+
+TEST_F(SelectionRecomputeDeletionTest, pythonObserverReceivesRetiredObjectDuringDeletionReplay)
+{
+    checkPythonObserverDeletionReplay(true);
+}
+
+TEST_F(SelectionRecomputeDeletionTest, pythonObserverRejectsDeferredRetiredObjectAfterReplacement)
+{
+    checkPythonObserverDeletionReplay(false);
 }
 
 TEST_F(SelectionRecomputeDeletionTest, throwingDeletionObserversDoNotSkipCleanup)
