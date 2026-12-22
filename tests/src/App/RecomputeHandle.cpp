@@ -5,6 +5,7 @@
 #include <App/Application.h>
 #include <App/CollaborativeOperation.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/FeatureTest.h>
@@ -655,6 +656,81 @@ TEST_F(RecomputeHandleTest, activeRecomputeInUnrelatedDocumentDoesNotBlockTarget
 
     ASSERT_TRUE(handle->cancel("unrelated save regression complete"));
     EXPECT_EQ(handle->wait(tests::scaledTimeout(3s)).state, App::DocumentRecomputeState::Cancelled);
+}
+
+TEST_F(RecomputeHandleTest, saveAdmitsPersistentDependenciesBeforeInspectingThem)
+{
+    auto* source = _document->addObject<App::FeatureTest>("ExternalSource");
+    ASSERT_NE(source, nullptr);
+    _dependencyPath = std::filesystem::temp_directory_path()
+        / (_documentName + "-admission-source.FCStd");
+    ASSERT_EQ(_document->saveAsWithOutcome(_dependencyPath.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+
+    const std::string targetName =
+        App::GetApplication().getUniqueDocumentName("admissionSaveTarget");
+    auto* target = App::GetApplication().newDocument(targetName.c_str(), "Admission target");
+    ASSERT_NE(target, nullptr);
+    struct CloseTarget
+    {
+        const std::string& name;
+        App::Document* document;
+        ~CloseTarget()
+        {
+            if (App::GetApplication().getDocument(name.c_str()) == document) {
+                App::GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } closeTarget {targetName, target};
+    auto* consumer = target->addObject<App::FeatureTest>("Consumer");
+    ASSERT_NE(consumer, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        consumer->addDynamicProperty("App::PropertyXLink", "ExternalSource"));
+    ASSERT_NE(link, nullptr);
+    _savePath = std::filesystem::temp_directory_path() / (targetName + ".FCStd");
+
+    struct ScopedSeal
+    {
+        std::shared_ptr<App::Internal::CollaborationServiceLifetimeGate> gate;
+        bool wasSealed;
+        explicit ScopedSeal(std::shared_ptr<App::Internal::CollaborationServiceLifetimeGate> value)
+            : gate(std::move(value))
+        {
+            std::lock_guard lock(gate->mutex);
+            wasSealed = gate->sealed;
+            gate->sealed = true;
+        }
+        ~ScopedSeal()
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = wasSealed;
+            gate->changed.notify_all();
+        }
+    };
+    const auto gate = App::propertyLinkLifetimeGate(_document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    {
+        const ScopedSeal seal(gate);
+        const auto unrelated = target->saveAsWithOutcome(_savePath.string().c_str());
+        EXPECT_EQ(unrelated.disposition, App::DocumentSaveDisposition::Written)
+            << unrelated.message;
+    }
+    ASSERT_NO_THROW(link->setValue(source));
+    const auto canonicalBytes = readFileBytes(_savePath);
+    ASSERT_FALSE(canonicalBytes.empty());
+    {
+        const ScopedSeal seal(gate);
+        const auto refused = target->saveWithOutcome();
+        EXPECT_EQ(refused.disposition, App::DocumentSaveDisposition::Failed);
+        EXPECT_EQ(refused.errorCode, "DEPENDENCY_UNAVAILABLE");
+        EXPECT_FALSE(refused.fileWritten);
+        EXPECT_FALSE(refused.lastCanonicalSaveFailed);
+        EXPECT_EQ(readFileBytes(_savePath), canonicalBytes);
+    }
+    const auto retried = target->saveWithOutcome();
+    EXPECT_EQ(retried.disposition, App::DocumentSaveDisposition::Written) << retried.message;
+    EXPECT_TRUE(retried.fileWritten);
+    EXPECT_TRUE(App::GetApplication().closeDocument(targetName.c_str()));
 }
 
 TEST_F(RecomputeHandleTest,

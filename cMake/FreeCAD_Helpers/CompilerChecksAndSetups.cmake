@@ -2,22 +2,145 @@
 # https://github.com/dev-cafe/cmake-cookbook
 # https://cmake.org/cmake/help/v3.8/manual/cmake-compile-features.7.html
 
+function(_freecad_find_conda_prefix_above _path _out_var)
+    set(${_out_var} "" PARENT_SCOPE)
+    set(_current "${_path}")
+    if(NOT IS_DIRECTORY "${_current}")
+        get_filename_component(_current "${_current}" DIRECTORY)
+    endif()
+    while(_current)
+        if(IS_DIRECTORY "${_current}/conda-meta")
+            if(EXISTS "${_current}/lib/libstdc++.so")
+                set(${_out_var} "${_current}" PARENT_SCOPE)
+            endif()
+            return()
+        endif()
+        get_filename_component(_parent "${_current}" DIRECTORY)
+        if(_parent STREQUAL _current)
+            break()
+        endif()
+        set(_current "${_parent}")
+    endwhile()
+endfunction()
+
+function(_freecad_find_conda_cxx_runtime_prefix _path _out_var)
+    set(${_out_var} "" PARENT_SCOPE)
+    if(NOT _path OR NOT EXISTS "${_path}")
+        return()
+    endif()
+    get_filename_component(_abs "${_path}" ABSOLUTE)
+    _freecad_find_conda_prefix_above("${_abs}" _found)
+    if(NOT _found)
+        get_filename_component(_real "${_path}" REALPATH)
+        if(_real AND NOT _real STREQUAL _abs)
+            _freecad_find_conda_prefix_above("${_real}" _found)
+        endif()
+    endif()
+    set(${_out_var} "${_found}" PARENT_SCOPE)
+endfunction()
+
+function(freecad_prefer_conda_cxx_runtime)
+    if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"
+            AND (CMAKE_COMPILER_IS_GNUCXX OR CMAKE_COMPILER_IS_CLANGXX
+                 OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")))
+        return()
+    endif()
+
+    set(_candidates "")
+
+    # Prefer the dependency/target Conda prefix (e.g. Qt6 or CMAKE_PREFIX_PATH)
+    # over the compiler's own prefix so wrapped, symlinked, split build/host, or
+    # host compilers select the C++ runtime matching Qt and other Conda libraries.
+    if(TARGET Qt6::Core)
+        get_target_property(_qt_imported Qt6::Core IMPORTED)
+        if(_qt_imported)
+            get_target_property(_qt_loc Qt6::Core IMPORTED_LOCATION)
+            if(_qt_loc)
+                list(APPEND _candidates "${_qt_loc}")
+            endif()
+            get_target_property(_qt_configs Qt6::Core IMPORTED_CONFIGURATIONS)
+            if(_qt_configs)
+                foreach(_cfg IN LISTS _qt_configs)
+                    get_target_property(_qt_cfg_loc Qt6::Core IMPORTED_LOCATION_${_cfg})
+                    if(_qt_cfg_loc)
+                        list(APPEND _candidates "${_qt_cfg_loc}")
+                    endif()
+                endforeach()
+            endif()
+        endif()
+    endif()
+
+    foreach(_var IN ITEMS Qt6Core_DIR Qt6_DIR QT_HOST_PATH)
+        if(${_var})
+            list(APPEND _candidates "${${_var}}")
+        endif()
+    endforeach()
+
+    if(CMAKE_PREFIX_PATH)
+        list(APPEND _candidates ${CMAKE_PREFIX_PATH})
+    endif()
+    if(DEFINED ENV{CMAKE_PREFIX_PATH} AND NOT "$ENV{CMAKE_PREFIX_PATH}" STREQUAL "")
+        string(REPLACE ":" ";" _env_prefix_path "$ENV{CMAKE_PREFIX_PATH}")
+        list(APPEND _candidates ${_env_prefix_path})
+    endif()
+    if(BUILD_WITH_CONDA AND DEFINED ENV{CONDA_PREFIX} AND NOT "$ENV{CONDA_PREFIX}" STREQUAL "")
+        list(APPEND _candidates "$ENV{CONDA_PREFIX}")
+    endif()
+
+    if(CMAKE_CXX_COMPILER)
+        list(APPEND _candidates "${CMAKE_CXX_COMPILER}")
+    endif()
+    if(CMAKE_CXX_COMPILER_ARG1)
+        string(STRIP "${CMAKE_CXX_COMPILER_ARG1}" _compiler_arg1)
+        if(_compiler_arg1 AND NOT _compiler_arg1 MATCHES "^-")
+            list(APPEND _candidates "${_compiler_arg1}")
+        endif()
+    endif()
+    if(CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES)
+        list(APPEND _candidates ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES})
+    endif()
+
+    set(_conda_prefix "")
+    foreach(_candidate IN LISTS _candidates)
+        _freecad_find_conda_cxx_runtime_prefix("${_candidate}" _conda_prefix)
+        if(_conda_prefix)
+            break()
+        endif()
+    endforeach()
+
+    if(NOT _conda_prefix)
+        return()
+    endif()
+
+    set(_conda_lib "${_conda_prefix}/lib")
+    get_filename_component(_conda_lib_real "${_conda_lib}" REALPATH)
+    get_property(_added_real_dirs DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        PROPERTY _FREECAD_CONDA_CXX_RUNTIME_LINK_DIRS)
+    if(_conda_lib_real IN_LIST _added_real_dirs)
+        return()
+    endif()
+
+    # Conda dependencies can require a newer runtime than the compiler's
+    # private GCC copy. Search the environment runtime before that copy.
+    set(_link_flag "-L${_conda_lib}")
+    get_directory_property(_existing_link_options LINK_OPTIONS)
+    if(_existing_link_options)
+        list(REMOVE_ITEM _existing_link_options "${_link_flag}")
+        list(PREPEND _existing_link_options "${_link_flag}")
+        set_directory_properties(PROPERTIES LINK_OPTIONS "${_existing_link_options}")
+    else()
+        add_link_options("${_link_flag}")
+    endif()
+    set_property(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" APPEND
+        PROPERTY _FREECAD_CONDA_CXX_RUNTIME_LINK_DIRS "${_conda_lib_real}")
+endfunction()
+
 macro(CompilerChecksAndSetups)
     if (${CMAKE_CXX_COMPILER_ID} MATCHES "Clang")
         set(CMAKE_COMPILER_IS_CLANGXX TRUE)
     endif (${CMAKE_CXX_COMPILER_ID} MATCHES "Clang")
 
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-       AND (CMAKE_COMPILER_IS_GNUCXX OR CMAKE_COMPILER_IS_CLANGXX))
-        get_filename_component(_freecad_compiler_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-        get_filename_component(_freecad_compiler_prefix "${_freecad_compiler_bin}" DIRECTORY)
-        if(IS_DIRECTORY "${_freecad_compiler_prefix}/conda-meta"
-           AND EXISTS "${_freecad_compiler_prefix}/lib/libstdc++.so")
-            # Conda dependencies can require a newer runtime than the compiler's
-            # private GCC copy. Search the environment runtime before that copy.
-            add_link_options("-L${_freecad_compiler_prefix}/lib")
-        endif()
-    endif()
+    freecad_prefer_conda_cxx_runtime()
 
     # ================================================================================
 

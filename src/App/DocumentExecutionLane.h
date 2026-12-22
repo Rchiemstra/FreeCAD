@@ -9,6 +9,7 @@
 #include "DocumentRevisionIndex.h"
 #include "DocumentWouldBlock.h"
 #include "MainThreadSignal.h"
+#include "MutationClassification.h"
 
 #include <Base/Interpreter.h>
 
@@ -275,6 +276,8 @@ public:
             }
         }
 
+        Internal::SetterOwnerDispatchScope setterOwnerDispatch(document());
+
         const bool onGui = DocumentWouldBlock::isGuiThread();
         if (onGui && MainThreadSignalConfig::insideBlockingInvoke()) {
             // The owner may be the sender that is blocked on this very functor.
@@ -438,6 +441,9 @@ public:
 
 private:
     friend struct DocumentHandle::State;
+    friend class DocumentHandle;
+    DocumentCommandSubmitOutcome trySubmitRetained(
+        DocumentCommand command, std::shared_ptr<Internal::DocumentCommandReceipt>* receipt);
     friend class Internal::DocumentExecutionLaneTestAccess;
     // Both the App and Spreadsheet test targets use the property fixture.
     friend class Internal::PropertyTestCloseAdmission;
@@ -622,6 +628,7 @@ private:
     void drainDispatchQueueUntil(const std::atomic<bool>& done);
     void executeActiveCommand();
     void executeActiveRecompute();
+    [[nodiscard]] bool enforceActiveCommandExpectedRevisions(ActiveCommand& command);
     [[nodiscard]] bool executeInstantCommand(ActiveCommand& command);
     void pumpActiveRecompute(ActiveCommand& command);
     [[nodiscard]] bool activeRecomputeMatchesLocked(DocumentRecomputeId id) const;

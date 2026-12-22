@@ -8,6 +8,8 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QScopeGuard>
 
@@ -77,6 +79,8 @@ constexpr const char* kMinimalGuiDocumentXml =
     "</GuiDocument>\n";
 
 constexpr const char* kMalformedXml = "<?xml version='1.0'?><Document>";
+
+constexpr const char* kForceRecoveryCloseRaise = "FREECAD_FORCE_RECOVERY_CLOSE_RAISE";
 
 QString writeFcstdLikeZipAt(const QString& directoryPath, const QString& name,
                             int extraBinaryEntries, bool includeGuiDocument,
@@ -1043,10 +1047,25 @@ TEST_F(AutoSaverRecoveryTest, WorkerAdmissionRaceWaitsWithoutReportingFailedWrit
 {
     using namespace std::chrono_literals;
     auto* lane = document->executionLane();
-    std::promise<void> entered, release;
-    auto enteredFuture = entered.get_future();
-    auto released = release.get_future();
-    auto blocker = lane->postToOwner([&] { entered.set_value(); released.wait(); });
+    auto entered = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    auto enteredFuture = entered->get_future();
+    auto released = release.get_future().share();
+    auto blocker = lane->postToOwner([entered, released] {
+        entered->set_value();
+        released.wait();
+    });
+    bool didRelease = false;
+    const auto releaseWorker = [&] {
+        if (!didRelease) {
+            release.set_value();
+            didRelease = true;
+        }
+    };
+    const auto cleanup = qScopeGuard([&] {
+        releaseWorker();
+        blocker.wait();
+    });
     ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
     bool completed = false, written = false;
     App::DocumentInitFlags flags;
@@ -1058,7 +1077,7 @@ TEST_F(AutoSaverRecoveryTest, WorkerAdmissionRaceWaitsWithoutReportingFailedWrit
         written = result;
         EXPECT_EQ(failure, nullptr);
     });
-    release.set_value();
+    releaseWorker();
     blocker.wait();
     // Old code returns false from the worker while admission is held. A fair
     // reservation retains the write instead of declaring an IO failure.
@@ -1678,33 +1697,86 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
     ASSERT_EQ(marker.wait_for(5s), std::future_status::ready);
 
     bool rescued = false;
-    std::promise<void> closed;
-    auto closedFuture = closed.get_future();
-    std::thread rescue([&] {
-        if (closedFuture.wait_for(2s) == std::future_status::timeout) {
-            // Bound a broken close without pumping Qt: use precisely the
-            // marshalled work serviced by Python's synchronous admission loop.
-            App::MainThreadSignalConfig::invoke([&] {
-                if (auto* doc = App::GetApplication().getDocument(documentName.c_str())) {
-                    rescued = true;
-                    owner.cancelDocument(*doc);
-                }
-            }, false);
-        }
-    });
     {
-        Base::PyGILStateLocker gil;
-        Base::Interpreter().runString(
-            ("import FreeCAD\nFreeCAD.closeDocument('" + documentName + "')").c_str());
+        std::promise<void> closed;
+        auto closedFuture = closed.get_future();
+        std::thread rescue([&] {
+            if (closedFuture.wait_for(2s) == std::future_status::timeout) {
+                // Bound a broken close without pumping Qt: use precisely the
+                // marshalled work serviced by Python's synchronous admission loop.
+                App::MainThreadSignalConfig::invoke([&] {
+                    if (auto* doc = App::GetApplication().getDocument(documentName.c_str())) {
+                        rescued = true;
+                        owner.cancelDocument(*doc);
+                    }
+                }, false);
+            }
+        });
+        // An exception from the Python call must signal and join the rescue
+        // thread before unwinding destroys it, and drain whatever it queued.
+        const auto stopRescue = qScopeGuard([&] {
+            closed.set_value();
+            rescue.join();
+            App::MainThreadSignalConfig::serviceMarshalledTasks(0ms);
+        });
+        const std::string script = qEnvironmentVariableIsSet(kForceRecoveryCloseRaise)
+            ? "import time\ntime.sleep(2.5)\nraise RuntimeError('forced recovery close failure')"
+            : "import FreeCAD\nFreeCAD.closeDocument('" + documentName + "')";
+        {
+            Base::PyGILStateLocker gil;
+            Base::Interpreter().runString(script.c_str());
+        }
     }
-    closed.set_value();
-    rescue.join();
-    App::MainThreadSignalConfig::serviceMarshalledTasks(0ms);
     EXPECT_FALSE(rescued) << "Python close needed rescue: queued recovery never cancelled";
     EXPECT_EQ(App::GetApplication().getDocument(documentName.c_str()), nullptr);
     document = nullptr; guiDocument = nullptr; object = nullptr;
     QCoreApplication::processEvents();
     EXPECT_FALSE(called);
+}
+
+TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseFailureReportsAndRunsNextTest)
+{
+    QTemporaryDir childHome;
+    ASSERT_TRUE(childHome.isValid());
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    for (const auto& key : env.keys()) {
+        if (key.startsWith(QStringLiteral("GTEST_"))) {
+            env.remove(key);
+        }
+    }
+    env.insert(QString::fromLatin1(kForceRecoveryCloseRaise), QStringLiteral("1"));
+    env.insert(QStringLiteral("FREECAD_USER_HOME"), childHome.path());
+    env.insert(QStringLiteral("HOME"), childHome.path());
+    env.insert(QStringLiteral("TMPDIR"), childHome.path());
+    env.insert(QStringLiteral("XDG_CONFIG_HOME"), childHome.filePath(QStringLiteral("config")));
+    env.insert(QStringLiteral("XDG_DATA_HOME"), childHome.filePath(QStringLiteral("data")));
+    const auto failedTest = QStringLiteral(
+        "AutoSaverRecoveryTest.RecoveryOwnerPythonCloseCancelsUndispatchedThirdWrite");
+    const auto nextTest = QStringLiteral(
+        "AutoSaverRecoveryTest.RejectedCloseDuringRecoveryKeepsAutosaveSchedulable");
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.start(QCoreApplication::applicationFilePath(), {
+        QStringLiteral("--gtest_filter=") + failedTest + QLatin1Char(':') + nextTest,
+        QStringLiteral("--gtest_color=no"),
+        QStringLiteral("--gtest_repeat=1"),
+    });
+    ASSERT_TRUE(child.waitForStarted(30000)) << child.errorString().toStdString();
+    if (!child.waitForFinished(120000)) {
+        child.kill();
+        child.waitForFinished(10000);
+        const auto partial = child.readAll();
+        FAIL() << "Python close failure child timed out\n" << partial.constData();
+    }
+    const auto output = child.readAll();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit) << output.constData();
+    EXPECT_EQ(child.exitCode(), 1) << output.constData();
+    EXPECT_TRUE(output.contains(QByteArray("[  FAILED  ] ") + failedTest.toUtf8()))
+        << output.constData();
+    EXPECT_TRUE(output.contains(QByteArray("[       OK ] ") + nextTest.toUtf8()))
+        << output.constData();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.constData();
 }
 
 TEST_F(AutoSaverRecoveryTest, RejectedCloseDuringRecoveryKeepsAutosaveSchedulable)
