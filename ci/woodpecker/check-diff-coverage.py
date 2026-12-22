@@ -1621,6 +1621,14 @@ def freecad_python_targets(
                 raise RuntimeError(f"no FreeCADInitTests suite registered for {name}")
             registered = ["FreeCADInitTests"]
             built = build_dir / source
+        elif name == "src/Mod/Mesh/App/MeshTestsApp.py":
+            # MeshScripts flattens this resource, and its suite is registered
+            # by Init.py rather than the workbench's GUI suite in InitGui.py.
+            registered = registered_suites(build_dir / "Mod" / "Mesh" / "Init.py")
+            if "MeshTestsApp" not in registered:
+                raise RuntimeError(f"no MeshTestsApp suite registered for {name}")
+            registered = ["MeshTestsApp"]
+            built = build_dir / "Mod" / "Mesh" / "MeshTestsApp.py"
         else:
             if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
                 raise RuntimeError(f"no module GUI suite for embedded Python: {name}")
