@@ -12,6 +12,9 @@ using namespace App;
 namespace
 {
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+std::atomic<void (*)(int)> documentRegistrationTestHook {nullptr};
+#endif
 std::atomic<DocumentInstanceId> nextDocumentInstanceId {1};
 std::atomic<DocumentLifecycleEpoch> nextDocumentLifecycleEpoch {1};
 
@@ -34,6 +37,19 @@ Value allocateMonotonic(std::atomic<Value>& next, const char* exhaustedMessage)
 }
 
 }  // namespace
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+void Internal::setDocumentRegistrationTestHook(void (*hook)(int)) noexcept
+{
+    documentRegistrationTestHook.store(hook, std::memory_order_release);
+}
+void Internal::invokeDocumentRegistrationTestHook(int stage)
+{
+    if (const auto hook = documentRegistrationTestHook.load(std::memory_order_acquire)) {
+        hook(stage);
+    }
+}
+#endif
 
 CollaborationRegistry::CollaborationRegistry(std::size_t tombstoneCapacity)
     : _tombstoneCapacity(tombstoneCapacity)
@@ -61,9 +77,31 @@ DocumentIdentity CollaborationRegistry::registerDocument(const Document& documen
         allocateLifecycleEpoch(),
         DocumentLifecycleState::Live,
     };
-    _byDocument.emplace(&document, identity);
-    _byInstance.emplace(identity.instanceId, identity);
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+    Internal::invokeDocumentRegistrationTestHook(0);
+#endif
+    const auto entry = _byDocument.emplace(&document, identity).first;
+    try {
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        Internal::invokeDocumentRegistrationTestHook(1);
+#endif
+        _byInstance.emplace(identity.instanceId, identity);
+    }
+    catch (...) {
+        _byDocument.erase(entry);
+        throw;
+    }
     return identity;
+}
+
+void CollaborationRegistry::discardUnpublishedDocument(const Document& document) noexcept
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    const auto found = _byDocument.find(&document);
+    if (found != _byDocument.end()) {
+        _byInstance.erase(found->second.instanceId);
+        _byDocument.erase(found);
+    }
 }
 
 std::optional<DocumentIdentity> CollaborationRegistry::identity(const Document& document) const
