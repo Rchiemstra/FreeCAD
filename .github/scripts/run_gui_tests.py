@@ -195,22 +195,29 @@ def validate_executable(path: str) -> tuple[bool, str]:
     return True, ""
 
 
+_SHELL_FATAL_SIGNALS = {
+    6: "SIGABRT", 7: "SIGBUS", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV", 15: "SIGTERM"
+}
+
+
 def _format_rc(rc: int) -> str:
     """Describe a FreeCAD child exit, including Python's negative signal codes.
 
     A SIGSEGV child becomes ``returncode == -11``; ``sys.exit(-11)`` is 245.
     SIGABRT is ``-6``.
     """
-    if rc < 0:
-        return f"{rc} (killed by signal {-rc})"
+    if rc < 0 or rc - 128 in _SHELL_FATAL_SIGNALS:
+        number = -rc if rc < 0 else rc - 128
+        name = _SHELL_FATAL_SIGNALS.get(number)
+        return f"{rc} (killed by signal {number}{f' / {name}' if name else ''})"
     if rc == 245:
         return "245 (unsigned SIGSEGV / sys.exit(-11))"
     return str(rc)
 
 
 def _died_from_signal(rc: int) -> bool:
-    """True when the child was killed by a signal, including SIGABRT (-6)."""
-    return rc < 0 or rc == 245
+    """Recognize direct signal exits and known shell-wrapped fatal signals."""
+    return rc < 0 or rc == 245 or rc - 128 in _SHELL_FATAL_SIGNALS
 
 
 def _ensure_headless_gl() -> None:
