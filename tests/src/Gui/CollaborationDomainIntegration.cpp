@@ -42,6 +42,7 @@ using namespace std::chrono_literals;
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
 #include <App/PropertyStandard.h>
 #include <App/MutationClassification.h>
@@ -51,6 +52,7 @@ using namespace std::chrono_literals;
 #include <Gui/Application.h>
 #include <Gui/Document.h>
 #include <Gui/DocumentExecutionIngress.h>
+#include <Mod/Part/Gui/DocumentRecomputeIngress.h>
 #include <Gui/MainWindow.h>
 #include <Gui/Selection/Selection.h>
 #include <Gui/View3DInventor.h>
@@ -245,6 +247,18 @@ void pumpGuiUntil(std::chrono::steady_clock::time_point deadline,
     }
 }
 
+bool waitForRecomputeIdle(App::Document& document)
+{
+    auto* lane = document.executionLane();
+    EXPECT_NE(lane, nullptr);
+    if (!lane) {
+        return false;
+    }
+    pumpGuiUntil(std::chrono::steady_clock::now() + tests::scaledTimeout(30s),
+                 [&] { return lane->isIdle(); });
+    return lane->isIdle();
+}
+
 class CollaborationDomainIntegrationTest: public ::testing::Test
 {
 protected:
@@ -289,6 +303,75 @@ protected:
 };
 
 }  // namespace
+
+TEST_F(CollaborationDomainIntegrationTest, foreignRecomputeSelectionDoesNotSubmitWholeDocument)
+{
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("foreignRecompute");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "foreign", flags);
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        App::GetApplication().closeDocument(foreignName.c_str());
+    });
+    // The same name in another document must not identify the local object.
+    auto* foreignObject = foreign->addObject("App::FeatureTest", "Target");
+    ASSERT_NE(foreignObject, nullptr);
+    object->touch();
+    ASSERT_TRUE(object->isTouched());
+
+    const bool guiAccepted =
+        Gui::requestDocumentRecompute(*document, {foreignObject}, false, 0, true);
+    ASSERT_TRUE(waitForRecomputeIdle(*document));
+    EXPECT_FALSE(guiAccepted) << "foreign-only GUI selection was accepted";
+    EXPECT_TRUE(object->isTouched());
+
+    object->touch();
+    const auto outcome = PartGui::trySubmitDocumentRecompute(*document, {foreignObject});
+    ASSERT_TRUE(waitForRecomputeIdle(*document));
+    EXPECT_EQ(outcome.result, App::DocumentCommandSubmitResult::Unsupported);
+    EXPECT_TRUE(object->isTouched());
+}
+
+TEST_F(CollaborationDomainIntegrationTest, mixedAndEmptyRecomputeSelectionsPreserveIntent)
+{
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("foreignRecompute");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "foreign", flags);
+    ASSERT_NE(foreign, nullptr);
+    const auto closeForeign = qScopeGuard([&] {
+        App::GetApplication().closeDocument(foreignName.c_str());
+    });
+    auto* foreignObject = foreign->addObject("App::FeatureTest", "Foreign");
+    auto* unrelated = document->addObject("App::FeatureTest", "Unrelated");
+    ASSERT_NE(foreignObject, nullptr);
+    ASSERT_NE(unrelated, nullptr);
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+
+    for (bool partAdapter : {false, true}) {
+        SCOPED_TRACE(partAdapter ? "Part adapter" : "GUI adapter");
+        object->touch();
+        unrelated->touch();
+        ASSERT_TRUE(object->isTouched());
+        ASSERT_TRUE(unrelated->isTouched());
+        const std::vector<App::DocumentObject*> mixed {foreignObject, object};
+        const bool accepted = partAdapter
+            ? PartGui::trySubmitDocumentRecompute(*document, mixed).accepted()
+            : Gui::requestDocumentRecompute(*document, mixed, false, 0, true);
+        ASSERT_TRUE(accepted);
+        ASSERT_TRUE(waitForRecomputeIdle(*document));
+        EXPECT_FALSE(object->isTouched());
+        EXPECT_TRUE(unrelated->isTouched());
+
+        const bool emptyAccepted = partAdapter
+            ? PartGui::trySubmitDocumentRecompute(*document, {}).accepted()
+            : Gui::requestDocumentRecompute(*document, {}, false, 0, true);
+        ASSERT_TRUE(emptyAccepted);
+        ASSERT_TRUE(waitForRecomputeIdle(*document));
+        EXPECT_FALSE(unrelated->isTouched());
+    }
+}
 
 TEST_F(CollaborationDomainIntegrationTest,
        documentChangesUiTracksStateHistoryTitlesAndClosePrompt)

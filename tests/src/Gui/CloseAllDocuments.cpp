@@ -62,6 +62,11 @@
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
+namespace Gui::Test
+{
+GuiExport bool canonicalPathCheckForTesting(App::Document* document = nullptr);
+}
+
 namespace
 {
 
@@ -655,6 +660,66 @@ TEST_F(CloseAllDocumentsTest, activeDocumentIsPromptedFirstWithStableRemainingOr
 
     EXPECT_EQ(prompt.prompts, 3);
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathCheckRefusesUnavailableLiveDocument)
+{
+    auto* document = createSynchronousDocument("CanonicalPathAdmission");
+    ASSERT_NE(document, nullptr);
+    EXPECT_TRUE(Gui::Test::canonicalPathCheckForTesting());
+    auto gate = App::propertyLinkLifetimeGate(document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    const bool accepted = Gui::Test::canonicalPathCheckForTesting();
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    EXPECT_FALSE(accepted);
+    EXPECT_TRUE(Gui::Test::canonicalPathCheckForTesting());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathWarningDoesNotHoldAdmissions)
+{
+    auto* first = createSynchronousDocument("CanonicalPathWarningFirst");
+    auto* second = createSynchronousDocument("CanonicalPathWarningSecond");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    const auto path = directory.filePath("shared-path.FCStd");
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.close();
+    const auto utf8Path = path.toUtf8();
+    first->FileName.setValue(utf8Path.constData());
+    second->FileName.setValue(utf8Path.constData());
+    auto firstGate = App::propertyLinkLifetimeGate(first->collaborationService()).lock();
+    auto secondGate = App::propertyLinkLifetimeGate(second->collaborationService()).lock();
+    ASSERT_TRUE(firstGate);
+    ASSERT_TRUE(secondGate);
+    bool sawWarning = false;
+    bool noAdmissions = false;
+    QTimer timer;
+    QObject::connect(&timer, &QTimer::timeout, [&] {
+        auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (!warning) {
+            return;
+        }
+        sawWarning = true;
+        {
+            std::scoped_lock lock(firstGate->mutex, secondGate->mutex);
+            noAdmissions = firstGate->activeAccesses == 0 && secondGate->activeAccesses == 0;
+        }
+        warning->done(QMessageBox::Yes);
+    });
+    timer.start(0);
+    EXPECT_TRUE(Gui::Test::canonicalPathCheckForTesting(first));
+    timer.stop();
+    EXPECT_TRUE(sawWarning);
+    EXPECT_TRUE(noAdmissions);
 }
 
 TEST_F(CloseAllDocumentsTest, stableSaveAllSavesAndClosesSynchronousDocuments)
