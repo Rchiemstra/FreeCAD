@@ -28,12 +28,27 @@
 #include "AutoTransaction.h"
 #include "Application.h"
 #include "Document.h"
+#include "DocumentLifetimeSnapshot.h"
 #include "Transactions.h"
 
 
 FC_LOG_LEVEL_INIT("App", true, true)
 
 using namespace App;
+
+namespace
+{
+auto admitDocuments(Application& application)
+{
+    std::vector<std::unique_ptr<Internal::DocumentLifetimeAdmission>> admissions;
+    for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(application)) {
+        if (auto admission = handle.admit()) {
+            admissions.push_back(std::move(admission));
+        }
+    }
+    return admissions;
+}
+}  // namespace
 
 AutoTransaction::AutoTransaction(int tid)
     : tid(tid)
@@ -143,8 +158,8 @@ void Application::setTransactionDescription(int tid, const TransactionDescriptio
     bool wasPresent = (found != _activeTransactionDescriptions.end());
 
     if (wasPresent && found->second.name.temporary) {
-        for (auto& v : DocMap) {
-            v.second->renameTransaction(desc.name.name, tid);
+        for (const auto& admission : admitDocuments(*this)) {
+            admission->document()->renameTransaction(desc.name.name, tid);
         }
     }
 
@@ -162,8 +177,8 @@ void Application::setTransactionName(int tid, const TransactionName& name)
     if (found == _activeTransactionDescriptions.end() || found->second.name.temporary) {
         _activeTransactionDescriptions[tid].name = name;
         FC_LOG("transaction rename to '" << name.name << "'");
-        for (auto& v : DocMap) {
-            v.second->renameTransaction(name.name, tid);
+        for (const auto& admission : admitDocuments(*this)) {
+            admission->document()->renameTransaction(name.name, tid);
         }
     } 
 }
@@ -184,22 +199,24 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     }
     currentlyClosingID = id;
 
+    auto admissions = admitDocuments(*this);
     std::vector<Document*> docsToPoke;
-    for (auto& docNameAndDoc : DocMap) {
-        if (docNameAndDoc.second->getBookedTransactionID() != id) {
+    for (const auto& admission : admissions) {
+        auto* document = admission->document();
+        if (document->getBookedTransactionID() != id) {
             continue;
         }
-        if(docNameAndDoc.second->isTransactionLocked() || docNameAndDoc.second->transacting()) {
+        if (document->isTransactionLocked() || document->transacting()) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
             currentlyClosingID = 0;
             return false;
         }
-        if(docNameAndDoc.second->transacting()) {
+        if (document->transacting()) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
             currentlyClosingID = 0;
             return false;
         }
-        docsToPoke.push_back(docNameAndDoc.second);
+        docsToPoke.push_back(document);
     }
 
     // A shared transaction ID does not provide atomic rollback or publication
