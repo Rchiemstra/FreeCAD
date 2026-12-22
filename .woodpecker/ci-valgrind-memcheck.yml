@@ -24,6 +24,7 @@ when:
 
 labels:
   backend: docker
+  host: b6g9wm3
 
 variables:
   # The deps image plus the Python packages of the MCP scenario.

@@ -18,6 +18,7 @@ when:
 
 labels:
   backend: docker
+  host: b5ywjn3
 
 variables:
   - &freecad_ci_deps_image 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
