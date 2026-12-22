@@ -502,8 +502,7 @@ protected:
             throw std::runtime_error("blocking lane recompute did not start");
         }
         App::DocumentCommandHandle command(outcome.commandId, execution.identity());
-        // The blocking test adapter submits a coordinator ID of its own.
-        // Observe after the owner's first pump has published that stable ID.
+        // Observe after the owner has submitted the reserved ID to the coordinator.
         auto observed = doc()->executionLane()->postToOwner([command] { return command.status(); });
         if (observed.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) {
             throw std::runtime_error("owner did not publish the blocking recompute");
@@ -1335,6 +1334,43 @@ TEST_F(DocumentExecutionLaneTest, RecomputeHandleStatusDoesNotBlockNonOwner)
         std::this_thread::sleep_for(1ms);
     }
     EXPECT_TRUE(statusReturned.load(std::memory_order_acquire));
+}
+
+TEST_F(DocumentExecutionLaneTest, LaneStallRecomputePreservesAdmissionId)
+{
+    _blocking->reset();
+    App::DocumentRecomputeId admittedId {0};
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+    auto command = lane->dispatchToOwner([&] {
+        auto execution = doc()->executionHandle();
+        const auto outcome = execution.trySubmit(makeLaneBlockingRecomputeCommand());
+        if (outcome.result != App::DocumentCommandSubmitResult::Accepted) {
+            throw std::runtime_error("blocking lane recompute was not accepted");
+        }
+        App::DocumentCommandHandle admitted(outcome.commandId, execution.identity());
+        const auto snapshot = admitted.status();
+        if (!snapshot.recompute || snapshot.recompute->id == 0) {
+            throw std::runtime_error("blocking lane recompute has no admission id");
+        }
+        admittedId = static_cast<App::DocumentRecomputeId>(snapshot.recompute->id);
+        EXPECT_FALSE(doc()->recomputeCoordinator().status(admittedId).has_value());
+        return admitted;
+    });
+
+    ASSERT_TRUE(_blocking->waitUntilStarted(tests::scaledTimeout(5s)));
+    const auto job = doc()->recomputeCoordinator().status(admittedId);
+    ASSERT_TRUE(job.has_value());
+    EXPECT_EQ(job->id, admittedId);
+    EXPECT_FALSE(job->terminal());
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    const auto snapshot = command.status();
+    ASSERT_TRUE(snapshot.recompute);
+    EXPECT_EQ(snapshot.recompute->id, admittedId);
+    const auto completed = App::RecomputeHandle(*doc(), admittedId).wait(0ms);
+    EXPECT_EQ(completed.id, admittedId);
+    EXPECT_EQ(completed.state, App::DocumentRecomputeState::Completed);
 }
 
 TEST_F(DocumentExecutionLaneTest, RecomputeHandleWaitDoesNotDeadlockNonOwner)
