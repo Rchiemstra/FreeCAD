@@ -3033,16 +3033,21 @@ TEST_F(DocumentExecutionLaneTest, SaveHandleRetainsWriterOutcome)
             previous = Py_XNewRef(PyDict_GetItemString(globals, "_s217"));
         }
         ~Cleanup() {
-            try {
-                Base::Interpreter().runString(
-                    "if globals().get('_s217') is not None and globals()['_s217'].get('tmp'):\n"
-                    "    if globals()['_s217'].get('handle') and not globals()['_s217']['handle'].done():\n"
-                    "        globals()['_s217']['tmp']._finalizer.detach()\n"
-                    "    else:\n"
-                    "        globals()['_s217']['tmp'].cleanup()\n");
-            } catch (...) {}
             Base::PyGILStateLocker gil;
             auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
+            auto* state = PyDict_GetItemString(globals, "_s217");
+            if (state && state != previous && PyDict_Check(state)) {
+                try {
+                    Base::Interpreter().runString(
+                        "if globals()['_s217'].get('tmp'):\n"
+                        "    if globals()['_s217'].get('handle') and not globals()['_s217']['handle'].done():\n"
+                        "        globals()['_s217']['tmp']._finalizer.detach()\n"
+                        "    else:\n"
+                        "        globals()['_s217']['tmp'].cleanup()\n");
+                } catch (...) {}
+                // exec uses this dictionary as its globals, including a reference to itself.
+                PyDict_Clear(state);
+            }
             if (previous) {
                 if (PyDict_SetItemString(globals, "_s217", previous) < 0) {
                     PyErr_Clear();
