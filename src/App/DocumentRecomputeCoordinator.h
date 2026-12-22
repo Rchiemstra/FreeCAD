@@ -2,6 +2,7 @@
 #pragma once
 
 #include "CollaborativeOperationRegistry.h"
+#include "DocumentRevisionIndex.h"
 #include "PreparedEditExecutor.h"
 
 #include <FCGlobal.h>
@@ -80,6 +81,8 @@ struct AppExport DocumentRecomputeRequest
     std::string coalescingKey;
     /** Capture only one ready node at a time so each node observes prior commits. */
     bool refreshRevisionFenceAfterEachCommit {false};
+    /** Optional command-wide expected revisions applied to every node commit. */
+    std::vector<DocumentRevisionObservation> expectedRevisions;
 };
 
 struct AppExport DocumentRecomputeFeatureSnapshot
@@ -94,6 +97,8 @@ struct AppExport DocumentRecomputeFeatureSnapshot
      *  synchronously on the calling thread, and wait()'s timeout does not
      *  bound that execution. */
     bool ownerThreadExecution {false};
+    /** Revision conflicts that refused this node's commit. */
+    std::vector<DocumentRevisionConflict> conflicts;
 };
 
 /** Copyable, pointer-free observation of a recompute plan. */
@@ -110,6 +115,8 @@ struct AppExport DocumentRecomputeSnapshot
     /** Nodes whose execute() may run live on the polling thread. Non-zero
      *  means wait(timeout) is not a bounded-latency call. */
     std::size_t ownerThreadFeatures {0};
+    /** Revision conflicts observed on failed node commits. */
+    std::vector<DocumentRevisionConflict> conflicts;
 
     [[nodiscard]] bool terminal() const noexcept
     {
