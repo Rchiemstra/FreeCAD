@@ -188,6 +188,51 @@ TEST_CASE("Disconnect releases the final capture after unlocking", "[signal]")
 	REQUIRE(signal.count() == 0);
 }
 
+TEST_CASE("Disconnect all releases captures after unlocking and keeps reconnected slots", "[signal]")
+{
+	detail::signal_impl signal;
+	bool released = false;
+	bool mutexWasAvailable = false;
+	bool reconnectedCalled = false;
+	struct ReleaseProbe
+	{
+		detail::signal_impl& signal;
+		bool& released;
+		bool& mutexWasAvailable;
+		bool& reconnectedCalled;
+		~ReleaseProbe() noexcept
+		{
+			mutexWasAvailable = detail::signal_impl_test_access::mutex_is_available(signal);
+			if (mutexWasAvailable)
+			{
+				auto callback = [&called = reconnectedCalled] { called = true; };
+				detail::packed_function function;
+				function.init<decltype(callback), void>(std::move(callback));
+				signal.add(std::move(function));
+			}
+			released = true;
+		}
+	};
+	auto capture = std::make_shared<ReleaseProbe>(signal, released, mutexWasAvailable, reconnectedCalled);
+	auto callback = [capture] {};
+	detail::packed_function function;
+	function.init<decltype(callback), void>(std::move(callback));
+	const auto oldId = signal.add(std::move(function));
+	capture.reset();
+	REQUIRE_FALSE(released);
+
+	signal.remove_all();
+
+	REQUIRE(released);
+	REQUIRE(mutexWasAvailable);
+	REQUIRE(signal.count() == 1);
+	// An old connection must not remove the slot connected by the destructor.
+	signal.remove(oldId);
+	REQUIRE(signal.count() == 1);
+	signal.invoke<void, void, void()>();
+	REQUIRE(reconnectedCalled);
+}
+
 TEST_CASE("Emission releases disconnected slot capture before locking", "[signal]")
 {
 	detail::signal_impl signal;
