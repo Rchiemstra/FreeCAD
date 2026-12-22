@@ -305,6 +305,7 @@ Result DocumentCollaborationService::invokeCollaborationOnDocumentThread(
         throw Base::RuntimeError(
             "off-owner collaboration work requires a document-thread dispatcher");
     }
+    Internal::SetterOwnerDispatchScope setterOwnerDispatch(document);
     return DocumentCollaborationService::invokeOnDocumentThread<Result>(std::forward<Callable>(callable));
 }
 
