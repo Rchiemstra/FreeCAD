@@ -1023,7 +1023,8 @@ private:
 
     // Caller has committed close and drained collaboration access.
     void finalizePreparedDocumentClose(
-        std::map<std::string, Document*>::iterator pos,
+        const std::string& documentName,
+        Document& document,
         const std::string& documentFileMapPath,
         const CollaborationRegistry::PreparedDocumentClose& preparedClose,
         const DocumentCollaborationService* collaborationService);
