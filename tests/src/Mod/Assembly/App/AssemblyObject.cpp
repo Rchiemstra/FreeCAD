@@ -16,6 +16,7 @@
 #include <Base/Interpreter.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
 #include <Mod/Assembly/App/Groups.h>
+#include <Mod/Assembly/App/OwnerDispatchPy.h>
 #include <OndselSolver/ASMTAssembly.h>
 #include <src/App/InitApplication.h>
 
@@ -381,6 +382,64 @@ private:
 }  // namespace Assembly
 
 using Assembly::AssemblyObjectTest;
+
+TEST_F(AssemblyObjectTest, pythonBoundaryTranslatesExceptions)  // NOLINT
+{
+    Base::PyGILStateLocker lock;
+    const auto check = [](const std::function<void()>& operation,
+                          PyObject* expectedType,
+                          const char* expectedMessage,
+                          PyObject* expectedValue = nullptr) {
+        PyObject* result = nullptr;
+        bool escaped = false;
+        try {
+            result = Assembly::detail::pythonBoundary([&]() -> PyObject* {
+                operation();
+                Py_RETURN_NONE;
+            });
+        }
+        catch (...) {
+            escaped = true;
+        }
+        EXPECT_FALSE(escaped);
+        EXPECT_EQ(result, nullptr);
+        Py_XDECREF(result);
+        EXPECT_TRUE(PyErr_ExceptionMatches(expectedType));
+        PyObject *type = nullptr, *value = nullptr, *traceback = nullptr;
+        PyErr_Fetch(&type, &value, &traceback);
+        if (expectedValue) {
+            EXPECT_EQ(value, expectedValue);
+        }
+        if (value) {
+            PyObject* message = PyObject_Str(value);
+            if (message) {
+                EXPECT_STREQ(PyUnicode_AsUTF8(message), expectedMessage);
+                Py_DECREF(message);
+            }
+            else {
+                ADD_FAILURE() << "Could not stringify Python exception";
+                PyErr_Clear();
+            }
+        }
+        else {
+            ADD_FAILURE() << "No Python exception value";
+        }
+        Py_XDECREF(type);
+        Py_XDECREF(value);
+        Py_XDECREF(traceback);
+    };
+
+    check([] { throw Base::ValueError("base error"); }, PyExc_ValueError, "base error");
+    PyObject* preserved = PyObject_CallFunction(PyExc_ValueError, "s", "preserved Python error");
+    ASSERT_NE(preserved, nullptr);
+    check([preserved] {
+        PyErr_SetObject(PyExc_ValueError, preserved);
+        throw Py::Exception();
+    }, PyExc_ValueError, "preserved Python error", preserved);
+    Py_DECREF(preserved);
+    check([] { throw std::runtime_error("standard error"); }, PyExc_RuntimeError, "standard error");
+    check([] { throw 1; }, PyExc_RuntimeError, "Unknown C++ exception in Assembly binding");
+}
 
 TEST_F(AssemblyObjectTest, createAssemblyObject)  // NOLINT
 {

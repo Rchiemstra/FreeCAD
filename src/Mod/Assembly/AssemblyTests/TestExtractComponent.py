@@ -69,6 +69,20 @@ class TestExtractComponent(unittest.TestCase):
             Gui.updateGui()
             QtCore.QCoreApplication.processEvents()
 
+    def test_reference_binding_reports_invalid_owners(self):
+        import AssemblyApp
+
+        other = App.newDocument("OtherExtractionDocument")
+        try:
+            foreign = other.addObject("App::FeaturePython", "Foreign")
+            with self.assertRaisesRegex(ValueError, "Reference owners must belong to one document"):
+                AssemblyApp._extractionReferences([self.part, foreign], [])
+            with self.assertRaises(TypeError):
+                AssemblyApp._serviceDocumentOwner(None)
+            self.assertIsNone(AssemblyApp._serviceDocumentOwner(self.doc))
+        finally:
+            close_document_by_name(other.Name)
+
     def runExtract(self, component=None):
         return extract(self.assembly, component or self.part, self.path)
 

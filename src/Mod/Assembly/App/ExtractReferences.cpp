@@ -21,6 +21,7 @@
 #include <App/Expression.h>
 
 #include "ExtractReferences.h"
+#include "OwnerDispatchPy.h"
 #include "ExtractSketchReferences.h"
 #include "ExtractExpressionReferences.h"
 #include "ExtractXLinkReferences.h"
@@ -348,7 +349,7 @@ PyObject* extractionReferences(PyObject* args)
     if (!PyArg_ParseTuple(args, "OO|p", &ownersArg, &pairsArg, &apply)) {
         return nullptr;
     }
-    try {
+    return detail::pythonBoundary([&]() -> PyObject* {
         Py::Sequence ownersSequence(ownersArg), pairs(pairsArg);
         std::vector<App::DocumentObject*> owners;
         std::vector<Replacement> replacements;
@@ -395,12 +396,7 @@ PyObject* extractionReferences(PyObject* args)
         }
         result["shapes"] = shapes;
         return Py::new_reference_to(result);
-    } catch (const Base::Exception& e) {
-        e.setPyException();
-    } catch (const Py::Exception&) {
-        // Preserve the Python exception.
-    }
-    return nullptr;
+    });
 }
 
 PyObject* serviceDocumentOwner(PyObject* args)
@@ -409,8 +405,8 @@ PyObject* serviceDocumentOwner(PyObject* args)
     if (!PyArg_ParseTuple(args, "O!", &App::DocumentPy::Type, &documentArg)) {
         return nullptr;
     }
-    auto* document = static_cast<App::DocumentPy*>(documentArg)->getDocumentPtr();
-    try {
+    return detail::pythonBoundary([&]() -> PyObject* {
+        auto* document = static_cast<App::DocumentPy*>(documentArg)->getDocumentPtr();
         // An empty owner hop is how the GUI thread drains marshalled tasks
         // during another document's commit without recomputing anything. A
         // recompute here races that commit's read-only postcondition.
@@ -418,11 +414,8 @@ PyObject* serviceDocumentOwner(PyObject* args)
             lane && !lane->isOwnerThread()) {
             lane->dispatchToOwner([] {});
         }
-    } catch (const Base::Exception& exception) {
-        exception.setPyException();
-        return nullptr;
-    }
-    Py_RETURN_NONE;
+        Py_RETURN_NONE;
+    });
 }
 
 PyObject* isGuiThread(PyObject* args)
