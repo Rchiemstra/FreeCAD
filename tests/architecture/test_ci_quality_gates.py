@@ -297,6 +297,54 @@ class WorkflowQualityGateTests(unittest.TestCase):
             path = CI_SCRIPTS / "sanitizers" / fname
             self.assertTrue(path.is_file(), f"missing suppression file: {path}")
 
+    def test_run_gtest_routes_docking_offscreen_and_preserves_other_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            python = path / "python3"
+            python.write_text('#!/bin/sh\nprintf "%s\\n" "$QT_QPA_PLATFORM"\n', encoding="utf-8")
+            python.chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{path}{os.pathsep}{os.environ['PATH']}",
+                QT_QPA_PLATFORM="xcb",
+            )
+            for name, expected in (
+                ("ViewDropDocking_tests_run", "offscreen"),
+                ("Base_tests_run", "xcb"),
+            ):
+                with self.subTest(binary=name):
+                    binary = path / name
+                    binary.touch()
+                    result = subprocess.run(
+                        [
+                            "sh",
+                            str(CI_SCRIPTS / "run-gtest.sh"),
+                            str(binary),
+                            "*",
+                            str(path / "result"),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
+        runner = (CI_SCRIPTS / "run-gtest.sh").read_text(encoding="utf-8")
+        self.assertIn("Gui_tests_run|GuiShutdown_tests_run|*Gui*_tests_run)", runner)
+        self.assertIn('env QT_QPA_PLATFORM=xcb /usr/bin/xvfb-run', runner)
+
+    def test_docking_fixtures_force_offscreen_before_application_creation(self):
+        for name in ("ViewDropDocking.cpp", "OpenGLViewportResize.cpp"):
+            with self.subTest(fixture=name):
+                source = (ROOT / "tests/src/Gui" / name).read_text(encoding="utf-8")
+                self.assertRegex(
+                    source,
+                    r'static void SetUpTestSuite\(\)\s*\{\s*'
+                    r'qputenv\("QT_QPA_PLATFORM",\s*"offscreen"\);',
+                )
+
     def test_every_runner_starts_view_drop_docking_offscreen(self):
         # The fixture models the offscreen backend's two-pixel window frame.
         # Xvfb has no window manager and so no frame: 6 docking tests failed
