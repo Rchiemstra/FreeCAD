@@ -4917,6 +4917,140 @@ TEST_F(DocumentCollaborationServiceTest, boundedTestHarnessTimeoutReportsFailure
     }
 }
 
+namespace
+{
+
+std::mutex ownerSetterWaitMutex;
+std::condition_variable ownerSetterWaitCv;
+std::atomic<bool> ownerSetterWaitObserved {false};
+std::atomic<std::thread::id> ownerSetterWaitThread {};
+
+void recordOwnerSetterWait()
+{
+    if (std::this_thread::get_id() != ownerSetterWaitThread.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard lock(ownerSetterWaitMutex);
+        ownerSetterWaitObserved.store(true, std::memory_order_release);
+    }
+    ownerSetterWaitCv.notify_all();
+}
+
+class OwnerSetterWaitProbe final
+{
+public:
+    explicit OwnerSetterWaitProbe(std::thread::id expectedThread)
+    {
+        ownerSetterWaitObserved.store(false, std::memory_order_release);
+        ownerSetterWaitThread.store(expectedThread, std::memory_order_release);
+        Internal::setAdmissionBlockedHookForTesting(&recordOwnerSetterWait);
+    }
+
+    ~OwnerSetterWaitProbe()
+    {
+        Internal::setAdmissionBlockedHookForTesting(nullptr);
+        ownerSetterWaitThread.store(std::thread::id {}, std::memory_order_release);
+    }
+
+    OwnerSetterWaitProbe(const OwnerSetterWaitProbe&) = delete;
+    OwnerSetterWaitProbe& operator=(const OwnerSetterWaitProbe&) = delete;
+
+    [[nodiscard]] bool wait() const
+    {
+        std::unique_lock lock(ownerSetterWaitMutex);
+        return ownerSetterWaitCv.wait_for(
+            lock,
+            tests::scaledTimeout(std::chrono::seconds(5)),
+            [] { return ownerSetterWaitObserved.load(std::memory_order_acquire); });
+    }
+};
+
+}  // namespace
+
+TEST_F(DocumentCollaborationServiceTest,
+       workerSetterObserverRecomputeCompletesWithConcurrentCommit)
+{
+    RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS(
+        "workerSetterObserverRecomputeCompletesWithConcurrentCommit",
+        "workerSetterObserverRecomputeCompletesWithConcurrentCommit",
+        std::chrono::seconds(15)
+    );
+    auto* lane = _document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    auto* target = static_cast<FeatureTest*>(_target);
+    ASSERT_NE(target, nullptr);
+    target->Integer.setValue(10);
+    _document->recompute();
+    target->enforceRecompute();
+    const long executionsBefore = target->ExecCount.getValue();
+    const auto identity = _document->collaborationObjectIdentity(*target);
+    ASSERT_FALSE(identity.empty());
+
+    std::promise<void> setterEntered;
+    auto setterEnteredFuture = setterEntered.get_future();
+    std::promise<void> startRecompute;
+    auto startRecomputeFuture = startRecompute.get_future();
+    std::atomic<bool> observerRan {false};
+    auto connection = target->signalBeforeChange.connect(
+        [&](const DocumentObject& object, const Property& property) {
+            if (&object != target || &property != &target->Label) {
+                return;
+            }
+            observerRan.store(true, std::memory_order_release);
+            setterEntered.set_value();
+            startRecomputeFuture.wait();
+            _document->recompute();
+        });
+
+    auto worker = std::async(std::launch::async, [&] { target->Label.setValue("Setter"); });
+    if (setterEnteredFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+        != std::future_status::ready) {
+        terminateIsolatedChildOnTimeout("setter observer did not enter");
+    }
+
+    OwnerSetterWaitProbe commitWaitsForSetter(lane->ownerThreadId());
+    std::atomic<int> commitCalls {0};
+    auto committer = std::async(std::launch::async, [&] {
+        CollaborationCompatibilityMutation mutation;
+        mutation.scope = CollaborationCompatibilityScope::ObjectModel;
+        mutation.objectName = "Target";
+        mutation.stableObjectIdentity = identity;
+        mutation.propertyName = "Integer";
+        return _document->collaborationService().commitCompatibilityMutationWithPolicy(
+            std::move(mutation),
+            [&] {
+                target->Integer.setValue(20);
+                commitCalls.fetch_add(1, std::memory_order_acq_rel);
+            },
+            CollaborationCompatibilityRecomputePolicy::Deferred);
+    });
+
+    if (!commitWaitsForSetter.wait()) {
+        terminateIsolatedChildOnTimeout("concurrent commit did not wait for the active setter");
+    }
+    startRecompute.set_value();
+
+    const auto timeout = tests::scaledTimeout(std::chrono::seconds(5));
+    if (worker.wait_for(timeout) != std::future_status::ready) {
+        terminateIsolatedChildOnTimeout("setter observer recompute deadlocked");
+    }
+    if (committer.wait_for(timeout) != std::future_status::ready) {
+        terminateIsolatedChildOnTimeout("concurrent commit deadlocked behind setter recompute");
+    }
+    worker.get();
+    const auto commitResult = committer.get();
+    connection.disconnect();
+
+    EXPECT_TRUE(observerRan.load(std::memory_order_acquire));
+    EXPECT_EQ(commitResult.status, DocumentCommitStatus::Committed) << commitResult.message;
+    EXPECT_EQ(commitCalls.load(std::memory_order_acquire), 1);
+    EXPECT_STREQ(target->Label.getValue(), "Setter");
+    EXPECT_EQ(target->Integer.getValue(), 20);
+    EXPECT_EQ(target->ExecCount.getValue(), executionsBefore + 1);
+    EXPECT_FALSE(atomicPresentationMutationAdmissionActive());
+}
+
 TEST_F(DocumentCollaborationServiceTest, workerSetterObserverCommitIsRefused)
 {
     RUN_OR_SKIP_IN_ISOLATED_SUBPROCESS(
