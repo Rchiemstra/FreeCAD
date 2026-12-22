@@ -902,6 +902,7 @@ static bool globalIsRestoring;
 static bool globalIsRelabeling;
 
 DocumentP::DocumentP()
+    : writerGate(std::make_shared<DocumentWriterGate>())
 {
     static std::random_device rd;
     static std::mt19937 rgen(rd());
@@ -9700,6 +9701,7 @@ bool Document::recomputeFeature(DocumentObject* feature, bool recursive)
     // run it on the document owner instead and wait without the Qt event loop
     // (synchronous compatibility, see DocumentExecutionLane::dispatchToOwner()).
     if (d->executionLane && !isCollaborationOwnerThread() && DocumentWouldBlock::isGuiThread()) {
+        Internal::SetterOwnerDispatchScope setterOwnerDispatch(*this);
         return d->executionLane->dispatchToOwner(
             [this, feature, recursive] { return recomputeFeature(feature, recursive); });
     }
@@ -9778,6 +9780,7 @@ bool Document::recomputeFeature(DocumentObject* feature, bool recursive)
         const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::minutes(6);
         std::optional<DocumentRecomputeSnapshot> snapshot;
         while ((snapshot = coordinator.status(recomputeId)) && !snapshot->terminal()) {
+            Internal::SetterOwnerDispatchScope setterOwnerDispatch(*this);
             static_cast<void>(coordinator.poll(recomputeId));
             if (QCoreApplication::instance()) {
                 QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 5);

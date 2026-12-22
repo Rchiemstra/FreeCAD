@@ -59,6 +59,12 @@ class DocumentExecutionLaneTestAccess
 public:
     using Hook = void (*)();
 
+    static bool tryAcquireWriterExclusion(Document& document)
+    {
+        Document::WriterExclusionScope scope(document);
+        return scope.acquired();
+    }
+
     static DocumentCommandRecomputeObservation observe(
         const DocumentExecutionLane& lane, const DocumentRecomputeSnapshot& snapshot)
     {
@@ -1843,6 +1849,57 @@ TEST_F(DocumentExecutionLaneTest, CloseHandleStaysCompletedAfterLaneGone)
     EXPECT_EQ(terminal.kind, App::DocumentCommandKind::Close);
 }
 
+TEST_F(DocumentExecutionLaneTest, AcceptedCloseHonorsVetoChangedBeforeOwnerDispatchAndCanRetry)
+{
+    auto* originalDocument = doc();
+    auto handle = originalDocument->executionHandle();
+    GuiCloseDispatcher dispatcher;
+    int admissions = 0;
+    int lifecycleAdmissions = 0;
+    const fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](App::Document& document) { if (&document == originalDocument) { ++admissions; } });
+    const fastsignals::scoped_connection lifecycleAdmission =
+        App::GetApplication().signalBeforeCloseDocumentLifecycleAdmission.connect(
+            [&](App::Document& document) { if (&document == originalDocument) { ++lifecycleAdmissions; } });
+    App::DocumentCommandSubmitOutcome outcome;
+    originalDocument->executionLane()->dispatchToOwner([&] {
+        auto command = makeKindCommand(App::DocumentCommandKind::Close);
+        command.notifyBeforeClose = true;
+        outcome = handle.trySubmit(std::move(command));
+        originalDocument->setClosable(false);
+    });
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+    App::DocumentCommandHandle first(outcome.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(tests::scaledTimeout(5s)));
+    ASSERT_TRUE(waitForTerminal(first));
+    EXPECT_EQ(admissions, 0);
+    EXPECT_EQ(lifecycleAdmissions, 0);
+    const auto rejected = first.status();
+    auto* liveDocument = App::GetApplication().getDocument(_docName.c_str());
+    if (liveDocument != originalDocument) {
+        _doc = nullptr;
+    }
+    ASSERT_EQ(liveDocument, originalDocument);
+    EXPECT_EQ(rejected.kind, App::DocumentCommandKind::Close);
+    EXPECT_EQ(rejected.state, App::DocumentCommandState::Failed) << rejected.diagnostic;
+
+    liveDocument->setClosable(true);
+    const auto retry = handle.trySubmit(makeKindCommand(App::DocumentCommandKind::Close));
+    ASSERT_EQ(retry.result, App::DocumentCommandSubmitResult::Accepted) << retry.diagnostic;
+    App::DocumentCommandHandle second(retry.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(tests::scaledTimeout(5s)));
+    ASSERT_TRUE(waitForTerminal(second));
+    EXPECT_EQ(lifecycleAdmissions, 1);
+    auto* afterRetry = App::GetApplication().getDocument(_docName.c_str());
+    if (!afterRetry) {
+        _doc = nullptr;
+    }
+    EXPECT_EQ(second.status().state, App::DocumentCommandState::Completed);
+    EXPECT_EQ(first.status().state, App::DocumentCommandState::Failed);
+    EXPECT_EQ(afterRetry, nullptr);
+}
+
 // M5: Work admitted before shutdown completes while the document stays alive.
 TEST(DocumentExecutionLaneShutdownDeathTest, ShutdownDoesNotHang)
 {
@@ -2120,8 +2177,6 @@ TEST_F(DocumentExecutionLaneTest, ActivePropertySetterRejectsFencedEditBeforeEff
     ASSERT_NE(feature, nullptr);
     feature->Integer.setValue(1);
     const auto key = App::DocumentRevisionKey::objectProperty("WriterFencedEdit", "Integer");
-    auto command = fencedIntegerEdit(
-        *doc(), *feature, 7, doc()->collaborationRevisions().capture({key}));
     auto handle = doc()->executionHandle();
 
     std::mutex mutex;
@@ -2129,12 +2184,17 @@ TEST_F(DocumentExecutionLaneTest, ActivePropertySetterRejectsFencedEditBeforeEff
     bool entered = false;
     bool release = false;
     std::atomic<bool> paused {false};
+    std::atomic<bool> nestedFinished {false};
     fastsignals::scoped_connection connection = feature->signalBeforeChange.connect(
         [&](const App::DocumentObject&, const App::Property& property) {
             if (&property != &feature->Integer
                 || paused.exchange(true, std::memory_order_acq_rel)) {
                 return;
             }
+            // The inner setter completes while the outer setter is still active.
+            // Its completion must not release the outer writer span.
+            feature->Integer.setValue(2);
+            nestedFinished.store(true, std::memory_order_release);
             {
                 std::lock_guard lock(mutex);
                 entered = true;
@@ -2143,7 +2203,7 @@ TEST_F(DocumentExecutionLaneTest, ActivePropertySetterRejectsFencedEditBeforeEff
             std::unique_lock lock(mutex);
             changed.wait(lock, [&] { return release; });
         });
-    std::thread setter([&] { feature->Integer.setValue(2); });
+    std::thread setter([&] { feature->Integer.setValue(4); });
     bool terminal = false;
     bool observed = false;
     App::DocumentCommandSnapshot snapshot;
@@ -2169,6 +2229,8 @@ TEST_F(DocumentExecutionLaneTest, ActivePropertySetterRejectsFencedEditBeforeEff
     recomputeCommand.recompute->force = true;
     recomputeCommand.expectedRevisions = doc()->collaborationRevisions().capture({key});
     if (observed) {
+        auto command = fencedIntegerEdit(
+            *doc(), *feature, 7, doc()->collaborationRevisions().capture({key}));
         outcome = handle.trySubmit(std::move(command));
         if (outcome.accepted()) {
             App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
@@ -2185,11 +2247,12 @@ TEST_F(DocumentExecutionLaneTest, ActivePropertySetterRejectsFencedEditBeforeEff
     setter.join();
 
     ASSERT_TRUE(observed);
+    EXPECT_TRUE(nestedFinished.load(std::memory_order_acquire));
     ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
     ASSERT_TRUE(terminal);
     EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
     EXPECT_NE(snapshot.diagnostic.find("writer"), std::string::npos) << snapshot.diagnostic;
-    EXPECT_EQ(feature->Integer.getValue(), 2);
+    EXPECT_EQ(feature->Integer.getValue(), 4);
     ASSERT_TRUE(recomputeResult.first.accepted()) << recomputeResult.first.diagnostic;
     EXPECT_EQ(recomputeResult.second.state, App::DocumentCommandState::Failed)
         << recomputeResult.second.diagnostic;
@@ -2294,6 +2357,149 @@ TEST_F(DocumentExecutionLaneTest, ThrowingPropertySetterReleasesWriterFence)
         << commandHandle.status().diagnostic;
     EXPECT_EQ(owner->Integer.getValue(), 5);
 }
+
+TEST_F(DocumentExecutionLaneTest, DestroyedPropertyReleasesAllPendingWriterSpans)
+{
+    class PendingInteger final: public App::PropertyInteger
+    {
+    public:
+        using App::Property::aboutToSetValue;
+    };
+
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "DestroyedWriter"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    {
+        auto property = std::make_unique<PendingInteger>();
+        property->setContainer(doc());
+        // Legacy unguarded brackets may be interrupted by destruction.
+        property->aboutToSetValue();
+        property->aboutToSetValue();
+        {
+            EXPECT_FALSE(App::Internal::DocumentExecutionLaneTestAccess::
+                             tryAcquireWriterExclusion(*doc()));
+        }
+        property.reset();
+        {
+            EXPECT_TRUE(App::Internal::DocumentExecutionLaneTestAccess::
+                            tryAcquireWriterExclusion(*doc()));
+        }
+    }
+
+    const auto key = App::DocumentRevisionKey::objectProperty("DestroyedWriter", "Integer");
+    auto command = fencedIntegerEdit(
+        *doc(), *feature, 5, doc()->collaborationRevisions().capture({key}));
+    auto handle = doc()->executionHandle();
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    App::DocumentCommandHandle receipt(outcome.commandId, handle.identity());
+    ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(10s)));
+    EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Completed)
+        << receipt.status().diagnostic;
+    EXPECT_EQ(feature->Integer.getValue(), 5);
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+TEST_F(DocumentExecutionLaneTest, FailedFenceReleasesWriterBeforeTerminalObservation)
+{
+    struct Gate
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::thread::id owner;
+        bool visible {false};
+        bool release {false};
+    };
+    static std::mutex currentMutex;
+    static std::shared_ptr<Gate> currentGate;
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "TerminalWriter"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+    const auto key = App::DocumentRevisionKey::objectProperty("TerminalWriter", "Integer");
+    auto expected = doc()->collaborationRevisions().capture({key});
+    auto command = fencedIntegerEdit(*doc(), *feature, 3, std::move(expected));
+    auto handle = doc()->executionHandle();
+    auto gate = std::make_shared<Gate>();
+    gate->owner = doc()->executionLane()->ownerThreadId();
+    {
+        std::lock_guard lock(currentMutex);
+        currentGate = gate;
+    }
+    Base::ScopeGuard cleanup([gate] {
+        App::Internal::DocumentExecutionLaneTestAccess::setTerminalSnapshotVisibleHook(nullptr);
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->release = true;
+        }
+        gate->changed.notify_all();
+        std::lock_guard lock(currentMutex);
+        currentGate.reset();
+    });
+    App::Internal::DocumentExecutionLaneTestAccess::setTerminalSnapshotVisibleHook(+[] {
+        std::shared_ptr<Gate> gate;
+        {
+            std::lock_guard lock(currentMutex);
+            gate = currentGate;
+        }
+        if (!gate || std::this_thread::get_id() != gate->owner) {
+            return;
+        }
+        std::unique_lock lock(gate->mutex);
+        gate->visible = true;
+        gate->changed.notify_all();
+        gate->changed.wait(lock, [&] { return gate->release; });
+    });
+    App::DocumentCommandSubmitOutcome outcome;
+    doc()->executionLane()->dispatchToOwner([&] {
+        outcome = handle.trySubmit(std::move(command));
+        feature->Integer.setValue(2); // Stale the admitted fence before execution.
+    });
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    App::DocumentCommandHandle receipt(outcome.commandId, handle.identity());
+    {
+        std::unique_lock lock(gate->mutex);
+        ASSERT_TRUE(gate->changed.wait_for(lock, tests::scaledTimeout(10s),
+                                          [&] { return gate->visible; }));
+    }
+    ASSERT_TRUE(waitForTerminal(receipt, tests::scaledTimeout(10s)));
+    EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Failed);
+    EXPECT_NE(receipt.status().diagnostic.find("stale"), std::string::npos);
+
+    std::mutex writerMutex;
+    std::condition_variable writerChanged;
+    bool finished = false;
+    bool succeeded = false;
+    std::thread writer([&] {
+        try {
+            feature->Integer.setValue(9);
+            succeeded = true;
+        }
+        catch (...) {}
+        {
+            std::lock_guard lock(writerMutex);
+            finished = true;
+        }
+        writerChanged.notify_all();
+    });
+    bool finishedWhileTerminalVisible;
+    {
+        std::unique_lock lock(writerMutex);
+        finishedWhileTerminalVisible = writerChanged.wait_for(
+            lock, tests::scaledTimeout(5s), [&] { return finished; });
+    }
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->release = true;
+    }
+    gate->changed.notify_all();
+    writer.join();
+    EXPECT_TRUE(finishedWhileTerminalVisible);
+    EXPECT_TRUE(succeeded);
+    EXPECT_EQ(feature->Integer.getValue(), 9);
+}
+#endif
 
 TEST_F(DocumentExecutionLaneTest, QueuedMutationRejectsFencedEditBeforeEffects)
 {

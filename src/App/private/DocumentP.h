@@ -310,8 +310,7 @@ struct DocumentP
     // owning Document die first (the guard then never dereferences Document).
     std::shared_ptr<std::atomic<std::size_t>> propertyMutationFrameDepth =
         std::make_shared<std::atomic<std::size_t>>(0);
-    std::shared_ptr<DocumentWriterGate> writerGate =
-        std::make_shared<DocumentWriterGate>();
+    std::shared_ptr<DocumentWriterGate> writerGate;
     std::recursive_mutex collaborationCommitMutex;
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
     // against concurrent getMutationReadiness() -> mustExecute() readers (shared lock)

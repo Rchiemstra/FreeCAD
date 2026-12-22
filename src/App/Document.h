@@ -232,6 +232,7 @@ struct RecomputeObjectAttachment;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
 class DocumentExecutionLaneTestAccess;
+class PropertyWriterSpan;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 class DocumentRecomputeTeardownTestAccess;
 #endif
@@ -1814,6 +1815,7 @@ public:
     friend class Internal::GenericIsolatedRecomputeAccess;
     friend class Internal::NestedCommitBookingTestAccess;
     friend class Internal::DocumentExecutionLaneTestAccess;
+    friend class Internal::PropertyWriterSpan;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
     friend class Internal::DocumentRecomputeTeardownTestAccess;
 #endif

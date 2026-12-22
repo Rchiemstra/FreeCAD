@@ -4801,6 +4801,10 @@ void PropertyXLink::setResolvedValue(ResolvedTarget target,
     auto attachment = prepareXLinkAttachment(
         *this, lValue ? lValue->_recomputeBacklinkTarget : nullptr);
     const auto* changeOwner = valueChangeGuardOwner();
+    std::optional<CollaborationPropertyMutationScope> mutationScope;
+    if (changeOwner) {
+        mutationScope.emplace(ownerDocument);
+    }
     ValueChangeGuard valueChange(changeOwner);
     aboutToSetValue();
 
@@ -4892,6 +4896,10 @@ void PropertyXLink::setValue(std::string&& filename,
     }
     setFlag(LinkDetached, false);
     const auto* changeOwner = valueChangeGuardOwner();
+    std::optional<CollaborationPropertyMutationScope> mutationScope;
+    if (changeOwner) {
+        mutationScope.emplace(owner->getDocument());
+    }
     ValueChangeGuard valueChange(changeOwner);
     aboutToSetValue();
     if (binding.info) {

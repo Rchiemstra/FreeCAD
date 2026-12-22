@@ -28,6 +28,7 @@
 #include <Base/Exception.h>
 #include <Base/Persistence.h>
 #include <CXX/Exception.hxx>
+#include <cstddef>
 #include <optional>
 #include <boost/any.hpp>
 #include <fastsignals/signal.h>
@@ -595,16 +596,19 @@ protected:
      * @brief Callback for when the value of the property is about to change.
      *
      * This is called by all setValue() methods before the value has changed.
-     * Setter methods may retain a ValueChangeGuard through completion so an
-     * exception between aboutToSetValue() and hasSetValue() releases the
-     * property's writer span.
+     * Callers that acquire a setter span must retain a ValueChangeGuard
+     * through the matching completion. Legacy brackets still perform the
+     * mutation-target admission check.
      */
     virtual void aboutToSetValue();
 
 public:
     /**
-     * Owns unfinished writer spans opened for this property by
-     * aboutToSetValue() during one lexical setter invocation.
+     * Owns unfinished value-change admissions opened for this property
+     * during a lexical notification bracket. Grouped and forwarded
+     * notifications must keep the scope on their owning property until
+     * the matching hasSetValue().
+     * A null owner is inert for a notification owned by an outer group.
      */
     class AppExport ValueChangeGuard final
     {
@@ -616,8 +620,11 @@ public:
         ~ValueChangeGuard() noexcept;
 
     private:
-        const Property* _property {nullptr};
-        std::size_t _firstSequence {0};
+        friend class Property;
+        static bool owns(const Property& property) noexcept;
+
+        const Property* _property;
+        std::size_t _firstSequence;
     };
 
 protected:
@@ -661,6 +668,11 @@ public:
     /// Signal emitted when the property value has changed.
     fastsignals::signal<void(const App::Property&)> signalChanged;
 };
+
+namespace Internal
+{
+AppExport void endPropertyValueMutationAdmission(const Property* property) noexcept;
+}  // namespace Internal
 
 /**
  * @brief A template class to inhibit nested calls for setting values.
@@ -825,6 +837,9 @@ public:
         /** Restore the pre-guard notification state after rolling back this guard's mutation. */
         void cancel() noexcept
         {
+            if (mProp.hasChanged && !mWasChanged) {
+                Internal::endPropertyValueMutationAdmission(&mProp);
+            }
             mProp.hasChanged = mWasChanged;
         }
 

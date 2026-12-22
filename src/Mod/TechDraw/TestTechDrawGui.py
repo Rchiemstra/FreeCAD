@@ -53,7 +53,8 @@ class SVGTemplateRedrawTest(unittest.TestCase):
         self.template_path = os.path.join(os.path.dirname(__file__), "TDTest", "TestTemplate.svg")
 
     def tearDown(self):
-        close_document(self.doc)
+        if self.doc is not None:
+            close_document(self.doc)
 
     def _install(self, configured):
         self.page = self.doc.addObject("TechDraw::DrawPage", "Page")
@@ -102,3 +103,19 @@ class SVGTemplateRedrawTest(unittest.TestCase):
         self.assertTrue(self.template.PageResult)
         self.assertIn("FC-Title", self.template.EditableTexts)
         self._assert_quiet_redraws()
+
+    def test_close_document_with_open_page_is_quiet(self):
+        self._install(True)
+        # Closing only the page still mirrors visibility to the model.
+        page_view = Gui.getMainWindow().findChild(QtWidgets.QWidget, self.page.Name)
+        self.assertIsNotNone(page_view)
+        page_view.close()
+        QtCore.QCoreApplication.processEvents()
+        self.assertFalse(self.page.Visibility)
+        self._show_page()
+        self.assertTrue(self.page.Visibility)
+
+        close_document(self.doc)
+        self.doc = None
+        text = self.report.toPlainText()[self.report_start:]
+        self.assertNotIn("Unhandled Base::Exception caught in GUIApplication::notify", text)

@@ -29,6 +29,7 @@ AppExport void setAdmissionBlockedHookForTesting(void (*hook)()) noexcept;
 
 class Document;
 class DocumentCommitCoordinator;
+class Property;
 class PropertyContainer;
 
 /**
@@ -178,6 +179,61 @@ AppExport void beginAtomicPresentationMutationTarget(Document& document);
 AppExport void endAtomicPresentationMutationTarget(const Document& document) noexcept;
 AppExport void enforceAtomicPresentationMutationTarget(const Document& document);
 AppExport void enforceAtomicPresentationMutationTarget(const Document* document);
+
+/**
+ * Process-scoped admission lease for an active property mutation span.
+ *
+ * Acquiring this scope enforces atomic presentation mutation target admission
+ * and prevents foreign mutation targets from starting until the mutation and
+ * its revision publication finish. On destruction, it also unwinds any
+ * unbalanced value-mutation spans opened inside its dynamic extent.
+ */
+class AppExport CollaborationPropertyMutationScope final
+{
+public:
+    explicit CollaborationPropertyMutationScope(const Document* document);
+    explicit CollaborationPropertyMutationScope(const Document& document);
+    CollaborationPropertyMutationScope(const CollaborationPropertyMutationScope&) = delete;
+    CollaborationPropertyMutationScope& operator=(
+        const CollaborationPropertyMutationScope&) = delete;
+    ~CollaborationPropertyMutationScope() noexcept;
+
+private:
+    std::size_t _pendingWatermark {0};
+    bool _acquired {false};
+    bool _ambient {false};
+};
+
+namespace Internal
+{
+AppExport void beginPropertyValueMutationAdmission(Document* document,
+                                                   const Property* property,
+                                                   bool guarded);
+AppExport void endPropertyValueMutationAdmission(const Property* property) noexcept;
+AppExport void endAllPropertyValueMutationAdmissions(const Property* property) noexcept;
+
+/** Whether the calling thread currently holds an ambient property setter. */
+[[nodiscard]] AppExport bool callerHasAmbientPropertySetter();
+
+/**
+ * Marks a thread holding an ambient property setter span as waiting for the
+ * document owner to run synchronous work (for example a nested recompute).
+ * While that wait is registered, the owner may service the setter's target
+ * without draining the span that is itself blocked on the owner.
+ */
+class AppExport SetterOwnerDispatchScope final
+{
+public:
+    explicit SetterOwnerDispatchScope(const Document& document);
+    SetterOwnerDispatchScope(const SetterOwnerDispatchScope&) = delete;
+    SetterOwnerDispatchScope& operator=(const SetterOwnerDispatchScope&) = delete;
+    ~SetterOwnerDispatchScope() noexcept;
+
+private:
+    const Document* _document {nullptr};
+    bool _registered {false};
+};
+}  // namespace Internal
 /** True while a mutation target is bound to \p document in this process. */
 [[nodiscard]] AppExport bool atomicPresentationMutationAdmissionHeldFor(
     const Document& document) noexcept;
