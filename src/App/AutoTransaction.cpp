@@ -199,9 +199,14 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     }
     currentlyClosingID = id;
 
-    auto admissions = admitDocuments(*this);
-    std::vector<Document*> docsToPoke;
-    for (const auto& admission : admissions) {
+    // Keep only participants alive through coordinator callbacks; an unrelated
+    // document may be closed by an observer during those callbacks.
+    std::vector<std::unique_ptr<Internal::DocumentLifetimeAdmission>> participants;
+    for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(*this)) {
+        auto admission = handle.admit();
+        if (!admission) {
+            continue;
+        }
         auto* document = admission->document();
         if (document->getBookedTransactionID() != id) {
             continue;
@@ -216,13 +221,13 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             currentlyClosingID = 0;
             return false;
         }
-        docsToPoke.push_back(document);
+        participants.push_back(std::move(admission));
     }
 
     // A shared transaction ID does not provide atomic rollback or publication
     // across documents.  Reject the commit before closing any participant;
     // callers can still abort the pending group without leaving partial history.
-    if (!abort && docsToPoke.size() > 1) {
+    if (!abort && participants.size() > 1) {
         FC_WARN("cannot commit transaction " << id
                                                << " across multiple documents without a typed "
                                                   "atomic adapter");
@@ -238,7 +243,8 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
 
     TransactionSignaller signaller(abort, false);
 
-    for (auto& doc : docsToPoke) {
+    for (const auto& admission : participants) {
+        auto* doc = admission->document();
         if (abort) {
             doc->abortApplicationTransactionThroughCoordinator();
         }

@@ -1345,7 +1345,7 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_STREQ(second->Label.getValue(), "Before second");
 }
 
-TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCloseOfAdmittedDocumentIsRefused)
+TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCanCloseUnrelatedDocument)
 {
     ScopedApplicationDocument otherDocument("transactionObserverOther");
     ASSERT_NE(otherDocument.document, nullptr);
@@ -1372,8 +1372,9 @@ TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCloseOfAdmittedDocu
     );
     ASSERT_TRUE(application.commitTransaction(id));
     EXPECT_TRUE(observerCalled);
-    EXPECT_FALSE(closeSucceeded);
-    EXPECT_EQ(application.getDocument(otherDocument.name.c_str()) != nullptr, !closeSucceeded);
+    ASSERT_TRUE(closeSucceeded);
+    otherDocument.document = nullptr;
+    EXPECT_EQ(application.getDocument(otherDocument.name.c_str()), nullptr);
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionRenamesPendingDocumentHistory)
