@@ -28,6 +28,12 @@ def saved_proxy(path):
 
 class ViewProxyPersistenceGuiTests(unittest.TestCase):
     def test_missing_addon_round_trip_and_empty_placeholder(self):
+        self._round_trip("Part::FeaturePython")
+
+    def test_missing_addon_round_trip_for_app_feature(self):
+        self._round_trip("App::FeaturePython")
+
+    def _round_trip(self, feature_type):
         module = types.ModuleType(MODULE)
         exec("""class ViewProxy:
     def __init__(self, view):
@@ -46,11 +52,13 @@ class ViewProxyPersistenceGuiTests(unittest.TestCase):
                 original = os.path.join(directory, "original.FCStd")
                 copied = os.path.join(directory, "copied.FCStd")
                 doc = App.newDocument("ViewProxyPersistence997")
-                obj = doc.addObject("Part::FeaturePython", "WithProxy")
-                obj.Shape = Part.makeBox(1, 1, 1)
+                obj = doc.addObject(feature_type, "WithProxy")
+                if feature_type == "Part::FeaturePython":
+                    obj.Shape = Part.makeBox(1, 1, 1)
                 obj.ViewObject.Proxy = module.ViewProxy(obj.ViewObject)
                 obj.ViewObject.Proxy = module.ViewProxy(obj.ViewObject)
-                self.assertIn("Flat Lines", obj.ViewObject.getEnumerationsOfProperty("DisplayMode"))
+                if feature_type == "Part::FeaturePython":
+                    self.assertIn("Flat Lines", obj.ViewObject.getEnumerationsOfProperty("DisplayMode"))
                 self.assertTrue(obj.ViewObject.Visibility)
                 doc.addObject("App::FeaturePython", "EmptyProxy")
                 doc.recompute()
@@ -71,7 +79,12 @@ class ViewProxyPersistenceGuiTests(unittest.TestCase):
                 doc = App.openDocument(original)
                 self.assertIsNone(doc.getObject("WithProxy").ViewObject.Proxy)
                 view = doc.getObject("WithProxy").ViewObject
-                self.assertIn("Flat Lines", view.getEnumerationsOfProperty("DisplayMode"))
+                self.assertEqual(view.Object, doc.getObject("WithProxy"))
+                if feature_type == "Part::FeaturePython":
+                    self.assertIn("Flat Lines", view.getEnumerationsOfProperty("DisplayMode"))
+                else:
+                    self.assertEqual(view.getEnumerationsOfProperty("DisplayMode"), [""])
+                    self.assertEqual(view.DisplayMode, "")
                 self.assertTrue(view.Visibility)
                 self.assertEqual(doc.getObject("EmptyProxy").ViewObject.Proxy, 1)
                 doc.saveAs(copied)
