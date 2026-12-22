@@ -2,6 +2,7 @@
 
 #include "DocumentExecutionLane.h"
 #include "private/DocumentCommandReceipt.h"
+#include "private/DocumentRecomputeObservation.h"
 
 #include "Application.h"
 #include "Document.h"
@@ -779,6 +780,8 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmitRetained(
             if (receipt) {
                 *receipt = getTerminalArchive().bind(
                     _identity.documentInstanceId, _active->id, *receipt);
+                std::lock_guard receiptLock((*receipt)->mutex);
+                (*receipt)->recomputeId = *_active->recomputeId;
             }
             outcome.result = DocumentCommandSubmitResult::Accepted;
             outcome.commandId = _active->id;
@@ -873,6 +876,10 @@ DocumentCommandSubmitOutcome DocumentExecutionLane::trySubmitRetained(
         if (receipt) {
             *receipt = getTerminalArchive().bind(
                 _identity.documentInstanceId, _active->id, *receipt);
+            if (_active->recomputeId) {
+                std::lock_guard receiptLock((*receipt)->mutex);
+                (*receipt)->recomputeId = *_active->recomputeId;
+            }
         }
     }
     catch (...) {
@@ -2033,29 +2040,7 @@ void DocumentExecutionLane::updateWatchdogState(DocumentCommandSnapshot& snapsho
 DocumentRecomputeSnapshot DocumentExecutionLane::recomputeSnapshotFromObservation(
     const DocumentCommandRecomputeObservation& observation) const
 {
-    DocumentRecomputeSnapshot snapshot;
-    snapshot.id = observation.id;
-    snapshot.state = static_cast<DocumentRecomputeState>(static_cast<int>(observation.state));
-    snapshot.completedFeatures = observation.completedFeatures;
-    snapshot.failedFeatures = observation.failedFeatures;
-    snapshot.totalFeatures = observation.totalFeatures;
-    snapshot.ownerThreadFeatures = observation.ownerThreadFeatures;
-    snapshot.progress = observation.progress;
-    snapshot.diagnostic = observation.diagnostic;
-    snapshot.conflicts = observation.conflicts;
-    snapshot.features.reserve(observation.features.size());
-    for (const auto& feature : observation.features) {
-        DocumentRecomputeFeatureSnapshot copied;
-        copied.featureId = feature.featureId;
-        copied.state =
-            static_cast<DocumentRecomputeFeatureState>(static_cast<int>(feature.state));
-        copied.diagnostic = feature.diagnostic;
-        copied.executed = feature.executed;
-        copied.ownerThreadExecution = feature.ownerThreadExecution;
-        copied.conflicts = feature.conflicts;
-        snapshot.features.push_back(std::move(copied));
-    }
-    return snapshot;
+    return Internal::recomputeSnapshotFromObservation(observation);
 }
 
 DocumentCommandRecomputeObservation DocumentExecutionLane::makeRecomputeObservation(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "DocumentExecutionIngress.h"
+#include "DocumentSaveFailureMessage.h"
 
 #include "Application.h"
 #include "AutoSaver.h"
@@ -46,6 +47,7 @@ namespace
 {
 
 DocumentRecomputeSubmitRequest makeRecomputeRequestFromObjects(
+    const App::Document& document,
     const std::vector<App::DocumentObject*>& objects,
     const bool force,
     const int options)
@@ -55,7 +57,7 @@ DocumentRecomputeSubmitRequest makeRecomputeRequestFromObjects(
     request.options = options;
     request.featureIds.reserve(objects.size());
     for (auto* object : objects) {
-        if (object && object->isAttachedToDocument()) {
+        if (object && object->isAttachedToDocument() && object->getDocument() == &document) {
             request.featureIds.emplace_back(object->getNameInDocument());
         }
     }
@@ -427,6 +429,34 @@ void resumePendingClose(Gui::Document* guiDocument,
 
 }  // namespace
 
+QString documentSaveFailureMessage(
+    const QString& documentName,
+    const App::DocumentSaveOutcome* outcome,
+    bool pendingClose
+)
+{
+    const bool changedOnDisk = outcome && outcome->errorCode == "DESTINATION_CHANGED";
+    if (changedOnDisk) {
+        const auto message
+            = QCoreApplication::translate(
+                  "Gui::DocumentExecutionIngress",
+                  "Save of document '%1' was cancelled because the file changed on disk. "
+                  "Use Save As to preserve both versions."
+            )
+                  .arg(documentName);
+        return pendingClose ? message + QLatin1Char(' ')
+                + QCoreApplication::translate("Gui::DocumentExecutionIngress", "Close without saving?")
+                            : message;
+    }
+    const auto message = pendingClose
+        ? QCoreApplication::translate(
+              "Gui::DocumentExecutionIngress",
+              "Failed to save document '%1'. Close without saving?"
+          )
+        : QCoreApplication::translate("Gui::DocumentExecutionIngress", "Save of document '%1' failed.");
+    return message.arg(documentName);
+}
+
 void scheduleSaveCommandCompletion(
     const char* appDocumentName,
     App::DocumentRevisionIdentityBinding documentIdentity,
@@ -450,27 +480,29 @@ void scheduleSaveCommandCompletion(
             const auto pendingKind = guiDocument ? guiDocument->consumePendingLaneClose()
                                                  : Gui::Document::PendingLaneCloseKind::None;
             if (action == SaveCommandCompletionAction::Failed) {
+                const auto saveOutcome = commandHandle->saveOutcome();
                 FC_ERR("Document Save "
                        << App::documentCommandStateName(snapshot.state) << ": "
                        << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
                                                        : snapshot.diagnostic));
                 if (auto* window = getMainWindow()) {
                     window->showMessage(
-                        QCoreApplication::translate(
-                            "Gui::DocumentExecutionIngress",
-                            "Save of document '%1' failed.")
-                            .arg(QString::fromStdString(documentName)),
-                        5000);
+                        documentSaveFailureMessage(
+                            QString::fromStdString(documentName),
+                            saveOutcome.get(),
+                            false
+                        ),
+                        5000
+                    );
                 }
                 // Pending close was already cleared. Offer discard of this document
                 // only, or of the application close, matching what was requested.
                 if (pendingKind != Gui::Document::PendingLaneCloseKind::None) {
-                    const QString docName =
-                        QString::fromStdString(documentName);
-                    const QString text = QCoreApplication::translate(
-                        "Gui::DocumentExecutionIngress",
-                        "Failed to save document '%1'. Close without saving?")
-                        .arg(docName);
+                    const QString text = documentSaveFailureMessage(
+                        QString::fromStdString(documentName),
+                        saveOutcome.get(),
+                        true
+                    );
                     QMessageBox box(
                         QMessageBox::Warning,
                         QCoreApplication::translate(
@@ -754,6 +786,22 @@ App::DocumentCommandSubmitOutcome submitDocumentRecompute(
     return outcome;
 }
 
+App::DocumentCommandSubmitOutcome submitDocumentRecomputeObjects(
+    App::Document& document,
+    const std::vector<App::DocumentObject*>& objects,
+    const bool force,
+    const int options)
+{
+    const auto request = makeRecomputeRequestFromObjects(document, objects, force, options);
+    if (!objects.empty() && request.featureIds.empty()) {
+        App::DocumentCommandSubmitOutcome outcome;
+        outcome.result = App::DocumentCommandSubmitResult::Unsupported;
+        outcome.diagnostic = "Recompute selection contains no objects from this document";
+        return outcome;
+    }
+    return submitDocumentRecompute(document, request);
+}
+
 bool requestDocumentRecompute(
     App::Document& document,
     const std::vector<App::DocumentObject*>& objects,
@@ -762,7 +810,7 @@ bool requestDocumentRecompute(
     const bool quiet)
 {
     const auto outcome =
-        submitDocumentRecompute(document, makeRecomputeRequestFromObjects(objects, force, options));
+        submitDocumentRecomputeObjects(document, objects, force, options);
     if (outcome.accepted()) {
         return true;
     }

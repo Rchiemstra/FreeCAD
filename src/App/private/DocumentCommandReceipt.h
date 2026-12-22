@@ -16,6 +16,7 @@ namespace App::Internal
 struct DocumentCommandReceipt
 {
     std::mutex mutex;
+    DocumentCommandRecomputeId recomputeId {0};
     std::optional<DocumentCommandSnapshot> terminal;
     std::shared_ptr<const DocumentSaveOutcome> save;
 };
