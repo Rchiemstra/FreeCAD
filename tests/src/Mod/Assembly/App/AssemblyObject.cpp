@@ -16,6 +16,7 @@
 #include <Base/Interpreter.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
 #include <Mod/Assembly/App/Groups.h>
+#include <Mod/Assembly/App/OwnerDispatchPy.h>
 #include <OndselSolver/ASMTAssembly.h>
 #include <src/App/InitApplication.h>
 
@@ -150,6 +151,20 @@ public:
     PyObject* getPyObject() override
     {
         return pyObject ? pyObject() : AssemblyObject::getPyObject();
+    }
+};
+
+class ThrowingPropertyList: public App::FeatureTest
+{
+public:
+    bool shouldThrow = false;
+
+    void getPropertyList(std::vector<App::Property*>& properties) const override
+    {
+        if (shouldThrow) {
+            throw std::runtime_error("property list failure");
+        }
+        FeatureTest::getPropertyList(properties);
     }
 };
 }  // namespace
@@ -381,6 +396,123 @@ private:
 }  // namespace Assembly
 
 using Assembly::AssemblyObjectTest;
+
+TEST_F(AssemblyObjectTest, extractionBindingTranslatesPropertyListException)  // NOLINT
+{
+    Base::PyGILStateLocker lock;
+    auto* owner = new ThrowingPropertyList;
+    ASSERT_TRUE(getDocument()->addObject(owner, "ThrowingOwner"));
+    Py::Object module(PyImport_ImportModule("AssemblyApp"), true);
+    Py::Object callable(PyObject_GetAttrString(module.ptr(), "_extractionReferences"), true);
+    ASSERT_TRUE(PyCFunction_Check(callable.ptr()));
+    Py::Object wrapper(owner->getPyObject(), true);
+    Py::Object owners(PyList_New(0), true);
+    ASSERT_EQ(PyList_Append(owners.ptr(), wrapper.ptr()), 0);
+    Py::Object pairs(PyList_New(0), true);
+    Py::Object args(PyTuple_Pack(2, owners.ptr(), pairs.ptr()), true);
+    ASSERT_NE(args.ptr(), nullptr);
+
+    PyObject* result = nullptr;
+    bool escaped = false;
+    {
+        struct ResetThrow
+        {
+            ThrowingPropertyList* owner;
+            ~ResetThrow() { owner->shouldThrow = false; }
+        } reset {owner};
+        owner->shouldThrow = true;
+        try {
+            result = PyCFunction_GET_FUNCTION(callable.ptr())(
+                PyCFunction_GET_SELF(callable.ptr()), args.ptr());
+        }
+        catch (...) {
+            escaped = true;
+        }
+    }
+    EXPECT_FALSE(escaped) << "C++ exception escaped the registered binding";
+    EXPECT_EQ(result, nullptr);
+    Py_XDECREF(result);
+    EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_RuntimeError));
+    PyObject *type = nullptr, *value = nullptr, *traceback = nullptr;
+    PyErr_Fetch(&type, &value, &traceback);
+    if (value) {
+        PyObject* message = PyObject_Str(value);
+        ASSERT_NE(message, nullptr);
+        EXPECT_STREQ(PyUnicode_AsUTF8(message), "property list failure");
+        Py_DECREF(message);
+    }
+    else {
+        ADD_FAILURE() << "No Python exception value";
+    }
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(traceback);
+}
+
+TEST_F(AssemblyObjectTest, pythonBoundaryTranslatesExceptions)  // NOLINT
+{
+    Base::PyGILStateLocker lock;
+    const auto check = [](const std::function<void()>& operation,
+                          PyObject* expectedType,
+                          const char* expectedMessage,
+                          PyObject* expectedValue = nullptr) {
+        PyObject* result = nullptr;
+        bool escaped = false;
+        try {
+            result = Assembly::detail::pythonBoundary([&]() -> PyObject* {
+                operation();
+                Py_RETURN_NONE;
+            });
+        }
+        catch (...) {
+            escaped = true;
+        }
+        EXPECT_FALSE(escaped);
+        EXPECT_EQ(result, nullptr);
+        Py_XDECREF(result);
+        EXPECT_TRUE(PyErr_ExceptionMatches(expectedType));
+        PyObject *type = nullptr, *value = nullptr, *traceback = nullptr;
+        PyErr_Fetch(&type, &value, &traceback);
+        if (expectedValue) {
+            EXPECT_EQ(value, expectedValue);
+        }
+        if (value) {
+            PyObject* message = PyObject_Str(value);
+            if (message) {
+                EXPECT_STREQ(PyUnicode_AsUTF8(message), expectedMessage);
+                Py_DECREF(message);
+            }
+            else {
+                ADD_FAILURE() << "Could not stringify Python exception";
+                PyErr_Clear();
+            }
+        }
+        else {
+            ADD_FAILURE() << "No Python exception value";
+        }
+        Py_XDECREF(type);
+        Py_XDECREF(value);
+        Py_XDECREF(traceback);
+    };
+
+    check([] { throw Base::ValueError("base error"); }, PyExc_ValueError, "base error");
+    PyObject* preserved = PyObject_CallFunction(PyExc_ValueError, "s", "preserved Python error");
+    ASSERT_NE(preserved, nullptr);
+    check([preserved] {
+        PyErr_SetObject(PyExc_ValueError, preserved);
+        throw Py::Exception();
+    }, PyExc_ValueError, "preserved Python error", preserved);
+    Py_DECREF(preserved);
+    PyObject* interrupt = PyObject_CallFunction(PyExc_KeyboardInterrupt, "s", "interrupted");
+    ASSERT_NE(interrupt, nullptr);
+    check([interrupt] {
+        PyErr_SetObject(PyExc_KeyboardInterrupt, interrupt);
+        throw Py::BaseException();
+    }, PyExc_KeyboardInterrupt, "interrupted", interrupt);
+    Py_DECREF(interrupt);
+    check([] { throw std::runtime_error("standard error"); }, PyExc_RuntimeError, "standard error");
+    check([] { throw 1; }, PyExc_RuntimeError, "Unknown C++ exception in Assembly binding");
+}
 
 TEST_F(AssemblyObjectTest, createAssemblyObject)  // NOLINT
 {
