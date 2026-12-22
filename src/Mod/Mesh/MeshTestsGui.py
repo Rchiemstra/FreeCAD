@@ -101,6 +101,55 @@ class PivyTestCases(unittest.TestCase):
         )
         self.assertAlmostEqual(merged[0].Mesh.BoundBox.XLength, 3.0)
 
+    def test_evaluate_and_repair_self_intersections(self):
+        import MeshGui  # noqa: F401 - register the Mesh commands.
+        from PySide import QtWidgets
+
+        # Same geometry as MeshTestsApp.testSelfIntersection.
+        triangles = [
+            [(0, 0, 10), (0, 10, 10), (10, 0, 10)],
+            [(0, 10, 10), (10, 0, 10), (10, 10, 10)],
+            [(0, 0, 10), (0, 10, 10), (-10, 10, 10)],
+            [(0, 0, 10), (10, 0, 10), (10, -10, 10)],
+            [(6, 8, 10), (16, 8, 10), (6, 18, 10)],
+        ]
+        feature = self.doc.addObject("Mesh::Feature", "Intersecting")
+        feature.Mesh = Mesh.Mesh(triangles)
+        recompute_document(self.doc)
+        self.assertTrue(feature.Mesh.hasSelfIntersections())
+        original = feature.Mesh.copy()
+        FreeCADGui.Selection.clearSelection()
+        self.addCleanup(FreeCADGui.Selection.clearSelection)
+        FreeCADGui.Selection.addSelection(self.doc.Name, feature.Name)
+        FreeCADGui.runCommand("Mesh_Evaluation")
+        FreeCADGui.updateGui()
+        analyze = FreeCADGui.getMainWindow().findChild(
+            QtWidgets.QPushButton, "analyzeSelfIntersectionButton"
+        )
+        self.assertIsNotNone(analyze)
+        panel = analyze.parentWidget()
+        try:
+            self.assertEqual(panel.metaObject().className(), "MeshGui::DockEvaluateMeshImp")
+            self.assertTrue(analyze.isVisible() and analyze.isEnabled())
+            repair = panel.findChild(QtWidgets.QPushButton, "repairSelfIntersectionButton")
+            self.assertIsNotNone(repair)
+            analyze.click()
+            self.assertTrue(repair.isEnabled())
+            repair.click()
+            self.assertFalse(feature.Mesh.hasSelfIntersections())
+            remaining = {
+                frozenset(facet.Points)
+                for facet in feature.Mesh.Facets
+            }
+            self.assertIn(frozenset(triangles[0]), remaining)
+            self.assertLess(feature.Mesh.CountFacets, original.CountFacets)
+            self.assertFalse(repair.isEnabled())
+        finally:
+            panel.close()
+        self.doc.undo()
+        self.assertEqual(feature.Mesh.CountFacets, original.CountFacets)
+        self.assertTrue(feature.Mesh.hasSelfIntersections())
+
     def test_scale_mesh_command(self):
         import MeshGui  # noqa: F401 - register the Mesh commands.
         from PySide import QtCore, QtWidgets
