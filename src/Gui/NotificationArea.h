@@ -30,6 +30,7 @@
 
 #include <Base/Observer.h>
 #include <Base/Parameter.h>
+#include <FCGlobal.h>
 
 namespace App
 {
@@ -41,7 +42,7 @@ namespace Gui
 
 struct NotificationAreaP;
 
-class NotificationArea: public QPushButton
+class GuiExport NotificationArea: public QPushButton
 {
     enum class TrayIcon
     {

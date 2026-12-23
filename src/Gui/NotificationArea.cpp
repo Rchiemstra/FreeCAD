@@ -341,13 +341,12 @@ void NotificationAreaObserver::sendLog(
 )
 {
     // Queue on the application rather than touching a widget from the writer.
-    Gui::Internal::dispatchNotification(
-        accepting,
-        [area = notificationArea,
-         notifiername = QString::fromStdString(notifiername),
-         msg = QString::fromStdString(msg), level, recipient, content] {
-            deliverNotificationLog(area, notifiername, msg, level, recipient, content);
-        });
+    const QString name = QString::fromStdString(notifiername);
+    const QString text = QString::fromStdString(msg);
+    auto deliver = [area = notificationArea, name, text, level, recipient, content] {
+        deliverNotificationLog(area, name, text, level, recipient, content);
+    };
+    Gui::Internal::dispatchNotification(accepting, deliver);
 }
 
 
@@ -1215,11 +1214,10 @@ void NotificationArea::pushNotification(
     Base::LogStyle level
 )
 {
-    Gui::Internal::dispatchNotification(
-        pImp->accepting,
-        [this, notifiername, message, level] {
-            pushNotificationOnGui(notifiername, message, level);
-        });
+    auto deliver = [this, notifiername, message, level] {
+        pushNotificationOnGui(notifiername, message, level);
+    };
+    Gui::Internal::dispatchNotification(pImp->accepting, deliver);
 }
 
 void NotificationArea::pushNotificationOnGui(

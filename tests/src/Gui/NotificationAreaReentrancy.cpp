@@ -6,15 +6,19 @@
 #include <Base/Console.h>
 #include <Base/Parameter.h>
 #include <Gui/Application.h>
+#include <Gui/DockWindowManager.h>
 #include <Gui/MainWindow.h>
+#include <Gui/NotificationArea.h>
 #include <Gui/private/NotificationDispatch.h>
 #include <src/App/InitApplication.h>
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QMessageBox>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QStatusBar>
 #include <QThread>
@@ -28,6 +32,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -143,6 +148,61 @@ void processEventsFor(int milliseconds, const bool* stopWhenTrue = nullptr)
     }
 }
 
+// While it exists the application counts as opening a document for the user. A
+// critical message then asks for a confirmation.
+class UserInitiatedOpen
+{
+public:
+    UserInitiatedOpen()
+        : previous(Gui::Application::Instance->testStatus(status))
+    {
+        Gui::Application::Instance->setStatus(status, true);
+    }
+
+    ~UserInitiatedOpen()
+    {
+        Gui::Application::Instance->setStatus(status, previous);
+    }
+
+    UserInitiatedOpen(const UserInitiatedOpen&) = delete;
+    UserInitiatedOpen(UserInitiatedOpen&&) = delete;
+    UserInitiatedOpen& operator=(const UserInitiatedOpen&) = delete;
+    UserInitiatedOpen& operator=(UserInitiatedOpen&&) = delete;
+
+private:
+    static constexpr auto status = Gui::Application::UserInitiatedOpenDocument;
+    bool previous;
+};
+
+// Answers every confirmation dialog with the given button and counts them. The
+// optional action runs while the dialog is still open.
+class ConfirmationAnswer
+{
+public:
+    explicit ConfirmationAnswer(
+        QMessageBox::StandardButton button,
+        std::function<void()> whileOpen = {}
+    )
+    {
+        QObject::connect(&timer, &QTimer::timeout, &timer, [this, button, whileOpen] {
+            if (auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                ++dialogs;
+                if (whileOpen) {
+                    whileOpen();
+                }
+                // The dialog reports the clicked button, not the result code.
+                dialog->button(button)->click();
+            }
+        });
+        timer.start(10);
+    }
+
+    int dialogs = 0;
+
+private:
+    QTimer timer;
+};
+
 class NotificationAreaReentrancyTest: public ::testing::Test
 {
 protected:
@@ -253,26 +313,95 @@ TEST_F(NotificationAreaReentrancyTest, criticalRestoreConfirmationReturnsNormall
     auto* observer = Base::Console().get("NotificationAreaObserver");
     ASSERT_NE(observer, nullptr);
 
-    constexpr auto status = Gui::Application::UserInitiatedOpenDocument;
-    const bool previous = Gui::Application::Instance->testStatus(status);
-    Gui::Application::Instance->setStatus(status, true);
-    const auto restoreStatus = qScopeGuard([&] { Gui::Application::Instance->setStatus(status, previous); });
-    QTimer acknowledgmentTimer;
-    bool acknowledged = false;
-    QObject::connect(&acknowledgmentTimer, &QTimer::timeout, &acknowledgmentTimer, [&] {
-        if (auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
-            acknowledgmentTimer.stop();
-            acknowledged = true;
-            dialog->done(QMessageBox::No);
-        }
-    });
-    acknowledgmentTimer.start(10);
+    const UserInitiatedOpen userInitiatedOpen;
+    ConfirmationAnswer answer(QMessageBox::No);
     {
         DeadlockWatchdog watchdog(std::chrono::seconds(60));
         observer->sendLog("test", "critical restore", Base::LogStyle::Critical,
                           Base::IntendedRecipient::User, Base::ContentType::Translated);
     }
-    EXPECT_TRUE(acknowledged);
+    EXPECT_EQ(answer.dialogs, 1);
+}
+
+// "Yes" skips the confirmation of all further critical messages, but only until
+// a document has finished its restore.
+TEST_F(NotificationAreaReentrancyTest, skippedConfirmationIsAskedAgainAfterRestore)
+{
+    ASSERT_TRUE(hasNotificationArea(Gui::MainWindow::getInstance()));
+    auto* observer = Base::Console().get("NotificationAreaObserver");
+    ASSERT_NE(observer, nullptr);
+    const auto sendCritical = [observer](const char* text) {
+        observer->sendLog("test", text, Base::LogStyle::Critical,
+                          Base::IntendedRecipient::User, Base::ContentType::Translated);
+    };
+
+    const std::string name = App::GetApplication().getUniqueDocumentName("NotificationRestore");
+    auto* document = App::GetApplication().newDocument(name.c_str(), name.c_str());
+    ASSERT_NE(document, nullptr);
+    const auto finishRestore = [document] {
+        App::GetApplication().signalFinishRestoreDocument(*document);
+    };
+    // The next test must be asked again, whatever happens here.
+    const auto cleanUp = qScopeGuard([&] {
+        finishRestore();
+        App::GetApplication().closeDocument(name.c_str());
+    });
+
+    const UserInitiatedOpen userInitiatedOpen;
+    DeadlockWatchdog watchdog(std::chrono::seconds(60));
+    {
+        ConfirmationAnswer answer(QMessageBox::Yes);
+        sendCritical("critical restore, asked");
+        EXPECT_EQ(answer.dialogs, 1);
+        sendCritical("critical restore, not asked");
+        EXPECT_EQ(answer.dialogs, 1) << "the answer Yes was ignored";
+    }
+
+    finishRestore();
+    ConfirmationAnswer answer(QMessageBox::No);
+    sendCritical("critical restore of the next document");
+    EXPECT_EQ(answer.dialogs, 1) << "the confirmation was not armed again";
+}
+
+// The confirmation dialog runs its own event loop. The area can be destroyed
+// there, for example when the main window closes.
+TEST_F(NotificationAreaReentrancyTest, areaDestroyedWhileConfirmationIsOpen)
+{
+    // A second area takes the place of the area of the main window in the list
+    // of dock windows. Put the original entry back afterwards.
+    constexpr const char* dockName = "Std_NotificationView";
+    auto* dockWindows = Gui::DockWindowManager::instance();
+    const QPointer<QWidget> panel = dockWindows->findRegisteredDockWindow(dockName);
+    ASSERT_FALSE(panel.isNull());
+    const bool panelWasHidden = panel->isHidden();
+    dockWindows->unregisterDockWindow(dockName);
+    const auto restorePanel = qScopeGuard([&] {
+        dockWindows->unregisterDockWindow(dockName);
+        dockWindows->registerDockWindow(dockName, panel);
+        panel->setHidden(panelWasHidden);
+    });
+
+    const QPointer<Gui::NotificationArea> area = new Gui::NotificationArea();
+    const QPointer<QWidget> areaPanel = dockWindows->findRegisteredDockWindow(dockName);
+    ASSERT_FALSE(areaPanel.isNull());
+    ASSERT_NE(areaPanel, panel);
+
+    const UserInitiatedOpen userInitiatedOpen;
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        ConfirmationAnswer answer(QMessageBox::Yes, [area] { delete area.data(); });
+        area->pushNotification(
+            QStringLiteral("test"),
+            QStringLiteral("critical restore"),
+            Base::LogStyle::Critical
+        );
+        EXPECT_EQ(answer.dialogs, 1);
+    }
+    EXPECT_TRUE(area.isNull());
+
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    EXPECT_TRUE(areaPanel.isNull());
+    EXPECT_EQ(dockWindows->findRegisteredDockWindow(dockName), nullptr);
 }
 
 // Test the production notification dispatcher with widget work on the GUI thread.
