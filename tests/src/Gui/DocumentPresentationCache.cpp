@@ -40,6 +40,7 @@
 
 #if defined(FREECAD_TEST_PART_CAPTURE_CACHE)
 #include <Mod/Part/Gui/DocumentPresentationCapture.h>
+#include <Mod/Part/Gui/ShapeGeometry.h>
 #include <Mod/Part/Gui/ViewProviderExt.h>
 #include <Mod/Part/Gui/SoFCShapeObject.h>
 #include <Mod/Part/Gui/SoBrepFaceSet.h>
@@ -49,9 +50,12 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Vertex.hxx>
@@ -665,6 +669,27 @@ TEST_F(PartPresentationCaptureTest, PlaneRefreshDoesNotMarkFileChanged)
     connection.disconnect();
 }
 
+TEST_F(PartPresentationCaptureTest, UsesLiveAngularDeflectionAfterShapeChange)
+{
+    Base::Interpreter().runString(
+        "feature.ViewObject.DisplayMode = 'Flat Lines'\n"
+        "feature.ViewObject.AngularDeflection = 30\n"
+        "feature.Shape = Part.makeCylinder(10, 4)\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    guiDocument->catchUpIdleLivePresentation();
+    captureAndApplyBoundary();
+    const auto coarse = triangleCount(guiDocument->presentationCache().committedCoinRoot());
+    ASSERT_GT(coarse, 0);
+
+    Base::Interpreter().runString(
+        "feature.ViewObject.AngularDeflection = 5\n"
+        "feature.Shape = Part.makeCylinder(10, 5)\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    guiDocument->catchUpIdleLivePresentation();
+    captureAndApplyBoundary();
+    EXPECT_GT(triangleCount(guiDocument->presentationCache().committedCoinRoot()), coarse);
+}
+
 TEST_F(PartPresentationCaptureTest, ShownGeometryReturnsAtNextDocumentBoundary)
 {
     object->Visibility.setValue(false);
@@ -915,6 +940,73 @@ TEST_F(PartPresentationCaptureTest, CaptureCacheReusesPackedGeometryFromBothProd
             EXPECT_TRUE(reused.material.transparency.empty());
         }
         EXPECT_EQ(PartGui::presentationCaptureCacheStatistics().tessellations, before + 1);
+    }
+}
+
+TEST_F(PartPresentationCaptureTest, LiveViewReusesCapturedMeshIncludingPicking)
+{
+    const auto identity = document->collaborationObjectIdentity(*object);
+    auto* view = dynamic_cast<PartGui::ViewProviderPartExt*>(provider);
+    ASSERT_NE(view, nullptr);
+    auto* feature = dynamic_cast<Part::Feature*>(object);
+    ASSERT_NE(feature, nullptr);
+    const auto stored = feature->Shape.getValue();
+    TopExp_Explorer faces(stored, TopAbs_FACE);
+    ASSERT_TRUE(faces.More());
+    const auto face = TopoDS::Face(faces.Current());
+    TopLoc_Location location;
+    const auto originalMesh = BRep_Tool::Triangulation(face, location);
+    const double deviation = view->Deviation.getValue();
+    const double angle = view->AngularDeflection.getValue() == 15.0 ? 20.0 : 15.0;
+    const auto settings = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Mod/Part");
+    const bool fromUV = settings->GetBool("NormalsFromUVNodes", true);
+    ASSERT_TRUE(Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
+        Gui::PresentationRenderBuffer buffer;
+        return PartGui::capturePartPresentationRenderBuffer(
+            *object, identity, stored, deviation, angle, fromUV, buffer);
+    }));
+    // A real provider refresh must use the packed copy. A second tessellation
+    // would clean the BRep and replace the live face's triangulation.
+    ASSERT_TRUE(view->Visibility.getValue());
+    view->AngularDeflection.setValue(angle);
+    EXPECT_EQ(BRep_Tool::Triangulation(face, location), originalMesh);
+
+    const auto shape = BRepPrimAPI_MakeCylinder(4, 10).Shape();
+    const auto captured = Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
+        Gui::PresentationRenderBuffer buffer;
+        return PartGui::capturePartPresentationRenderBuffer(
+            *document, identity, shape, 0.2, 15.0, true, buffer);
+    });
+    ASSERT_TRUE(captured);
+    PartGui::ShapeGeometry live;
+    ASSERT_TRUE(PartGui::cachedPresentationGeometry(*object, shape, 0.2, 15.0, true, live));
+    PartGui::ShapeGeometry expected;
+    ASSERT_TRUE(PartGui::tessellateShape(shape, expected, 0.2, 15.0, true));
+    EXPECT_EQ(live.vertices, expected.vertices);
+    EXPECT_EQ(live.normals, expected.normals);
+    EXPECT_EQ(live.faceIndices, expected.faceIndices);
+    EXPECT_EQ(live.faceParts, expected.faceParts);
+    EXPECT_EQ(live.edgeIndices, expected.edgeIndices);
+    EXPECT_EQ(live.lineToEdge, expected.lineToEdge);
+    EXPECT_EQ(live.pointStartIndex, expected.pointStartIndex);
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, shape, 0.2, 5.0, true, live));
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, shape, 0.2, 15.0, false, live));
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, shape.Reversed(), 0.2, 15.0, true, live));
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, {}, 0.2, 15.0, true, live));
+    App::DocumentObject detached;
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(detached, shape, 0.2, 15.0, true, live));
+    EXPECT_EQ(live.faceIndices, expected.faceIndices);
+    EXPECT_EQ(live.lineToEdge, expected.lineToEdge);
+
+    // Neither a detached object nor the GUI thread may start a capture, even
+    // when the same geometry is already available for live display.
+    for (const auto* candidate : {&detached, object}) {
+        auto buffer = makeTriangleDelta().renderBuffers.front();
+        EXPECT_FALSE(PartGui::capturePartPresentationRenderBuffer(
+            *candidate, identity, shape, 0.2, 15.0, true, buffer));
+        EXPECT_TRUE(buffer.vertices.empty());
+        EXPECT_TRUE(buffer.indices.empty());
     }
 }
 
@@ -1201,6 +1293,10 @@ TEST_F(PartPresentationCaptureTest, CaptureCacheDoesNotPublishInvalidatedMiss)
             *document, identity, shape, 0.2, 28.65, false, buffer));
     });
     EXPECT_TRUE(pause.wait());
+    PartGui::ShapeGeometry pending;
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(
+        *object, shape, 0.2, 28.65, false, pending));
+    EXPECT_TRUE(pending.vertices.empty());
     Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] { feature->Shape.setValue(shape); });
     pause.resume();
     held.join();
