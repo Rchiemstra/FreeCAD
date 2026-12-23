@@ -2262,7 +2262,7 @@ private:
     void emitCollaborationAppendDynamicProperty(Property& property);
     void emitCollaborationChangePropertyEditor(const Property& property);
     [[nodiscard]] bool discardCollaborationTransientObjectNotifications(
-        DocumentObject& object);
+        const DocumentObject* object, const PropertyContainer* container);
     void finalizeDetachedRecompute(const DocumentRecomputeSnapshot& snapshot);
     void finalizeEmptyDetachedRecompute();
     void finalizeCollaborationRecomputeTeardown();
