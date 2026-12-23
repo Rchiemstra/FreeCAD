@@ -142,6 +142,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "freecad-mcp-live-gui-2",
             "freecad-clang-production",
             "freecad-sanitizer-probes",
+            "freecad-generated-parsers",
             "freecad-asan",
             "freecad-ubsan",
             "freecad-lsan",

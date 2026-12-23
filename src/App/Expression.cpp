@@ -3553,9 +3553,8 @@ bool isModuleImported(PyObject *module) {
  *
  * @throws Base::Exception A generic parser error.
  */
-void ExpressionParser_yyerror(void* scanner, const char *errorinfo)
+void ExpressionParser_yyerror(void* /*scanner*/, const char *errorinfo)
 {
-    (void)scanner;
     (void)errorinfo;
 }
 
@@ -3592,7 +3591,7 @@ double num_change(char* yytext,char dez_delim,char grp_delim)
 // Every thread has its own copy of the variables of a running parser.
 
 /// The resulting expression after a successful parsing.
-static thread_local ExpressionPtr ScanResult = ExpressionPtr {};
+static thread_local ExpressionPtr ScanResult;
 
 /// The DocumentObject that will own the expression.
 static thread_local const App::DocumentObject* DocumentObject = nullptr;

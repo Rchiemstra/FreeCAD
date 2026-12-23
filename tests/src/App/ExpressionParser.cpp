@@ -4,11 +4,17 @@
 #include <gmock/gmock.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include "Base/Exception.h"
 #include "Base/Quantity.h"
 #include "Base/NumericFormatting.h"
 
@@ -20,6 +26,7 @@
 #include "App/PropertyUnits.h"
 
 #include "src/App/InitApplication.h"
+#include <src/TimeScale.h>
 
 using namespace testing;
 
@@ -65,6 +72,168 @@ void PrintTo(const boost::any& e, std::ostream* os)
 
 namespace App::ExpressionParser::Test
 {
+
+// Something that one thread waits for and another thread reports.
+class Signal
+{
+public:
+    void set()
+    {
+        {
+            const std::lock_guard lock(mutex);
+            isSet = true;
+        }
+        condition.notify_all();
+    }
+
+    // False when it was not reported in time. Only a hang should take that long.
+    bool wait()
+    {
+        std::unique_lock lock(mutex);
+        return condition.wait_for(lock, tests::scaledTimeout(std::chrono::seconds(30)), [this] {
+            return isSet;
+        });
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool isSet {false};
+};
+
+// An object that can stop a thread in the middle of the parser. When the parser has read a name,
+// it makes an identifier that belongs to the owner of the expression and asks this owner for its
+// type. The rest of the text has not been read then.
+class StoppingOwner: public App::DocumentObject
+{
+public:
+    Base::Type getTypeId() const override
+    {
+        if (const auto action = std::exchange(insideParser, {})) {
+            action();
+        }
+        return App::DocumentObject::getTypeId();
+    }
+
+    // Called once, by the first thread that asks for the type.
+    mutable std::function<void()> insideParser;
+};
+
+// Parses a text on its own thread and stops at the first name in it, until finish() is called.
+// After that the same thread parses a second text, which starts with the state that the first
+// one has left behind.
+class HeldParse
+{
+public:
+    static constexpr const char* nextText {"(2 + 3) * 4"};
+    static constexpr const char* failure {"failure inside the parser"};
+
+    enum class End
+    {
+        Normal,
+        Exception
+    };
+
+    HeldParse(App::Document* document, std::string text, End end = End::Normal)
+        : owner(new StoppingOwner)
+        , text(std::move(text))
+    {
+        document->addObject(owner, "Owner");
+        owner->addDynamicProperty("App::PropertyFloat", "Foo");
+        owner->addDynamicProperty("App::PropertyFloat", "Bar");
+        owner->insideParser = [this, end] {
+            stopped.set();
+            resumedInTime = resumed.wait();
+            if (end == End::Exception) {
+                throw Base::RuntimeError(failure);
+            }
+        };
+        thread = std::thread([this] {
+            result = parseText(this->text.c_str(), error);
+            next = parseText(nextText, nextError);
+        });
+    }
+
+    ~HeldParse()
+    {
+        finish();
+    }
+
+    HeldParse(const HeldParse&) = delete;
+    HeldParse(HeldParse&&) = delete;
+    HeldParse& operator=(const HeldParse&) = delete;
+    HeldParse& operator=(HeldParse&&) = delete;
+
+    bool waitUntilStopped()
+    {
+        return stopped.wait();
+    }
+
+    void finish()
+    {
+        resumed.set();
+        if (thread.joinable()) {
+            thread.join();
+        }
+    }
+
+    // The checks below are for the time after finish().
+
+    void expectOwnResult() const
+    {
+        SCOPED_TRACE(text);
+        EXPECT_TRUE(resumedInTime);
+        EXPECT_EQ(error, "");
+        ASSERT_TRUE(result);
+        EXPECT_EQ(result->toString(), text);
+        EXPECT_EQ(result->getOwner(), owner);
+
+        // This part was made after the stop.
+        const auto* operation = freecad_cast<App::OperatorExpression*>(result.get());
+        ASSERT_NE(operation, nullptr);
+        EXPECT_EQ(operation->getRight()->getOwner(), owner);
+        expectNextResult();
+    }
+
+    void expectFailure() const
+    {
+        SCOPED_TRACE(text);
+        EXPECT_TRUE(resumedInTime);
+        EXPECT_EQ(error, failure);
+        EXPECT_FALSE(result);
+        expectNextResult();
+    }
+
+private:
+    App::ExpressionPtr parseText(const char* input, std::string& message) const
+    {
+        try {
+            return App::ExpressionParser::parse(owner, input);
+        }
+        catch (const Base::Exception& e) {
+            message = e.what();
+        }
+        return {};
+    }
+
+    void expectNextResult() const
+    {
+        EXPECT_EQ(nextError, "");
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next->toString(), nextText);
+    }
+
+    StoppingOwner* owner;
+    std::string text;
+    Signal stopped;
+    Signal resumed;
+    bool resumedInTime {false};
+    App::ExpressionPtr result;
+    App::ExpressionPtr next;
+    std::string error;
+    std::string nextError;
+    std::thread thread;
+};
 
 class ExpressionParserTest: public ::testing::Test
 {
@@ -465,7 +634,151 @@ TEST_F(ExpressionParserTest, canParseProperties)
         << "GUI-style object-label reference";
 }
 
-// Documents are recomputed on worker threads while the GUI thread also reads expressions, so
+// Documents are recomputed on worker threads while the GUI thread also reads expressions, so one
+// thread can start to parse while another one is in the middle of a text. The next tests stop the
+// threads at a known place in the parser, so each run has the same order of events.
+
+// Scanner state: each thread reads the rest of its own text.
+TEST_F(ExpressionParserTest, stoppedParsesReadTheirOwnText)
+{
+    for (const bool firstEndsFirst : {true, false}) {
+        SCOPED_TRACE(firstEndsFirst);
+        HeldParse first(this_doc(), "Foo * 3 + 25");
+        ASSERT_TRUE(first.waitUntilStopped());
+        HeldParse second(this_doc(), "Foo / 7 - 11");
+        ASSERT_TRUE(second.waitUntilStopped());
+
+        (firstEndsFirst ? first : second).finish();
+        (firstEndsFirst ? second : first).finish();
+        first.expectOwnResult();
+        second.expectOwnResult();
+    }
+}
+
+// Result isolation: the texts are equal, so only the owner tells whose result it is.
+TEST_F(ExpressionParserTest, stoppedParsesKeepTheirOwnResult)
+{
+    for (const bool firstEndsFirst : {true, false}) {
+        SCOPED_TRACE(firstEndsFirst);
+        HeldParse first(this_doc(), "Foo + Bar");
+        ASSERT_TRUE(first.waitUntilStopped());
+        HeldParse second(this_doc(), "Foo + Bar");
+        ASSERT_TRUE(second.waitUntilStopped());
+
+        (firstEndsFirst ? first : second).finish();
+        (firstEndsFirst ? second : first).finish();
+        first.expectOwnResult();
+        second.expectOwnResult();
+    }
+}
+
+// Complete calls of every kind, from start to end, while another thread is inside the parser.
+TEST_F(ExpressionParserTest, completeCallsLeaveAStoppedParseAlone)
+{
+    HeldParse held(this_doc(), "Foo * 3 + 25");
+    ASSERT_TRUE(held.waitUntilStopped());
+
+    const std::string text {"(7 + 10) * 2"};
+    EXPECT_EQ(App::ExpressionParser::parse(this_obj(), text.c_str())->toString(), text);
+    EXPECT_EQ(App::ExpressionParser::tokenize(text).size(), 7);
+    EXPECT_EQ(App::ExpressionParser::parseUnit(this_obj(), "mm")->getUnit(), Base::Unit::Length);
+
+    held.finish();
+    held.expectOwnResult();
+}
+
+// Exception recovery: a text with an error on one thread, a good text on the other one.
+TEST_F(ExpressionParserTest, syntaxErrorLeavesAStoppedParseAlone)
+{
+    HeldParse held(this_doc(), "Foo * 3 + 25");
+    ASSERT_TRUE(held.waitUntilStopped());
+
+    EXPECT_THROW(App::ExpressionParser::parse(this_obj(), "3 + * 4"), Base::ParserError);
+    const std::string text {"(7 + 10) * 2"};
+    EXPECT_EQ(App::ExpressionParser::parse(this_obj(), text.c_str())->toString(), text);
+
+    held.finish();
+    held.expectOwnResult();
+}
+
+// Exception recovery: the exception leaves the parser in the middle of a text.
+TEST_F(ExpressionParserTest, exceptionInsideTheParserLeavesAStoppedParseAlone)
+{
+    HeldParse good(this_doc(), "Foo * 3 + 25");
+    ASSERT_TRUE(good.waitUntilStopped());
+    HeldParse bad(this_doc(), "Foo / 7 - 11", HeldParse::End::Exception);
+    ASSERT_TRUE(bad.waitUntilStopped());
+
+    bad.finish();
+    bad.expectFailure();
+    good.finish();
+    good.expectOwnResult();
+}
+
+// The quantity parser calls nothing that a test could stop. One thread therefore parses a very
+// long text, and only calls that begin and end while it is busy with it are counted.
+TEST_F(ExpressionParserTest, completeQuantityCallsLeaveALongerOneAlone)
+{
+    constexpr int enoughCalls {100};
+    constexpr int mostTerms {2'000'000};
+    int calls {0};
+    for (int terms = 10'000; calls < enoughCalls && terms <= mostTerms; terms *= 4) {
+        SCOPED_TRACE(terms);
+        std::string text {"1"};
+        for (int term = 1; term < terms; ++term) {
+            text += "+1";
+        }
+        text += " mm";
+
+        std::atomic<bool> busy {false};
+        std::atomic<bool> done {false};
+        Base::Quantity longResult;
+        std::string error;
+        std::thread thread([&] {
+            busy = true;
+            try {
+                longResult = Base::Quantity::parse(text);
+            }
+            catch (const Base::Exception& e) {
+                error = e.what();
+            }
+            busy = false;
+            done = true;
+        });
+
+        int wrong {0};
+        calls = 0;
+        while (!done) {
+            const bool busyBefore = busy;
+            const bool withError = calls % 2 == 1;
+            bool right {false};
+            try {
+                const auto quantity = Base::Quantity::parse(withError ? "7 + * 3 kg" : "7 kg");
+                right = !withError && quantity == Base::Quantity(7, Base::Unit::Mass);
+            }
+            catch (const Base::ParserError&) {
+                right = withError;
+            }
+            if (!right) {
+                ++wrong;
+            }
+            if (busyBefore && busy) {
+                ++calls;
+            }
+        }
+        thread.join();
+
+        EXPECT_EQ(wrong, 0);
+        EXPECT_EQ(error, "");
+        EXPECT_EQ(longResult, Base::Quantity(terms, Base::Unit::Length));
+        if (HasFailure()) {
+            return;
+        }
+    }
+    EXPECT_GE(calls, enoughCalls) << "the long text was not long enough";
+}
+
+// The same without control over the order of events, many times.
 // two threads can be inside the parser at the same time.
 TEST_F(ExpressionParserTest, threadsCanParseAtTheSameTime)
 {
