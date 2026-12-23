@@ -785,6 +785,80 @@ TEST_F(DocumentTest, getMutationReadinessNotReadyWhilePerformingTransaction)
     EXPECT_EQ(readinessDuringAbort.diagnostic, "A document transaction is active");
 }
 
+TEST_F(DocumentTest, abortObserverCanCloseAnotherParticipantBeforeItsTurn)
+{
+    auto& app = App::GetApplication();
+    const auto firstName = app.getUniqueDocumentName("abortObserverA");
+    const auto secondName = app.getUniqueDocumentName("abortObserverZ");
+    struct CloseDocuments
+    {
+        App::Application& app;
+        std::string first;
+        std::string second;
+        ~CloseDocuments()
+        {
+            app.closeDocument(first.c_str());
+            app.closeDocument(second.c_str());
+        }
+    } cleanup {app, firstName, secondName};
+    auto* first = app.newDocument(firstName.c_str());
+    auto* second = app.newDocument(secondName.c_str());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    auto* firstObject = first->addObject<App::FeatureTest>("First");
+    auto* secondObject = second->addObject<App::FeatureTest>("Second");
+    ASSERT_NE(firstObject, nullptr);
+    ASSERT_NE(secondObject, nullptr);
+    const int id = first->openTransaction("shared abort");
+    ASSERT_NE(id, App::NullTransaction);
+    ASSERT_EQ(second->openTransaction("shared abort", id), id);
+    firstObject->Integer.setValue(1);
+    secondObject->Integer.setValue(1);
+    bool called = false;
+    bool closed = false;
+    fastsignals::scoped_connection connection = first->signalAbortTransaction.connect(
+        [&](const App::Document&) {
+            called = true;
+            closed = app.closeDocument(secondName.c_str());
+        });
+    EXPECT_TRUE(app.abortTransaction(id));
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(app.getDocument(secondName.c_str()), nullptr);
+}
+
+TEST_F(DocumentTest, applicationAbortSignalCanCloseParticipant)
+{
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("abortSignalParticipant");
+    struct CloseDocument
+    {
+        App::Application& app;
+        std::string name;
+        ~CloseDocument() { app.closeDocument(name.c_str()); }
+    } cleanup {app, name};
+    auto* participant = app.newDocument(name.c_str());
+    ASSERT_NE(participant, nullptr);
+    auto* object = participant->addObject<App::FeatureTest>("Object");
+    ASSERT_NE(object, nullptr);
+    const int id = participant->openTransaction("abort signal");
+    ASSERT_NE(id, App::NullTransaction);
+    object->Integer.setValue(1);
+    bool called = false;
+    bool closed = false;
+    fastsignals::scoped_connection connection = app.signalCloseTransaction.connect(
+        [&](bool abort) {
+            if (abort && !called) {
+                called = true;
+                closed = app.closeDocument(name.c_str());
+            }
+        });
+    EXPECT_TRUE(app.abortTransaction(id));
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
+}
+
 TEST_F(DocumentTest, transactionLockDepthSynchronizesWithConcurrentReads)
 {
     auto* document = doc();

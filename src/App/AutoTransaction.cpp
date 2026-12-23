@@ -199,9 +199,14 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     }
     currentlyClosingID = id;
 
-    // Keep only participants alive through coordinator callbacks; an unrelated
-    // document may be closed by an observer during those callbacks.
-    std::vector<std::unique_ptr<Internal::DocumentLifetimeAdmission>> participants;
+    // Capture identities without retaining admissions across callbacks. Observers
+    // may close another participant before its turn.
+    struct Participant
+    {
+        Internal::DocumentLifetimeHandle handle;
+        DocumentIdentity identity;
+    };
+    std::vector<Participant> participants;
     for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(*this)) {
         auto admission = handle.admit();
         if (!admission) {
@@ -221,7 +226,7 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             currentlyClosingID = 0;
             return false;
         }
-        participants.push_back(std::move(admission));
+        participants.push_back({handle, admission->identity()});
     }
 
     // A shared transaction ID does not provide atomic rollback or publication
@@ -243,7 +248,11 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
 
     TransactionSignaller signaller(abort, false);
 
-    for (const auto& admission : participants) {
+    for (const auto& participant : participants) {
+        auto admission = participant.handle.admit(participant.identity);
+        if (!admission || admission->document()->getBookedTransactionID() != id) {
+            continue;
+        }
         auto* doc = admission->document();
         if (abort) {
             doc->abortApplicationTransactionThroughCoordinator();
