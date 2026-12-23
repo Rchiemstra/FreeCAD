@@ -11293,16 +11293,37 @@ void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
                              [&](const auto& entry) { return &entry->document == dependent; });
     if (found == state.participants.end()) {
         auto entry = std::make_unique<State::Participant>(*dependent);
-        if (!entry->pin || !entry->lock.owns_lock()
-            || dependent->collaborationIdentity().state != DocumentLifecycleState::Live
-            || dependent->collaborationCommitPoisoned()
-            || dependent->collaborationStableReadBlocked()
-            || dependent->collaborationLifecycleMutationBlocked()
-            || dependent->recomputeCoordinator().hasPendingWork()
-            || dependent->testStatus(Document::Restoring)) {
+        // Preserve the original short-circuit order: each predicate may inspect
+        // mutable state and must only be evaluated if earlier admission succeeded.
+        const char* reason = nullptr;
+        if (!entry->pin) {
+            reason = "lifetime pin unavailable";
+        }
+        else if (!entry->lock.owns_lock()) {
+            reason = "commit admission unavailable";
+        }
+        else if (dependent->collaborationIdentity().state != DocumentLifecycleState::Live) {
+            reason = "document lifecycle is not live";
+        }
+        else if (dependent->collaborationCommitPoisoned()) {
+            reason = "commit is poisoned";
+        }
+        else if (dependent->collaborationStableReadBlocked()) {
+            reason = "stable read blocked or mustExecute";
+        }
+        else if (dependent->collaborationLifecycleMutationBlocked()) {
+            reason = "lifecycle mutation blocked";
+        }
+        else if (dependent->recomputeCoordinator().hasPendingWork()) {
+            reason = "pending recompute work";
+        }
+        else if (dependent->testStatus(Document::Restoring)) {
+            reason = "document is restoring";
+        }
+        if (reason) {
             throw Base::RuntimeError("cannot update label references: dependent document '"
                                      + std::string(dependent->getName())
-                                     + "' has active work; retry after it ends");
+                                     + "' has active work; retry after it ends (" + reason + ")");
         }
         state.participants.push_back(std::move(entry));
     }

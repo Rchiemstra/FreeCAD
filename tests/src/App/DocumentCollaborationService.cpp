@@ -6004,7 +6004,8 @@ TEST_F(DocumentCollaborationServiceTest, labelRenameRefusesBusyExternalOwnerBefo
     const auto result = _document->collaborationService().commitCompatibilityMutation(
         {}, [&] { _target->Label.setValue("After"); });
     EXPECT_EQ(result.status, DocumentCommitStatus::ApplyFailed) << result.message;
-    EXPECT_NE(result.message.find("has active work"), std::string::npos);
+    EXPECT_NE(result.message.find("has active work; retry after it ends"), std::string::npos);
+    EXPECT_NE(result.message.find("stable read blocked or mustExecute"), std::string::npos);
     EXPECT_EQ(_target->Label.getStrValue(), "Before");
     EXPECT_NE(dependent->getExpression(ObjectIdentifier::parse(dependent, "Float"))
                   .expression->toString().find("<<Before>>"), std::string::npos);
