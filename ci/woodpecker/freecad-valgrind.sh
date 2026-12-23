@@ -133,7 +133,7 @@ if [ "$tool" = "memcheck" ]; then
 else
   common_flags="$common_flags --error-exitcode=99"
   # Allow test hang deadlines for the slowdown under Helgrind.
-  export FREECAD_TEST_TIME_SCALE=20
+  export FREECAD_TEST_TIME_SCALE=60
   # The isolated recompute venue starts tests/FreeCADCmd and waits 30 s for
   # its heartbeat, which never arrives under Helgrind. The child runs
   # natively here; memcheck still traces it.
