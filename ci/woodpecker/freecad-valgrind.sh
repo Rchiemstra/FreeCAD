@@ -134,6 +134,8 @@ if [ "$tool" = "memcheck" ]; then
   common_flags="$common_flags --keep-debuginfo=yes"
 else
   common_flags="$common_flags --error-exitcode=99"
+  # Allow test hang deadlines for the slowdown under Helgrind.
+  export FREECAD_TEST_TIME_SCALE=60
   # The isolated recompute venue starts tests/FreeCADCmd and waits 30 s for
   # its heartbeat, which never arrives under Helgrind. The child runs
   # natively here; memcheck still traces it.
@@ -143,9 +145,13 @@ else
   # reports as FATAL. A silent child writes nothing until it execs a traced
   # program. Cost: code a child runs after fork without exec is not checked.
   child_flags="$child_flags --child-silent-after-fork=yes"
+  # The debug build and this job use the same pinned CI image, including its
+  # Python headers and library. The shim checks the runtime version as well.
   # Acquire/release annotations for libatomic calls; see the file header.
+  python_includes=$(python3.12-config --includes)
+  # shellcheck disable=SC2086
   gcc -O2 -fPIC -shared -Wall -Wextra -Werror -o "$reports/hgatomic.so" \
-    "$script_dir/valgrind/hgatomic.c"
+    $python_includes "$script_dir/valgrind/hgatomic.c" -ldl
   preload="LD_PRELOAD=$reports/hgatomic.so"
   # Qt's own locks are futexes that Helgrind cannot see, so every thread Qt
   # starts for itself produced Qt-internal races: the xcb event reader and the
