@@ -6360,6 +6360,7 @@ protected:
     void SetUp() override
     {
         DocumentCollaborationServiceTest::SetUp();
+        documents.push_back(_document);
         ASSERT_TRUE(_document->saveAs(("/tmp/" + _documentName + ".FCStd").c_str()));
         for (int i = 0; i < 2; ++i) {
             auto name = App::GetApplication().getUniqueDocumentName("LabelGroupDependent");
@@ -6373,7 +6374,6 @@ protected:
             }
             doc->recompute();
         }
-        documents.insert(documents.begin(), _document);
         for (auto* doc : documents) {
             undos.push_back(doc->getAvailableUndos());
             redos.push_back(doc->getAvailableRedos());
@@ -6387,10 +6387,14 @@ protected:
         Internal::LabelReferenceUpdatesTestAccess::finalization(nullptr);
         Internal::LabelReferenceUpdatesTestAccess::rewrite(nullptr);
         Internal::LabelReferenceUpdatesTestAccess::historyMember(nullptr);
+        auto& app = App::GetApplication();
         for (std::size_t i = 1; i < documents.size(); ++i) {
-            App::GetApplication().closeDocument(documents[i]->getName());
+            const std::string name = documents[i]->getName();
+            EXPECT_TRUE(app.closeDocument(name.c_str())) << "Failed to close dependent " << name;
         }
         DocumentCollaborationServiceTest::TearDown();
+        EXPECT_EQ(app.getDocument(_documentName.c_str()), nullptr)
+            << "Failed to close source " << _documentName;
     }
     void expectModel(const char* label)
     {
