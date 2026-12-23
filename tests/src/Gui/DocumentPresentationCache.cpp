@@ -6,11 +6,15 @@
 #include <Inventor/sensors/SoOneShotSensor.h>
 #include <Inventor/sensors/SoSensorManager.h>
 #include <Inventor/SoPath.h>
+#include <Inventor/SbViewportRegion.h>
+#include <Inventor/actions/SoGetBoundingBoxAction.h>
 #include <Inventor/actions/SoGetPrimitiveCountAction.h>
 #include <Inventor/actions/SoSearchAction.h>
 #include <Inventor/nodes/SoMaterial.h>
 #include <Inventor/nodes/SoMaterialBinding.h>
 #include <Inventor/nodes/SoSeparator.h>
+#include <Inventor/nodes/SoIndexedLineSet.h>
+#include <Inventor/nodes/SoPointSet.h>
 
 #include <QApplication>
 #include <QEvent>
@@ -279,7 +283,7 @@ TEST(PresentationApplySchedulerTest, PackedTriplesRenderThreeFacesWithCopiedAppe
 TEST(PresentationApplySchedulerTest, SkipsMalformedGeometry)
 {
     ensureCoinInitialized();
-    for (int malformed = 0; malformed < 6; ++malformed) {
+    for (int malformed = 0; malformed < 9; ++malformed) {
         SCOPED_TRACE(malformed);
         Gui::DocumentPresentationCache cache;
         cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
@@ -293,10 +297,41 @@ TEST(PresentationApplySchedulerTest, SkipsMalformedGeometry)
             case 3: buffer.indices[0] = static_cast<std::uint32_t>(-1); break;
             case 4: buffer.indices[0] = 9; break;
             case 5: buffer.topology = {1, 3}; break;
+            case 6: buffer.edgeIndices = {0, 9, -1}; break;
+            case 7: buffer.edgeIndices = {0, 1, -2}; break;
+            case 8: buffer.normals = {0, 0, 1}; break;
         }
         scheduler.enqueue(std::move(delta));
         ASSERT_TRUE(scheduler.pump(0).committedRevision);
         EXPECT_EQ(cache.committedCoinRoot()->getNumChildren(), 0);
+    }
+}
+
+TEST(PresentationApplySchedulerTest, RespectsPartDisplayModes)
+{
+    ensureCoinInitialized();
+    using Mode = Gui::PresentationDrawMode;
+    for (const auto mode : {Mode::FlatLines, Mode::Shaded, Mode::Wireframe, Mode::Points}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        Gui::DocumentPresentationCache cache;
+        cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
+        Gui::PresentationApplyScheduler scheduler(cache);
+        auto delta = makeTriangleDelta();
+        auto& buffer = delta.renderBuffers.front();
+        buffer.drawMode = mode;
+        buffer.pointStartIndex = 6;
+        buffer.edgeIndices = {0, 1, 2, 0, -1};
+        scheduler.enqueue(std::move(delta));
+        ASSERT_TRUE(scheduler.pump(0).committedRevision);
+        auto* root = cache.committedCoinRoot();
+        EXPECT_EQ(triangleCount(root), mode == Mode::Shaded || mode == Mode::FlatLines ? 3 : 0);
+        SoSearchAction search;
+        search.setType(SoIndexedLineSet::getClassTypeId());
+        search.apply(root);
+        EXPECT_EQ(search.getPath() != nullptr, mode == Mode::Wireframe || mode == Mode::FlatLines);
+        search.setType(SoPointSet::getClassTypeId());
+        search.apply(root);
+        EXPECT_EQ(search.getPath() != nullptr, mode != Mode::Shaded);
     }
 }
 
@@ -311,6 +346,37 @@ TEST(PresentationApplySchedulerTest, SkipsHiddenObjectBuffer)
     scheduler.enqueue(std::move(delta));
     ASSERT_TRUE(scheduler.pump(0).committedRevision);
     EXPECT_EQ(cache.committedCoinRoot()->getNumChildren(), 0);
+}
+
+TEST(PresentationApplySchedulerTest, FreeWireAndIsolatedVertexNeedNoFaces)
+{
+    ensureCoinInitialized();
+    Gui::DocumentPresentationCache cache;
+    cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
+    Gui::PresentationApplyScheduler scheduler(cache);
+    auto delta = makeDelta(1, 1, "wire");
+    Gui::PresentationRenderBuffer wire;
+    wire.stableObjectIdentity = "wire";
+    wire.drawMode = Gui::PresentationDrawMode::FlatLines;
+    wire.vertices = {0, 0, 0, 1, 0, 0};
+    wire.edgeIndices = {0, 1, -1};
+    wire.pointStartIndex = 2;  // Empty vertex tail after the two line coordinates.
+    delta.renderBuffers.push_back(std::move(wire));
+    Gui::PresentationRenderBuffer vertex;
+    vertex.stableObjectIdentity = "vertex";
+    vertex.drawMode = Gui::PresentationDrawMode::FlatLines;
+    vertex.vertices = {3, 0, 0};
+    vertex.pointStartIndex = 0;
+    delta.renderBuffers.push_back(std::move(vertex));
+    scheduler.enqueue(std::move(delta));
+    ASSERT_TRUE(scheduler.pump(0).committedRevision);
+    auto* root = cache.committedCoinRoot();
+    ASSERT_EQ(root->getNumChildren(), 2);
+    SoGetPrimitiveCountAction count;
+    count.apply(root);
+    EXPECT_EQ(count.getTriangleCount(), 0);
+    EXPECT_EQ(count.getLineCount(), 1);
+    EXPECT_EQ(count.getPointCount(), 1);
 }
 
 namespace
