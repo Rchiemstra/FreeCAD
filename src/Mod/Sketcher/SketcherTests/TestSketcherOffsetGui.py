@@ -1577,6 +1577,8 @@ class TestSketcherOffsetGui(SketcherGuiTestCase):
         self.linked_fixture()
         dialog = self.rework_edit_dialog()
         FreeCADGui.activeDocument().resetEdit()
+        # Settle the recompute scheduled by leaving edit before removing the target.
+        self.recompute_gui_document()
         if close_document:
             name = self.doc.Name
             FreeCAD.closeDocument(name)
