@@ -448,6 +448,56 @@ protected:
 };
 
 #if defined(FREECAD_TEST_PARTDESIGN_DATUM_EXTENTS)
+TEST_F(PartPresentationCaptureTest, BodyRendersOnePlacedShapeInThroughAndTipModes)
+{
+    Base::Interpreter().runString(
+        "import PartDesignGui\n"
+        "feature.Visibility = False\n"
+        "group = doc.addObject('App::Part', 'Parent')\n"
+        "body = group.newObject('PartDesign::Body', 'Body')\n"
+        "solid = body.newObject('PartDesign::Feature', 'Solid')\n"
+        "solid.Shape = Part.makeBox(1, 2, 4)\n"
+        "solid.Placement = App.Placement(App.Vector(3, 0, 0), App.Rotation(App.Vector(1,0,0), 90))\n"
+        "body.Tip = solid\n"
+        "body.Placement = App.Placement(App.Vector(0, 5, 0), App.Rotation())\n"
+        "group.Placement = App.Placement(App.Vector(7, 0, 9), App.Rotation())\n"
+        "body.ViewObject.DisplayModeBody = 'Through'\n"
+        "solid.ViewObject.DisplayMode = 'Flat Lines'\n"
+        "solid.Visibility = True\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    guiDocument->catchUpIdleLivePresentation();
+    QApplication::processEvents();
+
+    const auto check = [&](const char* expected, float x) {
+        captureAndApplyBoundary();
+        const auto packet = guiDocument->presentationCache().current();
+        ASSERT_TRUE(packet);
+        ASSERT_EQ(packet->renderBuffers.size(), 1U);
+        const auto& buffer = packet->renderBuffers.front();
+        ASSERT_EQ(buffer.stableObjectIdentity,
+                  document->collaborationObjectIdentity(*document->getObject(expected)));
+        EXPECT_FALSE(buffer.edgeIndices.empty());
+        auto* root = guiDocument->presentationCache().committedCoinRoot();
+        EXPECT_EQ(triangleCount(root), 12);
+        SoGetBoundingBoxAction bounds(SbViewportRegion(800, 600));
+        bounds.apply(root);
+        const auto box = bounds.getBoundingBox();
+        EXPECT_TRUE(box.getMin().equals(SbVec3f(x, 1, 9), 1e-4F));
+        EXPECT_TRUE(box.getMax().equals(SbVec3f(x + 1, 5, 11), 1e-4F));
+    };
+    check("Solid", 10);
+    // The local tessellation is still cached after moving an ancestor.
+    Base::Interpreter().runString(
+        "group.Placement = App.Placement(App.Vector(12, 0, 9), App.Rotation())\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    check("Solid", 15);
+    Base::Interpreter().runString("body.ViewObject.DisplayModeBody = 'Tip'\n");
+    check("Body", 15);
+    Base::Interpreter().runString("group.Visibility = False\n");
+    captureAndApplyBoundary();
+    EXPECT_EQ(triangleCount(guiDocument->presentationCache().committedCoinRoot()), 0);
+}
+
 // A deferred Placement replay must preserve the conservative wildcard fence
 // used by structural compatibility edits, even though PropertyLength publishes
 // that revision whenever its setter is called.
@@ -690,8 +740,43 @@ TEST_F(PartPresentationCaptureTest, UsesLiveAngularDeflectionAfterShapeChange)
     EXPECT_GT(triangleCount(guiDocument->presentationCache().committedCoinRoot()), coarse);
 }
 
+TEST_F(PartPresentationCaptureTest, WireframeKeepsEdgesWithoutFillingFaces)
+{
+    Base::Interpreter().runString("feature.ViewObject.DisplayMode = 'Wireframe'\n");
+    captureAndApplyBoundary();
+    auto* root = guiDocument->presentationCache().committedCoinRoot();
+    ASSERT_NE(root, nullptr);
+    SoGetPrimitiveCountAction count;
+    count.apply(root);
+    EXPECT_EQ(count.getTriangleCount(), 0);
+    EXPECT_GT(count.getLineCount(), 0);
+}
+
+TEST_F(PartPresentationCaptureTest, PointsModeKeepsOnlyTopologicalVertices)
+{
+    Base::Interpreter().runString(
+        "feature.ViewObject.DisplayMode = 'Points'\n"
+        "feature.ViewObject.PointSize = 6.0\n"
+        "feature.ViewObject.PointColor = (0.25, 0.5, 0.75)\n");
+    captureAndApplyBoundary();
+    const auto packet = guiDocument->presentationCache().snapshot();
+    ASSERT_TRUE(packet);
+    ASSERT_EQ(packet->renderBuffers.size(), 1U);
+    const auto& buffer = packet->renderBuffers.front();
+    EXPECT_EQ(buffer.drawMode, Gui::PresentationDrawMode::Points);
+    EXPECT_FLOAT_EQ(buffer.pointSize, 6.0F);
+    EXPECT_FLOAT_EQ(buffer.pointColor[1], 0.5F);
+    SoGetPrimitiveCountAction count;
+    count.apply(guiDocument->presentationCache().committedCoinRoot());
+    EXPECT_EQ(count.getTriangleCount(), 0);
+    EXPECT_EQ(count.getLineCount(), 0);
+    EXPECT_EQ(count.getPointCount(), 9);
+}
+
 TEST_F(PartPresentationCaptureTest, ShownGeometryReturnsAtNextDocumentBoundary)
 {
+    // Part2DObject defaults to wireframe. Use a face mode for triangle counts.
+    Base::Interpreter().runString("feature.ViewObject.DisplayMode = 'Flat Lines'\n");
     object->Visibility.setValue(false);
     captureAndApplyBoundary();
     auto packet = guiDocument->presentationCache().current();
@@ -719,11 +804,14 @@ TEST_F(PartPresentationCaptureTest, ShownGeometryReturnsAtNextDocumentBoundary)
 
 TEST_F(PartPresentationCaptureTest, DocumentBoundaryCopiesAppearanceOnGuiThread)
 {
+    Base::Interpreter().runString("feature.ViewObject.DisplayMode = 'Flat Lines'\n");
     auto* geometry = dynamic_cast<Gui::ViewProviderGeometryObject*>(provider);
     ASSERT_NE(geometry, nullptr);
     auto material = geometry->ShapeAppearance[0];
     material.uuid.clear();
     material.diffuseColor = Base::Color(0.2F, 0.4F, 0.6F);
+    material.specularColor = Base::Color(0.8F, 0.6F, 0.4F);
+    material.shininess = 0.75F;
     material.transparency = 0.35F;
     geometry->ShapeAppearance.setValue(material);
     ASSERT_EQ(geometry->ShapeAppearance[0].diffuseColor, material.diffuseColor);
@@ -734,6 +822,8 @@ TEST_F(PartPresentationCaptureTest, DocumentBoundaryCopiesAppearanceOnGuiThread)
     ASSERT_EQ(packet->renderBuffers.size(), 1U);
     const auto& appearance = packet->renderBuffers.front().material;
     EXPECT_EQ(appearance.diffuseColor, (std::vector<float> {0.2F, 0.4F, 0.6F}));
+    EXPECT_EQ(appearance.specularColor, (std::vector<float> {0.8F, 0.6F, 0.4F}));
+    EXPECT_EQ(appearance.shininess, (std::vector<float> {0.75F}));
     EXPECT_EQ(appearance.transparency, (std::vector<float> {0.35F}));
     EXPECT_EQ(triangleCount(guiDocument->presentationCache().committedCoinRoot()), 3);
 }
@@ -741,6 +831,7 @@ TEST_F(PartPresentationCaptureTest, DocumentBoundaryCopiesAppearanceOnGuiThread)
 TEST_F(PartPresentationCaptureTest, DocumentBoundaryExpandsFaceColoursOverUnequalTriangleCounts)
 {
     Base::Interpreter().runString(
+        "feature.ViewObject.DisplayMode = 'Flat Lines'\n"
         "feature.Shape = Part.makeCompound([Part.Face(Part.makePolygon([\n"
         "    App.Vector(x, y, 0) for x, y in points])) for points in (\n"
         "    [(0, 0), (1, 0), (0, 1), (0, 0)],\n"
