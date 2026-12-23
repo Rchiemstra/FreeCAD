@@ -35,6 +35,7 @@
 #include <App/PropertyLinks.h>
 #include <App/Range.h>
 #include <App/private/RecomputeBacklinkTarget.h>
+#include <Base/Exception.h>
 #include <Base/Writer.h>
 #include <Base/Interpreter.h>
 #include <Base/Placement.h>
@@ -57,14 +58,25 @@ namespace
 class AssemblyWithThrowingVisibility final : public Assembly::AssemblyObject
 {
 public:
+    enum class Failure { None, Standard, FreeCAD, OpenCascade, Unknown, PendingPython, Python };
+
     int isElementVisible(const char* element) const override
     {
-        if (armed) {
-            throw std::runtime_error("test visibility failure");
+        switch (failure) {
+            case Failure::Standard: throw std::runtime_error("test visibility failure");
+            case Failure::FreeCAD: throw Base::RuntimeError("test Base failure");
+            case Failure::OpenCascade: throw Standard_Failure("test OCC failure");
+            case Failure::Unknown: throw 42;
+            case Failure::PendingPython:
+                PyErr_SetString(PyExc_ValueError, "pending Python failure");
+                throw std::runtime_error("ignored C++ failure");
+            case Failure::Python:
+                PyErr_SetString(PyExc_ValueError, "original Python failure");
+                throw Py::Exception();
+            default: return AssemblyObject::isElementVisible(element);
         }
-        return AssemblyObject::isElementVisible(element);
     }
-    bool armed = false;
+    Failure failure = Failure::None;
 };
 
 class LinkWithObservedSelection final : public App::Link
@@ -273,25 +285,43 @@ TEST_F(InterferenceScanTest, motionLeavesBindingTranslatesVisibilityException)
     struct Disarm
     {
         AssemblyWithThrowingVisibility* assembly;
-        ~Disarm() { assembly->armed = false; }
+        ~Disarm() { assembly->failure = AssemblyWithThrowingVisibility::Failure::None; }
     } disarm {assembly};
-    assembly->armed = true;
-    PyObject* result = PyObject_CallObject(callable.ptr(), args.ptr());
-    EXPECT_EQ(result, nullptr);
-    Py_XDECREF(result);
-    EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_RuntimeError));
-    PyObject* type = nullptr;
-    PyObject* value = nullptr;
-    PyObject* traceback = nullptr;
-    PyErr_Fetch(&type, &value, &traceback);
-    const Base::ScopeGuard clearError([&] {
-        Py_XDECREF(type);
-        Py_XDECREF(value);
-        Py_XDECREF(traceback);
-    });
-    ASSERT_NE(value, nullptr);
-    Py::Object message(PyObject_Str(value), true);
-    EXPECT_STREQ(PyUnicode_AsUTF8(message.ptr()), "test visibility failure");
+    using Failure = AssemblyWithThrowingVisibility::Failure;
+    const struct
+    {
+        Failure failure;
+        PyObject* exception;
+        const char* message;
+    } cases[] = {
+        {Failure::Standard, PyExc_RuntimeError, "test visibility failure"},
+        {Failure::FreeCAD, PyExc_RuntimeError, "test Base failure"},
+        {Failure::OpenCascade, PyExc_RuntimeError, "test OCC failure"},
+        {Failure::Unknown, PyExc_RuntimeError, "Unknown C++ exception in Assembly motion binding"},
+        {Failure::PendingPython, PyExc_ValueError, "pending Python failure"},
+        {Failure::Python, PyExc_ValueError, "original Python failure"},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.message);
+        assembly->failure = test.failure;
+        PyObject* result = PyObject_CallObject(callable.ptr(), args.ptr());
+        EXPECT_EQ(result, nullptr);
+        Py_XDECREF(result);
+        EXPECT_TRUE(PyErr_ExceptionMatches(test.exception));
+        PyObject* type = nullptr;
+        PyObject* value = nullptr;
+        PyObject* traceback = nullptr;
+        PyErr_Fetch(&type, &value, &traceback);
+        const Base::ScopeGuard clearError([&] {
+            Py_XDECREF(type);
+            Py_XDECREF(value);
+            Py_XDECREF(traceback);
+        });
+        ASSERT_NE(value, nullptr);
+        Py::Object message(PyObject_Str(value), true);
+        ASSERT_NE(message.ptr(), nullptr);
+        EXPECT_STREQ(PyUnicode_AsUTF8(message.ptr()), test.message);
+    }
 }
 
 TEST_F(InterferenceScanTest, runScanDetectsPenetrationOnSnapshotLeaves)

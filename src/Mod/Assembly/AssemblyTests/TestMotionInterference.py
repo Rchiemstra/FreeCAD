@@ -86,6 +86,13 @@ print('HEADLESS_WITHOUT_PYSIDE_OK')
         self.assembly.InterferenceClearanceSheet = sheet
         return sheet
 
+    def test_motion_frame_times_preserves_argument_errors(self):
+        with self.assertRaises(TypeError):
+            AssemblyApp._motionSimulationFrameTimes(None)
+        with self.assertRaises(ValueError):
+            AssemblyApp._motionSimulationFrameTimes(self.first)
+        self.assertEqual(AssemblyApp._motionSimulationFrameTimes(self.assembly), [0.0])
+
     def test_motion_binding_preserves_callback_exception(self):
         error = ValueError("motion callback failure")
 
