@@ -3,7 +3,11 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 
+#include <atomic>
 #include <cmath>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "Base/Quantity.h"
 #include "Base/NumericFormatting.h"
@@ -459,6 +463,75 @@ TEST_F(ExpressionParserTest, canParseProperties)
     labelled->addDynamicProperty("App::PropertyFloat", "Alias");
     EXPECT_THAT(parseExpr("<<Dims>>.Alias"), IsDouble(0))
         << "GUI-style object-label reference";
+}
+
+// Documents are recomputed on worker threads while the GUI thread also reads expressions, so
+// two threads can be inside the parser at the same time.
+TEST_F(ExpressionParserTest, threadsCanParseAtTheSameTime)
+{
+    constexpr int threadCount {4};
+    constexpr int rounds {2000};
+    std::atomic<int> wrong {0};
+    std::atomic<bool> start {false};
+    std::vector<std::thread> threads;
+    for (int id = 1; id <= threadCount; ++id) {
+        threads.emplace_back([id, &wrong, &start] {
+            const std::string text = "(" + std::to_string(id) + " + 10) * 2";
+            while (!start) {
+                std::this_thread::yield();
+            }
+            for (int round = 0; round < rounds; ++round) {
+                try {
+                    const auto tokens = App::ExpressionParser::tokenize(text);
+                    const auto expression = App::ExpressionParser::parse(nullptr, text.c_str());
+                    if (tokens.size() != 7 || !expression || expression->toString() != text) {
+                        ++wrong;
+                    }
+                }
+                catch (...) {
+                    ++wrong;
+                }
+            }
+        });
+    }
+    start = true;
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(wrong, 0);
+}
+
+TEST_F(ExpressionParserTest, threadsCanParseQuantitiesAtTheSameTime)
+{
+    constexpr int threadCount {4};
+    constexpr int rounds {2000};
+    std::atomic<int> wrong {0};
+    std::atomic<bool> start {false};
+    std::vector<std::thread> threads;
+    for (int id = 1; id <= threadCount; ++id) {
+        threads.emplace_back([id, &wrong, &start] {
+            const std::string text = std::to_string(id) + " mm";
+            while (!start) {
+                std::this_thread::yield();
+            }
+            for (int round = 0; round < rounds; ++round) {
+                try {
+                    const auto quantity = Base::Quantity::parse(text);
+                    if (quantity.getValue() != id || quantity.getUnit() != Base::Unit::Length) {
+                        ++wrong;
+                    }
+                }
+                catch (...) {
+                    ++wrong;
+                }
+            }
+        });
+    }
+    start = true;
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    EXPECT_EQ(wrong, 0);
 }
 
 }  // namespace App::ExpressionParser::Test
