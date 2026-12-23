@@ -6,8 +6,10 @@
 #include <stdexcept>
 
 #include <QApplication>
+#include <Inventor/nodes/SoClipPlane.h>
 #include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoSwitch.h>
+#include <Inventor/nodes/SoTexture2Transform.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -180,9 +182,49 @@ TEST_F(PartDesignBodyTest, holeThreadOverlayTracksThreadedPropertyInsideBody)
     EXPECT_EQ(separator->getRefCount(), 1);
     separator->unref();
 
+    // Retain the current subtree while checking that updates stop using it after removal.
+    ASSERT_EQ(root->getNumChildren(), withoutOverlay + 1);
+    auto* currentOverlay = dynamic_cast<SoSwitch*>(root->getChild(withoutOverlay));
+    ASSERT_NE(currentOverlay, nullptr);
+    ASSERT_EQ(currentOverlay->getNumChildren(), 1);
+    auto* retired = dynamic_cast<SoSeparator*>(currentOverlay->getChild(0));
+    ASSERT_NE(retired, nullptr);
+    SoClipPlane* clipper = nullptr;
+    SoTexture2Transform* transform = nullptr;
+    for (int i = 0; i < retired->getNumChildren(); ++i) {
+        auto* child = retired->getChild(i);
+        if (auto* node = dynamic_cast<SoClipPlane*>(child)) {
+            clipper = node;
+        }
+        if (auto* node = dynamic_cast<SoTexture2Transform*>(child)) {
+            transform = node;
+        }
+    }
+    ASSERT_NE(clipper, nullptr);
+    ASSERT_NE(transform, nullptr);
+    auto* depth = hole->getPropertyByName("ThreadDepth");
+    auto* direction = hole->getPropertyByName("ThreadDirection");
+    ASSERT_NE(depth, nullptr);
+    ASSERT_NE(direction, nullptr);
+    holeView->updateData(depth);
+    const SbBool activeClipperValue = clipper->on.getValue();
+    retired->ref();
     threaded->setValue(false);
     holeView->updateData(threaded);
     EXPECT_EQ(root->getNumChildren(), withoutOverlay);
+    clipper->on = !activeClipperValue;
+    transform->scaleFactor.setValue(SbVec2f(7.0F, 9.0F));
+    holeView->updateData(depth);
+    holeView->updateData(direction);
+    EXPECT_EQ(clipper->on.getValue(), !activeClipperValue);
+    EXPECT_EQ(transform->scaleFactor.getValue(), SbVec2f(7.0F, 9.0F));
+    // Rebind the view provider before the retained subtree is released.
+    threaded->setValue(true);
+    cosmetic->setValue(true);
+    Gui::Test::recomputeWithoutBlockingGui(*_document);
+    holeView->updateData(threaded);
+    EXPECT_EQ(root->getNumChildren(), withoutOverlay + 1);
+    retired->unref();
 }
 #endif
 
