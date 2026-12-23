@@ -6,10 +6,14 @@
 #include <Base/Console.h>
 #include <Base/Parameter.h>
 #include <Gui/Application.h>
+#include <Gui/DockWindowManager.h>
 #include <Gui/MainWindow.h>
+#include <Gui/NotificationArea.h>
+#include <Gui/private/NotificationDispatch.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
+#include <QAbstractButton>
 #include <QAbstractItemModel>
 #include <QApplication>
 #include <QDockWidget>
@@ -19,17 +23,24 @@
 #include <QLabel>
 #include <QMenu>
 #include <QMouseEvent>
-#include <QTimer>
-#include <QTreeWidget>
+#include <QMessageBox>
+#include <QPointer>
 #include <QScopeGuard>
 #include <QStatusBar>
+#include <QThread>
+#include <QTimer>
+#include <QTreeWidget>
+#include <QUuid>
 #include <QWidget>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -144,6 +155,61 @@ void processEventsFor(int milliseconds, const bool* stopWhenTrue = nullptr)
     }
 }
 
+// While it exists the application counts as opening a document for the user. A
+// critical message then asks for a confirmation.
+class UserInitiatedOpen
+{
+public:
+    UserInitiatedOpen()
+        : previous(Gui::Application::Instance->testStatus(status))
+    {
+        Gui::Application::Instance->setStatus(status, true);
+    }
+
+    ~UserInitiatedOpen()
+    {
+        Gui::Application::Instance->setStatus(status, previous);
+    }
+
+    UserInitiatedOpen(const UserInitiatedOpen&) = delete;
+    UserInitiatedOpen(UserInitiatedOpen&&) = delete;
+    UserInitiatedOpen& operator=(const UserInitiatedOpen&) = delete;
+    UserInitiatedOpen& operator=(UserInitiatedOpen&&) = delete;
+
+private:
+    static constexpr auto status = Gui::Application::UserInitiatedOpenDocument;
+    bool previous;
+};
+
+// Answers every confirmation dialog with the given button and counts them. The
+// optional action runs while the dialog is still open.
+class ConfirmationAnswer
+{
+public:
+    explicit ConfirmationAnswer(
+        QMessageBox::StandardButton button,
+        std::function<void()> whileOpen = {}
+    )
+    {
+        QObject::connect(&timer, &QTimer::timeout, &timer, [this, button, whileOpen] {
+            if (auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+                ++dialogs;
+                if (whileOpen) {
+                    whileOpen();
+                }
+                // The dialog reports the clicked button, not the result code.
+                dialog->button(button)->click();
+            }
+        });
+        timer.start(10);
+    }
+
+    int dialogs = 0;
+
+private:
+    QTimer timer;
+};
+
 class NotificationAreaReentrancyTest: public ::testing::Test
 {
 protected:
@@ -201,6 +267,28 @@ protected:
 };
 
 }  // namespace
+
+TEST(NotificationDispatchDeathTest, MissingApplicationDropsDelivery)
+{
+    const auto previousStyle = ::testing::FLAGS_gtest_death_test_style;
+    const auto restoreStyle = qScopeGuard([&] {
+        ::testing::FLAGS_gtest_death_test_style = previousStyle;
+    });
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            if (QCoreApplication::instance()) {
+                std::exit(EXIT_FAILURE);
+            }
+            bool delivered = false;
+            auto accepting = std::make_shared<std::atomic_bool>(true);
+            Gui::Internal::dispatchNotification(accepting, [&] { delivered = true; });
+            std::exit(delivered ? EXIT_FAILURE : EXIT_SUCCESS);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS),
+        ""
+    );
+}
 
 TEST_F(NotificationAreaReentrancyTest, deleteAllBeforeExpiryKeepsLaterNotificationAlive)
 {
@@ -348,4 +436,223 @@ TEST_F(NotificationAreaReentrancyTest, warningRaisedWhileNotificationShowsDoesNo
     }
 
     EXPECT_TRUE(filter.warned) << "the notification popup was never shown";
+}
+
+TEST_F(NotificationAreaReentrancyTest, criticalRestoreConfirmationReturnsNormally)
+{
+    auto* mainWindow = Gui::MainWindow::getInstance();
+    ASSERT_NE(mainWindow, nullptr);
+    ASSERT_TRUE(hasNotificationArea(mainWindow));
+    auto* observer = Base::Console().get("NotificationAreaObserver");
+    ASSERT_NE(observer, nullptr);
+
+    const UserInitiatedOpen userInitiatedOpen;
+    ConfirmationAnswer answer(QMessageBox::No);
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        observer->sendLog("test", "critical restore", Base::LogStyle::Critical,
+                          Base::IntendedRecipient::User, Base::ContentType::Translated);
+    }
+    EXPECT_EQ(answer.dialogs, 1);
+}
+
+// "Yes" skips the confirmation of all further critical messages, but only until
+// a document has finished its restore.
+TEST_F(NotificationAreaReentrancyTest, skippedConfirmationIsAskedAgainAfterRestore)
+{
+    ASSERT_TRUE(hasNotificationArea(Gui::MainWindow::getInstance()));
+    auto* observer = Base::Console().get("NotificationAreaObserver");
+    ASSERT_NE(observer, nullptr);
+    const auto sendCritical = [observer](const char* text) {
+        observer->sendLog("test", text, Base::LogStyle::Critical,
+                          Base::IntendedRecipient::User, Base::ContentType::Translated);
+    };
+
+    const std::string name = App::GetApplication().getUniqueDocumentName("NotificationRestore");
+    auto* document = App::GetApplication().newDocument(name.c_str(), name.c_str());
+    ASSERT_NE(document, nullptr);
+    const auto finishRestore = [document] {
+        App::GetApplication().signalFinishRestoreDocument(*document);
+    };
+    // The next test must be asked again, whatever happens here.
+    const auto cleanUp = qScopeGuard([&] {
+        finishRestore();
+        App::GetApplication().closeDocument(name.c_str());
+    });
+
+    const UserInitiatedOpen userInitiatedOpen;
+    DeadlockWatchdog watchdog(std::chrono::seconds(60));
+    {
+        ConfirmationAnswer answer(QMessageBox::Yes);
+        sendCritical("critical restore, asked");
+        EXPECT_EQ(answer.dialogs, 1);
+        sendCritical("critical restore, not asked");
+        EXPECT_EQ(answer.dialogs, 1) << "the answer Yes was ignored";
+    }
+
+    finishRestore();
+    ConfirmationAnswer answer(QMessageBox::No);
+    sendCritical("critical restore of the next document");
+    EXPECT_EQ(answer.dialogs, 1) << "the confirmation was not armed again";
+}
+
+// The confirmation dialog runs its own event loop. The area can be destroyed
+// there, for example when the main window closes.
+TEST_F(NotificationAreaReentrancyTest, areaDestroyedWhileConfirmationIsOpen)
+{
+    // A second area takes the place of the area of the main window in the list
+    // of dock windows. Put the original entry back afterwards.
+    constexpr const char* dockName = "Std_NotificationView";
+    auto* dockWindows = Gui::DockWindowManager::instance();
+    const QPointer<QWidget> panel = dockWindows->findRegisteredDockWindow(dockName);
+    ASSERT_FALSE(panel.isNull());
+    const bool panelWasHidden = panel->isHidden();
+    dockWindows->unregisterDockWindow(dockName);
+    const auto restorePanel = qScopeGuard([&] {
+        dockWindows->unregisterDockWindow(dockName);
+        dockWindows->registerDockWindow(dockName, panel);
+        panel->setHidden(panelWasHidden);
+    });
+
+    const QPointer<Gui::NotificationArea> area = new Gui::NotificationArea();
+    const QPointer<QWidget> areaPanel = dockWindows->findRegisteredDockWindow(dockName);
+    ASSERT_FALSE(areaPanel.isNull());
+    ASSERT_NE(areaPanel, panel);
+
+    const UserInitiatedOpen userInitiatedOpen;
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        ConfirmationAnswer answer(QMessageBox::Yes, [area] { delete area.data(); });
+        area->pushNotification(
+            QStringLiteral("test"),
+            QStringLiteral("critical restore"),
+            Base::LogStyle::Critical
+        );
+        EXPECT_EQ(answer.dialogs, 1);
+    }
+    EXPECT_TRUE(area.isNull());
+
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    EXPECT_TRUE(areaPanel.isNull());
+    EXPECT_EQ(dockWindows->findRegisteredDockWindow(dockName), nullptr);
+}
+
+// Exercise the observer's own worker-to-GUI dispatch and popup timer.
+TEST_F(NotificationAreaReentrancyTest, queuedDeliveriesKeepOrderAndArmTimer)
+{
+    auto* observer = Base::Console().get("NotificationAreaObserver");
+    ASSERT_NE(observer, nullptr);
+    auto* mainWindow = Gui::MainWindow::getInstance();
+    auto* panel = mainWindow->findChild<QWidget*>(QStringLiteral("Notifications"));
+    ASSERT_NE(panel, nullptr);
+    auto* dock = qobject_cast<QDockWidget*>(panel->parentWidget());
+    QWidget* shown = dock ? static_cast<QWidget*>(dock) : panel;
+    const bool mainWasVisible = mainWindow->isVisible();
+    const bool shownWasHidden = shown->isHidden();
+    const auto restoreVisibility = qScopeGuard([&] {
+        shown->setVisible(!shownWasHidden);
+        mainWindow->setVisible(mainWasVisible);
+    });
+    mainWindow->show();
+    shown->show();
+    shown->raise();
+    auto* table = panel->findChild<QTreeWidget*>();
+    ASSERT_NE(table, nullptr);
+    ASSERT_TRUE(table->isVisible());
+
+    const QString notifier = QStringLiteral("thread-dispatch-test-")
+        + QUuid::createUuid().toString();
+    const std::string notifierName = notifier.toStdString();
+    QEventLoop loop;
+    class PopupFilter: public QObject
+    {
+    public:
+        PopupFilter(const QString& name, QEventLoop& eventLoop)
+            : notifier(name), loop(eventLoop)
+        {}
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (event->type() == QEvent::Show && watched->inherits("Gui::NotificationLabel")) {
+                auto* label = qobject_cast<QLabel*>(watched);
+                if (label && label->text().contains(notifier)) {
+                    shown = true;
+                    onGuiThread = QThread::currentThread() == qApp->thread();
+                    loop.quit();
+                }
+            }
+            return false;
+        }
+        QString notifier;
+        QEventLoop& loop;
+        bool shown = false;
+        bool onGuiThread = false;
+    } filter(notifier, loop);
+    qApp->installEventFilter(&filter);
+    const auto removeFilter = qScopeGuard([&] { qApp->removeEventFilter(&filter); });
+
+    std::atomic_bool insertionsOnGuiThread {true};
+    const auto connection = QObject::connect(
+        table->model(), &QAbstractItemModel::rowsInserted, table,
+        [&insertionsOnGuiThread] {
+            if (QThread::currentThread() != qApp->thread()) {
+                insertionsOnGuiThread.store(false);
+            }
+        },
+        Qt::DirectConnection
+    );
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+    auto cancelled = std::make_shared<std::atomic_bool>(true);
+    auto cancelledDeliveries = std::make_shared<std::atomic_int>(0);
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        std::thread worker([observer, &notifierName, cancelled, cancelledDeliveries] {
+            for (const char* text : {"first", "first", "second"}) {
+                observer->sendLog(notifierName, text, Base::LogStyle::Warning,
+                                  Base::IntendedRecipient::User, Base::ContentType::Translated);
+            }
+            Gui::Internal::dispatchNotification(cancelled, [cancelledDeliveries] {
+                ++*cancelledDeliveries;
+            });
+        });
+        worker.join();
+    }
+    for (int i = 0; i < table->topLevelItemCount(); ++i) {
+        EXPECT_NE(table->topLevelItem(i)->text(1), notifier);
+    }
+    EXPECT_EQ(cancelledDeliveries->load(), 0);
+    cancelled->store(false);
+
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(tests::scaledTimeout(std::chrono::seconds(10)));
+    if (!filter.shown) {
+        loop.exec();
+    }
+    EXPECT_TRUE(filter.shown) << "the notification popup was never shown";
+    EXPECT_TRUE(filter.onGuiThread);
+    EXPECT_TRUE(insertionsOnGuiThread.load());
+    EXPECT_EQ(cancelledDeliveries->load(), 0);
+
+    int first = -1;
+    int second = -1;
+    int matchingRows = 0;
+    for (int i = 0; i < table->topLevelItemCount(); ++i) {
+        auto* item = table->topLevelItem(i);
+        if (item->text(1) != notifier) {
+            continue;
+        }
+        ++matchingRows;
+        if (item->text(2).startsWith(QStringLiteral("first"))) {
+            first = i;
+            EXPECT_TRUE(item->text(2).contains(QStringLiteral("2")));
+        }
+        if (item->text(2) == QStringLiteral("second")) {
+            second = i;
+        }
+    }
+    EXPECT_EQ(matchingRows, 2);
+    EXPECT_GE(first, 0);
+    EXPECT_GE(second, 0);
+    EXPECT_LT(second, first); // newest notifications appear first
 }
