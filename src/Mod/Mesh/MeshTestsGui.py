@@ -243,9 +243,7 @@ class MeshTaskCommandTests(unittest.TestCase):
         deadline.setSingleShot(True)
 
         def check_state():
-            nonlocal result
-            result = predicate()
-            if result:
+            if predicate():
                 loop.quit()
 
         class TaskEvents(QtCore.QObject):
@@ -265,6 +263,7 @@ class MeshTaskCommandTests(unittest.TestCase):
         try:
             deadline.start(5000)
             loop.exec()
+            result = predicate()
             self.assertTrue(result, failure)
             return result
         finally:
