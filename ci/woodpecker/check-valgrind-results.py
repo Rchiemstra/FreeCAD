@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import os
 from pathlib import Path
 import re
 import sys
@@ -269,11 +270,12 @@ _BASELINE_HEADER = """\
 # or have grown and does not fail on them: find out why, fix what is a leak, and
 # add only what is explained. To regenerate from the reports of one or more runs:
 #   check-valgrind-results.py possibly-lost --build-dir DIR --reports DIR... --output FILE
+# Supply the original build directory path recorded in the reports.
 """
 
 
 def write_baseline(reports: list[Path], output: Path, build_dir: Path) -> int:
-    build_dir = checked_build_dir(build_dir)
+    build_dir = Path(os.path.abspath(build_dir))
     programs: dict[str, dict[str, tuple[int, ET.Element]]] = {}
     for directory in reports:
         for path in _valgrind_reports(directory):
@@ -282,7 +284,7 @@ def write_baseline(reports: list[Path], output: Path, build_dir: Path) -> int:
                 continue
             try:
                 root = parse_report(path)
-                if not report_executable(root, path).is_relative_to(build_dir):
+                if not recorded_build_executable(root, path, build_dir):
                     continue
             except ReportError as exc:
                 print(f"skipped: {exc}", file=sys.stderr)
@@ -418,8 +420,8 @@ def check_inventory(
     return 0
 
 
-def report_executable(root: ET.Element, report: Path) -> Path:
-    """Resolve the uniquely identified executable, or fail closed."""
+def recorded_executable(root: ET.Element, report: Path) -> Path:
+    """Read the uniquely identified executable path from the report."""
     args = root.findall("./args")
     argv = args[0].findall("./argv") if len(args) == 1 else []
     exes = argv[0].findall("./exe") if len(argv) == 1 else []
@@ -427,10 +429,23 @@ def report_executable(root: ET.Element, report: Path) -> Path:
     exe = Path(text)
     if not text or not exe.is_absolute() or len(exes[0]) != 0:
         raise ReportError(f"{report}: missing or ambiguous executable provenance")
+    return exe
+
+
+def recorded_build_executable(root: ET.Element, report: Path, build_dir: Path) -> bool:
+    # Archived reports outlive the fetched build. Compare path components
+    # without resolving links or requiring the original filesystem.
+    exe = Path(os.path.normpath(recorded_executable(root, report)))
+    return exe.is_relative_to(build_dir)
+
+
+def report_executable(root: ET.Element, report: Path) -> Path:
+    """Resolve the uniquely identified executable for the live inventory."""
+    exe = recorded_executable(root, report)
     try:
         exe = exe.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise ReportError(f"{report}: cannot resolve executable {text}: {exc}") from exc
+        raise ReportError(f"{report}: cannot resolve executable {exe}: {exc}") from exc
     if not exe.is_file():
         raise ReportError(f"{report}: executable is not a file: {exe}")
     return exe
@@ -453,7 +468,7 @@ def summarize_reports(reports: Path, name: str | None, limit: int, build_dir: Pa
     process then exits before the inventory checker runs, and the report
     directory is removed. This summary is what remains in the CI log.
     """
-    build_dir = checked_build_dir(build_dir)
+    build_dir = Path(os.path.abspath(build_dir))
     if name:
         paths = _valgrind_reports(reports, name)
     else:
@@ -465,7 +480,7 @@ def summarize_reports(reports: Path, name: str | None, limit: int, build_dir: Pa
     for path in paths:
         try:
             root = parse_report(path)
-            if _text(root, "tool") == "memcheck" and not report_executable(root, path).is_relative_to(build_dir):
+            if _text(root, "tool") == "memcheck" and not recorded_build_executable(root, path, build_dir):
                 continue
         except ReportError as exc:
             print(f"VALGRIND-FRAME {path.name}: {exc}", file=sys.stderr)
