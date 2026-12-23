@@ -22,6 +22,7 @@
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
+#include "GuiPythonGateTestAccess.h"
 #include "MainThreadHooks.h"
 #include "QtApplicationEnvironment.h"
 
@@ -36,25 +37,6 @@
 #include <thread>
 
 using namespace std::chrono_literals;
-
-namespace Gui
-{
-class GuiPythonGateTestAccess
-{
-public:
-    static void setProbeHook(
-        void (*hook)(detail::GilProbePhase),
-        std::chrono::milliseconds timeout = 2ms)
-    {
-        GuiPythonGate::setProbeHook(hook, timeout);
-    }
-
-    static PyObject* invokeProbeShutdownAtExit()
-    {
-        return GuiPythonGate::invokeProbeShutdownAtExitForTest();
-    }
-};
-}  // namespace Gui
 
 namespace Base
 {
