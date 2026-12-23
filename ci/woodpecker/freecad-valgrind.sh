@@ -96,10 +96,12 @@ if [ "$tool" = "memcheck" ]; then
   # inventory compares them with valgrind/possibly-lost-baseline.txt. Still
   # reachable blocks stay out: they made up most of a 240 MB GUI report.
   common_flags="$common_flags --leak-check=full --show-leak-kinds=definite,indirect,possible --errors-for-leak-kinds=definite,indirect --track-origins=yes"
-  # These two children exist to crash, hang or be killed, so their reports
+  # The first two children exist to crash, hang or be killed, so their reports
   # would always be unfinished. They check the parent, which stays traced, as
-  # does the real FreeCADCmd worker.
-  child_flags="$child_flags '--trace-children-skip=*/GeometryProcessTestWorker*'"
+  # does the real FreeCADCmd worker. The X server that WslgMenuTest starts
+  # through xvfb-run is killed the same way, while its xkbcomp still runs. The
+  # test program that xvfb-run starts stays traced.
+  child_flags="$child_flags '--trace-children-skip=*/GeometryProcessTestWorker*,*/Xvfb'"
   child_flags="$child_flags '--trace-children-skip-by-arg=--isolated-mode=harness_timeout_probe'"
   # A forked child holds a copy of the heap, but not the threads that own parts
   # of it, so its leak check reports blocks that the parent still uses. A child
