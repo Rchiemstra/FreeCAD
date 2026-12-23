@@ -143,6 +143,7 @@ std::optional<TransactionDescription> Application::transactionDescription(int ti
     if (tid == NullTransaction) {
         return std::nullopt;
     }
+    std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
     auto found = _activeTransactionDescriptions.find(tid);
     if (found != _activeTransactionDescriptions.end()) {
         return std::optional<TransactionDescription>(found->second);
@@ -154,33 +155,55 @@ void Application::setTransactionDescription(int tid, const TransactionDescriptio
     if (tid == NullTransaction) {
         return;
     }
-    auto found = _activeTransactionDescriptions.find(tid);
-    bool wasPresent = (found != _activeTransactionDescriptions.end());
-
-    if (wasPresent && found->second.name.temporary) {
+    std::optional<TransactionDescription> previous;
+    {
+        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        auto found = _activeTransactionDescriptions.find(tid);
+        if (found == _activeTransactionDescriptions.end()) {
+            _activeTransactionDescriptions.emplace(tid, desc);
+        }
+        else if (found->second.name.temporary) {
+            previous = found->second;
+        }
+        else {
+            return;
+        }
+    }
+    if (previous) {
+        // Callbacks must run outside the map lock. Only replace the same
+        // description afterwards; a close or newer rename must not be undone.
         for (const auto& admission : admitDocuments(*this)) {
             admission->document()->renameTransaction(desc.name.name, tid);
         }
+        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        auto found = _activeTransactionDescriptions.find(tid);
+        if (found == _activeTransactionDescriptions.end()
+            || found->second.initiator != previous->initiator
+            || found->second.name.name != previous->name.name
+            || found->second.name.temporary != previous->name.temporary) {
+            return;
+        }
+        found->second = desc;
     }
-
-    if (!wasPresent || found->second.name.temporary) {
-        _activeTransactionDescriptions[tid] = desc;
-        FC_LOG("transaction rename to '" << desc.name.name << "'");
-    }
+    FC_LOG("transaction rename to '" << desc.name.name << "'");
 }
 void Application::setTransactionName(int tid, const TransactionName& name)
 {
-    if (tid == NullTransaction || !transactionIsActive(tid)) {
+    if (tid == NullTransaction) {
         return;
     }
-    auto found = _activeTransactionDescriptions.find(tid);
-    if (found == _activeTransactionDescriptions.end() || found->second.name.temporary) {
-        _activeTransactionDescriptions[tid].name = name;
-        FC_LOG("transaction rename to '" << name.name << "'");
-        for (const auto& admission : admitDocuments(*this)) {
-            admission->document()->renameTransaction(name.name, tid);
+    {
+        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        auto found = _activeTransactionDescriptions.find(tid);
+        if (found == _activeTransactionDescriptions.end() || !found->second.name.temporary) {
+            return;
         }
-    } 
+        found->second.name = name;
+    }
+    FC_LOG("transaction rename to '" << name.name << "'");
+    for (const auto& admission : admitDocuments(*this)) {
+        admission->document()->renameTransaction(name.name, tid);
+    }
 }
 
 bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
@@ -240,8 +263,16 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         return false;
     }
 
-    FC_LOG("close transaction '" << _activeTransactionDescriptions[id].name.name << "' " << abort);
-    _activeTransactionDescriptions.erase(id);
+    std::string transactionName;
+    {
+        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        const auto found = _activeTransactionDescriptions.find(id);
+        if (found != _activeTransactionDescriptions.end()) {
+            transactionName = found->second.name.name;
+            _activeTransactionDescriptions.erase(found);
+        }
+    }
+    FC_LOG("close transaction '" << transactionName << "' " << abort);
     if (id == _globalTransactionID) {
         _globalTransactionID = 0;
     }
