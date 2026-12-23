@@ -1502,6 +1502,44 @@ TEST_F(DocumentCollaborationServiceTest, lifetimeGateMetadataTracksDocumentLabel
     EXPECT_EQ(metadata->labelSnapshot(), "Renamed service document");
 }
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace
+{
+Document* pathCacheSaveDocument = nullptr;
+std::string pathCacheSavePath;
+bool pathCacheSaveSucceeded = false;
+
+void saveDuringPathCacheRebuild()
+{
+    Internal::setDocumentPathCacheTestHook(nullptr);
+    pathCacheSaveSucceeded = pathCacheSaveDocument->saveAs(pathCacheSavePath.c_str());
+}
+}
+
+TEST_F(DocumentCollaborationServiceTest, pathCacheDiscardsSnapshotInvalidatedBySaveAs)
+{
+    tests::TempDirectory files {"fc_path_cache_save"};
+    const auto oldPath = Base::FileInfo::pathToString(files.path() / "Old.FCStd");
+    const auto newPath = Base::FileInfo::pathToString(files.path() / "New.FCStd");
+    ASSERT_TRUE(_document->saveAs(oldPath.c_str()));
+    pathCacheSaveDocument = _document;
+    pathCacheSavePath = newPath;
+    pathCacheSaveSucceeded = false;
+    const Base::ScopeGuard reset([] {
+        Internal::setDocumentPathCacheTestHook(nullptr);
+        pathCacheSaveDocument = nullptr;
+        pathCacheSavePath.clear();
+    });
+    Internal::setDocumentPathCacheTestHook(saveDuringPathCacheRebuild);
+    auto& app = GetApplication();
+    using Mode = Application::PathMatchMode;
+    static_cast<void>(app.getDocumentByPath(oldPath.c_str(), Mode::MatchAbsolute));
+    ASSERT_TRUE(pathCacheSaveSucceeded);
+    EXPECT_EQ(app.getDocumentByPath(newPath.c_str(), Mode::MatchAbsolute), _document);
+    EXPECT_EQ(app.getDocumentByPath(oldPath.c_str(), Mode::MatchAbsolute), nullptr);
+}
+#endif
+
 TEST_F(DocumentCollaborationServiceTest, canonicalDocumentLookupRequiresLifecycleAdmission)
 {
     tests::TempDirectory files {"fc_canonical_lookup"};
