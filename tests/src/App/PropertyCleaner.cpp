@@ -47,6 +47,20 @@
 
 #include <src/App/InitApplication.h>
 
+namespace App::CleanerTest
+{
+class CountingProperty final: public App::PropertyInteger
+{
+    TYPESYSTEM_HEADER_WITH_OVERRIDE();
+public:
+    ~CountingProperty() override { ++destroyed; }
+    static std::atomic<int> destroyed;
+};
+std::atomic<int> CountingProperty::destroyed {0};
+}  // namespace App::CleanerTest
+
+TYPESYSTEM_SOURCE(App::CleanerTest::CountingProperty, App::PropertyInteger)
+
 namespace
 {
 
@@ -328,6 +342,32 @@ public:
 };
 
 }  // namespace
+
+TEST(PropertyCleaner, OrdinaryDynamicRemovalDrainsOnTheRemovingThread)
+{
+    tests::initApplication();
+    if (App::CleanerTest::CountingProperty::getClassTypeId().isBad()) {
+        App::CleanerTest::CountingProperty::init();
+    }
+    App::CleanerTest::CountingProperty::destroyed.store(0);
+    bool added = false;
+    bool removed = false;
+    int destroyedAfterRemoval = -1;
+    std::thread worker([&] {
+        CleanerTestContainer container;
+        added = container.addDynamicProperty(
+                    "App::CleanerTest::CountingProperty", "Tracked") != nullptr;
+        if (added) {
+            removed = container.removeDynamicProperty("Tracked");
+            destroyedAfterRemoval = App::CleanerTest::CountingProperty::destroyed.load();
+        }
+    });
+    worker.join();
+    EXPECT_TRUE(added);
+    EXPECT_TRUE(removed);
+    EXPECT_EQ(destroyedAfterRemoval, 1);
+    EXPECT_EQ(App::CleanerTest::CountingProperty::destroyed.load(), 1);
+}
 
 TEST(PropertyCleaner, SelfRemovalSurvivesNestedSetterDuringCallback)
 {
