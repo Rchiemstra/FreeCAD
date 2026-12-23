@@ -39,6 +39,8 @@
 
 #include <cstdio>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <QByteArray>
 
 // FreeCAD Base header
@@ -76,6 +78,13 @@ BOOL APIENTRY DllMain(HANDLE hModule, DWORD ul_reason_for_call, LPVOID /*lpReser
 #elif defined(FC_OS_CYGWIN)
 # include <windows.h>
 #endif
+
+namespace
+{
+// The module owns one sequencer, registered only after application initialization.
+std::unique_ptr<Base::EmptySequencer> emptySequencer;
+std::once_flag emptySequencerOnce;
+}
 
 PyMOD_INIT_FUNC(FreeCAD)
 {
@@ -174,7 +183,9 @@ PyMOD_INIT_FUNC(FreeCAD)
                   << std::endl;
     }
 
-    static Base::EmptySequencer seq;
+    std::call_once(emptySequencerOnce, [] {
+        emptySequencer = std::make_unique<Base::EmptySequencer>();
+    });
     static Base::RedirectStdOutput stdcout;
     static Base::RedirectStdLog stdclog;
     static Base::RedirectStdError stdcerr;
