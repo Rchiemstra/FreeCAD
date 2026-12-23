@@ -50,7 +50,8 @@ class MeshFeature(GeoFeature):
         """
         Decimate the mesh
         decimate(tolerance(Float), reduction(Float))
-        tolerance: maximum error
+        tolerance: nonnegative distance scale for the quadric error metric;
+            zero disables the limit. It is not a geometric distance guarantee.
         reduction: reduction factor must be in the range [0.0,1.0]
         Example:
         mesh.decimate(0.5, 0.1) # reduction by up to 10 percent
@@ -58,8 +59,8 @@ class MeshFeature(GeoFeature):
 
         or
 
-        decimate(targwt size(int))
-        mesh.decimate(mesh.CountFacets/2)
+        decimate(target_size(Int)) aims for that many facets without an error limit.
+        mesh.decimate(mesh.CountFacets // 2)
         """
         ...
 
