@@ -10,6 +10,8 @@
 
 #include <QApplication>
 #include <QEvent>
+#include <QMdiArea>
+#include <QMdiSubWindow>
 #include <QScopeGuard>
 
 #include <Inventor/SbRotation.h>
@@ -253,6 +255,34 @@ protected:
 };
 
 }  // namespace
+
+TEST_F(CameraCommandState, maximizedViewTracksSmallMdiViewport)
+{
+    auto* window = Gui::getMainWindow();
+    auto* area = window->getMdiArea();
+    auto* sub = qobject_cast<QMdiSubWindow*>(view->parentWidget());
+    ASSERT_NE(sub, nullptr);
+    const auto minimum = area->minimumSize();
+    const auto maximum = area->maximumSize();
+    const auto mode = area->viewMode();
+    const bool visible = window->isVisible();
+    const auto restore = qScopeGuard([&] {
+        window->setVisible(visible);
+        area->setMinimumSize(minimum);
+        area->setMaximumSize(maximum);
+        area->setViewMode(mode);
+    });
+
+    area->setViewMode(QMdiArea::TabbedView);
+    window->show();
+    sub->showMaximized();
+    for (const QSize size : {QSize(640, 480), QSize(320, 180), QSize(640, 480)}) {
+        area->setFixedSize(size);
+        QApplication::processEvents();
+        EXPECT_EQ(view->size(), area->viewport()->size());
+        EXPECT_EQ(view->visibleRegion().boundingRect().size(), view->size());
+    }
+}
 
 TEST_F(CameraCommandState, refreshPreservesCameraAndExplicitTriggerStillChangesProjection)
 {
