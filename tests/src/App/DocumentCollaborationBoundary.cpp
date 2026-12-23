@@ -54,7 +54,10 @@
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
 #include <App/RecoverySnapshot.h>
+#include <App/ScopedDocumentMutation.h>
 #include <App/Transactions.h>
+#include <Base/Console.h>
+#include <Base/ConsoleObserver.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Base/Parameter.h>
@@ -1404,6 +1407,79 @@ TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionRenamesPendingDo
     EXPECT_STREQ(target->Label.getValue(), "changed");
     ASSERT_TRUE(document()->undo());
     EXPECT_STRNE(target->Label.getValue(), "changed");
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionLookupRenameAndClose)
+{
+    auto& application = App::GetApplication();
+    const int id = App::Transaction::getNewID();
+    const int missing = App::Transaction::getNewID();
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto logPath = directory.filePath(QStringLiteral("transactions.log")).toStdString();
+    Base::ConsoleObserverFile log(logPath.c_str());
+    auto& console = Base::Console();
+    auto& level = *console.getLogLevel("App");
+    const auto previousLevel = level;
+    console.attachObserver(&log);
+    const auto restoreLogging = qScopeGuard([&] {
+        console.detachObserver(&log);
+        level = previousLevel;
+    });
+    level = FC_LOGLEVEL_LOG;
+    const App::TransactionDescription temporary {
+        .initiator = document(), .name = {.name = "draft", .temporary = true}
+    };
+    const App::TransactionDescription final {
+        .initiator = document(), .name = {.name = "final", .temporary = false}
+    };
+    application.setTransactionDescription(App::NullTransaction, temporary);
+    application.setTransactionName(App::NullTransaction, final.name);
+    EXPECT_FALSE(application.transactionDescription(App::NullTransaction));
+    EXPECT_FALSE(application.transactionDescription(missing));
+    application.setTransactionName(missing, final.name);
+    EXPECT_FALSE(application.transactionIsActive(missing));
+
+    application.setTransactionDescription(id, temporary);
+    ASSERT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(application.transactionInitiator(id), document());
+    EXPECT_EQ(application.getTransactionName(id), "draft");
+    EXPECT_TRUE(application.transactionTmpName(id));
+    {
+        App::ScopedDocumentMutation blocked(*document());
+        EXPECT_THROW(application.setTransactionDescription(id, final), Base::RuntimeError);
+    }
+    EXPECT_EQ(application.getTransactionName(id), "draft");
+    application.setTransactionName(id, final.name);
+    EXPECT_EQ(application.getTransactionName(id), "final");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    application.setTransactionName(id, temporary.name);
+    application.setTransactionDescription(id, temporary);
+    EXPECT_EQ(application.getTransactionName(id), "final");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.abortTransaction(id));
+    EXPECT_FALSE(application.transactionIsActive(id));
+    EXPECT_EQ(application.getTransactionName(id), "");
+    EXPECT_EQ(application.transactionInitiator(id), nullptr);
+    EXPECT_FALSE(application.transactionTmpName(id));
+    application.setTransactionDescription(missing, {
+        .initiator = document(), .name = {.name = "committed", .temporary = false}
+    });
+    EXPECT_TRUE(application.commitTransaction(missing));
+    EXPECT_FALSE(application.transactionIsActive(missing));
+    level = FC_LOGLEVEL_ERR;
+    application.setTransactionDescription(missing, temporary);
+    application.setTransactionName(missing, final.name);
+    EXPECT_TRUE(application.abortTransaction(missing));
+    EXPECT_TRUE(application.abortTransaction(missing));
+    EXPECT_FALSE(application.transactionIsActive(missing));
+    std::ifstream messages(logPath);
+    const std::string contents((std::istreambuf_iterator<char>(messages)), {});
+    EXPECT_NE(contents.find("transaction rename to 'draft'"), std::string::npos);
+    EXPECT_NE(contents.find("transaction rename to 'final'"), std::string::npos);
+    EXPECT_NE(contents.find("close transaction 'final' 1"), std::string::npos);
+    EXPECT_NE(contents.find("close transaction 'committed' 0"), std::string::npos);
 }
 
 // Only description-map access overlaps here. Transaction closing and global IDs

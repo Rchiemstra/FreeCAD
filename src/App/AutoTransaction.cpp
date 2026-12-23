@@ -48,6 +48,10 @@ auto admitDocuments(Application& application)
     }
     return admissions;
 }
+void logTransactionDescription(const char* action, const std::string& name, const char* suffix = "")
+{
+    FC_LOG(action << " '" << name << "'" << suffix);
+}
 }  // namespace
 
 AutoTransaction::AutoTransaction(int tid)
@@ -185,7 +189,7 @@ void Application::setTransactionDescription(int tid, const TransactionDescriptio
         }
         found->second = desc;
     }
-    FC_LOG("transaction rename to '" << desc.name.name << "'");
+    logTransactionDescription("transaction rename to", desc.name.name);
 }
 void Application::setTransactionName(int tid, const TransactionName& name)
 {
@@ -200,7 +204,7 @@ void Application::setTransactionName(int tid, const TransactionName& name)
         }
         found->second.name = name;
     }
-    FC_LOG("transaction rename to '" << name.name << "'");
+    logTransactionDescription("transaction rename to", name.name);
     for (const auto& admission : admitDocuments(*this)) {
         admission->document()->renameTransaction(name.name, tid);
     }
@@ -268,11 +272,11 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
         const auto found = _activeTransactionDescriptions.find(id);
         if (found != _activeTransactionDescriptions.end()) {
-            transactionName = found->second.name.name;
+            transactionName = std::move(found->second.name.name);
             _activeTransactionDescriptions.erase(found);
         }
     }
-    FC_LOG("close transaction '" << transactionName << "' " << abort);
+    logTransactionDescription("close transaction", transactionName, abort ? " 1" : " 0");
     if (id == _globalTransactionID) {
         _globalTransactionID = 0;
     }
