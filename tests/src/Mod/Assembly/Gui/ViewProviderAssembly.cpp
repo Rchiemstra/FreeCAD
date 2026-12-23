@@ -5,6 +5,7 @@
 #include "TestCoverage.h"
 
 #include <cstdlib>
+#include <functional>
 #include <stdexcept>
 #include <QApplication>
 #include <App/Document.h>
@@ -14,9 +15,48 @@
 #include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoSwitch.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
+#include <Mod/Assembly/Gui/SolverRefreshSession.h>
 #include <Mod/Assembly/Gui/ViewProviderAssembly.h>
 #include <Mod/Part/App/FeaturePartBox.h>
 #include <src/App/InitApplication.h>
+
+TEST(AssemblySolverRefreshTest, coalescesAndCancelsPendingRequests)
+{
+    AssemblyGui::SolverRefreshSession session;
+    std::function<void()> queued;
+    int latest = 0;
+    int presented = 0;
+    const auto request = [&](int state) {
+        latest = state;
+        if (session.request()) {
+            EXPECT_FALSE(queued);
+            queued = [&]() {
+                if (session.consume()) {
+                    presented = latest;
+                }
+            };
+        }
+    };
+
+    EXPECT_FALSE(session.pending());
+    request(1);
+    request(2);
+    ASSERT_TRUE(queued);
+    EXPECT_TRUE(session.pending());
+    queued();
+    queued = {};
+    EXPECT_EQ(presented, 2);
+    EXPECT_FALSE(session.pending());
+    EXPECT_FALSE(session.consume());
+
+    request(3);
+    ASSERT_TRUE(queued);
+    session.cancel();
+    EXPECT_FALSE(session.pending());
+    queued();
+    EXPECT_EQ(presented, 2);
+    EXPECT_FALSE(session.request());
+}
 
 class AssemblyDragGuiTest: public ::testing::Test
 {

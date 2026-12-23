@@ -23,6 +23,8 @@
 
 #pragma once
 
+#include <functional>
+#include <memory>
 #include <QCoreApplication>
 #include <QMetaObject>
 #include <fastsignals/signal.h>
@@ -48,6 +50,7 @@ class View3DInventorViewer;
 namespace AssemblyGui
 {
 class TaskAssemblyMessages;
+class SolverRefreshSession;
 
 struct MovingObject
 {
@@ -319,6 +322,8 @@ private:
     QMetaObject::Connection workbenchConnection;
     fastsignals::connection connectActivatedVP;
     fastsignals::connection connectSolverUpdate;
+    std::shared_ptr<SolverRefreshSession> solverRefreshSession;
+    std::function<void()> requestSolverRefresh;
     fastsignals::scoped_connection m_preTransactionConn;
     fastsignals::scoped_connection m_startSaveConn;
     fastsignals::scoped_connection m_deletedObjectConn;
