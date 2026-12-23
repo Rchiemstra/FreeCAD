@@ -1735,6 +1735,26 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, lockedCellClearRetainsAddressM
     property->setStatus(App::Property::LockDynamic, false);
 }
 
+TEST_F(SpreadsheetCollaborationCompatibilityTest, lockedCellTypeChangeRetainsAddressMapping)
+{
+    _sheet->setCell("A1", "40");
+    ASSERT_TRUE(_document->recompute());
+    auto* property = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A1"));
+    ASSERT_NE(property, nullptr);
+    const App::CellAddress cell("A1");
+    App::CellAddress address;
+    ASSERT_TRUE(_sheet->getCellAddress(property, address));
+    ASSERT_EQ(address, cell);
+
+    property->setStatus(App::Property::LockDynamic, true);
+    _sheet->setCell("A1", "text");
+    _document->recompute();
+    EXPECT_EQ(_sheet->getPropertyByName("A1"), property);
+    EXPECT_TRUE(_sheet->getCellAddress(property, address));
+    EXPECT_EQ(address, cell);
+    property->setStatus(App::Property::LockDynamic, false);
+}
+
 TEST_F(SpreadsheetCollaborationCompatibilityTest, cellHistoryRetiresAddressMapping)
 {
     App::CollaborationCompatibilityMutation mutation;
