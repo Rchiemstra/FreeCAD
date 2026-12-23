@@ -74,6 +74,7 @@
 #include <Mod/Part/App/Tools.h>
 
 #include "ViewProviderExt.h"
+#include "ViewProviderPreviewExtension.h"
 #include "ShapeGeometry.h"
 #include "DocumentPresentationCapture.h"
 #include "ViewProviderPresentationAdapter.h"
@@ -1142,6 +1143,9 @@ void ViewProviderPartExt::setupCoinGeometry(
         angularDeflection,
         normalsFromUV
     );
+    if (auto* preview = dynamic_cast<SoPreviewShape*>(node)) {
+        preview->updateLineMaterialIndices();
+    }
 }
 
 void ViewProviderPartExt::updateVisual()
