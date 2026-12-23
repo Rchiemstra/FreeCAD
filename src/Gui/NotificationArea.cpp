@@ -32,6 +32,7 @@
 #include <QKeySequence>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPointer>
 #include <QShowEvent>
 #include <QStringList>
 #include <QTextDocument>
@@ -39,6 +40,7 @@
 #include <QTimer>
 #include <QTreeWidget>
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -54,6 +56,7 @@
 #include "MainWindow.h"
 #include "NotificationBox.h"
 #include "NotificationClipboard.h"
+#include "private/NotificationDispatch.h"
 
 #include "NotificationArea.h"
 
@@ -127,6 +130,9 @@ struct NotificationAreaP
     //@}
 
     bool missedNotifications = false;
+
+    // Queued deliveries may outlive the start of the area destructor.
+    std::shared_ptr<std::atomic_bool> accepting {std::make_shared<std::atomic_bool>(true)};
 
     // Access control
     std::mutex mutexNotification;
@@ -230,7 +236,7 @@ private:
 class NotificationAreaObserver: public Base::ILogger
 {
 public:
-    NotificationAreaObserver(NotificationArea* notificationarea);
+    NotificationAreaObserver(NotificationArea* notificationarea, std::shared_ptr<std::atomic_bool> accepting);
     ~NotificationAreaObserver() override;
 
     NotificationAreaObserver(const NotificationAreaObserver&) = delete;
@@ -256,10 +262,13 @@ public:
 
 private:
     NotificationArea* notificationArea;
+    std::shared_ptr<std::atomic_bool> accepting;
 };
 
-NotificationAreaObserver::NotificationAreaObserver(NotificationArea* notificationarea)
+NotificationAreaObserver::NotificationAreaObserver(
+    NotificationArea* notificationarea, std::shared_ptr<std::atomic_bool> accepting)
     : notificationArea(notificationarea)
+    , accepting(std::move(accepting))
 {
     Base::Console().attachObserver(this);
     bLog = false;          // ignore log messages
@@ -272,7 +281,8 @@ NotificationAreaObserver::~NotificationAreaObserver()
     Base::Console().detachObserver(this);
 }
 
-void NotificationAreaObserver::sendLog(
+static void deliverNotificationLog(
+    NotificationArea* notificationArea,
     const std::string& notifiername,
     const std::string& msg,
     Base::LogStyle level,
@@ -323,6 +333,22 @@ void NotificationAreaObserver::sendLog(
             level
         );
     }
+}
+
+void NotificationAreaObserver::sendLog(
+    const std::string& notifiername,
+    const std::string& msg,
+    Base::LogStyle level,
+    Base::IntendedRecipient recipient,
+    Base::ContentType content
+)
+{
+    // Queue on the application rather than touching a widget from the writer.
+    Gui::Internal::dispatchNotification(
+        accepting,
+        [area = notificationArea, notifiername, msg, level, recipient, content] {
+            deliverNotificationLog(area, notifiername, msg, level, recipient, content);
+        });
 }
 
 
@@ -1025,7 +1051,7 @@ NotificationArea::NotificationArea(QWidget* parent)
     // Initialisation of pImpl structure
     pImp = std::make_unique<NotificationAreaP>();
 
-    pImp->observer = std::make_unique<NotificationAreaObserver>(this);
+    pImp->observer = std::make_unique<NotificationAreaObserver>(this, pImp->accepting);
     pImp->parameterObserver = std::make_unique<NotificationArea::ParameterObserver>(this);
 
     // Create the dockable notifications panel (single authoritative collection)
@@ -1059,6 +1085,8 @@ NotificationArea::NotificationArea(QWidget* parent)
 
 NotificationArea::~NotificationArea()
 {
+    pImp->accepting->store(false);
+    pImp->observer.reset();
     pImp->finishRestoreDocumentConnection.disconnect();
     cleanupNotificationsPanel();
 }
@@ -1187,10 +1215,30 @@ void NotificationArea::pushNotification(
     Base::LogStyle level
 )
 {
+    auto* application = QCoreApplication::instance();
+    if (!application) {
+        return;
+    }
+    if (QThread::currentThread() != application->thread()) {
+        Gui::Internal::dispatchNotification(
+            pImp->accepting,
+            [this, notifiername, message, level] {
+                pushNotification(notifiername, message, level);
+            });
+        return;
+    }
+    if (!pImp->accepting->load()) {
+        return;
+    }
     auto confirmation = confirmationRequired(level);
 
     if (confirmation) {
+        auto accepting = pImp->accepting;
+        QPointer<NotificationArea> alive(this);
         showConfirmationDialog(notifiername, message);
+        if (!alive || !accepting->load()) {
+            return;
+        }
     }
     // guard to avoid modifying the notification list and indices while creating the tooltip
     lock_guard<std::mutex> g(pImp->mutexNotification);
@@ -1230,22 +1278,7 @@ void NotificationArea::pushNotification(
     // start or restart rate control (the timer is rearmed if not yet expired, expiration triggers
     // showing of the notification messages)
     //
-    // NOTE: The inhibition timer is created in the main thread and cannot be restarted from another
-    // QThread. A QTimer can be moved to another QThread (from the QThread in which it is). However,
-    // it can only be create in a QThread, not in any other thread.
-    //
-    // For this reason, the timer is only triggered if this QThread is the QTimer thread.
-    //
-    // But I want my message from my thread to appear in the notification area. Fine, then configure
-    // Console not to use the direct connection mode, but the Queued one:
-    // Base::Console().setConnectionMode(ConnectionMode::Queued);
-
-    auto timer_thread = pImp->inhibitTimer.thread();
-    auto current_thread = QThread::currentThread();
-
-    if (timer_thread == current_thread) {
-        pImp->inhibitTimer.start(static_cast<int>(pImp->inhibitNotificationTime));
-    }
+    pImp->inhibitTimer.start(static_cast<int>(pImp->inhibitNotificationTime));
 }
 
 bool NotificationArea::confirmationRequired(Base::LogStyle level)

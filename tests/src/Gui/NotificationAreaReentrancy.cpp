@@ -7,20 +7,26 @@
 #include <Base/Parameter.h>
 #include <Gui/Application.h>
 #include <Gui/MainWindow.h>
+#include <Gui/private/NotificationDispatch.h>
 #include <src/App/InitApplication.h>
 
 #include <QApplication>
+#include <QDockWidget>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QScopeGuard>
 #include <QStatusBar>
+#include <QThread>
+#include <QTreeWidget>
 #include <QWidget>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -213,4 +219,83 @@ TEST_F(NotificationAreaReentrancyTest, warningRaisedWhileNotificationShowsDoesNo
     }
 
     EXPECT_TRUE(filter.warned) << "the notification popup was never shown";
+}
+
+// Test the production notification dispatcher with widget work on the GUI thread.
+TEST_F(NotificationAreaReentrancyTest, queuedDeliveriesKeepOrderAndArmTimer)
+{
+    auto* observer = Base::Console().get("NotificationAreaObserver");
+    ASSERT_NE(observer, nullptr);
+    auto delivered = std::make_shared<std::atomic_int>(0);
+    auto accepting = std::make_shared<std::atomic_bool>(true);
+    auto cancelled = std::make_shared<std::atomic_bool>(true);
+    auto cancelledDeliveries = std::make_shared<std::atomic_int>(0);
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        std::thread worker([observer, delivered, accepting, cancelled, cancelledDeliveries] {
+            for (const char* text : {"first", "first", "second"}) {
+                Gui::Internal::dispatchNotification(accepting, [observer, delivered, text] {
+                    if (QThread::currentThread() != qApp->thread()) {
+                        return;
+                    }
+                    observer->sendLog("thread-dispatch-test", text, Base::LogStyle::Warning,
+                                      Base::IntendedRecipient::User, Base::ContentType::Translated);
+                    ++*delivered;
+                });
+            }
+            Gui::Internal::dispatchNotification(cancelled, [cancelledDeliveries] {
+                ++*cancelledDeliveries;
+            });
+        });
+        worker.join();
+    }
+    EXPECT_EQ(delivered->load(), 0);
+    EXPECT_EQ(cancelledDeliveries->load(), 0);
+    cancelled->store(false);
+
+    // The timer is armed by delivery on the GUI thread and produces a popup.
+    QElapsedTimer popupDeadline;
+    popupDeadline.start();
+    while (!hasNotificationPopup() && popupDeadline.elapsed() < 10000) {
+        QApplication::processEvents(QEventLoop::AllEvents, 50);
+    }
+    EXPECT_EQ(delivered->load(), 3);
+    EXPECT_EQ(cancelledDeliveries->load(), 0);
+    EXPECT_TRUE(hasNotificationPopup());
+
+    auto* mainWindow = Gui::MainWindow::getInstance();
+    auto* panel = mainWindow->findChild<QWidget*>(QStringLiteral("Notifications"));
+    ASSERT_NE(panel, nullptr);
+    auto* dock = qobject_cast<QDockWidget*>(panel->parentWidget());
+    ASSERT_NE(dock, nullptr);
+    const bool mainWasVisible = mainWindow->isVisible();
+    const bool dockWasHidden = dock->isHidden();
+    const auto restoreVisibility = qScopeGuard([&] {
+        dock->setVisible(!dockWasHidden);
+        mainWindow->setVisible(mainWasVisible);
+    });
+    mainWindow->show();
+    dock->show();
+    dock->raise();
+    processEventsFor(100);
+    auto* table = panel->findChild<QTreeWidget*>();
+    ASSERT_NE(table, nullptr);
+    int first = -1;
+    int second = -1;
+    for (int i = 0; i < table->topLevelItemCount(); ++i) {
+        auto* item = table->topLevelItem(i);
+        if (item->text(1) != QStringLiteral("thread-dispatch-test")) {
+            continue;
+        }
+        if (item->text(2).startsWith(QStringLiteral("first"))) {
+            first = i;
+            EXPECT_TRUE(item->text(2).contains(QStringLiteral("2")));
+        }
+        if (item->text(2) == QStringLiteral("second")) {
+            second = i;
+        }
+    }
+    EXPECT_GE(first, 0);
+    EXPECT_GE(second, 0);
+    EXPECT_LT(second, first); // newest notifications appear first
 }
