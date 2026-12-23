@@ -225,6 +225,40 @@ TEST_F(PartDesignBodyTest, holeThreadOverlayTracksThreadedPropertyInsideBody)
     holeView->updateData(threaded);
     EXPECT_EQ(root->getNumChildren(), withoutOverlay + 1);
     retired->unref();
+
+    // The delete hook removes the hole from its body, but the document still owns it.
+    ASSERT_EQ(root->getNumChildren(), withoutOverlay + 1);
+    auto* deletingOverlay = dynamic_cast<SoSwitch*>(root->getChild(withoutOverlay));
+    ASSERT_NE(deletingOverlay, nullptr);
+    ASSERT_EQ(deletingOverlay->getNumChildren(), 1);
+    auto* deletingSeparator = dynamic_cast<SoSeparator*>(deletingOverlay->getChild(0));
+    ASSERT_NE(deletingSeparator, nullptr);
+    deletingSeparator->ref();
+    const Base::ScopeGuard releaseSeparator([&] { deletingSeparator->unref(); });
+    SoClipPlane* deletingClipper = nullptr;
+    SoTexture2Transform* deletingTransform = nullptr;
+    for (int i = 0; i < deletingSeparator->getNumChildren(); ++i) {
+        auto* child = deletingSeparator->getChild(i);
+        if (auto* node = dynamic_cast<SoClipPlane*>(child)) {
+            deletingClipper = node;
+        }
+        if (auto* node = dynamic_cast<SoTexture2Transform*>(child)) {
+            deletingTransform = node;
+        }
+    }
+    ASSERT_NE(deletingClipper, nullptr);
+    ASSERT_NE(deletingTransform, nullptr);
+    ASSERT_TRUE(holeView->onDelete({}));
+    EXPECT_EQ(root->getNumChildren(), withoutOverlay);
+    ASSERT_EQ(_document->getObject("Hole"), hole);
+    const SbBool keptClipperValue = !deletingClipper->on.getValue();
+    const SbVec2f keptScale(7.0F, 9.0F);
+    deletingClipper->on = keptClipperValue;
+    deletingTransform->scaleFactor.setValue(keptScale);
+    holeView->updateData(depth);
+    holeView->updateData(direction);
+    EXPECT_EQ(deletingClipper->on.getValue(), keptClipperValue);
+    EXPECT_EQ(deletingTransform->scaleFactor.getValue(), keptScale);
 }
 #endif
 
