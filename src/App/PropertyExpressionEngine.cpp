@@ -1179,6 +1179,7 @@ void PropertyExpressionEngine::renameExpressions(
         }
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     expressions = newExpressions;
     for (auto i = expressions.begin(); i != expressions.end(); ++i) {

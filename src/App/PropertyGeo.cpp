@@ -88,6 +88,7 @@ PropertyVector::~PropertyVector() = default;
 
 void PropertyVector::setValue(const Base::Vector3d& vec)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cVec = vec;
     hasSetValue();
@@ -95,6 +96,7 @@ void PropertyVector::setValue(const Base::Vector3d& vec)
 
 void PropertyVector::setValue(double x, double y, double z)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cVec.Set(x, y, z);
     hasSetValue();
@@ -179,6 +181,7 @@ void PropertyVector::Restore(Base::XMLReader& reader)
     // read my Element
     reader.readElement("PropertyVector");
     // get the value of my Attribute
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cVec.x = reader.getAttribute<double>("valueX");
     _cVec.y = reader.getAttribute<double>("valueY");
@@ -196,6 +199,7 @@ Property* PropertyVector::Copy() const
 
 void PropertyVector::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cVec = dynamic_cast<const PropertyVector&>(from)._cVec;
     hasSetValue();
@@ -430,6 +434,7 @@ PropertyMatrix::~PropertyMatrix() = default;
 
 void PropertyMatrix::setValue(const Base::Matrix4D& mat)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat = mat;
     hasSetValue();
@@ -499,6 +504,7 @@ void PropertyMatrix::Restore(Base::XMLReader& reader)
     // read my Element
     reader.readElement("PropertyMatrix");
     // get the value of my Attribute
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat[0][0] = reader.getAttribute<double>("a11");
     _cMat[0][1] = reader.getAttribute<double>("a12");
@@ -532,6 +538,7 @@ Property* PropertyMatrix::Copy() const
 
 void PropertyMatrix::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cMat = dynamic_cast<const PropertyMatrix&>(from)._cMat;
     hasSetValue();
@@ -559,6 +566,7 @@ PropertyPlacement::~PropertyPlacement() = default;
 
 void PropertyPlacement::setValue(const Base::Placement& pos)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cPos = pos;
     hasSetValue();
@@ -891,6 +899,7 @@ void PropertyPlacement::Restore(Base::XMLReader& reader)
     // read my Element
     reader.readElement("PropertyPlacement");
     // get the value of my Attribute
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     if (reader.hasAttribute("A")) {
@@ -925,6 +934,7 @@ Property* PropertyPlacement::Copy() const
 
 void PropertyPlacement::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _cPos = dynamic_cast<const PropertyPlacement&>(from)._cPos;
     hasSetValue();
@@ -1094,6 +1104,7 @@ Property* PropertyPlacementLink::Copy() const
 
 void PropertyPlacementLink::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _pcLink = dynamic_cast<const PropertyPlacementLink&>(from)._pcLink;
     hasSetValue();
@@ -1113,6 +1124,7 @@ PropertyRotation::~PropertyRotation() = default;
 
 void PropertyRotation::setValue(const Base::Rotation& rot)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _rot = rot;
     hasSetValue();
@@ -1281,6 +1293,7 @@ void PropertyRotation::Save(Base::Writer& writer) const
 void PropertyRotation::Restore(Base::XMLReader& reader)
 {
     reader.readElement("PropertyRotation");
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     _rot = Rotation(Vector3d(reader.getAttribute<double>("Ox"),
@@ -1299,6 +1312,7 @@ Property* PropertyRotation::Copy() const
 
 void PropertyRotation::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _rot = dynamic_cast<const PropertyRotation&>(from)._rot;
     hasSetValue();

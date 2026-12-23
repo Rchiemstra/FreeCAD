@@ -8,6 +8,7 @@
 #include "DocumentExecutionLane.h"
 #include "DocumentObserver.h"
 #include "DocumentWouldBlock.h"
+#include "MutationClassification.h"
 
 #include <Base/Interpreter.h>
 
@@ -179,6 +180,10 @@ bool RecomputeHandle::cancel(std::string reason)
 DocumentRecomputeSnapshot RecomputeHandle::waitForCommand(
     const std::chrono::milliseconds timeout)
 {
+    if (timeout > 0ms && Internal::callerHasAmbientPropertySetter()) {
+        throw DocumentWouldBlock(
+            "recompute wait would block while a property setter is active");
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, 0ms);
     auto snapshot = status();
     if (snapshot.terminal() || timeout <= 0ms) {
@@ -269,6 +274,7 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
     do {
         if (dispatchViaLane) {
             try {
+                Internal::SetterOwnerDispatchScope setterOwnerDispatch(*owner);
                 snapshot = lane->dispatchToOwner(waitStepOnOwner, true, true);
             }
             catch (const std::future_error&) {

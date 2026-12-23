@@ -16,6 +16,7 @@
 #include <App/DocumentExecutionTelemetry.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
+#include <App/MutationClassification.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
 #include <App/RecomputeHandlePy.h>
@@ -1790,6 +1791,25 @@ TEST_F(DocumentExecutionLaneTest, GuiActiveRecomputeWaitRefusesABlockingNotifica
     }
     _blocking->release();
     ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+}
+
+TEST_F(DocumentExecutionLaneTest, CommandRecomputeWaitRefusesAmbientPropertySetter)
+{
+    auto [command, id] = startBlockedRecompute();
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    App::RecomputeHandle recompute(*doc(), App::RecomputeCommandHandle(command, id));
+    ASSERT_TRUE(recompute.status().terminal());
+
+    // Like the async mutation wait, exercise the admission rule with a
+    // settled result so even a missing guard cannot stall the test.
+    {
+        App::CollaborationPropertyMutationScope setter(*doc());
+        ASSERT_TRUE(App::Internal::callerHasAmbientPropertySetter());
+        EXPECT_THROW(static_cast<void>(recompute.wait(1ms)), App::DocumentWouldBlock);
+        EXPECT_TRUE(recompute.wait(0ms).terminal());
+    }
+    EXPECT_TRUE(recompute.wait(1ms).terminal());
 }
 
 TEST_F(DocumentExecutionLaneTest, CancellationDuringFinalizationKeepsCommandBoundRecomputeNonterminal)
