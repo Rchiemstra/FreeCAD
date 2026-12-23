@@ -105,6 +105,11 @@ void setHistoryMemberHookForTesting(void (*hook)(Document*, const char*));
 class LabelReferenceUpdatesTestAccess
 {
 public:
+    static void admit(Document& source, Property& property)
+    {
+        PreparedLabelReferenceUpdates context(source, false);
+        PreparedLabelReferenceUpdates::admit(source, property);
+    }
     static void finalization(void (*hook)(Document&))
     { PreparedLabelReferenceUpdates::finalizationTestHook.store(hook); }
     static void rewrite(void (*hook)())
@@ -6251,13 +6256,84 @@ TEST_F(DocumentCollaborationServiceTest, labelRenameRefusesBusyExternalOwnerBefo
     const auto result = _document->collaborationService().commitCompatibilityMutation(
         {}, [&] { _target->Label.setValue("After"); });
     EXPECT_EQ(result.status, DocumentCommitStatus::ApplyFailed) << result.message;
-    EXPECT_NE(result.message.find("has active work"), std::string::npos);
+    EXPECT_NE(result.message.find("has active work; retry after it ends"), std::string::npos);
+    EXPECT_NE(result.message.find("stable read blocked or mustExecute"), std::string::npos);
     EXPECT_EQ(_target->Label.getStrValue(), "Before");
     EXPECT_NE(dependent->getExpression(ObjectIdentifier::parse(dependent, "Float"))
                   .expression->toString().find("<<Before>>"), std::string::npos);
     EXPECT_EQ(dependent->String.getStrValue(), "Pending edit");
     EXPECT_EQ(foreign->getAvailableUndos(), undos);
     foreign->abortTransaction();
+}
+
+TEST_F(DocumentCollaborationServiceTest, labelReferenceAdmissionReportsBusyReasons)
+{
+    const auto name = App::GetApplication().getUniqueDocumentName("LabelAdmissionReasons");
+    auto* foreign = App::GetApplication().newDocument(name.c_str());
+    auto close = Base::ScopeGuard([&] { App::GetApplication().closeDocument(name.c_str()); });
+    auto* dependent = foreign->addObject<FeatureTest>("Target");
+    foreign->recompute();
+    ASSERT_FALSE(foreign->mustExecute());
+    ASSERT_NE(_document->executionLane(), nullptr);
+
+    // Exercise admission in a real prepared context, without changing either model.
+    const auto expectRefusal = [&](const char* reason) {
+        try {
+            _document->executionLane()->dispatchToOwner([&] {
+                Internal::LabelReferenceUpdatesTestAccess::admit(*_document, dependent->Float);
+            });
+            ADD_FAILURE() << "Expected refusal: " << reason;
+        }
+        catch (const Base::RuntimeError& error) {
+            EXPECT_NE(std::string(error.what()).find(std::string("retry after it ends (") + reason + ")"),
+                      std::string::npos) << error.what();
+        }
+    };
+
+    {
+        std::promise<void> locked;
+        auto lockedFuture = locked.get_future();
+        std::promise<void> release;
+        auto releaseFuture = release.get_future();
+        std::jthread holder([&] {
+            std::unique_lock lock(
+                Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(*foreign));
+            locked.set_value();
+            releaseFuture.wait();
+        });
+        auto unlock = Base::ScopeGuard([&] { release.set_value(); });
+        ASSERT_EQ(lockedFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
+                  std::future_status::ready);
+        expectRefusal("commit admission unavailable");
+    }
+    {
+        Internal::DocumentCollaborationConcurrencyTestAccess::beginStableRead(*foreign);
+        auto finish = Base::ScopeGuard([&] {
+            Internal::DocumentCollaborationConcurrencyTestAccess::finishStableRead(*foreign);
+        });
+        expectRefusal("lifecycle mutation blocked");
+    }
+    {
+        foreign->setStatus(Document::Restoring, true);
+        auto restore = Base::ScopeGuard([&] { foreign->setStatus(Document::Restoring, false); });
+        expectRefusal("document is restoring");
+    }
+    {
+        DocumentRecomputeFeatureRequest feature;
+        feature.featureId = "Target";
+        feature.operationId = "label-admission-pending-work";
+        feature.intent = detachedIntent("Uncommitted result");
+        feature.provenance = "label-admission-pending-work";
+        DocumentRecomputeRequest request;
+        request.coalescingKey = "label-admission-pending-work";
+        request.features.push_back(std::move(feature));
+        const auto id = foreign->recomputeCoordinator().submit(std::move(request));
+        auto cancel = Base::ScopeGuard([&] {
+            static_cast<void>(foreign->recomputeCoordinator().cancel(id, "test complete"));
+        });
+        ASSERT_TRUE(foreign->recomputeCoordinator().hasPendingWork());
+        expectRefusal("pending recompute work");
+    }
 }
 
 TEST_F(DocumentCollaborationServiceTest, labelRenamePreparedOperationPublishesReferenceEffects)
