@@ -11,12 +11,16 @@
 #include <Gui/NotificationArea.h>
 #include <Gui/private/NotificationDispatch.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <QAbstractButton>
+#include <QAbstractItemModel>
 #include <QApplication>
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QEventLoop>
+#include <QLabel>
 #include <QMessageBox>
 #include <QPointer>
 #include <QScopeGuard>
@@ -24,6 +28,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QTreeWidget>
+#include <QUuid>
 #include <QWidget>
 
 #include <algorithm>
@@ -404,52 +409,14 @@ TEST_F(NotificationAreaReentrancyTest, areaDestroyedWhileConfirmationIsOpen)
     EXPECT_EQ(dockWindows->findRegisteredDockWindow(dockName), nullptr);
 }
 
-// Test the production notification dispatcher with widget work on the GUI thread.
+// Exercise the observer's own worker-to-GUI dispatch and popup timer.
 TEST_F(NotificationAreaReentrancyTest, queuedDeliveriesKeepOrderAndArmTimer)
 {
     auto* observer = Base::Console().get("NotificationAreaObserver");
     ASSERT_NE(observer, nullptr);
-    auto delivered = std::make_shared<std::atomic_int>(0);
-    auto accepting = std::make_shared<std::atomic_bool>(true);
-    auto cancelled = std::make_shared<std::atomic_bool>(true);
-    auto cancelledDeliveries = std::make_shared<std::atomic_int>(0);
-    {
-        DeadlockWatchdog watchdog(std::chrono::seconds(60));
-        std::thread worker([observer, delivered, accepting, cancelled, cancelledDeliveries] {
-            for (const char* text : {"first", "first", "second"}) {
-                Gui::Internal::dispatchNotification(accepting, [observer, delivered, text] {
-                    if (QThread::currentThread() != qApp->thread()) {
-                        return;
-                    }
-                    observer->sendLog("thread-dispatch-test", text, Base::LogStyle::Warning,
-                                      Base::IntendedRecipient::User, Base::ContentType::Translated);
-                    ++*delivered;
-                });
-            }
-            Gui::Internal::dispatchNotification(cancelled, [cancelledDeliveries] {
-                ++*cancelledDeliveries;
-            });
-        });
-        worker.join();
-    }
-    EXPECT_EQ(delivered->load(), 0);
-    EXPECT_EQ(cancelledDeliveries->load(), 0);
-    cancelled->store(false);
-
-    // The timer is armed by delivery on the GUI thread and produces a popup.
-    QElapsedTimer popupDeadline;
-    popupDeadline.start();
-    while (!hasNotificationPopup() && popupDeadline.elapsed() < 10000) {
-        QApplication::processEvents(QEventLoop::AllEvents, 50);
-    }
-    EXPECT_EQ(delivered->load(), 3);
-    EXPECT_EQ(cancelledDeliveries->load(), 0);
-    EXPECT_TRUE(hasNotificationPopup());
-
     auto* mainWindow = Gui::MainWindow::getInstance();
     auto* panel = mainWindow->findChild<QWidget*>(QStringLiteral("Notifications"));
     ASSERT_NE(panel, nullptr);
-    // Without an active workbench the panel is registered but has no dock yet.
     auto* dock = qobject_cast<QDockWidget*>(panel->parentWidget());
     QWidget* shown = dock ? static_cast<QWidget*>(dock) : panel;
     const bool mainWasVisible = mainWindow->isVisible();
@@ -461,16 +428,93 @@ TEST_F(NotificationAreaReentrancyTest, queuedDeliveriesKeepOrderAndArmTimer)
     mainWindow->show();
     shown->show();
     shown->raise();
-    processEventsFor(100);
     auto* table = panel->findChild<QTreeWidget*>();
     ASSERT_NE(table, nullptr);
+    ASSERT_TRUE(table->isVisible());
+
+    const QString notifier = QStringLiteral("thread-dispatch-test-")
+        + QUuid::createUuid().toString();
+    const std::string notifierName = notifier.toStdString();
+    QEventLoop loop;
+    class PopupFilter: public QObject
+    {
+    public:
+        PopupFilter(const QString& name, QEventLoop& eventLoop)
+            : notifier(name), loop(eventLoop)
+        {}
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (event->type() == QEvent::Show && watched->inherits("Gui::NotificationLabel")) {
+                auto* label = qobject_cast<QLabel*>(watched);
+                if (label && label->text().contains(notifier)) {
+                    shown = true;
+                    onGuiThread = QThread::currentThread() == qApp->thread();
+                    loop.quit();
+                }
+            }
+            return false;
+        }
+        QString notifier;
+        QEventLoop& loop;
+        bool shown = false;
+        bool onGuiThread = false;
+    } filter(notifier, loop);
+    qApp->installEventFilter(&filter);
+    const auto removeFilter = qScopeGuard([&] { qApp->removeEventFilter(&filter); });
+
+    std::atomic_bool insertionsOnGuiThread {true};
+    const auto connection = QObject::connect(
+        table->model(), &QAbstractItemModel::rowsInserted, table,
+        [&insertionsOnGuiThread] {
+            if (QThread::currentThread() != qApp->thread()) {
+                insertionsOnGuiThread.store(false);
+            }
+        },
+        Qt::DirectConnection
+    );
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+    auto cancelled = std::make_shared<std::atomic_bool>(true);
+    auto cancelledDeliveries = std::make_shared<std::atomic_int>(0);
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        std::thread worker([observer, &notifierName, cancelled, cancelledDeliveries] {
+            for (const char* text : {"first", "first", "second"}) {
+                observer->sendLog(notifierName, text, Base::LogStyle::Warning,
+                                  Base::IntendedRecipient::User, Base::ContentType::Translated);
+            }
+            Gui::Internal::dispatchNotification(cancelled, [cancelledDeliveries] {
+                ++*cancelledDeliveries;
+            });
+        });
+        worker.join();
+    }
+    for (int i = 0; i < table->topLevelItemCount(); ++i) {
+        EXPECT_NE(table->topLevelItem(i)->text(1), notifier);
+    }
+    EXPECT_EQ(cancelledDeliveries->load(), 0);
+    cancelled->store(false);
+
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timeout.start(tests::scaledTimeout(std::chrono::seconds(10)));
+    if (!filter.shown) {
+        loop.exec();
+    }
+    EXPECT_TRUE(filter.shown) << "the notification popup was never shown";
+    EXPECT_TRUE(filter.onGuiThread);
+    EXPECT_TRUE(insertionsOnGuiThread.load());
+    EXPECT_EQ(cancelledDeliveries->load(), 0);
+
     int first = -1;
     int second = -1;
+    int matchingRows = 0;
     for (int i = 0; i < table->topLevelItemCount(); ++i) {
         auto* item = table->topLevelItem(i);
-        if (item->text(1) != QStringLiteral("thread-dispatch-test")) {
+        if (item->text(1) != notifier) {
             continue;
         }
+        ++matchingRows;
         if (item->text(2).startsWith(QStringLiteral("first"))) {
             first = i;
             EXPECT_TRUE(item->text(2).contains(QStringLiteral("2")));
@@ -479,6 +523,7 @@ TEST_F(NotificationAreaReentrancyTest, queuedDeliveriesKeepOrderAndArmTimer)
             second = i;
         }
     }
+    EXPECT_EQ(matchingRows, 2);
     EXPECT_GE(first, 0);
     EXPECT_GE(second, 0);
     EXPECT_LT(second, first); // newest notifications appear first
