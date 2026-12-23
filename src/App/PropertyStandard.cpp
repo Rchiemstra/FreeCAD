@@ -53,6 +53,7 @@
 #include "Application.h"
 #include "Document.h"
 #include "DocumentObject.h"
+#include "MutationClassification.h"
 #include "private/PreparedLabelReferenceUpdates.h"
 #include "Expression.h"
 #include "MaterialPy.h"
@@ -1715,6 +1716,9 @@ void PropertyString::setValue(const char* newValue)
 
     Document::PropertyMutationFrameGuard frameGuard(
         getContainer() ? getContainer()->propertyMutationGuardDocument() : nullptr
+    );
+    CollaborationPropertyMutationScope mutationScope(
+        documentFromPropertyContainer(getContainer())
     );
     std::vector<std::pair<Property*, std::unique_ptr<Property>>> propChanges;
     std::string newValueStr = newValue;

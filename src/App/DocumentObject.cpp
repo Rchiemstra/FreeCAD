@@ -1258,6 +1258,7 @@ bool DocumentObject::removeDynamicPropertyImpl(
     if (Internal::PropertyLinkSetterScope::contains(prop)) {
         throw Base::RuntimeError("cannot remove a property while its link setter is active");
     }
+    CollaborationPropertyMutationScope mutationScope(_pDoc);
     if (prop->isDerivedFrom<PropertyLinkBase>()) {
         clearOutListCache();
     }
@@ -1319,6 +1320,7 @@ bool DocumentObject::renameDynamicProperty(Property* prop, const char* name)
         Internal::CollaborationStructuralMutationRecorder::
             ensurePropertySchemaMutationAllowed(*_pDoc, *this);
     }
+    CollaborationPropertyMutationScope mutationScope(_pDoc);
     std::string oldName = prop->getName();
 
     auto expressions = ExpressionEngine.getExpressions();
@@ -1494,6 +1496,7 @@ App::Property* DocumentObject::addDynamicProperty(
     if (_pDoc) {
         _pDoc->ensureCollaborationDynamicPropertyMutationAllowed(*this, attr);
     }
+    CollaborationPropertyMutationScope mutationScope(_pDoc);
     auto prop = TransactionalObject::addDynamicProperty(type, name, group, doc, attr, ro, hidden);
     if (prop && _pDoc) {
         _pDoc->addOrRemovePropertyOfObject(this, prop, true);
