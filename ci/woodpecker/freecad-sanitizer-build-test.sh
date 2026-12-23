@@ -238,7 +238,7 @@ require_instrumented_integration() {
     exit 1
   fi
   echo "== [$mode] Python integration via instrumented FreeCADCmd =="
-  FREECAD_CMD="$cmd" FREECAD_INTEGRATION_JOBS=1 \
+  FREECAD_CMD="$cmd" FREECAD_INTEGRATION_JOBS=1 FREECAD_TEST_TIME_SCALE="${FREECAD_TEST_TIME_SCALE:-4}" \
     sh "$script_dir/freecad-integration-tests.sh"
 }
 
