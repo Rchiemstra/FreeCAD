@@ -57,6 +57,7 @@ public:
 
     void setValue(const Py::Object& py);
     Py::Object getValue() const;
+    bool hasUnresolvedProxyState() const { return hasUnresolvedProxy; }
 
     PyObject* getPyObject() override;
     void setPyObject(PyObject* obj) override;

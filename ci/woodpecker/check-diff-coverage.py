@@ -8,7 +8,8 @@ lines, must each be at least 85 percent covered, separately for FreeCAD code
 (src/) and for CI tooling (everything else). Changed test files run but are
 not scored. GCC's exception-edge branches are not counted; explicit
 exception-handling code is. A changed executable line without coverage data
-counts as unmeasured and fails the gate.
+counts as unmeasured and fails the gate. The four parser files that flex and
+bison write (see _GENERATED_SOURCES) are not measured.
 """
 
 from __future__ import annotations
@@ -44,6 +45,16 @@ _SKIP_PREFIXES = ("src/3rdParty/", "src/3rdparty/")
 # scripts compile them with g++ outside CMake, so this tool cannot
 # instrument them; their own positive and negative controls exercise them.
 _NATIVE_SKIP_PREFIXES = ("ci/",)
+# Written by flex and bison from Expression.l/.y and Quantity.l/.y. They are
+# included by Expression.cpp and Quantity.cpp, so the build has no compile
+# command for them and a change in them could never be measured. Exact names
+# only: every other file, also one with the same suffix, stays measured.
+_GENERATED_SOURCES = frozenset({
+    "src/App/Expression.lex.c",
+    "src/App/Expression.tab.c",
+    "src/Base/Quantity.lex.c",
+    "src/Base/Quantity.tab.c",
+})
 # The multi-config CMake build fixture is measured by its own isolated run,
 # not skipped or treated as unscored test code.
 _MULTICONFIG_FIXTURE_PREFIX = "tests/multiconfig/fixture/"
@@ -138,6 +149,8 @@ def measured_sources(changed: dict[str, set[int]]) -> dict[str, set[int]]:
         if posix.startswith(_SKIP_PREFIXES):
             continue
         if suffix not in _PY_SUFFIXES and posix.startswith(_NATIVE_SKIP_PREFIXES):
+            continue
+        if posix in _GENERATED_SOURCES:
             continue
         selected[posix] = set(lines)
     return selected
@@ -1621,6 +1634,14 @@ def freecad_python_targets(
                 raise RuntimeError(f"no FreeCADInitTests suite registered for {name}")
             registered = ["FreeCADInitTests"]
             built = build_dir / source
+        elif name == "src/Mod/Mesh/App/MeshTestsApp.py":
+            # MeshScripts flattens this resource, and its suite is registered
+            # by Init.py rather than the workbench's GUI suite in InitGui.py.
+            registered = registered_suites(build_dir / "Mod" / "Mesh" / "Init.py")
+            if "MeshTestsApp" not in registered:
+                raise RuntimeError(f"no MeshTestsApp suite registered for {name}")
+            registered = ["MeshTestsApp"]
+            built = build_dir / "Mod" / "Mesh" / "MeshTestsApp.py"
         else:
             if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
                 raise RuntimeError(f"no module GUI suite for embedded Python: {name}")

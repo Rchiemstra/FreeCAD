@@ -846,8 +846,9 @@ void ViewProviderFeaturePythonImp::finishRestoring()
     try {
         Py::Object vp = Proxy.getValue();
         if (vp.isNone()) {
-            object->show();
-            Proxy.setValue(Py::Long(1));
+            if (!Proxy.hasUnresolvedProxyState()) {
+                Proxy.setValue(Py::Long(1));
+            }
         }
         else {
             _FC_PY_CALL_CHECK(finishRestoring, return);

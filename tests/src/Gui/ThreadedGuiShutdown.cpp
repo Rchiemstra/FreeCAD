@@ -11,6 +11,7 @@
 #include <Gui/ApplicationPy.h>
 #include <Gui/MainWindow.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <atomic>
 #include <chrono>
@@ -164,7 +165,7 @@ template<typename Predicate>
 bool waitForState(Predicate predicate, std::chrono::seconds timeout = 10s)
 {
     std::unique_lock lock(g_stateMutex);
-    return g_stateCv.wait_for(lock, timeout, predicate);
+    return g_stateCv.wait_for(lock, tests::scaledTimeout(timeout), predicate);
 }
 
 /**
@@ -177,7 +178,7 @@ public:
     explicit FailureWatchdog(std::chrono::seconds timeout)
         : _thread([this, timeout] {
             std::unique_lock lock(_mutex);
-            if (!_cv.wait_for(lock, timeout, [this] { return _done; })) {
+            if (!_cv.wait_for(lock, tests::scaledTimeout(timeout), [this] { return _done; })) {
                 std::fputs("threaded GUI shutdown did not complete in time\n", stderr);
                 std::_Exit(2);
             }

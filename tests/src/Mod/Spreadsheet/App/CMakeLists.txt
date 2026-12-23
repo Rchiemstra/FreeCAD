@@ -3,6 +3,7 @@
 add_executable(Spreadsheet_tests_run
             CollaborationCompatibility.cpp
             PropertySheet.cpp
+            PropertyDimensions.cpp
             RenameProperty.cpp
 )
 

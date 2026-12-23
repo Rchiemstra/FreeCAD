@@ -22,6 +22,7 @@
 #include <Gui/MainWindow.h>
 #include <Gui/private/GuiMainThreadSignalTestHooks.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include "QtApplicationEnvironment.h"
 
@@ -70,7 +71,8 @@ void expectIsolatedGuiTest(const QString& testName, const QString& childMarker)
         {QStringLiteral("--gtest_filter=") + testName, QStringLiteral("--gtest_repeat=1")}
     );
     ASSERT_TRUE(child.waitForStarted(10000)) << child.errorString().toStdString();
-    if (!child.waitForFinished(60000)) {
+    if (!child.waitForFinished(
+        static_cast<int>(tests::scaledTimeout(std::chrono::seconds(60)).count()))) {
         child.kill();
         child.waitForFinished(5000);
         FAIL() << "The isolated test did not finish: " << testName.toStdString();

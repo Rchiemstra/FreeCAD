@@ -6,6 +6,7 @@
 #include <Base/Reader.h>
 #include <Base/Writer.h>
 #include <Mod/Sketcher/App/Constraint.h>
+#include <Mod/Sketcher/App/PropertyConstraintList.h>
 
 #include <gtest/gtest.h>
 #include <xercesc/util/PlatformUtils.hpp>
@@ -586,3 +587,29 @@ TEST_F(ConstraintPointsAccess, testSubstituteUpdatesLegacyFieldsToo)  // NOLINT
     EXPECT_EQ(constraint.FirstPos, Sketcher::PointPos::start);
 }
 #endif
+
+TEST_F(ConstraintPointsAccess, propertyListCopiesConstraintValues)
+{
+    Sketcher::Constraint first;
+    first.Type = Sketcher::Distance;
+    first.setValue(5.0);
+    Sketcher::PropertyConstraintList property;
+    property.setValue(&first);
+    ASSERT_EQ(property.getSize(), 1);
+    ASSERT_NE(property.getValuesForce()[0], &first);
+    EXPECT_DOUBLE_EQ(property.getValuesForce()[0]->getValue(), 5.0);
+
+    Sketcher::Constraint replacement;
+    replacement.Type = Sketcher::Distance;
+    replacement.setValue(8.0);
+    property.set1Value(0, &replacement);
+    ASSERT_EQ(property.getSize(), 1);
+    EXPECT_DOUBLE_EQ(property.getValuesForce()[0]->getValue(), 8.0);
+
+    std::vector<Sketcher::Constraint*> values {property.getValuesForce()[0]->clone()};
+    property.setValues(std::move(values));
+    ASSERT_EQ(property.getSize(), 1);
+    EXPECT_DOUBLE_EQ(property.getValuesForce()[0]->getValue(), 8.0);
+    property.acceptGeometry({});
+    EXPECT_DOUBLE_EQ(property.getValuesForce()[0]->getValue(), 8.0);
+}

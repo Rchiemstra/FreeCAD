@@ -19,9 +19,7 @@ class ViewDropDockingTest: public ::testing::Test
 protected:
     static void SetUpTestSuite()
     {
-        if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
-            qputenv("QT_QPA_PLATFORM", "offscreen");
-        }
+        qputenv("QT_QPA_PLATFORM", "offscreen");
         static int argc = 1;
         static char executable[] = "ViewDropDocking_tests_run";
         static char* argv[] = {executable, nullptr};
@@ -89,6 +87,11 @@ protected:
     QPointer<QWidget> docked;
     int dockCount {0};
 };
+
+TEST_F(ViewDropDockingTest, usesOffscreenPlatform)
+{
+    EXPECT_EQ(QGuiApplication::platformName(), QLatin1String("offscreen"));
+}
 
 #if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
 TEST_F(ViewDropDockingTest, nativeQueriesAreUnavailableOnOffscreenBackend)

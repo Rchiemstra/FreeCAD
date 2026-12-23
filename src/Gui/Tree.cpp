@@ -6785,6 +6785,12 @@ void DocumentObjectItem::setData(int column, int role, const QVariant& value)
 {
     QVariant myValue(value);
     if (role == Qt::EditRole && column <= 1) {
+        // The inline editor also reports its value when it closes without a change,
+        // for example when it loses the focus. A transaction for that would commit
+        // the edit that is still open in the document.
+        if (value.toString() == text(column)) {
+            return;
+        }
         auto obj = object()->getObject();
         auto& label = column ? obj->Label2 : obj->Label;
 

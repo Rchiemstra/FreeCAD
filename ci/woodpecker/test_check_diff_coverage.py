@@ -84,6 +84,37 @@ class DiffAndThresholdTests(unittest.TestCase):
             {"ci/woodpecker/build_cache.py", "src/App/Widget.cpp"},
         )
 
+    def test_only_the_four_generated_parser_files_are_skipped(self):
+        generated = {
+            "src/App/Expression.lex.c",
+            "src/App/Expression.tab.c",
+            "src/Base/Quantity.lex.c",
+            "src/Base/Quantity.tab.c",
+        }
+        measured = {
+            # The files around them, and what the two parsers are made from
+            # or included by.
+            "src/App/Expression.cpp",
+            "src/App/Expression.tab.h",
+            "src/App/ExpressionParser.h",
+            "src/Base/Quantity.cpp",
+            "src/Base/Quantity.h",
+            # The same names in another folder, or other files of the same kind.
+            "src/App/Quantity.lex.c",
+            "src/App/Quantity.tab.c",
+            "src/Base/Expression.lex.c",
+            "src/Base/Expression.tab.c",
+            "src/App/Other.lex.c",
+            "src/App/Other.tab.c",
+            "src/Mod/Widget/App/Expression.tab.c",
+            "src/App/Expression.lex.cpp",
+        }
+        changed = {name: {1, 2} for name in generated | measured}
+        self.assertEqual(
+            gate.measured_sources(changed), {name: {1, 2} for name in measured},
+        )
+        self.assertEqual(gate.measured_sources({name: {1} for name in generated}), {})
+
     def test_multiconfig_fixture_source_remains_scored(self):
         name = "tests/multiconfig/fixture/main.c"
         changed = {
@@ -1718,6 +1749,33 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         # atexit callbacks. The startup hook must save before this shortcut.
         with self.program.open("a", encoding="utf-8") as program:
             program.write("sys.stdout.flush()\ntry: sys.exit(0)\nexcept SystemExit as error: os._exit(error.code)\n")
+
+    def test_mesh_app_suite_uses_flat_copy_and_app_registration(self):
+        name = "src/Mod/Mesh/App/MeshTestsApp.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\n", encoding="utf-8")
+        built = self.build / "Mod/Mesh/MeshTestsApp.py"
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = built.with_name("Init.py")
+        init.write_text("FreeCAD.__unit_test__ += ['MeshTestsApp']\n", encoding="utf-8")
+        built.with_name("InitGui.py").write_text("FreeCAD.__unit_test__ += ['MeshTestsGui']\n", encoding="utf-8")
+        self.assertEqual(gate.freecad_python_targets(self.root, self.build, {name}),
+                         ({built.resolve(): name}, ["MeshTestsApp"]))
+        nested = self.build / "Mod/Mesh/App/MeshTestsApp.py"
+        nested.parent.mkdir()
+        nested.write_bytes(source.read_bytes())
+        built.write_text("stale\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "build copy does not match"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+        built.write_bytes(source.read_bytes())
+        nested.write_text("stale\n", encoding="utf-8")
+        self.assertEqual(gate.freecad_python_targets(self.root, self.build, {name}),
+                         ({built.resolve(): name}, ["MeshTestsApp"]))
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite']\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "no MeshTestsApp suite registered"):
+            gate.freecad_python_targets(self.root, self.build, {name})
 
     def test_selects_scored_freecad_files_and_content_verified_build_copies(self):
         test = self.root / "src/Mod/Draft/drafttests/test_widget.py"

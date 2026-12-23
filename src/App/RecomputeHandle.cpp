@@ -180,6 +180,10 @@ bool RecomputeHandle::cancel(std::string reason)
 DocumentRecomputeSnapshot RecomputeHandle::waitForCommand(
     const std::chrono::milliseconds timeout)
 {
+    if (timeout > 0ms && Internal::callerHasAmbientPropertySetter()) {
+        throw DocumentWouldBlock(
+            "recompute wait would block while a property setter is active");
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, 0ms);
     auto snapshot = status();
     if (snapshot.terminal() || timeout <= 0ms) {

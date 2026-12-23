@@ -11,6 +11,7 @@ SET(Test_SRCS
     RunAutoSaverStress.py
     TestExpressionDiagnostics.py
     TestExpressionDiagnosticsGui.py
+    TestViewProxyPersistenceGui.py
     TestCoreGuiLinkSelection.py
     TestCoreGuiPropertyUses.py
     Document.py

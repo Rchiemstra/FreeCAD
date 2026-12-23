@@ -50,6 +50,7 @@ SET(AssemblyGui_SRCS_Module
     PreCompiled.h
     Commands.cpp
     Commands.h
+    SolverRefreshSession.h
     TaskAssemblyMessages.cpp
     TaskAssemblyMessages.h
     TaskInterferenceCheck.cpp

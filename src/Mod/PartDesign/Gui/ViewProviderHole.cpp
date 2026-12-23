@@ -97,6 +97,8 @@ bool ViewProviderHole::onDelete(const std::vector<std::string>& arg)
 
 void ViewProviderHole::clearThreadTextures()
 {
+    m_endThreadClipper = nullptr;
+    m_textureTransform = nullptr;
     if (m_threadOverlays.empty()) {
         return;
     }
@@ -727,6 +729,8 @@ void ViewProviderHole::updateOverlay()
     auto it = m_threadOverlays.find(hole);
     if (it != m_threadOverlays.end()) {
         SoSwitch* existingSwitch = it->second;
+        m_endThreadClipper = nullptr;
+        m_textureTransform = nullptr;
         bodyVp->getRoot()->removeChild(existingSwitch);
         existingSwitch->unref();
         m_threadOverlays.erase(it);
@@ -737,6 +741,7 @@ void ViewProviderHole::updateOverlay()
             auto* threadSwitch = new SoSwitch();
             threadSwitch->ref();
             threadSwitch->addChild(newSep);
+            newSep->unref();
             bodyVp->getRoot()->addChild(threadSwitch);
             threadSwitch->whichChild = SO_SWITCH_ALL;
             m_threadOverlays[hole] = threadSwitch;

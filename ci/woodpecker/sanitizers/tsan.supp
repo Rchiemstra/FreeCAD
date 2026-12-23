@@ -1,7 +1,8 @@
 # Third-party frames only. A report whose stacks stay inside these libraries
 # is not a FreeCAD race. A FreeCAD frame in src/ still fails, because these
 # patterns do not match FreeCAD object code. Do not add src/ or libFreeCAD.
-called_from_lib:libpython3
+# Do not add libpython3: suppressing its frames hides Python's lock from
+# ThreadSanitizer and can cause correct code to be reported as a race.
 called_from_lib:libQt6Core
 called_from_lib:libxerces-c
 # OCCT RTTI: Standard_Type::Register builds the descriptor under its mutex and

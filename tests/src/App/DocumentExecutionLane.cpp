@@ -16,6 +16,7 @@
 #include <App/DocumentExecutionTelemetry.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
+#include <App/MutationClassification.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
 #include <App/RecomputeHandlePy.h>
@@ -1792,6 +1793,25 @@ TEST_F(DocumentExecutionLaneTest, GuiActiveRecomputeWaitRefusesABlockingNotifica
     ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
 }
 
+TEST_F(DocumentExecutionLaneTest, CommandRecomputeWaitRefusesAmbientPropertySetter)
+{
+    auto [command, id] = startBlockedRecompute();
+    _blocking->release();
+    ASSERT_TRUE(waitForTerminal(command, tests::scaledTimeout(5s)));
+    App::RecomputeHandle recompute(*doc(), App::RecomputeCommandHandle(command, id));
+    ASSERT_TRUE(recompute.status().terminal());
+
+    // Like the async mutation wait, exercise the admission rule with a
+    // settled result so even a missing guard cannot stall the test.
+    {
+        App::CollaborationPropertyMutationScope setter(*doc());
+        ASSERT_TRUE(App::Internal::callerHasAmbientPropertySetter());
+        EXPECT_THROW(static_cast<void>(recompute.wait(1ms)), App::DocumentWouldBlock);
+        EXPECT_TRUE(recompute.wait(0ms).terminal());
+    }
+    EXPECT_TRUE(recompute.wait(1ms).terminal());
+}
+
 TEST_F(DocumentExecutionLaneTest, CancellationDuringFinalizationKeepsCommandBoundRecomputeNonterminal)
 {
     auto [command, id] = startBlockedRecompute();
@@ -2895,6 +2915,11 @@ second = doc.recomputeAsync()
 assert isinstance(first, App.RecomputeHandle)
 assert isinstance(second, App.RecomputeHandle)
 assert first.id() != 0 and first.id() == second.id()
+live = first.status()
+assert live['id'] == first.id() and not live['terminal']
+assert not first.done() and not first.poll()
+assert first.progress() == live['progress']
+assert not first.wait(0.0)['terminal']
 try:
     doc.recomputeAsync([], True)
 except RuntimeError as error:
@@ -2902,7 +2927,7 @@ except RuntimeError as error:
 else:
     raise AssertionError('different recompute unexpectedly accepted')
 _coalesced532 = {'handle': second}
-del first, second, doc
+del first, second, doc, live
 )PY";
     // Both submissions run on the lane owner before it can process the first.
     ASSERT_NO_THROW(doc()->executionLane()->dispatchToOwner([&] {
@@ -2917,6 +2942,105 @@ del handle, result
 )PY"));
 }
 
+TEST_F(DocumentExecutionLaneTest, PythonRecomputeReceiptSurvivesHistoryAndClose)
+{
+    struct Cleanup {
+        ~Cleanup() {
+            try { Base::Interpreter().runString("globals().pop('_receipt532', None)"); }
+            catch (...) {}
+        }
+    } cleanup;
+    const std::string setup = std::string(R"PY(
+import FreeCAD as App
+_receipt532 = {}
+_receipt532['handle'] = App.getDocument(")PY") + _docName + R"PY(").recomputeAsync()
+handle = _receipt532['handle']
+assert isinstance(handle, App.RecomputeHandle)
+assert handle.id() != 0
+_receipt532['expected'] = handle.wait(30.0)
+assert _receipt532['expected']['terminal']
+assert _receipt532['expected']['id'] == handle.id()
+assert 'features' in _receipt532['expected'] and 'recompute' not in _receipt532['expected']
+del handle
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(setup.c_str()));
+    auto execution = doc()->executionHandle();
+    const auto identity = execution.identity();
+    for (int i = 0; i < 65; ++i) {
+        auto outcome = execution.trySubmit(makeKindCommand(App::DocumentCommandKind::Undo));
+        ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+        App::DocumentCommandHandle command(outcome.commandId, identity);
+        ASSERT_TRUE(waitForTerminal(command, 30s));
+    }
+    const char* checkRetained = R"PY(
+handle = _receipt532['handle']
+assert handle.wait(0.0) == _receipt532['expected'], 'wait'
+assert handle.done(), 'done'
+assert handle.poll(), 'poll'
+assert handle.progress() == _receipt532['expected']['progress'], 'progress'
+del handle
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(
+        "assert _receipt532['handle'].status() == _receipt532['expected'], 'status'"));
+    ASSERT_NO_THROW(Base::Interpreter().runString(checkRetained));
+    closeDocumentAllowingLaneWait(_docName.c_str());
+    _doc = nullptr;
+    for (int i = 0; i < 33; ++i) {
+        const auto name = App::GetApplication().getUniqueDocumentName("receipt532-churn");
+        ASSERT_NE(App::GetApplication().newDocument(name.c_str(), "testUser"), nullptr);
+        closeDocumentAllowingLaneWait(name.c_str());
+    }
+    ASSERT_NO_THROW(Base::Interpreter().runString(
+        "assert _receipt532['handle'].status() == _receipt532['expected'], 'status'"));
+    ASSERT_NO_THROW(Base::Interpreter().runString(checkRetained));
+}
+
+TEST_F(DocumentExecutionLaneTest, PythonRecomputeReceiptReportsCancellation)
+{
+    struct Cleanup {
+        ~Cleanup() {
+            try { Base::Interpreter().runString("globals().pop('_cancel532', None)"); }
+            catch (...) {}
+        }
+    } cleanup;
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+_cancel532 = App.getDocument(")PY") + _docName + R"PY(").recomputeAsync()
+assert _cancel532.cancel('receipt cancellation')
+)PY";
+    ASSERT_NO_THROW(doc()->executionLane()->dispatchToOwner([&] {
+        Base::Interpreter().runString(script.c_str());
+    }));
+    ASSERT_NO_THROW(Base::Interpreter().runString(R"PY(
+result = _cancel532.wait(30.0)
+assert result['terminal'] and result['state'] == 'cancelled', result
+assert result['id'] == _cancel532.id()
+assert _cancel532.status() == result and _cancel532.done() and _cancel532.poll()
+del result
+)PY"));
+}
+
+TEST_F(DocumentExecutionLaneTest, PythonRecomputeReceiptReportsFeatureFailure)
+{
+    const std::string script = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY") + _docName + R"PY(")
+feature = doc.addObject('App::FeatureTest', 'Failure532')
+feature.ExceptionType = 1
+handle = doc.recomputeAsync([feature], True)
+result = handle.wait(30.0)
+assert result['terminal'] and result['state'] == 'partial_failure', result
+assert result['id'] == handle.id() and result['failed'] > 0, result
+assert result['diagnostic'] and isinstance(result['conflicts'], list), result
+assert any(item['feature'] == 'Failure532' and item['state'] == 'failed'
+           and item['diagnostic'] and isinstance(item['conflicts'], list)
+           for item in result['features']), result
+assert handle.status() == result and handle.done() and handle.poll()
+del result, handle, feature, doc
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(script.c_str()));
+}
+
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 TEST_F(DocumentExecutionLaneTest, SaveHandleRetainsWriterOutcome)
 {
@@ -2929,16 +3053,21 @@ TEST_F(DocumentExecutionLaneTest, SaveHandleRetainsWriterOutcome)
             previous = Py_XNewRef(PyDict_GetItemString(globals, "_s217"));
         }
         ~Cleanup() {
-            try {
-                Base::Interpreter().runString(
-                    "if globals().get('_s217') is not None and globals()['_s217'].get('tmp'):\n"
-                    "    if globals()['_s217'].get('handle') and not globals()['_s217']['handle'].done():\n"
-                    "        globals()['_s217']['tmp']._finalizer.detach()\n"
-                    "    else:\n"
-                    "        globals()['_s217']['tmp'].cleanup()\n");
-            } catch (...) {}
             Base::PyGILStateLocker gil;
             auto* globals = PyModule_GetDict(PyImport_AddModule("__main__"));
+            auto* state = PyDict_GetItemString(globals, "_s217");
+            if (state && state != previous && PyDict_Check(state)) {
+                try {
+                    Base::Interpreter().runString(
+                        "if globals()['_s217'].get('tmp'):\n"
+                        "    if globals()['_s217'].get('handle') and not globals()['_s217']['handle'].done():\n"
+                        "        globals()['_s217']['tmp']._finalizer.detach()\n"
+                        "    else:\n"
+                        "        globals()['_s217']['tmp'].cleanup()\n");
+                } catch (...) {}
+                // exec uses this dictionary as its globals, including a reference to itself.
+                PyDict_Clear(state);
+            }
             if (previous) {
                 if (PyDict_SetItemString(globals, "_s217", previous) < 0) {
                     PyErr_Clear();
@@ -3460,6 +3589,223 @@ if not isinstance(result, dict):
     raise RuntimeError("wait() did not return a dict after the GUI refusal")
 )PY";
     EXPECT_NO_THROW(Base::Interpreter().runString(finish.c_str()));
+}
+
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRefusesPendingSelfWaitOnOwner)
+{
+    const std::string script = std::string(R"PY(
+import threading
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+gate = threading.Event()
+owner_checked = threading.Event()
+holder = {}
+refusals = []
+def cb():
+    try:
+        assert gate.wait(10.0), "timed out waiting for async mutation handle"
+        handle = holder["handle"]
+        try:
+            handle["wait"](0.05)
+        except Exception as exc:
+            refusals.append((type(exc).__name__, str(exc), isinstance(exc, RuntimeError)))
+            if type(exc).__name__ == "DocumentWouldBlock":
+                for call_args in ((), (0.0,)):
+                    try:
+                        handle["wait"](*call_args)
+                    except Exception as follow_exc:
+                        refusals.append((
+                            type(follow_exc).__name__,
+                            str(follow_exc),
+                            isinstance(follow_exc, getattr(App, "DocumentWouldBlock", ())),
+                        ))
+                    else:
+                        raise AssertionError(f"pending owner wait{call_args!r} did not raise")
+        else:
+            raise AssertionError("pending owner wait(0.05) did not raise")
+        doc.addObject("App::FeatureTest", "PendingOwnerSelfRefused")
+    finally:
+        owner_checked.set()
+holder["handle"] = doc.commitCompatibilityMutationAsync(cb, structural=True, recompute=False)
+gate.set()
+assert owner_checked.wait(10.0), "owner callback did not finish self-wait check"
+result = holder["handle"]["wait"](10.0)
+if not isinstance(result, dict) or not result.get("committed"):
+    raise RuntimeError("wait() after pending owner refusal did not commit: %r" % (result,))
+if doc.getObject("PendingOwnerSelfRefused") is None:
+    raise RuntimeError("accepted async mutation did not apply after owner refusal")
+try:
+    holder["handle"]["wait"](10.0)
+except RuntimeError as exc:
+    if "result already consumed" not in str(exc):
+        raise RuntimeError("unexpected post-consume error: %s" % exc)
+else:
+    raise RuntimeError("consumed async mutation receipt succeeded twice")
+if len(refusals) != 3 or any(name != "DocumentWouldBlock" or not ok for name, _, ok in refusals):
+    raise RuntimeError("expected three DocumentWouldBlock refusals on owner, got: %r" % (refusals,))
+del gate, owner_checked, holder, refusals, cb, result, doc
+)PY";
+    try {
+        Base::Interpreter().runString(script.c_str());
+    }
+    catch (const Base::Exception& exc) {
+        ADD_FAILURE() << exc.what();
+    }
+}
+
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRefusesQueuedPendingOwnerWaitThenReadsCompletedOnOwner)
+{
+    auto* lane = doc()->executionLane();
+    ASSERT_NE(lane, nullptr);
+
+    std::promise<void> ownerEntered;
+    auto entered = ownerEntered.get_future();
+    std::promise<void> handleReady;
+    auto ready = handleReady.get_future();
+    bool signalledReady = false;
+    struct SignalReadyGuard
+    {
+        std::promise<void>& promise;
+        bool& signalled;
+        ~SignalReadyGuard()
+        {
+            if (!signalled) {
+                promise.set_value();
+                signalled = true;
+            }
+        }
+    } readyGuard {handleReady, signalledReady};
+
+    auto ownerBlocker = lane->postToOwner([&] {
+        ownerEntered.set_value();
+        if (ready.wait_for(10s) != std::future_status::ready) {
+            return;
+        }
+        Base::Interpreter().runString(R"PY(
+try:
+    _owner785_handle["wait"](0.05)
+except Exception as exc:
+    _owner785_refusals.append((type(exc).__name__, str(exc), isinstance(exc, RuntimeError)))
+    if type(exc).__name__ == "DocumentWouldBlock":
+        try:
+            _owner785_handle["wait"]()
+        except Exception as follow_exc:
+            _owner785_refusals.append((
+                type(follow_exc).__name__,
+                str(follow_exc),
+                isinstance(follow_exc, getattr(_owner785_app, "DocumentWouldBlock", ())),
+            ))
+        else:
+            raise AssertionError("queued pending owner wait() did not raise")
+else:
+    raise AssertionError("queued pending owner wait(0.05) did not raise")
+)PY");
+    });
+    ASSERT_EQ(entered.wait_for(10s), std::future_status::ready);
+
+    const std::string setupScript = std::string(R"PY(
+import FreeCAD as _owner785_app
+_owner785_doc = _owner785_app.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+_owner785_refusals = []
+def _owner785_cb():
+    _owner785_doc.addObject("App::FeatureTest", "QueuedOwnerCompleted")
+_owner785_handle = _owner785_doc.commitCompatibilityMutationAsync(
+    _owner785_cb, structural=True, recompute=False)
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(setupScript.c_str()));
+
+    handleReady.set_value();
+    signalledReady = true;
+
+    ASSERT_EQ(ownerBlocker.wait_for(10s), std::future_status::ready);
+    EXPECT_NO_THROW(ownerBlocker.get());
+
+    // A barrier posted after the async mutation guarantees the receipt is ready.
+    auto barrier = lane->postToOwner([] {});
+    ASSERT_EQ(barrier.wait_for(10s), std::future_status::ready);
+    ASSERT_NO_THROW(barrier.get());
+
+#ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
+    struct ConversionFailure
+    {
+        ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(true);
+        }
+        ~ConversionFailure()
+        {
+            App::Internal::setCompatibilityResultConversionFailureForTesting(false);
+        }
+    } failure;
+    const std::string ownerReadScript = R"PY(
+try:
+    try:
+        _owner785_handle["wait"](10.0)
+    except ValueError as exc:
+        if "test result conversion failure" not in str(exc):
+            raise RuntimeError("unexpected conversion retry error: %s" % exc)
+    else:
+        raise RuntimeError("expected test conversion failure on first completed owner read")
+    result = _owner785_handle["wait"](10.0)
+    if not isinstance(result, dict) or not result.get("committed"):
+        raise RuntimeError("completed owner receipt retry did not commit: %r" % (result,))
+    if _owner785_doc.getObject("QueuedOwnerCompleted") is None:
+        raise RuntimeError("queued async mutation did not apply")
+    try:
+        _owner785_handle["wait"](10.0)
+    except RuntimeError as exc:
+        if "result already consumed" not in str(exc):
+            raise RuntimeError("unexpected post-consume error: %s" % exc)
+    else:
+        raise RuntimeError("completed owner receipt succeeded twice")
+    if len(_owner785_refusals) != 2 or any(
+        name != "DocumentWouldBlock" or not ok for name, _, ok in _owner785_refusals
+    ):
+        raise RuntimeError(
+            "expected two DocumentWouldBlock refusals on queued owner wait, got: %r"
+            % (_owner785_refusals,)
+        )
+finally:
+    del _owner785_handle, _owner785_cb, _owner785_refusals, _owner785_doc, _owner785_app
+)PY";
+#else
+    const std::string ownerReadScript = R"PY(
+try:
+    result = _owner785_handle["wait"](10.0)
+    if not isinstance(result, dict) or not result.get("committed"):
+        raise RuntimeError("completed owner receipt was unavailable: %r" % (result,))
+    if _owner785_doc.getObject("QueuedOwnerCompleted") is None:
+        raise RuntimeError("queued async mutation did not apply")
+    try:
+        _owner785_handle["wait"](10.0)
+    except RuntimeError as exc:
+        if "result already consumed" not in str(exc):
+            raise RuntimeError("unexpected post-consume error: %s" % exc)
+    else:
+        raise RuntimeError("completed owner receipt succeeded twice")
+    if len(_owner785_refusals) != 2 or any(
+        name != "DocumentWouldBlock" or not ok for name, _, ok in _owner785_refusals
+    ):
+        raise RuntimeError(
+            "expected two DocumentWouldBlock refusals on queued owner wait, got: %r"
+            % (_owner785_refusals,)
+        )
+finally:
+    del _owner785_handle, _owner785_cb, _owner785_refusals, _owner785_doc, _owner785_app
+)PY";
+#endif
+    auto ownerObserver = lane->postToOwner([&] {
+        Base::Interpreter().runString(ownerReadScript.c_str());
+    });
+    ASSERT_EQ(ownerObserver.wait_for(10s), std::future_status::ready);
+    try {
+        ownerObserver.get();
+    }
+    catch (const Base::Exception& exc) {
+        ADD_FAILURE() << exc.what();
+    }
 }
 
 // N7: cancel while a Python feature holds the GIL must return. The old

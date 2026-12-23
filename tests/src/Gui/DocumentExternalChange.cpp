@@ -23,6 +23,7 @@
 #include <App/FeatureTest.h>
 #include <Gui/Application.h>
 #include <Gui/Document.h>
+#include <Gui/DocumentSaveFailureMessage.h>
 #include <Gui/MainWindow.h>
 #include <Gui/NotificationArea.h>
 #include <src/App/InitApplication.h>
@@ -519,6 +520,58 @@ TEST_F(DocumentExternalChangeTest, installedOwnSaveIsDeferredUntilMetadataCommit
     EXPECT_EQ(prompts.prompts, 1);
     EXPECT_EQ(featureValue(name), 44);
     EXPECT_EQ(document->getAvailableUndos(), conflictUndoCount);
+    QFile disk(QString::fromStdString(original));
+    QFile expected(QString::fromStdString(newer));
+    ASSERT_TRUE(disk.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(expected.open(QIODevice::ReadOnly));
+    EXPECT_EQ(disk.readAll(), expected.readAll());
+}
+
+TEST_F(DocumentExternalChangeTest, saveConflictMessageAndPreservesBothVersions)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto original = saveFeatureDocument(directory, "original.FCStd", 10);
+    const auto newer = saveFeatureDocument(directory, "newer.FCStd", 99);
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    auto* document = App::GetApplication().openDocument(original.c_str(), flags);
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    const auto closeDocument = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(name.c_str())) {
+            App::GetApplication().closeDocument(name.c_str());
+        }
+    });
+    document->openTransaction("local edit");
+    static_cast<App::FeatureTest*>(document->getObject("Box"))->Integer.setValue(42);
+    document->commitTransaction();
+    const auto undoBefore = document->getAvailableUndos();
+    replaceFileWithNewerVersion(newer, original, 20);
+
+    const auto outcome = Gui::Test::saveWithOutcomeWithoutBlockingGui(*document);
+    ASSERT_EQ(outcome.errorCode, "DESTINATION_CHANGED");
+    const auto documentName = QString::fromStdString(name);
+    const auto conflictMessage
+        = QStringLiteral("Save of document '%1' was cancelled because the file changed on disk. Use Save As to preserve both versions.")
+              .arg(documentName);
+    EXPECT_EQ(Gui::documentSaveFailureMessage(documentName, &outcome, false), conflictMessage);
+    EXPECT_EQ(
+        Gui::documentSaveFailureMessage(documentName, &outcome, true),
+        conflictMessage + QStringLiteral(" Close without saving?")
+    );
+    App::DocumentSaveOutcome genericOutcome;
+    genericOutcome.errorCode = "OTHER_ERROR";
+    EXPECT_EQ(
+        Gui::documentSaveFailureMessage(documentName, &genericOutcome, false),
+        QStringLiteral("Save of document '%1' failed.").arg(documentName)
+    );
+    EXPECT_EQ(
+        Gui::documentSaveFailureMessage(documentName, nullptr, true),
+        QStringLiteral("Failed to save document '%1'. Close without saving?").arg(documentName)
+    );
+    EXPECT_EQ(featureValue(name), 42);
+    EXPECT_EQ(document->getAvailableUndos(), undoBefore);
     QFile disk(QString::fromStdString(original));
     QFile expected(QString::fromStdString(newer));
     ASSERT_TRUE(disk.open(QIODevice::ReadOnly));

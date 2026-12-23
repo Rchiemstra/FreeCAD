@@ -440,6 +440,7 @@ SET(Command_SRCS
     Command.h
     CommandT.h
     DocumentExecutionIngress.h
+    DocumentSaveFailureMessage.h
     GuiPythonGate.h
     ShortcutManager.h
     CommandCompleter.h

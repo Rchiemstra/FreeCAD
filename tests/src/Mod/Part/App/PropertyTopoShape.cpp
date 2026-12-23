@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <cstring>
+#include <memory>
+#include <utility>
 
 #include <gtest/gtest.h>
 
 #include <BRepFilletAPI_MakeFillet.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
 #include "Mod/Part/App/FeaturePartCommon.h"
 #include "Mod/Part/App/PropertyTopoShape.h"
+#include "Mod/Part/App/PropertyGeometryList.h"
+#include "Mod/Part/App/PropertyTopoShapeList.h"
+#include "Mod/Part/App/Geometry.h"
 #include <App/Application.h>
 #include <App/DocumentRevisionIndex.h>
 #include <Base/Exception.h>
@@ -228,9 +234,109 @@ TEST_F(PropertyTopoShapeTest, testShapeHistory)
     EXPECT_EQ(hist.shapeMap.size(), 8);  // Vertexes on a cube.
 }
 
-TEST_F(PropertyTopoShapeTest, testPropertyShapeHistory)
+class PropertyCollectionTest: public ::testing::Test
 {
-    // N/A nothing to really test
+protected:
+    static void SetUpTestSuite() { tests::initApplication(); }
+};
+
+TEST_F(PropertyCollectionTest, testPropertyShapeHistory)
+{
+    ShapeHistory faces;
+    faces.type = TopAbs_FACE;
+    faces.shapeMap[1] = {2, 3};
+    ShapeHistory edges;
+    edges.type = TopAbs_EDGE;
+    edges.shapeMap[4] = {5};
+
+    PropertyShapeHistory source;
+    source.setValue(faces);
+    ASSERT_EQ(source.getSize(), 1);
+    EXPECT_EQ(source.getValues()[0].type, TopAbs_FACE);
+    EXPECT_EQ(source.getValues()[0].shapeMap, faces.shapeMap);
+
+    source.setValues({faces, edges});
+    ASSERT_EQ(source.getSize(), 2);
+    PropertyShapeHistory copied;
+    copied.Paste(source);
+    ASSERT_EQ(copied.getSize(), 2);
+    EXPECT_EQ(copied.getValues()[0].shapeMap, faces.shapeMap);
+    EXPECT_EQ(copied.getValues()[1].type, TopAbs_EDGE);
+    EXPECT_EQ(copied.getValues()[1].shapeMap, edges.shapeMap);
+
+    // A copy must remain independent when the original history changes.
+    source.setValue(edges);
+    ASSERT_EQ(source.getSize(), 1);
+    EXPECT_EQ(copied.getSize(), 2);
+    EXPECT_EQ(copied.getValues()[0].shapeMap, faces.shapeMap);
+}
+
+TEST_F(PropertyCollectionTest, geometryListCopiesAndOwnsItsValues)
+{
+    GeomLineSegment first;
+    first.setPoints(Base::Vector3d(0, 0, 0), Base::Vector3d(1, 0, 0));
+    GeomLineSegment second;
+    second.setPoints(Base::Vector3d(0, 0, 0), Base::Vector3d(0, 2, 0));
+    PropertyGeometryList property;
+    property.setValue(&first);
+    ASSERT_EQ(property.getSize(), 1);
+    EXPECT_NE(property[0], &first);
+
+    const std::vector<Geometry*> values {&first, &second};
+    property.setValues(values);
+    ASSERT_EQ(property.getSize(), 2);
+    EXPECT_NE(property[0], &first);
+    EXPECT_NE(property[1], &second);
+    auto* copied = dynamic_cast<GeomLineSegment*>(property[1]);
+    ASSERT_NE(copied, nullptr);
+    EXPECT_EQ(copied->getEndPoint(), Base::Vector3d(0, 2, 0));
+
+    std::vector<Geometry*> owned {first.clone()};
+    property.setValues(std::move(owned));
+    ASSERT_EQ(property.getSize(), 1);
+    property.set1Value(0, std::unique_ptr<Geometry>(second.clone()));
+    auto* replaced = dynamic_cast<GeomLineSegment*>(property[0]);
+    ASSERT_NE(replaced, nullptr);
+    EXPECT_EQ(replaced->getEndPoint(), Base::Vector3d(0, 2, 0));
+}
+
+TEST_F(PropertyCollectionTest, shapeListStoresAndClearsShapes)
+{
+    const TopoShape first(BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape());
+    const TopoShape second(BRepPrimAPI_MakeBox(2.0, 3.0, 4.0).Shape());
+    PropertyPartShape single;
+    single.setValue(first);
+    EXPECT_TRUE(single.getShape().isSame(first));
+    single.setValue(second.getShape());
+    EXPECT_TRUE(single.getValue().IsSame(second.getShape()));
+    single.transformGeometry(Base::Matrix4D());
+    EXPECT_FALSE(single.getValue().IsNull());
+
+    PropertyTopoShapeList property;
+    property.setValue(first);
+    ASSERT_EQ(property.getSize(), 1);
+    EXPECT_TRUE(property[0].isSame(first));
+    property.setValues({first, second});
+    ASSERT_EQ(property.getSize(), 2);
+    EXPECT_TRUE(property[1].isSame(second));
+    property.clear();
+    EXPECT_EQ(property.getSize(), 0);
+}
+
+TEST_F(PropertyCollectionTest, filletEdgeCopyKeepsValues)
+{
+    PropertyFilletEdges source;
+    source.setValue(7, 0.25, 0.75);
+    ASSERT_EQ(source.getSize(), 1);
+    PropertyFilletEdges copy;
+    copy.Paste(source);
+    ASSERT_EQ(copy.getSize(), 1);
+    EXPECT_EQ(copy.getValues()[0], FilletElement(7, 0.25, 0.75));
+    source.setValue(8, 1.0, 1.5);
+    source.setValues({FilletElement(2, 0.4, 0.8), FilletElement(3, 0.6, 1.2)});
+    ASSERT_EQ(source.getSize(), 2);
+    EXPECT_EQ(source.getValues()[1], FilletElement(3, 0.6, 1.2));
+    EXPECT_EQ(copy.getValues()[0], FilletElement(7, 0.25, 0.75));
 }
 
 TEST_F(PropertyTopoShapeTest, testPropertyShapeCache)

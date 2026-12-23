@@ -52,6 +52,8 @@
 #include <App/Link.h>
 #include <App/Document.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentWouldBlock.h>
+#include <App/MutationClassification.h>
 #include <App/Part.h>
 
 #include <Base/Tools.h>
@@ -78,6 +80,7 @@
 #include <Mod/PartDesign/App/Body.h>
 
 #include "TaskAssemblyMessages.h"
+#include "SolverRefreshSession.h"
 
 #include "ViewProviderAssembly.h"
 #include "DragFeedback.h"
@@ -144,6 +147,10 @@ ViewProviderAssembly::ViewProviderAssembly()
 
 ViewProviderAssembly::~ViewProviderAssembly()
 {
+    if (solverRefreshSession) {
+        solverRefreshSession->cancel();
+    }
+    connectSolverUpdate.disconnect();
     if (selectionIsolation) {
         clearIsolate(true);
     }
@@ -322,12 +329,23 @@ bool ViewProviderAssembly::setEdit(int mode)
         setDragger();
         attachSelection();
 
-        updateTaskPanel(true);
-
         auto* assembly = getObject<AssemblyObject>();
-        connectSolverUpdate = assembly->signalSolverUpdate.connect([this] {
-            UpdateSolverInformation();
-        });
+        auto session = std::make_shared<SolverRefreshSession>(
+            assembly->getDocument()->getName(), assembly->getNameInDocument());
+        solverRefreshSession = session;
+        requestSolverRefresh = [session] {
+            if (!session->request()) {
+                return;
+            }
+            if (App::DocumentWouldBlock::isGuiThread()) {
+                deliverSolverRefresh(session);
+            }
+            else {
+                Gui::scheduleGuiSingleShot(0, [session]() { deliverSolverRefresh(session); });
+            }
+        };
+        connectSolverUpdate = assembly->signalSolverUpdate.connect(requestSolverRefresh);
+        updateTaskPanel(true);
 
         connectActivatedVP = getDocument()->signalActivatedViewProvider.connect(
             std::bind(
@@ -355,6 +373,12 @@ void ViewProviderAssembly::unsetEdit(int mode)
 {
     clearIsolate(true);
     if (mode == ViewProvider::Default) {
+        if (solverRefreshSession) {
+            solverRefreshSession->cancel();
+            solverRefreshSession.reset();
+        }
+        connectSolverUpdate.disconnect();
+        requestSolverRefresh = {};
         // Reject tentative placements before edit reset can commit Move part.
         if (partMoving) {
             endMove(true);
@@ -385,7 +409,6 @@ void ViewProviderAssembly::unsetEdit(int mode)
 
         updateTaskPanel(false);
 
-        connectSolverUpdate.disconnect();
         connectActivatedVP.disconnect();
 
         return;
@@ -2173,6 +2196,32 @@ void ViewProviderAssembly::UpdateSolverInformation()
     }
 }
 
+void ViewProviderAssembly::deliverSolverRefresh(const std::shared_ptr<SolverRefreshSession>& session)
+{
+    if (!session->pending() || !Gui::Application::Instance) {
+        return;
+    }
+    auto* doc = App::GetApplication().getDocument(session->documentName.c_str());
+    auto* guiDoc = doc ? Gui::Application::Instance->getDocument(doc) : nullptr;
+    if (!guiDoc || guiDoc->isAboutToClose()) {
+        return;
+    }
+    App::LivePresentationRefreshScope refresh;
+    if (!refresh.acquired() || guiDoc->deferLivePresentationUpdates()) {
+        Gui::scheduleGuiSingleShot(10, [session]() { deliverSolverRefresh(session); });
+        return;
+    }
+    auto* object = doc->getObject(session->objectName.c_str());
+    auto* view = object
+        ? freecad_cast<ViewProviderAssembly*>(guiDoc->getViewProvider(object))
+        : nullptr;
+    if (view && view->solverRefreshSession == session && view->isInEditMode()) {
+        if (session->consume()) {
+            view->UpdateSolverInformation();
+        }
+    }
+}
+
 void ViewProviderAssembly::onWorkbenchActivated(const QString& name)
 {
     bool isAssemblyWb = (name == QLatin1String("AssemblyWorkbench"));
@@ -2189,7 +2238,9 @@ void ViewProviderAssembly::updateTaskPanel(bool show)
     if (show && !taskSolver) {
         taskSolver = new TaskAssemblyMessages(this);
         taskView->addContextualPanel(taskSolver, this->getObject()->getDocument());
-        UpdateSolverInformation();
+        if (requestSolverRefresh) {
+            requestSolverRefresh();
+        }
     }
     else if (!show && taskSolver) {
         taskView->removeContextualPanel(taskSolver, this->getObject()->getDocument());

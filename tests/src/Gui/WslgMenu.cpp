@@ -14,6 +14,7 @@
 
 #include <Gui/ViewDropDocking.h>
 #include <Gui/WslgMenu.h>
+#include <src/TimeScale.h>
 
 namespace
 {
@@ -23,7 +24,7 @@ class WslgMenuTest: public ::testing::Test
 protected:
     static void SetUpTestSuite()
     {
-        if (qgetenv("QT_QPA_PLATFORM").isEmpty()) {
+        if (!qEnvironmentVariableIsSet("FC_MENU_X11_CHILD")) {
             qputenv("QT_QPA_PLATFORM", "offscreen");
         }
         static int argc = 1;
@@ -66,6 +67,11 @@ protected:
     QMenu* file = bar.addMenu(QStringLiteral("File"));
     QMenu* edit = bar.addMenu(QStringLiteral("Edit"));
 };
+
+TEST_F(WslgMenuTest, usesOffscreenPlatform)
+{
+    EXPECT_EQ(QGuiApplication::platformName(), QLatin1String("offscreen"));
+}
 
 TEST_F(WslgMenuTest, rapidSweepReleasesEachDropdownBeforeMappingTheNext)
 {
@@ -186,11 +192,10 @@ TEST_F(WslgMenuTest, ignoresHideWithoutAMatchingShow)
 #if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
 TEST_F(WslgMenuTest, doesNotInstallNativeFilterOnOffscreenPlatform)
 {
-    if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
-        const auto count = qApp->children().size();
-        EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true));
-        EXPECT_EQ(qApp->children().size(), count);
-    }
+    ASSERT_EQ(QGuiApplication::platformName(), QLatin1String("offscreen"));
+    const auto count = qApp->children().size();
+    EXPECT_FALSE(Gui::WslgMenuEventFilter::install(qApp, true));
+    EXPECT_EQ(qApp->children().size(), count);
 }
 
 TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
@@ -216,7 +221,9 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
              QStringLiteral("--gtest_filter=WslgMenuTest.nativeParentChangesOnlyWhileDropdownFits"),
              QStringLiteral("--gtest_repeat=1")}
         );
-        ASSERT_TRUE(child.waitForFinished(30000)) << child.errorString().toStdString();
+        ASSERT_TRUE(child.waitForFinished(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(30)).count())))
+            << child.errorString().toStdString();
         const auto log = child.readAllStandardOutput() + child.readAllStandardError();
         ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << log.toStdString();
         ASSERT_EQ(child.exitCode(), 0) << log.toStdString();
@@ -224,6 +231,7 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
         return;
     }
 
+    ASSERT_EQ(QGuiApplication::platformName(), QLatin1String("xcb"));
     qApp->removeEventFilter(&filter);
     auto* native = qApp->nativeInterface<QNativeInterface::QX11Application>();
     ASSERT_NE(native, nullptr);
