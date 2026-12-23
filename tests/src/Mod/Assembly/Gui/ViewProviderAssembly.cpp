@@ -5,14 +5,27 @@
 #include "TestCoverage.h"
 
 #include <cstdlib>
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 #include <QApplication>
+#include <QLabel>
+#include <QPointer>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
 #include <Base/Interpreter.h>
+#include <Base/Tools.h>
 #include <Gui/Application.h>
+#include <Gui/Control.h>
+#include <Gui/DockWindowManager.h>
 #include <Gui/Document.h>
+#include <Gui/MainWindow.h>
+#include <Gui/TaskView/TaskView.h>
+#include <Gui/View3DInventor.h>
 #include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoSwitch.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
@@ -20,6 +33,25 @@
 #include <Mod/Assembly/Gui/ViewProviderAssembly.h>
 #include <Mod/Part/App/FeaturePartBox.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
+
+namespace Assembly
+{
+// Reuse the solver's existing test friendship to provide known cache values.
+class AssemblyObjectTest
+{
+public:
+    static void setDegreesOfFreedom(AssemblyObject& object, int value)
+    {
+        object.solveResultAvailable = true;
+        object.lastSolveResult = SolveResult::Success;
+        object.lastDoF = value;
+        object.lastHasRedundancies = false;
+        object.lastHasMalformedConstraints = false;
+        object.updateSolveStatus();
+    }
+};
+}
 
 TEST(AssemblySolverRefreshTest, coalescesAndCancelsPendingRequests)
 {
@@ -197,6 +229,126 @@ TEST_F(AssemblyDragGuiTest, solverRefreshSkipsMissingTargets)
     EXPECT_TRUE(staysPending("DragExit", "DeletedAssembly"));
     EXPECT_TRUE(staysPending("DragExit", part->getNameInDocument()));
     EXPECT_TRUE(staysPending("DragExit", assembly->getNameInDocument()));
+}
+
+TEST_F(AssemblyDragGuiTest, solverPanelRefreshesLatestStateOnlyDuringEdit)
+{
+    using namespace std::chrono_literals;
+    Base::Interpreter().runString("import FreeCAD as App, FreeCADGui as Gui");
+    if (!Gui::getMainWindow()) {
+        new Gui::MainWindow;
+    }
+    if (!Gui::Control().taskPanel()) {
+        auto* manager = Gui::DockWindowManager::instance();
+        auto* tasks = manager->findRegisteredDockWindow("Std_TaskView");
+        ASSERT_NE(tasks, nullptr);
+        ASSERT_NE(manager->addDockWindow("Tasks", tasks, Qt::RightDockWidgetArea), nullptr);
+    }
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Mod/Assembly");
+    const bool solveOnRecompute = preferences->GetBool("SolveOnRecompute", true);
+    preferences->SetBool("SolveOnRecompute", false);
+    auto restorePreference = Base::ScopeGuard([&] {
+        preferences->SetBool("SolveOnRecompute", solveOnRecompute);
+    });
+
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    auto* panelDocument = App::GetApplication().newDocument("SolverPanel", "Solver panel", flags);
+    auto close = Base::ScopeGuard([] { App::GetApplication().closeDocument("SolverPanel"); });
+    auto* guiDoc = Gui::Application::Instance->getDocument(panelDocument);
+    ASSERT_NE(guiDoc, nullptr);
+    auto* view = dynamic_cast<Gui::View3DInventor*>(
+        guiDoc->createView(Gui::View3DInventor::getClassTypeId()));
+    ASSERT_NE(view, nullptr);
+    Gui::getMainWindow()->setActiveWindow(view);
+    Gui::Application::Instance->setActiveDocument(guiDoc);
+    auto* object = panelDocument->addObject<Assembly::AssemblyObject>("Assembly");
+    object->addObject<Part::Box>("Component");
+    panelDocument->recompute();
+    ASSERT_FALSE(object->isEmpty());
+    auto* provider = freecad_cast<AssemblyGui::ViewProviderAssembly*>(guiDoc->getViewProvider(object));
+    ASSERT_NE(provider, nullptr);
+    auto* lane = panelDocument->executionLane();
+    ASSERT_NE(lane, nullptr);
+    const auto guiThread = std::this_thread::get_id();
+    ASSERT_NE(lane->ownerThreadId(), guiThread);
+
+    std::vector<QString> messages;
+    // Connected before the panel, so a wrong-thread delivery fails safely before
+    // a widget is accessed. The real panel receives every valid GUI delivery.
+    fastsignals::scoped_connection observer = provider->signalSetUp.connect(
+        [&](const QString&, const QString& text, const QString&, const QString&) {
+            if (std::this_thread::get_id() != guiThread) {
+                throw std::runtime_error("solver panel update outside the GUI thread");
+            }
+            messages.push_back(text);
+        });
+
+    const auto publish = [&](std::vector<int> values) {
+        auto done = lane->postToOwner([object, values = std::move(values)] {
+            for (int value : values) {
+                Assembly::AssemblyObjectTest::setDegreesOfFreedom(*object, value);
+            }
+        });
+        std::optional<Base::PyGILStateRelease> release;
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            release.emplace();
+        }
+        if (done.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) {
+            throw std::runtime_error("solver update did not finish on the document thread");
+        }
+        done.get();
+    };
+    ASSERT_NO_THROW(publish({0}));
+    ASSERT_TRUE(guiDoc->setEdit(provider));
+    auto endEdit = Base::ScopeGuard([&] {
+        if (provider->isInEditMode()) {
+            guiDoc->resetEdit();
+        }
+    });
+    ASSERT_TRUE(provider->isInEditMode());
+    auto* taskView = Gui::Control().taskPanel();
+    ASSERT_NE(taskView, nullptr);
+    QPointer<QLabel> label = taskView->findChild<QLabel*>(QStringLiteral("labelStatus"));
+    ASSERT_TRUE(label);
+    const auto drainEvents = [] {
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCoreApplication::processEvents();
+    };
+    const auto waitFor = [&](const auto& predicate) {
+        const auto until = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
+        while (!predicate() && std::chrono::steady_clock::now() < until) {
+            drainEvents();
+        }
+        return predicate();
+    };
+    ASSERT_TRUE(waitFor([&] { return label->property("state").toString() == "fully_constrained"; }));
+    const auto initialText = label->text();
+    messages.clear();
+
+    ASSERT_NO_THROW(publish({2, 5}));
+    EXPECT_TRUE(messages.empty());
+    EXPECT_EQ(label->text(), initialText);
+    ASSERT_TRUE(waitFor([&] { return !messages.empty(); }));
+    drainEvents();
+    ASSERT_EQ(messages.size(), 1U);
+    EXPECT_EQ(label->text(), messages.front());
+    EXPECT_EQ(label->property("state").toString(), QStringLiteral("under_constrained"));
+    auto* link = taskView->findChild<QLabel*>(QStringLiteral("labelStatusLink"));
+    ASSERT_NE(link, nullptr);
+    EXPECT_EQ(link->text(), QCoreApplication::translate(
+        "AssemblyGui::ViewProviderAssembly", "%n Degrees of Freedom", nullptr, 5));
+
+    ASSERT_NO_THROW(publish({3}));
+    guiDoc->resetEdit();
+    EXPECT_FALSE(provider->isInEditMode());
+    ASSERT_NO_THROW(publish({4}));
+    drainEvents();
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    drainEvents();
+    EXPECT_EQ(messages.size(), 1U);
+    EXPECT_FALSE(label);
 }
 
 int main(int argc, char** argv)
