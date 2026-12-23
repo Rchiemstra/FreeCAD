@@ -8,6 +8,7 @@
 #include "RecoveryWriteExecutor.h"
 #include "Document.h"
 #include "MainWindow.h"
+#include "ProgressBar.h"
 #include "Utilities.h"
 
 #include <App/Application.h>
@@ -26,7 +27,12 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QMessageBox>
+#include <QPointer>
+#include <QProgressBar>
+#include <QStatusBar>
 #include <QTimer>
 #include <QScopeGuard>
 
@@ -80,23 +86,111 @@ std::string buildRecomputeCoalescingKey(const DocumentRecomputeSubmitRequest& re
     return key;
 }
 
-void scheduleDocumentCommandStatusRefresh(
-    App::DocumentRevisionIdentityBinding documentIdentity,
-    App::DocumentCommandId commandId)
+// The normal Sequencer takes control of input. A document command runs on
+// its owner thread, so its status indicator must leave the GUI interactive.
+class DocumentCommandProgress final: public QWidget
 {
-    auto commandHandle = std::make_shared<App::DocumentCommandHandle>(commandId, documentIdentity);
-    scheduleGuiSingleShot(50, [documentIdentity, commandId, commandHandle = std::move(commandHandle)] {
-        const auto snapshot = commandHandle->status();
-        if (!snapshot.terminal()) {
-            scheduleDocumentCommandStatusRefresh(documentIdentity, commandId);
+public:
+    explicit DocumentCommandProgress(QStatusBar* status)
+        : QWidget(status)
+        , layout(this)
+        , label(QCoreApplication::translate("Gui::DocumentExecutionIngress", "Updating model…"), this)
+        , bar(this)
+    {
+        layout.setContentsMargins(0, 0, 0, 0);
+        layout.addWidget(&label);
+        bar.setObjectName(QStringLiteral("documentCommandProgress"));
+        bar.setAccessibleName(label.text());
+        bar.setFixedWidth(120);
+        bar.setRange(0, 0);
+        layout.addWidget(&bar);
+        status->addPermanentWidget(this);
+    }
+
+    void updateProgress(const App::DocumentCommandSnapshot& snapshot)
+    {
+        // Edits can include an inline recompute with no feature count. Pulse
+        // until there is an actual fraction to report, including finalization.
+        if (snapshot.recompute && snapshot.recompute->totalFeatures
+            && !snapshot.recompute->terminal()) {
+            const int percent = qRound(100.0 * snapshot.progress);
+            if (bar.maximum() != 100 || bar.value() != percent) {
+                // Leave painting to the next event turn during viewport resize.
+                bar.setUpdatesEnabled(false);
+                bar.setRange(0, 100);
+                bar.setValue(percent);
+                bar.setUpdatesEnabled(true);
+            }
+        }
+        else if (bar.maximum() != 0) {
+            bar.setRange(0, 0);
+        }
+    }
+
+private:
+    QHBoxLayout layout;
+    QLabel label;
+    QProgressBar bar;
+};
+
+QStatusBar* commandStatusBar(const App::DocumentCommandHandle& command)
+{
+    auto* window = MainWindow::getInstance();
+    auto* active = App::GetApplication().getActiveDocument();
+    if (!window || !active || active->executionHandle().identity() != command.document()) {
+        return nullptr;
+    }
+    auto* status = window->statusBar();
+    // Respect the user's progress preference and give the blocking sequencer priority.
+    auto* sequencer = status->findChild<ProgressBar*>();
+    if (sequencer && (!sequencer->isUserEnabled() || !sequencer->isHidden())) {
+        return nullptr;
+    }
+    return status;
+}
+
+void scheduleDocumentCommandStatusRefresh(
+    App::DocumentCommandHandle command,
+    QPointer<DocumentCommandProgress> progress = {},
+    int delay = 100)
+{
+    // Do not flash the indicator for fast edits. Share the existing completion
+    // check and observe copied state only, without advancing the command.
+    scheduleGuiSingleShot(delay, [command, progress]() mutable {
+        const auto snapshot = command.status();
+        if (snapshot.terminal()) {
+            if (progress) {
+                progress->hide();
+                progress->deleteLater();
+            }
+            if (snapshot.state == App::DocumentCommandState::Failed) {
+                Base::Console().error(
+                    "Document {} {}: {}\n",
+                    App::documentCommandKindName(snapshot.kind),
+                    App::documentCommandStateName(snapshot.state),
+                    snapshot.diagnostic.empty() ? "no diagnostic was provided"
+                                                : snapshot.diagnostic.c_str());
+            }
             return;
         }
-        if (snapshot.state == App::DocumentCommandState::Failed) {
-            FC_ERR("Document recompute "
-                   << App::documentCommandStateName(snapshot.state) << ": "
-                   << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
-                                                   : snapshot.diagnostic));
+
+        if (auto* status = commandStatusBar(command)) {
+            // Identical recompute requests may share the same running command.
+            if (!progress && !status->findChild<QProgressBar*>(
+                    QStringLiteral("documentCommandProgress"))) {
+                progress = new DocumentCommandProgress(status);
+            }
+            if (progress) {
+                progress->updateProgress(snapshot);
+                progress->show();
+            }
         }
+        else if (progress) {
+            progress->hide();
+            progress->deleteLater();
+            progress = nullptr;
+        }
+        scheduleDocumentCommandStatusRefresh(command, progress, 50);
     });
 }
 
@@ -273,31 +367,6 @@ std::optional<std::string> copyPropertyValueFromPythonRhs(
     return stream.str();
 }
 
-namespace
-{
-
-void schedulePropertyEditCommandCompletion(
-    App::DocumentRevisionIdentityBinding documentIdentity,
-    App::DocumentCommandId commandId)
-{
-    auto commandHandle = std::make_shared<App::DocumentCommandHandle>(commandId, documentIdentity);
-    scheduleGuiSingleShot(50, [documentIdentity, commandId, commandHandle = std::move(commandHandle)] {
-        const auto snapshot = commandHandle->status();
-        if (!snapshot.terminal()) {
-            schedulePropertyEditCommandCompletion(documentIdentity, commandId);
-            return;
-        }
-        if (snapshot.state == App::DocumentCommandState::Failed) {
-            FC_ERR("Document Edit "
-                   << App::documentCommandStateName(snapshot.state) << ": "
-                   << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
-                                                   : snapshot.diagnostic));
-        }
-    });
-}
-
-}  // namespace
-
 App::DocumentCommandSubmitOutcome submitDocumentPropertyEdit(
     App::Document& document,
     std::vector<App::DocumentCommandPropertyValue> propertyValues,
@@ -316,9 +385,8 @@ App::DocumentCommandSubmitOutcome submitDocumentPropertyEdit(
     command.edit->recomputeAfterEdit = recomputeAfterEdit;
     const auto outcome = document.executionHandle().trySubmit(std::move(command));
     if (outcome.accepted() && outcome.commandId != 0) {
-        schedulePropertyEditCommandCompletion(
-            document.executionHandle().identity(),
-            outcome.commandId);
+        scheduleDocumentCommandStatusRefresh(
+            App::DocumentCommandHandle(outcome.commandId, document.executionHandle().identity()));
     }
     return outcome;
 }
@@ -780,8 +848,7 @@ App::DocumentCommandSubmitOutcome submitDocumentRecompute(
     const auto outcome = document.executionHandle().trySubmit(std::move(command));
     if (outcome.accepted() && outcome.commandId != 0) {
         scheduleDocumentCommandStatusRefresh(
-            document.executionHandle().identity(),
-            outcome.commandId);
+            App::DocumentCommandHandle(outcome.commandId, document.executionHandle().identity()));
     }
     return outcome;
 }

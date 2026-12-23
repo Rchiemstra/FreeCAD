@@ -242,6 +242,7 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         DocumentWouldBlock::throwIfGuiThread("RecomputeHandle::wait()", "RecomputeHandle::poll()");
     }
 
+    auto idleDelay = 125us;
     const auto waitStepOnOwner = [&]() -> DocumentRecomputeSnapshot {
         // Register executing-thread admission on the lane owner thread so
         // synchronous callbacks during poll/finalization (e.g. headless
@@ -253,7 +254,7 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
             return closedDocumentSnapshot();
         }
         // Pump one coordinator round on the owner thread only inside wait().
-        static_cast<void>(pinnedOwner->recomputeCoordinator().poll(_id));
+        const bool progressed = pinnedOwner->recomputeCoordinator().poll(_id);
         auto coordinatorSnapshot = pinnedOwner->recomputeCoordinator().status(_id);
         if (!coordinatorSnapshot) {
             return closedDocumentSnapshot();
@@ -266,7 +267,15 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         if (QCoreApplication::instance()) {
             QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 5);
         }
-        std::this_thread::sleep_for(2ms);
+        // A commit can immediately make another feature ready. Only back off
+        // when there was no progress, retaining the old limit for slow work.
+        if (progressed) {
+            idleDelay = 125us;
+        }
+        else {
+            std::this_thread::sleep_for(idleDelay);
+            idleDelay = std::min(idleDelay * 2, 2000us);
+        }
         return snapshot;
     };
     const bool dispatchViaLane = lane && !owner->isCollaborationOwnerThread();
