@@ -36,6 +36,7 @@
 #include <Gui/DockWidget.h>
 #include <Gui/MainWindow.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 namespace
 {
@@ -168,7 +169,8 @@ TEST(FloatingDockHooksRegression, restoresHooksBeforeFloatingDockVictim)
         }
     );
     ASSERT_TRUE(child.waitForStarted(10000)) << child.errorString().toStdString();
-    if (!child.waitForFinished(120000)) {
+    if (!child.waitForFinished(
+        static_cast<int>(tests::scaledTimeout(std::chrono::seconds(120)).count()))) {
         child.kill();
         child.waitForFinished(5000);
         FAIL() << "the floating-dock hook regression child did not finish";

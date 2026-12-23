@@ -20,6 +20,7 @@ class RecomputeCommandHandle;
 namespace Internal
 {
 struct CollaborationServiceLifetimeGate;
+struct RetainedRecomputeFacade;
 }  // namespace Internal
 
 /**
@@ -64,11 +65,14 @@ public:
      * checked between waiting rounds, including servicing marshalled GUI tasks.
      * Waiting from the command owner or a blocking marshalled callback is refused
      * because it would prevent command completion.
+     * Positive-timeout command waits are also refused during ambient property changes;
+     * a zero-timeout observation remains available.
      */
     [[nodiscard]] DocumentRecomputeSnapshot wait(
         std::chrono::milliseconds timeout = std::chrono::minutes(6));
 
 private:
+    friend struct Internal::RetainedRecomputeFacade;
     [[nodiscard]] Document* document() const noexcept;
     DocumentRecomputeSnapshot closedDocumentSnapshot() const;
     void finalizeIfTerminal(Document& document,

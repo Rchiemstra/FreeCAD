@@ -33,7 +33,40 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define Py_BUILD_CORE
+#include <Python.h>
+#if PY_MAJOR_VERSION != 3 || PY_MINOR_VERSION != 12
+#error "hgatomic Python flag offsets require CPython 3.12 headers"
+#endif
+#include <internal/pycore_interp.h>
+#include <internal/pycore_runtime.h>
 #include <valgrind/helgrind.h>
+
+/* CPython 3.12 accesses these flags with relaxed inline atomics, which
+   Helgrind cannot recognize. Do not add synchronization edges, or exclude
+   other Python memory. Controls that do not load Python need no exclusions. */
+__attribute__((constructor)) static void untrack_python_flags(void)
+{
+    _PyRuntimeState* runtime = dlsym(RTLD_DEFAULT, "_PyRuntime");
+    if (!runtime) {
+        return;
+    }
+    const char* (*get_version)(void) = dlsym(RTLD_DEFAULT, "Py_GetVersion");
+    const char* version = get_version ? get_version() : NULL;
+    const size_t n = strlen(PY_VERSION);
+    if (!version || strncmp(version, PY_VERSION, n) != 0 || version[n] != ' ') {
+        fputs("hgatomic: Python runtime and headers do not match\n", stderr);
+        _Exit(1);
+    }
+    VALGRIND_HG_DISABLE_CHECKING(&runtime->_main_interpreter.ceval.eval_breaker,
+                                 sizeof(runtime->_main_interpreter.ceval.eval_breaker));
+    VALGRIND_HG_DISABLE_CHECKING(&runtime->_main_interpreter.ceval.gil_drop_request,
+                                 sizeof(runtime->_main_interpreter.ceval.gil_drop_request));
+}
 
 #define ORDER(m) ((m) & 0xffff)
 #define ACQUIRES(m) (ORDER(m) == __ATOMIC_CONSUME || ORDER(m) == __ATOMIC_ACQUIRE \

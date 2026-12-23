@@ -99,6 +99,7 @@ FreeCAD.__unit_test__ += [
     "TestCoreGuiLinkSelection",
     "TestCoreGuiPropertyUses",
     "TestExpressionDiagnosticsGui",
+    "TestViewProxyPersistenceGui",
     "TestQuarterViewGui",
     "TestGraphicsViewWrapping",
     "TestMDIView",

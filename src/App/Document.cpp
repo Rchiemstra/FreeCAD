@@ -3290,13 +3290,14 @@ void Document::emitCollaborationChangePropertyEditor(const Property& property)
     signalChangePropertyEditor(*this, property);
 }
 
-bool Document::discardCollaborationTransientObjectNotifications(DocumentObject& object)
+bool Document::discardCollaborationTransientObjectNotifications(
+    const DocumentObject* object, const PropertyContainer* container)
 {
     const bool wasAdded = std::ranges::any_of(
         d->collaborationDeferredNotifications,
-        [&object](const CollaborationDeferredNotification& notification) {
+        [object](const CollaborationDeferredNotification& notification) {
             return notification.kind == CollaborationDeferredNotificationKind::NewObject
-                && notification.object == &object;
+                && notification.object == object;
         });
     if (!wasAdded) {
         return false;
@@ -3305,17 +3306,17 @@ bool Document::discardCollaborationTransientObjectNotifications(DocumentObject& 
     auto& notifications = d->collaborationDeferredNotifications;
     for (auto& notification : notifications) {
         auto& objects = notification.objects;
-        objects.erase(std::remove(objects.begin(), objects.end(), &object), objects.end());
+        objects.erase(std::remove(objects.begin(), objects.end(), object), objects.end());
     }
     notifications.erase(
         std::remove_if(
             notifications.begin(),
             notifications.end(),
-            [&object](const CollaborationDeferredNotification& notification) {
-                if (notification.object == &object) {
+            [object, container](const CollaborationDeferredNotification& notification) {
+                if (notification.object == object) {
                     return true;
                 }
-                return notification.propertyContainer == &object;
+                return notification.propertyContainer == container;
             }),
         notifications.end());
     return true;
@@ -10391,6 +10392,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         const bool replayRetainsCreation =
             creationRecordedByTransaction && d->undoing;
 
+        // Capture the container address while the object is still alive.
+        const PropertyContainer* const objectContainer = pcObject;
+
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {
             if (creationRecordedByTransaction) {
@@ -10449,12 +10453,12 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         // when it is still needed in Transaction::addObjectNew
         {
             std::lock_guard lock(Internal::recomputeBacklinkMutex());
-            pcObject->_recomputeBacklinkTarget->nameInDocument = nullptr;
+            retiring->nameInDocument = nullptr;
             d->objectMap.erase(pos);
         }
         d->collaborationImportNewObjects.erase(pcObject);
         if (transientObject) {
-            static_cast<void>(discardCollaborationTransientObjectNotifications(*pcObject));
+            static_cast<void>(discardCollaborationTransientObjectNotifications(pcObject, objectContainer));
         }
     }
     catch (...) {
@@ -11339,16 +11343,37 @@ void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
                              [&](const auto& entry) { return &entry->document == dependent; });
     if (found == state.participants.end()) {
         auto entry = std::make_unique<State::Participant>(*dependent);
-        if (!entry->pin || !entry->lock.owns_lock()
-            || dependent->collaborationIdentity().state != DocumentLifecycleState::Live
-            || dependent->collaborationCommitPoisoned()
-            || dependent->collaborationStableReadBlocked()
-            || dependent->collaborationLifecycleMutationBlocked()
-            || dependent->recomputeCoordinator().hasPendingWork()
-            || dependent->testStatus(Document::Restoring)) {
+        // Preserve the original short-circuit order: each predicate may inspect
+        // mutable state and must only be evaluated if earlier admission succeeded.
+        const char* reason = nullptr;
+        if (!entry->pin) {
+            reason = "lifetime pin unavailable";
+        }
+        else if (!entry->lock.owns_lock()) {
+            reason = "commit admission unavailable";
+        }
+        else if (dependent->collaborationIdentity().state != DocumentLifecycleState::Live) {
+            reason = "document lifecycle is not live";
+        }
+        else if (dependent->collaborationCommitPoisoned()) {
+            reason = "commit is poisoned";
+        }
+        else if (dependent->collaborationStableReadBlocked()) {
+            reason = "stable read blocked or mustExecute";
+        }
+        else if (dependent->collaborationLifecycleMutationBlocked()) {
+            reason = "lifecycle mutation blocked";
+        }
+        else if (dependent->recomputeCoordinator().hasPendingWork()) {
+            reason = "pending recompute work";
+        }
+        else if (dependent->testStatus(Document::Restoring)) {
+            reason = "document is restoring";
+        }
+        if (reason) {
             throw Base::RuntimeError("cannot update label references: dependent document '"
                                      + std::string(dependent->getName())
-                                     + "' has active work; retry after it ends");
+                                     + "' has active work; retry after it ends (" + reason + ")");
         }
         state.participants.push_back(std::move(entry));
     }

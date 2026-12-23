@@ -261,6 +261,42 @@ class ModuleWatchdogTests(unittest.TestCase):
                     self.assertNotEqual(rc, 0)
 
 
+class SignalStatusTests(unittest.TestCase):
+    def test_known_signal_statuses_are_normalized(self):
+        for number, name in ((6, "SIGABRT"), (7, "SIGBUS"), (8, "SIGFPE"),
+                             (9, "SIGKILL"), (11, "SIGSEGV"), (15, "SIGTERM")):
+            for rc in (-number, 128 + number):
+                with self.subTest(rc=rc):
+                    self.assertTrue(runner._died_from_signal(rc))
+                    self.assertIn(name, runner._format_rc(rc))
+                    self.assertEqual(evaluate_unit_result(rc, "")[0], 1)
+        self.assertTrue(runner._died_from_signal(-2))
+        self.assertIn("signal 2", runner._format_rc(-2))
+        self.assertTrue(runner._died_from_signal(245))
+        self.assertIn("SIGSEGV", runner._format_rc(245))
+
+    def test_other_statuses_and_timeout_are_not_signals(self):
+        for rc in (0, 1, 124, 127, 128, 129, 130, 138, 140, 255):
+            with self.subTest(rc=rc):
+                self.assertFalse(runner._died_from_signal(rc))
+                self.assertEqual(runner._format_rc(rc), str(rc))
+        self.assertEqual(evaluate_unit_result(124, "")[0], 124)
+        self.assertEqual(evaluate_unit_result(1, _ran(1))[0], 1)
+
+    def test_parallel_shell_signal_dispatches_existing_reports(self):
+        run, seen = _fake_freecad({"GuiDocument": (139, "")})
+        with mock.patch("run_gui_tests._emit_crash_reports") as emit, mock.patch(
+            "run_gui_tests._rerun_under_gdb", return_value=""
+        ) as rerun:
+            rc, _stdout, stderr = _capture_modules(run, jobs=2)
+        self.assertEqual(rc, 1)
+        self.assertIn("GuiDocument", seen)
+        self.assertIn("SIGSEGV", stderr)
+        emit.assert_called_once()
+        rerun.assert_called_once()
+        self.assertEqual(rerun.call_args.args[1], "GuiDocument")
+
+
 class ParseTests(unittest.TestCase):
     def test_parse_registered_tests_skips_preamble(self):
         names = parse_registered_tests(_listing("GuiDocument", "TestPartGui"))

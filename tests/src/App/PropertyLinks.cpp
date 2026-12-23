@@ -52,12 +52,12 @@
 #include "src/App/InitApplication.h"
 #include "App/private/PropertyLinkSetterScope.h"
 
-namespace PropertyLinksReferenceRegistry
+namespace App::PropertyLinksReferenceRegistry
 {
 
 class GeoFeature: public App::GeoFeature
 {
-    TYPESYSTEM_HEADER_WITH_OVERRIDE();
+    PROPERTY_HEADER_WITH_OVERRIDE(App::PropertyLinksReferenceRegistry::GeoFeature);
 
 public:
     App::ElementNamePair getElementName(const char* name, App::GeoFeature::ElementNameType type) const override
@@ -70,9 +70,9 @@ public:
     }
 };
 
-}  // namespace PropertyLinksReferenceRegistry
+}  // namespace App::PropertyLinksReferenceRegistry
 
-TYPESYSTEM_SOURCE(PropertyLinksReferenceRegistry::GeoFeature, App::GeoFeature)
+PROPERTY_SOURCE(App::PropertyLinksReferenceRegistry::GeoFeature, App::GeoFeature)
 
 namespace PropertyLinksReferenceRegistry
 {
@@ -626,6 +626,7 @@ protected:
     static void SetUpTestSuite()
     {
         tests::initApplication();
+        App::PropertyLinksReferenceRegistry::GeoFeature::init();
     }
 
     void SetUp() override
@@ -638,8 +639,9 @@ protected:
         ASSERT_NE(_group, nullptr);
         _group->Label.setValue("Parent");
 
-        _child = _doc->addObject<PropertyLinksReferenceRegistry::GeoFeature>("Child");
+        _child = _doc->addObject<App::PropertyLinksReferenceRegistry::GeoFeature>("Child");
         ASSERT_NE(_child, nullptr);
+        ASSERT_EQ(_child->getTypeId(), App::PropertyLinksReferenceRegistry::GeoFeature::getClassTypeId());
         _child->Label.setValue("Child");
         _group->addObject(_child);
 
@@ -764,6 +766,8 @@ TEST_F(PropertyLinksReferenceRegistryTest, GetElementReferencesReturnsSnapshotAc
 
 TEST_F(PropertyLinksReferenceRegistryTest, UpdateLabelReferencesCopiesEveryRegisteredProperty)
 {
+    ASSERT_EQ(_ownerA->LinkSub.getSubValues(), (std::vector<std::string> {"$Child.;Face1"}));
+    ASSERT_EQ(_ownerB->LinkSub.getSubValues(), (std::vector<std::string> {"$Child.;Face1"}));
     auto updates = App::PropertyLinkBase::updateLabelReferences(_child, "Renamed");
     ASSERT_EQ(updates.size(), 2U);
     for (const auto& entry : updates) {
@@ -771,7 +775,7 @@ TEST_F(PropertyLinksReferenceRegistryTest, UpdateLabelReferencesCopiesEveryRegis
         auto* copy = dynamic_cast<App::PropertyLinkSub*>(entry.second.get());
         ASSERT_NE(copy, nullptr);
         ASSERT_EQ(copy->getSubValues().size(), 1U);
-        EXPECT_EQ(copy->getSubValues().front(), "$Renamed.Face1");
+        EXPECT_EQ(copy->getSubValues().front(), "$Renamed.;Face1");
     }
 
     EXPECT_TRUE(App::PropertyLinkBase::updateLabelReferences(_group, "Renamed").empty());

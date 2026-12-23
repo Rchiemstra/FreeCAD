@@ -6,6 +6,7 @@ add_subdirectory(propertyeditor)
 # These Qt components have no document dependency. Keep their input/lifetime
 # and queued-wake regressions isolated from the complete native GUI test binary.
 add_executable(ViewDropDocking_tests_run
+        ViewDropDockingMain.cpp
         ViewDropDocking.cpp
         WslgMenu.cpp
         ${CMAKE_SOURCE_DIR}/src/Gui/WslgMenu.cpp
@@ -14,7 +15,7 @@ add_executable(ViewDropDocking_tests_run
 target_include_directories(ViewDropDocking_tests_run PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(ViewDropDocking_tests_run PRIVATE FreeCADGui_EXPORTS)
 target_link_libraries(ViewDropDocking_tests_run PRIVATE
-        GTest::gtest_main Qt6::Widgets Qt6::Test Qt6::OpenGLWidgets)
+        GTest::gtest Qt6::Widgets Qt6::Test Qt6::OpenGLWidgets)
 
 # Standard C++ GTest tests
 add_executable(Gui_tests_run
@@ -78,6 +79,7 @@ add_executable(Gui_tests_run
         SoDatumLabel.cpp
         WindowLayout.cpp
         ViewProviderDoubleClick.cpp
+        ViewProviderPythonRestore.cpp
         NativeGesturePinchTest.cpp
         NavigationAnimator.cpp
         SoTransformDragger.cpp

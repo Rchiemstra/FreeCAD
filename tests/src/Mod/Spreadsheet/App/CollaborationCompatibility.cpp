@@ -982,7 +982,8 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest,
                     EXPECT_EQ(_sheet->getPropertyByName("NativeAlias"), nullptr);
                     EXPECT_EQ(_sheet->getPropertyByName("A1"), canonical);
                     App::CellAddress mapped;
-                    EXPECT_FALSE(_sheet->getCellAddress(canonical, mapped));
+                    EXPECT_TRUE(_sheet->getCellAddress(canonical, mapped));
+                    EXPECT_EQ(mapped, App::CellAddress("A1"));
                 }
             });
     EXPECT_FALSE(_sheet->removeDynamicProperty("NativeAlias"));
@@ -1702,6 +1703,69 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, cellClearRetiresAddressMapping
     _sheet->clear(App::CellAddress("A1"));
     EXPECT_FALSE(_sheet->getCellAddress(cache, address));
     EXPECT_EQ(_sheet->getPropertyByName("A1"), nullptr);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, clearReplaceCellUndoRedoKeepsAddressMapping)
+{
+    _sheet->setCell("A1", "40");
+    ASSERT_TRUE(_document->recompute());
+
+    _document->openTransaction("Clear and replace cell");
+    _sheet->clear(App::CellAddress("A1"));
+    _sheet->setCell("A1", "72");
+    _document->commitTransaction();
+    ASSERT_TRUE(_document->recompute());
+
+    const auto expectValue = [this](long expected) {
+        auto* property = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A1"));
+        ASSERT_NE(property, nullptr);
+        EXPECT_EQ(property->getValue(), expected);
+        App::CellAddress address;
+        ASSERT_TRUE(_sheet->getCellAddress(property, address));
+        EXPECT_EQ(address, App::CellAddress("A1"));
+    };
+    expectValue(72);
+    ASSERT_TRUE(_document->undo());
+    ASSERT_TRUE(_document->recompute());
+    expectValue(40);
+    ASSERT_TRUE(_document->redo());
+    ASSERT_TRUE(_document->recompute());
+    expectValue(72);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, lockedCellClearRetainsAddressMapping)
+{
+    _sheet->setCell("A1", "40");
+    ASSERT_TRUE(_document->recompute());
+    auto* property = _sheet->getPropertyByName("A1");
+    ASSERT_NE(property, nullptr);
+    property->setStatus(App::Property::LockDynamic, true);
+    _sheet->clear(App::CellAddress("A1"));
+    EXPECT_EQ(_sheet->getPropertyByName("A1"), property);
+    App::CellAddress address;
+    EXPECT_TRUE(_sheet->getCellAddress(property, address));
+    EXPECT_EQ(address, App::CellAddress("A1"));
+    property->setStatus(App::Property::LockDynamic, false);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, lockedCellTypeChangeRetainsAddressMapping)
+{
+    _sheet->setCell("A1", "40");
+    ASSERT_TRUE(_document->recompute());
+    auto* property = freecad_cast<App::PropertyInteger*>(_sheet->getPropertyByName("A1"));
+    ASSERT_NE(property, nullptr);
+    const App::CellAddress cell("A1");
+    App::CellAddress address;
+    ASSERT_TRUE(_sheet->getCellAddress(property, address));
+    ASSERT_EQ(address, cell);
+
+    property->setStatus(App::Property::LockDynamic, true);
+    _sheet->setCell("A1", "text");
+    _document->recompute();
+    EXPECT_EQ(_sheet->getPropertyByName("A1"), property);
+    EXPECT_TRUE(_sheet->getCellAddress(property, address));
+    EXPECT_EQ(address, cell);
+    property->setStatus(App::Property::LockDynamic, false);
 }
 
 TEST_F(SpreadsheetCollaborationCompatibilityTest, cellHistoryRetiresAddressMapping)

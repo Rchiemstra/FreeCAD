@@ -441,6 +441,9 @@ public:
 
 private:
     friend struct DocumentHandle::State;
+    friend class DocumentHandle;
+    DocumentCommandSubmitOutcome trySubmitRetained(
+        DocumentCommand command, std::shared_ptr<Internal::DocumentCommandReceipt>* receipt);
     friend class Internal::DocumentExecutionLaneTestAccess;
     // Both the App and Spreadsheet test targets use the property fixture.
     friend class Internal::PropertyTestCloseAdmission;

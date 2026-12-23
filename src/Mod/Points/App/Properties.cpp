@@ -65,6 +65,7 @@ int PropertyGreyValueList::getSize() const
 
 void PropertyGreyValueList::setValue(float lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = lValue;
@@ -73,6 +74,7 @@ void PropertyGreyValueList::setValue(float lValue)
 
 void PropertyGreyValueList::setValues(const std::vector<float>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = values;
     hasSetValue();
@@ -176,6 +178,7 @@ App::Property* PropertyGreyValueList::Copy() const
 
 void PropertyGreyValueList::Paste(const App::Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyGreyValueList&>(from)._lValueList;
     hasSetValue();
@@ -233,6 +236,7 @@ int PropertyNormalList::getSize() const
 
 void PropertyNormalList::setValue(const Base::Vector3f& lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = lValue;
@@ -241,6 +245,7 @@ void PropertyNormalList::setValue(const Base::Vector3f& lValue)
 
 void PropertyNormalList::setValue(float x, float y, float z)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0].Set(x, y, z);
@@ -249,6 +254,7 @@ void PropertyNormalList::setValue(float x, float y, float z)
 
 void PropertyNormalList::setValues(const std::vector<Base::Vector3f>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = values;
     hasSetValue();
@@ -348,6 +354,7 @@ App::Property* PropertyNormalList::Copy() const
 
 void PropertyNormalList::Paste(const App::Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyNormalList&>(from)._lValueList;
     hasSetValue();
@@ -380,6 +387,7 @@ void PropertyNormalList::transformGeometry(const Base::Matrix4D& mat)
         }
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // Rotate the normal vectors
@@ -434,6 +442,7 @@ PropertyCurvatureList::PropertyCurvatureList() = default;
 
 void PropertyCurvatureList::setValue(const CurvatureInfo& lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = lValue;
@@ -442,6 +451,7 @@ void PropertyCurvatureList::setValue(const CurvatureInfo& lValue)
 
 void PropertyCurvatureList::setValues(const std::vector<CurvatureInfo>& lValues)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = lValues;
     hasSetValue();
@@ -514,6 +524,7 @@ void PropertyCurvatureList::transformGeometry(const Base::Matrix4D& mat)
         }
     }
 
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
 
     // Rotate the principal directions
@@ -626,6 +637,7 @@ App::Property* PropertyCurvatureList::Copy() const
 
 void PropertyCurvatureList::Paste(const App::Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     const PropertyCurvatureList& prop = dynamic_cast<const PropertyCurvatureList&>(from);
     this->_lValueList = prop._lValueList;

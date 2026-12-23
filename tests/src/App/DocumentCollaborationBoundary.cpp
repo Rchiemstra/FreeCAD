@@ -39,6 +39,7 @@
 #include <App/CollaborationRegistry.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentFileWriter.h>
 #include <App/DocumentObject.h>
@@ -61,6 +62,18 @@
 #include <src/App/InitApplication.h>
 #include <src/Gui/MainThreadHooks.h>
 #include <src/TimeScale.h>
+
+namespace App::Internal
+{
+class DocumentCollaborationConcurrencyTestAccess
+{
+public:
+    static std::recursive_mutex& commitMutex(Document& document) noexcept
+    {
+        return document.collaborationCommitMutex();
+    }
+};
+}
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 namespace App::Internal
@@ -1329,6 +1342,68 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_EQ(otherDocument.document->getAvailableUndos(), 0);
     EXPECT_STREQ(first->Label.getValue(), "Before first");
     EXPECT_STREQ(second->Label.getValue(), "Before second");
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCanCloseUnrelatedDocument)
+{
+    ScopedApplicationDocument otherDocument("transactionObserverOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto* target = document()->addObject<App::FeatureTest>("TransactionTarget");
+    ASSERT_NE(target, nullptr);
+
+    auto& application = App::GetApplication();
+    const auto id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary", .temporary = true}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document()->getBookedTransactionID(), id);
+    ASSERT_NE(otherDocument.document->getBookedTransactionID(), id);
+    application.setTransactionName(id, App::TransactionName {.name = "renamed", .temporary = false});
+
+    bool observerCalled = false;
+    bool closeSucceeded = false;
+    const fastsignals::scoped_connection observer = document()->signalCommitTransaction.connect(
+        [&](const App::Document&) {
+            observerCalled = true;
+            closeSucceeded = application.closeDocument(otherDocument.name.c_str());
+        }
+    );
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_TRUE(observerCalled);
+    ASSERT_TRUE(closeSucceeded);
+    otherDocument.document = nullptr;
+    EXPECT_EQ(application.getDocument(otherDocument.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionRenamesPendingDocumentHistory)
+{
+    auto* target = document()->addObject<App::FeatureTest>("DescriptionTarget");
+    ASSERT_NE(target, nullptr);
+    document()->clearUndos();
+    auto& application = App::GetApplication();
+    const auto id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary description", .temporary = true}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document()->getBookedTransactionID(), id);
+    ASSERT_TRUE(application.transactionTmpName(id));
+
+    application.setTransactionDescription(
+        id,
+        App::TransactionDescription {
+            .initiator = document(),
+            .name = {.name = "final description", .temporary = false}
+        }
+    );
+    EXPECT_EQ(application.getTransactionName(id), "final description");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_EQ(document()->getAvailableUndoNames(), std::vector<std::string> {"final description"});
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    ASSERT_TRUE(document()->undo());
+    EXPECT_STRNE(target->Label.getValue(), "changed");
 }
 
 TEST(DocumentCollaborationBoundaryInventory, mixedPythonRouteControlsRejectMissingSafeguards)
@@ -5655,6 +5730,204 @@ TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusalPreservesBothDocumentLa
     EXPECT_TRUE(App::GetApplication().closeAllDocuments());
     EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
     EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, lifetimeHandleReacquiresOnlyExactLiveIdentity)
+{
+    auto& application = App::GetApplication();
+    const auto handles = App::Internal::DocumentLifetimeHandle::snapshot(application);
+    const auto handle = std::find_if(handles.begin(), handles.end(), [&](const auto& candidate) {
+        return candidate.name() == document()->getName();
+    });
+    ASSERT_NE(handle, handles.end());
+    auto access = handle->admit();
+    ASSERT_TRUE(access);
+    EXPECT_EQ(access->document(), document());
+    const auto identity = access->identity();
+    access.reset();
+    auto same = handle->admit(identity);
+    ASSERT_TRUE(same);
+    EXPECT_EQ(same->document(), document());
+    same.reset();
+    auto wrong = identity;
+    ++wrong.lifecycleEpoch;
+    EXPECT_FALSE(handle->admit(wrong));
+
+    auto gate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    auto unavailable = handle->admit(identity);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    EXPECT_FALSE(unavailable);
+    EXPECT_TRUE(handle->admit(identity));
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllPinsEveryDocumentDuringPreflightCallbacks)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllPinned");
+    ASSERT_NE(later.document, nullptr);
+    auto firstGate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    auto laterGate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(firstGate);
+    ASSERT_TRUE(laterGate);
+    // Force a safe refusal on both base and head after the callbacks.
+    auto blocker = App::propertyLinkPinLifetimeGate(laterGate);
+    ASSERT_TRUE(blocker);
+    bool callbackCalled = false;
+    bool allPinned = true;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document&) {
+                    callbackCalled = true;
+                    std::scoped_lock lock(firstGate->mutex, laterGate->mutex);
+                    allPinned = allPinned && firstGate->activeAccesses > 0
+                        && laterGate->activeAccesses > 1;
+                });
+        EXPECT_FALSE(application.closeAllDocuments());
+    }
+    EXPECT_TRUE(callbackCalled);
+    EXPECT_TRUE(allPinned);
+    blocker.reset();
+    EXPECT_TRUE(application.closeAllDocuments());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesUnavailableLifetimeGate)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllUnavailable");
+    ASSERT_NE(later.document, nullptr);
+    auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    // Keep an existing admission so the unmodified batch path also refuses
+    // without deleting any document when run against this regression test.
+    auto held = App::propertyLinkPinLifetimeGate(gate);
+    ASSERT_TRUE(held);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    bool callbackCalled = false;
+    bool closed = false;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document&) { callbackCalled = true; });
+        closed = application.closeAllDocuments();
+    }
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    held.reset();
+    EXPECT_FALSE(closed);
+    EXPECT_FALSE(callbackCalled);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_TRUE(application.closeAllDocuments());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesGateSealedDuringPreflightCallbacks)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllSealedDuringCallback");
+    ASSERT_NE(later.document, nullptr);
+    auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    bool callbackCalled = false;
+    bool closed = false;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document&) {
+                    callbackCalled = true;
+                    std::lock_guard lock(gate->mutex);
+                    gate->sealed = true;
+                });
+        closed = application.closeAllDocuments();
+    }
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    EXPECT_TRUE(callbackCalled);
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_TRUE(application.closeAllDocuments());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesBusySerializationAfterPreflight)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllBusySerialization");
+    ASSERT_NE(later.document, nullptr);
+    std::promise<void> acquired;
+    std::promise<void> release;
+    auto ready = acquired.get_future();
+    auto releaseSignal = release.get_future();
+    std::thread owner;
+    bool callbackCalled = false;
+    bool closed = false;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document& observed) {
+                    if (&observed != later.document || callbackCalled) {
+                        return;
+                    }
+                    callbackCalled = true;
+                    owner = std::thread([&] {
+                        std::lock_guard lock(
+                            App::Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(
+                                *later.document));
+                        acquired.set_value();
+                        releaseSignal.wait();
+                    });
+                    ready.wait();
+                });
+        closed = application.closeAllDocuments();
+    }
+    release.set_value();
+    if (owner.joinable()) {
+        owner.join();
+    }
+    EXPECT_TRUE(callbackCalled);
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_TRUE(application.closeAllDocuments());
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllGuiAdmissionRefusesOtherThreadAccessAndRollsBack)

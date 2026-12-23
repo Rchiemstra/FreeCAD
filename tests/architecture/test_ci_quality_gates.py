@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.sax.saxutils import escape
 
 import yaml
 
@@ -34,6 +35,39 @@ def _load_module(name: str, path: Path):
 class WorkflowQualityGateTests(unittest.TestCase):
     def load_workflow(self, name: str) -> dict:
         return yaml.safe_load((WOODPECKER / name).read_text(encoding="utf-8"))
+
+    def test_memcheck_inventory_retains_build_reports_and_lists_helpers(self):
+        checker = CI_SCRIPTS / "check-valgrind-results.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            build.mkdir()
+            own, helper = build / "program", root / "helper"
+            own.touch()
+            helper.touch()
+            expect = root / "expect.txt"
+            expect.write_text("scenario\n", encoding="utf-8")
+
+            def report(path, exe, error=""):
+                path.write_text(
+                    f"<valgrindoutput><args><argv><exe>{escape(str(exe))}</exe></argv></args>"
+                    f"<status><state>FINISHED</state></status>{error}</valgrindoutput>",
+                    encoding="utf-8",
+                )
+
+            first, second = root / "scenario.1.xml", root / "scenario.2.xml"
+            error = "<error><kind>InvalidRead</kind></error>"
+            args = [sys.executable, str(checker), "inventory", "--tool", "memcheck",
+                    "--build-dir", str(build), "--reports", str(root), "--expect", str(expect)]
+            report(first, own)
+            report(second, helper, error)
+            result = subprocess.run(args, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("system helper", result.stdout)
+            report(second, own, error)
+            result = subprocess.run(args, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("unsuppressed memcheck error", result.stderr)
 
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
         # The heavy workflows run for the same pull requests as ci.yml, but only
@@ -219,6 +253,22 @@ class WorkflowQualityGateTests(unittest.TestCase):
         self.assertNotIn("depends_on", self.load_workflow("ci-build-address.yml"))
         self.assertNotIn("cmake", (CI_SCRIPTS / "freecad-valgrind.sh").read_text(encoding="utf-8"))
 
+    def test_heavy_builds_and_their_tests_are_pinned_to_the_same_host(self):
+        # Artifacts live on the machine that built them, so a consumer on another
+        # agent cannot find them. The plain ci workflow must run on any agent.
+        hosts = {"ci-build-debug.yml": "b6g9wm3"}
+        hosts.update({f"ci-build-{mode}.yml": "b5ywjn3" for mode in ("address", "tsan", "ubsan")})
+        for name, host in hosts.items():
+            self.assertEqual(self.load_workflow(name)["labels"]["host"], host, name)
+        for path in sorted(WOODPECKER.glob("*.yml")):
+            workflow = self.load_workflow(path.name)
+            if path.name in hosts:
+                continue
+            producers = [f"{p}.yml" for p in workflow.get("depends_on", []) if f"{p}.yml" in hosts]
+            expected = {hosts[p] for p in producers}
+            self.assertLessEqual(len(expected), 1, path.name)
+            self.assertEqual({workflow["labels"].get("host")} - {None}, expected, path.name)
+
     def test_test_phase_does_not_compile_and_ubsan_build_uses_its_own_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -296,6 +346,54 @@ class WorkflowQualityGateTests(unittest.TestCase):
         for fname in ("ubsan.supp", "lsan.supp", "tsan.supp"):
             path = CI_SCRIPTS / "sanitizers" / fname
             self.assertTrue(path.is_file(), f"missing suppression file: {path}")
+
+    def test_run_gtest_routes_docking_offscreen_and_preserves_other_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            python = path / "python3"
+            python.write_text('#!/bin/sh\nprintf "%s\\n" "$QT_QPA_PLATFORM"\n', encoding="utf-8")
+            python.chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{path}{os.pathsep}{os.environ['PATH']}",
+                QT_QPA_PLATFORM="xcb",
+            )
+            for name, expected in (
+                ("ViewDropDocking_tests_run", "offscreen"),
+                ("Base_tests_run", "xcb"),
+            ):
+                with self.subTest(binary=name):
+                    binary = path / name
+                    binary.touch()
+                    result = subprocess.run(
+                        [
+                            "sh",
+                            str(CI_SCRIPTS / "run-gtest.sh"),
+                            str(binary),
+                            "*",
+                            str(path / "result"),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
+        runner = (CI_SCRIPTS / "run-gtest.sh").read_text(encoding="utf-8")
+        self.assertIn("Gui_tests_run|GuiShutdown_tests_run|*Gui*_tests_run)", runner)
+        self.assertIn('env QT_QPA_PLATFORM=xcb /usr/bin/xvfb-run', runner)
+
+    def test_docking_fixtures_force_offscreen_before_application_creation(self):
+        for name in ("ViewDropDocking.cpp", "OpenGLViewportResize.cpp"):
+            with self.subTest(fixture=name):
+                source = (ROOT / "tests/src/Gui" / name).read_text(encoding="utf-8")
+                self.assertRegex(
+                    source,
+                    r'static void SetUpTestSuite\(\)\s*\{\s*'
+                    r'qputenv\("QT_QPA_PLATFORM",\s*"offscreen"\);',
+                )
 
     def test_every_runner_starts_view_drop_docking_offscreen(self):
         # The fixture models the offscreen backend's two-pixel window frame.

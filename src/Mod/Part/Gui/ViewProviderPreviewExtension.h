@@ -59,6 +59,7 @@ public:
 
     SoPreviewShape();
     static void initClass();
+    void updateLineMaterialIndices();
 
     SoSFColor color;
     SoSFFloat transparency;

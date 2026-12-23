@@ -96,10 +96,12 @@ if [ "$tool" = "memcheck" ]; then
   # inventory compares them with valgrind/possibly-lost-baseline.txt. Still
   # reachable blocks stay out: they made up most of a 240 MB GUI report.
   common_flags="$common_flags --leak-check=full --show-leak-kinds=definite,indirect,possible --errors-for-leak-kinds=definite,indirect --track-origins=yes"
-  # These two children exist to crash, hang or be killed, so their reports
+  # The first two children exist to crash, hang or be killed, so their reports
   # would always be unfinished. They check the parent, which stays traced, as
-  # does the real FreeCADCmd worker.
-  child_flags="$child_flags '--trace-children-skip=*/GeometryProcessTestWorker*'"
+  # does the real FreeCADCmd worker. The X server that WslgMenuTest starts
+  # through xvfb-run is killed the same way, while its xkbcomp still runs. The
+  # test program that xvfb-run starts stays traced.
+  child_flags="$child_flags '--trace-children-skip=*/GeometryProcessTestWorker*,*/Xvfb'"
   child_flags="$child_flags '--trace-children-skip-by-arg=--isolated-mode=harness_timeout_probe'"
   # A forked child holds a copy of the heap, but not the threads that own parts
   # of it, so its leak check reports blocks that the parent still uses. A child
@@ -132,6 +134,8 @@ if [ "$tool" = "memcheck" ]; then
   common_flags="$common_flags --keep-debuginfo=yes"
 else
   common_flags="$common_flags --error-exitcode=99"
+  # Allow test hang deadlines for the slowdown under Helgrind.
+  export FREECAD_TEST_TIME_SCALE=60
   # The isolated recompute venue starts tests/FreeCADCmd and waits 30 s for
   # its heartbeat, which never arrives under Helgrind. The child runs
   # natively here; memcheck still traces it.
@@ -141,9 +145,13 @@ else
   # reports as FATAL. A silent child writes nothing until it execs a traced
   # program. Cost: code a child runs after fork without exec is not checked.
   child_flags="$child_flags --child-silent-after-fork=yes"
+  # The debug build and this job use the same pinned CI image, including its
+  # Python headers and library. The shim checks the runtime version as well.
   # Acquire/release annotations for libatomic calls; see the file header.
+  python_includes=$(python3.12-config --includes)
+  # shellcheck disable=SC2086
   gcc -O2 -fPIC -shared -Wall -Wextra -Werror -o "$reports/hgatomic.so" \
-    "$script_dir/valgrind/hgatomic.c"
+    $python_includes "$script_dir/valgrind/hgatomic.c" -ldl
   preload="LD_PRELOAD=$reports/hgatomic.so"
   # Qt's own locks are futexes that Helgrind cannot see, so every thread Qt
   # starts for itself produced Qt-internal races: the xcb event reader and the
@@ -251,7 +259,7 @@ report_rc=0
 if [ "$tool" = "memcheck" ]; then
   printf '%s\n' "\$name" > "$reports/\$name.expect"
   python3 "$script_dir/check-valgrind-results.py" inventory \\
-    --tool memcheck --reports "$reports" --expect "$reports/\$name.expect" || report_rc=1
+    --tool memcheck --build-dir "$build_dir" --reports "$reports" --expect "$reports/\$name.expect" || report_rc=1
 fi
 if [ "\$rc" -ne 0 ] || [ "\$report_rc" -ne 0 ]; then
   tail -n 40 "\$log" >&2 || true
@@ -330,6 +338,7 @@ if [ "$tool" = "helgrind" ]; then
 elif [ "$scope" = "pull-request" ]; then
   export VALGRIND_REPORTS="$reports"
   export VALGRIND_LAUNCH="$launch_dir"
+  export VALGRIND_BUILD_DIR="$build_dir"
   # Only a pull request may leave something out. Other events can also carry a
   # branch name, and must run everything.
   case "${CI_PIPELINE_EVENT:-}" in
@@ -349,7 +358,7 @@ elif [ "$scope" = "pull-request" ]; then
   done < "$reports/memcheck-plan.txt"
   reap
   python3 "$script_dir/check-valgrind-results.py" inventory \
-    --tool memcheck --reports "$reports" --expect "$expect" \
+    --tool memcheck --build-dir "$build_dir" --reports "$reports" --expect "$expect" \
     --possibly-lost-baseline "$script_dir/valgrind/possibly-lost-baseline.txt" || pool_rc=1
 else
   # One suite after the other, each with its own report name. A failed suite
@@ -387,7 +396,7 @@ else
   # The longest one last: if the pipeline limit cuts it off, the others are done.
   run_suite gui "$script_dir/freecad-e2e.sh"
   python3 "$script_dir/check-valgrind-results.py" inventory \
-    --tool memcheck --reports "$reports" --expect "$expect" \
+    --tool memcheck --build-dir "$build_dir" --reports "$reports" --expect "$expect" \
     --possibly-lost-baseline "$script_dir/valgrind/possibly-lost-baseline.txt" || pool_rc=1
 fi
 

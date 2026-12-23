@@ -121,6 +121,21 @@ SoPreviewShape::SoPreviewShape()
     SoSeparator::addChild(annotation);
 }
 
+void SoPreviewShape::updateLineMaterialIndices()
+{
+    // PER_FACE_INDEXED preserves the dashed line pattern and needs one index per line.
+    int lineCount = 0;
+    for (int i = 0; i < lineset->coordIndex.getNum(); ++i) {
+        if (lineset->coordIndex[i] < 0) {
+            ++lineCount;
+        }
+    }
+    lineset->materialIndex.setNum(lineCount);
+    for (int i = 0; i < lineCount; ++i) {
+        lineset->materialIndex.set1Value(i, 0);
+    }
+}
+
 void SoPreviewShape::initClass()
 {
     SO_NODE_INIT_CLASS(SoPreviewShape, SoFCShape, "SoFCShape");
@@ -312,24 +327,6 @@ void ViewProviderPreviewExtension::updatePreviewShape(Part::TopoShape shape, SoP
         );
 
         updatePreviewShape(preview, {});
-    }
-
-    // For some reason line patterns are not rendered correctly if material binding is set to
-    // anything other than PER_FACE. PER_FACE material binding seems to require materialIndex per
-    // each distinct edge. Until that is fixed, this code forces each edge to use the first
-    // material.
-    unsigned lineCoordsCount = preview->lineset->coordIndex.getNum();
-    unsigned lineCount = 1;
-
-    for (unsigned i = 0; i < lineCoordsCount; ++i) {
-        if (preview->lineset->coordIndex[i] < 0) {
-            lineCount++;
-        }
-    }
-
-    preview->lineset->materialIndex.setNum(lineCount);
-    for (unsigned i = 0; i < lineCount; ++i) {
-        preview->lineset->materialIndex.set1Value(i, 0);
     }
 }
 
