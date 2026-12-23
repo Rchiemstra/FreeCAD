@@ -66,6 +66,7 @@ PropertyPartShape::~PropertyPartShape() = default;
 
 void PropertyPartShape::setValue(const TopoShape& sh)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Shape = sh;
     auto obj = freecad_cast<App::DocumentObject*>(getContainer());
@@ -96,6 +97,7 @@ void PropertyPartShape::setValue(const TopoShape& sh)
 
 void PropertyPartShape::setValue(const TopoDS_Shape& sh, bool resetElementMap)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     auto obj = dynamic_cast<App::DocumentObject*>(getContainer());
     if (obj) {
@@ -172,6 +174,7 @@ Base::Matrix4D PropertyPartShape::getTransform() const
 
 void PropertyPartShape::transformGeometry(const Base::Matrix4D& rclTrf)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _Shape.transformGeometry(rclTrf);
     hasSetValue();
@@ -558,6 +561,7 @@ void PropertyPartShape::Restore(Base::XMLReader& reader)
     }
 
     if (!shape.isNull() || !_Shape.isNull()) {
+        ValueChangeGuard valueChange(*this);
         aboutToSetValue();
         _Shape.setShape(shape.getShape(), false);
         hasSetValue();
@@ -914,6 +918,7 @@ PropertyShapeHistory::~PropertyShapeHistory() = default;
 
 void PropertyShapeHistory::setValue(const ShapeHistory& sh)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = sh;
@@ -922,6 +927,7 @@ void PropertyShapeHistory::setValue(const ShapeHistory& sh)
 
 void PropertyShapeHistory::setValues(const std::vector<ShapeHistory>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = values;
     hasSetValue();
@@ -956,6 +962,7 @@ App::Property* PropertyShapeHistory::Copy() const
 
 void PropertyShapeHistory::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyShapeHistory&>(from)._lValueList;
     hasSetValue();
@@ -971,6 +978,7 @@ PropertyFilletEdges::~PropertyFilletEdges() = default;
 
 void PropertyFilletEdges::setValue(int id, double r1, double r2)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0].edgeid = id;
@@ -981,6 +989,7 @@ void PropertyFilletEdges::setValue(int id, double r1, double r2)
 
 void PropertyFilletEdges::setValues(const std::vector<FilletElement>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = values;
     hasSetValue();
@@ -1069,6 +1078,7 @@ App::Property* PropertyFilletEdges::Copy() const
 
 void PropertyFilletEdges::Paste(const Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyFilletEdges&>(from)._lValueList;
     hasSetValue();
