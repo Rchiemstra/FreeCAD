@@ -31,6 +31,7 @@
 #include "Property.h"
 #include "Document.h"
 #include "DocumentObject.h"
+#include "MutationClassification.h"
 #include <Base/PyWrapParseTupleAndKeywords.h>
 
 #include <boost/iostreams/device/array.hpp>
@@ -712,6 +713,9 @@ PyObject* PropertyContainerPy::restorePropertyContent(PyObject* args)
         return nullptr;
     }
 
+    CollaborationPropertyMutationScope mutationScope(
+        documentFromPropertyContainer(getPropertyContainerPtr())
+    );
     ScopedPythonBuffer buf;
     if (buf.acquire(buffer, PyBUF_SIMPLE) < 0) {
         return nullptr;
@@ -783,6 +787,9 @@ int PropertyContainerPy::setCustomAttributes(const char* attr, PyObject* obj)
         // Conversion hooks inside setPyObject() run before aboutToSetValue().
         Document::PropertyMutationFrameGuard frameGuard(
             getPropertyContainerPtr()->propertyMutationGuardDocument()
+        );
+        CollaborationPropertyMutationScope mutationScope(
+            documentFromPropertyContainer(getPropertyContainerPtr())
         );
         prop->setPyObject(obj);
         return 1;

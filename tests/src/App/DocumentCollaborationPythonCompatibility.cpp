@@ -14,6 +14,7 @@
 #include "App/DocumentObserverPython.h"
 #include "App/DocumentPy.h"
 #include "App/DocumentRevisionIndex.h"
+#include "App/DocumentWouldBlock.h"
 #include "App/FeatureTest.h"
 #include "App/MainThreadSignal.h"
 #include "App/MergeDocuments.h"
@@ -4097,6 +4098,56 @@ TEST_F(DocumentCollaborationPythonCompatibilityTest,
     EXPECT_STREQ(PyUnicode_AsUTF8(PyDict_GetItemString(result.get(), "status")), "Committed");
     EXPECT_EQ(probe.calls, 1);
     EXPECT_EQ(_target->Label.getStrValue(), "Compatibility callback");
+}
+
+TEST_F(DocumentCollaborationPythonCompatibilityTest,
+       asyncCompatibilityWaitRefusesAmbientSetterWithoutConsumingReadyResult)
+{
+    const auto name = App::GetApplication().getUniqueDocumentName("asyncSetterWait");
+    ScopedDocumentClose closeForeign(name);
+    auto* foreign = App::GetApplication().newDocument(name.c_str());
+    auto* target = foreign->addObject<App::FeatureTest>("ForeignTarget");
+    CallbackProbe probe;
+    probe.target = target;
+    bool refused = false;
+    bool retryBusy = false;
+    auto work = _document->executionLane()->postToOwner([&] {
+        Base::PyGILStateLocker gil;
+        PyObjectRef document(foreign->getPyObject());
+        probe.document = document.get();
+        PyObjectRef callback(makeCompatibilityCallback(probe));
+        return _document->collaborationService().serializeCompatibilityCallback([&] {
+            if (!document.get() || !callback.get()) {
+                PyErr_Clear();
+                return;
+            }
+            // A foreign dispatch from this serialized callback returns a settled
+            // Busy result, so the baseline wait is safe and cannot block.
+            PyObjectRef handle(PyObject_CallMethod(
+                document.get(), "commitCompatibilityMutationAsync", "O", callback.get()));
+            PyObject* wait = handle.get() && PyDict_Check(handle.get())
+                ? PyDict_GetItemString(handle.get(), "wait") : nullptr;
+            {
+                App::CollaborationPropertyMutationScope setter(*_document);
+                PyObjectRef result(wait ? PyObject_CallFunction(wait, "d", 5.0) : nullptr);
+                refused = !result.get()
+                    && PyErr_ExceptionMatches(App::DocumentWouldBlock().getPyExceptionType());
+                PyErr_Clear();
+            }
+            PyObjectRef result(wait ? PyObject_CallFunction(wait, "d", 5.0) : nullptr);
+            if (result.get()) {
+                auto* status = PyDict_GetItemString(result.get(), "status");
+                const char* statusText = status ? PyUnicode_AsUTF8(status) : nullptr;
+                retryBusy = statusText && std::string(statusText) == "Busy";
+            }
+            PyErr_Clear();
+        });
+    });
+    const auto outer = work.get();
+    EXPECT_TRUE(outer.committed());
+    EXPECT_TRUE(refused);
+    EXPECT_TRUE(retryBusy);
+    EXPECT_EQ(probe.calls, 0);
 }
 
 TEST_F(DocumentCollaborationPythonCompatibilityTest,

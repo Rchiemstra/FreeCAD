@@ -474,7 +474,6 @@ constexpr std::array reviewedDelegations {
         1
     },
     ReviewedDelegation {"PropertyStandard.cpp:PropertyMaterialList::setValue", "setValue(", 1},
-    ReviewedDelegation {"PropertyUnits.cpp:PropertyQuantity::setPathValue", "setValue(", 1},
     ReviewedDelegation {
         "PropertyUnits.cpp:PropertyQuantityConstraint::setConstraints",
         "_ConstStruct =",
@@ -1343,6 +1342,68 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_EQ(otherDocument.document->getAvailableUndos(), 0);
     EXPECT_STREQ(first->Label.getValue(), "Before first");
     EXPECT_STREQ(second->Label.getValue(), "Before second");
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCanCloseUnrelatedDocument)
+{
+    ScopedApplicationDocument otherDocument("transactionObserverOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto* target = document()->addObject<App::FeatureTest>("TransactionTarget");
+    ASSERT_NE(target, nullptr);
+
+    auto& application = App::GetApplication();
+    const auto id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary", .temporary = true}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document()->getBookedTransactionID(), id);
+    ASSERT_NE(otherDocument.document->getBookedTransactionID(), id);
+    application.setTransactionName(id, App::TransactionName {.name = "renamed", .temporary = false});
+
+    bool observerCalled = false;
+    bool closeSucceeded = false;
+    const fastsignals::scoped_connection observer = document()->signalCommitTransaction.connect(
+        [&](const App::Document&) {
+            observerCalled = true;
+            closeSucceeded = application.closeDocument(otherDocument.name.c_str());
+        }
+    );
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_TRUE(observerCalled);
+    ASSERT_TRUE(closeSucceeded);
+    otherDocument.document = nullptr;
+    EXPECT_EQ(application.getDocument(otherDocument.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionRenamesPendingDocumentHistory)
+{
+    auto* target = document()->addObject<App::FeatureTest>("DescriptionTarget");
+    ASSERT_NE(target, nullptr);
+    document()->clearUndos();
+    auto& application = App::GetApplication();
+    const auto id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary description", .temporary = true}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document()->getBookedTransactionID(), id);
+    ASSERT_TRUE(application.transactionTmpName(id));
+
+    application.setTransactionDescription(
+        id,
+        App::TransactionDescription {
+            .initiator = document(),
+            .name = {.name = "final description", .temporary = false}
+        }
+    );
+    EXPECT_EQ(application.getTransactionName(id), "final description");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_EQ(document()->getAvailableUndoNames(), std::vector<std::string> {"final description"});
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    ASSERT_TRUE(document()->undo());
+    EXPECT_STRNE(target->Label.getValue(), "changed");
 }
 
 TEST(DocumentCollaborationBoundaryInventory, mixedPythonRouteControlsRejectMissingSafeguards)

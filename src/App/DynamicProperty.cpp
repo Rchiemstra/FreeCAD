@@ -77,13 +77,6 @@ bool takeSuppressedStructuralAdd(const PropertyContainer& container, const char*
     return true;
 }
 
-void enforceStructuralPropertyMutation(PropertyContainer& container, const char*)
-{
-    if (Document* doc = documentFromPropertyContainer(&container)) {
-        enforceAtomicPresentationMutationTarget(doc);
-    }
-}
-
 // addedName is set only by addDynamicProperty. Other schema changes pass
 // null and always publish.
 void publishStructuralPropertyMutation(PropertyContainer& container, const char* addedName = nullptr)
@@ -323,7 +316,7 @@ Property* DynamicProperty::addDynamicProperty(
     bool hidden
 )
 {
-    enforceStructuralPropertyMutation(pc, cstrName);
+    CollaborationPropertyMutationScope mutationScope(documentFromPropertyContainer(&pc));
 
     if (type.empty()) {
         type = "<null>";
@@ -467,9 +460,7 @@ bool DynamicProperty::removeDynamicPropertyImpl(
     if (it != index.end()) {
         auto* gateContainer = it->property->getContainer();
         auto* gateDocument = documentFromPropertyContainer(gateContainer);
-        if (gateContainer) {
-            enforceStructuralPropertyMutation(*gateContainer, name);
-        }
+        CollaborationPropertyMutationScope mutationScope(gateDocument);
         if (capability) {
             if (!gateContainer || !gateDocument) {
                 throw Base::RuntimeError("spreadsheet cell removal Physical is detached");
@@ -660,12 +651,12 @@ bool DynamicProperty::changeDynamicProperty(const Property* prop,
     if (it == index.end()) {
         return false;
     }
-    if (PropertyContainer* container = it->property->getContainer()) {
-        enforceStructuralPropertyMutation(*container, prop ? prop->getName() : nullptr);
-        if (Document* document = documentFromPropertyContainer(container)) {
-            Internal::CollaborationStructuralMutationRecorder::
-                ensurePropertySchemaMutationAllowed(*document, *container);
-        }
+    auto* gateContainer = it->property->getContainer();
+    auto* gateDocument = documentFromPropertyContainer(gateContainer);
+    CollaborationPropertyMutationScope mutationScope(gateDocument);
+    if (gateDocument) {
+        Internal::CollaborationStructuralMutationRecorder::
+            ensurePropertySchemaMutationAllowed(*gateDocument, *gateContainer);
     }
     if (group) {
         it->group = group;
@@ -689,12 +680,12 @@ bool DynamicProperty::renameDynamicProperty(Property* prop,
     }
     const PropData& data = *propIt;
 
-    if (PropertyContainer* container = prop->getContainer()) {
-        enforceStructuralPropertyMutation(*container, newName);
-        if (Document* document = documentFromPropertyContainer(container)) {
-            Internal::CollaborationStructuralMutationRecorder::
-                ensurePropertySchemaMutationAllowed(*document, *container);
-        }
+    auto* gateContainer = prop->getContainer();
+    auto* gateDocument = documentFromPropertyContainer(gateContainer);
+    CollaborationPropertyMutationScope mutationScope(gateDocument);
+    if (gateDocument) {
+        Internal::CollaborationStructuralMutationRecorder::
+            ensurePropertySchemaMutationAllowed(*gateDocument, *gateContainer);
     }
 
     if (propIt->property->testStatus(Property::LockDynamic)) {

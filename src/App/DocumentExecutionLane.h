@@ -9,6 +9,7 @@
 #include "DocumentRevisionIndex.h"
 #include "DocumentWouldBlock.h"
 #include "MainThreadSignal.h"
+#include "MutationClassification.h"
 
 #include <Base/Interpreter.h>
 
@@ -274,6 +275,8 @@ public:
                 return std::forward<Fn>(fn)();
             }
         }
+
+        Internal::SetterOwnerDispatchScope setterOwnerDispatch(document());
 
         const bool onGui = DocumentWouldBlock::isGuiThread();
         if (onGui && MainThreadSignalConfig::insideBlockingInvoke()) {

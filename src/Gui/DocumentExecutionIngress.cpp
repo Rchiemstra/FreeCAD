@@ -636,20 +636,20 @@ bool offerSkipStalledDocument(Gui::Document& guiDocument)
 
 bool submitDocumentClose(App::Document& document, const bool allowApplicationClose)
 {
-    // Close exclusion and an active property frame both refuse close before
-    // recovery cancellation or native close. Cancellation drops a queued write
+    // Close exclusion and an active property frame refuse close before recovery
+    // cancellation or native close. Cancellation drops a queued write
     // and its completion callback; a running mutation may have just accepted it.
     if (document.isCloseExcluded() || document.propertyMutationFrameActive()) {
         return false;
     }
     if (App::DocumentWouldBlock::isGuiThread()) {
+        if (document.executionLane() && !document.isClosable()) {
+            return false;
+        }
         AutoSaver::instance()->cancelRecoveryWrite(document);
     }
     if (!App::DocumentWouldBlock::isGuiThread() || !document.executionLane()) {
         return App::GetApplication().closeDocument(&document);
-    }
-    if (!document.isClosable()) {
-        return false;
     }
     const auto outcome =
         submitDocumentKindCommand(document, App::DocumentCommandKind::Close);
