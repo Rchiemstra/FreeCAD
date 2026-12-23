@@ -17,15 +17,19 @@ def test_solver_refresh_dispatch_contract():
     assert "session->request()" in request
     assert "App::DocumentWouldBlock::isGuiThread()" in request
     assert "Gui::scheduleGuiSingleShot(0" in request
-    assert "getDocument(session->documentName.c_str())" in request
-    assert "getObject(session->objectName.c_str())" in request
-    assert "session->pending()" in request
-    assert "view->solverRefreshSession == session" in request
-    assert "view->isInEditMode()" in request
-    assert "session->consume()" in request
-    assert request.index("refresh.acquired()") < request.index("UpdateSolverInformation()")
-    assert "deferLivePresentationUpdates()" in request
-    assert "Gui::scheduleGuiSingleShot(10" in request
+    assert "deliverSolverRefresh(session)" in request
+    assert "UpdateSolverInformation()" not in request
+    delivery = source.split("void ViewProviderAssembly::deliverSolverRefresh(", 1)[1].split(
+        "void ViewProviderAssembly::onWorkbenchActivated(", 1)[0]
+    assert "getDocument(session->documentName.c_str())" in delivery
+    assert "getObject(session->objectName.c_str())" in delivery
+    assert "session->pending()" in delivery
+    assert "view->solverRefreshSession == session" in delivery
+    assert "view->isInEditMode()" in delivery
+    assert "session->consume()" in delivery
+    assert delivery.index("refresh.acquired()") < delivery.index("UpdateSolverInformation()")
+    assert "deferLivePresentationUpdates()" in delivery
+    assert "Gui::scheduleGuiSingleShot(10" in delivery
     assert edit.index("solverRefreshSession = session") < edit.index("updateTaskPanel(true)")
     panel = source.split("void ViewProviderAssembly::updateTaskPanel(bool show)", 1)[1]
     assert "requestSolverRefresh()" in panel

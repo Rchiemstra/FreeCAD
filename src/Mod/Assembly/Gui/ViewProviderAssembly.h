@@ -218,6 +218,11 @@ public:
     static Base::Vector3d getCenterOfBoundingBox(const std::vector<MovingObject>& movingObjs);
 
     void UpdateSolverInformation();
+    /** Show the solver result requested by @p session. GUI thread only.
+     * Nothing is shown when the document, the object or that edit session is gone;
+     * a busy document is tried again shortly.
+     */
+    static void deliverSolverRefresh(const std::shared_ptr<SolverRefreshSession>& session);
 
     void isolateComponents(
         std::set<App::DocumentObject*>& parts, IsolateMode mode, bool selection = false

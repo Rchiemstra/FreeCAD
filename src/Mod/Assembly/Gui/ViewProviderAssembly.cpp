@@ -337,35 +337,11 @@ bool ViewProviderAssembly::setEdit(int mode)
             if (!session->request()) {
                 return;
             }
-            auto update = [session](auto retry) -> void {
-                if (!session->pending() || !Gui::Application::Instance) {
-                    return;
-                }
-                auto* doc = App::GetApplication().getDocument(session->documentName.c_str());
-                auto* guiDoc = doc ? Gui::Application::Instance->getDocument(doc) : nullptr;
-                if (!guiDoc || guiDoc->isAboutToClose()) {
-                    return;
-                }
-                App::LivePresentationRefreshScope refresh;
-                if (!refresh.acquired() || guiDoc->deferLivePresentationUpdates()) {
-                    Gui::scheduleGuiSingleShot(10, [retry]() { retry(retry); });
-                    return;
-                }
-                auto* object = doc->getObject(session->objectName.c_str());
-                auto* view = object
-                    ? freecad_cast<ViewProviderAssembly*>(guiDoc->getViewProvider(object))
-                    : nullptr;
-                if (view && view->solverRefreshSession == session && view->isInEditMode()) {
-                    if (session->consume()) {
-                        view->UpdateSolverInformation();
-                    }
-                }
-            };
             if (App::DocumentWouldBlock::isGuiThread()) {
-                update(update);
+                deliverSolverRefresh(session);
             }
             else {
-                Gui::scheduleGuiSingleShot(0, [update]() { update(update); });
+                Gui::scheduleGuiSingleShot(0, [session]() { deliverSolverRefresh(session); });
             }
         };
         connectSolverUpdate = assembly->signalSolverUpdate.connect(requestSolverRefresh);
@@ -2217,6 +2193,32 @@ void ViewProviderAssembly::UpdateSolverInformation()
     }
     else {
         signalSetUp(QStringLiteral("fully_constrained"), tr("Fully constrained"), QString(), QString());
+    }
+}
+
+void ViewProviderAssembly::deliverSolverRefresh(const std::shared_ptr<SolverRefreshSession>& session)
+{
+    if (!session->pending() || !Gui::Application::Instance) {
+        return;
+    }
+    auto* doc = App::GetApplication().getDocument(session->documentName.c_str());
+    auto* guiDoc = doc ? Gui::Application::Instance->getDocument(doc) : nullptr;
+    if (!guiDoc || guiDoc->isAboutToClose()) {
+        return;
+    }
+    App::LivePresentationRefreshScope refresh;
+    if (!refresh.acquired() || guiDoc->deferLivePresentationUpdates()) {
+        Gui::scheduleGuiSingleShot(10, [session]() { deliverSolverRefresh(session); });
+        return;
+    }
+    auto* object = doc->getObject(session->objectName.c_str());
+    auto* view = object
+        ? freecad_cast<ViewProviderAssembly*>(guiDoc->getViewProvider(object))
+        : nullptr;
+    if (view && view->solverRefreshSession == session && view->isInEditMode()) {
+        if (session->consume()) {
+            view->UpdateSolverInformation();
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <QApplication>
 #include <App/Document.h>
@@ -60,6 +61,19 @@ TEST(AssemblySolverRefreshTest, coalescesAndCancelsPendingRequests)
     EXPECT_FALSE(session.request());
 }
 
+TEST(AssemblySolverRefreshTest, deliveryWithoutTheGuiApplicationShowsNothing)
+{
+    if (Gui::Application::Instance) {
+        GTEST_SKIP() << "the GUI application already exists in this process";
+    }
+    const auto session
+        = std::make_shared<AssemblyGui::SolverRefreshSession>("Document", "Assembly");
+    AssemblyGui::ViewProviderAssembly::deliverSolverRefresh(session);
+    ASSERT_TRUE(session->request());
+    AssemblyGui::ViewProviderAssembly::deliverSolverRefresh(session);
+    EXPECT_TRUE(session->pending());
+}
+
 class AssemblyDragGuiTest: public ::testing::Test
 {
 protected:
@@ -72,7 +86,7 @@ protected:
         tests::initApplication();
         Gui::Application::initApplication();
         Gui::Application::initOpenInventor();
-        new Gui::Application(false);
+        new Gui::Application(true);
         Base::Interpreter().runString("import Part, Material, AssemblyApp, AssemblyGui");
     }
 
@@ -81,14 +95,14 @@ protected:
         App::DocumentInitFlags flags;
         flags.createView = false;
         document = App::GetApplication().newDocument("DragExit", "Drag exit", flags);
-        guiDocument = new Gui::Document(document, Gui::Application::Instance);
+        guiDocument = Gui::Application::Instance->getDocument(document);
+        ASSERT_NE(guiDocument, nullptr);
         assembly = document->addObject<Assembly::AssemblyObject>("Assembly");
         part = assembly->addObject<Part::Box>("DraggedBox");
     }
 
     void TearDown() override
     {
-        delete guiDocument;
         App::GetApplication().closeDocument("DragExit");
     }
 
@@ -162,6 +176,27 @@ TEST_F(AssemblyDragGuiTest, dragNotificationFailureStillAbortsCommand)
     EXPECT_FALSE(provider.partMoving);
     EXPECT_FALSE(provider.canStartDragging);
     finishMove();
+}
+
+// A queued refresh may arrive after its document, its assembly or its edit
+// session is gone. It must then leave the request alone and touch no view.
+TEST_F(AssemblyDragGuiTest, solverRefreshSkipsMissingTargets)
+{
+    const auto staysPending = [](const char* documentName, const char* objectName) {
+        const auto session
+            = std::make_shared<AssemblyGui::SolverRefreshSession>(documentName, objectName);
+        EXPECT_TRUE(session->request());
+        AssemblyGui::ViewProviderAssembly::deliverSolverRefresh(session);
+        return session->pending();
+    };
+    ASSERT_NE(
+        freecad_cast<AssemblyGui::ViewProviderAssembly*>(guiDocument->getViewProvider(assembly)),
+        nullptr);
+
+    EXPECT_TRUE(staysPending("ClosedDocument", "Assembly"));
+    EXPECT_TRUE(staysPending("DragExit", "DeletedAssembly"));
+    EXPECT_TRUE(staysPending("DragExit", part->getNameInDocument()));
+    EXPECT_TRUE(staysPending("DragExit", assembly->getNameInDocument()));
 }
 
 int main(int argc, char** argv)
