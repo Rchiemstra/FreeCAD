@@ -351,6 +351,30 @@ class TestJointEditorSwitch(unittest.TestCase):
             found = found.parentWidget()
         return chain
 
+    def isUncovered(self, chain):
+        kinds = [kind for kind, _ in chain]
+        return "Gui::View3DInventorViewer" in kinds and "Gui::OverlayTabWidget" not in kinds
+
+    def uncoveredPoint(self, widget):
+        # A point of the 3D view that no overlay panel covers, away from the edges
+        # of the panels: its neighbours in the grid are uncovered too.
+        steps = 20
+        grid = {
+            (column, row): QtCore.QPoint(
+                widget.width() * column // steps, widget.height() * row // steps
+            )
+            for column, row in itertools.product(range(1, steps), repeat=2)
+        }
+        free = {
+            cell for cell, point in grid.items()
+            if self.isUncovered(self.widgetsUnderCursor(widget, point))
+        }
+        for column, row in sorted(free):
+            around = itertools.product(range(column - 1, column + 2), range(row - 1, row + 2))
+            if free.issuperset(around):
+                return grid[column, row]
+        self.fail("Panels cover the whole 3D view; free cells=" + repr(sorted(free)))
+
     def referenceRowTarget(self, row):
         # OverlayManager's app event filter retargets a mouse event when
         # QCursor is on a transparent OverlayTabWidget (the dock is still
@@ -482,6 +506,7 @@ class TestJointEditorSwitch(unittest.TestCase):
         self.openJoint(self.joints[0], tree=True)
         view = Gui.activeDocument().activeView()
         view.setAnimationEnabled(False)
+        view.setCameraType("Orthographic")
         view.viewLeft()
         view.fitAll()
         Gui.updateGui()
@@ -489,19 +514,19 @@ class TestJointEditorSwitch(unittest.TestCase):
         # Face1 is the box's left face. GreedySelection toggles a clicked selected
         # reference off, as before this branch; Cancel must restore that change.
         # OverlayManager also handles a click below a dock panel that lies over the
-        # view, and the view then gets the release twice. Use a point of the face
-        # that no panel covers.
-        for y, z in itertools.product((5, 2, 8, 1, 9), repeat=2):
-            point = view.getPointOnScreen(App.Vector(0, y, z))
-            position = QtCore.QPoint(int(point[0]), widget.height() - 1 - int(point[1]))
-            chain = self.widgetsUnderCursor(widget, position)
-            kinds = [kind for kind, _ in chain]
-            if "Gui::View3DInventorViewer" in kinds and "Gui::OverlayTabWidget" not in kinds:
-                break
-        else:
-            self.fail("Every tried point of the face is covered; widgetAt=" + repr(chain))
-        picked = view.getObjectInfo((int(point[0]), int(point[1])))
+        # view, and the view then gets the release twice. The panels can cover the
+        # whole face, so move the camera until its centre is at an uncovered place.
+        # Handle no events from here to the click: a panel could appear in between.
+        position = self.uncoveredPoint(widget)
+        camera = view.getCameraNode()
+        # The camera height fills the shorter side of the view.
+        scale = camera.height.getValue() / min(widget.width(), widget.height())
+        right = (position.x() - widget.width() / 2) * scale
+        down = (position.y() - widget.height() / 2) * scale
+        camera.position.setValue(camera.position.getValue()[0], 5 + right, 5 + down)
+        picked = view.getObjectInfo((position.x(), widget.height() - 1 - position.y()))
         self.assertIsNotNone(picked, "The deselection click must hit the component")
+        self.assertEqual(picked["Component"], "Face1", repr(picked))
         self.mouse(widget, position, modifiers=QtCore.Qt.ControlModifier)
         Gui.updateGui()
         self.assertEqual(len(JointObject.activeTask.refs), 1, repr(picked))
