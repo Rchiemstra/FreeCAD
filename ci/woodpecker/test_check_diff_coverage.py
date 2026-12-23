@@ -84,6 +84,37 @@ class DiffAndThresholdTests(unittest.TestCase):
             {"ci/woodpecker/build_cache.py", "src/App/Widget.cpp"},
         )
 
+    def test_only_the_four_generated_parser_files_are_skipped(self):
+        generated = {
+            "src/App/Expression.lex.c",
+            "src/App/Expression.tab.c",
+            "src/Base/Quantity.lex.c",
+            "src/Base/Quantity.tab.c",
+        }
+        measured = {
+            # The files around them, and what the two parsers are made from
+            # or included by.
+            "src/App/Expression.cpp",
+            "src/App/Expression.tab.h",
+            "src/App/ExpressionParser.h",
+            "src/Base/Quantity.cpp",
+            "src/Base/Quantity.h",
+            # The same names in another folder, or other files of the same kind.
+            "src/App/Quantity.lex.c",
+            "src/App/Quantity.tab.c",
+            "src/Base/Expression.lex.c",
+            "src/Base/Expression.tab.c",
+            "src/App/Other.lex.c",
+            "src/App/Other.tab.c",
+            "src/Mod/Widget/App/Expression.tab.c",
+            "src/App/Expression.lex.cpp",
+        }
+        changed = {name: {1, 2} for name in generated | measured}
+        self.assertEqual(
+            gate.measured_sources(changed), {name: {1, 2} for name in measured},
+        )
+        self.assertEqual(gate.measured_sources({name: {1} for name in generated}), {})
+
     def test_multiconfig_fixture_source_remains_scored(self):
         name = "tests/multiconfig/fixture/main.c"
         changed = {
