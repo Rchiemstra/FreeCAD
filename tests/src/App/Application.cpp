@@ -784,3 +784,268 @@ TEST_F(ApplicationTest, processFilesGuiModeSwallowsExceptionAndContinuesWithoutR
     EXPECT_EQ(processed, std::list<std::string> {secondOk});
     EXPECT_EQ(readTempFile(tempDir.filePath(QStringLiteral("order's.txt"))), "first\nsecond\n");
 }
+
+TEST_F(ApplicationTest, processFilesLoadsExplicitPythonFileDespiteEarlierSameNameOnSysPath)
+{
+    QTemporaryDir earlierDir;
+    QTemporaryDir targetDir;
+    ASSERT_TRUE(earlierDir.isValid());
+    ASSERT_TRUE(targetDir.isValid());
+    const ScopedScriptImports imports {"startup_shadow_854", "startup_sibling_854"};
+
+    Py::String pyEarlierDir(QDir::fromNativeSeparators(earlierDir.path()).toStdString());
+    ASSERT_EQ(PyList_Insert(PySys_GetObject("path"), 0, pyEarlierDir.ptr()), 0);
+
+    const QString logFile = targetDir.filePath(QStringLiteral("shadow.txt"));
+    const QString logPath = pythonStringLiteral(QDir::fromNativeSeparators(logFile));
+    writeTempScript(
+        earlierDir,
+        QStringLiteral("startup_shadow_854.py"),
+        QStringLiteral(
+            "SOURCE = 'earlier'\n"
+            "with open(%1, 'a', encoding='utf-8') as f:\n"
+            "    f.write('earlier\\n')\n")
+            .arg(logPath)
+            .toUtf8());
+    writeTempScript(
+        targetDir,
+        QStringLiteral("startup_sibling_854.py"),
+        QByteArray("VALUE = 854\n"));
+    const std::string targetScript = writeTempScript(
+        targetDir,
+        QStringLiteral("startup_shadow_854.py"),
+        QStringLiteral(
+            "import startup_sibling_854\n"
+            "SOURCE = 'target'\n"
+            "with open(%1, 'a', encoding='utf-8') as f:\n"
+            "    f.write(f'target:{startup_sibling_854.VALUE}\\n')\n")
+            .arg(logPath)
+            .toUtf8());
+
+    EXPECT_EQ(
+        App::Application::processFiles({targetScript}),
+        std::list<std::string> {targetScript});
+    EXPECT_EQ(readTempFile(logFile), "target:854\n");
+
+    PyObject* loaded = PyDict_GetItemString(PyImport_GetModuleDict(), "startup_shadow_854");
+    ASSERT_NE(loaded, nullptr);
+    Py::Object source(PyObject_GetAttrString(loaded, "SOURCE"), true);
+    EXPECT_EQ(Py::String(source).as_std_string("utf-8"), "target");
+    Py::Object loadedFile(PyObject_GetAttrString(loaded, "__file__"), true);
+    EXPECT_EQ(
+        std::filesystem::canonical(Py::String(loadedFile).as_std_string("utf-8")),
+        std::filesystem::canonical(targetScript));
+
+    // Processing the exact same file again retains normal Python import caching.
+    EXPECT_EQ(
+        App::Application::processFiles({targetScript}),
+        std::list<std::string> {targetScript});
+    EXPECT_EQ(readTempFile(logFile), "target:854\n");
+}
+
+TEST_F(ApplicationTest, processFilesExecutesExplicitPythonFileWhenSameNameAlreadyLoaded)
+{
+    QTemporaryDir earlierDir;
+    QTemporaryDir targetDir;
+    ASSERT_TRUE(earlierDir.isValid());
+    ASSERT_TRUE(targetDir.isValid());
+    const ScopedScriptImports imports {"startup_loaded_854", "startup_nofile_854"};
+
+    const QString logFile = targetDir.filePath(QStringLiteral("loaded.txt"));
+    const QString logPath = pythonStringLiteral(QDir::fromNativeSeparators(logFile));
+
+    const std::string earlierScript = writeTempScript(
+        earlierDir,
+        QStringLiteral("startup_loaded_854.py"),
+        QByteArray("SOURCE = 'earlier'\n"));
+    ASSERT_EQ(
+        App::Application::processFiles({earlierScript}),
+        std::list<std::string> {earlierScript});
+
+    Py::Object noFileModule(PyModule_New("startup_nofile_854"), true);
+    ASSERT_FALSE(noFileModule.isNull());
+    ASSERT_EQ(PyObject_SetAttrString(noFileModule.ptr(), "__file__", Py_None), 0);
+    ASSERT_EQ(PyDict_SetItemString(PyImport_GetModuleDict(), "startup_nofile_854", noFileModule.ptr()), 0);
+
+    PyObject* originalSys = PyDict_GetItemString(PyImport_GetModuleDict(), "sys");
+    ASSERT_NE(originalSys, nullptr);
+
+    const std::string targetLoaded = writeTempScript(
+        targetDir,
+        QStringLiteral("startup_loaded_854.py"),
+        QStringLiteral(
+            "with open(%1, 'a', encoding='utf-8') as f:\n"
+            "    f.write('target-file\\n')\n")
+            .arg(logPath)
+            .toUtf8());
+    const std::string targetSys = writeTempScript(
+        targetDir,
+        QStringLiteral("sys.py"),
+        QStringLiteral(
+            "import sys\n"
+            "assert sys.modules['sys'] is sys\n"
+            "with open(%1, 'a', encoding='utf-8') as f:\n"
+            "    f.write('builtin-ok\\n')\n")
+            .arg(logPath)
+            .toUtf8());
+    const std::string targetNoFile = writeTempScript(
+        targetDir,
+        QStringLiteral("startup_nofile_854.py"),
+        QStringLiteral(
+            "with open(%1, 'a', encoding='utf-8') as f:\n"
+            "    f.write('nofile-ok\\n')\n")
+            .arg(logPath)
+            .toUtf8());
+
+    EXPECT_EQ(
+        App::Application::processFiles({targetLoaded, targetSys, targetNoFile}),
+        (std::list<std::string> {targetLoaded, targetSys, targetNoFile}));
+    EXPECT_EQ(readTempFile(logFile), "target-file\nbuiltin-ok\nnofile-ok\n");
+
+    PyObject* cachedLoaded = PyDict_GetItemString(PyImport_GetModuleDict(), "startup_loaded_854");
+    ASSERT_NE(cachedLoaded, nullptr);
+    Py::Object source(PyObject_GetAttrString(cachedLoaded, "SOURCE"), true);
+    EXPECT_EQ(Py::String(source).as_std_string("utf-8"), "earlier");
+    EXPECT_EQ(PyDict_GetItemString(PyImport_GetModuleDict(), "sys"), originalSys);
+    EXPECT_EQ(PyDict_GetItemString(PyImport_GetModuleDict(), "startup_nofile_854"), noFileModule.ptr());
+}
+
+TEST_F(ApplicationTest, processFilesExplicitPythonFailureAndFallbackIgnoreShadowedSysPath)
+{
+    QTemporaryDir earlierDir;
+    QTemporaryDir targetDir;
+    ASSERT_TRUE(earlierDir.isValid());
+    ASSERT_TRUE(targetDir.isValid());
+    const ScopedScriptImports imports {
+        "startup_fail_854",
+        "startup_exit_854",
+        "startup_missing_854",
+        "startup_upper_854"};
+
+    auto& cfg = App::Application::Config();
+    const auto prevIt = cfg.find("RunMode");
+    const bool hadRunMode = prevIt != cfg.end();
+    const std::string prevRunMode = hadRunMode ? prevIt->second : std::string {};
+    const auto cleanup = qScopeGuard([&] {
+        if (hadRunMode) {
+            cfg["RunMode"] = prevRunMode;
+        }
+        else {
+            cfg.erase("RunMode");
+        }
+    });
+    cfg["RunMode"] = "Exit";
+
+    Py::String pyEarlierDir(QDir::fromNativeSeparators(earlierDir.path()).toStdString());
+    ASSERT_EQ(PyList_Insert(PySys_GetObject("path"), 0, pyEarlierDir.ptr()), 0);
+
+    const QString logFile = targetDir.filePath(QStringLiteral("fallback.txt"));
+    const QString logPath = pythonStringLiteral(QDir::fromNativeSeparators(logFile));
+
+    for (const auto* stem : {"startup_fail_854", "startup_exit_854", "startup_missing_854", "startup_upper_854"}) {
+        writeTempScript(
+            earlierDir,
+            QString::fromLatin1(stem) + QStringLiteral(".py"),
+            QStringLiteral(
+                "with open(%1, 'a', encoding='utf-8') as f:\n"
+                "    f.write('wrong-%2\\n')\n")
+                .arg(logPath, QString::fromLatin1(stem))
+                .toUtf8());
+    }
+
+    const std::string targetFail = writeTempScript(
+        targetDir,
+        QStringLiteral("startup_fail_854.py"),
+        QByteArray("raise RuntimeError('explicit-fail-854')\n"));
+    const std::string targetExit = writeTempScript(
+        targetDir,
+        QStringLiteral("startup_exit_854.py"),
+        QByteArray("raise SystemExit(7)\n"));
+    const std::string targetMissing = QDir::fromNativeSeparators(
+        targetDir.filePath(QStringLiteral("startup_missing_854.py"))).toStdString();
+    const std::string targetUpper = writeTempScript(
+        targetDir,
+        QStringLiteral("startup_upper_854.PY"),
+        QStringLiteral(
+            "with open(%1, 'a', encoding='utf-8') as f:\n"
+            "    f.write('upper-ok\\n')\n")
+            .arg(logPath)
+            .toUtf8());
+
+    EXPECT_THROW(App::Application::processFiles({targetFail}), Base::PyException);
+    EXPECT_EQ(PyDict_GetItemString(PyImport_GetModuleDict(), "startup_fail_854"), nullptr);
+
+    try {
+        App::Application::processFiles({targetExit});
+        FAIL() << "Expected SystemExitException";
+    }
+    catch (const Base::SystemExitException& e) {
+        EXPECT_EQ(e.getExitCode(), 7);
+    }
+    EXPECT_EQ(PyDict_GetItemString(PyImport_GetModuleDict(), "startup_exit_854"), nullptr);
+
+    EXPECT_THROW(App::Application::processFiles({targetMissing}), Base::Exception);
+    EXPECT_EQ(PyDict_GetItemString(PyImport_GetModuleDict(), "startup_missing_854"), nullptr);
+
+    EXPECT_EQ(
+        App::Application::processFiles({targetUpper}),
+        std::list<std::string> {targetUpper});
+    EXPECT_EQ(readTempFile(logFile), "upper-ok\n");
+}
+
+TEST(ApplicationCommandLineTest, DirectLaunchLoadsExplicitPythonFileDespiteEarlierSysPath)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    ASSERT_TRUE(QDir(directory.path()).mkdir(QStringLiteral("earlier")));
+    ASSERT_TRUE(QDir(directory.path()).mkdir(QStringLiteral("target")));
+
+    const QString earlierDir = directory.filePath(QStringLiteral("earlier"));
+    const QString targetDir = directory.filePath(QStringLiteral("target"));
+    const QString resultFile = directory.filePath(QStringLiteral("direct.txt"));
+    const QString resultLit = pythonStringLiteral(QDir::fromNativeSeparators(resultFile));
+
+    auto writeFile = [](const QString& path, const QByteArray& content) {
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(file.write(content), content.size());
+        file.close();
+    };
+
+    writeFile(
+        QDir(earlierDir).filePath(QStringLiteral("startup_cli_854.py")),
+        QStringLiteral(
+            "with open(%1, 'w', encoding='utf-8') as f:\n"
+            "    f.write('earlier')\n")
+            .arg(resultLit)
+            .toUtf8());
+    const QString targetScript = QDir(targetDir).filePath(QStringLiteral("startup_cli_854.py"));
+    writeFile(
+        targetScript,
+        QStringLiteral(
+            "with open(%1, 'w', encoding='utf-8') as f:\n"
+            "    f.write('target')\n")
+            .arg(resultLit)
+            .toUtf8());
+
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
+        environment.insert(QString::fromLatin1(name), directory.path());
+    }
+
+    QProcess process;
+    process.setWorkingDirectory(directory.path());
+    process.setProcessEnvironment(environment);
+    process.start(
+        QString::fromUtf8(FREECAD_CMD_PATH),
+        QStringList {QStringLiteral("--python-path"), earlierDir, targetScript});
+    ASSERT_TRUE(process.waitForStarted());
+    process.closeWriteChannel();
+    ASSERT_TRUE(process.waitForFinished(30000));
+
+    const auto output = process.readAllStandardOutput();
+    const auto errors = process.readAllStandardError();
+    EXPECT_EQ(process.exitStatus(), QProcess::NormalExit);
+    EXPECT_EQ(process.exitCode(), 0) << output.toStdString() << "\n" << errors.toStdString();
+    EXPECT_EQ(readTempFile(resultFile), "target");
+}

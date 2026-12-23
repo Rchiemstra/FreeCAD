@@ -263,6 +263,84 @@ void runIrrevocableCloseStep(const char* phase, Callable&& callable) noexcept
     }
 }
 
+Py::Object canonicalPythonPath(const Py::Module& osPath, const Py::Object& path)
+{
+    Py::Tuple realArgs(1);
+    realArgs.setItem(0, path);
+    Py::Tuple normArgs(1);
+    normArgs.setItem(0, osPath.callMemberFunction("realpath", realArgs));
+    return osPath.callMemberFunction("normcase", normArgs);
+}
+
+bool tryLoadPythonStartupModule(const std::string& moduleName, const std::string& filePath)
+{
+    Base::PyGILStateLocker locker;
+    try {
+        Py::Module importlibUtil(PyImport_ImportModule("importlib.util"), true);
+        Py::Module osPath(PyImport_ImportModule("os.path"), true);
+
+        Py::Tuple specArgs(2);
+        specArgs.setItem(0, Py::String(moduleName));
+        specArgs.setItem(1, Py::String(filePath));
+        Py::Object spec = importlibUtil.callMemberFunction("spec_from_file_location", specArgs);
+        if (spec.isNone()) {
+            return false;
+        }
+
+        Py::Dict modules(PyImport_GetModuleDict(), false);
+        Py::String pyName(moduleName);
+        const bool hadExisting = modules.hasKey(pyName);
+        if (hadExisting) {
+            Py::Object existing = modules.getItem(pyName);
+            if (existing.hasAttr("__file__")) {
+                Py::Object existingFile = existing.getAttr("__file__");
+                if (existingFile.isString()) {
+                    Py::Object origin = spec.getAttr("origin");
+                    Py::Object existingCanonical = canonicalPythonPath(osPath, existingFile);
+                    Py::Object targetCanonical = canonicalPythonPath(osPath, origin);
+                    if (existingCanonical == targetCanonical) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        Py::Tuple modArgs(1);
+        modArgs.setItem(0, spec);
+        Py::Object module = importlibUtil.callMemberFunction("module_from_spec", modArgs);
+        Py::Object loader = spec.getAttr("loader");
+        Py::Tuple execArgs(1);
+        execArgs.setItem(0, module);
+
+        if (!hadExisting) {
+            modules.setItem(pyName, module);
+            try {
+                loader.callMemberFunction("exec_module", execArgs);
+            }
+            catch (...) {
+                PyObject* ptype = nullptr;
+                PyObject* pvalue = nullptr;
+                PyObject* ptraceback = nullptr;
+                PyErr_Fetch(&ptype, &pvalue, &ptraceback);
+                PyDict_DelItem(modules.ptr(), pyName.ptr());
+                PyErr_Clear();
+                PyErr_Restore(ptype, pvalue, ptraceback);
+                throw;
+            }
+        }
+        else {
+            loader.callMemberFunction("exec_module", execArgs);
+        }
+        return true;
+    }
+    catch (Py::BaseException&) {
+        if (PyErr_ExceptionMatches(PyExc_SystemExit)) {
+            throw Base::SystemExitException();
+        }
+        throw Base::PyException();
+    }
+}
+
 }  // namespace
 
 //==========================================================================
@@ -3942,22 +4020,8 @@ std::list<std::string> Application::processFiles(const std::list<std::string>& f
                 if (moduleName.find('.') != std::string::npos) {
                     Base::Interpreter().runFile(file.filePath().c_str(), true);
                 }
-                else {
-                    try {
-                        Base::Interpreter().loadModule(moduleName.c_str());
-                    }
-                    catch (const Base::PyException& e) {
-                        Base::PyGILStateLocker lock;
-                        PyObject* excType = e.getPyExceptionType();
-                        if (excType && PyErr_GivenExceptionMatches(excType, PyExc_ImportError)
-                            && e.getStackTrace().empty()) {
-                            // if loading the module does not work, try just running the script (run in __main__)
-                            Base::Interpreter().runFile(file.filePath().c_str(), true);
-                        }
-                        else {
-                            throw;
-                        }
-                    }
+                else if (!tryLoadPythonStartupModule(moduleName, file.filePath())) {
+                    Base::Interpreter().runFile(file.filePath().c_str(), true);
                 }
                 processed.push_back(it);
             }
