@@ -229,39 +229,74 @@ class MeshTaskCommandTests(unittest.TestCase):
         if self.doc.Name in FreeCAD.listDocuments():
             close_document(self.doc)
 
-    def accept_task(self, command, configure=None):
+    def wait_for_task_state(self, predicate, failure):
         from PySide import QtCore, QtWidgets
 
+        result = predicate()
+        if result:
+            return result
+
+        loop = QtCore.QEventLoop()
+        check = QtCore.QTimer()
+        check.setSingleShot(True)
+        deadline = QtCore.QTimer()
+        deadline.setSingleShot(True)
+
+        def check_state():
+            nonlocal result
+            result = predicate()
+            if result:
+                loop.quit()
+
+        class TaskEvents(QtCore.QObject):
+            def eventFilter(self, watched, event):
+                if isinstance(watched, QtWidgets.QWidget) and event.type() in (
+                    QtCore.QEvent.Show, QtCore.QEvent.Hide, QtCore.QEvent.ChildAdded,
+                    QtCore.QEvent.ChildRemoved, QtCore.QEvent.DeferredDelete,
+                ):
+                    check.start(0)
+                return False
+
+        watcher = TaskEvents()
+        app = QtWidgets.QApplication.instance()
+        app.installEventFilter(watcher)
+        check.timeout.connect(check_state)
+        deadline.timeout.connect(loop.quit)
+        try:
+            deadline.start(5000)
+            loop.exec()
+            self.assertTrue(result, failure)
+            return result
+        finally:
+            app.removeEventFilter(watcher)
+            check.stop()
+            deadline.stop()
+
+    def accept_task(self, command, configure=None):
+        from PySide import QtWidgets
+
         FreeCADGui.runCommand(command)
-        deadline = time.monotonic() + 5.0
-        box = None
-        ready = False
         control_name = {
             "Mesh_Smoothing": "checkBoxSelection",
             "Mesh_Segmentation": "numPln",
             "Mesh_SegmentationBestFit": "numPln",
         }[command]
-        while time.monotonic() < deadline:
-            FreeCADGui.updateGui()
+        def ready_box():
             window = FreeCADGui.getMainWindow()
             controls = window.findChildren(QtWidgets.QWidget, control_name)
             boxes = window.findChildren(QtWidgets.QDialogButtonBox)
             box = next((b for b in boxes if b.isVisible()
                         and b.button(QtWidgets.QDialogButtonBox.Ok)), None)
             if any(w.isVisible() for w in controls) and box and FreeCADGui.Control.activeDialog():
-                ready = True
-                break
-            QtCore.QCoreApplication.processEvents()
-            time.sleep(0.01)
-        self.assertTrue(ready, "Task dialog did not open: " + command)
+                return box
+            return None
+
+        box = self.wait_for_task_state(ready_box, "Task dialog did not open: " + command)
         if configure:
             configure()
         box.button(QtWidgets.QDialogButtonBox.Ok).click()
-        deadline = time.monotonic() + 5.0
-        while FreeCADGui.Control.activeDialog() and time.monotonic() < deadline:
-            FreeCADGui.updateGui()
-            time.sleep(0.01)
-        self.assertFalse(FreeCADGui.Control.activeDialog(), "Task dialog did not close: " + command)
+        self.wait_for_task_state(lambda: not FreeCADGui.Control.activeDialog(),
+                                 "Task dialog did not close: " + command)
 
     def test_smoothing_task(self):
         facets = self.feature.Mesh.CountFacets
