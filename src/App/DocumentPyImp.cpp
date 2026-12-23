@@ -35,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -427,8 +428,17 @@ struct AsyncMutationPayload
 /// converts it to a dict on the waiting thread, under the GIL.
 struct AsyncWaitState
 {
+    AsyncWaitState(std::shared_ptr<std::future<AsyncMutationPayload>>&& futureIn,
+                   std::shared_ptr<PythonCompatibilityCallbackError>&& callbackErrorIn,
+                   std::thread::id ownerThreadIn) noexcept
+        : future(std::move(futureIn))
+        , callbackError(std::move(callbackErrorIn))
+        , ownerThread(ownerThreadIn)
+    {}
+
     std::shared_ptr<std::future<AsyncMutationPayload>> future;
     std::shared_ptr<PythonCompatibilityCallbackError> callbackError;
+    std::thread::id ownerThread {};
     std::optional<AsyncMutationPayload> pendingResult {};
     std::atomic_bool waiting {false};
 };
@@ -2159,6 +2169,7 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
             auto optCapture = std::move(options);
             auto cbErrCapture = callbackError;
             auto nativeCbCapture = std::move(nativeCallbackFn);
+            const auto ownerThread = lane->ownerThreadId();
             // Capture the raw pointer; safe because the owner thread holds a lane
             // self-pin that keeps the Document alive for the lambda's lifetime.
             Document* docPtr = &document;
@@ -2240,6 +2251,18 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                                 "await the returned wait() callable off the GUI thread");
                         }
                         PY_CATCH
+                    }
+                    // A pending wait on the document owner thread would prevent
+                    // the lane from completing this mutation; keep an already
+                    // completed receipt readable and preserve a pending one.
+                    if (state->ownerThread == std::this_thread::get_id() && !state->pendingResult
+                        && state->future->wait_for(std::chrono::seconds::zero())
+                            != std::future_status::ready) {
+                        DocumentWouldBlock(
+                            "Document.commitCompatibilityMutationAsync().wait() would block "
+                            "the document owner thread; await the returned receipt off the owner")
+                            .setPyException();
+                        return nullptr;
                     }
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
                     if (const auto hook = compatibilityWaitEntranceHook.load()) {
@@ -2333,7 +2356,7 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                 "A failed result conversion may be retried."};
 
             auto* waitStateCapsule = PyCapsule_New(
-                new AsyncWaitState {std::move(future), cbErrCapture},
+                new AsyncWaitState(std::move(future), std::move(cbErrCapture), ownerThread),
                 "App.AsyncMutationWait",
                 [](PyObject* cap) {
                     delete static_cast<AsyncWaitState*>(
