@@ -96,8 +96,6 @@ AppExport std::size_t documentConstructionLifetimeCountForTesting();
 AppExport std::size_t documentConstructionActiveLifetimeCountForTesting();
 AppExport std::shared_ptr<CollaborationServiceLifetimeGate> documentConstructionGateForTesting(Document&);
 AppExport bool documentConstructionRegisteredForTesting(const DocumentCollaborationService*);
-using DocumentPathCacheTestHook = void (*)();
-AppExport void setDocumentPathCacheTestHook(DocumentPathCacheTestHook) noexcept;
 #endif
 }
 

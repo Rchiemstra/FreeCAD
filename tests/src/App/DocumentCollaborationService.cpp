@@ -102,6 +102,10 @@ namespace App::Internal
 
 void setHistoryMemberHookForTesting(void (*hook)(Document*, const char*));
 
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+AppExport void setDocumentPathCacheTestHook(void (*hook)()) noexcept;
+#endif
+
 class LabelReferenceUpdatesTestAccess
 {
 public:

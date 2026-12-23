@@ -596,12 +596,15 @@ void Application::setupPythonException(PyObject* module)
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
 namespace
 {
-std::atomic<Internal::DocumentPathCacheTestHook> documentPathCacheTestHook {nullptr};
+std::atomic<void (*)()> documentPathCacheTestHook {nullptr};
 }
-void Internal::setDocumentPathCacheTestHook(DocumentPathCacheTestHook hook) noexcept
+namespace App::Internal
+{
+AppExport void setDocumentPathCacheTestHook(void (*hook)()) noexcept
 {
     documentPathCacheTestHook.store(hook);
 }
+}  // namespace App::Internal
 
 std::size_t Internal::documentConstructionLifetimeCountForTesting()
 {
