@@ -247,6 +247,8 @@ ViewProviderMeasureBase::~ViewProviderMeasureBase()
     pDragger->removeValueChangedCallback(draggerChangedCallback, this);
     pDragger->removeStartCallback(draggerStartCallback, this);
     pDragger->removeFinishCallback(draggerFinishCallback, this);
+    // The translator surrogate path retains the root containing this dragger.
+    pDragger->setPart("translator", nullptr);
     _mVisibilityChangedConnection.disconnect();
     pGlobalSeparator->unref();
     pLabel->unref();
@@ -256,6 +258,7 @@ ViewProviderMeasureBase::~ViewProviderMeasureBase()
     pLabelTranslation->unref();
     pTextSeparator->unref();
     pLineSeparator->unref();
+    pLineSeparatorSecondary->unref();
     pRootSeparator->unref();
 }
 
