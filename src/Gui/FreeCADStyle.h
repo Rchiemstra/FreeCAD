@@ -36,12 +36,20 @@ class GuiExport FreeCADStyle: public QProxyStyle
     Q_OBJECT
 
 public:
-    FreeCADStyle()
+    FreeCADStyle();
+    explicit FreeCADStyle(bool onWslg)
         : QProxyStyle(QStringLiteral("Fusion"))
+        , wslg(onWslg)
     {}
+
+    int styleHint(StyleHint hint, const QStyleOption* option = nullptr,
+                  const QWidget* widget = nullptr, QStyleHintReturn* data = nullptr) const override;
 
 protected:
     bool eventFilter(QObject* obj, QEvent* event) override;
+
+private:
+    const bool wslg;
 };
 
 }  // namespace Gui

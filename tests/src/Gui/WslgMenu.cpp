@@ -12,6 +12,7 @@
 #include <QWindow>
 #include <QtTest/QTest>
 
+#include <Gui/FreeCADStyle.h>
 #include <Gui/ViewDropDocking.h>
 #include <Gui/WslgMenu.h>
 #include <src/TimeScale.h>
@@ -57,8 +58,8 @@ protected:
             return canReparent;
         },
         [this] {
-            EXPECT_TRUE(file->isVisible());
-            EXPECT_EQ(file->windowHandle()->size(), QSize(1, 1));
+            EXPECT_TRUE(fallback->isVisible());
+            EXPECT_EQ(fallback->windowHandle()->size(), QSize(1, 1));
             ++syncCount;
         }
     };
@@ -66,11 +67,32 @@ protected:
     QMenuBar bar {&owner};
     QMenu* file = bar.addMenu(QStringLiteral("File"));
     QMenu* edit = bar.addMenu(QStringLiteral("Edit"));
+    QMenu* fallback = file;
 };
 
 TEST_F(WslgMenuTest, usesOffscreenPlatform)
 {
     EXPECT_EQ(QGuiApplication::platformName(), QLatin1String("offscreen"));
+}
+
+TEST_F(WslgMenuTest, shorterHoverDelayOnlyAppliesToMenuBarDropdownsOnWslg)
+{
+    Gui::FreeCADStyle wslg(true);
+    Gui::FreeCADStyle regular;
+    QMenu context;
+    auto* nested = file->addMenu(QStringLiteral("More"));
+    constexpr auto delay = QStyle::SH_Menu_SubMenuPopupDelay;
+    EXPECT_EQ(wslg.styleHint(delay, nullptr, file), 100);
+    EXPECT_EQ(regular.styleHint(delay, nullptr, file),
+              regular.baseStyle()->styleHint(delay, nullptr, file));
+    const QList<QMenu*> otherMenus {&context, nested, nullptr};
+    for (auto* menu : otherMenus) {
+        EXPECT_EQ(wslg.styleHint(delay, nullptr, menu),
+                  wslg.baseStyle()->styleHint(delay, nullptr, menu));
+    }
+    constexpr auto other = QStyle::SH_Menu_Scrollable;
+    EXPECT_EQ(wslg.styleHint(other, nullptr, file),
+              wslg.baseStyle()->styleHint(other, nullptr, file));
 }
 
 TEST_F(WslgMenuTest, rapidSweepReleasesEachDropdownBeforeMappingTheNext)
@@ -90,6 +112,85 @@ TEST_F(WslgMenuTest, rapidSweepReleasesEachDropdownBeforeMappingTheNext)
     EXPECT_FALSE(edit->isVisible());
     EXPECT_EQ(parents, (QList<QWindow*> {host, nullptr, host, nullptr}));
     EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, switchingSubmenusKeepsTheWholeChainOnTheOwner)
+{
+    // Toolbars and Panels use QAction::setMenu with a parentless QMenu.
+    QMenu toolbars;
+    auto* action = file->addAction(QStringLiteral("Toolbars"));
+    action->setMenu(&toolbars);
+    auto* nested = toolbars.addMenu(QStringLiteral("More"));
+    nested->addAction(QStringLiteral("Item"));
+    auto* sibling = file->addMenu(QStringLiteral("Workbench"));
+    sibling->addAction(QStringLiteral("Part"));
+    auto* host = owner.windowHandle();
+
+    bar.setActiveAction(file->menuAction());
+    file->setActiveAction(action);
+    QTest::keyClick(file, Qt::Key_Right);
+    ASSERT_TRUE(toolbars.isVisible());
+    toolbars.setActiveAction(nested->menuAction());
+    QTest::keyClick(&toolbars, Qt::Key_Right);
+    ASSERT_TRUE(nested->isVisible());
+    EXPECT_EQ(parents, (QList<QWindow*> {host, host, host}));
+
+    file->setActiveAction(sibling->menuAction());
+    QTest::keyClick(file, Qt::Key_Right);
+    ASSERT_TRUE(sibling->isVisible());
+    EXPECT_FALSE(toolbars.isVisible());
+    EXPECT_FALSE(nested->isVisible());
+    EXPECT_EQ(parents, (QList<QWindow*> {host, host, host, nullptr, nullptr, host}));
+    QTest::keyClick(sibling, Qt::Key_Escape);
+    EXPECT_TRUE(file->isVisible());
+    QTest::keyClick(file, Qt::Key_Escape);
+    EXPECT_EQ(parents.count(nullptr), 4);
+    EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, oversizedSubmenuFallsBackWithoutReleasingItsParent)
+{
+    auto* submenu = file->addMenu(QStringLiteral("Large"));
+    fallback = submenu;
+    submenu->addAction(QStringLiteral("First item"));
+    submenu->addAction(QStringLiteral("Second item"));
+    submenu->setMinimumWidth(owner.width() + 1);
+    bar.setActiveAction(file->menuAction());
+    file->setActiveAction(submenu->menuAction());
+    QTest::keyClick(file, Qt::Key_Right);
+    ASSERT_TRUE(submenu->isVisible());
+    QApplication::processEvents();
+    const QSize size = submenu->size();
+    ASSERT_GT(size.width(), owner.width());
+    QTest::keyClick(submenu, Qt::Key_Escape);
+    EXPECT_EQ(syncCount, 1);
+    EXPECT_EQ(submenu->windowHandle()->size(), size);
+    EXPECT_EQ(parents, QList<QWindow*> {owner.windowHandle()});
+    file->hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {owner.windowHandle(), nullptr}));
+}
+
+TEST_F(WslgMenuTest, openingAContextMenuDoesNotDisplaceTheEmbeddedSubmenu)
+{
+    QMenu context;
+    auto* submenu = context.addMenu(QStringLiteral("Context submenu"));
+    submenu->addAction(QStringLiteral("Item"));
+    auto* recent = file->addMenu(QStringLiteral("Recent"));
+    recent->addAction(QStringLiteral("Document"));
+    bar.setActiveAction(file->menuAction());
+    file->setActiveAction(recent->menuAction());
+    QTest::keyClick(file, Qt::Key_Right);
+    ASSERT_TRUE(recent->isVisible());
+    recent->setActiveAction(recent->actions().first());
+    context.popup(QPoint(250, 150));
+    context.setActiveAction(submenu->menuAction());
+    QTest::keyClick(&context, Qt::Key_Right);
+    ASSERT_TRUE(submenu->isVisible());
+    context.hide();
+    EXPECT_TRUE(recent->isVisible());
+    EXPECT_EQ(parents, (QList<QWindow*> {owner.windowHandle(), owner.windowHandle()}));
+    EXPECT_EQ(syncCount, 0);
+    file->hide();
 }
 
 TEST_F(WslgMenuTest, oversizedMenuStaysTopLevelAndRecoversItsSizeOnEveryClose)
@@ -238,10 +339,10 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
     auto* display = native->display();
     auto& x11 = Gui::ViewDropDockingInternal::x11Pointer();
     ASSERT_TRUE(x11.queryTree && x11.rootWindow && x11.freeMemory);
-    const auto parentOfFile = [&]() {
+    const auto parentOf = [&](QMenu* menu) {
         unsigned long root = 0, parent = 0, *children = nullptr;
         unsigned int count = 0;
-        EXPECT_TRUE(x11.queryTree(display, file->winId(), &root, &parent, &children, &count));
+        EXPECT_TRUE(x11.queryTree(display, menu->winId(), &root, &parent, &children, &count));
         if (children) {
             x11.freeMemory(children);
         }
@@ -261,16 +362,28 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
     }
     EXPECT_EQ(qApp->children().size(), countBefore);
     ASSERT_TRUE(Gui::WslgMenuEventFilter::install(qApp, true));
+    QMenu panels;
+    panels.addAction(QStringLiteral("Model"));
+    auto* action = file->addAction(QStringLiteral("Panels"));
+    action->setMenu(&panels);
+    // A repeated run can start with the X11 pointer already on the target.
+    QTest::mouseMove(&bar, bar.actionGeometry(file->menuAction()).center());
     bar.setActiveAction(file->menuAction());
     ASSERT_TRUE(file->isVisible());
-    EXPECT_EQ(parentOfFile(), owner.winId());
+    EXPECT_EQ(parentOf(file), owner.winId());
+    QTest::mouseMove(file, file->actionGeometry(action).center());
+    ASSERT_TRUE(QTest::qWaitFor([&] { return panels.isVisible(); }));
+    EXPECT_EQ(parentOf(&panels), owner.winId());
+    QTest::keyClick(&panels, Qt::Key_Escape);
+    EXPECT_EQ(parentOf(&panels), x11.rootWindow(display));
+    EXPECT_EQ(parentOf(file), owner.winId());
     QTest::keyClick(file, Qt::Key_Escape);
-    EXPECT_EQ(parentOfFile(), x11.rootWindow(display));
+    EXPECT_EQ(parentOf(file), x11.rootWindow(display));
 
     owner.resize(600, bar.height() + 5);
     bar.setActiveAction(file->menuAction());
     ASSERT_TRUE(file->isVisible());
-    EXPECT_EQ(parentOfFile(), x11.rootWindow(display));
+    EXPECT_EQ(parentOf(file), x11.rootWindow(display));
     file->hide();
     EXPECT_EQ(file->windowHandle()->size(), file->size());
 }
