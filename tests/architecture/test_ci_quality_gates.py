@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from xml.sax.saxutils import escape
 
 import yaml
 
@@ -34,6 +35,39 @@ def _load_module(name: str, path: Path):
 class WorkflowQualityGateTests(unittest.TestCase):
     def load_workflow(self, name: str) -> dict:
         return yaml.safe_load((WOODPECKER / name).read_text(encoding="utf-8"))
+
+    def test_memcheck_inventory_retains_build_reports_and_lists_helpers(self):
+        checker = CI_SCRIPTS / "check-valgrind-results.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root / "build"
+            build.mkdir()
+            own, helper = build / "program", root / "helper"
+            own.touch()
+            helper.touch()
+            expect = root / "expect.txt"
+            expect.write_text("scenario\n", encoding="utf-8")
+
+            def report(path, exe, error=""):
+                path.write_text(
+                    f"<valgrindoutput><args><argv><exe>{escape(str(exe))}</exe></argv></args>"
+                    f"<status><state>FINISHED</state></status>{error}</valgrindoutput>",
+                    encoding="utf-8",
+                )
+
+            first, second = root / "scenario.1.xml", root / "scenario.2.xml"
+            error = "<error><kind>InvalidRead</kind></error>"
+            args = [sys.executable, str(checker), "inventory", "--tool", "memcheck",
+                    "--build-dir", str(build), "--reports", str(root), "--expect", str(expect)]
+            report(first, own)
+            report(second, helper, error)
+            result = subprocess.run(args, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("system helper", result.stdout)
+            report(second, own, error)
+            result = subprocess.run(args, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn("unsuppressed memcheck error", result.stderr)
 
     def test_all_quality_workflows_have_matching_pr_triggers_and_exclude_main(self):
         # The heavy workflows run for the same pull requests as ci.yml, but only
