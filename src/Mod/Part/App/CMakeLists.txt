@@ -615,6 +615,7 @@ SET(Part_SRCS
     Services.h
     SignalException.cpp
     SignalException.h
+    VolumeProperties.h
     TopoShape.cpp
     TopoShape.h
     TopoShapeCache.cpp

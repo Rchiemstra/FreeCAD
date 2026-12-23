@@ -1506,3 +1506,52 @@ class PartShapeCacheRestrictedCases(unittest.TestCase):
         result = self.doc.commitCompatibilityMutation(read_shape)
         self.assertTrue(result["committed"], result)
         self.assertEqual(len(shapes[0].Solids), 1)
+
+
+class RationalVolumePropertiesTests(unittest.TestCase):
+    """Rational NURBS retain the properties of their analytic solids."""
+
+    def assert_close(self, actual, expected, scale=1.0):
+        self.assertAlmostEqual(actual, expected, delta=1e-6 * max(abs(expected), scale))
+
+    def check_shape(self, shape, analytic_volume):
+        shape.translate(Base.Vector(3, 5, 7))
+        original = shape.Solids[0]
+        nurbs = shape.toNurbs().Solids[0]
+        self.assert_close(original.Volume, analytic_volume)
+        self.assert_close(nurbs.Volume, analytic_volume)
+        self.assert_close(nurbs.Mass, original.Mass)
+        self.assertLess(nurbs.CenterOfMass.distanceToPoint(original.CenterOfMass), 1e-6)
+
+        original_matrix = original.MatrixOfInertia
+        nurbs_matrix = nurbs.MatrixOfInertia
+        inertia_scale = max(abs(getattr(original_matrix, f"A{i}{i}")) for i in range(1, 4))
+        for row in range(1, 4):
+            for column in range(1, 4):
+                name = f"A{row}{column}"
+                self.assert_close(getattr(nurbs_matrix, name), getattr(original_matrix, name),
+                                  inertia_scale)
+        for actual, expected in zip(nurbs.StaticMoments, original.StaticMoments):
+            self.assert_close(actual, expected, analytic_volume * 30)
+        for key in ("Moments", "RadiusOfGyration"):
+            actual = sorted(nurbs.PrincipalProperties[key])
+            expected = sorted(original.PrincipalProperties[key])
+            for value, reference in zip(actual, expected):
+                self.assert_close(value, reference)
+        axis_point = Base.Vector()
+        axis = Base.Vector(0, 0, 1)
+        self.assert_close(nurbs.getMomentOfInertia(axis_point, axis),
+                          original.getMomentOfInertia(axis_point, axis))
+        self.assert_close(nurbs.getRadiusOfGyration(axis_point, axis),
+                          original.getRadiusOfGyration(axis_point, axis))
+
+    def test_analytic_and_nurbs_volume_properties(self):
+        cases = (
+            ("cylinder", Part.makeCylinder(10, 20), math.pi * 10**2 * 20),
+            ("sphere", Part.makeSphere(10), 4 * math.pi * 10**3 / 3),
+            ("torus", Part.makeTorus(20, 5), 2 * math.pi**2 * 20 * 5**2),
+            ("box_nonrational", Part.makeBox(10, 20, 30), 10 * 20 * 30),
+        )
+        for name, shape, volume in cases:
+            with self.subTest(shape=name):
+                self.check_shape(shape, volume)
