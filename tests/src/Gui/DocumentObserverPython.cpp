@@ -277,7 +277,8 @@ PinFailurePumpState* g_pinFailurePumpState = nullptr;
 void pumpDeferredDuringClosing()
 {
     if (g_pinFailurePumpState) {
-        g_pinFailurePumpState->pumped = Gui::GuiPythonGate::pumpQueuedCallbacks(1);
+        // One pump can miss the callback when the interpreter lock is not free in time.
+        g_pinFailurePumpState->pumped = pumpOneWithinDeadline();
     }
 }
 
