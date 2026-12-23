@@ -27,7 +27,10 @@
 # include <Base/CrashReporter/WindowsCrashReporter.h>
 #else
 # include <csignal>
+# include <cstdlib>
 # include <sys/resource.h>
+# include <thread>
+# include <unistd.h>
 #endif
 
 /// For tests that need a fault that specifically contains an address
@@ -542,7 +545,7 @@ static std::string resolveCrashDir(const tests::TempDirectory& tempDir)
     return dir;
 }
 
-static void installAndCrash(const std::string& crashDir)
+static void installForCrash(const std::string& crashDir)
 {
 #ifdef _MSC_VER
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
@@ -557,6 +560,11 @@ static void installAndCrash(const std::string& crashDir)
 #ifdef _MSC_VER
     Base::CrashReporter::WindowsCrashReporter::install(crashDir);
 #endif
+}
+
+static void installAndCrash(const std::string& crashDir)
+{
+    installForCrash(crashDir);
     crashReporterFaultSite();
 }
 
@@ -619,6 +627,69 @@ TEST_F(CrashReporterTests, FC_REAL_CAPTURE_TEST)  // NOLINT
     EXPECT_FALSE(report.partialWrite);
 }
 
+// The sanitizers replace the allocator, so glibc's own heap check never runs under them.
+#if defined(__has_feature)
+# if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) \
+     || __has_feature(memory_sanitizer)
+#  define FC_ALLOCATOR_IS_REPLACED
+# endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+# define FC_ALLOCATOR_IS_REPLACED
+#endif
+
+#if defined(__GLIBC__) && !defined(FC_ALLOCATOR_IS_REPLACED)
+static void installAndFailHeapCheck(const std::string& crashDir)
+{
+    installForCrash(crashDir);
+
+    // Ends the process with another signal if the crash handler hangs.
+    alarm(60);
+
+    // glibc locks a heap only in a process with more than one thread.
+    std::thread([] {
+        for (;;) {
+            pause();
+        }
+    }).detach();
+
+    // Empty the cache of small free blocks that this thread has. It needs no lock, so an allocation
+    // that it can serve would not show the problem. The cache holds at most seven blocks per size.
+    constexpr std::size_t cachedBlocks {8};
+    constexpr std::size_t largestCachedSize {1024};
+    for (std::size_t size = 16; size <= largestCachedSize; size += 16) {
+        for (std::size_t i = 0; i < cachedBlocks; ++i) {
+            void* volatile kept = std::malloc(size);  // NOLINT
+            static_cast<void>(kept);
+        }
+    }
+
+    // Too large for that cache: the second free() reaches the check that glibc makes while it holds
+    // the lock of the heap, and that check calls abort().
+    constexpr std::size_t blockSize {4096};
+    void* volatile block = std::malloc(blockSize);  // NOLINT
+    std::free(block);                               // NOLINT
+    std::free(block);                               // NOLINT
+}
+
+TEST_F(CrashReporterTests, crashInsideTheAllocatorIsReported)  // NOLINT
+{
+    const char* preloaded = std::getenv("LD_PRELOAD");  // NOLINT(concurrency-mt-unsafe)
+    if (preloaded && std::strstr(preloaded, "vgpreload")) {
+        GTEST_SKIP() << "Valgrind replaces the allocator, so glibc's heap check never runs";
+    }
+
+    const std::string crashDir = resolveCrashDir(tempDir);
+    EXPECT_EXIT(installAndFailHeapCheck(crashDir), testing::KilledBySignal(SIGABRT), "");  // NOLINT
+
+    const auto path = findSoleFcrashIn(crashDir);
+    ASSERT_FALSE(path.empty());
+    const auto report = Base::CrashReporter::parse(path);
+    EXPECT_EQ(report.code, SIGABRT);
+    EXPECT_FALSE(report.stackFrames.empty());
+    EXPECT_FALSE(report.partialWrite);
+}
+#endif
 
 /* This test is always disabled in CI runs: to run it, use a direct manual call:
    Base_tests_run.exe --gtest_also_run_disabled_tests \
