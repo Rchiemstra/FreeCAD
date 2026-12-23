@@ -13,8 +13,10 @@
 #include <thread>
 #include <vector>
 #include <QApplication>
+#include <QEventLoop>
 #include <QLabel>
 #include <QPointer>
+#include <QTimer>
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
 #include <Base/Interpreter.h>
@@ -275,6 +277,7 @@ TEST_F(AssemblyDragGuiTest, solverPanelRefreshesLatestStateOnlyDuringEdit)
     ASSERT_NE(lane->ownerThreadId(), guiThread);
 
     std::vector<QString> messages;
+    QPointer<QEventLoop> messageLoop;
     // Connected before the panel, so a wrong-thread delivery fails safely before
     // a widget is accessed. The real panel receives every valid GUI delivery.
     fastsignals::scoped_connection observer = provider->signalSetUp.connect(
@@ -283,6 +286,10 @@ TEST_F(AssemblyDragGuiTest, solverPanelRefreshesLatestStateOnlyDuringEdit)
                 throw std::runtime_error("solver panel update outside the GUI thread");
             }
             messages.push_back(text);
+            // The loop ends after this delivery, so the panel has shown it too.
+            if (messageLoop) {
+                messageLoop->quit();
+            }
         });
 
     const auto publish = [&](std::vector<int> values) {
@@ -316,21 +323,31 @@ TEST_F(AssemblyDragGuiTest, solverPanelRefreshesLatestStateOnlyDuringEdit)
         QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
         QCoreApplication::processEvents();
     };
-    const auto waitFor = [&](const auto& predicate) {
-        const auto until = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
-        while (!predicate() && std::chrono::steady_clock::now() < until) {
-            drainEvents();
+    const auto waitForMessage = [&] {
+        if (!messages.empty()) {
+            return true;
         }
-        return predicate();
+        QEventLoop loop;
+        QTimer limit;
+        limit.setSingleShot(true);
+        QObject::connect(&limit, &QTimer::timeout, &loop, [&loop] {
+            ADD_FAILURE() << "no solver panel update arrived";
+            loop.quit();
+        });
+        limit.start(tests::scaledTimeout(5s));
+        messageLoop = &loop;
+        loop.exec();
+        return !messages.empty();
     };
-    ASSERT_TRUE(waitFor([&] { return label->property("state").toString() == "fully_constrained"; }));
+    ASSERT_TRUE(waitForMessage());
+    EXPECT_EQ(label->property("state").toString(), QStringLiteral("fully_constrained"));
     const auto initialText = label->text();
     messages.clear();
 
     ASSERT_NO_THROW(publish({2, 5}));
     EXPECT_TRUE(messages.empty());
     EXPECT_EQ(label->text(), initialText);
-    ASSERT_TRUE(waitFor([&] { return !messages.empty(); }));
+    ASSERT_TRUE(waitForMessage());
     drainEvents();
     ASSERT_EQ(messages.size(), 1U);
     EXPECT_EQ(label->text(), messages.front());
