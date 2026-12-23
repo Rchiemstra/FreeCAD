@@ -2336,7 +2336,8 @@ void expectIsolatedTerminalClose()
                 {QStringLiteral("--gtest_filter=") + name, QStringLiteral("--gtest_brief=0"),
                  QStringLiteral("--gtest_color=no")});
     ASSERT_TRUE(child.waitForStarted(30000)) << child.errorString().toStdString();
-    if (!child.waitForFinished(120000)) {
+    if (!child.waitForFinished(
+        static_cast<int>(tests::scaledTimeout(std::chrono::seconds(120)).count()))) {
         child.kill();
         child.waitForFinished(10000);
         FAIL() << "Terminal close child timed out\n" << child.readAll().constData();

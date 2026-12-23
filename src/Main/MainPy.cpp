@@ -174,8 +174,7 @@ PyMOD_INIT_FUNC(FreeCAD)
                   << std::endl;
     }
 
-    Base::EmptySequencer* seq = new Base::EmptySequencer();
-    (void)seq;
+    static Base::EmptySequencer seq;
     static Base::RedirectStdOutput stdcout;
     static Base::RedirectStdLog stdclog;
     static Base::RedirectStdError stdcerr;

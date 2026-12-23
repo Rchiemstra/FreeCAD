@@ -5,6 +5,7 @@
 #include "App/ProgramOptionsUtilities.h"
 
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -120,7 +121,8 @@ TEST(ApplicationCommandLineTest, QueuedTranslatorOperationsReleasePromises)
         child.start(QCoreApplication::applicationFilePath(),
                     {QStringLiteral("--gtest_filter=ApplicationCommandLineTest.QueuedTranslatorOperationsReleasePromises")});
         ASSERT_TRUE(child.waitForStarted());
-        if (!child.waitForFinished(15000)) {
+        if (!child.waitForFinished(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(15)).count()))) {
             child.kill();
             child.waitForFinished();
             FAIL() << "Normal queued translation test did not finish";
@@ -266,7 +268,8 @@ TEST(ApplicationCommandLineTest, ResponseFileKeepsBackingStringAlive)
         process.start(QString::fromUtf8(FREECAD_CMD_PATH), arguments);
         ASSERT_TRUE(process.waitForStarted());
         process.closeWriteChannel();
-        ASSERT_TRUE(process.waitForFinished(30000));
+        ASSERT_TRUE(process.waitForFinished(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(30)).count())));
         const auto output = process.readAllStandardOutput();
         const auto errors = process.readAllStandardError();
         EXPECT_EQ(process.exitStatus(), QProcess::NormalExit);
@@ -305,7 +308,8 @@ TEST(ApplicationCommandLineTest, ResponseFileHelpMatchesDirectHelp)
         process.start(QString::fromUtf8(FREECAD_CMD_PATH), arguments);
         EXPECT_TRUE(process.waitForStarted());
         process.closeWriteChannel();
-        EXPECT_TRUE(process.waitForFinished(30000));
+        EXPECT_TRUE(process.waitForFinished(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(30)).count())));
         return Result {process.exitStatus(),
                        process.exitCode(),
                        process.readAllStandardOutput(),
@@ -376,7 +380,8 @@ void expectConsoleShutdown(const QString& executable)
         "first.addObject('App::FeatureTest', 'Feature').Integer = 42\n";
     ASSERT_EQ(process.write(commands), commands.size());
     process.closeWriteChannel();
-    ASSERT_TRUE(process.waitForFinished(30000));
+    ASSERT_TRUE(process.waitForFinished(
+        static_cast<int>(tests::scaledTimeout(std::chrono::seconds(30)).count())));
     const auto output = process.readAllStandardOutput();
     const auto errors = process.readAllStandardError();
     ASSERT_EQ(process.exitStatus(), QProcess::NormalExit) << errors.toStdString();
