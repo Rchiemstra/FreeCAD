@@ -44,7 +44,6 @@
 #include <App/Document.h>
 #include <App/DynamicProperty.h>
 #include <App/private/CollaborationStructuralMutationRecorder.h>
-#include <App/private/PropertyCleaner.h>
 #include <App/ExpressionParser.h>
 #include <App/FeaturePythonPyImp.h>
 #include <Base/Exception.h>
@@ -625,8 +624,6 @@ Property* Sheet::addCellCache(CellAddress key, Base::Type nativePropertyType)
 
 void Sheet::removeCellCache(CellAddress key)
 {
-    Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
-    PropertyCleaner cleaner(nullptr);
     const std::string name = key.toString(CellAddress::Cell::ShowRowColumn);
     if (!App::Internal::CollaborationStructuralMutationRecorder::spreadsheetDerivedCacheActive(*this)) {
         this->removeDynamicProperty(name.c_str());
@@ -937,8 +934,6 @@ Property* Sheet::getDynamicPropertyByName(const char* name) const
 
 bool Sheet::removeDynamicProperty(const char* name)
 {
-    Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
-    PropertyCleaner cleaner(nullptr);
     auto* property = getDynamicPropertyByName(name);
     if (!DocumentObject::removeDynamicProperty(name)) {
         return false;
@@ -1347,8 +1342,6 @@ short Sheet::mustExecute() const
 
 void Sheet::clear(CellAddress address, bool /*all*/)
 {
-    Document::PropertyMutationFrameGuard frameGuard(propertyMutationGuardDocument());
-    PropertyCleaner cleaner(nullptr);
     if (!App::Internal::SpreadsheetCellClearOperation::requiresBoundary(getDocument())) {
         if (auto cell = getCell(address)) {
             // Remove alias, if defined

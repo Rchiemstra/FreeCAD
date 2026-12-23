@@ -24,7 +24,6 @@
 
 #include <map>
 #include <memory>
-#include <optional>
 #include <vector>
 #include <string>
 
@@ -43,7 +42,6 @@
 #include "Application.h"
 #include "Document.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
-#include "private/PropertyCleaner.h"
 #include "DocumentObject.h"
 #include "MutationClassification.h"
 #include "Property.h"
@@ -498,10 +496,6 @@ bool DynamicProperty::removeDynamicPropertyImpl(
         bool notificationDeferred = document
             && Internal::CollaborationStructuralMutationRecorder::
                 dynamicPropertyNotificationDeferralRequired(*document);
-        std::optional<PropertyCleaner> cleaner;
-        if (!notificationDeferred) {
-            cleaner.emplace(nullptr);
-        }
         std::shared_ptr<std::string> retainedName;
         std::shared_ptr<bool> retainedPropertyArmed;
         std::shared_ptr<Property> retainedProperty;
@@ -533,7 +527,6 @@ bool DynamicProperty::removeDynamicPropertyImpl(
                         retainedName);
                 if (!deferred) {
                     notificationDeferred = false;
-                    cleaner.emplace(nullptr);
                     prop->myName = indexedName;
                     retainedProperty.reset();
                     retainedName.reset();

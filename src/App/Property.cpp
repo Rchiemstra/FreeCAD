@@ -35,7 +35,6 @@
 #include "PropertyTouchPublication.h"
 #include "Document.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
-#include "private/PropertyCleaner.h"
 #include "ObjectIdentifier.h"
 #include "PropertyContainer.h"
 #include "DocumentObject.h"
@@ -343,34 +342,39 @@ namespace App
  * active. The queue belongs to the removing thread so that parallel document
  * lanes never destroy each other's properties.
  */
-PropertyCleaner::PropertyCleaner(Property* p)
-    : prop(p)
+struct PropertyCleaner
 {
-    ++propertyCleanerDepth;
-}
-
-PropertyCleaner::~PropertyCleaner()
-{
-    if (--propertyCleanerDepth) {
-        return;
+    explicit PropertyCleaner(Property* p)
+        : prop(p)
+    {
+        ++propertyCleanerDepth;
     }
-    bool found = false;
-    while (!removedProperties.empty()) {
-        auto p = removedProperties.back();
-        removedProperties.pop_back();
-        if (p != prop) {
-            p->setContainer(nullptr);
-            delete p;
+    ~PropertyCleaner()
+    {
+        if (--propertyCleanerDepth) {
+            return;
         }
-        else {
-            found = true;
+        bool found = false;
+        while (!removedProperties.empty()) {
+            auto p = removedProperties.back();
+            removedProperties.pop_back();
+            if (p != prop) {
+                p->setContainer(nullptr);
+                delete p;
+            }
+            else {
+                found = true;
+            }
+        }
+
+        if (found) {
+            removedProperties.push_back(prop);
         }
     }
+    static void add(Property* prop);
 
-    if (found) {
-        removedProperties.push_back(prop);
-    }
-}
+    Property* prop;
+};
 
 void PropertyCleaner::add(Property* prop)
 {

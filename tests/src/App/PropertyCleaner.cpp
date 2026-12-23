@@ -343,7 +343,7 @@ public:
 
 }  // namespace
 
-TEST(PropertyCleaner, OrdinaryDynamicRemovalDrainsOnTheRemovingThread)
+TEST(PropertyCleaner, OrdinaryRemovalDefersRetirementUntilAnExistingCleanerScope)
 {
     tests::initApplication();
     if (App::CleanerTest::CountingProperty::getClassTypeId().isBad()) {
@@ -352,21 +352,25 @@ TEST(PropertyCleaner, OrdinaryDynamicRemovalDrainsOnTheRemovingThread)
     App::CleanerTest::CountingProperty::destroyed.store(0);
     bool added = false;
     bool removed = false;
-    int destroyedAfterRemoval = -1;
+    int afterRemoval = -1;
+    int afterDrain = -1;
     std::thread worker([&] {
         CleanerTestContainer container;
         added = container.addDynamicProperty(
                     "App::CleanerTest::CountingProperty", "Tracked") != nullptr;
         if (added) {
             removed = container.removeDynamicProperty("Tracked");
-            destroyedAfterRemoval = App::CleanerTest::CountingProperty::destroyed.load();
+            afterRemoval = App::CleanerTest::CountingProperty::destroyed.load();
+            App::PropertyInteger later;
+            later.touch();
+            afterDrain = App::CleanerTest::CountingProperty::destroyed.load();
         }
     });
     worker.join();
     EXPECT_TRUE(added);
     EXPECT_TRUE(removed);
-    EXPECT_EQ(destroyedAfterRemoval, 1);
-    EXPECT_EQ(App::CleanerTest::CountingProperty::destroyed.load(), 1);
+    EXPECT_EQ(afterRemoval, 0);
+    EXPECT_EQ(afterDrain, 1);
 }
 
 TEST(PropertyCleaner, SelfRemovalSurvivesNestedSetterDuringCallback)

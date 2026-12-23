@@ -290,7 +290,6 @@ SET(Document_HPP_SRCS
     MutationClassification.h
     MutationKind.h
     private/PropertyLinkSetterScope.h
-    private/PropertyCleaner.h
     RecoveryAdmission.h
     RecoverySnapshot.h
     DepEdge.h
