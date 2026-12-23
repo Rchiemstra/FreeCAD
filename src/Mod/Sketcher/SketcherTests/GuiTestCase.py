@@ -175,7 +175,12 @@ class SketcherGuiTestCase(unittest.TestCase):
 
         gui_doc = FreeCADGui.ActiveDocument
         if gui_doc is not None:
+            edited_document = gui_doc.Document if gui_doc.getInEdit() is not None else None
             gui_doc.resetEdit()
+            if edited_document is not None and edited_document != doc:
+                from Test.GuiRecompute import recompute_document
+
+                recompute_document(edited_document)
             self.flush_gui(timeout_ms)
 
         if FreeCADGui.Control.activeDialog() is not None:

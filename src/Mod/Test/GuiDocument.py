@@ -58,6 +58,29 @@ class TestGuiDocument(unittest.TestCase):
         if self.doc is not None and self.doc.Name in FreeCAD.listDocuments():
             close_document(self.doc)
 
+    def testCloseDocumentReportsFailedCommandImmediately(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from Test import GuiRecompute
+
+        handle = SimpleNamespace(
+            done=lambda: True,
+            status=lambda: {"kind": "Close", "state": "Failed",
+                            "diagnostic": "close refused by test", "terminal": True},
+        )
+        fake = SimpleNamespace(closeAsync=lambda: handle)
+        waits = []
+
+        def complete_once(predicate, timeout_seconds, describe=None):
+            waits.append(describe)
+            self.assertTrue(predicate())
+
+        with patch.object(FreeCAD, "getDocument", return_value=fake), \
+             patch.object(GuiRecompute, "_pump_gui_until", side_effect=complete_once):
+            with self.assertRaisesRegex(RuntimeError, "close refused by test"):
+                GuiRecompute.close_document(self.doc)
+        self.assertEqual(len(waits), 1)
+
     def testSaveAsRelabelRunsOnGuiThread(self):
         notifications = []
         document = self.doc
