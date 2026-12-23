@@ -18,6 +18,7 @@ import FreeCAD as App
 import Part
 import Assembly
 import AssemblyApp
+from Test.GuiRecompute import scaled_timeout
 
 
 class TestMotionInterference(unittest.TestCase):
@@ -570,7 +571,7 @@ class TestMotionSweep(unittest.TestCase):
             timer.join()
         elapsed = time.monotonic() - started
         self.assertEqual(result["completeness"], "cancelled", result["reason"])
-        self.assertLess(elapsed, 3, f"Cancellation took {elapsed:.3f}s")
+        self.assertLess(elapsed, scaled_timeout(3), f"Cancellation took {elapsed:.3f}s")
         self.assert_restored(before)
 
     def test_cancel_before_and_during_sweep(self):
