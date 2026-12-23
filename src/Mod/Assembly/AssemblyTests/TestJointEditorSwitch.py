@@ -2,6 +2,7 @@
 
 """Joint task replacement must preserve existing references (issue #32967)."""
 
+import itertools
 import unittest
 
 import FreeCAD as App
@@ -334,6 +335,22 @@ class TestJointEditorSwitch(unittest.TestCase):
     def test_context_switch_commits_first_edit_then_cancel(self):
         self.checkEditedSwitch(tree=False, accept=False)
 
+    def widgetsUnderCursor(self, widget, point):
+        # What OverlayManager finds for a click at this point. The cursor cannot
+        # leave the screen: for a point outside it (the dock is still sliding in)
+        # the nearest point on the screen counts. Names only; do not keep the widgets.
+        position = widget.mapToGlobal(point)
+        screen = QtWidgets.QApplication.primaryScreen().virtualGeometry()
+        found = QtWidgets.QApplication.widgetAt(
+            min(max(position.x(), screen.left()), screen.right()),
+            min(max(position.y(), screen.top()), screen.bottom()),
+        )
+        chain = []
+        while found is not None:
+            chain.append((found.metaObject().className(), found.objectName()))
+            found = found.parentWidget()
+        return chain
+
     def referenceRowTarget(self, row):
         # OverlayManager's app event filter retargets a mouse event when
         # QCursor is on a transparent OverlayTabWidget (the dock is still
@@ -348,18 +365,9 @@ class TestJointEditorSwitch(unittest.TestCase):
         hitList = False
         hitOverlay = False
         if point is not None:
-            widget = QtWidgets.QApplication.widgetAt(viewport.mapToGlobal(point))
-            while widget is not None:
-                chain.append((widget.metaObject().className(), widget.objectName()))
-                if widget.objectName() == "featureList" or (
-                    widget.objectName() == "qt_scrollarea_viewport"
-                    and widget.parentWidget() is not None
-                    and widget.parentWidget().objectName() == "featureList"
-                ):
-                    hitList = True
-                if widget.metaObject().className() == "Gui::OverlayTabWidget":
-                    hitOverlay = True
-                widget = widget.parentWidget()
+            chain = self.widgetsUnderCursor(viewport, point)
+            hitList = any(name == "featureList" for _, name in chain)
+            hitOverlay = any(kind == "Gui::OverlayTabWidget" for kind, _ in chain)
         ready = item is not None and (hitList or not hitOverlay)
         return ready, viewport, point, chain, featureList
 
@@ -480,11 +488,21 @@ class TestJointEditorSwitch(unittest.TestCase):
         widget = self.viewport()
         # Face1 is the box's left face. GreedySelection toggles a clicked selected
         # reference off, as before this branch; Cancel must restore that change.
-        point = view.getPointOnScreen(App.Vector(0, 5, 5))
+        # OverlayManager also handles a click below a dock panel that lies over the
+        # view, and the view then gets the release twice. Use a point of the face
+        # that no panel covers.
+        for y, z in itertools.product((5, 2, 8, 1, 9), repeat=2):
+            point = view.getPointOnScreen(App.Vector(0, y, z))
+            position = QtCore.QPoint(int(point[0]), widget.height() - 1 - int(point[1]))
+            chain = self.widgetsUnderCursor(widget, position)
+            kinds = [kind for kind, _ in chain]
+            if "Gui::View3DInventorViewer" in kinds and "Gui::OverlayTabWidget" not in kinds:
+                break
+        else:
+            self.fail("Every tried point of the face is covered; widgetAt=" + repr(chain))
         picked = view.getObjectInfo((int(point[0]), int(point[1])))
         self.assertIsNotNone(picked, "The deselection click must hit the component")
-        self.mouse(widget, QtCore.QPoint(int(point[0]), widget.height() - 1 - int(point[1])),
-                   modifiers=QtCore.Qt.ControlModifier)
+        self.mouse(widget, position, modifiers=QtCore.Qt.ControlModifier)
         Gui.updateGui()
         self.assertEqual(len(JointObject.activeTask.refs), 1, repr(picked))
         self.assertIsNone(self.joints[0].Reference2)
