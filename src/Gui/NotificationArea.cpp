@@ -32,11 +32,9 @@
 #include <QKeySequence>
 #include <QMenu>
 #include <QMessageBox>
-#include <QPointer>
 #include <QShowEvent>
 #include <QStringList>
 #include <QTextDocument>
-#include <QThread>
 #include <QTimer>
 #include <QTreeWidget>
 #include <algorithm>
@@ -132,7 +130,7 @@ struct NotificationAreaP
     bool missedNotifications = false;
 
     // Queued deliveries may outlive the start of the area destructor.
-    std::shared_ptr<std::atomic_bool> accepting {std::make_shared<std::atomic_bool>(true)};
+    std::shared_ptr<std::atomic_bool> accepting;
 
     // Access control
     std::mutex mutexNotification;
@@ -283,8 +281,8 @@ NotificationAreaObserver::~NotificationAreaObserver()
 
 static void deliverNotificationLog(
     NotificationArea* notificationArea,
-    const std::string& notifiername,
-    const std::string& msg,
+    const QString& notifiername,
+    const QString& msg,
     Base::LogStyle level,
     Base::IntendedRecipient recipient,
     Base::ContentType content
@@ -315,8 +313,7 @@ static void deliverNotificationLog(
         return;
     }
 
-    auto simplifiedstring = QString::fromStdString(msg).trimmed();  // remove any leading and trailing
-                                                                    // whitespace character ('\n')
+    auto simplifiedstring = msg.trimmed();  // remove leading and trailing whitespace
 
     // avoid processing empty strings
     if (simplifiedstring.isEmpty()) {
@@ -324,11 +321,11 @@ static void deliverNotificationLog(
     }
 
     if (content == Base::ContentType::Translated) {
-        notificationArea->pushNotification(QString::fromStdString(notifiername), simplifiedstring, level);
+        notificationArea->pushNotification(notifiername, simplifiedstring, level);
     }
     else {
         notificationArea->pushNotification(
-            QString::fromStdString(notifiername),
+            notifiername,
             QCoreApplication::translate("Notifications", simplifiedstring.toUtf8()),
             level
         );
@@ -346,7 +343,9 @@ void NotificationAreaObserver::sendLog(
     // Queue on the application rather than touching a widget from the writer.
     Gui::Internal::dispatchNotification(
         accepting,
-        [area = notificationArea, notifiername, msg, level, recipient, content] {
+        [area = notificationArea,
+         notifiername = QString::fromStdString(notifiername),
+         msg = QString::fromStdString(msg), level, recipient, content] {
             deliverNotificationLog(area, notifiername, msg, level, recipient, content);
         });
 }
@@ -1050,6 +1049,7 @@ NotificationArea::NotificationArea(QWidget* parent)
 
     // Initialisation of pImpl structure
     pImp = std::make_unique<NotificationAreaP>();
+    pImp->accepting = std::make_shared<std::atomic_bool>(true);
 
     pImp->observer = std::make_unique<NotificationAreaObserver>(this, pImp->accepting);
     pImp->parameterObserver = std::make_unique<NotificationArea::ParameterObserver>(this);
@@ -1215,29 +1215,31 @@ void NotificationArea::pushNotification(
     Base::LogStyle level
 )
 {
-    auto* application = QCoreApplication::instance();
-    if (!application) {
-        return;
-    }
-    if (QThread::currentThread() != application->thread()) {
-        Gui::Internal::dispatchNotification(
-            pImp->accepting,
-            [this, notifiername, message, level] {
-                pushNotification(notifiername, message, level);
-            });
-        return;
-    }
-    if (!pImp->accepting->load()) {
-        return;
-    }
+    Gui::Internal::dispatchNotification(
+        pImp->accepting,
+        [this, notifiername, message, level] {
+            pushNotificationOnGui(notifiername, message, level);
+        });
+}
+
+void NotificationArea::pushNotificationOnGui(
+    const QString& notifiername,
+    const QString& message,
+    Base::LogStyle level
+)
+{
     auto confirmation = confirmationRequired(level);
 
     if (confirmation) {
         auto accepting = pImp->accepting;
-        QPointer<NotificationArea> alive(this);
-        showConfirmationDialog(notifiername, message);
-        if (!alive || !accepting->load()) {
+        const bool skipFurtherConfirmations = showConfirmationDialog(notifiername, message);
+        // The destruction token remains valid even when the modal dialog
+        // ran a nested event loop that closed the notification area.
+        if (!accepting->load()) {
             return;
+        }
+        if (skipFurtherConfirmations) {
+            pImp->requireConfirmationCriticalMessageDuringRestoring = false;
         }
     }
     // guard to avoid modifying the notification list and indices while creating the tooltip
@@ -1293,7 +1295,7 @@ bool NotificationArea::confirmationRequired(Base::LogStyle level)
     );
 }
 
-void NotificationArea::showConfirmationDialog(const QString& notifiername, const QString& message)
+bool NotificationArea::showConfirmationDialog(const QString& notifiername, const QString& message)
 {
     auto confirmMsg = QObject::tr("Notifier:") + QStringLiteral(" ") + notifiername
         + QStringLiteral("\n\n") + message + QStringLiteral("\n\n")
@@ -1308,9 +1310,7 @@ void NotificationArea::showConfirmationDialog(const QString& notifiername, const
         QMessageBox::No
     );
 
-    if (button == QMessageBox::Yes) {
-        pImp->requireConfirmationCriticalMessageDuringRestoring = false;
-    }
+    return button == QMessageBox::Yes;
 }
 
 void NotificationArea::showInNotificationArea()

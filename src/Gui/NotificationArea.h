@@ -77,8 +77,9 @@ public:
 
 private:
     void showInNotificationArea();
+    void pushNotificationOnGui(const QString& notifiername, const QString& message, Base::LogStyle level);
     bool confirmationRequired(Base::LogStyle level);
-    void showConfirmationDialog(const QString& notifiername, const QString& message);
+    bool showConfirmationDialog(const QString& notifiername, const QString& message);
     void slotRestoreFinished(const App::Document&);
     void cleanupNotificationsPanel();
     void updateUnreadIndicator();

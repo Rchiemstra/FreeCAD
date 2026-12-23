@@ -14,9 +14,11 @@
 #include <QDockWidget>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QMessageBox>
 #include <QScopeGuard>
 #include <QStatusBar>
 #include <QThread>
+#include <QTimer>
 #include <QTreeWidget>
 #include <QWidget>
 
@@ -199,6 +201,28 @@ protected:
 
 }  // namespace
 
+TEST(NotificationDispatchDeathTest, MissingApplicationDropsDelivery)
+{
+    const auto previousStyle = ::testing::FLAGS_gtest_death_test_style;
+    const auto restoreStyle = qScopeGuard([&] {
+        ::testing::FLAGS_gtest_death_test_style = previousStyle;
+    });
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            if (QCoreApplication::instance()) {
+                std::exit(EXIT_FAILURE);
+            }
+            bool delivered = false;
+            auto accepting = std::make_shared<std::atomic_bool>(true);
+            Gui::Internal::dispatchNotification(accepting, [&] { delivered = true; });
+            std::exit(delivered ? EXIT_FAILURE : EXIT_SUCCESS);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS),
+        ""
+    );
+}
+
 TEST_F(NotificationAreaReentrancyTest, warningRaisedWhileNotificationShowsDoesNotDeadlock)
 {
     auto* mainWindow = Gui::MainWindow::getInstance();
@@ -219,6 +243,36 @@ TEST_F(NotificationAreaReentrancyTest, warningRaisedWhileNotificationShowsDoesNo
     }
 
     EXPECT_TRUE(filter.warned) << "the notification popup was never shown";
+}
+
+TEST_F(NotificationAreaReentrancyTest, criticalRestoreConfirmationReturnsNormally)
+{
+    auto* mainWindow = Gui::MainWindow::getInstance();
+    ASSERT_NE(mainWindow, nullptr);
+    ASSERT_TRUE(hasNotificationArea(mainWindow));
+    auto* observer = Base::Console().get("NotificationAreaObserver");
+    ASSERT_NE(observer, nullptr);
+
+    constexpr auto status = Gui::Application::UserInitiatedOpenDocument;
+    const bool previous = Gui::Application::Instance->testStatus(status);
+    Gui::Application::Instance->setStatus(status, true);
+    const auto restoreStatus = qScopeGuard([&] { Gui::Application::Instance->setStatus(status, previous); });
+    QTimer acknowledgmentTimer;
+    bool acknowledged = false;
+    QObject::connect(&acknowledgmentTimer, &QTimer::timeout, &acknowledgmentTimer, [&] {
+        if (auto* dialog = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            acknowledgmentTimer.stop();
+            acknowledged = true;
+            dialog->done(QMessageBox::No);
+        }
+    });
+    acknowledgmentTimer.start(10);
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        observer->sendLog("test", "critical restore", Base::LogStyle::Critical,
+                          Base::IntendedRecipient::User, Base::ContentType::Translated);
+    }
+    EXPECT_TRUE(acknowledged);
 }
 
 // Test the production notification dispatcher with widget work on the GUI thread.

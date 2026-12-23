@@ -24,8 +24,11 @@ def test_notification_delivery_uses_context_queue_and_shutdown_fence():
     assert 'accepting->load()' in dispatcher
     push = source.split('void NotificationArea::pushNotification(', 1)[1].split(
         'bool NotificationArea::confirmationRequired(', 1)[0]
-    assert push.index('QThread::currentThread() != application->thread()') < push.index('confirmationRequired(level)')
     assert 'Gui::Internal::dispatchNotification' in push
+    assert push.index('Gui::Internal::dispatchNotification') < push.index('confirmationRequired(level)')
+    assert 'pushNotificationOnGui(notifiername, message, level)' in push
+    assert push.index('showConfirmationDialog(notifiername, message)') < push.index('!accepting->load()')
+    assert push.index('!accepting->load()') < push.index('pImp->requireConfirmationCriticalMessageDuringRestoring = false')
     assert 'pImp->inhibitTimer.start(' in push
     shutdown = source.split('NotificationArea::~NotificationArea()', 1)[1].split(
         'void NotificationArea::cleanupNotificationsPanel()', 1)[0]
