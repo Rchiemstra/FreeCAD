@@ -266,17 +266,18 @@ TEST_F(NotificationAreaReentrancyTest, queuedDeliveriesKeepOrderAndArmTimer)
     auto* mainWindow = Gui::MainWindow::getInstance();
     auto* panel = mainWindow->findChild<QWidget*>(QStringLiteral("Notifications"));
     ASSERT_NE(panel, nullptr);
+    // Without an active workbench the panel is registered but has no dock yet.
     auto* dock = qobject_cast<QDockWidget*>(panel->parentWidget());
-    ASSERT_NE(dock, nullptr);
+    QWidget* shown = dock ? static_cast<QWidget*>(dock) : panel;
     const bool mainWasVisible = mainWindow->isVisible();
-    const bool dockWasHidden = dock->isHidden();
+    const bool shownWasHidden = shown->isHidden();
     const auto restoreVisibility = qScopeGuard([&] {
-        dock->setVisible(!dockWasHidden);
+        shown->setVisible(!shownWasHidden);
         mainWindow->setVisible(mainWasVisible);
     });
     mainWindow->show();
-    dock->show();
-    dock->raise();
+    shown->show();
+    shown->raise();
     processEventsFor(100);
     auto* table = panel->findChild<QTreeWidget*>();
     ASSERT_NE(table, nullptr);
