@@ -2179,6 +2179,9 @@ private:
         WriterExclusionScope(const WriterExclusionScope&) = delete;
         WriterExclusionScope& operator=(const WriterExclusionScope&) = delete;
 
+        /** Reassign an acquired exclusion to the thread running a marshalled effect. */
+        void transferToCurrentThread() noexcept;
+
         [[nodiscard]] bool acquired() const noexcept { return _acquired; }
 
     private:

@@ -67,6 +67,24 @@ public:
         return scope.acquired();
     }
 
+    static bool readinessReadyOnOwnerWhileWriterExclusionHeld(Document& document)
+    {
+        Document::WriterExclusionScope scope(document);
+        return scope.acquired() && document.getMutationReadiness().ready;
+    }
+
+    static DocumentMutationReadiness readinessWhileWriterExclusionHeld(Document& document)
+    {
+        Document::WriterExclusionScope scope(document);
+        if (!scope.acquired()) {
+            return {};
+        }
+        DocumentMutationReadiness foreign;
+        std::thread query([&] { foreign = document.getMutationReadiness(); });
+        query.join();
+        return foreign;
+    }
+
     static DocumentCommandRecomputeObservation observe(
         const DocumentExecutionLane& lane, const DocumentRecomputeSnapshot& snapshot)
     {
@@ -2526,6 +2544,18 @@ TEST_F(DocumentExecutionLaneTest, ThrowingPropertySetterReleasesWriterFence)
     EXPECT_EQ(owner->Integer.getValue(), 5);
 }
 
+TEST_F(DocumentExecutionLaneTest, WriterExclusionMakesReadinessUnavailable)
+{
+    EXPECT_TRUE(doc()->getMutationReadiness().ready);
+    EXPECT_TRUE(App::Internal::DocumentExecutionLaneTestAccess::
+                    readinessReadyOnOwnerWhileWriterExclusionHeld(*doc()));
+    const auto readiness =
+        App::Internal::DocumentExecutionLaneTestAccess::readinessWhileWriterExclusionHeld(*doc());
+    EXPECT_FALSE(readiness.ready);
+    EXPECT_NE(readiness.diagnostic.find("admitted document command"), std::string::npos);
+    EXPECT_TRUE(doc()->getMutationReadiness().ready);
+}
+
 TEST_F(DocumentExecutionLaneTest, DestroyedPropertyReleasesAllPendingWriterSpans)
 {
     class PendingInteger final: public App::PropertyInteger
@@ -3683,6 +3713,56 @@ TEST_F(DocumentExecutionLaneTest, GuiMarshalledCloseRemovesDocument)
     ASSERT_TRUE(waitForTerminal(commandHandle, 5s));
     EXPECT_EQ(commandHandle.status().state, App::DocumentCommandState::Completed);
     EXPECT_EQ(commandHandle.status().kind, App::DocumentCommandKind::Close);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    _doc = nullptr;
+}
+
+TEST_F(DocumentExecutionLaneTest, GuiMarshalledCloseAdmitsMarshalledThreadWriters)
+{
+    auto* feature = dynamic_cast<App::FeatureTest*>(
+        doc()->addObject("App::FeatureTest", "CloseWriter"));
+    ASSERT_NE(feature, nullptr);
+    feature->Integer.setValue(1);
+
+    const std::string name = doc()->getName();
+    auto handle = doc()->executionHandle();
+    GuiCloseDispatcher dispatcher;
+    bool guiWriterSucceeded = false;
+    bool foreignWriterRejected = false;
+    const fastsignals::scoped_connection admission =
+        App::GetApplication().signalBeforeCloseDocumentAdmission.connect(
+            [&](App::Document& document) {
+                if (&document != doc()) {
+                    return;
+                }
+                feature->Integer.setValue(2);
+                guiWriterSucceeded = true;
+                std::thread foreign([&] {
+                    try {
+                        feature->Integer.setValue(3);
+                    }
+                    catch (const Base::Exception&) {
+                        foreignWriterRejected = true;
+                    }
+                    catch (...) {
+                    }
+                });
+                foreign.join();
+            });
+
+    App::DocumentCommand closeCmd;
+    closeCmd.kind = App::DocumentCommandKind::Close;
+    closeCmd.document = handle.identity();
+    closeCmd.notifyBeforeClose = true;
+    const auto outcome = handle.trySubmit(std::move(closeCmd));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted);
+    ASSERT_TRUE(dispatcher.runOne(5s));
+    App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(waitForTerminal(commandHandle, 5s));
+    EXPECT_EQ(commandHandle.status().state, App::DocumentCommandState::Completed)
+        << commandHandle.status().diagnostic;
+    EXPECT_TRUE(guiWriterSucceeded);
+    EXPECT_TRUE(foreignWriterRejected);
     EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
     _doc = nullptr;
 }

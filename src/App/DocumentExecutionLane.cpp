@@ -1310,8 +1310,10 @@ void DocumentExecutionLane::executeActiveCommand()
             std::string closeException;
             const bool notifyBeforeClose = _active->command.notifyBeforeClose;
             MainThreadSignalConfig::invoke(
-                [this, &documentName, &closedResult, &closeCallDone, &closeException,
+                [this, &writerScope, &documentName, &closedResult, &closeCallDone, &closeException,
                  notifyBeforeClose]() {
+                    // The GUI thread runs the close effect; its observers may update the model.
+                    writerScope->transferToCurrentThread();
                     struct Admission
                     {
                         DocumentExecutionLane& lane;

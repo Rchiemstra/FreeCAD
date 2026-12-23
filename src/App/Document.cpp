@@ -1780,6 +1780,12 @@ Document::WriterExclusionScope::~WriterExclusionScope() noexcept
     _gate->exclusiveOwner = std::thread::id {};
 }
 
+void Document::WriterExclusionScope::transferToCurrentThread() noexcept
+{
+    std::lock_guard lock(_gate->mutex);
+    _gate->exclusiveOwner = std::this_thread::get_id();
+}
+
 Document::WriterSpanScope::WriterSpanScope(Document* document)
 {
     if (!document) {
@@ -6588,10 +6594,16 @@ DocumentMutationReadiness Document::getMutationReadiness() const
     const bool blockedFromGraphInspection = readiness.recomputing || readiness.commitBarrier
         || readiness.notificationReplay || performingTransaction;
     readiness.mustExecute = blockedFromGraphInspection ? false : mustExecute();
+    bool writerBlocked = false;
+    {
+        std::lock_guard lock(d->writerGate->mutex);
+        const auto owner = d->writerGate->exclusiveOwner;
+        writerBlocked = owner != std::thread::id {} && owner != std::this_thread::get_id();
+    }
     readiness.ready = !readiness.pendingTransaction && readiness.bookedTransaction == 0
         && !performingTransaction && !readiness.transactionLocked && !readiness.recomputing
         && !readiness.commitBarrier && !readiness.notificationReplay && !readiness.poisoned
-        && !readiness.mustExecute && !readiness.pendingRemoval;
+        && !readiness.mustExecute && !readiness.pendingRemoval && !writerBlocked;
 
     if (readiness.poisoned) {
         readiness.diagnostic = d->collaborationCommitPoisonDiagnostic.data();
@@ -6616,6 +6628,9 @@ DocumentMutationReadiness Document::getMutationReadiness() const
     }
     else if (readiness.pendingRemoval) {
         readiness.diagnostic = "The document has pending object removal work";
+    }
+    else if (writerBlocked) {
+        readiness.diagnostic = "An admitted document command is executing";
     }
     else {
         readiness.diagnostic = "Ready for mutation";

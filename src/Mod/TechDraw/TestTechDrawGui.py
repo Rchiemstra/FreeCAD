@@ -106,10 +106,11 @@ class SVGTemplateRedrawTest(unittest.TestCase):
 
     def test_close_document_with_open_page_is_quiet(self):
         self._install(True)
-        # Closing only the page still mirrors visibility to the model.
+        # Closing the page's MDI subwindow still mirrors visibility to the model.
         page_view = Gui.getMainWindow().findChild(QtWidgets.QWidget, self.page.Name)
         self.assertIsNotNone(page_view)
-        page_view.close()
+        self.assertIsNotNone(page_view.parentWidget())
+        page_view.parentWidget().close()
         QtCore.QCoreApplication.processEvents()
         self.assertFalse(self.page.Visibility)
         self._show_page()
