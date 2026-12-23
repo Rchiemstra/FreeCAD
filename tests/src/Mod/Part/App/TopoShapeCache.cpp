@@ -361,4 +361,44 @@ TEST(TopoShapeCacheConcurrencyTest, AncestorMapInitializationFindsEveryAncestor)
     }
 }
 
+TEST_F(TopoShapeCacheTest, ConcurrentCopiesReplaceTheSharedElementMapOnce)
+{
+    Part::TopoShape source(BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape());
+    const auto first = std::make_shared<Data::ElementMap>();
+    const auto second = std::make_shared<Data::ElementMap>();
+    source.resetElementMap(first);
+
+    // Every copy of the source stores the first map in the cache that all copies share;
+    // giving a copy its own map stores the second one there.
+    const auto replaceSharedMap = [&] {
+        Part::TopoShape copy(source);
+        copy.resetElementMap(second);
+    };
+    replaceSharedMap();
+
+    // The spare owners keep both maps alive should the cache release them too often.
+    constexpr int workers = 4;
+    constexpr int rounds = 2000;
+    const std::vector<Data::ElementMapPtr> spareFirst(workers * rounds * 2, first);
+    const std::vector<Data::ElementMapPtr> spareSecond(workers * rounds * 2, second);
+    const auto firstOwners = first.use_count();
+    const auto secondOwners = second.use_count();
+
+    std::barrier start(workers);
+    std::vector<std::jthread> threads;
+    for (int worker = 0; worker < workers; ++worker) {
+        threads.emplace_back([&] {
+            start.arrive_and_wait();
+            for (int round = 0; round < rounds; ++round) {
+                replaceSharedMap();
+            }
+        });
+    }
+    threads.clear();  // Join before counting the owners.
+    replaceSharedMap();
+
+    EXPECT_EQ(first.use_count(), firstOwners);
+    EXPECT_EQ(second.use_count(), secondOwners);
+}
+
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
