@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <memory>
 
 namespace Assembly
@@ -24,6 +25,41 @@ namespace
 {
 constexpr auto snapshotName = "Assembly.InterferenceScanResult";
 constexpr auto preparedName = "Assembly.PreparedInterferenceScan";
+
+template<typename Fn>
+Py::Object motionBindingBoundary(Fn&& fn)
+{
+    try {
+        return fn();
+    }
+    catch (const Py::BaseException&) {
+        throw;
+    }
+    catch (const Base::Exception& error) {
+        if (PyErr_Occurred()) {
+            throw Py::Exception();
+        }
+        throw Py::RuntimeError(error.what());
+    }
+    catch (const Standard_Failure& error) {
+        if (PyErr_Occurred()) {
+            throw Py::Exception();
+        }
+        throw Py::RuntimeError(error.GetMessageString());
+    }
+    catch (const std::exception& error) {
+        if (PyErr_Occurred()) {
+            throw Py::Exception();
+        }
+        throw Py::RuntimeError(error.what());
+    }
+    catch (...) {
+        if (PyErr_Occurred()) {
+            throw Py::Exception();
+        }
+        throw Py::RuntimeError("Unknown C++ exception in Assembly motion binding");
+    }
+}
 
 // No document pointers: only the document thread prepares this snapshot.
 struct PreparedScan
@@ -247,17 +283,17 @@ Py::Object cancelInterferenceScanPy(const Py::Tuple& args)
 
 Py::Object motionInterferenceLeavesPy(const Py::Tuple& args)
 {
-    PyObject* hostPy = nullptr;
-    int includeHidden = 0;
-    if (!PyArg_ParseTuple(args.ptr(), "O!|p", &App::DocumentObjectPy::Type,
-                          &hostPy, &includeHidden)) {
-        throw Py::Exception();
-    }
-    auto* host = static_cast<App::DocumentObjectPy*>(hostPy)->getDocumentObjectPtr();
-    if (!host || !host->isAttachedToDocument() || !isInterferenceRoot(host)) {
-        throw Py::ValueError("An attached interference root is required");
-    }
-    try {
+    return motionBindingBoundary([&]() -> Py::Object {
+        PyObject* hostPy = nullptr;
+        int includeHidden = 0;
+        if (!PyArg_ParseTuple(args.ptr(), "O!|p", &App::DocumentObjectPy::Type,
+                              &hostPy, &includeHidden)) {
+            throw Py::Exception();
+        }
+        auto* host = static_cast<App::DocumentObjectPy*>(hostPy)->getDocumentObjectPtr();
+        if (!host || !host->isAttachedToDocument() || !isInterferenceRoot(host)) {
+            throw Py::ValueError("An attached interference root is required");
+        }
         const auto snapshot = prepareInterferenceComponentScanSnapshot(host, includeHidden != 0);
         Py::List leaves;
         for (std::size_t i = 0; i < snapshot.leaves.size(); ++i) {
@@ -289,13 +325,7 @@ Py::Object motionInterferenceLeavesPy(const Py::Tuple& args)
         out["leaves"] = leaves;
         out["exclusions"] = exclusions;
         return out;
-    }
-    catch (const Base::Exception& error) {
-        throw Py::RuntimeError(error.what());
-    }
-    catch (const Standard_Failure& error) {
-        throw Py::RuntimeError(error.GetMessageString());
-    }
+    });
 }
 
 Py::Object scanSelectedPairPy(const Py::Tuple& args, const Py::Dict& keywords, bool prepareOnly)
@@ -456,20 +486,22 @@ Py::Object runPreparedInterferenceScanPy(const Py::Tuple& args)
 
 Py::Object motionSimulationFrameTimesPy(const Py::Tuple& args)
 {
-    PyObject* hostPy = nullptr;
-    if (!PyArg_ParseTuple(args.ptr(), "O!", &App::DocumentObjectPy::Type, &hostPy)) {
-        throw Py::Exception();
-    }
-    auto* host = dynamic_cast<AssemblyObject*>(
-        static_cast<App::DocumentObjectPy*>(hostPy)->getDocumentObjectPtr());
-    if (!host || !host->isAttachedToDocument()) {
-        throw Py::ValueError("An attached assembly is required");
-    }
-    Py::List times;
-    for (double time : host->motionSimulationFrameTimes()) {
-        times.append(Py::Float(time));
-    }
-    return times;
+    return motionBindingBoundary([&]() -> Py::Object {
+        PyObject* hostPy = nullptr;
+        if (!PyArg_ParseTuple(args.ptr(), "O!", &App::DocumentObjectPy::Type, &hostPy)) {
+            throw Py::Exception();
+        }
+        auto* host = dynamic_cast<AssemblyObject*>(
+            static_cast<App::DocumentObjectPy*>(hostPy)->getDocumentObjectPtr());
+        if (!host || !host->isAttachedToDocument()) {
+            throw Py::ValueError("An attached assembly is required");
+        }
+        Py::List times;
+        for (double time : host->motionSimulationFrameTimes()) {
+            times.append(Py::Float(time));
+        }
+        return times;
+    });
 }
 
 Py::Object tessellateInterferenceShapePy(const Py::Tuple& args)
@@ -545,17 +577,17 @@ Py::Object motionSimulationJointStatePy(const Py::Tuple& args)
 
 Py::Object withMotionSweepStatePy(const Py::Tuple& args, bool mutation)
 {
-    PyObject* hostPy = nullptr;
-    PyObject* callback = nullptr;
-    if (!PyArg_ParseTuple(args.ptr(), "O!O", &App::DocumentObjectPy::Type, &hostPy, &callback)) {
-        throw Py::Exception();
-    }
-    auto* host = dynamic_cast<AssemblyObject*>(
-        static_cast<App::DocumentObjectPy*>(hostPy)->getDocumentObjectPtr());
-    if (!host || !host->isAttachedToDocument() || !PyCallable_Check(callback)) {
-        throw Py::ValueError("An attached assembly and synchronous callable are required");
-    }
-    try {
+    return motionBindingBoundary([&]() -> Py::Object {
+        PyObject* hostPy = nullptr;
+        PyObject* callback = nullptr;
+        if (!PyArg_ParseTuple(args.ptr(), "O!O", &App::DocumentObjectPy::Type, &hostPy, &callback)) {
+            throw Py::Exception();
+        }
+        auto* host = dynamic_cast<AssemblyObject*>(
+            static_cast<App::DocumentObjectPy*>(hostPy)->getDocumentObjectPtr());
+        if (!host || !host->isAttachedToDocument() || !PyCallable_Check(callback)) {
+            throw Py::ValueError("An attached assembly and synchronous callable are required");
+        }
         std::unique_ptr<App::ScopedDocumentMutation::Allow> controlled;
         if (mutation) {
             controlled = std::make_unique<App::ScopedDocumentMutation::Allow>(*host->getDocument());
@@ -565,9 +597,6 @@ Py::Object withMotionSweepStatePy(const Py::Tuple& args, bool mutation)
             throw Py::Exception();
         }
         return Py::asObject(result);
-    }
-    catch (const Base::Exception& error) {
-        throw Py::RuntimeError(error.what());
-    }
+    });
 }
 }  // namespace Assembly

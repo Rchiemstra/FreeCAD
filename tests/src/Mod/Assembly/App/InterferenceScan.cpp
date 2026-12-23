@@ -18,6 +18,7 @@
 #include <limits>
 #include <cstdio>
 #include <sstream>
+#include <stdexcept>
 #include <algorithm>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,7 @@
 #include <Base/Writer.h>
 #include <Base/Interpreter.h>
 #include <Base/Placement.h>
+#include <Base/Tools.h>
 #include <Mod/Assembly/App/AssemblyLink.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
 #include <Mod/Assembly/App/Groups.h>
@@ -51,6 +53,19 @@
 
 namespace
 {
+
+class AssemblyWithThrowingVisibility final : public Assembly::AssemblyObject
+{
+public:
+    int isElementVisible(const char* element) const override
+    {
+        if (armed) {
+            throw std::runtime_error("test visibility failure");
+        }
+        return AssemblyObject::isElementVisible(element);
+    }
+    bool armed = false;
+};
 
 class LinkWithObservedSelection final : public App::Link
 {
@@ -237,6 +252,47 @@ protected:
     Assembly::AssemblyObject* _assembly = nullptr;
     std::string _docName;
 };
+
+TEST_F(InterferenceScanTest, motionLeavesBindingTranslatesVisibilityException)
+{
+    auto* assembly = new AssemblyWithThrowingVisibility;
+    ASSERT_TRUE(_doc->addObject(assembly, "ThrowingAssembly"));
+    auto* box = makeBox(_doc, "VisibilityBox", Base::Vector3d(0, 0, 0));
+    assembly->addObject(box);
+    _doc->recompute();
+
+    Base::PyGILStateLocker lock;
+    Py::Object module(PyImport_ImportModule("AssemblyApp"), true);
+    ASSERT_NE(module.ptr(), nullptr);
+    Py::Object callable(PyObject_GetAttrString(module.ptr(), "_motionInterferenceLeaves"), true);
+    ASSERT_TRUE(PyCallable_Check(callable.ptr()));
+    Py::Object host(assembly->getPyObject(), true);
+    ASSERT_NE(host.ptr(), nullptr);
+    Py::Object args(PyTuple_Pack(1, host.ptr()), true);
+    ASSERT_NE(args.ptr(), nullptr);
+    struct Disarm
+    {
+        AssemblyWithThrowingVisibility* assembly;
+        ~Disarm() { assembly->armed = false; }
+    } disarm {assembly};
+    assembly->armed = true;
+    PyObject* result = PyObject_CallObject(callable.ptr(), args.ptr());
+    EXPECT_EQ(result, nullptr);
+    Py_XDECREF(result);
+    EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_RuntimeError));
+    PyObject* type = nullptr;
+    PyObject* value = nullptr;
+    PyObject* traceback = nullptr;
+    PyErr_Fetch(&type, &value, &traceback);
+    const Base::ScopeGuard clearError([&] {
+        Py_XDECREF(type);
+        Py_XDECREF(value);
+        Py_XDECREF(traceback);
+    });
+    ASSERT_NE(value, nullptr);
+    Py::Object message(PyObject_Str(value), true);
+    EXPECT_STREQ(PyUnicode_AsUTF8(message.ptr()), "test visibility failure");
+}
 
 TEST_F(InterferenceScanTest, runScanDetectsPenetrationOnSnapshotLeaves)
 {
