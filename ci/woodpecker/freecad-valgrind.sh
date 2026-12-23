@@ -96,10 +96,12 @@ if [ "$tool" = "memcheck" ]; then
   # inventory compares them with valgrind/possibly-lost-baseline.txt. Still
   # reachable blocks stay out: they made up most of a 240 MB GUI report.
   common_flags="$common_flags --leak-check=full --show-leak-kinds=definite,indirect,possible --errors-for-leak-kinds=definite,indirect --track-origins=yes"
-  # These two children exist to crash, hang or be killed, so their reports
+  # The first two children exist to crash, hang or be killed, so their reports
   # would always be unfinished. They check the parent, which stays traced, as
-  # does the real FreeCADCmd worker.
-  child_flags="$child_flags '--trace-children-skip=*/GeometryProcessTestWorker*'"
+  # does the real FreeCADCmd worker. The X server that WslgMenuTest starts
+  # through xvfb-run is killed the same way, while its xkbcomp still runs. The
+  # test program that xvfb-run starts stays traced.
+  child_flags="$child_flags '--trace-children-skip=*/GeometryProcessTestWorker*,*/Xvfb'"
   child_flags="$child_flags '--trace-children-skip-by-arg=--isolated-mode=harness_timeout_probe'"
   # A forked child holds a copy of the heap, but not the threads that own parts
   # of it, so its leak check reports blocks that the parent still uses. A child
@@ -251,7 +253,7 @@ report_rc=0
 if [ "$tool" = "memcheck" ]; then
   printf '%s\n' "\$name" > "$reports/\$name.expect"
   python3 "$script_dir/check-valgrind-results.py" inventory \\
-    --tool memcheck --reports "$reports" --expect "$reports/\$name.expect" || report_rc=1
+    --tool memcheck --build-dir "$build_dir" --reports "$reports" --expect "$reports/\$name.expect" || report_rc=1
 fi
 if [ "\$rc" -ne 0 ] || [ "\$report_rc" -ne 0 ]; then
   tail -n 40 "\$log" >&2 || true
@@ -330,6 +332,7 @@ if [ "$tool" = "helgrind" ]; then
 elif [ "$scope" = "pull-request" ]; then
   export VALGRIND_REPORTS="$reports"
   export VALGRIND_LAUNCH="$launch_dir"
+  export VALGRIND_BUILD_DIR="$build_dir"
   # Only a pull request may leave something out. Other events can also carry a
   # branch name, and must run everything.
   case "${CI_PIPELINE_EVENT:-}" in
@@ -349,7 +352,7 @@ elif [ "$scope" = "pull-request" ]; then
   done < "$reports/memcheck-plan.txt"
   reap
   python3 "$script_dir/check-valgrind-results.py" inventory \
-    --tool memcheck --reports "$reports" --expect "$expect" \
+    --tool memcheck --build-dir "$build_dir" --reports "$reports" --expect "$expect" \
     --possibly-lost-baseline "$script_dir/valgrind/possibly-lost-baseline.txt" || pool_rc=1
 else
   # One suite after the other, each with its own report name. A failed suite
@@ -387,7 +390,7 @@ else
   # The longest one last: if the pipeline limit cuts it off, the others are done.
   run_suite gui "$script_dir/freecad-e2e.sh"
   python3 "$script_dir/check-valgrind-results.py" inventory \
-    --tool memcheck --reports "$reports" --expect "$expect" \
+    --tool memcheck --build-dir "$build_dir" --reports "$reports" --expect "$expect" \
     --possibly-lost-baseline "$script_dir/valgrind/possibly-lost-baseline.txt" || pool_rc=1
 fi
 
