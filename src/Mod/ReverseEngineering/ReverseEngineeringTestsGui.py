@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
-import time
 import unittest
 
 import FreeCAD
@@ -59,13 +58,56 @@ class TaskSegmentationTest(unittest.TestCase):
         close_document(self.doc)
 
     def control(self, cls, name):
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            FreeCADGui.updateGui()
+        from PySide import QtCore, QtWidgets
+
+        def find_control():
             found = FreeCADGui.getMainWindow().findChildren(cls, name)
             if FreeCADGui.Control.activeDialog() and len(found) == 1:
                 return found[0]
-        self.fail("Task control not ready: " + name)
+            return None
+
+        FreeCADGui.updateGui()
+        result = find_control()
+        if result is not None:
+            return result
+
+        loop = QtCore.QEventLoop()
+        check = QtCore.QTimer()
+        check.setSingleShot(True)
+        deadline = QtCore.QTimer()
+        deadline.setSingleShot(True)
+
+        def check_control():
+            nonlocal result
+            result = find_control()
+            if result is not None:
+                loop.quit()
+
+        class TaskEvents(QtCore.QObject):
+            def eventFilter(self, watched, event):
+                if isinstance(watched, QtWidgets.QWidget) and event.type() in (
+                    QtCore.QEvent.Show, QtCore.QEvent.ChildAdded, QtCore.QEvent.LayoutRequest,
+                ):
+                    check.start(0)
+                return False
+
+        app = QtWidgets.QApplication.instance()
+        watcher = TaskEvents()
+        app.installEventFilter(watcher)
+        check.timeout.connect(check_control)
+        deadline.timeout.connect(loop.quit)
+        try:
+            deadline.start(5000)
+            check.start(0)
+            loop.exec()
+            self.assertIsNotNone(result, f"Task control not ready: {name} "
+                                 f"(active dialog: {bool(FreeCADGui.Control.activeDialog())}, "
+                                 f"matches: {len(FreeCADGui.getMainWindow().findChildren(cls, name))})")
+            return result
+        finally:
+            app.removeEventFilter(watcher)
+            check.stop()
+            deadline.stop()
 
     def click_ok(self):
         boxes = [
