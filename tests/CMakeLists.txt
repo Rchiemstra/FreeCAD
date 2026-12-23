@@ -176,7 +176,9 @@ foreach (exe ${TestExecutables})
             ENVIRONMENT_MODIFICATION "${_test_env_mod}")
     else()
         set_target_properties(${exe} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-        gtest_discover_tests(${exe})
+        # Every ctest call lists the tests of all executables first. The default limit of five
+        # seconds is too short for the first start of a debug program on a busy CI host.
+        gtest_discover_tests(${exe} DISCOVERY_TIMEOUT 60)
     endif()
 endforeach()
 
