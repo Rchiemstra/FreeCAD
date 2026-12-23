@@ -43,7 +43,7 @@ class TestPostPipeline(unittest.TestCase):
         self.working_dir = tempfile.mkdtemp(prefix="fem_post_")
         self.addCleanup(shutil.rmtree, self.working_dir, ignore_errors=True)
         self.document = FreeCAD.newDocument("post_pipeline")
-        self.addCleanup(FreeCAD.closeDocument, self.document.Name)
+        self.addCleanup(lambda: FreeCAD.closeDocument(self.document.Name))
         self.pipeline = self.document.addObject("Fem::FemPostPipeline", "Pipeline")
 
     def femmesh(self, height=1.0):
@@ -167,6 +167,23 @@ class TestPostPipeline(unittest.TestCase):
         bounds = self.pipeline.getDataSet().GetBounds()
         self.assertAlmostEqual(bounds[4], 10.0, places=5)
         self.assertAlmostEqual(bounds[5], 11.0, places=5)
+
+    def test_data_property_document_roundtrip(self):
+        model = self.vtk_data_model()
+        from vtkmodules.vtkCommonCore import vtkPoints
+
+        points = vtkPoints()
+        points.InsertNextPoint(0.0, 0.0, 2.0)
+        dataset = model.vtkUnstructuredGrid()
+        dataset.SetPoints(points)
+        self.pipeline.Data = dataset
+        self.assertAlmostEqual(self.pipeline.Data.GetBounds()[5], 2.0)
+        path = os.path.join(self.working_dir, "post.FCStd")
+        self.document.saveAs(path)
+        pipeline_name = self.pipeline.Name
+        FreeCAD.closeDocument(self.document.Name)
+        self.document = FreeCAD.openDocument(path)
+        self.assertAlmostEqual(self.document.getObject(pipeline_name).Data.GetBounds()[5], 2.0)
 
     def test_pipeline_without_data(self):
         """Without a result the pipeline has to stay usable and to offer no frame or field."""

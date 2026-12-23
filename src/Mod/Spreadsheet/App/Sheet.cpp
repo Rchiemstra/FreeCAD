@@ -2026,6 +2026,7 @@ Property* PropertySpreadsheetQuantity::Copy() const
 void PropertySpreadsheetQuantity::Paste(const Property& from)
 {
     const auto& src = dynamic_cast<const PropertySpreadsheetQuantity&>(from);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _dValue = src._dValue;
     _Unit = src._Unit;
