@@ -22,7 +22,9 @@
 
 TEST(AssemblySolverRefreshTest, coalescesAndCancelsPendingRequests)
 {
-    AssemblyGui::SolverRefreshSession session;
+    AssemblyGui::SolverRefreshSession session("Document", "Assembly");
+    EXPECT_EQ(session.documentName, "Document");
+    EXPECT_EQ(session.objectName, "Assembly");
     std::function<void()> queued;
     int latest = 0;
     int presented = 0;

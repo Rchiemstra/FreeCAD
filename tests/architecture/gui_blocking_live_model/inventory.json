@@ -4328,7 +4328,7 @@
       "category": "live-app-dereference",
       "subsystem": "Assembly",
       "disposition": "investigate",
-      "evidence": "auto* doc = App::GetApplication().getDocument(documentName.c_str());"
+      "evidence": "auto* doc = App::GetApplication().getDocument(session->documentName.c_str());"
     },
     {
       "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",

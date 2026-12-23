@@ -13,12 +13,12 @@ def test_solver_refresh_dispatch_contract():
     assert "requestSolverRefresh =" in edit
     request = edit.split("requestSolverRefresh =", 1)[1].split(
         "connectSolverUpdate =", 1)[0]
-    assert "[documentName, objectName, session]" in request
+    assert "[session]" in request
     assert "session->request()" in request
     assert "App::DocumentWouldBlock::isGuiThread()" in request
     assert "Gui::scheduleGuiSingleShot(0" in request
-    assert "getDocument(documentName.c_str())" in request
-    assert "getObject(objectName.c_str())" in request
+    assert "getDocument(session->documentName.c_str())" in request
+    assert "getObject(session->objectName.c_str())" in request
     assert "session->pending()" in request
     assert "view->solverRefreshSession == session" in request
     assert "view->isInEditMode()" in request

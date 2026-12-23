@@ -330,19 +330,18 @@ bool ViewProviderAssembly::setEdit(int mode)
         attachSelection();
 
         auto* assembly = getObject<AssemblyObject>();
-        const std::string documentName = assembly->getDocument()->getName();
-        const std::string objectName = assembly->getNameInDocument();
-        auto session = std::make_shared<SolverRefreshSession>();
+        auto session = std::make_shared<SolverRefreshSession>(
+            assembly->getDocument()->getName(), assembly->getNameInDocument());
         solverRefreshSession = session;
-        requestSolverRefresh = [documentName, objectName, session] {
+        requestSolverRefresh = [session] {
             if (!session->request()) {
                 return;
             }
-            auto update = [documentName, objectName, session](auto retry) -> void {
+            auto update = [session](auto retry) -> void {
                 if (!session->pending() || !Gui::Application::Instance) {
                     return;
                 }
-                auto* doc = App::GetApplication().getDocument(documentName.c_str());
+                auto* doc = App::GetApplication().getDocument(session->documentName.c_str());
                 auto* guiDoc = doc ? Gui::Application::Instance->getDocument(doc) : nullptr;
                 if (!guiDoc || guiDoc->isAboutToClose()) {
                     return;
@@ -352,7 +351,7 @@ bool ViewProviderAssembly::setEdit(int mode)
                     Gui::scheduleGuiSingleShot(10, [retry]() { retry(retry); });
                     return;
                 }
-                auto* object = doc->getObject(objectName.c_str());
+                auto* object = doc->getObject(session->objectName.c_str());
                 auto* view = object
                     ? freecad_cast<ViewProviderAssembly*>(guiDoc->getViewProvider(object))
                     : nullptr;

@@ -2,6 +2,8 @@
 #pragma once
 
 #include <atomic>
+#include <string>
+#include <utility>
 
 namespace AssemblyGui
 {
@@ -9,6 +11,15 @@ namespace AssemblyGui
 class SolverRefreshSession
 {
 public:
+    SolverRefreshSession(std::string document, std::string object)
+        : documentName(std::move(document))
+        , objectName(std::move(object))
+        , state(State::Idle)
+    {}
+
+    const std::string documentName;
+    const std::string objectName;
+
     bool request()
     {
         State idle = State::Idle;
@@ -24,6 +35,6 @@ public:
 
 private:
     enum class State { Ended, Idle, Queued };
-    std::atomic<State> state {State::Idle};
+    std::atomic<State> state;
 };
 }  // namespace AssemblyGui
