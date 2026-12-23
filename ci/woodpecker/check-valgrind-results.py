@@ -268,11 +268,12 @@ _BASELINE_HEADER = """\
 # program's name goes before it. The memcheck step prints entries that are new
 # or have grown and does not fail on them: find out why, fix what is a leak, and
 # add only what is explained. To regenerate from the reports of one or more runs:
-#   check-valgrind-results.py possibly-lost --reports DIR... --output FILE
+#   check-valgrind-results.py possibly-lost --build-dir DIR --reports DIR... --output FILE
 """
 
 
-def write_baseline(reports: list[Path], output: Path) -> int:
+def write_baseline(reports: list[Path], output: Path, build_dir: Path) -> int:
+    build_dir = checked_build_dir(build_dir)
     programs: dict[str, dict[str, tuple[int, ET.Element]]] = {}
     for directory in reports:
         for path in _valgrind_reports(directory):
@@ -281,6 +282,8 @@ def write_baseline(reports: list[Path], output: Path) -> int:
                 continue
             try:
                 root = parse_report(path)
+                if not report_executable(root, path).is_relative_to(build_dir):
+                    continue
             except ReportError as exc:
                 print(f"skipped: {exc}", file=sys.stderr)
                 continue
@@ -335,14 +338,18 @@ def report_possibly_lost(
         print(f"possibly lost: {len(suspects)} new or increased entries need a look")
 
 
+def checked_build_dir(build_dir: Path | None) -> Path:
+    if build_dir is None or not build_dir.is_dir():
+        raise ReportError("Memcheck requires an existing --build-dir")
+    return build_dir.resolve(strict=True)
+
+
 def check_inventory(
     tool: str, reports: Path, expected: list[str], baseline: dict[str, dict[str, int]] | None = None,
     build_dir: Path | None = None,
 ) -> int:
     if tool == "memcheck":
-        if build_dir is None or not build_dir.is_dir():
-            raise ReportError("Memcheck inventory requires an existing --build-dir")
-        build_dir = build_dir.resolve(strict=True)
+        build_dir = checked_build_dir(build_dir)
     failures = 0
     reachable_lines = []
     possible: dict[str, dict[str, tuple[int, ET.Element]]] = {}
@@ -439,13 +446,14 @@ def _frame_line(frame: ET.Element) -> str:
     return f"{function} {obj}".strip()
 
 
-def summarize_reports(reports: Path, name: str | None, limit: int) -> int:
+def summarize_reports(reports: Path, name: str | None, limit: int, build_dir: Path) -> int:
     """Print a short stack for each error that fails, so a failed step keeps evidence.
 
     The worker log is redirected, and --xml=yes omits the text report. The
     process then exits before the inventory checker runs, and the report
     directory is removed. This summary is what remains in the CI log.
     """
+    build_dir = checked_build_dir(build_dir)
     if name:
         paths = _valgrind_reports(reports, name)
     else:
@@ -457,6 +465,8 @@ def summarize_reports(reports: Path, name: str | None, limit: int) -> int:
     for path in paths:
         try:
             root = parse_report(path)
+            if _text(root, "tool") == "memcheck" and not report_executable(root, path).is_relative_to(build_dir):
+                continue
         except ReportError as exc:
             print(f"VALGRIND-FRAME {path.name}: {exc}", file=sys.stderr)
             continue
@@ -511,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
     inventory.add_argument("--build-dir", type=Path)
 
     possible = sub.add_parser("possibly-lost")
+    possible.add_argument("--build-dir", type=Path, required=True)
     possible.add_argument("--reports", type=Path, nargs="+", required=True)
     possible.add_argument("--output", type=Path, required=True)
 
@@ -523,6 +534,7 @@ def main(argv: list[str] | None = None) -> int:
     targets.add_argument("--manifest", type=Path, required=True)
 
     summary = sub.add_parser("summarize")
+    summary.add_argument("--build-dir", type=Path, required=True)
     summary.add_argument("--reports", type=Path, required=True)
     summary.add_argument("--name")
     summary.add_argument("--limit", type=int, default=8)
@@ -537,9 +549,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.build_dir,
             )
         if args.command == "possibly-lost":
-            return write_baseline(args.reports, args.output)
+            return write_baseline(args.reports, args.output, args.build_dir)
         if args.command == "summarize":
-            return summarize_reports(args.reports, args.name, args.limit)
+            return summarize_reports(args.reports, args.name, args.limit, args.build_dir)
         if args.command == "helgrind-targets":
             rows = load_helgrind_targets(args.manifest)
             for binary, filt, reason in rows:
