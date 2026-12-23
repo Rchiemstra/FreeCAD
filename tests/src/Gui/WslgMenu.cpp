@@ -14,6 +14,7 @@
 
 #include <Gui/ViewDropDocking.h>
 #include <Gui/WslgMenu.h>
+#include <src/TimeScale.h>
 
 namespace
 {
@@ -220,7 +221,9 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
              QStringLiteral("--gtest_filter=WslgMenuTest.nativeParentChangesOnlyWhileDropdownFits"),
              QStringLiteral("--gtest_repeat=1")}
         );
-        ASSERT_TRUE(child.waitForFinished(30000)) << child.errorString().toStdString();
+        ASSERT_TRUE(child.waitForFinished(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(30)).count())))
+            << child.errorString().toStdString();
         const auto log = child.readAllStandardOutput() + child.readAllStandardError();
         ASSERT_EQ(child.exitStatus(), QProcess::NormalExit) << log.toStdString();
         ASSERT_EQ(child.exitCode(), 0) << log.toStdString();

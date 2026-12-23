@@ -1793,7 +1793,8 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseFailureReportsAndRunsNextT
         QStringLiteral("--gtest_repeat=1"),
     });
     ASSERT_TRUE(child.waitForStarted(30000)) << child.errorString().toStdString();
-    if (!child.waitForFinished(120000)) {
+    if (!child.waitForFinished(
+        static_cast<int>(tests::scaledTimeout(std::chrono::seconds(120)).count()))) {
         child.kill();
         child.waitForFinished(10000);
         const auto partial = child.readAll();
