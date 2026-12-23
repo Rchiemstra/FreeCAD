@@ -635,6 +635,7 @@ SET(Part_SRCS
     Tools.cpp
     Tools.h
     encodeFilename.h
+    OCCConstructorError.h
     OCCError.h
     FT2FC.cpp
     FT2FC.h
