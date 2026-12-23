@@ -22,6 +22,7 @@
 #include <Gui/GuiPythonGate.h>
 #include <Gui/ViewProvider.h>
 #include <Gui/ViewProviderDocumentObject.h>
+#include "GuiPythonGateTestAccess.h"
 #include "QtApplicationEnvironment.h"
 
 #include <Python.h>
@@ -277,8 +278,13 @@ PinFailurePumpState* g_pinFailurePumpState = nullptr;
 void pumpDeferredDuringClosing()
 {
     if (g_pinFailurePumpState) {
-        // One pump can miss the callback when the interpreter lock is not free in time.
-        g_pinFailurePumpState->pumped = pumpOneWithinDeadline();
+        // The default 2 ms probe limit can end before the interpreter lock is free.
+        // Wait for the lock itself, so that this single pump must deliver.
+        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr, 5s);
+        const auto restoreLimit = qScopeGuard([] {
+            Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+        });
+        g_pinFailurePumpState->pumped = Gui::GuiPythonGate::pumpQueuedCallbacks(1);
     }
 }
 
