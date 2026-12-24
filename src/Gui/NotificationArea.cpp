@@ -39,6 +39,7 @@
 #include <QTreeWidget>
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -134,6 +135,7 @@ struct NotificationAreaP
 
     // Access control
     std::mutex mutexNotification;
+    std::uint64_t nextItemId = 0;
 
     // Dockable notifications panel (authoritative notification collection)
     NotificationsWidget* notificationsWidget = nullptr;
@@ -359,8 +361,11 @@ void NotificationAreaObserver::sendLog(
 class NotificationItem: public QTreeWidgetItem
 {
 public:
-    NotificationItem(Base::LogStyle notificationtype, QString notifiername, QString message)
-        : notificationType(notificationtype)
+    NotificationItem(
+        std::uint64_t id, Base::LogStyle notificationtype, QString notifiername, QString message
+    )
+        : identity(id)
+        , notificationType(notificationtype)
         , notifierName(std::move(notifiername))
         , msg(std::move(message))
     {}
@@ -406,6 +411,11 @@ public:
         }
 
         return {};
+    }
+
+    std::uint64_t id() const
+    {
+        return identity;
     }
 
     void addRepetition()
@@ -506,6 +516,7 @@ public:
     }
 
 private:
+    const std::uint64_t identity;
     Base::LogStyle notificationType;
     QString notifierName;
     QString msg;
@@ -753,6 +764,17 @@ public:
         else {
             return tableWidget->topLevelItem(index - pushedItems.count());
         }
+    }
+
+    NotificationItem* findById(std::uint64_t id) const
+    {
+        for (int i = 0; i < count(); ++i) {
+            auto* item = static_cast<NotificationItem*>(getItem(i));
+            if (item->id() == id) {
+                return item;
+            }
+        }
+        return nullptr;
     }
 
     /// deletes a given notification, errors or warnings by index
@@ -1256,7 +1278,9 @@ void NotificationArea::pushNotificationOnGui(
     auto repeated = nw->isSameNotification(notifiername, message, level);
 
     if (!repeated) {
-        auto itemptr = std::make_unique<NotificationItem>(level, notifiername, message);
+        auto itemptr = std::make_unique<NotificationItem>(
+            ++pImp->nextItemId, level, notifiername, message
+        );
 
         auto item = nw->push_front(std::move(itemptr));
 
@@ -1419,15 +1443,18 @@ void NotificationArea::showInNotificationArea()
                 if (!item->isShown()) {
                     QTimer::singleShot(
                         pImp->notificationExpirationTime,
-                        [this, item, repetitions = item->getRepetitions()]() {
+                        this,
+                        [this, id = item->id(), repetitions = item->getRepetitions()]() {
                             // guard to avoid modifying the notification
                             // start index while creating the tooltip
                             lock_guard<std::mutex> g(pImp->mutexNotification);
 
                             // if the item exists and the number of repetitions has not changed in
                             // the meantime
-                            if (item && pImp->notificationsWidget
-                                && item->getRepetitions() == repetitions) {
+                            auto* item = pImp->notificationsWidget
+                                ? pImp->notificationsWidget->findById(id)
+                                : nullptr;
+                            if (item && item->getRepetitions() == repetitions) {
                                 item->resetShown();
                                 item->setNotified();
 
