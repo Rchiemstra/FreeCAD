@@ -23,8 +23,10 @@
 #include <App/DocumentObject.h>
 #include <App/PropertyStandard.h>
 #include <App/PropertyFile.h>
+#include <App/PropertyUnits.h>
 #include <src/App/InitApplication.h>
 
+#include "Gui/QuantitySpinBox.h"
 #include "Gui/propertyeditor/PropertyEditor.h"
 
 class TestDocument
@@ -115,11 +117,76 @@ public:
     {
         tests::initApplication();
         Gui::PropertyEditor::PropertyIntegerItem::init();
+        Gui::PropertyEditor::PropertyUnitItem::init();
+        Gui::PropertyEditor::PropertyUnitConstraintItem::init();
         Gui::PropertyEditor::PropertyVectorItem::init();
         Gui::PropertyEditor::PropertyFileItem::init();
     }
 
 private Q_SLOTS:
+    void submitQuantityWhenLeavingEditor_data()
+    {
+        QTest::addColumn<int>("key");
+        QTest::newRow("tab") << int(Qt::Key_Tab);
+        QTest::newRow("backtab") << int(Qt::Key_Backtab);
+        QTest::newRow("focus-out") << 0;
+        QTest::newRow("cancel") << int(Qt::Key_Escape);
+    }
+
+    void submitQuantityWhenLeavingEditor()
+    {
+        QFETCH(int, key);
+        TestDocument fixture;
+        auto* length = static_cast<App::PropertyLength*>(
+            fixture.object->addDynamicProperty("App::PropertyLength", "HexAF", "Values")
+        );
+        length->setValue(22.0);
+        Gui::PropertyEditor::PropertyEditor view;
+        view.setAutomaticDocumentUpdate(true);
+        view.buildUp({{"HexAF", {length}}});
+        // Record submissions at the delegate boundary before any asynchronous work.
+        struct QuantityModel: QIdentityProxyModel
+        {
+            QList<double> edits;
+            bool setData(const QModelIndex&, const QVariant& value, int role) override
+            {
+                if (role != Qt::EditRole) {
+                    return false;
+                }
+                edits.append(value.value<Base::Quantity>().getValue());
+                return true;
+            }
+        };
+        auto* model = new QuantityModel;
+        model->setParent(&view);
+        model->setSourceModel(view.model());
+        view.setModel(model);
+        view.expandAll();
+        view.show();
+        view.activateWindow();
+        const auto index = model->index(0, 1, model->index(0, 0));
+        view.openEditor(index);
+        auto* spin = qobject_cast<Gui::QuantitySpinBox*>(view.indexWidget(index));
+        QVERIFY(spin);
+        QTRY_VERIFY(spin->hasFocus());
+        spin->selectAll();
+        QTest::keyClicks(spin, "20");
+        QVERIFY(model->edits.isEmpty());
+        if (key) {
+            QTest::keyClick(spin, static_cast<Qt::Key>(key));
+        }
+        else {
+            view.setFocus();
+        }
+        QCoreApplication::processEvents();
+        if (key == Qt::Key_Escape) {
+            QVERIFY(model->edits.isEmpty());
+        }
+        else {
+            QCOMPARE(model->edits, QList<double> {20.0});
+        }
+    }
+
     void refreshRepaintsReadOnlyChanges_data()
     {
         QTest::addColumn<bool>("readOnly");
