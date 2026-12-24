@@ -47,6 +47,7 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentExecutionStall.h>
 #include <App/DocumentWouldBlock.h>
+#include <App/MainThreadSignal.h>
 #include <App/RecoverySnapshot.h>
 #include <App/DocumentObject.h>
 #include <Base/Exception.h>
@@ -1674,6 +1675,26 @@ TEST_F(CloseAllDocumentsTest, busyLaneCloseKeepsTransactionState)
     EXPECT_TRUE(application.abortTransaction(id));
     EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
     EXPECT_FALSE(application.transactionIsActive(id));
+    EXPECT_STREQ(target->Label.getValue(), "before");
+
+    const int localId = document->openTransaction("Busy local");
+    ASSERT_NE(localId, App::NullTransaction);
+    target->Label.setValue("pending local");
+    ASSERT_EQ(document->getBookedTransactionID(), localId);
+    ASSERT_TRUE(document->hasPendingTransaction());
+    {
+        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
+        EXPECT_THROW(
+            application.closeActiveTransaction(App::TransactionCloseMode::Commit, localId),
+            App::DocumentWouldBlock);
+    }
+    EXPECT_TRUE(application.transactionIsActive(localId));
+    EXPECT_EQ(application.getTransactionName(localId), "Busy local");
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+    EXPECT_EQ(document->getBookedTransactionID(), localId);
+    EXPECT_TRUE(document->hasPendingTransaction());
+    EXPECT_TRUE(application.abortTransaction(localId));
+    EXPECT_FALSE(application.transactionIsActive(localId));
     EXPECT_STREQ(target->Label.getValue(), "before");
 }
 
