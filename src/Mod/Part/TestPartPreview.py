@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 import FreeCAD
 import Part
@@ -135,6 +137,11 @@ class PreviewViewProvider:
             vobj.addExtension("PartGui::ViewProviderPreviewExtensionPython")
 
 
+class PreviewExtensionCaptureViewProvider(PreviewViewProvider):
+    def attachPreview(self, vext):
+        self.previewExtension = vext
+
+
 class TestPreviewNodeAccess(unittest.TestCase):
     def setUp(self):
         self.document = FreeCAD.newDocument("PreviewNodeTest")
@@ -145,6 +152,31 @@ class TestPreviewNodeAccess(unittest.TestCase):
 
     def tearDown(self):
         FreeCAD.closeDocument(self.document.Name)
+
+    def testAccessWithoutPriorPivyImport(self):
+        root = self.object.ViewObject.PreviewRootNode
+        shape = self.object.ViewObject.PreviewShapeNode
+
+        from pivy import coin
+
+        self.assertTrue(root.isOfType(coin.SoSeparator.getClassTypeId()))
+        self.assertTrue(shape.isOfType(coin.SoType.fromName("SoPreviewShape")))
+        self.assertEqual(root.getNumChildren(), 1)
+        self.assertEqual(root.getChild(0), shape)
+
+        captureObject = self.document.addObject("Part::FeaturePython", "Capture")
+        PreviewFeature(captureObject)
+        viewProvider = PreviewExtensionCaptureViewProvider(captureObject.ViewObject)
+        self.document.recompute()
+        vext = viewProvider.previewExtension
+        try:
+            with patch.dict(sys.modules, {"pivy.coin": None}):
+                for attribute in ("PreviewRootNode", "PreviewShapeNode"):
+                    with self.assertRaises(ImportError) as raised:
+                        getattr(vext, attribute)
+                    self.assertIn("pivy.coin", str(raised.exception))
+        finally:
+            del viewProvider.previewExtension
 
     def testPreviewRootNodeIsASeparator(self):
         from pivy import coin

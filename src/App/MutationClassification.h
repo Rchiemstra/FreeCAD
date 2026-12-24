@@ -242,6 +242,13 @@ private:
     const Document& document) noexcept;
 /** True while any document holds admission, i.e. enforcement may throw. */
 [[nodiscard]] AppExport bool atomicPresentationMutationAdmissionActive() noexcept;
+/**
+ * Non-throwing close admission check for the process-scoped atomic
+ * presentation callback target. Returns false while any target is active so a
+ * deferred close can wait for the callback's real end notification.
+ */
+[[nodiscard]] AppExport bool documentCloseAllowedByAtomicPresentationAdmission(
+    const Document& document);
 
 /** Nest a read-only validation callback on the current mutation target. */
 AppExport void beginCollaborationReadOnlyMutationTarget(Document& document);

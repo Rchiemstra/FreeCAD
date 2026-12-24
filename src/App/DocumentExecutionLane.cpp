@@ -475,6 +475,13 @@ void DocumentExecutionLane::startOwnerThread()
 
 DocumentExecutionLane::~DocumentExecutionLane()
 {
+    if (const auto hook = _destructorEntryTestHook.load(std::memory_order_acquire)) {
+        try {
+            hook(this);
+        }
+        catch (...) {
+        }
+    }
     {
         std::lock_guard lock(_mutex);
         _ownerDocumentAlive = false;
@@ -523,10 +530,70 @@ void notifyDocumentExecutionLaneCloseAdmissionReleased(const Document& document)
     }
 }
 
+void notifyDocumentExecutionLaneCloseWaiters() noexcept
+{
+    std::vector<std::shared_ptr<DocumentExecutionLane>> lanes;
+    {
+        auto& registry = getLaneRegistry();
+        std::lock_guard lock(registry.mutex);
+        lanes.reserve(registry.lanes.size());
+        for (const auto& entry : registry.lanes) {
+            if (auto lane = entry.second.lock()) {
+                lanes.push_back(std::move(lane));
+            }
+        }
+    }
+    for (const auto& lane : lanes) {
+        if (const auto hook = Internal::closeWaiterNotifyTestHook.load(
+                std::memory_order_acquire)) {
+            try {
+                hook(lane.get());
+            }
+            catch (...) {
+            }
+        }
+        lane->notifyCloseAdmissionReleased();
+    }
+}
+
 void DocumentExecutionLane::notifyCloseAdmissionReleased() const noexcept
 {
     std::lock_guard lock(_mutex);
+    ++_closeAdmissionGeneration;
     _workAvailable.notify_all();
+}
+
+std::uint64_t DocumentExecutionLane::closeAdmissionNotificationCount() const noexcept
+{
+    std::lock_guard lock(_mutex);
+    return _closeAdmissionGeneration;
+}
+
+bool DocumentExecutionLane::waitForCloseRetry(std::uint64_t observedNotification) noexcept
+{
+    static_cast<void>(observedNotification);
+    std::unique_lock lock(_mutex);
+    while (!_active->cancelRequested.load(std::memory_order_acquire)) {
+        const bool pending = _document.collaborationService().closeAdmissionActive()
+            || _document.collaborationStableNotificationActive()
+            || atomicPresentationMutationAdmissionActive();
+        if (!pending) {
+            return true;
+        }
+        const auto token = _closeAdmissionGeneration;
+        if (const auto hook = _closeRetryWaitTestHook.load(std::memory_order_acquire)) {
+            try {
+                hook();
+            }
+            catch (...) {
+            }
+        }
+        _workAvailable.wait(lock, [&] {
+            return _closeAdmissionGeneration != token
+                || _active->cancelRequested.load(std::memory_order_acquire);
+        });
+    }
+    return false;
 }
 
 bool DocumentExecutionLane::isIdle() const noexcept
@@ -1303,16 +1370,26 @@ void DocumentExecutionLane::executeActiveCommand()
             // Run anything already queued while the document is still alive.
             // postToOwner rejects new work for the rest of this Close.
             drainDispatchQueue();
-            std::optional<Document::WriterExclusionScope> writerScope(std::in_place, _document);
-            if (!writerScope->acquired()) {
-                const std::string diagnostic = "document writer is active; close was not executed";
-                reportCloseFailure(diagnostic);
-                completeActiveCommand(DocumentCommandState::Failed, diagnostic);
-                return;
-            }
-            if (!enforceActiveCommandExpectedRevisions(*_active)) {
-                writerScope.reset();
-                completeActiveCommand(DocumentCommandState::Failed, {});
+            std::optional<Document::WriterExclusionScope> writerScope;
+            // Take the writer gate and validate the revision fence under it. A
+            // refusal publishes the terminal receipt.
+            const auto admitCloseWriter = [&]() {
+                writerScope.emplace(_document);
+                if (!writerScope->acquired()) {
+                    const std::string diagnostic =
+                        "document writer is active; close was not executed";
+                    reportCloseFailure(diagnostic);
+                    completeActiveCommand(DocumentCommandState::Failed, diagnostic);
+                    return false;
+                }
+                if (!enforceActiveCommandExpectedRevisions(*_active)) {
+                    writerScope.reset();
+                    completeActiveCommand(DocumentCommandState::Failed, {});
+                    return false;
+                }
+                return true;
+            };
+            if (!admitCloseWriter()) {
                 return;
             }
             DocumentCommandState finalState = DocumentCommandState::Failed;
@@ -1323,9 +1400,11 @@ void DocumentExecutionLane::executeActiveCommand()
             bool closedResult = false;
             bool closeCallDone = false;
             std::string closeException;
+            bool retryWhenStable = false;
+        retryClose:
             MainThreadSignalConfig::invoke(
                 [this, &writerScope, &documentName, &closedResult, &closeCallDone, &closeException,
-                 notifyBeforeClose]() {
+                 &retryWhenStable, notifyBeforeClose]() {
                     // The GUI thread runs the close effect; its observers may update the model.
                     writerScope->transferToCurrentThread();
                     struct Admission
@@ -1349,7 +1428,8 @@ void DocumentExecutionLane::executeActiveCommand()
                             if (notifyBeforeClose) {
                                 GetApplication().signalBeforeCloseDocumentAdmission(_document);
                             }
-                            closedResult = GetApplication().closeDocument(documentName.c_str());
+                            closedResult = GetApplication().closeDocument(
+                                documentName.c_str(), &retryWhenStable);
                         }
                     }
                     catch (const Base::Exception& ex) {
@@ -1364,6 +1444,27 @@ void DocumentExecutionLane::executeActiveCommand()
                     closeCallDone = true;
                 },
                 /*blocking=*/true);
+            if (closeException.empty() && !closedResult && retryWhenStable) {
+                // Another document's recompute teardown, a stable notification,
+                // or an atomic presentation callback refused the close only for
+                // its duration. Wait for that exact end notification instead of
+                // polling or timing out. Observers that delay the close may still
+                // update the model, so do not hold the writer gate while waiting;
+                // take it again and validate the revision fence for the retry.
+                writerScope.reset();
+                if (!waitForCloseRetry(closeAdmissionNotificationCount())) {
+                    completeActiveCommand(DocumentCommandState::Cancelled, "command cancelled");
+                    return;
+                }
+                if (!admitCloseWriter()) {
+                    return;
+                }
+                retryWhenStable = false;
+                closedResult = false;
+                closeCallDone = false;
+                closeException.clear();
+                goto retryClose;
+            }
             if (!closeException.empty()) {
                 finalDiagnostic = closeException;
             }

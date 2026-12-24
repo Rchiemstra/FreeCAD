@@ -810,6 +810,11 @@ struct Application::DocumentCloseAdmission
         }
     }
 
+    static bool isTransientlyBlocked(const Document& document)
+    {
+        return document.collaborationStableNotificationActive();
+    }
+
     static bool isBlocked(const Document& document)
     {
         return document.collaborationStableNotificationActive()
@@ -818,8 +823,14 @@ struct Application::DocumentCloseAdmission
             || document.isCloseExcluded();
     }
 
-    bool tryClaim(bool onGuiThread)
+    bool tryClaim(bool onGuiThread, bool* retryWhenStable)
     {
+        const auto refuseRetryWhenStable = [&] {
+            if (retryWhenStable) {
+                *retryWhenStable = true;
+            }
+            return false;
+        };
         // A recursive close cannot drain its own lifetime admission.
         if (callerOwnsAccess()) {
             return false;
@@ -842,17 +853,18 @@ struct Application::DocumentCloseAdmission
         if (onGuiThread) {
             std::lock_guard lock(gate->mutex);
             if (gate->activeAccesses != 0) {
-                return false;
+                return refuseRetryWhenStable();
             }
             gate->sealed = true;
             unsealOnRefusal = true;
         }
 
-        if (document.propertyMutationFrameActive()
-            || atomicPresentationMutationAdmissionHeldFor(document)) {
+        if (document.propertyMutationFrameActive()) {
             return false;
         }
-        enforceAtomicPresentationMutationTarget(&document);
+        if (!documentCloseAllowedByAtomicPresentationAdmission(document)) {
+            return refuseRetryWhenStable();
+        }
         return true;
     }
 
@@ -944,6 +956,14 @@ private:
 
 bool Application::closeDocument(const char* name)
 {
+    return closeDocument(name, nullptr);
+}
+
+bool Application::closeDocument(const char* name, bool* retryWhenStable)
+{
+    if (retryWhenStable) {
+        *retryWhenStable = false;
+    }
     if (isClosingAll()) {
         return false;
     }
@@ -970,6 +990,9 @@ bool Application::closeDocument(const char* name)
         return false;
     }
     if (DocumentCloseAdmission::isBlocked(*document)) {
+        if (retryWhenStable && DocumentCloseAdmission::isTransientlyBlocked(*document)) {
+            *retryWhenStable = true;
+        }
         return false;
     }
     const bool onGuiThread =
@@ -996,7 +1019,7 @@ bool Application::closeDocument(const char* name)
         provisionalPin.reset();
         // The commit mutex is recursive; admission keeps its own lock after
         // this scoped handoff lock is released.
-        if (!admission.tryClaim(onGuiThread)) {
+        if (!admission.tryClaim(onGuiThread, retryWhenStable)) {
             return false;
         }
     }
@@ -1345,7 +1368,7 @@ bool Application::closeAllDocuments()
             return false;
         }
         entry.pin.reset();
-        if (!entry.admission->tryClaim(onGuiThread)
+        if (!entry.admission->tryClaim(onGuiThread, nullptr)
             || entry.fileChangeTokens != document.getPersistentFileChangeTokens()) {
             return false;
         }

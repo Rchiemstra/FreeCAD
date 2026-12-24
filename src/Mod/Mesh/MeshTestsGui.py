@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
-import time
 import unittest
 import FreeCAD
 import FreeCADGui
@@ -37,9 +36,42 @@ class PivyTestCases(unittest.TestCase):
         self._pick_action.apply(view.getSoRenderManager().getSceneGraph())
         return self._pick_action.getPickedPoint()
 
-    def _pick_diagnostics(self):
+    def _wait_for_scene(self, node, predicate, timeout_ms=5000):
+        from PySide import QtCore
+
+        loop = QtCore.QEventLoop()
+        deadline = QtCore.QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        result = [None]
+
+        def observe(*_args):
+            result[0] = predicate()
+            if result[0] and loop.isRunning():
+                loop.quit()
+
+        sensor = coin.SoNodeSensor(observe, None)
+        sensor.setPriority(0)
+        sensor.attach(node)
+        try:
+            observe()
+            if not result[0]:
+                deadline.start(timeout_ms)
+                loop.exec()
+        finally:
+            deadline.stop()
+            sensor.detach()
+        return result[0]
+
+    def _scene_diagnostics(self, view, base_triangles=0):
         feature = self.doc.ActiveObject
+        pc = coin.SoGetPrimitiveCountAction()
+        pc.apply(view.getSceneGraph())
+        triangles = pc.getTriangleCount()
         return {
+            "triangles": triangles,
+            "meshTriangles": triangles - base_triangles,
+            "objects": [obj.Name for obj in self.doc.Objects],
             "mustExecute": self.doc.mustExecute(),
             "readiness": self.doc.getMutationReadiness(),
             "facets": feature.Mesh.CountFacets if feature else None,
@@ -50,15 +82,20 @@ class PivyTestCases(unittest.TestCase):
         planarMeshObject = self._mesh_points()
         self._show_mesh(planarMeshObject)
         view = FreeCADGui.ActiveDocument.ActiveView.getViewer()
+        # Queue a visibility transition to wait on a delayed scene change.
+        feature = self.doc.ActiveObject
+        feature.ViewObject.Visibility = False
+        FreeCADGui.updateGui()
+        from PySide import QtCore
+        QtCore.QTimer.singleShot(
+            0, lambda: setattr(feature.ViewObject, "Visibility", True)
+        )
         # Live Coin catches up with a committed recompute on a later event
-        # loop pass, so give the scene a few passes before picking fails.
-        deadline = time.monotonic() + 5.0
-        pp = self._ray_pick(view)
-        while pp is None and time.monotonic() < deadline:
-            FreeCADGui.updateGui()
-            time.sleep(0.02)
-            pp = self._ray_pick(view)
-        self.assertIsNotNone(pp, self._pick_diagnostics())
+        # loop pass, so wait for the mesh to become pickable.
+        pp = self._wait_for_scene(
+            view.getSoRenderManager().getSceneGraph(), lambda: self._ray_pick(view)
+        )
+        self.assertIsNotNone(pp, self._scene_diagnostics(view))
         det = pp.getDetail()
         self.assertEqual(det.getTypeId(), coin.SoFaceDetail.getClassTypeId())
         det = coin.cast(det, det.getTypeId().getName().getString())
@@ -73,9 +110,13 @@ class PivyTestCases(unittest.TestCase):
         pc.apply(view.getSceneGraph())
         pre_mesh_tc = pc.getTriangleCount()
         self._show_mesh(planarMeshObject)
-        pc.apply(view.getSceneGraph())
-        mesh_tc = pc.getTriangleCount() - pre_mesh_tc
-        self.assertEqual(mesh_tc, 2)
+
+        def mesh_triangles():
+            pc.apply(view.getSceneGraph())
+            return pc.getTriangleCount() - pre_mesh_tc
+
+        mesh_tc = self._wait_for_scene(view.getSceneGraph(), mesh_triangles)
+        self.assertEqual(mesh_tc, 2, self._scene_diagnostics(view, pre_mesh_tc))
 
     def test_merge_mesh_command(self):
         import MeshGui  # noqa: F401 - register the Mesh commands.

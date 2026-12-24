@@ -1871,14 +1871,11 @@ void Document::emitCollaborationBecameStable() const
         d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
         throw Base::RuntimeError("collaboration stable notification depth overflow");
     }
-    try {
-        signalBecameStable(*this);
-    }
-    catch (...) {
+    BOOST_SCOPE_EXIT_ALL(&) {
         d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
-        throw;
-    }
-    d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
+        notifyDocumentExecutionLaneCloseAdmissionReleased(*this);
+    };
+    signalBecameStable(*this);
 }
 
 Document::CollaborationStructuralMutationGrant
@@ -9290,6 +9287,7 @@ void Document::finalizeCollaborationRecomputeTeardown()
         for (std::size_t index = 0; index < protectedDocumentCount; ++index) {
             teardownDocuments[index]->d->collaborationStableNotificationDepth.fetch_sub(
                 1, std::memory_order_release);
+            notifyDocumentExecutionLaneCloseAdmissionReleased(*teardownDocuments[index]);
         }
         throw;
     }
@@ -9297,6 +9295,7 @@ void Document::finalizeCollaborationRecomputeTeardown()
         for (auto* teardownDocument : teardownDocuments) {
             teardownDocument->d->collaborationStableNotificationDepth.fetch_sub(
                 1, std::memory_order_release);
+            notifyDocumentExecutionLaneCloseAdmissionReleased(*teardownDocument);
         }
     };
 
