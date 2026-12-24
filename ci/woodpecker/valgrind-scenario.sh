@@ -61,7 +61,7 @@ python3 "$script_dir/check-valgrind-results.py" inventory --tool memcheck \
 if [ "$rc" -ne 0 ]; then
   tail -n 40 "$log" >&2 || true
   python3 "$script_dir/check-valgrind-results.py" summarize \
-    --reports "$VALGRIND_REPORTS" --name "$name" --limit 6 || true
+    --build-dir "$VALGRIND_BUILD_DIR" --reports "$VALGRIND_REPORTS" --name "$name" --limit 6 || true
 fi
 echo "scenario $name: exit=$rc seconds=$(( $(date +%s) - started ))"
 rm -rf "$FREECAD_ISOLATION_ROOT"

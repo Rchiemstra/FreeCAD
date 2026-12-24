@@ -38,5 +38,9 @@ raise SystemExit(0 if data.startswith(b"HTTP/1.") and b" 200 " in data else 1)
     done
     rm -f /var/lib/apt/lists/partial/*
   fi
-  apt-get update -qq
+  # One failing list, such as the KDE neon source in the CI image, makes
+  # apt-get update exit non-zero although the other lists were refreshed. Go on
+  # to the install: it still fails when a package that the step needs is missing.
+  apt-get update -qq ||
+    echo "apt-update: apt-get update reported errors; trying the install anyway" >&2
 }
