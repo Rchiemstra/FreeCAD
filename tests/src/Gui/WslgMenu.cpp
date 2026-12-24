@@ -371,8 +371,9 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
     bar.setActiveAction(file->menuAction());
     ASSERT_TRUE(file->isVisible());
     EXPECT_EQ(parentOf(file), owner.winId());
-    QTest::mouseMove(file, file->actionGeometry(action).center());
-    ASSERT_TRUE(QTest::qWaitFor([&] { return panels.isVisible(); }));
+    file->setActiveAction(action);
+    QTest::keyClick(file, Qt::Key_Right);
+    ASSERT_TRUE(panels.isVisible());
     EXPECT_EQ(parentOf(&panels), owner.winId());
     QTest::keyClick(&panels, Qt::Key_Escape);
     EXPECT_EQ(parentOf(&panels), x11.rootWindow(display));
