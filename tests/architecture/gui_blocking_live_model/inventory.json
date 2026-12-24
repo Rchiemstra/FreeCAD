@@ -1728,6 +1728,14 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
+      "evidence": "auto* active = App::GetApplication().getActiveDocument();"
+    },
+    {
+      "path": "src/Gui/DocumentExecutionIngress.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
       "evidence": "auto* appDocument = App::GetApplication().getDocument(appDocumentName);"
     },
     {
