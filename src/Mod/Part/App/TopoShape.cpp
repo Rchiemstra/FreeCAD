@@ -4064,6 +4064,23 @@ TopoDS_Shape TopoShape::defeaturing(const std::vector<TopoDS_Shape>& s) const
     return makeElementDefeaturing(faces).getShape();
 }
 
+TopoDS_Shape TopoShape::sewShellIfInvalid(const TopoDS_Shape& shell, bool sew, bool* didSew)
+{
+    if (didSew) {
+        *didSew = false;
+    }
+    if (!sew || BRepCheck_Analyzer(shell).IsValid()) {
+        return shell;
+    }
+    ShapeUpgrade_ShellSewing sewing;
+    auto result = sewing.ApplySewing(shell);
+    if (didSew) {
+        *didSew = true;
+    }
+    Base::Console().log("Part: sewing an invalid shell\n");
+    return result;
+}
+
 /**
  * @brief TopoShape::makeShell
  * If the input shape is a compound with faces not being part of a shell
@@ -4121,12 +4138,7 @@ TopoDS_Shape TopoShape::makeShell(const TopoDS_Shape& input) const
             }
         }
 
-        shape = shell;
-        BRepCheck_Analyzer check(shell);
-        if (!check.IsValid()) {
-            ShapeUpgrade_ShellSewing sewShell;
-            shape = sewShell.ApplySewing(shell);
-        }
+        shape = sewShellIfInvalid(shell);
 
         if (shape.IsNull()) {
             return input;

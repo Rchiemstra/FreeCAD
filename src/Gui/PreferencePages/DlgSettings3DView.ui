@@ -298,6 +298,25 @@ Changing this option requires a restart of the application.</string>
        </widget>
       </item>
       <item>
+       <widget class="Gui::PrefCheckBox" name="CheckBox_warnOnSoftwareRenderer">
+        <property name="toolTip">
+         <string>Warn when the 3D view uses a software OpenGL renderer.</string>
+        </property>
+        <property name="text">
+         <string>Warn about software OpenGL rendering</string>
+        </property>
+        <property name="checked">
+         <bool>true</bool>
+        </property>
+        <property name="prefEntry" stdset="0">
+         <cstring>WarnOnSoftwareRenderer</cstring>
+        </property>
+        <property name="prefPath" stdset="0">
+         <cstring>View</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
        <widget class="Gui::PrefCheckBox" name="CheckBox_useVBO">
         <property name="toolTip">
          <string>A VBO is an OpenGL feature that enables uploading geometry data

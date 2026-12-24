@@ -18,6 +18,7 @@
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/DocumentP.h>
 #include <App/private/RecomputeBacklinkTarget.h>
+#include <App/private/RecomputeWaitBackoff.h>
 #include <fastsignals/connection.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
@@ -63,6 +64,21 @@ namespace
 {
 
 using namespace std::chrono_literals;
+
+TEST(RecomputeWaitBackoffTest, SleepsOnlyOnIdlePollsAndResetsAfterProgress)
+{
+    App::Internal::RecomputeWaitBackoff backoff;
+    std::vector<std::pair<std::size_t, std::chrono::microseconds>> sleeps;
+    const std::vector<bool> polls {true, true, false, false, false, false, false, false,
+                                   true, true, false, false};
+    for (std::size_t i = 0; i < polls.size(); ++i) {
+        backoff.afterPoll(polls[i], [&](auto delay) { sleeps.emplace_back(i, delay); });
+    }
+    const std::vector<std::pair<std::size_t, std::chrono::microseconds>> expected {
+        {2, 125us}, {3, 250us}, {4, 500us}, {5, 1000us}, {6, 2000us},
+        {7, 2000us}, {10, 125us}, {11, 250us}};
+    EXPECT_EQ(sleeps, expected);
+}
 
 constexpr std::string_view BlockingRecomputeOperationType =
     "FreeCAD.Tests.BlockingRecomputeHandle";

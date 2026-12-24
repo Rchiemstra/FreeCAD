@@ -17,6 +17,7 @@
 #include <App/RecomputeHandle.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <algorithm>
 #include <atomic>
@@ -578,6 +579,97 @@ TEST_F(DocumentRecomputeCoordinatorTest,
     EXPECT_EQ(_scenario->applyCount("ready"), 1U);
     EXPECT_EQ(object("First").Label.getStrValue(), "committed-once");
     EXPECT_FALSE(coordinator.poll(id));
+    EXPECT_EQ(_scenario->applyCount("ready"), 1U);
+}
+
+TEST_F(DocumentRecomputeCoordinatorTest,
+       deferredCommitIsIdleDuringHandleWaitAndCompletesAfterRefresh)
+{
+    auto& coordinator = _document->recomputeCoordinator();
+    const auto id = coordinator.submit(request(
+        {feature("ready", {}, _scenarioToken, "First", "committed-once")}));
+    ASSERT_TRUE(_scenario->waitPrepared("ready", tests::scaledTimeout(2s)));
+    App::RecomputeHandle handle(*_document, id);
+
+    {
+        App::LivePresentationRefreshScope refresh;
+        ASSERT_TRUE(refresh.acquired());
+        // Prestage a retained payload before observing poll() or wait(), so
+        // worker preparation cannot be mistaken for an idle deferred commit.
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(2s);
+        auto pending = coordinator.status(id);
+        while (pending && featureSnapshot(*pending, "ready").state
+                              != App::DocumentRecomputeFeatureState::Committing
+               && std::chrono::steady_clock::now() < deadline) {
+            static_cast<void>(coordinator.poll(id));
+            pending = coordinator.status(id);
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(pending.has_value());
+        ASSERT_EQ(featureSnapshot(*pending, "ready").state,
+                  App::DocumentRecomputeFeatureState::Committing);
+        EXPECT_FALSE(coordinator.poll(id));
+        const auto waited = handle.wait(5ms);
+        EXPECT_FALSE(waited.terminal());
+        EXPECT_EQ(featureSnapshot(waited, "ready").state,
+                  App::DocumentRecomputeFeatureState::Committing);
+        EXPECT_EQ(_scenario->applyCount("ready"), 0U);
+    }
+
+    const auto completed = handle.wait(tests::scaledTimeout(3s));
+    EXPECT_EQ(completed.state, App::DocumentRecomputeState::Completed)
+        << completed.diagnostic;
+    EXPECT_EQ(_scenario->applyCount("ready"), 1U);
+    EXPECT_EQ(object("First").Label.getStrValue(), "committed-once");
+}
+
+TEST_F(DocumentRecomputeCoordinatorTest, deferredCommitDoesNotHideOtherProgress)
+{
+    auto& coordinator = _document->recomputeCoordinator();
+    const auto id = coordinator.submit(request(
+        {feature("ready", {}, _scenarioToken, "First", "committed-once"),
+         feature("failure", {}, _scenarioToken, "Failure", "unused", {}, {}, true,
+                 "task-fail")}));
+    struct ReleaseHeldTask {
+        std::shared_ptr<RecomputeScenario> scenario;
+        ~ReleaseHeldTask() { scenario->release("failure"); }
+    } releaseHeldTask {_scenario};
+    ASSERT_TRUE(_scenario->waitPrepared("ready", tests::scaledTimeout(2s)));
+    ASSERT_TRUE(_scenario->waitStarted("failure", tests::scaledTimeout(2s)));
+    {
+        App::LivePresentationRefreshScope refresh;
+        ASSERT_TRUE(refresh.acquired());
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(2s);
+        auto snapshot = coordinator.status(id);
+        while (snapshot && featureSnapshot(*snapshot, "ready").state
+                               != App::DocumentRecomputeFeatureState::Committing
+               && std::chrono::steady_clock::now() < deadline) {
+            static_cast<void>(coordinator.poll(id));
+            snapshot = coordinator.status(id);
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(snapshot.has_value());
+        ASSERT_EQ(featureSnapshot(*snapshot, "ready").state,
+                  App::DocumentRecomputeFeatureState::Committing);
+        _scenario->release("failure");
+        bool failureReportedAsProgress = false;
+        const auto failureDeadline = std::chrono::steady_clock::now() + tests::scaledTimeout(2s);
+        while (std::chrono::steady_clock::now() < failureDeadline) {
+            const bool progressed = coordinator.poll(id);
+            snapshot = coordinator.status(id);
+            ASSERT_TRUE(snapshot.has_value());
+            if (featureSnapshot(*snapshot, "failure").state
+                == App::DocumentRecomputeFeatureState::Failed) {
+                failureReportedAsProgress = progressed;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        EXPECT_TRUE(failureReportedAsProgress);
+        EXPECT_EQ(_scenario->applyCount("ready"), 0U);
+    }
+    const auto finished = waitTerminal(coordinator, id, tests::scaledTimeout(3s));
+    EXPECT_EQ(finished.state, App::DocumentRecomputeState::PartialFailure);
     EXPECT_EQ(_scenario->applyCount("ready"), 1U);
 }
 
