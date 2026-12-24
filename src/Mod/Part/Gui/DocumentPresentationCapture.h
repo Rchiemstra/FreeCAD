@@ -20,10 +20,24 @@ class DocumentObject;
 namespace PartGui
 {
 
-// Process-wide byte bound counts packed buffers only. Shapes retained for
+struct ShapeGeometry;
+
+// Read a matching document-thread mesh for the live view, including edge picking.
+// A miss leaves the geometry untouched and the caller tessellates normally.
+[[nodiscard]] PartGuiExport bool cachedPresentationGeometry(
+    const App::DocumentObject& object, const TopoDS_Shape& renderedShape,
+    double deviation, double angularDeflection, bool normalsFromUV,
+    ShapeGeometry& geometry);
+
+// The byte bound includes packed buffers and their picking maps. Shapes retained for
 // identity comparison retain OCC data too; that retention is limited by the entry cap.
 inline constexpr std::size_t PresentationCaptureCacheMaxBytes = 64U * 1024U * 1024U;
 inline constexpr std::size_t PresentationCaptureCacheMaxEntries = 512;
+
+// Publish the live tessellation inputs by value. Document-thread captures
+// must never query the view provider or its properties.
+void setPresentationTessellation(const App::DocumentObject& object,
+                                 double deviation, double angularDeflection, bool normalsFromUV);
 
 /** Document-owner-thread capture; copies cached packed geometry on an exact hit.
  * Concurrent misses may mesh twice, using independent OCC copies. Shape property
