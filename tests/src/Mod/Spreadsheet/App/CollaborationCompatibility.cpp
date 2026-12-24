@@ -11,6 +11,7 @@
 #include <App/DocumentHandle.h>
 #include <App/DocumentObserverPython.h>
 #include <App/DocumentRevisionIndex.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/Expression.h>
 #include <App/FeatureTest.h>
 #include <App/ObjectIdentifier.h>
@@ -25,6 +26,7 @@
 #include <Mod/Spreadsheet/App/Cell.h>
 #include <Mod/Spreadsheet/App/PropertySheet.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
 #include <algorithm>
 #include <atomic>
@@ -32,11 +34,11 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace App::Internal
 {
@@ -1834,6 +1836,7 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest,
 
     bool accepted = false;
     bool terminal = false;
+    std::string waitFailure;
     App::DocumentCommandSnapshot snapshot;
     std::atomic<bool> handled {false};
     fastsignals::scoped_connection connection = _sheet->signalBeforeChange.connect(
@@ -1848,15 +1851,26 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest,
                 return;
             }
             App::DocumentCommandHandle commandHandle(outcome.commandId, handle.identity());
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-            do {
-                snapshot = commandHandle.status();
-                if (snapshot.terminal()) {
-                    terminal = true;
-                    break;
+            auto* lane = _document->executionLane();
+            if (!lane) {
+                waitFailure = "document has no execution lane";
+                return;
+            }
+            try {
+                auto settled = lane->postToOwnerWhenIdle([] {});
+                if (settled.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+                    != std::future_status::ready) {
+                    waitFailure = "timed out waiting for the accepted command to become terminal";
+                    return;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            } while (std::chrono::steady_clock::now() < deadline);
+            }
+            catch (const App::DocumentWouldBlock& error) {
+                waitFailure = std::string("could not post idle work to the execution lane: ")
+                    + error.what();
+                return;
+            }
+            snapshot = commandHandle.status();
+            terminal = snapshot.terminal();
         });
     Base::PyGILStateLocker gil;
     PyObjectRef sheet(_sheet->getPyObject());
@@ -1866,6 +1880,7 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest,
     connection.disconnect();
 
     EXPECT_TRUE(accepted);
+    ASSERT_TRUE(waitFailure.empty()) << waitFailure;
     EXPECT_TRUE(terminal);
     EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
     EXPECT_NE(snapshot.diagnostic.find("writer"), std::string::npos) << snapshot.diagnostic;
