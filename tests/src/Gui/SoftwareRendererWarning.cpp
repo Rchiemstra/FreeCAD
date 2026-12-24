@@ -2,13 +2,21 @@
 
 #include <gtest/gtest.h>
 #include <App/Application.h>
+#include <App/Document.h>
 #include <Base/Console.h>
+#include <Gui/Application.h>
+#include <Gui/Document.h>
+#include <Gui/MainWindow.h>
 #include <Gui/SoftwareRendererWarning.h>
 #include <Gui/PreferencePages/DlgSettings3DViewImp.h>
+#include <Gui/View3DInventor.h>
+#include <Gui/View3DInventorViewer.h>
 #include <src/App/InitApplication.h>
 #include "QtApplicationEnvironment.h"
+#include <QApplication>
 #include <QCheckBox>
 #include <QDir>
+#include <QEvent>
 #include <QGuiApplication>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -17,6 +25,7 @@
 #include <QScopeGuard>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
+#include <QOpenGLWidget>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -172,6 +181,84 @@ TEST(SoftwareRendererWarning, preferencePageRoundTrip)
     EXPECT_TRUE(preferences->GetBool("WarnOnSoftwareRenderer", false));
 }
 
+TEST(SoftwareRendererWarning, realViewWarnsOnSoftwareRenderer)
+{
+#ifdef Q_OS_LINUX
+    constexpr auto marker = "FREECAD_TEST_SOFTWARE_RENDERER_VIEW";
+    if (!qEnvironmentVariableIsSet(marker)) {
+        GTEST_SKIP() << "Runs in the Xvfb child of graphicalPathsWhenOffscreen";
+    }
+    class RendererWarnings: public Base::ILogger
+    {
+    public:
+        void sendLog(const std::string&, const std::string& message, Base::LogStyle level,
+                     Base::IntendedRecipient, Base::ContentType) override
+        {
+            if (level == Base::LogStyle::Warning
+                && message.find("software OpenGL renderer") != std::string::npos) {
+                messages.push_back(message);
+            }
+        }
+        std::vector<std::string> messages;
+    } observer;
+    Gui::Test::ensureGuiApplication(true);
+    auto* window = Gui::MainWindow::getInstance();
+    ASSERT_NE(window, nullptr);
+    Base::Console().attachObserver(&observer);
+    const auto detach = qScopeGuard([&] { Base::Console().detachObserver(&observer); });
+    auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/View");
+    preferences->SetBool("WarnOnSoftwareRenderer", true);
+    auto& config = App::Application::Config();
+    const auto previousRunMode = config.find("RunMode");
+    const bool hadRunMode = previousRunMode != config.end();
+    const std::string oldRunMode = hadRunMode ? previousRunMode->second : std::string {};
+    config["RunMode"] = "Gui";
+    const auto restoreRunMode = qScopeGuard([&] {
+        if (hadRunMode) {
+            config["RunMode"] = oldRunMode;
+        }
+        else {
+            config.erase("RunMode");
+        }
+    });
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const std::string name = App::GetApplication().getUniqueDocumentName(
+        "SoftwareRendererWarning");
+    auto* document = App::GetApplication().newDocument(
+        name.c_str(), "renderer warning", flags);
+    ASSERT_NE(document, nullptr);
+    const auto closeDocument = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(name.c_str())) {
+            App::GetApplication().closeDocument(name.c_str());
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QApplication::processEvents();
+    });
+    auto* guiDocument = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(guiDocument, nullptr);
+    auto* view = dynamic_cast<Gui::View3DInventor*>(
+        guiDocument->createView(Gui::View3DInventor::getClassTypeId()));
+    ASSERT_NE(view, nullptr);
+    window->resize(640, 480);
+    window->show();
+    view->resize(320, 240);
+    view->show();
+    guiDocument->setActiveWindow(view);
+    QApplication::processEvents();
+    auto* glWidget = qobject_cast<QOpenGLWidget*>(view->getViewer()->getGLWidget());
+    ASSERT_NE(glWidget, nullptr);
+    glWidget->grabFramebuffer();
+    ASSERT_EQ(observer.messages.size(), 1U);
+    EXPECT_NE(observer.messages.front().find("llvmpipe"), std::string::npos)
+        << observer.messages.front();
+    EXPECT_NE(observer.messages.front().find("graphics driver"), std::string::npos);
+#else
+    GTEST_SKIP() << "Xvfb is only used on Linux";
+#endif
+}
+
 // Exercise the real context and preference page when the offscreen Qt plugin
 // cannot create OpenGL contexts. The subprocess keeps its display and settings
 // isolated, and uses the same instrumented executable as the parent.
@@ -223,13 +310,16 @@ TEST(SoftwareRendererWarning, graphicalPathsWhenOffscreen)
     env.insert(QStringLiteral("XDG_DATA_HOME"), data);
     env.insert(QStringLiteral("XDG_CONFIG_HOME"), config);
     env.insert(QStringLiteral("FREECAD_TEST_RENDERER_PREFERENCE_PAGE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("FREECAD_TEST_SOFTWARE_RENDERER_VIEW"), QStringLiteral("1"));
+    env.insert(QStringLiteral("LIBGL_ALWAYS_SOFTWARE"), QStringLiteral("1"));
+    env.insert(QStringLiteral("GALLIUM_DRIVER"), QStringLiteral("llvmpipe"));
     env.remove(QStringLiteral("GTEST_TOTAL_SHARDS"));
     env.remove(QStringLiteral("GTEST_SHARD_INDEX"));
     env.remove(QStringLiteral("GTEST_OUTPUT"));
     QProcess child;
     child.setProcessEnvironment(env);
     child.start(QCoreApplication::applicationFilePath(),
-                {QStringLiteral("--gtest_filter=SoftwareRendererWarning.safelyHandlesCurrentContext:SoftwareRendererWarning.preferencePageRoundTrip")});
+                {QStringLiteral("--gtest_filter=SoftwareRendererWarning.safelyHandlesCurrentContext:SoftwareRendererWarning.preferencePageRoundTrip:SoftwareRendererWarning.realViewWarnsOnSoftwareRenderer")});
     ASSERT_TRUE(child.waitForStarted(10000));
     if (!child.waitForFinished(60000)) {
         child.kill();
@@ -239,7 +329,7 @@ TEST(SoftwareRendererWarning, graphicalPathsWhenOffscreen)
     const auto output = child.readAllStandardOutput() + child.readAllStandardError();
     EXPECT_EQ(child.exitStatus(), QProcess::NormalExit) << output.toStdString();
     EXPECT_EQ(child.exitCode(), 0) << output.toStdString();
-    EXPECT_TRUE(output.contains("[  PASSED  ] 2 tests.")) << output.toStdString();
+    EXPECT_TRUE(output.contains("[  PASSED  ] 3 tests.")) << output.toStdString();
 #else
     GTEST_SKIP() << "Xvfb is only used on Linux";
 #endif
