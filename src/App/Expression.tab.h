@@ -88,10 +88,9 @@ extern int yydebug;
 /* Value type.  */
 
 
-extern YYSTYPE yylval;
 
 
-int yyparse (void);
+int yyparse (void* scanner);
 
 
 #endif /* !YY_YY_EXPRESSION_TAB_H_INCLUDED  */

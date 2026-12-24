@@ -102,6 +102,9 @@ View3DInventor::View3DInventor(
     : MDIViewWithCamera(pcDocument, parent, wflags)
     , _viewerPy(nullptr)
 {
+    // A snapped window can leave less space than MDIView's 400 x 300 size hint.
+    // Keep the camera viewport aligned with the visible part of the MDI area.
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     stack = new QStackedWidget(this);
     // important for highlighting
     setMouseTracking(true);
