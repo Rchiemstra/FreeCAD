@@ -32,6 +32,7 @@
 
 #include <Base/Tools.h>
 #include <Gui/ExpressionDiagnosticsPresentation.h>
+#include <Gui/QuantitySpinBox.h>
 
 #include "PropertyItemDelegate.h"
 #include "MDIView.h"
@@ -254,6 +255,19 @@ bool PropertyItemDelegate::eventFilter(QObject* o, QEvent* ev)
         }
     }
     QPointer<QObject> guardedObject(o);
+    // Qt closes the delegate on Tab or focus loss before the spin box gets
+    // a focusOutEvent. Submit pending text while this editor still owns its row.
+    const auto* key = ev->type() == QEvent::KeyPress ? static_cast<QKeyEvent*>(ev) : nullptr;
+    if (o == propertyEditor && (ev->type() == QEvent::FocusOut
+        || (key && (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab)))) {
+        if (auto* quantity = qobject_cast<Gui::QuantitySpinBox*>(o);
+            quantity && !quantity->keyboardTracking()) {
+            quantity->validateInput();
+            if (!guardedObject) {
+                return true;
+            }
+        }
+    }
     const bool filtered = QItemDelegate::eventFilter(o, ev);
     // Closing an editor can delete it while this event is being filtered.
     return filtered || !guardedObject;

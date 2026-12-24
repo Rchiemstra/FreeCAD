@@ -7,7 +7,9 @@
 
 #include <Inventor/SoRenderManager.h>
 #include <Inventor/actions/SoSearchAction.h>
+#include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoSwitch.h>
+#include <Inventor/sensors/SoNodeSensor.h>
 
 #include <App/Application.h>
 #include <App/CollaborativeOperationRegistry.h>
@@ -64,6 +66,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -837,6 +840,41 @@ TEST_F(CollaborationResponsivenessTest, stableCommitKeepsDeferredVisibilityRefre
     EXPECT_EQ(provider->getObject()->Visibility.getValue(), !before);
     EXPECT_EQ(provider->Visibility.getValue(), !before);
     EXPECT_FALSE(_guiDocument->hasDeferredVisibilityChange(provider));
+}
+
+TEST_F(CollaborationResponsivenessTest, committedRootSwapNeverExposesAnEmptyScene)
+{
+    Gui::View3DInventor view(_guiDocument, nullptr);
+    auto* viewer = view.getViewer();
+    ASSERT_NE(viewer, nullptr);
+    SoSearchAction search;
+    search.setName("CommittedPresentationRoot");
+    search.setSearchingAll(true);
+    search.apply(viewer->getSoRenderManager()->getSceneGraph());
+    ASSERT_NE(search.getPath(), nullptr);
+    auto* parent = dynamic_cast<SoSeparator*>(search.getPath()->getTail());
+    ASSERT_NE(parent, nullptr);
+    Gui::SoRefPtr<SoSeparator> first(new SoSeparator);
+    Gui::SoRefPtr<SoSeparator> second(new SoSeparator);
+    viewer->installCommittedPresentationRoot(first.get(), true);
+    ASSERT_EQ(parent->getNumChildren(), 1);
+
+    // An immediate sensor sees intermediate changes that a final scene check misses.
+    std::vector<int> sizes;
+    SoNodeSensor sensor([](void* data, SoSensor* sender) {
+        auto* node = static_cast<SoNodeSensor*>(sender)->getAttachedNode();
+        static_cast<std::vector<int>*>(data)->push_back(
+            static_cast<SoSeparator*>(node)->getNumChildren());
+    }, &sizes);
+    sensor.setPriority(0);
+    sensor.attach(parent);
+    viewer->installCommittedPresentationRoot(first.get(), true);
+    EXPECT_TRUE(sizes.empty());
+    viewer->installCommittedPresentationRoot(second.get(), true);
+    EXPECT_EQ(sizes, std::vector<int> {1});
+    EXPECT_EQ(parent->getChild(0), second.get());
+    viewer->installCommittedPresentationRoot(nullptr, true);
+    EXPECT_EQ(parent->getNumChildren(), 0);
 }
 
 TEST_F(CollaborationResponsivenessTest,

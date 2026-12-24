@@ -188,6 +188,37 @@ private Q_SLOTS:
         app.closeDocument(doc->getName());
     }
 
+    void test_quantityEditorSubmitsOnlyCompleteValues()  // NOLINT
+    {
+        TestPropertyUnitItem unitItem;
+        QWidget parent;
+        int edits = 0;
+        auto* spinBox = qobject_cast<Gui::QuantitySpinBox*>(
+            unitItem.createEditor(&parent, [&edits] { ++edits; })
+        );
+        QVERIFY(spinBox);
+        unitItem.setEditorData(spinBox, QVariant::fromValue(Base::Quantity(22.0, "mm")));
+        edits = 0;
+
+        spinBox->selectAll();
+        QTest::keyClicks(spinBox, "20");
+        QCOMPARE(edits, 0);
+        QCOMPARE(spinBox->rawValue(), 22.0);
+        QTest::keyClick(spinBox, Qt::Key_Return);
+        QCOMPARE(edits, 1);
+        QCOMPARE(spinBox->rawValue(), 20.0);
+
+        spinBox->selectAll();
+        QTest::keyClicks(spinBox, "13");
+        QTest::keyClick(spinBox, Qt::Key_Escape);
+        QCOMPARE(edits, 1);
+        QCOMPARE(spinBox->rawValue(), 20.0);
+
+        QTest::keyClick(spinBox, Qt::Key_Up);
+        QCOMPARE(edits, 2);
+        QCOMPARE(spinBox->rawValue(), 21.0);
+    }
+
     void test_quantityEditorUsesItsWidgetLocale()  // NOLINT
     {
         tests::ScopedLocaleEnvironment localeState {

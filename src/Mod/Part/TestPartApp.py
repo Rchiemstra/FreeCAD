@@ -92,6 +92,56 @@ class PartShellSewingTest(unittest.TestCase):
                 self.assertEqual(len(make(pair, sew=False).Edges), 7)
 
 
+class ClosestCurveParameterTests(unittest.TestCase):
+    def assert_nearest(self, curve, point, expected, tolerance=1e-8):
+        parameter = curve.parameter(point)
+        self.assertAlmostEqual(parameter, expected, delta=tolerance)
+        self.assertAlmostEqual(
+            curve.value(parameter).distanceToPoint(point),
+            curve.value(expected).distanceToPoint(point),
+            delta=1e-8,
+        )
+
+    def assert_outside_ends(self, curve, offset=1e-5):
+        first, last = curve.FirstParameter, curve.LastParameter
+        step = (last - first) * 1e-6
+        for end, inner in ((first, first + step), (last, last - step)):
+            end_point = curve.value(end)
+            outward = end_point - curve.value(inner)
+            outward.normalize()
+            with self.subTest(parameter=end):
+                self.assert_nearest(curve, end_point + outward * offset, end)
+        middle = (first + last) / 2
+        self.assert_nearest(curve, curve.value(middle), middle)
+
+    def test_arcs_include_both_endpoints(self):
+        circle = Part.Circle(Base.Vector(), Base.Vector(0, 0, 1), 10)
+        for degrees in (90, 170, 190, 270, 350):
+            with self.subTest(degrees=degrees):
+                arc = Part.ArcOfCircle(circle, 0, math.radians(degrees))
+                self.assert_outside_ends(arc, offset=1e-6)
+
+    def test_bspline_arc_and_curves_include_both_endpoints(self):
+        circle = Part.Circle(Base.Vector(), Base.Vector(0, 0, 1), 10)
+        arc = Part.ArcOfCircle(circle, 0, math.radians(270)).toBSpline()
+        self.assert_outside_ends(arc, offset=1e-4)
+        for poles in (
+            [(-10, 10), (-10, -10), (10, -10), (10, 10)],
+            [(-10, 0), (-5, 15), (5, -15), (10, 0)],
+        ):
+            with self.subTest(poles=poles):
+                spline = Part.BSplineCurve()
+                spline.buildFromPoles([Base.Vector(x, y, 0) for x, y in poles])
+                self.assert_outside_ends(spline)
+
+    def test_unbounded_line_and_circle_keep_projection(self):
+        circle = Part.Circle(Base.Vector(), Base.Vector(0, 0, 1), 10)
+        self.assert_nearest(circle, Base.Vector(0, 12, 0), math.pi / 2)
+        line = Part.Line()
+        point = line.value(3)
+        self.assert_nearest(line, point, 3)
+
+
 class PartTestCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("PartTest")
