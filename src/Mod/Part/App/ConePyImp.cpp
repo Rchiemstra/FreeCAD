@@ -34,7 +34,7 @@
 
 #include "ConePy.h"
 #include "ConePy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -56,6 +56,7 @@ PyObject* ConePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Python w
 // constructor method
 int ConePy::PyInit(PyObject* args, PyObject* kwds)
 {
+    return translateConstructorException([&]() -> int {
     static const std::array<const char*, 1> keywords_n {nullptr};
     if (Base::Wrapped_ParseTupleAndKeywords(args, kwds, "", keywords_n)) {
         Handle(Geom_ConicalSurface)
@@ -161,6 +162,7 @@ int ConePy::PyInit(PyObject* args, PyObject* kwds)
         "-- Point1, Point2, Point3, Point4"
     );
     return -1;
+    });
 }
 
 Py::Object ConePy::getApex() const

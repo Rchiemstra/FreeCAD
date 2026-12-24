@@ -32,7 +32,7 @@
 
 #include "Geom2d/Hyperbola2dPy.h"
 #include "Geom2d/Hyperbola2dPy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -54,6 +54,7 @@ PyObject* Hyperbola2dPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // P
 // constructor method
 int Hyperbola2dPy::PyInit(PyObject* args, PyObject* kwds)
 {
+    return translateConstructorException([&]() -> int {
     static const std::array<const char*, 1> keywords_n {nullptr};
     if (Base::Wrapped_ParseTupleAndKeywords(args, kwds, "", keywords_n)) {
         Handle(Geom2d_Hyperbola)
@@ -144,6 +145,7 @@ int Hyperbola2dPy::PyInit(PyObject* args, PyObject* kwds)
         "-- Point, Point, Point"
     );
     return -1;
+    });
 }
 
 Py::Float Hyperbola2dPy::getMajorRadius() const

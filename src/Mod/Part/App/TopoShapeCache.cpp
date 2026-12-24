@@ -181,6 +181,7 @@ TopoShapeCache::TopoShapeCache(const TopoDS_Shape& tds)
 
 void TopoShapeCache::insertRelation(const ShapeRelationKey& key, const QVector<Data::MappedElement>& value)
 {
+    std::lock_guard lock(cacheMutex);
     auto [insertedItr, newKeyInserted] = relations.insert({key, value});
     if (newKeyInserted) {
         insertedItr->first.name.compact();
@@ -188,6 +189,23 @@ void TopoShapeCache::insertRelation(const ShapeRelationKey& key, const QVector<D
     else {
         insertedItr->second = value;
     }
+}
+
+bool TopoShapeCache::getRelation(const ShapeRelationKey& key, QVector<Data::MappedElement>& value) const
+{
+    std::lock_guard lock(cacheMutex);
+    auto it = relations.find(key);
+    if (it == relations.end()) {
+        return false;
+    }
+    value = it->second;
+    return true;
+}
+
+void TopoShapeCache::clearRelations()
+{
+    std::lock_guard lock(cacheMutex);
+    relations.clear();
 }
 
 bool TopoShapeCache::isTouched(const TopoDS_Shape& tds) const

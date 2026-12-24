@@ -29,6 +29,7 @@
 
 #include "ShapeFix/ShapeFix_RootPy.h"
 #include "ShapeFix/ShapeFix_RootPy.cpp"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -48,12 +49,14 @@ PyObject* ShapeFix_RootPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  //
 // constructor method
 int ShapeFix_RootPy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     if (!PyArg_ParseTuple(args, "")) {
         return -1;
     }
 
     setHandle(new ShapeFix_Root);
     return 0;
+    });
 }
 
 PyObject* ShapeFix_RootPy::limitTolerance(PyObject* args) const
