@@ -475,6 +475,13 @@ void DocumentExecutionLane::startOwnerThread()
 
 DocumentExecutionLane::~DocumentExecutionLane()
 {
+    if (const auto hook = _destructorEntryTestHook.load(std::memory_order_acquire)) {
+        try {
+            hook(this);
+        }
+        catch (...) {
+        }
+    }
     {
         std::lock_guard lock(_mutex);
         _ownerDocumentAlive = false;
@@ -537,6 +544,14 @@ void notifyDocumentExecutionLaneCloseWaiters() noexcept
         }
     }
     for (const auto& lane : lanes) {
+        if (const auto hook = Internal::closeWaiterNotifyTestHook.load(
+                std::memory_order_acquire)) {
+            try {
+                hook(lane.get());
+            }
+            catch (...) {
+            }
+        }
         lane->notifyCloseAdmissionReleased();
     }
 }
@@ -560,11 +575,19 @@ bool DocumentExecutionLane::waitForCloseRetry(std::uint64_t observedNotification
     std::unique_lock lock(_mutex);
     while (!_active->cancelRequested.load(std::memory_order_acquire)) {
         const bool pending = _document.collaborationService().closeAdmissionActive()
+            || _document.collaborationStableNotificationActive()
             || atomicPresentationMutationAdmissionActive();
         if (!pending) {
             return true;
         }
         const auto token = _closeAdmissionGeneration;
+        if (const auto hook = _closeRetryWaitTestHook.load(std::memory_order_acquire)) {
+            try {
+                hook();
+            }
+            catch (...) {
+            }
+        }
         _workAvailable.wait(lock, [&] {
             return _closeAdmissionGeneration != token
                 || _active->cancelRequested.load(std::memory_order_acquire);
@@ -1389,9 +1412,10 @@ void DocumentExecutionLane::executeActiveCommand()
                 },
                 /*blocking=*/true);
             if (closeException.empty() && !closedResult && retryWhenStable) {
-                // Another document's recompute teardown or atomic presentation
-                // callback refused the close only for its duration. Wait for
-                // that exact end notification instead of polling or timing out.
+                // Another document's recompute teardown, a stable notification,
+                // or an atomic presentation callback refused the close only for
+                // its duration. Wait for that exact end notification instead of
+                // polling or timing out.
                 if (!waitForCloseRetry(closeAdmissionNotificationCount())) {
                     completeActiveCommand(DocumentCommandState::Cancelled, "command cancelled");
                     return;

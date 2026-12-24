@@ -42,6 +42,7 @@ namespace App
 {
 
 class Document;
+class DocumentExecutionLane;
 class DocumentExecutionTelemetryCollector;
 
 namespace Internal
@@ -57,6 +58,8 @@ inline std::atomic<void (*)()> externalCompletionPublisherBlockedTestHook {nullp
 /** Test hook run after an external-recompute completion has been published and notified. */
 inline std::atomic<void (*)()> externalRecomputeCompletionPublishedTestHook {nullptr};
 #endif
+/** Test hook run for each collected lane before its close waiters are notified. */
+inline std::atomic<void (*)(const DocumentExecutionLane*)> closeWaiterNotifyTestHook {nullptr};
 }  // namespace Internal
 
 /**
@@ -694,12 +697,15 @@ private:
     std::deque<std::function<void(const std::function<void()>&)>> _idleDispatchQueue;
 
     using PumpTestHook = void (*)();
+    using LaneTestHook = void (*)(const DocumentExecutionLane*);
     inline static std::atomic<PumpTestHook> _prePumpSnapshotCaptureTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _pumpSnapshotCaptureTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _prePublishActiveSnapshotTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _preCancelSnapshotMutationTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _terminalSnapshotVisibleTestHook {nullptr};
     inline static std::atomic<PumpTestHook> _beforeApplicationCloseWakeTestHook {nullptr};
+    inline static std::atomic<PumpTestHook> _closeRetryWaitTestHook {nullptr};
+    inline static std::atomic<LaneTestHook> _destructorEntryTestHook {nullptr};
 };
 
 }  // namespace App
