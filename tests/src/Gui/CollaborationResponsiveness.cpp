@@ -17,6 +17,7 @@
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentPresentationBoundary.h>
 #include <App/DocumentRevisionIndex.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
@@ -37,11 +38,14 @@
 #include <Gui/Command.h>
 #include <Gui/Document.h>
 #include <Gui/DocumentPresentationCache.h>
+#include <Gui/DocumentPresentationCapture.h>
 #include <Gui/MainWindow.h>
 #include <Gui/PresentationApplyScheduler.h>
+#include <Gui/Selection/Selection.h>
 #include <Gui/Tree.h>
 #include <Gui/View3DInventor.h>
 #include <Gui/View3DInventorViewer.h>
+#include <Gui/ViewProvider.h>
 #include <Gui/ViewProviderDocumentObject.h>
 #include <Gui/View.h>
 #include <src/App/InitApplication.h>
@@ -1374,6 +1378,84 @@ TEST_F(CollaborationResponsivenessTest,
         });
         App::enforceAtomicPresentationMutationTarget(*_document);
     }));
+}
+
+TEST_F(CollaborationResponsivenessTest, committedTreeKeepsRowVisibilityIndependentOfScene)
+{
+    Gui::TreeWidget tree("tree-visibility");
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto name = App::GetApplication().getUniqueDocumentName("treeVisibility");
+    auto* document = App::GetApplication().newDocument(name.c_str(), "tree visibility", flags);
+    const auto close = qScopeGuard([&] { App::GetApplication().closeDocument(name.c_str()); });
+    auto* gui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(gui, nullptr);
+    auto* previous = document->addObject("App::Placement", "Previous");
+    auto* current = document->addObject("App::Placement", "Current");
+    ASSERT_NE(previous, nullptr);
+    ASSERT_NE(current, nullptr);
+    previous->Visibility.setValue(false);
+    auto* provider = dynamic_cast<Gui::ViewProviderDocumentObject*>(gui->getViewProvider(current));
+    ASSERT_NE(provider, nullptr);
+    provider->ShowInTree.setValue(false);
+    ASSERT_TRUE(current->Visibility.getValue());
+    Gui::Test::recomputeWithoutBlockingGui(*document, "tree-visibility-setup");
+    Gui::TreeWidget::updateStatus(false);
+    QApplication::processEvents();
+    Gui::installDocumentPresentationBoundaryHook();
+    const auto before = gui->presentationCache().committedSequence();
+    Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
+        App::invokeDocumentPresentationBoundary(*document);
+    });
+    QApplication::sendPostedEvents(QCoreApplication::instance(), QEvent::MetaCall);
+    ASSERT_TRUE(Gui::Test::pumpPresentationApplyUntilCommitted(*gui, before));
+    const auto rows = [&](App::DocumentObject* obj) {
+        return tree.findItems(QString::fromUtf8(obj->Label.getValue()),
+                              Qt::MatchExactly | Qt::MatchRecursive);
+    };
+    const auto previousRows = rows(previous);
+    const auto currentRows = rows(current);
+    ASSERT_EQ(previousRows.size(), 1);
+    ASSERT_EQ(currentRows.size(), 1);
+    ASSERT_FALSE(previousRows.front()->isHidden());
+    ASSERT_TRUE(currentRows.front()->isHidden());
+
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    PreparationGate gate;
+    auto work = lane->postToOwner([&] {
+        lane->beginRecoverySnapshotOwnerWork();
+        const auto endWork = qScopeGuard([&] { lane->endRecoverySnapshotOwnerWork(); });
+        return gate.enter({});
+    });
+    const auto release = qScopeGuard([&] {
+        gate.release();
+        work.wait();
+    });
+    ASSERT_TRUE(gate.waitUntilEntered());
+    ASSERT_TRUE(Gui::shouldReadCommittedPresentation(*document));
+    const auto label = Gui::committedPresentationPropertyDisplayValue(
+        *document, *previous, "Label");
+    ASSERT_TRUE(label);
+    EXPECT_EQ(*label, previous->Label.getValue());
+    ASSERT_TRUE(Gui::Selection().addSelection(name.c_str(), "Previous"));
+    Gui::Selection().clearSelection();
+
+    auto next = gui->presentationCache().current();
+    ASSERT_TRUE(next);
+    ++next->revision.sequence;
+    const auto identity = document->collaborationObjectIdentity(*previous);
+    for (auto& node : next->tree) {
+        if (node.stableObjectIdentity == identity) {
+            node.label = "Committed label";
+        }
+    }
+    ASSERT_EQ(gui->presentationCache().tryCommit(std::move(*next)),
+              Gui::PresentationCommitResult::Accepted);
+    Gui::TreeWidget::updateStatus(false);
+    EXPECT_EQ(previousRows.front()->text(0), QStringLiteral("Committed label"));
+    EXPECT_FALSE(previousRows.front()->isHidden());
+    EXPECT_TRUE(currentRows.front()->isHidden());
 }
 
 TEST_F(CollaborationResponsivenessTest,

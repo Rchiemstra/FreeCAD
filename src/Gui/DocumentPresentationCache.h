@@ -76,6 +76,9 @@ public:
     /** Copy of the last committed presentation packet, if any. */
     [[nodiscard]] std::optional<PresentationDelta> current() const;
 
+    /** Pin a revision for read-only access without copying its geometry. */
+    [[nodiscard]] std::shared_ptr<const PresentationDelta> snapshot() const;
+
     /** Detached Coin presentation root for the committed revision, or null. */
     [[nodiscard]] SoSeparator* committedCoinRoot() const noexcept;
 

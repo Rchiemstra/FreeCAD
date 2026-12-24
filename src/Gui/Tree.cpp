@@ -3572,34 +3572,34 @@ void TreeWidget::applyCommittedPresentationTreeReading()
         if (!appDocument || !shouldReadCommittedPresentation(*appDocument)) {
             continue;
         }
-        const auto presentation = guiDocument->presentationCache().current();
+        const auto presentation = guiDocument->presentationCache().snapshot();
         if (!presentation) {
             continue;
         }
+        // A single property edit can notify the tree once per dependent object.
+        // Match labels in one pass without repeatedly scanning the document.
+        std::unordered_map<std::string, App::DocumentObject*> objects;
+        objects.reserve(presentation->tree.size());
+        for (auto* candidate : appDocument->getObjects()) {
+            objects.emplace(appDocument->collaborationObjectIdentity(*candidate), candidate);
+        }
         for (const auto& node : presentation->tree) {
-            App::DocumentObject* object = nullptr;
-            for (auto* candidate : appDocument->getObjects()) {
-                if (appDocument->collaborationObjectIdentity(*candidate)
-                    == node.stableObjectIdentity) {
-                    object = candidate;
-                    break;
-                }
-            }
-            if (!object) {
+            const auto match = objects.find(node.stableObjectIdentity);
+            if (match == objects.end()) {
                 continue;
             }
-            auto itEntry = ObjectTable.find(object);
-            if (itEntry == ObjectTable.end() || itEntry->second.empty()) {
+            const auto itEntry = ObjectTable.find(match->second);
+            if (itEntry == ObjectTable.end()) {
                 continue;
             }
-            const auto displayName = QString::fromUtf8(node.label.c_str());
             for (const auto& data : itEntry->second) {
-                if (data->label != node.label) {
-                    data->label = node.label;
+                if (data->label == node.label) {
+                    continue;
                 }
+                data->label = node.label;
+                const auto displayName = QString::fromUtf8(node.label.c_str());
                 for (auto* item : data->items) {
                     item->setText(0, displayName);
-                    item->setHidden(!node.visible);
                 }
             }
         }

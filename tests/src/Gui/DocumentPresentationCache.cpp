@@ -184,10 +184,15 @@ TEST(DocumentPresentationCacheTest, AtomicRevisionSwap)
 {
     Gui::DocumentPresentationCache cache;
     cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
+    EXPECT_FALSE(cache.snapshot());
+    EXPECT_FALSE(cache.current());
 
     auto first = makeDelta(1, 1, "revision-a");
     EXPECT_EQ(cache.tryCommit(std::move(first)), Gui::PresentationCommitResult::Accepted);
 
+    const auto pinned = cache.snapshot();
+    ASSERT_TRUE(pinned);
+    EXPECT_EQ(pinned, cache.snapshot());
     const auto committed = cache.current();
     ASSERT_TRUE(committed.has_value());
     EXPECT_EQ(committed->revision.sequence, 1U);
@@ -196,6 +201,8 @@ TEST(DocumentPresentationCacheTest, AtomicRevisionSwap)
     auto second = makeDelta(2, 2, "revision-b");
     EXPECT_EQ(cache.tryCommit(std::move(second)), Gui::PresentationCommitResult::Accepted);
 
+    EXPECT_NE(pinned, cache.snapshot());
+    EXPECT_EQ(pinned->tree.front().label, "revision-a");
     const auto swapped = cache.current();
     ASSERT_TRUE(swapped.has_value());
     EXPECT_EQ(swapped->revision.sequence, 2U);
