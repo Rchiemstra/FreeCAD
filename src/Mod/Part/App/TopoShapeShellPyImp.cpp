@@ -23,7 +23,6 @@
  ***************************************************************************/
 
 #include <BRep_Builder.hxx>
-#include <BRepCheck_Analyzer.hxx>
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeHalfSpace.hxx>
 #include <GProp_GProps.hxx>
@@ -31,10 +30,12 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Shell.hxx>
 #include <ShapeAnalysis_Shell.hxx>
-#include <ShapeUpgrade_ShellSewing.hxx>
 
+
+#include <array>
 
 #include <Base/GeometryPyCXX.h>
+#include <Base/PyWrapParseTupleAndKeywords.h>
 #include <Base/VectorPy.h>
 
 #include "OCCError.h"
@@ -46,7 +47,6 @@
 #include "TopoShapeShellPy.h"
 #include "TopoShapeShellPy.cpp"
 #include "TopoShapeSolidPy.h"
-#include "TopoShapeOpCode.h"
 
 using namespace Part;
 
@@ -73,9 +73,9 @@ PyObject* TopoShapeShellPy::PyMake(struct _typeobject*, PyObject*, PyObject*)
 }
 
 // constructor method
-int TopoShapeShellPy::PyInit(PyObject* args, PyObject* /*kwd*/)
+int TopoShapeShellPy::PyInit(PyObject* args, PyObject* kwd)
 {
-    if (PyArg_ParseTuple(args, "")) {
+    if (PyTuple_Size(args) == 0 && (!kwd || PyDict_Size(kwd) == 0)) {
         // Undefined Shell
         getTopoShapePtr()->setShape(TopoDS_Shell());
         return 0;
@@ -83,12 +83,16 @@ int TopoShapeShellPy::PyInit(PyObject* args, PyObject* /*kwd*/)
 
     PyErr_Clear();
     PyObject* obj;
-    if (!PyArg_ParseTuple(args, "O", &obj)) {
+    PyObject* sew = Py_True;
+    const std::array<const char*, 3> keywords {"faces", "sew", nullptr};
+    if (!Base::Wrapped_ParseTupleAndKeywords(
+            args, kwd, "O|O!", keywords, &obj, &PyBool_Type, &sew)) {
         return -1;
     }
 
     try {
-        getTopoShapePtr()->makeElementBoolean(Part::OpCodes::Shell, getPyShapes(obj));
+        getTopoShapePtr()->makeElementShellFromFaces(
+            getPyShapes(obj), nullptr, ElementMapPolicy::Propagate, Base::asBoolean(sew));
     }
     _PY_CATCH_OCC(return (-1))
     return 0;
@@ -112,11 +116,11 @@ PyObject* TopoShapeShellPy::add(PyObject* args)
         const auto& sh = shape.getShape();
         if (!sh.IsNull()) {
             builder.Add(shell, sh);
-            BRepCheck_Analyzer check(shell);
             getTopoShapePtr()->mapSubElement(shape);
-            if (!check.IsValid()) {
-                ShapeUpgrade_ShellSewing sewShell;
-                getTopoShapePtr()->setShape(sewShell.ApplySewing(shell));
+            bool didSew = false;
+            const auto sewn = TopoShape::sewShellIfInvalid(shell, true, &didSew);
+            if (didSew) {
+                getTopoShapePtr()->setShape(sewn);
             }
         }
         else {

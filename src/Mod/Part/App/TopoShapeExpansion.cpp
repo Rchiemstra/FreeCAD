@@ -40,7 +40,6 @@
 #include <BRepAlgoAPI_Defeaturing.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
-#include <BRepCheck_Analyzer.hxx>
 #include <BRepFill.hxx>
 #include <BRepFill_Generator.hxx>
 #include <BRepTools.hxx>
@@ -79,7 +78,6 @@
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <ShapeBuild_ReShape.hxx>
 #include <ShapeConstruct_Curve.hxx>
-#include <ShapeUpgrade_ShellSewing.hxx>
 #include <TopTools_HSequenceOfShape.hxx>
 #include <ShapeFix_Shape.hxx>
 #include <ShapeFix_ShapeTolerance.hxx>
@@ -5905,13 +5903,8 @@ TopoShape& TopoShape::makeElementShell(bool silent, const char* op, ElementMapPo
             elementMap = tmp.elementMap();
         }
 
-        shape = shell;
-        BRepCheck_Analyzer check(shell);
-        if (!check.IsValid()) {
-            ShapeUpgrade_ShellSewing sewShell;
-            shape = sewShell.ApplySewing(shell);
-            // TODO confirm the above won't change OCCT topological naming
-        }
+        // TODO confirm sewing won't change OCCT topological naming.
+        shape = sewShellIfInvalid(shell);
 
         if (shape.IsNull()) {
             if (silent) {
@@ -6076,6 +6069,44 @@ TopoShape& TopoShape::makeElementBoolean(
 }
 
 
+TopoShape& TopoShape::makeElementShellFromFaces(
+    const std::vector<TopoShape>& shapes, const char* op,
+    ElementMapPolicy elementMapPolicy, bool sew)
+{
+    if (shapes.empty()) {
+        FC_THROWM(NullShapeException, "Null shape");
+    }
+    if (Base::Sequencer().wasCanceled()) {
+        FC_THROWM(Base::CADKernelError, "User aborted");
+    }
+    if (!op) {
+        op = Part::OpCodes::Shell;
+    }
+    BRep_Builder builder;
+    TopoDS_Shell shell;
+    builder.MakeShell(shell);
+    for (const auto& shape : shapes) {
+        builder.Add(shell, shape.getShape());
+    }
+    setShape(shell);
+    if (elementMapPolicy == ElementMapPolicy::Drop) {
+        dropElementNaming();
+    }
+    else {
+        mapSubElement(shapes, op);
+    }
+    bool didSew = false;
+    const auto result = sewShellIfInvalid(shell, sew, &didSew);
+    if (didSew) {
+        setShape(result, false);
+        // TODO: confirm sewing won't change OCCT topological naming.
+        if (elementMapPolicy == ElementMapPolicy::Drop) {
+            dropElementNaming();
+        }
+    }
+    return *this;
+}
+
 // TODO: Refactor this so that each OpCode type is a separate method to reduce size
 TopoShape& TopoShape::makeElementBoolean(
     const char* maker,
@@ -6087,6 +6118,10 @@ TopoShape& TopoShape::makeElementBoolean(
 {
     if (!maker) {
         FC_THROWM(Base::CADKernelError, "no maker");
+    }
+
+    if (strcmp(maker, Part::OpCodes::Shell) == 0) {
+        return makeElementShellFromFaces(shapes, op, elementMapPolicy);
     }
 
     if (shapes.empty()) {
@@ -6159,32 +6194,6 @@ TopoShape& TopoShape::makeElementBoolean(
         }
         BRepOffsetAPI_MakePipe mkPipe(TopoDS::Wire(shapes[0].getShape()), shapes[1].getShape());
         return makeElementShape(mkPipe, shapes, op, elementMapPolicy);
-    }
-
-    if (strcmp(maker, Part::OpCodes::Shell) == 0) {
-        BRep_Builder builder;
-        TopoDS_Shell shell;
-        builder.MakeShell(shell);
-        for (auto& s : shapes) {
-            builder.Add(shell, s.getShape());
-        }
-        setShape(shell);
-        if (elementMapPolicy == ElementMapPolicy::Drop) {
-            dropElementNaming();
-        }
-        else {
-            mapSubElement(shapes, op);
-        }
-        BRepCheck_Analyzer check(shell);
-        if (!check.IsValid()) {
-            ShapeUpgrade_ShellSewing sewShell;
-            setShape(sewShell.ApplySewing(shell), false);
-            // TODO: confirm the above won't change OCCT topological naming
-            if (elementMapPolicy == ElementMapPolicy::Drop) {
-                dropElementNaming();
-            }
-        }
-        return *this;
     }
 
     if (strcmp(maker, Part::OpCodes::Xor) == 0) {

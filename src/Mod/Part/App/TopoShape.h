@@ -691,6 +691,11 @@ public:
     TopoDS_Shape removeSplitter() const;
     TopoDS_Shape defeaturing(const std::vector<TopoDS_Shape>& s) const;
     TopoDS_Shape makeShell(const TopoDS_Shape&) const;
+    static TopoDS_Shape sewShellIfInvalid(const TopoDS_Shape& shell, bool sew = true, bool* didSew = nullptr);
+    TopoShape& makeElementShellFromFaces(const std::vector<TopoShape>& shapes,
+                                         const char* op = nullptr,
+                                         ElementMapPolicy elementMapPolicy = ElementMapPolicy::Propagate,
+                                         bool sew = true);
     //@}
 
     /// Wire re-orientation when calling splitWires()
