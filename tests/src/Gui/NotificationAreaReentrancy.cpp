@@ -3,6 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <App/Application.h>
+#include <App/Document.h>
+#include <App/DocumentCommand.h>
+#include <App/DocumentCommandHandle.h>
+#include <App/DocumentExecutionLane.h>
+#include <App/DocumentHandle.h>
 #include <Base/Console.h>
 #include <Base/Parameter.h>
 #include <Gui/Application.h>
@@ -40,12 +45,59 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
+
+namespace App::Internal
+{
+class DocumentExecutionLaneTestAccess
+{
+public:
+    static void setTerminalSnapshotVisibleHook(void (*hook)()) noexcept
+    {
+        DocumentExecutionLane::_terminalSnapshotVisibleTestHook.store(hook, std::memory_order_release);
+    }
+};
+}  // namespace App::Internal
 
 namespace
 {
+
+struct CloseCompletionProbe
+{
+    std::mutex mutex;
+    std::optional<App::DocumentCommandHandle> handle;
+    std::promise<void> completed;
+    App::DocumentCommandState expected {App::DocumentCommandState::Completed};
+    bool signalled = false;
+
+    void observe()
+    {
+        std::lock_guard lock(mutex);
+        if (handle && !signalled && handle->status().state == expected) {
+            signalled = true;
+            completed.set_value();
+        }
+    }
+};
+
+std::atomic<std::shared_ptr<CloseCompletionProbe>> closeCompletionProbe;
+
+void observeCloseCompletion() noexcept
+{
+    if (const auto probe = closeCompletionProbe.load(std::memory_order_acquire)) {
+        try {
+            probe->observe();
+        }
+        catch (...) {
+            // A failed observation is reported by the bounded test wait.
+        }
+    }
+}
 
 // A deadlocked GUI thread cannot fail an assertion, so end the process if the
 // guarded block does not return in time.
@@ -655,4 +707,158 @@ TEST_F(NotificationAreaReentrancyTest, queuedDeliveriesKeepOrderAndArmTimer)
     EXPECT_GE(first, 0);
     EXPECT_GE(second, 0);
     EXPECT_LT(second, first); // newest notifications appear first
+}
+
+// A GUI-origin close can be refused after admission when a close exclusion
+// becomes active. Its terminal diagnostic must reach the visible panel.
+TEST_F(NotificationAreaReentrancyTest, refusedCloseShowsOneNotificationAndSuccessfulCloseShowsNone)
+{
+    auto& application = App::GetApplication();
+    const std::string name = application.getUniqueDocumentName("CloseNotification");
+    auto* document = application.newDocument(name.c_str(), name.c_str());
+    ASSERT_NE(document, nullptr);
+    std::unique_ptr<App::Document::CloseExclusionScope> exclusion;
+    fastsignals::scoped_connection admission = application.signalBeforeCloseDocumentAdmission.connect(
+        [&](App::Document& target) {
+            if (&target == document) {
+                exclusion = std::make_unique<App::Document::CloseExclusionScope>(target);
+            }
+        });
+    const auto cleanup = qScopeGuard([&] {
+        admission.disconnect();
+        exclusion.reset();
+        if (application.getDocument(name.c_str())) {
+            application.closeDocument(name.c_str());
+        }
+    });
+
+    auto* mainWindow = Gui::MainWindow::getInstance();
+    auto* panel = mainWindow->findChild<QWidget*>(QStringLiteral("Notifications"));
+    ASSERT_NE(panel, nullptr);
+    auto* dock = qobject_cast<QDockWidget*>(panel->parentWidget());
+    QWidget* shown = dock ? static_cast<QWidget*>(dock) : panel;
+    const bool mainWasVisible = mainWindow->isVisible();
+    const bool shownWasHidden = shown->isHidden();
+    const auto restoreVisibility = qScopeGuard([&] {
+        shown->setVisible(!shownWasHidden);
+        mainWindow->setVisible(mainWasVisible);
+    });
+    mainWindow->show();
+    shown->show();
+    auto* table = panel->findChild<QTreeWidget*>();
+    ASSERT_NE(table, nullptr);
+    QEventLoop popupLoop;
+    class ClosePopupFilter: public QObject
+    {
+    public:
+        ClosePopupFilter(QString name, QEventLoop& loop): name(std::move(name)), loop(loop) {}
+        bool eventFilter(QObject* watched, QEvent* event) override
+        {
+            if (event->type() == QEvent::Show && watched->inherits("Gui::NotificationLabel")) {
+                auto* label = qobject_cast<QLabel*>(watched);
+                if (label && label->text().contains(name)) {
+                    shown = true;
+                    loop.quit();
+                }
+            }
+            return false;
+        }
+        QString name;
+        QEventLoop& loop;
+        bool shown = false;
+    } filter(QString::fromStdString(name), popupLoop);
+    qApp->installEventFilter(&filter);
+    const auto removeFilter = qScopeGuard([&] { qApp->removeEventFilter(&filter); });
+
+    const auto handle = document->executionHandle();
+    App::DocumentCommand close;
+    close.kind = App::DocumentCommandKind::Close;
+    close.document = handle.identity();
+    close.notifyBeforeClose = true;
+    auto submitHandle = handle;
+    const auto firstProbe = std::make_shared<CloseCompletionProbe>();
+    firstProbe->expected = App::DocumentCommandState::Failed;
+    auto firstCompletion = firstProbe->completed.get_future();
+    closeCompletionProbe.store(firstProbe, std::memory_order_release);
+    App::Internal::DocumentExecutionLaneTestAccess::setTerminalSnapshotVisibleHook(
+        &observeCloseCompletion);
+    const auto resetHook = qScopeGuard([] {
+        App::Internal::DocumentExecutionLaneTestAccess::setTerminalSnapshotVisibleHook(nullptr);
+        closeCompletionProbe.store(nullptr, std::memory_order_release);
+    });
+    const auto first = submitHandle.trySubmit(close);
+    ASSERT_TRUE(first.accepted()) << first.diagnostic;
+    {
+        std::lock_guard lock(firstProbe->mutex);
+        firstProbe->handle.emplace(first.commandId, handle.identity());
+    }
+    firstProbe->observe();
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &popupLoop, &QEventLoop::quit);
+    timeout.start(tests::scaledTimeout(std::chrono::seconds(10)));
+    if (!filter.shown) {
+        popupLoop.exec();
+    }
+    ASSERT_TRUE(filter.shown) << "the close failure notification was not shown";
+    ASSERT_EQ(firstCompletion.wait_for(tests::scaledTimeout(std::chrono::seconds(10))),
+              std::future_status::ready) << "the refused close did not reach terminal state";
+    ASSERT_TRUE(exclusion && document->isCloseExcluded());
+    ASSERT_EQ(application.getDocument(name.c_str()), document);
+    const App::DocumentCommandHandle firstHandle(first.commandId, handle.identity());
+    EXPECT_EQ(firstHandle.status().state, App::DocumentCommandState::Failed);
+    const auto countMatching = [&] {
+        int count = 0;
+        for (int i = 0; i < table->topLevelItemCount(); ++i) {
+            const auto* item = table->topLevelItem(i);
+            if (item->text(1) == QStringLiteral("Document")
+                && item->text(2).contains(QString::fromStdString(name))) {
+                ++count;
+                EXPECT_EQ(
+                    item->text(2),
+                    QStringLiteral("Could not close document '%1': close was refused; the document may be busy or unavailable")
+                        .arg(QString::fromStdString(name)));
+
+            }
+        }
+        return count;
+    };
+    EXPECT_EQ(countMatching(), 1);
+
+    admission.disconnect();
+    exclusion.reset();
+    QEventLoop closeLoop;
+    bool deleted = false;
+    fastsignals::scoped_connection deletion = application.signalDeleteDocument.connect(
+        [&](const App::Document& closed) {
+            if (&closed == document) {
+                deleted = true;
+                closeLoop.quit();
+            }
+        });
+    const auto completionProbe = std::make_shared<CloseCompletionProbe>();
+    auto completion = completionProbe->completed.get_future();
+    closeCompletionProbe.store(completionProbe, std::memory_order_release);
+    const auto second = submitHandle.trySubmit(close);
+    ASSERT_TRUE(second.accepted()) << second.diagnostic;
+    {
+        std::lock_guard lock(completionProbe->mutex);
+        completionProbe->handle.emplace(second.commandId, handle.identity());
+    }
+    // Cover a completion published before the target handle was installed.
+    completionProbe->observe();
+    QTimer closeTimeout;
+    closeTimeout.setSingleShot(true);
+    QObject::connect(&closeTimeout, &QTimer::timeout, &closeLoop, &QEventLoop::quit);
+    closeTimeout.start(tests::scaledTimeout(std::chrono::seconds(10)));
+    if (!deleted) {
+        closeLoop.exec();
+    }
+    ASSERT_TRUE(deleted);
+    EXPECT_EQ(application.getDocument(name.c_str()), nullptr);
+    ASSERT_EQ(completion.wait_for(tests::scaledTimeout(std::chrono::seconds(10))),
+              std::future_status::ready) << "the successful close did not reach terminal state";
+    EXPECT_EQ(completionProbe->handle->status().state, App::DocumentCommandState::Completed);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+    EXPECT_EQ(countMatching(), 1);
 }

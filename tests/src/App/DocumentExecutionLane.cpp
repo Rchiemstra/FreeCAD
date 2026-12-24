@@ -22,6 +22,7 @@
 #include <App/RecomputeHandlePy.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/DocumentCommandReceipt.h>
+#include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
@@ -3983,6 +3984,44 @@ TEST_F(DocumentExecutionLaneTest, DetachedLaneSkipsActiveCommandAfterOwnerDocume
     EXPECT_FALSE(doc()->recomputeCoordinator().status(admissionId).has_value())
         << "detached lane must not submit active recompute to a destroyed Document";
     EXPECT_EQ(commandHandle.status().state, App::DocumentCommandState::Cancelled);
+}
+
+TEST_F(DocumentExecutionLaneTest, FailedCloseReceiptSurvivesNotificationObserverException)
+{
+    auto* document = doc();
+    auto execution = document->executionHandle();
+    GuiCloseDispatcher dispatcher;
+    class ThrowingObserver: public Base::ILogger
+    {
+    public:
+        void sendLog(const std::string&, const std::string& message, Base::LogStyle level,
+                     Base::IntendedRecipient, Base::ContentType) override
+        {
+            if (level == Base::LogStyle::Error
+                && message.find("Could not close document") != std::string::npos) {
+                ++notifications;
+                throw std::runtime_error("close notification observer failure");
+            }
+        }
+        std::atomic_int notifications {0};
+    } observer;
+    Base::Console().attachObserver(&observer);
+    Base::ScopeGuard detach([&] { Base::Console().detachObserver(&observer); });
+
+    for (bool notify : {false, true}) {
+        auto close = makeKindCommand(App::DocumentCommandKind::Close);
+        close.notifyBeforeClose = notify;
+        const auto submitted = execution.trySubmit(std::move(close));
+        ASSERT_TRUE(submitted.accepted()) << submitted.diagnostic;
+        // Refuse the admitted close when the marshalled callback reaches the GUI.
+        App::Document::CloseExclusionScope exclusion(*document);
+        ASSERT_TRUE(dispatcher.runOne(tests::scaledTimeout(30s)));
+        App::DocumentCommandHandle receipt(submitted.commandId, execution.identity());
+        ASSERT_TRUE(waitForTerminal(receipt, 30s));
+        EXPECT_EQ(receipt.status().state, App::DocumentCommandState::Failed);
+        EXPECT_EQ(observer.notifications.load(), notify ? 1 : 0);
+        EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), document);
+    }
 }
 
 TEST_F(DocumentExecutionLaneTest, GuiCloseDocumentSealsLaneAgainstTrySubmitDuringClose)
