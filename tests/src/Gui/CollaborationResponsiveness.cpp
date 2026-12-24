@@ -651,18 +651,37 @@ TEST_F(CollaborationResponsivenessTest, joinedRecomputeSharesProgressAndRespects
     const auto bars = [window] {
         return window->findChildren<QProgressBar*>(QStringLiteral("documentCommandProgress"));
     };
-    ASSERT_TRUE(QTest::qWaitFor([&] {
-        return bars().size() == 1 && bars().front()->maximum() == 100;
-    }, 5000));
     App::DocumentCommandHandle command(first.commandId, _document->executionHandle().identity());
-    EXPECT_EQ(bars().front()->value(), qRound(100.0 * command.status().progress));
+    ASSERT_TRUE(
+        QTest::qWaitFor(
+            [&] {
+                const auto current = bars();
+                if (current.size() != 1 || current.front()->maximum() != 100) {
+                    return false;
+                }
+                const auto snapshot = command.status();
+                const int progress = qRound(100.0 * snapshot.progress);
+                return progress > 0 && current.front()->value() == progress;
+            },
+            5000
+        )
+    );
     // A later poll should restore the command's value on a reset indicator.
     auto* indicator = bars().front();
     indicator->reset();
-    ASSERT_TRUE(QTest::qWaitFor([&] {
-        return bars().size() == 1 && bars().front() == indicator
-            && indicator->value() == qRound(100.0 * command.status().progress);
-    }, 5000));
+    ASSERT_TRUE(
+        QTest::qWaitFor(
+            [&] {
+                const auto current = bars();
+                if (current.size() != 1 || current.front() != indicator) {
+                    return false;
+                }
+                const auto snapshot = command.status();
+                return indicator->value() == qRound(100.0 * snapshot.progress);
+            },
+            5000
+        )
+    );
     // A blocking operation takes over the status bar until its sequencer hides.
     sequencer->show();
     ASSERT_TRUE(QTest::qWaitFor([&] { return bars().isEmpty(); }, 5000));

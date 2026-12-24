@@ -36,4 +36,16 @@ inline int translateConstructorException()
         return setConstructorError(PyExc_RuntimeError, "Unknown C++ exception in geometry constructor");
     }
 }
+
+// Run a Python tp_init implementation and translate any escaping C++ exception.
+template<typename Constructor>
+inline int translateConstructorException(Constructor&& constructor)
+{
+    try {
+        return constructor();
+    }
+    catch (...) {
+        return translateConstructorException();
+    }
+}
 }  // namespace Part
