@@ -85,6 +85,12 @@ public:
         return probe.owns_lock();
     }
 
+    [[nodiscard]] static std::unique_lock<std::mutex> lockMutex(
+        const DocumentExecutionLane& lane)
+    {
+        return std::unique_lock<std::mutex>(lane._mutex);
+    }
+
     static void setPrePumpSnapshotCaptureHook(Hook hook) noexcept
     {
         DocumentExecutionLane::_prePumpSnapshotCaptureTestHook.store(
@@ -114,12 +120,74 @@ public:
         DocumentExecutionLane::_terminalSnapshotVisibleTestHook.store(
             hook, std::memory_order_release);
     }
+
+    using LaneHook = void (*)(const DocumentExecutionLane*);
+
+    static void setDestructorEntryHook(LaneHook hook) noexcept
+    {
+        DocumentExecutionLane::_destructorEntryTestHook.store(
+            hook, std::memory_order_release);
+    }
+
+    static void setCloseWaiterNotifyHook(LaneHook hook) noexcept
+    {
+        closeWaiterNotifyTestHook.store(hook, std::memory_order_release);
+    }
+
+    static void setCloseRetryWaitHook(Hook hook) noexcept
+    {
+        DocumentExecutionLane::_closeRetryWaitTestHook.store(
+            hook, std::memory_order_release);
+    }
+
+    static bool stableNotificationActive(const Document& document) noexcept
+    {
+        return document.collaborationStableNotificationActive();
+    }
+
+    static void emitStableNotification(const Document& document)
+    {
+        document.emitCollaborationBecameStable();
+    }
 };
 
 }  // namespace App::Internal
 
 namespace
 {
+
+std::atomic<const App::DocumentExecutionLane*> expectedDestructorLane {nullptr};
+std::atomic<std::promise<void>*> destructorEnteredSignal {nullptr};
+std::atomic<const App::DocumentExecutionLane*> expectedNotifyLane {nullptr};
+std::atomic<std::promise<void>*> closeWaiterNotifySignal {nullptr};
+std::atomic<std::promise<void>*> closeRetryWaitSignal {nullptr};
+
+void signalLaneDestructor(const App::DocumentExecutionLane* lane)
+{
+    if (lane != expectedDestructorLane.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (auto* signal = destructorEnteredSignal.exchange(nullptr, std::memory_order_acq_rel)) {
+        signal->set_value();
+    }
+}
+
+void signalCloseWaiterNotify(const App::DocumentExecutionLane* lane)
+{
+    if (lane != expectedNotifyLane.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (auto* signal = closeWaiterNotifySignal.exchange(nullptr, std::memory_order_acq_rel)) {
+        signal->set_value();
+    }
+}
+
+void signalCloseRetryWait()
+{
+    if (auto* signal = closeRetryWaitSignal.exchange(nullptr, std::memory_order_acq_rel)) {
+        signal->set_value();
+    }
+}
 
 constexpr std::string_view LaneBlockingRecomputeOperationType =
     "FreeCAD.Tests.DocumentExecutionLaneBlockingRecompute";
@@ -787,6 +855,166 @@ TEST_F(DocumentExecutionLaneTest, OwnerThreadIsLaneThread)
             *doc()));
         EXPECT_EQ(std::this_thread::get_id(), lane->ownerThreadId());
     });
+}
+
+TEST_F(DocumentExecutionLaneTest, NotifyCloseWaitersReleasesLastLaneReferenceOutsideRegistryLock)
+{
+    const auto victimName = App::GetApplication().getUniqueDocumentName("notify-waiter-victim");
+    auto* victimDoc = App::GetApplication().newDocument(victimName.c_str(), "testUser");
+    ASSERT_NE(victimDoc, nullptr);
+    auto victimLane = App::DocumentExecutionLane::find(
+        victimDoc->executionHandle().identity().documentInstanceId);
+    ASSERT_NE(victimLane, nullptr);
+    victimDoc->shutdownExecutionLane();
+    ASSERT_EQ(victimLane.use_count(), 1L);
+
+    const auto expiredName = App::GetApplication().getUniqueDocumentName("notify-waiter-expired");
+    auto* expiredDoc = App::GetApplication().newDocument(expiredName.c_str(), "testUser");
+    ASSERT_NE(expiredDoc, nullptr);
+    auto expiredLane = App::DocumentExecutionLane::find(
+        expiredDoc->executionHandle().identity().documentInstanceId);
+    ASSERT_NE(expiredLane, nullptr);
+    expiredDoc->shutdownExecutionLane();
+    ASSERT_EQ(expiredLane.use_count(), 1L);
+
+    // Hold the expired lane's mutex so its destructor stops before unregistering
+    // it: the registry still has the weak entry while lock() returns null. The
+    // hook fires when the destructor starts, after the last strong reference is
+    // gone and before it blocks on the held mutex.
+    std::weak_ptr<App::DocumentExecutionLane> expiredWeak = expiredLane;
+    auto expiredLock = App::Internal::DocumentExecutionLaneTestAccess::lockMutex(*expiredLane);
+    std::promise<void> destructorEntered;
+    auto destructorFuture = destructorEntered.get_future();
+    expectedDestructorLane.store(expiredLane.get(), std::memory_order_release);
+    destructorEnteredSignal.store(&destructorEntered, std::memory_order_release);
+    App::Internal::DocumentExecutionLaneTestAccess::setDestructorEntryHook(
+        &signalLaneDestructor);
+    std::thread expiredDropper([lane = std::move(expiredLane)]() mutable { lane.reset(); });
+    ASSERT_EQ(destructorFuture.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    App::Internal::DocumentExecutionLaneTestAccess::setDestructorEntryHook(nullptr);
+    expectedDestructorLane.store(nullptr, std::memory_order_release);
+    ASSERT_TRUE(expiredWeak.expired());
+
+    // Hold the victim lane's mutex so notify locks its weak reference and then
+    // blocks inside notifyCloseAdmissionReleased() while owning a temporary
+    // shared_ptr. Dropping the last other reference makes that temporary the
+    // final owner, so the old code destroyed the lane under registry.mutex.
+    auto victimLock = App::Internal::DocumentExecutionLaneTestAccess::lockMutex(*victimLane);
+    std::promise<void> notifyHookRan;
+    auto notifyHookFuture = notifyHookRan.get_future();
+    expectedNotifyLane.store(victimLane.get(), std::memory_order_release);
+    closeWaiterNotifySignal.store(&notifyHookRan, std::memory_order_release);
+    App::Internal::DocumentExecutionLaneTestAccess::setCloseWaiterNotifyHook(
+        &signalCloseWaiterNotify);
+    std::promise<void> notified;
+    auto notifiedFuture = notified.get_future();
+    std::thread notifier([&notified] {
+        App::notifyDocumentExecutionLaneCloseWaiters();
+        notified.set_value();
+    });
+    ASSERT_EQ(notifyHookFuture.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    App::Internal::DocumentExecutionLaneTestAccess::setCloseWaiterNotifyHook(nullptr);
+    expectedNotifyLane.store(nullptr, std::memory_order_release);
+    ASSERT_EQ(victimLane.use_count(), 2L);
+
+    victimLane.reset();
+    victimLock.unlock();
+    if (notifiedFuture.wait_for(tests::scaledTimeout(30s)) != std::future_status::ready) {
+        // The notifier is deadlocked in the lane destructor while holding the
+        // registry mutex; leave the process without running fixture teardown.
+        std::fprintf(stderr,
+                     "notifyDocumentExecutionLaneCloseWaiters deadlocked destroying a lane\n");
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+    notifier.join();
+
+    expiredLock.unlock();
+    expiredDropper.join();
+    ASSERT_TRUE(expiredWeak.expired());
+
+    EXPECT_TRUE(App::GetApplication().closeDocument(victimName.c_str()));
+    EXPECT_TRUE(App::GetApplication().closeDocument(expiredName.c_str()));
+}
+
+TEST_F(DocumentExecutionLaneTest, DeferredCloseWaitsForStableNotificationEnd)
+{
+    auto* closing = doc();
+    ASSERT_NE(closing, nullptr);
+    const std::string closingName = closing->getName();
+    auto handle = closing->executionHandle();
+
+    std::promise<void> stableEntered;
+    auto stableEnteredFuture = stableEntered.get_future();
+    std::promise<void> releaseStable;
+    auto releaseStableFuture = releaseStable.get_future();
+    bool entered = false;
+    fastsignals::scoped_connection connection = closing->signalBecameStable.connect(
+        [&](const App::Document&) {
+            if (entered) {
+                return;
+            }
+            entered = true;
+            stableEntered.set_value();
+            releaseStableFuture.wait();
+        });
+
+    std::thread stableEmitter([closing] {
+        App::Internal::DocumentExecutionLaneTestAccess::emitStableNotification(*closing);
+    });
+    struct EmitterJoin
+    {
+        std::function<void()> finish;
+        void releaseAndJoin()
+        {
+            finish();
+        }
+        ~EmitterJoin()
+        {
+            finish();
+        }
+    };
+    bool released = false;
+    EmitterJoin emitterJoin {[&] {
+        if (!released) {
+            released = true;
+            releaseStable.set_value();
+        }
+        if (stableEmitter.joinable()) {
+            stableEmitter.join();
+        }
+    }};
+
+    ASSERT_EQ(stableEnteredFuture.wait_for(tests::scaledTimeout(5s)), std::future_status::ready);
+    ASSERT_TRUE(App::Internal::DocumentExecutionLaneTestAccess::stableNotificationActive(*closing));
+
+    std::promise<void> retryWaitEntered;
+    auto retryWaitFuture = retryWaitEntered.get_future();
+    closeRetryWaitSignal.store(&retryWaitEntered, std::memory_order_release);
+    App::Internal::DocumentExecutionLaneTestAccess::setCloseRetryWaitHook(&signalCloseRetryWait);
+    struct RetryWaitHookReset
+    {
+        ~RetryWaitHookReset()
+        {
+            App::Internal::DocumentExecutionLaneTestAccess::setCloseRetryWaitHook(nullptr);
+            closeRetryWaitSignal.store(nullptr, std::memory_order_release);
+        }
+    } retryWaitHookReset;
+
+    const auto outcome = handle.trySubmit(makeKindCommand(App::DocumentCommandKind::Close));
+    ASSERT_EQ(outcome.result, App::DocumentCommandSubmitResult::Accepted) << outcome.diagnostic;
+    App::DocumentCommandHandle closeHandle(outcome.commandId, handle.identity());
+    ASSERT_EQ(retryWaitFuture.wait_for(tests::scaledTimeout(5s)), std::future_status::ready)
+        << "close did not wait for the stable notification to end";
+    EXPECT_FALSE(closeHandle.status().terminal()) << closeHandle.status().diagnostic;
+    EXPECT_EQ(App::GetApplication().getDocument(closingName.c_str()), closing);
+
+    emitterJoin.releaseAndJoin();
+    ASSERT_TRUE(waitForTerminal(closeHandle, tests::scaledTimeout(5s)));
+    const auto snapshot = closeHandle.status();
+    EXPECT_EQ(snapshot.state, App::DocumentCommandState::Completed) << snapshot.diagnostic;
+    EXPECT_EQ(App::GetApplication().getDocument(closingName.c_str()), nullptr);
+    _doc = nullptr;
 }
 
 TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)

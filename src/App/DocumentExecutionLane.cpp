@@ -475,6 +475,13 @@ void DocumentExecutionLane::startOwnerThread()
 
 DocumentExecutionLane::~DocumentExecutionLane()
 {
+    if (const auto hook = _destructorEntryTestHook.load(std::memory_order_acquire)) {
+        try {
+            hook(this);
+        }
+        catch (...) {
+        }
+    }
     {
         std::lock_guard lock(_mutex);
         _ownerDocumentAlive = false;
@@ -523,10 +530,70 @@ void notifyDocumentExecutionLaneCloseAdmissionReleased(const Document& document)
     }
 }
 
+void notifyDocumentExecutionLaneCloseWaiters() noexcept
+{
+    std::vector<std::shared_ptr<DocumentExecutionLane>> lanes;
+    {
+        auto& registry = getLaneRegistry();
+        std::lock_guard lock(registry.mutex);
+        lanes.reserve(registry.lanes.size());
+        for (const auto& entry : registry.lanes) {
+            if (auto lane = entry.second.lock()) {
+                lanes.push_back(std::move(lane));
+            }
+        }
+    }
+    for (const auto& lane : lanes) {
+        if (const auto hook = Internal::closeWaiterNotifyTestHook.load(
+                std::memory_order_acquire)) {
+            try {
+                hook(lane.get());
+            }
+            catch (...) {
+            }
+        }
+        lane->notifyCloseAdmissionReleased();
+    }
+}
+
 void DocumentExecutionLane::notifyCloseAdmissionReleased() const noexcept
 {
     std::lock_guard lock(_mutex);
+    ++_closeAdmissionGeneration;
     _workAvailable.notify_all();
+}
+
+std::uint64_t DocumentExecutionLane::closeAdmissionNotificationCount() const noexcept
+{
+    std::lock_guard lock(_mutex);
+    return _closeAdmissionGeneration;
+}
+
+bool DocumentExecutionLane::waitForCloseRetry(std::uint64_t observedNotification) noexcept
+{
+    static_cast<void>(observedNotification);
+    std::unique_lock lock(_mutex);
+    while (!_active->cancelRequested.load(std::memory_order_acquire)) {
+        const bool pending = _document.collaborationService().closeAdmissionActive()
+            || _document.collaborationStableNotificationActive()
+            || atomicPresentationMutationAdmissionActive();
+        if (!pending) {
+            return true;
+        }
+        const auto token = _closeAdmissionGeneration;
+        if (const auto hook = _closeRetryWaitTestHook.load(std::memory_order_acquire)) {
+            try {
+                hook();
+            }
+            catch (...) {
+            }
+        }
+        _workAvailable.wait(lock, [&] {
+            return _closeAdmissionGeneration != token
+                || _active->cancelRequested.load(std::memory_order_acquire);
+        });
+    }
+    return false;
 }
 
 bool DocumentExecutionLane::isIdle() const noexcept
@@ -1302,9 +1369,11 @@ void DocumentExecutionLane::executeActiveCommand()
             bool closeCallDone = false;
             std::string closeException;
             const bool notifyBeforeClose = _active->command.notifyBeforeClose;
+            bool retryWhenStable = false;
+        retryClose:
             MainThreadSignalConfig::invoke(
                 [this, &documentName, &closedResult, &closeCallDone, &closeException,
-                 notifyBeforeClose]() {
+                 &retryWhenStable, notifyBeforeClose]() {
                     struct Admission
                     {
                         DocumentExecutionLane& lane;
@@ -1326,7 +1395,8 @@ void DocumentExecutionLane::executeActiveCommand()
                             if (notifyBeforeClose) {
                                 GetApplication().signalBeforeCloseDocumentAdmission(_document);
                             }
-                            closedResult = GetApplication().closeDocument(documentName.c_str());
+                            closedResult = GetApplication().closeDocument(
+                                documentName.c_str(), &retryWhenStable);
                         }
                     }
                     catch (const Base::Exception& ex) {
@@ -1341,6 +1411,21 @@ void DocumentExecutionLane::executeActiveCommand()
                     closeCallDone = true;
                 },
                 /*blocking=*/true);
+            if (closeException.empty() && !closedResult && retryWhenStable) {
+                // Another document's recompute teardown, a stable notification,
+                // or an atomic presentation callback refused the close only for
+                // its duration. Wait for that exact end notification instead of
+                // polling or timing out.
+                if (!waitForCloseRetry(closeAdmissionNotificationCount())) {
+                    completeActiveCommand(DocumentCommandState::Cancelled, "command cancelled");
+                    return;
+                }
+                retryWhenStable = false;
+                closedResult = false;
+                closeCallDone = false;
+                closeException.clear();
+                goto retryClose;
+            }
             if (!closeException.empty()) {
                 finalDiagnostic = closeException;
             }
