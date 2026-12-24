@@ -280,6 +280,7 @@ public:
 
     /** @name Modification */
     //@{
+    // Keep a Property::ValueChangeGuard alive through the matching finishEditing().
     MeshObject* startEditing();
     void finishEditing();
     /// Transform the real mesh data
