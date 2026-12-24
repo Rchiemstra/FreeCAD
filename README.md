@@ -220,6 +220,18 @@ View these pages for more information:
 The [FreeCAD forum](https://forum.freecad.org) is a great place
 to find help and solve specific problems when learning to use FreeCAD.
 
+
+### Passing arguments to a FreeCADCmd script
+
+Place `--pass` after the script name to pass the following arguments through `sys.argv`.
+
+```sh
+FreeCADCmd script.py --pass other.py
+```
+
+In this example, `script.py` receives `other.py` in `sys.argv`. The command
+`FreeCADCmd script.py other.py` runs both Python files.
+
 ---
 
 <p>This project receives generous infrastructure support from

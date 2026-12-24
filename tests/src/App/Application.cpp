@@ -320,6 +320,8 @@ TEST(ApplicationCommandLineTest, ResponseFileHelpMatchesDirectHelp)
     EXPECT_EQ(direct.exitStatus, QProcess::NormalExit);
     EXPECT_EQ(direct.exitCode, 0) << direct.errors.toStdString();
     EXPECT_TRUE(direct.output.contains("Usage: ")) << direct.output.toStdString();
+    EXPECT_TRUE(QString::fromUtf8(direct.output).simplified().contains(
+        QStringLiteral("FreeCADCmd script.py --pass other.py"))) << direct.output.toStdString();
 
     for (const auto& arguments : {QStringList {QStringLiteral("--response-file"),
                                              QStringLiteral("help.rsp")},
@@ -1053,4 +1055,52 @@ TEST(ApplicationCommandLineTest, DirectLaunchLoadsExplicitPythonFileDespiteEarli
     EXPECT_EQ(process.exitStatus(), QProcess::NormalExit);
     EXPECT_EQ(process.exitCode(), 0) << output.toStdString() << "\n" << errors.toStdString();
     EXPECT_EQ(readTempFile(resultFile), "target");
+}
+
+TEST(ApplicationCommandLineTest, PassKeepsScriptArgumentsOutOfInputFiles)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    writeTempScript(
+        directory,
+        QStringLiteral("script.py"),
+        "import sys\n"
+        "with open('argv.txt', 'w', encoding='utf-8') as out:\n"
+        "    out.write('yes' if 'other.py' in sys.argv else 'no')\n"
+    );
+    writeTempScript(
+        directory,
+        QStringLiteral("other.py"),
+        "with open('other-ran.txt', 'w', encoding='utf-8') as out:\n"
+        "    out.write('ran')\n"
+    );
+
+    auto environment = QProcessEnvironment::systemEnvironment();
+    for (const auto* name : {"FREECAD_USER_HOME", "FREECAD_USER_DATA", "FREECAD_USER_TEMP"}) {
+        environment.insert(QString::fromLatin1(name), directory.path());
+    }
+    auto run = [&](const QStringList& arguments) {
+        QProcess process;
+        process.setWorkingDirectory(directory.path());
+        process.setProcessEnvironment(environment);
+        process.start(QString::fromUtf8(FREECAD_CMD_PATH), arguments);
+        ASSERT_TRUE(process.waitForStarted());
+        process.closeWriteChannel();
+        ASSERT_TRUE(process.waitForFinished(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(30)).count())));
+        EXPECT_EQ(process.exitStatus(), QProcess::NormalExit);
+        EXPECT_EQ(process.exitCode(), 0) << process.readAllStandardError().toStdString();
+    };
+
+    const QString marker = directory.filePath(QStringLiteral("other-ran.txt"));
+    const QString argv = directory.filePath(QStringLiteral("argv.txt"));
+    ASSERT_NO_FATAL_FAILURE(run({QStringLiteral("script.py"), QStringLiteral("other.py")}));
+    EXPECT_EQ(readTempFile(marker), "ran");
+    ASSERT_TRUE(QFile::remove(argv));
+    ASSERT_TRUE(QFile::remove(marker));
+    ASSERT_NO_FATAL_FAILURE(run({
+        QStringLiteral("script.py"), QStringLiteral("--pass"), QStringLiteral("other.py")
+    }));
+    EXPECT_EQ(readTempFile(argv), "yes");
+    EXPECT_FALSE(QFile::exists(marker));
 }
