@@ -32,7 +32,7 @@
 
 #include "Geom2d/Circle2dPy.h"
 #include "Geom2d/Circle2dPy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -54,6 +54,7 @@ PyObject* Circle2dPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Pyth
 // constructor method
 int Circle2dPy::PyInit(PyObject* args, PyObject* kwds)
 {
+    return translateConstructorException([&]() -> int {
     // circle and distance for offset
     PyObject* pCirc;
     double dist;
@@ -162,6 +163,7 @@ int Circle2dPy::PyInit(PyObject* args, PyObject* kwds)
         "-- Point1, Point2, Point3"
     );
     return -1;
+    });
 }
 
 PyObject* Circle2dPy::getCircleCenter(PyObject* args)

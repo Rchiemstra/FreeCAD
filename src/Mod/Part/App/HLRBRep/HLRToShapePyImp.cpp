@@ -30,6 +30,7 @@
 #include "HLRBRep/HLRToShapePy.cpp"
 #include "HLRBRep/HLRBRep_AlgoPy.h"
 #include "TopoShapePy.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -43,6 +44,7 @@ PyObject* HLRToShapePy::PyMake(struct _typeobject*, PyObject*, PyObject*)
 // constructor method
 int HLRToShapePy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     PyObject* algo;
     if (!PyArg_ParseTuple(args, "O!", &Part::HLRBRep_AlgoPy::Type, &algo)) {
         return -1;
@@ -52,6 +54,7 @@ int HLRToShapePy::PyInit(PyObject* args, PyObject* /*kwds*/)
     setTwinPointer(new HLRBRep_HLRToShape(py->handle()));
 
     return 0;
+    });
 }
 
 // returns a string which represents the object e.g. when printed in python

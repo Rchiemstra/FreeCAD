@@ -411,6 +411,7 @@ void endMutationTarget(const App::Document& document,
         if (releasedDocument) {
             atomicPresentationMutationAdmission().refreshChanged.notify_all();
             notifyDocumentExecutionLaneCloseAdmissionReleased(*releasedDocument);
+            App::notifyDocumentExecutionLaneCloseWaiters();
         }
         runDeferredExternalTouches(std::move(deferred));
     }
@@ -769,6 +770,23 @@ bool App::atomicPresentationMutationAdmissionActive() noexcept
     catch (...) {
         return true;
     }
+}
+
+bool App::documentCloseAllowedByAtomicPresentationAdmission(const Document& document)
+{
+    ScopedDocumentMutation::check(document);
+    auto& admission = atomicPresentationMutationAdmission();
+    std::lock_guard lock(admission.mutex);
+    if (!admission.target) {
+        return true;
+    }
+    if (admission.target == &document) {
+        return false;
+    }
+    if (readOnlyTargetDepth(admission) != 0) {
+        enforceAtomicPresentationMutationTargetLocked(admission, document);
+    }
+    return false;
 }
 
 void App::enforceAtomicPresentationMutationTarget(const Document& document)

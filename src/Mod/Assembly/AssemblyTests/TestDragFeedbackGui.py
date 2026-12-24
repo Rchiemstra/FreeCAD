@@ -206,9 +206,13 @@ class TestDragFeedbackGui(unittest.TestCase):
         self.enable()
         self.begin()
         self.wait(lambda: self.feedback._future is None)
-        self.feedback._lastStart = time.monotonic()
-        self.event("move", 5.4)
-        self.assertIsNone(self.feedback._future, "Throttled step must skip preparation")
+        now = time.monotonic()
+        self.feedback._lastStart = now
+        with patch("Assembly.DragFeedback.time.monotonic", return_value=now) as clock:
+            self.event("move", 5.4)
+            self.assertIsNone(self.feedback._future, "Throttled step must skip preparation")
+            clock.return_value = now + 0.101
+            self.feedback._poll()
         self.wait(lambda: bool(self.feedback.findings))
         self.assertTrue(self.feedback.findings[0][2])
         self.event("release")
@@ -397,9 +401,12 @@ class TestDragFeedbackGui(unittest.TestCase):
 
     def test_release_cancels_trailing_request(self):
         self.enable()
-        self.feedback._lastStart = time.monotonic()
-        self.feedback.step()
-        self.feedback.step(True)
+        now = time.monotonic()
+        self.feedback._lastStart = now
+        with patch("Assembly.DragFeedback.time.monotonic", return_value=now):
+            self.feedback.step()
+            self.assertIsNotNone(self.feedback._pending, "Throttled step must stay pending")
+            self.feedback.step(True)
         self.assertIsNone(self.feedback._pending)
         self.wait(lambda: not self.feedback._timer.isActive())
         self.assertIsNone(self.feedback._future)

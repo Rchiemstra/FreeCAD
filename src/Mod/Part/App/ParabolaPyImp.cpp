@@ -32,7 +32,7 @@
 
 #include "ParabolaPy.h"
 #include "ParabolaPy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -54,6 +54,7 @@ PyObject* ParabolaPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Pyth
 // constructor method
 int ParabolaPy::PyInit(PyObject* args, PyObject* kwds)
 {
+    return translateConstructorException([&]() -> int {
     static const std::array<const char*, 1> keywords_n {nullptr};
     if (Base::Wrapped_ParseTupleAndKeywords(args, kwds, "", keywords_n)) {
         Handle(Geom_Parabola)
@@ -124,6 +125,7 @@ int ParabolaPy::PyInit(PyObject* args, PyObject* kwds)
     );
 
     return -1;
+    });
 }
 
 PyObject* ParabolaPy::compute(PyObject* args)
