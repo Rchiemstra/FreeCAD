@@ -1623,13 +1623,25 @@ void View3DInventorViewer::installCommittedPresentationRoot(
         return;
     }
 
-    coinRemoveAllChildren(pcCommittedPresentationRoot);
-    if (coinRoot) {
-        pcCommittedPresentationRoot->addChild(coinRoot);
+    // The apply pump runs several times per revision. Keep the existing
+    // subtree attached until the replacement is complete.
+    auto* installed = pcCommittedPresentationRoot->getNumChildren()
+        ? pcCommittedPresentationRoot->getChild(0) : nullptr;
+    if (installed != coinRoot) {
+        if (installed && coinRoot) {
+            pcCommittedPresentationRoot->replaceChild(0, coinRoot);
+        }
+        else if (coinRoot) {
+            pcCommittedPresentationRoot->addChild(coinRoot);
+        }
+        else {
+            coinRemoveAllChildren(pcCommittedPresentationRoot);
+        }
     }
-
-    objectGroupSwitch->whichChild =
-        showCommittedGeometry && coinRoot ? SO_SWITCH_NONE : SO_SWITCH_ALL;
+    const int active = showCommittedGeometry && coinRoot ? SO_SWITCH_NONE : SO_SWITCH_ALL;
+    if (objectGroupSwitch->whichChild.getValue() != active) {
+        objectGroupSwitch->whichChild = active;
+    }
 }
 
 /// adds an ViewProvider to the view, e.g. from a feature
@@ -4164,6 +4176,11 @@ SbVec2s View3DInventorViewer::getPointOnViewport(const SbVec3f& pnt) const
         }
     }
     SbViewVolume vv = camera->getViewVolume(fRatio);
+
+    // See note in Coin docs for SoCamera::getViewVolume re:viewport mapping
+    if (fRatio < 1.0F) {
+        vv.scale(1.0F / fRatio);
+    }
 
     SbVec3f pt(pnt);
     vv.projectToScreen(pt, pt);

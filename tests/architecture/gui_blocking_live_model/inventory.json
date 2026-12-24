@@ -4325,6 +4325,14 @@
     {
       "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",
       "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Assembly",
+      "disposition": "investigate",
+      "evidence": "auto* doc = App::GetApplication().getDocument(session->documentName.c_str());"
+    },
+    {
+      "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",
+      "occurrence": 1,
       "category": "live-reference-callback",
       "subsystem": "Assembly",
       "disposition": "migrate",

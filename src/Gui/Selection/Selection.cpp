@@ -1331,7 +1331,7 @@ bool SelectionSingleton::addSelection(
             ? Application::Instance->getDocument(temp.pDoc)
             : nullptr;
         const auto committed =
-            guiDocument ? guiDocument->presentationCache().current() : std::nullopt;
+            guiDocument ? guiDocument->presentationCache().snapshot() : nullptr;
         bool presentInCache = false;
         if (committed) {
             const std::string objectName(pObjectName);

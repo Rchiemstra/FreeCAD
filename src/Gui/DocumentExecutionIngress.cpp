@@ -708,7 +708,7 @@ bool shouldReadCommittedPresentation(const App::Document& document)
     if (!guiDocument) {
         return false;
     }
-    if (!guiDocument->presentationCache().current().has_value()) {
+    if (guiDocument->presentationCache().committedSequence() == 0) {
         return false;
     }
     return documentExecutionLaneBusy(document)
@@ -730,7 +730,7 @@ std::optional<std::string> committedPresentationPropertyDisplayValue(
     if (!guiDocument) {
         return std::nullopt;
     }
-    const auto presentation = guiDocument->presentationCache().current();
+    const auto presentation = guiDocument->presentationCache().snapshot();
     if (!presentation) {
         return std::nullopt;
     }

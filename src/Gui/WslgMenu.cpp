@@ -72,15 +72,30 @@ bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
     if (!menu || menu->windowType() != Qt::Popup || !menu->windowHandle()) {
         return false;
     }
-    auto* bar = qobject_cast<QMenuBar*>(menu->parentWidget());
-    if (!bar) {
-        return false;
-    }
     QWindow* window = menu->windowHandle();
     if (event->type() == QEvent::Show) {
+        QPointer<QWidget> owner;
+        if (auto* bar = qobject_cast<QMenuBar*>(menu->parentWidget())) {
+            if (embedded.isEmpty()) {
+                owner = bar->window();
+            }
+        }
+        else {
+            // Toolbars and Panels are parentless menus attached to a QAction.
+            // During Show the active popup is still the menu opening this one.
+            auto* parent = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            auto* action = parent ? parent->activeAction() : nullptr;
+            if (!action || action->menu() != menu) {
+                return false;
+            }
+            owner = embedded.value(parent->windowHandle());
+            if (!owner) {
+                return false;
+            }
+        }
+
         // Qt sets the final geometry after the widget Show event.
         // visibleChanged runs just before the native map or unmap.
-        QPointer<QWidget> owner = bar->window();
         connect(window, &QWindow::visibleChanged, this, [this, window, owner](bool visible) {
             if (!window->handle()) {
                 return;
@@ -88,7 +103,7 @@ bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
             if (visible) {
                 embedDropdown(owner, window);
             }
-            else if (window != embedded) {
+            else if (!embedded.contains(window)) {
                 // A popup extending beyond its owner must remain top-level.
                 // Minimize the stale frame before XWayland drops the surface.
                 window->resize(1, 1);
@@ -96,12 +111,10 @@ bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
             }
         });
     }
-    else {
-        disconnect(window, &QWindow::visibleChanged, this, nullptr);
+    else if (window->disconnect(this)) {
         // Reparent only after unmapping. X11 remaps a visible window
         // automatically when its parent changes.
-        if (window == embedded) {
-            embedded = nullptr;
+        if (embedded.remove(window)) {
             if (window->handle()) {
                 reparent(window, nullptr);
             }
@@ -115,12 +128,13 @@ bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
 
 void WslgMenuEventFilter::embedDropdown(QWidget* owner, QWindow* window)
 {
-    if (!owner || !owner->isVisible() || !owner->windowHandle() || embedded) {
+    if (!owner || !owner->isVisible() || !owner->windowHandle()) {
         return;
     }
     const QRect bounds(owner->mapFromGlobal(window->position()), window->size());
     if (owner->rect().contains(bounds) && reparent(window, owner->windowHandle())) {
-        embedded = window;
+        embedded.insert(window, owner);
+        connect(window, &QObject::destroyed, this, [this, window] { embedded.remove(window); });
     }
 }
 

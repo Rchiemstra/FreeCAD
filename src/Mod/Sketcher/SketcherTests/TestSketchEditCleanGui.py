@@ -65,6 +65,43 @@ class TestSketchEditCleanGui(SketcherGuiTestCase):
         App.addDocumentObserver(self.observer)
         self.addCleanup(App.removeDocumentObserver, self.observer)
 
+    def test_cleanup_waits_for_other_edited_document_before_close(self):
+        from Test import GuiRecompute
+
+        target = App.newDocument("OtherCleanupTarget")
+        target_name = target.Name
+        self.addCleanup(GuiRecompute.close_document_by_name, target_name)
+        App.setActiveDocument(self.doc.Name)
+        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(self.sketch.Name))
+        self.assertIsNotNone(Gui.activeDocument().getInEdit())
+        self.sketch.Geometry = self.sketch.Geometry
+        self.observer.events.clear()
+        events = []
+        recompute = GuiRecompute.recompute_document
+        close = GuiRecompute.close_document
+
+        def await_other(document, *args, **kwargs):
+            self.assertEqual(document, self.doc)
+            events.append("reset")
+            loop = QtCore.QEventLoop()
+            QtCore.QTimer.singleShot(0, loop.quit)
+            loop.exec_()
+            events.append("event")
+            recompute(document, *args, **kwargs)
+            self.assertIn("after", self.observer.events)
+            events.append("recompute complete")
+
+        def close_after_recompute(document, *args, **kwargs):
+            self.assertEqual(events, ["reset", "event", "recompute complete"])
+            events.append("close")
+            return close(document, *args, **kwargs)
+
+        with patch.object(GuiRecompute, "recompute_document", side_effect=await_other), \
+             patch.object(GuiRecompute, "close_document", side_effect=close_after_recompute):
+            self.cleanup_gui_document(target, timeout_ms=0)
+        self.assertEqual(events, ["reset", "event", "recompute complete", "close"])
+        self.assertNotIn(target_name, App.listDocuments())
+
     def edit_and_close(self, command, change=False, pending_recompute=False):
         self.assertTrue(Gui.activeDocument().setEdit(self.sketch.Name))
         # ZIP timestamps have two-second resolution; exercise different timestamps.

@@ -1,8 +1,10 @@
 #include <Base/Builder3D.h>
 #include <Inventor/SoDB.h>
 #include <Inventor/SoInput.h>
+#include <Inventor/errors/SoReadError.h>
 #include <Inventor/nodes/SoSeparator.h>
 #include <QDebug>
+#include <QScopeGuard>
 #include <QTest>
 #include <sstream>
 
@@ -55,8 +57,21 @@ private Q_SLOTS:
 
     void test_Invalid()
     {
+        // Check the parser's diagnostic for this deliberately malformed buffer.
+        // Restore the process-wide handler even when an assertion fails.
+        QStringList errors;
+        auto* handler = SoReadError::getHandlerCallback();
+        auto* data = SoReadError::getHandlerData();
+        const auto restore = qScopeGuard([&] { SoReadError::setHandlerCallback(handler, data); });
+        SoReadError::setHandlerCallback([](const SoError* error, void* context) {
+            static_cast<QStringList*>(context)->append(
+                QString::fromUtf8(error->getDebugString().getString()));
+        }, &errors);
         SoNode* node = loadBuffer("Hello, World");
         QCOMPARE(node, nullptr);
+        QCOMPARE(errors.size(), 1);
+        QVERIFY2(errors.front().contains(QStringLiteral("Expected '{'; got ','")),
+                 qPrintable(errors.front()));
     }
 
     void test_Output()

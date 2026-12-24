@@ -68,7 +68,7 @@ class TopoShape(ComplexGeoData):
     """Total area of the faces of the shape."""
 
     Volume: Final[float] = 0.0
-    """Total volume of the solids of the shape."""
+    """Volume is meaningful for closed solids; open shells can give misleading values."""
 
     @constmethod
     def dumps(self) -> str:
@@ -1256,7 +1256,7 @@ class TopoShape(ComplexGeoData):
         self, useTriangulation: bool = True, useShapeTolerance: bool = False, /
     ) -> BoundBox:
         """
-        Get the optimal bounding box
+        Get a tighter bounding box than BoundBox, which can overestimate curved shapes.
         optimalBoundingBox([useTriangulation = True, useShapeTolerance = False]) -> bound box
         """
         ...

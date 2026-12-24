@@ -18,7 +18,12 @@ from typing import Union, overload
 )
 class ShapeFix_Face(ShapeFix_Root):
     """
-    Class for fixing operations on faces
+    Class for fixing operations on faces.
+
+    Healing can increase edge tolerances beyond MaxTolerance; perform() warns
+    when the resulting edges exceed it but does not enforce the limit. Adding
+    a missing seam can replace existing edges, breaking shared edge identity
+    with neighboring faces until they are sewn again.
 
     Author: Werner Mayer (wmayer@users.sourceforge.net)
     Licence: LGPL
@@ -166,7 +171,8 @@ class ShapeFix_Face(ShapeFix_Root):
 
     def perform(self) -> bool:
         """
-        Iterates on subshapes and performs fixes
+        Iterates on subshapes and performs fixes. Warns if a resulting edge
+        exceeds MaxTolerance; the return value is the original OCCT status.
         """
         ...
 

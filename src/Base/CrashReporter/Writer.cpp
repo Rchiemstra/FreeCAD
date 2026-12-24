@@ -395,6 +395,17 @@ void Writer::prewarm()
     }
 # endif
 #endif
+
+#if defined(FC_CRASHREPORTER_POSIX) && defined(HAVE_BACKTRACE_SYMBOLS)
+    // The same goes for the fallback capture. The first call to backtrace() loads the unwinder
+    // library, which allocates. If the crash happened inside malloc() or free(), that allocation
+    // waits for a lock that the crashing thread already holds, and the process hangs instead of
+    // writing its report.
+    void* callstack[1] = {nullptr};
+    backtrace(callstack, 1);
+    Dl_info frameInfo {};
+    dladdr(callstack[0], &frameInfo);
+#endif
 }
 
 void Writer::install(const std::string& crashReportDirectory)

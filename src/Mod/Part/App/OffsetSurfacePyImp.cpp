@@ -67,8 +67,12 @@ int OffsetSurfacePy::PyInit(PyObject* args, PyObject* /*kwd*/)
         return 0;
     }
     catch (Standard_Failure& e) {
-
-        PyErr_SetString(PartExceptionOCCError, e.GetMessageString());
+        PyErr_Format(
+            PartExceptionOCCError,
+            "%s. OffsetSurface requires a C1-continuous surface. For a B-spline with a "
+            "corner, split at C0 knots and offset each piece separately.",
+            e.GetMessageString()
+        );
         return -1;
     }
 }

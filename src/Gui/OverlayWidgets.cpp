@@ -2371,6 +2371,18 @@ void OverlayTitleBar::mousePressEvent(QMouseEvent* me)
     mouseMovePending = true;
 }
 
+void OverlayTitleBar::mouseDoubleClickEvent(QMouseEvent* me)
+{
+    auto* dock = qobject_cast<QDockWidget*>(parentWidget());
+    if (!dock || me->button() != Qt::LeftButton || OverlayTabWidget::_Dragging
+        || !dock->features().testFlag(QDockWidget::DockWidgetFloatable)) {
+        return;
+    }
+
+    mouseMovePending = false;
+    dock->setFloating(!dock->isFloating());
+}
+
 void OverlayTitleBar::mouseReleaseEvent(QMouseEvent* me)
 {
     if (ignoreMouse) {

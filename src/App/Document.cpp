@@ -3805,6 +3805,15 @@ std::vector<std::string> Document::getAvailableRedoNames() const
 
 int Document::openTransaction(TransactionName name, int tid) // NOLINT
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner(
+            [this, name = std::move(name), tid]() mutable {
+                return openTransaction(std::move(name), tid);
+            });
+    }
     return collaborationService().openCompatibilityTransaction(std::move(name), tid);
 }
 
@@ -4109,6 +4118,12 @@ void Document::_clearRedos()
 
 void Document::commitTransaction() // NOLINT
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner([this] { commitTransaction(); });
+    }
     collaborationService().commitCompatibilityTransaction();
 }
 
@@ -4342,6 +4357,12 @@ bool Document::_commitTransaction(const bool notify, const bool retainUndoHistor
 
 void Document::abortTransaction() const
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner([this] { abortTransaction(); });
+    }
     const_cast<Document*>(this)->collaborationService().abortCompatibilityTransaction();
 }
 
@@ -7394,6 +7415,39 @@ std::string Document::makeUniqueLabel(std::string_view modelLabel)
         return {};
     }
 
+    // A trailing number can be a part number rather than a generated suffix.
+    // Keep the existing numbering convention when the unnumbered label exists
+    // or when this label is the internal name of its object.
+    if (modelLabel.back() >= '0' && modelLabel.back() <= '9') {
+        const auto digits = modelLabel.find_last_not_of("0123456789");
+        const auto prefix = modelLabel.substr(
+            0, digits == std::string_view::npos ? 0 : digits + 1
+        );
+        const std::string label(modelLabel);
+        const auto* object = getObject(label.c_str());
+        const bool defaultLabel = object && object->Label.getStrValue() == label;
+        if (!containsLabel(prefix) && !defaultLabel) {
+            // Recognize a previously generated _NNN suffix when its original
+            // label is still present, so copies continue the same sequence.
+            auto base = modelLabel;
+            if (!prefix.empty() && prefix.back() == '_'
+                && containsLabel(prefix.substr(0, prefix.size() - 1))) {
+                base = prefix.substr(0, prefix.size() - 1);
+            }
+            for (std::size_t counter = 1;; ++counter) {
+                const auto digitsText = std::to_string(counter);
+                std::string candidate(base);
+                candidate += '_';
+                if (digitsText.size() < 3) {
+                    candidate.append(3 - digitsText.size(), '0');
+                }
+                candidate += digitsText;
+                if (!containsLabel(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+    }
     return d->objectLabelManager.makeUniqueName(modelLabel, 3);
 }
 

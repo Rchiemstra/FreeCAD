@@ -3,7 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <boost/core/ignore_unused.hpp>
+#include <stdexcept>
 #include "Mod/Part/App/Geometry.h"
+#include "Mod/Part/App/OCCConstructorError.h"
+#include <Base/Interpreter.h>
+#include <Base/Tools.h>
 #include <src/App/InitApplication.h>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include "PartTestHelpers.h"
@@ -28,6 +32,37 @@ protected:
     void TearDown() override
     {}
 };
+
+TEST_F(GeometryTest, constructorErrorTranslation)
+{
+    Base::PyGILStateLocker lock;
+    const Base::ScopeGuard clearError([] { PyErr_Clear(); });
+    Py::Object module(PyImport_ImportModule("Part"), true);
+    ASSERT_NE(module.ptr(), nullptr);
+    struct NoMessageFailure: Standard_Failure
+    {
+        Standard_CString GetMessageString() const override { return nullptr; }
+    };
+    const auto checkError = [](auto&& raise, PyObject* expected) {
+        int result = 0;
+        try {
+            raise();
+        }
+        catch (...) {
+            result = Part::translateConstructorException();
+        }
+        EXPECT_EQ(result, -1);
+        EXPECT_TRUE(PyErr_ExceptionMatches(expected));
+        PyErr_Clear();
+    };
+    checkError([] { throw Standard_Failure("OCC error"); }, Part::PartExceptionOCCError);
+    checkError([] { throw NoMessageFailure(); }, Part::PartExceptionOCCError);
+    checkError([] { throw Base::RuntimeError("FreeCAD error"); }, PyExc_RuntimeError);
+    checkError([] { throw std::runtime_error("C++ error"); }, PyExc_RuntimeError);
+    checkError([] { throw 42; }, PyExc_RuntimeError);
+    PyErr_SetString(PyExc_ValueError, "pending constructor argument error");
+    checkError([] { throw Standard_Failure("OCC error"); }, PyExc_ValueError);
+}
 
 TEST_F(GeometryTest, testTrimBSpline)
 {

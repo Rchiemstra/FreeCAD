@@ -53,6 +53,7 @@
 #include "DocumentSettings.h"
 #include "DocumentSettingsPy.h"
 #include "DocumentWouldBlock.h"
+#include "MainThreadSignal.h"
 #include "MergeDocuments.h"
 #include "MutationClassification.h"
 #include "PreparedEdit.h"
@@ -68,6 +69,17 @@ using namespace App;
 
 namespace
 {
+
+bool rejectForeignGuiStructuralMutation(const Document& document)
+{
+    if (MainThreadSignalConfig::hasHooks() && !DocumentWouldBlock::isGuiThread()
+        && !document.isCollaborationOwnerThread()) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "object add/remove from a foreign thread is unavailable in the GUI");
+        return true;
+    }
+    return false;
+}
 
 [[noreturn]] void raiseSubmitOutcome(const DocumentCommandSubmitOutcome& outcome)
 {
@@ -1301,6 +1313,10 @@ PyObject* DocumentPy::exportGraphviz(PyObject* args)
 
 PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
 {
+    if (rejectForeignGuiStructuralMutation(*getDocumentPtr())) {
+        return nullptr;
+    }
+
     char *sType, *sName = nullptr, *sViewType = nullptr;
     PyObject* obj = nullptr;
     PyObject* view = nullptr;
@@ -1407,6 +1423,10 @@ PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
 
 PyObject* DocumentPy::removeObject(PyObject* args)
 {
+    if (rejectForeignGuiStructuralMutation(*getDocumentPtr())) {
+        return nullptr;
+    }
+
     char* sName {};
     if (PyArg_ParseTuple(args, "s", &sName)) {
         DocumentObject* object = getDocumentPtr()->getObject(sName);

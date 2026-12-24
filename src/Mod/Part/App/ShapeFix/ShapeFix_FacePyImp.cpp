@@ -22,12 +22,17 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <algorithm>
+
 #include <Mod/Part/PartGlobal.h>
 
 #include <Standard_Failure.hxx>
 #include <BRep_Tool.hxx>
 #include <TopTools_SequenceOfShape.hxx>
 #include <TopoDS.hxx>
+#include <TopExp_Explorer.hxx>
+
+#include <Base/Console.h>
 
 
 #include "ShapeFix/ShapeFix_FacePy.h"
@@ -398,7 +403,25 @@ try
     }
 
     requireFaceSurface(*getShapeFix_FacePtr());
-    Standard_Boolean ok = getShapeFix_FacePtr()->Perform();
+    auto* tool = getShapeFix_FacePtr();
+    Standard_Boolean ok = tool->Perform();
+    const TopoDS_Shape result = tool->Result();
+    double largestTolerance = 0.0;
+    if (!result.IsNull()) {
+        for (TopExp_Explorer edges(result, TopAbs_EDGE); edges.More(); edges.Next()) {
+            largestTolerance = std::max(
+                largestTolerance, BRep_Tool::Tolerance(TopoDS::Edge(edges.Current()))
+            );
+        }
+    }
+    const double maxTolerance = tool->MaxTolerance();
+    if (largestTolerance > maxTolerance) {
+        Base::Console().warning(
+            "ShapeFix.Face: largest edge tolerance {} exceeds MaxTolerance {}\n",
+            largestTolerance,
+            maxTolerance
+        );
+    }
     return Py::new_reference_to(Py::Boolean(ok));
 }
 catch (...) {

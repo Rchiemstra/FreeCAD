@@ -16,6 +16,7 @@
 #include "Property.h"
 #include "RecomputeHandle.h"
 
+#include <Base/Console.h>
 #include <Base/Exception.h>
 #include <Base/Persistence.h>
 
@@ -1286,13 +1287,27 @@ void DocumentExecutionLane::executeActiveCommand()
 
         if (_active->command.kind == DocumentCommandKind::Close) {
             const std::string documentName = _document.getName();
+            const bool notifyBeforeClose = _active->command.notifyBeforeClose;
+            const auto reportCloseFailure = [&](const std::string& diagnostic) {
+                if (notifyBeforeClose) {
+                    try {
+                        Base::Console().userError(
+                            "Document", "Could not close document '{}': {}\n",
+                            documentName, diagnostic);
+                    }
+                    catch (...) {
+                        // Logging must not prevent publication of the terminal receipt.
+                    }
+                }
+            };
             // Run anything already queued while the document is still alive.
             // postToOwner rejects new work for the rest of this Close.
             drainDispatchQueue();
             std::optional<Document::WriterExclusionScope> writerScope(std::in_place, _document);
             if (!writerScope->acquired()) {
-                completeActiveCommand(DocumentCommandState::Failed,
-                                      "document writer is active; close was not executed");
+                const std::string diagnostic = "document writer is active; close was not executed";
+                reportCloseFailure(diagnostic);
+                completeActiveCommand(DocumentCommandState::Failed, diagnostic);
                 return;
             }
             if (!enforceActiveCommandExpectedRevisions(*_active)) {
@@ -1308,7 +1323,6 @@ void DocumentExecutionLane::executeActiveCommand()
             bool closedResult = false;
             bool closeCallDone = false;
             std::string closeException;
-            const bool notifyBeforeClose = _active->command.notifyBeforeClose;
             MainThreadSignalConfig::invoke(
                 [this, &writerScope, &documentName, &closedResult, &closeCallDone, &closeException,
                  notifyBeforeClose]() {
@@ -1356,16 +1370,21 @@ void DocumentExecutionLane::executeActiveCommand()
             else {
                 finalState = closedResult ? DocumentCommandState::Completed
                                           : DocumentCommandState::Failed;
-                finalDiagnostic = closedResult ? "close completed" : "close failed";
+                finalDiagnostic = closedResult
+                    ? "close completed"
+                    : "close was refused; the document may be busy or unavailable";
             }
             const bool closedOk = closeException.empty() && closedResult;
             if (closedOk) {
                 std::lock_guard lock(_mutex);
                 _ownerDocumentAlive = false;
             }
-            // Finish the admitted Close command before the lane thread exits; do
-            // not touch _document after closeDocument() returns.
+            // The close may have destroyed the document. Release the writer gate
+            // before reporting failure or publishing the terminal receipt.
             writerScope.reset();
+            if (!closedOk) {
+                reportCloseFailure(finalDiagnostic);
+            }
             completeActiveCommand(finalState, finalDiagnostic);
             if (closedOk) {
                 requestShutdown("document closed");

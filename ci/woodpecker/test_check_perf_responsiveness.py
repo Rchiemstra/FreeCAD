@@ -131,6 +131,93 @@ class PerfResponsivenessTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"FREECAD_PERF_BUDGET_MULTIPLIER": "3", "FC_PERF_MODE": "pass"}):
                 self.assertEqual(self.mod.main(common), 0)
 
+    def test_first_part_recompute_is_reported_outside_timed_work(self):
+        clock = [0.0]
+        part_recomputes = []
+        documents = {}
+        saved = {}
+        events = []
+        save_count = [0]
+        open_count = [0]
+
+        class Feature:
+            def __init__(self, kind, name):
+                self.Name = name
+                self.kind = kind
+                self.Val = 60.5
+                self.Placement = mock.Mock()
+                self.Shape = mock.Mock(Volume=1.0)
+                self.Shape.isNull.return_value = False
+
+            def addProperty(self, *args):
+                pass
+
+            def setExpression(self, *args):
+                self.Val = 60.5
+
+        class Document:
+            def __init__(self, name):
+                self.Name = name
+                self.objects = {}
+
+            def addObject(self, kind, name):
+                obj = Feature(kind, name)
+                self.objects[name] = obj
+                return obj
+
+            def recompute(self):
+                if any(name.startswith("Part::") for name in self.kinds):
+                    part_recomputes.append(self.Name)
+                    clock[0] += 100.0 if len(part_recomputes) == 1 else 1.0
+
+            @property
+            def kinds(self):
+                return [obj.kind for obj in self.objects.values()]
+
+            def saveAs(self, path):
+                save_count[0] += 1
+                clock[0] += 50.0 if save_count[0] == 1 else 2.0
+                saved[path] = dict(self.objects)
+
+            def getObject(self, name):
+                return self.objects.get(name)
+
+        def new_document(name):
+            events.append(("new", name))
+            doc = Document(name)
+            documents[name] = doc
+            return doc
+
+        def close_document(name):
+            events.append(("close", name))
+            documents.pop(name)
+
+        def open_document(path):
+            open_count[0] += 1
+            clock[0] += 30.0 if open_count[0] == 1 else 3.0
+            doc = new_document("ReopenedWarmup" if open_count[0] == 1 else "Reopened")
+            doc.objects = dict(saved[path])
+            return doc
+
+        app = mock.MagicMock()
+        app.newDocument.side_effect = new_document
+        app.closeDocument.side_effect = close_document
+        app.openDocument.side_effect = open_document
+        app.listDocuments.side_effect = lambda: dict(documents)
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(sys.modules, {"FreeCAD": app, "Part": mock.MagicMock()}), \
+             mock.patch.dict(os.environ, {"FC_PERF_REPORT": str(Path(tmp) / "report.json")}), \
+             mock.patch("time.perf_counter", side_effect=lambda: clock[0]):
+            exec(self.mod._BENCH_DRIVER, {})
+            report = json.loads((Path(tmp) / "report.json").read_text())
+        self.assertTrue(report["ok"], report["error"])
+        self.assertEqual(report["metrics"]["part_primitives_recompute_sec"], 1.0)
+        self.assertEqual(report["metrics"]["part_warmup_sec"], 100.0)
+        self.assertEqual(report["metrics"]["save_reopen_roundtrip_sec"], 6.0)
+        self.assertEqual(report["metrics"]["save_reopen_warmup_sec"], 81.0)
+        self.assertEqual(part_recomputes, ["PerfPartWarmup", "ReopenedWarmup", "PerfPart", "Reopened"])
+        self.assertLess(events.index(("close", "ReopenedWarmup")), events.index(("new", "PerfPart")))
+
     def test_program_entry_point(self):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "/no/such/FreeCADCmd"],

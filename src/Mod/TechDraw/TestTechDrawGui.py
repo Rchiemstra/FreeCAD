@@ -120,3 +120,74 @@ class SVGTemplateRedrawTest(unittest.TestCase):
         self.doc = None
         text = self.report.toPlainText()[self.report_start:]
         self.assertNotIn("Unhandled Base::Exception caught in GUIApplication::notify", text)
+
+class ProviderReplayRedrawTest(unittest.TestCase):
+    """Count actual dimension and section updates during a provider replay."""
+
+    def setUp(self):
+        import TechDrawGui
+        from TDTest.TechDrawTestUtilities import createPageWithSVGTemplate, waitForHLR
+
+        self.techdraw_gui = TechDrawGui
+        if not hasattr(TechDrawGui, "_testViewUpdateCount"):
+            self.skipTest("TechDraw developer test API is unavailable")
+        self.preferences = App.ParamGet("User parameter:BaseApp/Preferences/Mod/TechDraw/General")
+        self.previous_global_update = self.preferences.GetBool("GlobalUpdateDrawings", True)
+        self.preferences.SetBool("GlobalUpdateDrawings", True)
+        self.addCleanup(self.preferences.SetBool, "GlobalUpdateDrawings", self.previous_global_update)
+        self.doc = App.newDocument("TDProviderReplay")
+        self.addCleanup(close_document, self.doc)
+        box = self.doc.addObject("Part::Box", "Box")
+        self.page = createPageWithSVGTemplate(self.doc)
+        self.page.KeepUpdated = True
+        view = self.doc.addObject("TechDraw::DrawViewPart", "View")
+        self.page.addView(view)
+        view.Source = [box]
+        recompute_document(self.doc)
+        waitForHLR(view)
+        self.dimension = self.doc.addObject("TechDraw::DrawViewDimension", "Dimension")
+        self.page.addView(self.dimension)
+        self.dimension.Type = "Distance"
+        self.dimension.References2D = [(view, "Edge1")]
+        self.section = self.doc.addObject("TechDraw::DrawViewSection", "Section")
+        self.page.addView(self.section)
+        self.section.Source = [box]
+        self.section.BaseView = view
+        self.section.Direction = (0.0, 1.0, 0.0)
+        self.section.SectionNormal = (0.0, 1.0, 0.0)
+        self.section.SectionOrigin = (5.0, 5.0, 5.0)
+        recompute_document(self.doc)
+        waitForHLR(self.section)
+        self.page.ViewObject.show()
+        QtCore.QCoreApplication.processEvents()
+        self.assertTrue(self.section.getVisibleEdges())
+        # The private accessor must reject objects without a drawing scene item.
+        with self.assertRaises(TypeError):
+            TechDrawGui._testViewUpdateCount(None)
+        with self.assertRaises(ValueError):
+            TechDrawGui._testViewUpdateCount(box)
+        # Fail setup if the page did not create actual QGI views.
+        TechDrawGui._testViewUpdateCount(self.dimension)
+        TechDrawGui._testViewUpdateCount(self.section)
+
+    def test_dimension_and_section_replay_respect_page_updates(self):
+        count = self.techdraw_gui._testViewUpdateCount
+        for view in (self.dimension, self.section):
+            with self.subTest(view=view.Name, page="updating"):
+                before = count(view)
+                view.ViewObject.update()
+                self.assertEqual(count(view) - before, 1)
+
+        self.page.KeepUpdated = False
+        for view in (self.dimension, self.section):
+            with self.subTest(view=view.Name, page="paused"):
+                before = count(view)
+                view.ViewObject.update()
+                self.assertEqual(count(view) - before, 0)
+
+        before = count(self.dimension)
+        self.dimension.X = self.dimension.X.Value + 1.0
+        self.assertEqual(count(self.dimension) - before, 1)
+        before = count(self.section)
+        self.section.HatchScale = self.section.HatchScale + 0.25
+        self.assertEqual(count(self.section) - before, 1)

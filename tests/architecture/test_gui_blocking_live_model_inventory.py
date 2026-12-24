@@ -3207,7 +3207,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         self._assert_gui_application_wait("connected = socket.waitForConnected(timeout / 2);")
 
     def test_thread_wait_condition_wait_found(self) -> None:
-        self._assert_site("src/Gui/SplashScreen.cpp", 161, "thread-waits")
+        self._assert_site("src/Gui/SplashScreen.cpp", 170, "thread-waits")
 
     def test_worker_thread_self_wait_is_excluded(self) -> None:
         key = ("src/Gui/Quarter/SignalThread.cpp", 71, "thread-waits")

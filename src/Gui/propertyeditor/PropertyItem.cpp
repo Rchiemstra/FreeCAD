@@ -1388,6 +1388,9 @@ QWidget* PropertyUnitItem::createEditor(
 ) const
 {
     auto infield = new Gui::QuantitySpinBox(parent);
+    // Each valueChanged submits an edit and can start a recompute. A valid
+    // prefix (e.g. 2 while typing 20 mm) is not a finished dimension.
+    infield->setKeyboardTracking(false);
     infield->setFrame(static_cast<bool>(frameOption));
     infield->setMinimumHeight(0);
 
