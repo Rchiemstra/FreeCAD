@@ -27,6 +27,7 @@
 #include "ShapeFix/ShapeFix_SplitCommonVertexPy.h"
 #include "ShapeFix/ShapeFix_SplitCommonVertexPy.cpp"
 #include "TopoShapePy.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -47,6 +48,7 @@ PyObject* ShapeFix_SplitCommonVertexPy::PyMake(struct _typeobject*, PyObject*, P
 // constructor method
 int ShapeFix_SplitCommonVertexPy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     PyObject* shape = nullptr;
     if (!PyArg_ParseTuple(args, "|O!", &TopoShapePy::Type, &shape)) {
         return -1;
@@ -60,6 +62,7 @@ int ShapeFix_SplitCommonVertexPy::PyInit(PyObject* args, PyObject* /*kwds*/)
     }
 
     return 0;
+    });
 }
 
 PyObject* ShapeFix_SplitCommonVertexPy::init(PyObject* args)

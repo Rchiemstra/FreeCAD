@@ -35,7 +35,7 @@
 #include "CylinderPy.h"
 #include "CylinderPy.cpp"
 #include "CirclePy.h"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -57,6 +57,7 @@ PyObject* CylinderPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Pyth
 // constructor method
 int CylinderPy::PyInit(PyObject* args, PyObject* kwds)
 {
+    return translateConstructorException([&]() -> int {
     // cylinder and distance for offset
     PyObject* pCyl;
     double dist;
@@ -166,6 +167,7 @@ int CylinderPy::PyInit(PyObject* args, PyObject* kwds)
         "-- Circle"
     );
     return -1;
+    });
 }
 
 Py::Float CylinderPy::getRadius() const
