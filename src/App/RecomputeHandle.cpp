@@ -9,6 +9,7 @@
 #include "DocumentObserver.h"
 #include "DocumentWouldBlock.h"
 #include "MutationClassification.h"
+#include "private/RecomputeWaitBackoff.h"
 
 #include <Base/Interpreter.h>
 
@@ -242,7 +243,7 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         DocumentWouldBlock::throwIfGuiThread("RecomputeHandle::wait()", "RecomputeHandle::poll()");
     }
 
-    auto idleDelay = 125us;
+    Internal::RecomputeWaitBackoff backoff;
     const auto waitStepOnOwner = [&]() -> DocumentRecomputeSnapshot {
         // Register executing-thread admission on the lane owner thread so
         // synchronous callbacks during poll/finalization (e.g. headless
@@ -269,13 +270,7 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         }
         // A commit can immediately make another feature ready. Only back off
         // when there was no progress, retaining the old limit for slow work.
-        if (progressed) {
-            idleDelay = 125us;
-        }
-        else {
-            std::this_thread::sleep_for(idleDelay);
-            idleDelay = std::min(idleDelay * 2, 2000us);
-        }
+        backoff.afterPoll(progressed, [](auto delay) { std::this_thread::sleep_for(delay); });
         return snapshot;
     };
     const bool dispatchViaLane = lane && !owner->isCollaborationOwnerThread();
