@@ -312,6 +312,7 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         bool dispatch {false};
     };
     bool ownsDocument = false;
+    bool foreignThread = false;
     std::vector<Participant> participants;
     for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(*this)) {
         auto admission = handle.admit();
@@ -331,7 +332,17 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
             return false;
         }
-        participants.push_back({handle, admission->identity(), false});
+        bool dispatch = false;
+        if (MainThreadSignalConfig::hasHooks()) {
+            const auto access = transactionOwnerAccess(*document);
+            if (!access) {
+                foreignThread = true;
+            }
+            else {
+                dispatch = (*access == TransactionOwnerAccess::Dispatch);
+            }
+        }
+        participants.push_back({handle, admission->identity(), dispatch});
     }
 
     // A shared transaction ID does not provide atomic rollback or publication
@@ -345,25 +356,11 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     }
 
     if (MainThreadSignalConfig::hasHooks()) {
-        if (participants.empty()) {
-            if (!MainThreadSignalConfig::isMainThread() && !ownsDocument) {
-                throw DocumentWouldBlock(
-                    "transaction control from a foreign thread is unavailable in the GUI");
-            }
-        }
-        else {
-            for (auto& participant : participants) {
-                auto admission = participant.handle.admit(participant.identity);
-                if (!admission) {
-                    continue;
-                }
-                const auto access = transactionOwnerAccess(*admission->document());
-                if (!access) {
-                    throw DocumentWouldBlock(
-                        "transaction control from a foreign thread is unavailable in the GUI");
-                }
-                participant.dispatch = (*access == TransactionOwnerAccess::Dispatch);
-            }
+        if (foreignThread
+            || (participants.empty() && !MainThreadSignalConfig::isMainThread()
+                && !ownsDocument)) {
+            throw DocumentWouldBlock(
+                "transaction control from a foreign thread is unavailable in the GUI");
         }
     }
 
@@ -385,32 +382,11 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     }
     logTransactionDescription("close transaction", transactionName, abort ? " 1" : " 0");
 
-    try {
-        TransactionSignaller signaller(abort, false);
-
-        for (const auto& participant : participants) {
-            auto admission = participant.handle.admit(participant.identity);
-            if (!admission || admission->document()->getBookedTransactionID() != id) {
-                continue;
-            }
-            auto* doc = admission->document();
-            const auto closeDocument = [doc, abort]() {
-                if (abort) {
-                    doc->abortApplicationTransactionThroughCoordinator();
-                }
-                else {
-                    static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
-                }
-            };
-            if (participant.dispatch) {
-                doc->executionLane()->dispatchToOwner(closeDocument);
-            }
-            else {
-                closeDocument();
-            }
+    bool closed = false;
+    Base::ScopeGuard restoreTransaction([&] {
+        if (closed) {
+            return;
         }
-    }
-    catch (...) {
         std::lock_guard<std::mutex> lock(_transactionStateMutex);
         if (transactionDescription) {
             _activeTransactionDescriptions.emplace(id, *transactionDescription);
@@ -418,8 +394,32 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         if (clearedGlobalTransaction && _globalTransactionID == NullTransaction) {
             _globalTransactionID = id;
         }
-        throw;
+    });
+
+    TransactionSignaller signaller(abort, false);
+
+    for (const auto& participant : participants) {
+        auto admission = participant.handle.admit(participant.identity);
+        if (!admission || admission->document()->getBookedTransactionID() != id) {
+            continue;
+        }
+        auto* doc = admission->document();
+        const auto closeDocument = [doc, abort]() {
+            if (abort) {
+                doc->abortApplicationTransactionThroughCoordinator();
+            }
+            else {
+                static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
+            }
+        };
+        if (participant.dispatch) {
+            doc->executionLane()->dispatchToOwner(closeDocument);
+        }
+        else {
+            closeDocument();
+        }
     }
+    closed = true;
 
     return true;
 }

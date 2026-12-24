@@ -34,6 +34,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
@@ -1270,6 +1271,8 @@ constexpr std::string_view StalledLaneOperationType =
     "FreeCAD.Tests.DocumentExecutionLaneBlockingRecompute";
 constexpr const char* StalledLaneToken = "close-all-stalled-lane";
 std::atomic_bool StalledLaneStarted {false};
+std::mutex StalledLaneMutex;
+std::condition_variable StalledLaneCv;
 std::stop_source StalledLaneStop;
 
 class StalledLaneOperation final: public App::CollaborativeOperation
@@ -1298,7 +1301,11 @@ void registerStalledLaneAdapter()
             [](const App::Document&, const App::CollaborativeOperationIntent&) {
                 App::CollaborativeOperationPreparation::DetachedTask task =
                     [](const std::stop_token) {
-                        StalledLaneStarted = true;
+                        {
+                            std::lock_guard lock(StalledLaneMutex);
+                            StalledLaneStarted = true;
+                        }
+                        StalledLaneCv.notify_all();
                         static_cast<void>(App::DocumentExecutionStall::run(
                             StalledLaneStop.get_token(),
                             std::chrono::seconds(30)));
@@ -1582,7 +1589,10 @@ TEST_F(CloseAllDocumentsTest, busyLaneCloseKeepsTransactionState)
 {
     registerStalledLaneAdapter();
     StalledLaneStop = std::stop_source {};
-    StalledLaneStarted = false;
+    {
+        std::lock_guard lock(StalledLaneMutex);
+        StalledLaneStarted = false;
+    }
     auto& application = App::GetApplication();
     auto* document = createDocument("BusyTransactionClose", false);
     ASSERT_NE(document, nullptr);
@@ -1616,28 +1626,54 @@ TEST_F(CloseAllDocumentsTest, busyLaneCloseKeepsTransactionState)
     const auto outcome = handle.trySubmit(std::move(command));
     ASSERT_TRUE(outcome.accepted());
     bool released = false;
+    bool laneIdle = false;
     const auto releaseLane = [&] {
         if (released) {
-            return;
+            return laneIdle;
         }
         released = true;
         StalledLaneStop.request_stop();
         static_cast<void>(
             App::DocumentCommandHandle(outcome.commandId, handle.identity()).cancel(
                 "test teardown"));
-        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(10s);
-        while (!lane->isIdle() && std::chrono::steady_clock::now() < deadline) {
-            QApplication::processEvents();
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        struct IdleWait
+        {
+            QEventLoop loop;
+            std::atomic_bool reached {false};
+        };
+        auto wait = std::make_shared<IdleWait>();
+        QTimer::singleShot(tests::scaledTimeout(10s), &wait->loop, &QEventLoop::quit);
+        try {
+            const auto idle = lane->postToOwnerWhenIdle([wait] {
+                QMetaObject::invokeMethod(
+                    &wait->loop,
+                    [wait] {
+                        wait->reached.store(true, std::memory_order_release);
+                        wait->loop.quit();
+                    },
+                    Qt::QueuedConnection);
+            });
+            static_cast<void>(idle);
+            wait->loop.exec();
         }
+        catch (const std::exception& error) {
+            ADD_FAILURE() << "could not wait for the document execution lane: " << error.what();
+            return false;
+        }
+        laneIdle = wait->reached.load(std::memory_order_acquire);
+        if (!laneIdle) {
+            ADD_FAILURE() << "document execution lane did not become idle";
+        }
+        return laneIdle;
     };
     const auto release = qScopeGuard([&] { releaseLane(); });
-    const auto started = std::chrono::steady_clock::now();
-    while (!StalledLaneStarted.load(std::memory_order_acquire)
-           && std::chrono::steady_clock::now() - started < tests::scaledTimeout(5s)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    {
+        std::unique_lock lock(StalledLaneMutex);
+        ASSERT_TRUE(StalledLaneCv.wait_for(
+            lock,
+            tests::scaledTimeout(5s),
+            [] { return StalledLaneStarted.load(std::memory_order_acquire); }));
     }
-    ASSERT_TRUE(StalledLaneStarted.load(std::memory_order_acquire));
 
     application.setActiveDocument(static_cast<App::Document*>(nullptr));
     const auto id = application.openGlobalTransaction(
@@ -1671,7 +1707,7 @@ TEST_F(CloseAllDocumentsTest, busyLaneCloseKeepsTransactionState)
     EXPECT_EQ(document->getBookedTransactionID(), id);
     EXPECT_TRUE(document->hasPendingTransaction());
 
-    releaseLane();
+    ASSERT_TRUE(releaseLane());
     EXPECT_TRUE(application.abortTransaction(id));
     EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
     EXPECT_FALSE(application.transactionIsActive(id));
