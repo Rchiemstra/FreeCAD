@@ -32,7 +32,7 @@
 
 #include "CirclePy.h"
 #include "CirclePy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -67,6 +67,7 @@ PyObject* CirclePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Python
 
 // constructor method
 int CirclePy::PyInit(PyObject* args, PyObject* kwds)
+try
 {
     // circle and distance for offset
     PyObject* pCirc;
@@ -175,6 +176,10 @@ int CirclePy::PyInit(PyObject* args, PyObject* kwds)
         "-- Point1, Point2, Point3"
     );
     return -1;
+}
+catch (...)
+{
+    return translateConstructorException();
 }
 
 Py::Float CirclePy::getRadius() const

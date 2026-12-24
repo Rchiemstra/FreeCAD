@@ -110,6 +110,69 @@ class ClosestCurveParameterTests(unittest.TestCase):
         self.assert_nearest(line, point, 3)
 
 
+class PartGeometryConstructorErrors(unittest.TestCase):
+    @staticmethod
+    def bounded_surface():
+        surface = Part.BSplineSurface()
+        surface.buildFromPolesMultsKnots(
+            [[App.Vector(0, 0, 0), App.Vector(0, 10, 0)],
+             [App.Vector(10, 0, 0), App.Vector(10, 10, 0)]],
+            [2, 2], [2, 2], [0.0, 1.0], [0.0, 1.0], False, False, 1, 1,
+        )
+        return surface
+
+    def test_valid_and_invalid_constructor_inputs(self):
+        surface = self.bounded_surface()
+        self.assertIsInstance(Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.0),
+                              Part.RectangularTrimmedSurface)
+        self.assertIsInstance(Part.RectangularTrimmedSurface(surface, 0.0, 1.0, True),
+                              Part.RectangularTrimmedSurface)
+        origin, normal, zero = App.Vector(), App.Vector(0, 0, 1), App.Vector()
+        self.assertIsInstance(Part.Circle(origin, normal, 2.0), Part.Circle)
+        self.assertIsInstance(Part.Plane(origin, normal), Part.Plane)
+        for make in (
+            lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.1),
+            lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.1, True),
+            lambda: Part.Circle(origin, zero, 2.0),
+            lambda: Part.Plane(origin, zero),
+        ):
+            with self.subTest(make=make):
+                with self.assertRaises(Part.OCCError) as error:
+                    make()
+                self.assertTrue(str(error.exception))
+        with self.assertRaises(TypeError):
+            Part.Circle("invalid")
+        with self.assertRaises(TypeError):
+            Part.Plane("invalid")
+
+    def test_constructor_errors_propagate_on_python_thread(self):
+        import threading
+
+        failures = []
+
+        def worker():
+            try:
+                surface = self.bounded_surface()
+                for make in (
+                    lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.1),
+                    lambda: Part.Circle(App.Vector(), App.Vector(), 1.0),
+                    lambda: Part.Plane(App.Vector(), App.Vector()),
+                ):
+                    try:
+                        make()
+                    except Part.OCCError:
+                        continue
+                    failures.append("constructor unexpectedly succeeded")
+            except Exception as error:
+                failures.append(repr(error))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive(), "constructor worker did not finish")
+        self.assertEqual(failures, [])
+
+
 class PartTestCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("PartTest")
