@@ -34,6 +34,7 @@
 #include "ShapeFix/ShapeFix_ShellPy.h"
 #include "TopoShapeShellPy.h"
 #include "TopoShapeSolidPy.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -53,6 +54,7 @@ PyObject* ShapeFix_SolidPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  /
 // constructor method
 int ShapeFix_SolidPy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     PyObject* solid = nullptr;
     if (!PyArg_ParseTuple(args, "|O!", &TopoShapeSolidPy::Type, &solid)) {
         return -1;
@@ -66,6 +68,7 @@ int ShapeFix_SolidPy::PyInit(PyObject* args, PyObject* /*kwds*/)
     }
 
     return 0;
+    });
 }
 
 PyObject* ShapeFix_SolidPy::init(PyObject* args)

@@ -32,7 +32,7 @@
 
 #include "EllipsePy.h"
 #include "EllipsePy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -54,6 +54,7 @@ PyObject* EllipsePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Pytho
 // constructor method
 int EllipsePy::PyInit(PyObject* args, PyObject* kwds)
 {
+    return translateConstructorException([&]() -> int {
     static const std::array<const char*, 1> keywords_n {nullptr};
     if (Base::Wrapped_ParseTupleAndKeywords(args, kwds, "", keywords_n)) {
         Handle(Geom_Ellipse) ellipse = Handle(Geom_Ellipse)::DownCast(getGeomEllipsePtr()->handle());
@@ -139,6 +140,7 @@ int EllipsePy::PyInit(PyObject* args, PyObject* kwds)
         "-- Point, Point, Point"
     );
     return -1;
+    });
 }
 
 Py::Float EllipsePy::getMajorRadius() const

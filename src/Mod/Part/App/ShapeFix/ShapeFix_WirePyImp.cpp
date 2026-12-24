@@ -33,7 +33,7 @@
 #include "ShapeFix/ShapeFix_WirePy.cpp"
 #include "ShapeFix/ShapeFix_EdgePy.h"
 #include "GeometrySurfacePy.h"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 #include "Tools.h"
 #include "TopoShapeFacePy.h"
 #include "TopoShapeWirePy.h"
@@ -55,6 +55,7 @@ PyObject* ShapeFix_WirePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  //
 // constructor method
 int ShapeFix_WirePy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     if (PyArg_ParseTuple(args, "")) {
         // Nothing needs to be done
         setHandle(new ShapeFix_Wire);
@@ -83,6 +84,7 @@ int ShapeFix_WirePy::PyInit(PyObject* args, PyObject* /*kwds*/)
         "-- Wire, Face, Precision"
     );
     return -1;
+    });
 }
 
 PyObject* ShapeFix_WirePy::init(PyObject* args)

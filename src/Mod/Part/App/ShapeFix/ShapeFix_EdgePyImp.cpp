@@ -33,6 +33,7 @@
 #include "ShapeFix/ShapeFix_EdgePy.cpp"
 #include "GeometrySurfacePy.h"
 #include "Tools.h"
+#include "OCCConstructorError.h"
 #include "TopoShapeEdgePy.h"
 #include "TopoShapeFacePy.h"
 
@@ -54,12 +55,14 @@ PyObject* ShapeFix_EdgePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  //
 // constructor method
 int ShapeFix_EdgePy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     if (!PyArg_ParseTuple(args, "")) {
         return -1;
     }
 
     setHandle(new ShapeFix_Edge);
     return 0;
+    });
 }
 
 PyObject* ShapeFix_EdgePy::fixRemovePCurve(PyObject* args)

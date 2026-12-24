@@ -30,6 +30,7 @@
 #include "ShapeFix/ShapeFix_FreeBoundsPy.h"
 #include "ShapeFix/ShapeFix_FreeBoundsPy.cpp"
 #include "TopoShapePy.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -48,6 +49,7 @@ PyObject* ShapeFix_FreeBoundsPy::PyMake(struct _typeobject*, PyObject*, PyObject
 // constructor method
 int ShapeFix_FreeBoundsPy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     if (PyArg_ParseTuple(args, "")) {
         setTwinPointer(new ShapeFix_FreeBounds);
         return 0;
@@ -111,6 +113,7 @@ int ShapeFix_FreeBoundsPy::PyInit(PyObject* args, PyObject* /*kwds*/)
         "ShapeFix_FreeBounds(shape, closetolerance, splitClosed, splitOpen)"
     );
     return -1;
+    });
 }
 
 PyObject* ShapeFix_FreeBoundsPy::closedWires(PyObject* args)

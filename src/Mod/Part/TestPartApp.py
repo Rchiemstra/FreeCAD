@@ -204,6 +204,87 @@ class PartGeometryConstructorErrors(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "constructor worker did not finish")
         self.assertEqual(failures, [])
 
+    def test_valid_remaining_geometry_constructors(self):
+        origin = App.Vector()
+        normal = App.Vector(0, 0, 1)
+        point = App.Vector(1, 0, 0)
+        v2 = App.Base.Vector2d
+        self.assertIsInstance(Part.Cone(), Part.Cone)
+        self.assertIsInstance(Part.Cone(origin, normal, 1.0, 2.0), Part.Cone)
+        cylinder = Part.Cylinder(Part.Circle(origin, normal, 2.0))
+        self.assertIsInstance(cylinder, Part.Cylinder)
+        self.assertIsInstance(Part.Cylinder(), Part.Cylinder)
+        self.assertIsInstance(Part.Ellipse(origin, 2.0, 1.0), Part.Ellipse)
+        self.assertIsInstance(Part.Ellipse(), Part.Ellipse)
+        self.assertIsInstance(Part.Hyperbola(origin, 2.0, 1.0), Part.Hyperbola)
+        self.assertIsInstance(Part.Hyperbola(), Part.Hyperbola)
+        self.assertIsInstance(Part.Parabola(point, origin, normal), Part.Parabola)
+        self.assertIsInstance(Part.Parabola(), Part.Parabola)
+        self.assertIsInstance(Part.Geom2d.Circle2d(v2(0, 0), 1.0), Part.Geom2d.Circle2d)
+        self.assertIsInstance(Part.Geom2d.Ellipse2d(v2(0, 0), 2.0, 1.0), Part.Geom2d.Ellipse2d)
+        self.assertIsInstance(Part.Geom2d.Hyperbola2d(v2(0, 0), 2.0, 1.0), Part.Geom2d.Hyperbola2d)
+        algo = Part.HLRBRep.Algo()
+        self.assertIsInstance(algo, Part.HLRBRep.Algo)
+        self.assertIsInstance(Part.HLRBRep.PolyAlgo(), Part.HLRBRep.PolyAlgo)
+        self.assertIsInstance(Part.HLRBRep.HLRToShape(algo), Part.HLRBRep.HLRToShape)
+        self.assertIsInstance(Part.ShapeFix.Edge(), Part.ShapeFix.Edge)
+        self.assertIsInstance(Part.ShapeFix.FreeBounds(), Part.ShapeFix.FreeBounds)
+        self.assertIsInstance(Part.ShapeFix.Root(), Part.ShapeFix.Root)
+        self.assertIsInstance(Part.ShapeFix.Shape(), Part.ShapeFix.Shape)
+        self.assertIsInstance(Part.ShapeFix.Shell(), Part.ShapeFix.Shell)
+        self.assertIsInstance(Part.ShapeFix.Solid(), Part.ShapeFix.Solid)
+        self.assertIsInstance(Part.ShapeFix.SplitCommonVertex(), Part.ShapeFix.SplitCommonVertex)
+        self.assertIsInstance(Part.ShapeFix.Wire(), Part.ShapeFix.Wire)
+        self.assertIsInstance(Part.ShapeFix.Wireframe(), Part.ShapeFix.Wireframe)
+
+    def test_invalid_remaining_geometry_constructors(self):
+        origin = App.Vector()
+        point = App.Vector(1, 0, 0)
+        v2 = App.Base.Vector2d
+        for make in (
+            lambda: Part.Cone(origin, origin, point, App.Vector(1, 1, 0)),
+            lambda: Part.Parabola(point, origin, origin),
+            lambda: Part.Parabola(origin, origin, App.Vector(0, 0, 1)),
+            lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
+        ):
+            with self.subTest(make=make):
+                with self.assertRaises(Part.OCCError) as error:
+                    make()
+                self.assertTrue(str(error.exception))
+
+    def test_remaining_constructor_errors_propagate_on_python_thread(self):
+        import threading
+
+        failures = []
+
+        def worker():
+            try:
+                origin = App.Vector()
+                point = App.Vector(1, 0, 0)
+                v2 = App.Base.Vector2d
+                for make in (
+                    lambda: Part.Cone(origin, origin, point, App.Vector(1, 1, 0)),
+                    lambda: Part.Parabola(point, origin, origin),
+                    lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
+                ):
+                    try:
+                        make()
+                    except Part.OCCError:
+                        continue
+                    failures.append("constructor unexpectedly succeeded")
+            except Exception as error:
+                failures.append(repr(error))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive(), "constructor worker did not finish")
+        self.assertEqual(failures, [])
+
 
 class PartTestCases(unittest.TestCase):
     def setUp(self):

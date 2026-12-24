@@ -32,7 +32,7 @@
 
 #include "HyperbolaPy.h"
 #include "HyperbolaPy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -54,6 +54,7 @@ PyObject* HyperbolaPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Pyt
 // constructor method
 int HyperbolaPy::PyInit(PyObject* args, PyObject* kwds)
 {
+    return translateConstructorException([&]() -> int {
     static const std::array<const char*, 1> keywords_n {nullptr};
     if (Base::Wrapped_ParseTupleAndKeywords(args, kwds, "", keywords_n)) {
         Handle(Geom_Hyperbola)
@@ -174,6 +175,7 @@ int HyperbolaPy::PyInit(PyObject* args, PyObject* kwds)
         "-- Point, Point, Point"
     );
     return -1;
+    });
 }
 
 Py::Float HyperbolaPy::getMajorRadius() const

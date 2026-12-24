@@ -31,6 +31,7 @@
 #include "ShapeFix/ShapeFix_ShellPy.cpp"
 #include "ShapeFix/ShapeFix_FacePy.h"
 #include "TopoShapeShellPy.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -50,6 +51,7 @@ PyObject* ShapeFix_ShellPy::PyMake(struct _typeobject*, PyObject*, PyObject*)  /
 // constructor method
 int ShapeFix_ShellPy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     PyObject* shell = nullptr;
     if (!PyArg_ParseTuple(args, "|O!", &TopoShapeShellPy::Type, &shell)) {
         return -1;
@@ -63,6 +65,7 @@ int ShapeFix_ShellPy::PyInit(PyObject* args, PyObject* /*kwds*/)
     }
 
     return 0;
+    });
 }
 
 PyObject* ShapeFix_ShellPy::init(PyObject* args)
