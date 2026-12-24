@@ -29,6 +29,10 @@
     #define yyerror Quantity_yyerror
 %}
 
+    /* Keep the parser state in local variables; scanner is the state object of the lexer */
+    %define api.pure full
+    %param {void* scanner}
+
     /* Bison declarations. */
     %token UNIT ONE NUM MINUSSIGN
     %token ACOS ASIN ATAN ATAN2 COS EXP ABS MOD LOG LOG10 POW SIN SINH TAN TANH SQRT;

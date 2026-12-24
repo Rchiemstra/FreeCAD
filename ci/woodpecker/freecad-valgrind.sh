@@ -264,7 +264,7 @@ fi
 if [ "\$rc" -ne 0 ] || [ "\$report_rc" -ne 0 ]; then
   tail -n 40 "\$log" >&2 || true
   python3 "$script_dir/check-valgrind-results.py" summarize \\
-    --reports "$reports" --name "\$name" --limit 6 || true
+    --build-dir "$build_dir" --reports "$reports" --name "\$name" --limit 6 || true
 fi
 python3 "$script_dir/check-test-results.py" gtest \\
   --binary "\$name" --filter="\$filter" --exit-code "\$rc" --log "\$log" "\$gtest"
@@ -403,7 +403,7 @@ fi
 if [ "$pool_rc" -ne 0 ]; then
   echo "FATAL: Valgrind found errors or a test failed" >&2
   python3 "$script_dir/check-valgrind-results.py" summarize \
-    --reports "$reports" --limit 12 || true
+    --build-dir "$build_dir" --reports "$reports" --limit 12 || true
   exit 1
 fi
 echo "ARTIFACT test_seconds=$(( $(date +%s) - test_started ))"
