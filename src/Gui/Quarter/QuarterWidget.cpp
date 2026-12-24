@@ -59,6 +59,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QMetaObject>
+#include <QOpenGLContext>
 #include <QOpenGLDebugLogger>
 #include <QOpenGLDebugMessage>
 #include <QOpenGLFunctions>
@@ -83,7 +84,9 @@
 #include <Inventor/scxml/ScXML.h>
 #include <Inventor/scxml/SoScXMLStateMachine.h>
 
+#include <App/Application.h>
 #include <Base/Profiler.h>
+#include <Gui/SoftwareRendererWarning.h>
 
 #include "QuarterWidget.h"
 #include "InteractionMode.h"
@@ -170,6 +173,8 @@ public:
 
     void initializeGL() override
     {
+        static Gui::Internal::SoftwareRendererWarning warning;
+        warning.warnCurrentContext();
 #if defined (_DEBUG) && 0
         QOpenGLContext *context = QOpenGLContext::currentContext();
         if (context && context->hasExtension(QByteArrayLiteral("GL_KHR_debug"))) {

@@ -77,6 +77,7 @@ add_executable(Gui_tests_run
         NotificationClipboardTest.cpp
         View3DCallbacks.cpp
         View3DInventorViewer.cpp
+        SoftwareRendererWarning.cpp
         SoDatumLabel.cpp
         WindowLayout.cpp
         ViewProviderDoubleClick.cpp
