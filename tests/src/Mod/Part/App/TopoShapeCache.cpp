@@ -15,7 +15,9 @@
 #include <TopoDS_Edge.hxx>
 
 #include <array>
+#include <atomic>
 #include <barrier>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -357,6 +359,92 @@ TEST(TopoShapeCacheConcurrencyTest, AncestorMapInitializationFindsEveryAncestor)
                 EXPECT_EQ(face.ShapeType(), TopAbs_FACE);
                 EXPECT_GT(Part::TopoShapeCache(face).findShape(face, edge), 0);
             }
+        }
+    }
+}
+
+TEST_F(TopoShapeCacheTest, CanMapElementClearsRelationsSharedByCopies)
+{
+    const auto shape = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    Part::TopoShape source(shape, 1);
+    source.initCache();
+    Part::TopoShape copy(source);
+    Part::TopoShape other(shape, 2);
+    const Data::MappedName key("Relation");
+    const auto trace = Part::HistoryTraceType::followTypeChange;
+    const QVector<Data::MappedElement> relation {
+        {Data::IndexedName("Edge", 1), Data::MappedName("Related")},
+    };
+    QVector<Data::MappedElement> found;
+
+    EXPECT_FALSE(source.getRelatedElementsCached(key, trace, found));
+    source.cacheRelatedElements(key, trace, relation);
+    ASSERT_TRUE(copy.getRelatedElementsCached(key, trace, found));
+    EXPECT_EQ(found, relation);
+
+    ASSERT_TRUE(source.canMapElement(other));
+
+    EXPECT_FALSE(copy.getRelatedElementsCached(key, trace, found));
+}
+
+TEST_F(TopoShapeCacheTest, ConcurrentCopiesInsertAndLookUpRelations)
+{
+    const auto shape = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    constexpr int workers = 4;
+    constexpr int keysPerWorker = 512;
+    constexpr int attempts = 8;
+    const auto trace = Part::HistoryTraceType::followTypeChange;
+    constexpr int totalKeys = workers * keysPerWorker;
+    std::vector<Data::MappedName> keys;
+    std::vector<QVector<Data::MappedElement>> values;
+    keys.reserve(totalKeys);
+    values.reserve(totalKeys);
+    for (int i = 0; i < totalKeys; ++i) {
+        keys.emplace_back("Relation" + std::to_string(i));
+        values.push_back(
+            {Data::MappedElement(Data::IndexedName("Edge", i % 12 + 1), keys.back())}
+        );
+    }
+
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        Part::TopoShape source(shape, 1);
+        source.initCache();
+        std::vector<Part::TopoShape> copies;
+        copies.reserve(workers);
+        for (int worker = 0; worker < workers; ++worker) {
+            copies.emplace_back(source);
+        }
+
+        std::barrier start(workers);
+        std::atomic<int> failures {0};
+        std::vector<std::jthread> threads;
+        threads.reserve(workers);
+        for (int worker = 0; worker < workers; ++worker) {
+            threads.emplace_back([&, worker] {
+                start.arrive_and_wait();
+                for (int i = 0; i < keysPerWorker; ++i) {
+                    const int index = worker * keysPerWorker + i;
+                    copies[worker].cacheRelatedElements(keys[index], trace, values[index]);
+                    QVector<Data::MappedElement> found;
+                    if (!copies[(worker + 1) % workers].getRelatedElementsCached(
+                            keys[index],
+                            trace,
+                            found
+                        )
+                        || found != values[index]) {
+                        ++failures;
+                    }
+                }
+            });
+        }
+        threads.clear();  // Join before inspecting results or destroying the cache.
+
+        ASSERT_EQ(failures.load(), 0);
+        for (int i = 0; i < totalKeys; ++i) {
+            QVector<Data::MappedElement> found;
+            ASSERT_TRUE(source.getRelatedElementsCached(keys[i], trace, found))
+                << "relation " << i << " missing after concurrent insert";
+            ASSERT_EQ(found, values[i]);
         }
     }
 }
