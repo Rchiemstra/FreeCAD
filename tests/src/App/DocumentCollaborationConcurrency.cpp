@@ -9,14 +9,20 @@
 #include "App/DocumentObject.h"
 #include "App/DocumentRecomputeCoordinator.h"
 #include "App/FeatureTest.h"
+#include "App/Transactions.h"
 #include "App/private/CollaborativeOperationRegistryInternal.h"
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
+
+#include <QScopeGuard>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -617,4 +623,59 @@ TEST_F(DocumentCollaborationConcurrencyTest,
     ASSERT_TRUE(uncommitted.has_value());
     EXPECT_EQ(uncommitted->status, App::PreparedEditExecutionStatus::Completed);
     EXPECT_EQ(independentScenario.probe->commitEntries(), 0U);
+}
+
+// Only description-map access overlaps here. Transaction closing and global IDs
+// retain their existing contract and are deliberately exercised sequentially.
+TEST_F(DocumentCollaborationConcurrencyTest,
+       distinctTransactionDescriptionsCanBePublishedConcurrently)
+{
+    const std::string otherDocumentName =
+        App::GetApplication().getUniqueDocumentName("transactionDescriptionPeer");
+    auto* otherDocument = App::GetApplication().newDocument(
+        otherDocumentName.c_str(), "collaborationConcurrencyUser");
+    ASSERT_NE(otherDocument, nullptr);
+    const auto closeOtherDocument = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(otherDocumentName.c_str())) {
+            App::GetApplication().closeDocument(otherDocumentName.c_str());
+        }
+    });
+    const std::array<App::Document*, 2> documents {_document, otherDocument};
+    auto& application = App::GetApplication();
+    const std::array<int, 2> ids {App::Transaction::getNewID(), App::Transaction::getNewID()};
+    const auto cleanup = qScopeGuard([&] {
+        for (int id : ids) {
+            application.abortTransaction(id);
+        }
+    });
+    std::promise<void> start;
+    auto gate = start.get_future().share();
+    std::array<std::promise<void>, 2> ready;
+    std::array<std::future<bool>, 2> workers;
+    auto release = qScopeGuard([&] { start.set_value(); });
+    for (std::size_t i = 0; i < workers.size(); ++i) {
+        auto launched = ready[i].get_future();
+        workers[i] = std::async(std::launch::async, [&, i] {
+            const std::string name = "description " + std::to_string(i);
+            ready[i].set_value();
+            gate.wait();
+            application.setTransactionDescription(
+                ids[i], App::TransactionDescription {.initiator = documents[i], .name = {.name = name}}
+            );
+            const auto description = application.transactionDescription(ids[i]);
+            return description && description->initiator == documents[i]
+                && description->name.name == name;
+        });
+        EXPECT_EQ(launched.wait_for(tests::scaledTimeout(std::chrono::seconds(30))),
+                  std::future_status::ready);
+    }
+    start.set_value();
+    release.dismiss();
+    for (auto& worker : workers) {
+        EXPECT_TRUE(worker.get());
+    }
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        EXPECT_EQ(application.transactionInitiator(ids[i]), documents[i]);
+        EXPECT_EQ(application.getTransactionName(ids[i]), "description " + std::to_string(i));
+    }
 }

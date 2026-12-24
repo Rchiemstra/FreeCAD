@@ -1482,52 +1482,6 @@ TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionLookupRenameAndC
     EXPECT_NE(contents.find("close transaction 'committed' 0"), std::string::npos);
 }
 
-// Only description-map access overlaps here. Transaction closing and global IDs
-// retain their existing contract and are deliberately exercised sequentially.
-TEST_F(DocumentCollaborationBoundaryTest, distinctTransactionDescriptionsCanBePublishedConcurrently)
-{
-    ScopedApplicationDocument otherDocument("transactionDescriptionPeer");
-    const std::array<App::Document*, 2> documents {document(), otherDocument.document};
-    ASSERT_NE(documents[1], nullptr);
-    auto& application = App::GetApplication();
-    const std::array<int, 2> ids {App::Transaction::getNewID(), App::Transaction::getNewID()};
-    const auto cleanup = qScopeGuard([&] {
-        for (int id : ids) {
-            application.abortTransaction(id);
-        }
-    });
-    std::promise<void> start;
-    auto gate = start.get_future().share();
-    std::array<std::promise<void>, 2> ready;
-    std::array<std::future<bool>, 2> workers;
-    auto release = qScopeGuard([&] { start.set_value(); });
-    for (std::size_t i = 0; i < workers.size(); ++i) {
-        auto launched = ready[i].get_future();
-        workers[i] = std::async(std::launch::async, [&, i] {
-            const std::string name = "description " + std::to_string(i);
-            ready[i].set_value();
-            gate.wait();
-            application.setTransactionDescription(
-                ids[i], App::TransactionDescription {.initiator = documents[i], .name = {.name = name}}
-            );
-            const auto description = application.transactionDescription(ids[i]);
-            return description && description->initiator == documents[i]
-                && description->name.name == name;
-        });
-        EXPECT_EQ(launched.wait_for(tests::scaledTimeout(std::chrono::seconds(30))),
-                  std::future_status::ready);
-    }
-    start.set_value();
-    release.dismiss();
-    for (auto& worker : workers) {
-        EXPECT_TRUE(worker.get());
-    }
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-        EXPECT_EQ(application.transactionInitiator(ids[i]), documents[i]);
-        EXPECT_EQ(application.getTransactionName(ids[i]), "description " + std::to_string(i));
-    }
-}
-
 TEST(DocumentCollaborationBoundaryInventory, mixedPythonRouteControlsRejectMissingSafeguards)
 {
     const std::string list = R"({
