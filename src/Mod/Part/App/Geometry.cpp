@@ -1067,6 +1067,17 @@ bool GeomCurve::closestParameter(const Base::Vector3d& point, double& u) const
             gp_Pnt pnt(point.x, point.y, point.z);
             GeomAPI_ProjectPointOnCurve ppc(pnt, curve);
             u = ppc.LowerDistanceParameter();
+            if (curve->IsKind(STANDARD_TYPE(Geom_BoundedCurve))) {
+                // Orthogonal projections omit endpoints, which may be nearer.
+                double bestDistance = ppc.LowerDistance();
+                for (double parameter : {curve->FirstParameter(), curve->LastParameter()}) {
+                    const double distance = curve->Value(parameter).Distance(pnt);
+                    if (distance < bestDistance) {
+                        u = parameter;
+                        bestDistance = distance;
+                    }
+                }
+            }
             return true;
         }
     }
