@@ -2,6 +2,7 @@
 
 """Joint task replacement must preserve existing references (issue #32967)."""
 
+import itertools
 import unittest
 
 import FreeCAD as App
@@ -334,6 +335,46 @@ class TestJointEditorSwitch(unittest.TestCase):
     def test_context_switch_commits_first_edit_then_cancel(self):
         self.checkEditedSwitch(tree=False, accept=False)
 
+    def widgetsUnderCursor(self, widget, point):
+        # What OverlayManager finds for a click at this point. The cursor cannot
+        # leave the screen: for a point outside it (the dock is still sliding in)
+        # the nearest point on the screen counts. Names only; do not keep the widgets.
+        position = widget.mapToGlobal(point)
+        screen = QtWidgets.QApplication.primaryScreen().virtualGeometry()
+        found = QtWidgets.QApplication.widgetAt(
+            min(max(position.x(), screen.left()), screen.right()),
+            min(max(position.y(), screen.top()), screen.bottom()),
+        )
+        chain = []
+        while found is not None:
+            chain.append((found.metaObject().className(), found.objectName()))
+            found = found.parentWidget()
+        return chain
+
+    def isUncovered(self, chain):
+        kinds = [kind for kind, _ in chain]
+        return "Gui::View3DInventorViewer" in kinds and "Gui::OverlayTabWidget" not in kinds
+
+    def uncoveredPoint(self, widget):
+        # A point of the 3D view that no overlay panel covers, away from the edges
+        # of the panels: its neighbours in the grid are uncovered too.
+        steps = 20
+        grid = {
+            (column, row): QtCore.QPoint(
+                widget.width() * column // steps, widget.height() * row // steps
+            )
+            for column, row in itertools.product(range(1, steps), repeat=2)
+        }
+        free = {
+            cell for cell, point in grid.items()
+            if self.isUncovered(self.widgetsUnderCursor(widget, point))
+        }
+        for column, row in sorted(free):
+            around = itertools.product(range(column - 1, column + 2), range(row - 1, row + 2))
+            if free.issuperset(around):
+                return grid[column, row]
+        self.fail("Panels cover the whole 3D view; free cells=" + repr(sorted(free)))
+
     def referenceRowTarget(self, row):
         # OverlayManager's app event filter retargets a mouse event when
         # QCursor is on a transparent OverlayTabWidget (the dock is still
@@ -348,18 +389,9 @@ class TestJointEditorSwitch(unittest.TestCase):
         hitList = False
         hitOverlay = False
         if point is not None:
-            widget = QtWidgets.QApplication.widgetAt(viewport.mapToGlobal(point))
-            while widget is not None:
-                chain.append((widget.metaObject().className(), widget.objectName()))
-                if widget.objectName() == "featureList" or (
-                    widget.objectName() == "qt_scrollarea_viewport"
-                    and widget.parentWidget() is not None
-                    and widget.parentWidget().objectName() == "featureList"
-                ):
-                    hitList = True
-                if widget.metaObject().className() == "Gui::OverlayTabWidget":
-                    hitOverlay = True
-                widget = widget.parentWidget()
+            chain = self.widgetsUnderCursor(viewport, point)
+            hitList = any(name == "featureList" for _, name in chain)
+            hitOverlay = any(kind == "Gui::OverlayTabWidget" for kind, _ in chain)
         ready = item is not None and (hitList or not hitOverlay)
         return ready, viewport, point, chain, featureList
 
@@ -474,17 +506,28 @@ class TestJointEditorSwitch(unittest.TestCase):
         self.openJoint(self.joints[0], tree=True)
         view = Gui.activeDocument().activeView()
         view.setAnimationEnabled(False)
+        view.setCameraType("Orthographic")
         view.viewLeft()
         view.fitAll()
         Gui.updateGui()
         widget = self.viewport()
         # Face1 is the box's left face. GreedySelection toggles a clicked selected
         # reference off, as before this branch; Cancel must restore that change.
-        point = view.getPointOnScreen(App.Vector(0, 5, 5))
-        picked = view.getObjectInfo((int(point[0]), int(point[1])))
+        # OverlayManager also handles a click below a dock panel that lies over the
+        # view, and the view then gets the release twice. The panels can cover the
+        # whole face, so move the camera until its centre is at an uncovered place.
+        # Handle no events from here to the click: a panel could appear in between.
+        position = self.uncoveredPoint(widget)
+        camera = view.getCameraNode()
+        # The camera height fills the shorter side of the view.
+        scale = camera.height.getValue() / min(widget.width(), widget.height())
+        right = (position.x() - widget.width() / 2) * scale
+        down = (position.y() - widget.height() / 2) * scale
+        camera.position.setValue(camera.position.getValue()[0], 5 + right, 5 + down)
+        picked = view.getObjectInfo((position.x(), widget.height() - 1 - position.y()))
         self.assertIsNotNone(picked, "The deselection click must hit the component")
-        self.mouse(widget, QtCore.QPoint(int(point[0]), widget.height() - 1 - int(point[1])),
-                   modifiers=QtCore.Qt.ControlModifier)
+        self.assertEqual(picked["Component"], "Face1", repr(picked))
+        self.mouse(widget, position, modifiers=QtCore.Qt.ControlModifier)
         Gui.updateGui()
         self.assertEqual(len(JointObject.activeTask.refs), 1, repr(picked))
         self.assertIsNone(self.joints[0].Reference2)

@@ -4165,6 +4165,11 @@ SbVec2s View3DInventorViewer::getPointOnViewport(const SbVec3f& pnt) const
     }
     SbViewVolume vv = camera->getViewVolume(fRatio);
 
+    // See note in Coin docs for SoCamera::getViewVolume re:viewport mapping
+    if (fRatio < 1.0F) {
+        vv.scale(1.0F / fRatio);
+    }
+
     SbVec3f pt(pnt);
     vv.projectToScreen(pt, pt);
 

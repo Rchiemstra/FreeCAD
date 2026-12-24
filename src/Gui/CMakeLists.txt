@@ -1168,6 +1168,7 @@ SET(Widget_HPP_SRCS
     NotificationBox.h
     NotificationArea.h
     NotificationClipboard.h
+    private/NotificationDispatch.h
     PrefWidgets.h
     InputField.h
     ProgressBar.h

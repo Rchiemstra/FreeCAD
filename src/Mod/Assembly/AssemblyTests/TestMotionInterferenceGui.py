@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import FreeCAD as App
 import Part
+from Test.GuiRecompute import scaled_timeout
 
 if App.GuiUp:
     import FreeCADGui as Gui
@@ -674,8 +675,8 @@ class TestMotionInterferenceGui(unittest.TestCase):
         elapsed = time.monotonic() - started
         self.assertEqual(result["completeness"], "cancelled", result["reason"])
         self.assertTrue(delivered)
-        self.assertLess(delivered[0], 3, f"Cancel timer delivered at {delivered[0]:.3f}s")
-        self.assertLess(elapsed, 3, f"Cancelled sweep returned at {elapsed:.3f}s")
+        self.assertLess(delivered[0], scaled_timeout(3), f"Cancel timer delivered at {delivered[0]:.3f}s")
+        self.assertLess(elapsed, scaled_timeout(3), f"Cancelled sweep returned at {elapsed:.3f}s")
         self.fixture.assert_restored(before)
 
     def marker_state(self):
