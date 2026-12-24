@@ -6635,6 +6635,9 @@ DocumentMutationReadiness Document::getMutationReadiness() const
     else {
         readiness.diagnostic = "Ready for mutation";
     }
+    // Exclusion is also a commit barrier for observers of the existing
+    // readiness contract. Keep the more specific diagnostic selected above.
+    readiness.commitBarrier = readiness.commitBarrier || writerBlocked;
     return readiness;
 }
 // Save the document under the name it has been opened

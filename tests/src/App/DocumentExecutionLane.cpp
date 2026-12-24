@@ -2552,6 +2552,12 @@ TEST_F(DocumentExecutionLaneTest, WriterExclusionMakesReadinessUnavailable)
     const auto readiness =
         App::Internal::DocumentExecutionLaneTestAccess::readinessWhileWriterExclusionHeld(*doc());
     EXPECT_FALSE(readiness.ready);
+    // The public readiness contract requires at least one reported blocker
+    // whenever ready is false, including while an admitted command owns the writer.
+    EXPECT_TRUE(readiness.pendingTransaction || readiness.bookedTransaction != 0
+                || readiness.transactionLocked || readiness.recomputing
+                || readiness.mustExecute || readiness.pendingRemoval || readiness.commitBarrier
+                || readiness.notificationReplay || readiness.poisoned || readiness.quarantined);
     EXPECT_NE(readiness.diagnostic.find("admitted document command"), std::string::npos);
     EXPECT_TRUE(doc()->getMutationReadiness().ready);
 }
