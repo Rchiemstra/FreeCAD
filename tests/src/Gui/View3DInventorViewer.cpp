@@ -7,13 +7,18 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 
 #include <QApplication>
 #include <QEvent>
+#include <QMdiArea>
+#include <QMdiSubWindow>
 #include <QScopeGuard>
 
 #include <Inventor/SbRotation.h>
 #include <Inventor/SbVec3f.h>
+#include <Inventor/SbViewportRegion.h>
+#include <Inventor/SoRenderManager.h>
 #include <Inventor/nodes/SoOrthographicCamera.h>
 #include <Inventor/nodes/SoPerspectiveCamera.h>
 #include <App/Application.h>
@@ -254,6 +259,34 @@ protected:
 
 }  // namespace
 
+TEST_F(CameraCommandState, maximizedViewTracksSmallMdiViewport)
+{
+    auto* window = Gui::getMainWindow();
+    auto* area = window->getMdiArea();
+    auto* sub = qobject_cast<QMdiSubWindow*>(view->parentWidget());
+    ASSERT_NE(sub, nullptr);
+    const auto minimum = area->minimumSize();
+    const auto maximum = area->maximumSize();
+    const auto mode = area->viewMode();
+    const bool visible = window->isVisible();
+    const auto restore = qScopeGuard([&] {
+        window->setVisible(visible);
+        area->setMinimumSize(minimum);
+        area->setMaximumSize(maximum);
+        area->setViewMode(mode);
+    });
+
+    area->setViewMode(QMdiArea::TabbedView);
+    window->show();
+    sub->showMaximized();
+    for (const QSize size : {QSize(640, 480), QSize(320, 180), QSize(640, 480)}) {
+        area->setFixedSize(size);
+        QApplication::processEvents();
+        EXPECT_EQ(view->size(), area->viewport()->size());
+        EXPECT_EQ(view->visibleRegion().boundingRect().size(), view->size());
+    }
+}
+
 TEST_F(CameraCommandState, refreshPreservesCameraAndExplicitTriggerStillChangesProjection)
 {
     const auto perspective = SoPerspectiveCamera::getClassTypeId();
@@ -300,5 +333,68 @@ TEST_F(CameraCommandState, refreshPreservesCameraAndExplicitTriggerStillChangesP
         action->setBlockedChecked(false);
         action->action()->trigger();
         EXPECT_EQ(view->getViewer()->getCamera()->getTypeId(), type);
+    }
+}
+
+class ViewportPoint: public CameraCommandState
+{
+protected:
+    void useCamera(SoType type)
+    {
+        view->getViewer()->setCameraType(type);
+        auto* camera = view->getViewer()->getCamera();
+        ASSERT_NE(camera, nullptr);
+        camera->position = SbVec3f(0.0F, 0.0F, 10.0F);
+        camera->orientation = SbRotation::identity();
+        camera->nearDistance = 1.0F;
+        camera->farDistance = 100.0F;
+        camera->focalDistance = 10.0F;
+        if (type == SoOrthographicCamera::getClassTypeId()) {
+            static_cast<SoOrthographicCamera*>(camera)->height = 10.0F;
+        }
+    }
+
+    void useViewSize(short width, short height)
+    {
+        view->getViewer()->getSoRenderManager()->setViewportRegion(SbViewportRegion(width, height));
+    }
+};
+
+TEST_F(ViewportPoint, cameraHeightFillsTheShorterSide)
+{
+    useCamera(SoOrthographicCamera::getClassTypeId());
+    // The camera height is 10, so one unit is 40 pixels in both views.
+    for (const auto& [width, height] : {std::pair<short, short> {800, 400}, {400, 800}}) {
+        SCOPED_TRACE(::testing::Message() << width << " x " << height);
+        useViewSize(width, height);
+        const SbVec2s pixel = view->getViewer()->getPointOnViewport(SbVec3f(2.5F, 4.0F, 0.0F));
+        EXPECT_NEAR(pixel[0], width / 2 + 100, 1);
+        EXPECT_NEAR(pixel[1], height / 2 + 160, 1);
+    }
+}
+
+TEST_F(ViewportPoint, pixelIsTheSameAfterRoundTrip)
+{
+    const auto* viewer = view->getViewer();
+    for (const auto type :
+         {SoOrthographicCamera::getClassTypeId(), SoPerspectiveCamera::getClassTypeId()}) {
+        useCamera(type);
+        for (const auto& [width, height] :
+             {std::pair<short, short> {900, 400}, {500, 500}, {400, 900}}) {
+            useViewSize(width, height);
+            for (const auto& [column, row] : {std::pair {1, 1}, {2, 2}, {3, 1}, {1, 3}}) {
+                const SbVec2s pixel(
+                    static_cast<short>(width * column / 4),
+                    static_cast<short>(height * row / 4)
+                );
+                SCOPED_TRACE(
+                    ::testing::Message() << type.getName().getString() << ", view " << width << " x "
+                                         << height << ", pixel " << pixel[0] << ", " << pixel[1]
+                );
+                const SbVec2s result = viewer->getPointOnViewport(viewer->getPointOnFocalPlane(pixel));
+                EXPECT_NEAR(result[0], pixel[0], 1);
+                EXPECT_NEAR(result[1], pixel[1], 1);
+            }
+        }
     }
 }
