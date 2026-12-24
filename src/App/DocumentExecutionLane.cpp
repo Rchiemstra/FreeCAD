@@ -523,10 +523,47 @@ void notifyDocumentExecutionLaneCloseAdmissionReleased(const Document& document)
     }
 }
 
+void notifyDocumentExecutionLaneCloseWaiters() noexcept
+{
+    auto& registry = getLaneRegistry();
+    std::lock_guard lock(registry.mutex);
+    for (const auto& entry : registry.lanes) {
+        if (auto lane = entry.second.lock()) {
+            lane->notifyCloseAdmissionReleased();
+        }
+    }
+}
+
 void DocumentExecutionLane::notifyCloseAdmissionReleased() const noexcept
 {
     std::lock_guard lock(_mutex);
+    ++_closeAdmissionGeneration;
     _workAvailable.notify_all();
+}
+
+std::uint64_t DocumentExecutionLane::closeAdmissionNotificationCount() const noexcept
+{
+    std::lock_guard lock(_mutex);
+    return _closeAdmissionGeneration;
+}
+
+bool DocumentExecutionLane::waitForCloseRetry(std::uint64_t observedNotification) noexcept
+{
+    static_cast<void>(observedNotification);
+    std::unique_lock lock(_mutex);
+    while (!_active->cancelRequested.load(std::memory_order_acquire)) {
+        const bool pending = _document.collaborationService().closeAdmissionActive()
+            || atomicPresentationMutationAdmissionActive();
+        if (!pending) {
+            return true;
+        }
+        const auto token = _closeAdmissionGeneration;
+        _workAvailable.wait(lock, [&] {
+            return _closeAdmissionGeneration != token
+                || _active->cancelRequested.load(std::memory_order_acquire);
+        });
+    }
+    return false;
 }
 
 bool DocumentExecutionLane::isIdle() const noexcept
@@ -1302,9 +1339,11 @@ void DocumentExecutionLane::executeActiveCommand()
             bool closeCallDone = false;
             std::string closeException;
             const bool notifyBeforeClose = _active->command.notifyBeforeClose;
+            bool retryWhenStable = false;
+        retryClose:
             MainThreadSignalConfig::invoke(
                 [this, &documentName, &closedResult, &closeCallDone, &closeException,
-                 notifyBeforeClose]() {
+                 &retryWhenStable, notifyBeforeClose]() {
                     struct Admission
                     {
                         DocumentExecutionLane& lane;
@@ -1326,7 +1365,8 @@ void DocumentExecutionLane::executeActiveCommand()
                             if (notifyBeforeClose) {
                                 GetApplication().signalBeforeCloseDocumentAdmission(_document);
                             }
-                            closedResult = GetApplication().closeDocument(documentName.c_str());
+                            closedResult = GetApplication().closeDocument(
+                                documentName.c_str(), &retryWhenStable);
                         }
                     }
                     catch (const Base::Exception& ex) {
@@ -1341,6 +1381,20 @@ void DocumentExecutionLane::executeActiveCommand()
                     closeCallDone = true;
                 },
                 /*blocking=*/true);
+            if (closeException.empty() && !closedResult && retryWhenStable) {
+                // Another document's recompute teardown or atomic presentation
+                // callback refused the close only for its duration. Wait for
+                // that exact end notification instead of polling or timing out.
+                if (!waitForCloseRetry(closeAdmissionNotificationCount())) {
+                    completeActiveCommand(DocumentCommandState::Cancelled, "command cancelled");
+                    return;
+                }
+                retryWhenStable = false;
+                closedResult = false;
+                closeCallDone = false;
+                closeException.clear();
+                goto retryClose;
+            }
             if (!closeException.empty()) {
                 finalDiagnostic = closeException;
             }

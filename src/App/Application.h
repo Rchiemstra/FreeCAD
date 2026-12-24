@@ -182,6 +182,11 @@ public:
      * @return Returns true if the document was found and closed, false otherwise.
      */
     bool closeDocument(const char* name);
+    /**
+     * Close \p name and report whether a refusal was only a temporary
+     * recompute teardown or atomic presentation callback admission.
+     */
+    bool closeDocument(const char* name, bool* retryWhenStable);
 
     /** Emit @c signalDeleteDocument on the GUI thread when marshalling hooks exist. */
     void notifyDocumentPreDelete(const Document& doc);

@@ -100,6 +100,8 @@ enum class UnresponsiveLaneAction
 /** Wake lane idle waiters after collaboration admission for close is released. */
 AppExport void notifyDocumentExecutionLaneCloseAdmissionReleased(
     const Document& document) noexcept;
+/** Wake deferred Close commands waiting for a foreign atomic presentation callback. */
+AppExport void notifyDocumentExecutionLaneCloseWaiters() noexcept;
 
 /** True while the GUI thread pumps Qt inside dispatchToOwner's wait loop. */
 [[nodiscard]] AppExport bool documentExecutionLaneGuiDispatchPumpActive() noexcept;
@@ -394,6 +396,8 @@ public:
     void detachThread();
 
     void notifyCloseAdmissionReleased() const noexcept;
+    [[nodiscard]] std::uint64_t closeAdmissionNotificationCount() const noexcept;
+    [[nodiscard]] bool waitForCloseRetry(std::uint64_t observedNotification) noexcept;
 
     /** Wake an owner blocked in drainDispatchQueueUntil(). */
     void wakeExternalWaiters() noexcept
@@ -672,6 +676,8 @@ private:
     bool _closeIrrevocable {false};
     /** Thread currently inside the Close command's marshalled closeDocument(). */
     std::thread::id _marshalledCloseThread {};
+    /** Incremented on every close-admission release notification. */
+    mutable std::uint64_t _closeAdmissionGeneration {0};
 
     std::optional<ActiveCommand> _active;
     std::unordered_map<DocumentCommandId, DocumentCommandSnapshot> _terminalSnapshots;
