@@ -525,12 +525,19 @@ void notifyDocumentExecutionLaneCloseAdmissionReleased(const Document& document)
 
 void notifyDocumentExecutionLaneCloseWaiters() noexcept
 {
-    auto& registry = getLaneRegistry();
-    std::lock_guard lock(registry.mutex);
-    for (const auto& entry : registry.lanes) {
-        if (auto lane = entry.second.lock()) {
-            lane->notifyCloseAdmissionReleased();
+    std::vector<std::shared_ptr<DocumentExecutionLane>> lanes;
+    {
+        auto& registry = getLaneRegistry();
+        std::lock_guard lock(registry.mutex);
+        lanes.reserve(registry.lanes.size());
+        for (const auto& entry : registry.lanes) {
+            if (auto lane = entry.second.lock()) {
+                lanes.push_back(std::move(lane));
+            }
         }
+    }
+    for (const auto& lane : lanes) {
+        lane->notifyCloseAdmissionReleased();
     }
 }
 

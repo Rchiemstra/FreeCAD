@@ -85,6 +85,12 @@ public:
         return probe.owns_lock();
     }
 
+    [[nodiscard]] static std::unique_lock<std::mutex> lockMutex(
+        const DocumentExecutionLane& lane)
+    {
+        return std::unique_lock<std::mutex>(lane._mutex);
+    }
+
     static void setPrePumpSnapshotCaptureHook(Hook hook) noexcept
     {
         DocumentExecutionLane::_prePumpSnapshotCaptureTestHook.store(
@@ -787,6 +793,74 @@ TEST_F(DocumentExecutionLaneTest, OwnerThreadIsLaneThread)
             *doc()));
         EXPECT_EQ(std::this_thread::get_id(), lane->ownerThreadId());
     });
+}
+
+TEST_F(DocumentExecutionLaneTest, NotifyCloseWaitersReleasesLastLaneReferenceOutsideRegistryLock)
+{
+    const auto victimName = App::GetApplication().getUniqueDocumentName("notify-waiter-victim");
+    auto* victimDoc = App::GetApplication().newDocument(victimName.c_str(), "testUser");
+    ASSERT_NE(victimDoc, nullptr);
+    auto victimLane = App::DocumentExecutionLane::find(
+        victimDoc->executionHandle().identity().documentInstanceId);
+    ASSERT_NE(victimLane, nullptr);
+    victimDoc->shutdownExecutionLane();
+    ASSERT_EQ(victimLane.use_count(), 1L);
+
+    const auto expiredName = App::GetApplication().getUniqueDocumentName("notify-waiter-expired");
+    auto* expiredDoc = App::GetApplication().newDocument(expiredName.c_str(), "testUser");
+    ASSERT_NE(expiredDoc, nullptr);
+    auto expiredLane = App::DocumentExecutionLane::find(
+        expiredDoc->executionHandle().identity().documentInstanceId);
+    ASSERT_NE(expiredLane, nullptr);
+    expiredDoc->shutdownExecutionLane();
+    ASSERT_EQ(expiredLane.use_count(), 1L);
+
+    // Hold the expired lane's mutex so its destructor stops before unregistering
+    // it: the registry still has the weak entry while lock() returns null.
+    std::weak_ptr<App::DocumentExecutionLane> expiredWeak = expiredLane;
+    auto expiredLock = App::Internal::DocumentExecutionLaneTestAccess::lockMutex(*expiredLane);
+    std::thread expiredDropper([lane = std::move(expiredLane)]() mutable { lane.reset(); });
+    const auto expiredDeadline = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
+    while (!expiredWeak.expired() && std::chrono::steady_clock::now() < expiredDeadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(expiredWeak.expired());
+
+    // Hold the victim lane's mutex so notify locks its weak reference and then
+    // blocks inside notifyCloseAdmissionReleased() while owning a temporary
+    // shared_ptr. Dropping the last other reference makes that temporary the
+    // final owner, so the old code destroyed the lane under registry.mutex.
+    auto victimLock = App::Internal::DocumentExecutionLaneTestAccess::lockMutex(*victimLane);
+    std::promise<void> notified;
+    auto notifiedFuture = notified.get_future();
+    std::thread notifier([&notified] {
+        App::notifyDocumentExecutionLaneCloseWaiters();
+        notified.set_value();
+    });
+    const auto handoffDeadline = std::chrono::steady_clock::now() + tests::scaledTimeout(5s);
+    while (victimLane.use_count() < 2 && std::chrono::steady_clock::now() < handoffDeadline) {
+        std::this_thread::yield();
+    }
+    ASSERT_EQ(victimLane.use_count(), 2L);
+
+    victimLane.reset();
+    victimLock.unlock();
+    if (notifiedFuture.wait_for(tests::scaledTimeout(30s)) != std::future_status::ready) {
+        // The notifier is deadlocked in the lane destructor while holding the
+        // registry mutex; leave the process without running fixture teardown.
+        std::fprintf(stderr,
+                     "notifyDocumentExecutionLaneCloseWaiters deadlocked destroying a lane\n");
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+    notifier.join();
+
+    expiredLock.unlock();
+    expiredDropper.join();
+    ASSERT_TRUE(expiredWeak.expired());
+
+    EXPECT_TRUE(App::GetApplication().closeDocument(victimName.c_str()));
+    EXPECT_TRUE(App::GetApplication().closeDocument(expiredName.c_str()));
 }
 
 TEST_F(DocumentExecutionLaneTest, TrySubmitAcceptsRecompute)
