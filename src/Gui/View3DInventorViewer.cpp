@@ -1623,13 +1623,25 @@ void View3DInventorViewer::installCommittedPresentationRoot(
         return;
     }
 
-    coinRemoveAllChildren(pcCommittedPresentationRoot);
-    if (coinRoot) {
-        pcCommittedPresentationRoot->addChild(coinRoot);
+    // The apply pump runs several times per revision. Keep the existing
+    // subtree attached until the replacement is complete.
+    auto* installed = pcCommittedPresentationRoot->getNumChildren()
+        ? pcCommittedPresentationRoot->getChild(0) : nullptr;
+    if (installed != coinRoot) {
+        if (installed && coinRoot) {
+            pcCommittedPresentationRoot->replaceChild(0, coinRoot);
+        }
+        else if (coinRoot) {
+            pcCommittedPresentationRoot->addChild(coinRoot);
+        }
+        else {
+            coinRemoveAllChildren(pcCommittedPresentationRoot);
+        }
     }
-
-    objectGroupSwitch->whichChild =
-        showCommittedGeometry && coinRoot ? SO_SWITCH_NONE : SO_SWITCH_ALL;
+    const int active = showCommittedGeometry && coinRoot ? SO_SWITCH_NONE : SO_SWITCH_ALL;
+    if (objectGroupSwitch->whichChild.getValue() != active) {
+        objectGroupSwitch->whichChild = active;
+    }
 }
 
 /// adds an ViewProvider to the view, e.g. from a feature
