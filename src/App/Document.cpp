@@ -3751,6 +3751,15 @@ std::vector<std::string> Document::getAvailableRedoNames() const
 
 int Document::openTransaction(TransactionName name, int tid) // NOLINT
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner(
+            [this, name = std::move(name), tid]() mutable {
+                return openTransaction(std::move(name), tid);
+            });
+    }
     return collaborationService().openCompatibilityTransaction(std::move(name), tid);
 }
 
@@ -4055,6 +4064,12 @@ void Document::_clearRedos()
 
 void Document::commitTransaction() // NOLINT
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner([this] { commitTransaction(); });
+    }
     collaborationService().commitCompatibilityTransaction();
 }
 
@@ -4288,6 +4303,12 @@ bool Document::_commitTransaction(const bool notify, const bool retainUndoHistor
 
 void Document::abortTransaction() const
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner([this] { abortTransaction(); });
+    }
     const_cast<Document*>(this)->collaborationService().abortCompatibilityTransaction();
 }
 

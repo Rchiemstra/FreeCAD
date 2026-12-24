@@ -142,6 +142,36 @@ protected:
 
 }  // namespace
 
+TEST_F(CollaborationCompatibilityIntegrationTest, foreignTransactionControlIsRefused)
+{
+    _document->clearUndos();
+    _document->openTransaction("GUI transaction");
+    _object->Label.setValue("pending change");
+    const auto history = _document->getAvailableUndoNames();
+
+    const auto refused = Gui::Test::invokeOnOwnerWorkerWhilePumpingGui([&] {
+        const auto refuses = [](auto&& operation) {
+            try {
+                operation();
+            }
+            catch (const App::DocumentWouldBlock& error) {
+                return std::string(error.what()).find("foreign thread") != std::string::npos;
+            }
+            return false;
+        };
+        return std::array {
+            refuses([&] { _document->openTransaction("foreign"); }),
+            refuses([&] { _document->commitTransaction(); }),
+            refuses([&] { _document->abortTransaction(); })
+        };
+    });
+    EXPECT_EQ(refused, (std::array {true, true, true}));
+    EXPECT_EQ(_document->getAvailableUndoNames(), history);
+    EXPECT_STREQ(_object->Label.getValue(), "pending change");
+    _document->abortTransaction();
+    EXPECT_STREQ(_object->Label.getValue(), "before");
+}
+
 TEST(CollaborationCompatibilityAdapterTest, everyPersonalActionBypassesCommitAndCallback)
 {
     constexpr std::array personalKinds {

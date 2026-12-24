@@ -50,6 +50,7 @@ SET(PointsGui_SRCS
 
 set(PointsGui_Scripts
     ../InitGui.py
+    ../PointsTestsGui.py
 )
 
 SET(PointsGuiIcon_SVG

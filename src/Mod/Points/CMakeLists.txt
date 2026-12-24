@@ -10,7 +10,7 @@ set(Points_Scripts
 )
 
 if(BUILD_GUI)
-    list (APPEND Points_Scripts InitGui.py)
+    list (APPEND Points_Scripts InitGui.py PointsTestsGui.py)
 endif(BUILD_GUI)
 
 # ************************************************************************************************
