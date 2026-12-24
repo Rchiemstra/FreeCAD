@@ -15,6 +15,7 @@
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentPresentationBoundary.h>
 #include <App/DocumentRevisionIndex.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
@@ -35,6 +36,7 @@
 #include <Gui/Command.h>
 #include <Gui/Document.h>
 #include <Gui/DocumentPresentationCache.h>
+#include <Gui/DocumentPresentationCapture.h>
 #include <Gui/MainWindow.h>
 #include <Gui/PresentationApplyScheduler.h>
 #include <Gui/Selection/Selection.h>
@@ -1362,8 +1364,12 @@ TEST_F(CollaborationResponsivenessTest, committedTreeKeepsRowVisibilityIndepende
     Gui::Test::recomputeWithoutBlockingGui(*document, "tree-visibility-setup");
     Gui::TreeWidget::updateStatus(false);
     QApplication::processEvents();
+    Gui::installDocumentPresentationBoundaryHook();
     const auto before = gui->presentationCache().committedSequence();
-    gui->publishPresentationRevisionFromModel();
+    Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
+        App::invokeDocumentPresentationBoundary(*document);
+    });
+    QApplication::sendPostedEvents(QCoreApplication::instance(), QEvent::MetaCall);
     ASSERT_TRUE(Gui::Test::pumpPresentationApplyUntilCommitted(*gui, before));
     const auto rows = [&](App::DocumentObject* obj) {
         return tree.findItems(QString::fromUtf8(obj->Label.getValue()),
