@@ -678,10 +678,8 @@ static void finishFeature(
 
     PartDesignGui::setEdit(feature, activeBody);
 
-    if (updateDocument) {
-        if (!Gui::documentExecutionLaneBusy(*feature->getDocument())) {
-            cmd->updateActive();
-        }
+    if (updateDocument && !Gui::documentExecutionLaneBusy(*feature->getDocument())) {
+        cmd->updateActive();
     }
     else {
         PartGui::submitDocumentRecomputeOrReport(*feature);
@@ -2299,11 +2297,11 @@ void prepareTransformed(
             FCMD_OBJ_CMD(Feat, str.str().c_str());
         }
 
+        // Set the tip of the body before finishFeature starts its recompute
+        FCMD_OBJ_CMD(pcActiveBody, "Tip = " << Gui::Command::getObjectCmd(Feat));
+
         // TODO What is this function supposed to do? (2015-08-05, Fat-Zer)
         func(Feat, features);
-
-        // Set the tip of the body
-        FCMD_OBJ_CMD(pcActiveBody, "Tip = " << Gui::Command::getObjectCmd(Feat));
         Gui::Command::updateActive();
     };
 

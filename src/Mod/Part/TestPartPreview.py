@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import threading
 import unittest
 
 import FreeCAD
@@ -400,6 +401,55 @@ class TestPreviewProxyHooks(unittest.TestCase):
 
         recomputes = feature.recomputePreviewCalls - callsBefore
         self.assertEqual(recomputes, 1)
+
+    def testSchedulerDefersPreviewUntilExecutionLaneIsFree(self):
+        from PySide import QtCore
+        from Test.GuiRecompute import _pump_gui_until, _settle_presentation
+
+        obj, feature = _makePreviewObject(self.document, TwoNodeViewProvider)
+        obj.ViewObject.showPreview(True)
+        callsBefore = feature.recomputePreviewCalls
+        document = self.document
+
+        # The property change schedules a queued flush. Submit a recompute
+        # before that flush runs, and run the queued flush while the lane
+        # blocks the main thread in the before-recompute notification.
+        obj.Size = 11.0
+        done = threading.Event()
+        state = {}
+
+        class BeforeRecompute:
+            def __init__(self, target_document):
+                self.target_document = target_document
+
+            def slotBeforeRecomputeDocument(self, doc):
+                if doc != self.target_document:
+                    return
+                QtCore.QCoreApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
+                state["calls"] = feature.recomputePreviewCalls
+                state["x"] = obj.PreviewShape.BoundBox.XLength
+                done.set()
+
+        observer = BeforeRecompute(document)
+        FreeCAD.addDocumentObserver(observer)
+        handle = None
+        try:
+            handle = document.recomputeAsync()
+            _pump_gui_until(done.is_set, 5)
+            self.assertEqual(state["calls"], callsBefore)
+            self.assertAlmostEqual(state["x"], 10.0, places=5)
+            self.assertTrue(handle.wait(5.0)["terminal"])
+        finally:
+            FreeCAD.removeDocumentObserver(observer)
+            _settle_presentation(document, 5)
+
+        _pump_gui_until(
+            lambda: obj.PreviewShape.BoundBox.XLength > 10.5,
+            5,
+            lambda: (feature.recomputePreviewCalls, obj.PreviewShape.BoundBox.XLength),
+        )
+        self.assertEqual(feature.recomputePreviewCalls, callsBefore + 1)
+        self.assertAlmostEqual(obj.PreviewShape.BoundBox.XLength, 11.0, places=5)
 
 
 class TestExtensionRegisteredNameUnchanged(unittest.TestCase):
