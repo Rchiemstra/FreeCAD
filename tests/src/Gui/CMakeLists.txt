@@ -88,6 +88,7 @@ add_executable(Gui_tests_run
         SelectionTest.cpp
         SelectionPythonThread.cpp
         SelectionRecomputeDeletion.cpp
+        SplashScreenThreadDispatch.cpp
         SoMouseWheelEventTest.cpp
 )
 
