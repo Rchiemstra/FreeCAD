@@ -40,11 +40,13 @@
 #include <QTimer>
 
 #include <App/Application.h>
+#include <App/AutoTransaction.h>
 #include <App/Document.h>
 #include <App/CollaborativeOperationRegistry.h>
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentExecutionStall.h>
+#include <App/DocumentWouldBlock.h>
 #include <App/RecoverySnapshot.h>
 #include <App/DocumentObject.h>
 #include <Base/Exception.h>
@@ -1573,6 +1575,106 @@ TEST_F(CloseAllDocumentsTest, stalledSubmitDocumentCloseClearsPendingSaveAndWait
     EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
     EXPECT_FALSE(observer.observed);
     EXPECT_TRUE(window->isVisible());
+}
+
+TEST_F(CloseAllDocumentsTest, busyLaneCloseKeepsTransactionState)
+{
+    registerStalledLaneAdapter();
+    StalledLaneStop = std::stop_source {};
+    StalledLaneStarted = false;
+    auto& application = App::GetApplication();
+    auto* document = createDocument("BusyTransactionClose", false);
+    ASSERT_NE(document, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    auto preferences = application.GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Document");
+    const long previousTimeout = preferences->GetInt("GuiSyncAdmissionTimeoutMs", 500);
+    preferences->SetInt("GuiSyncAdmissionTimeoutMs", 20);
+    const auto restoreTimeout = qScopeGuard([&] {
+        preferences->SetInt("GuiSyncAdmissionTimeoutMs", previousTimeout);
+    });
+    const auto restoreActiveDocument = qScopeGuard([&] {
+        application.setActiveDocument(document);
+    });
+    if (const int existing = application.getGlobalTransaction();
+        existing != App::NullTransaction) {
+        ASSERT_TRUE(application.abortTransaction(existing));
+    }
+
+    auto handle = document->executionHandle();
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    App::DocumentCommand command;
+    command.kind = App::DocumentCommandKind::Recompute;
+    command.document = handle.identity();
+    command.recompute = App::DocumentCommandRecomputePayload {};
+    command.recompute->coalescingKey = std::string("lane-stall:") + StalledLaneToken;
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_TRUE(outcome.accepted());
+    bool released = false;
+    const auto releaseLane = [&] {
+        if (released) {
+            return;
+        }
+        released = true;
+        StalledLaneStop.request_stop();
+        static_cast<void>(
+            App::DocumentCommandHandle(outcome.commandId, handle.identity()).cancel(
+                "test teardown"));
+        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(10s);
+        while (!lane->isIdle() && std::chrono::steady_clock::now() < deadline) {
+            QApplication::processEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+    const auto release = qScopeGuard([&] { releaseLane(); });
+    const auto started = std::chrono::steady_clock::now();
+    while (!StalledLaneStarted.load(std::memory_order_acquire)
+           && std::chrono::steady_clock::now() - started < tests::scaledTimeout(5s)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(StalledLaneStarted.load(std::memory_order_acquire));
+
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    const auto id = application.openGlobalTransaction(
+        App::TransactionName {.name = "Busy global", .temporary = false});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto abortGlobal = qScopeGuard([&] {
+        if (application.getGlobalTransaction() == id) {
+            static_cast<void>(application.abortTransaction(id));
+        }
+    });
+    application.setActiveDocument(document);
+    target->Label.setValue("pending busy");
+    ASSERT_EQ(document->getBookedTransactionID(), id);
+    ASSERT_TRUE(document->hasPendingTransaction());
+
+    EXPECT_THROW(
+        application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
+        App::DocumentWouldBlock);
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(application.getTransactionName(id), "Busy global");
+    EXPECT_EQ(application.getGlobalTransaction(), id);
+    EXPECT_EQ(document->getBookedTransactionID(), id);
+    EXPECT_TRUE(document->hasPendingTransaction());
+
+    {
+        App::AutoTransaction transaction(id);
+    }
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(application.getTransactionName(id), "Busy global");
+    EXPECT_EQ(application.getGlobalTransaction(), id);
+    EXPECT_EQ(document->getBookedTransactionID(), id);
+    EXPECT_TRUE(document->hasPendingTransaction());
+
+    releaseLane();
+    EXPECT_TRUE(application.abortTransaction(id));
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+    EXPECT_FALSE(application.transactionIsActive(id));
+    EXPECT_STREQ(target->Label.getValue(), "before");
 }
 
 TEST_F(CloseAllDocumentsTest, cleanDocumentClosesWithoutActiveWindow)

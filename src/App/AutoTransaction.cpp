@@ -94,7 +94,12 @@ AutoTransaction::AutoTransaction(Document* doc, const std::string& name)
 
 AutoTransaction::~AutoTransaction()
 {
-    close(TransactionCloseMode::Commit);
+    try {
+        close(TransactionCloseMode::Commit);
+    }
+    catch (const Base::Exception& e) {
+        FC_WARN("could not close transaction: " << e.what());
+    }
 }
 
 void AutoTransaction::close(TransactionCloseMode mode)
@@ -362,20 +367,6 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         }
     }
 
-    std::string transactionName;
-    {
-        std::lock_guard<std::mutex> lock(_transactionStateMutex);
-        const auto found = _activeTransactionDescriptions.find(id);
-        if (found != _activeTransactionDescriptions.end()) {
-            transactionName = std::move(found->second.name.name);
-            _activeTransactionDescriptions.erase(found);
-        }
-        if (id == _globalTransactionID) {
-            _globalTransactionID = NullTransaction;
-        }
-    }
-    logTransactionDescription("close transaction", transactionName, abort ? " 1" : " 0");
-
     TransactionSignaller signaller(abort, false);
 
     for (const auto& participant : participants) {
@@ -399,6 +390,20 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             closeDocument();
         }
     }
+
+    std::string transactionName;
+    {
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
+        const auto found = _activeTransactionDescriptions.find(id);
+        if (found != _activeTransactionDescriptions.end()) {
+            transactionName = std::move(found->second.name.name);
+            _activeTransactionDescriptions.erase(found);
+        }
+        if (id == _globalTransactionID) {
+            _globalTransactionID = NullTransaction;
+        }
+    }
+    logTransactionDescription("close transaction", transactionName, abort ? " 1" : " 0");
 
     return true;
 }
