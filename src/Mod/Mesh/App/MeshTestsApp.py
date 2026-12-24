@@ -687,3 +687,68 @@ class MeshProperty(unittest.TestCase):
         self.assertEqual(len(material2["emissiveColor"]), len1 + len2)
         self.assertEqual(len(material2["shininess"]), len1 + len2)
         self.assertEqual(len(material2["transparency"]), len1 + len2)
+
+
+class MeshDecimationToleranceTests(unittest.TestCase):
+    @staticmethod
+    def flat_grid(size=20):
+        vertices = []
+        for x in range(size):
+            for y in range(size):
+                a = (x, y, 0)
+                b = (x + 1, y, 0)
+                c = (x + 1, y + 1, 0)
+                d = (x, y + 1, 0)
+                vertices.extend(FreeCAD.Vector(*point) for point in (a, b, c, a, c, d))
+        return Mesh.Mesh(vertices)
+
+    def test_flat_mesh_still_reduces_and_target_size_is_unlimited(self):
+        flat = self.flat_grid()
+        original = flat.CountFacets
+        unchanged = flat.copy()
+        unchanged.decimate(0.01, 0.0)
+        self.assertEqual(unchanged.CountFacets, original)
+        flat.decimate(0.01, 0.9)
+        self.assertLess(flat.CountFacets, original // 2)
+        unlimited = self.flat_grid()
+        unlimited.decimate(0.0, 0.9)
+        self.assertLess(unlimited.CountFacets, original // 2)
+        target = self.flat_grid()
+        target.decimate(original // 4)
+        self.assertLess(target.CountFacets, original // 2)
+        self.assertGreater(target.CountFacets, 0)
+
+    def test_thin_perforated_plate_preserves_small_tolerance(self):
+        import MeshPart
+        import Part
+
+        holes = [
+            Part.makeCylinder(6, 1, FreeCAD.Vector(x, y, 0))
+            for x in range(20, 200, 20)
+            for y in range(20, 200, 20)
+        ]
+        shape = Part.makeBox(200, 200, 1).cut(Part.makeCompound(holes))
+        original = MeshPart.meshFromShape(
+            Shape=shape, LinearDeflection=0.05, AngularDeflection=0.2, Relative=False
+        )
+        strict = original.copy()
+        strict.decimate(0.01, 0.95)
+        limit = 0.010001
+        faces = []
+        for face in shape.Faces:
+            bounds = face.BoundBox
+            bounds.enlarge(limit)
+            faces.append((face, bounds))
+        for point in strict.Points:
+            position = point.Vector
+            vertex = Part.Vertex(position)
+            # A nearby constituent face proves the distance bound without
+            # searching the whole perforated solid for every vertex.
+            if any(bounds.isInside(position) and vertex.distToShape(face)[0] <= limit
+                   for face, bounds in faces):
+                continue
+            self.assertLessEqual(vertex.distToShape(shape)[0], limit)
+        self.assertAlmostEqual(strict.Volume / original.Volume, 1.0, delta=0.01)
+        loose = original.copy()
+        loose.decimate(0.5, 0.95)
+        self.assertLess(loose.CountFacets, strict.CountFacets)

@@ -515,11 +515,14 @@ class Mesh(ComplexGeoData):
     def decimate(self, *args) -> None:
         """Decimate the mesh
         decimate(tolerance(Float), reduction(Float))
-        tolerance: maximum error
+        tolerance: nonnegative distance scale for the quadric error metric;
+            zero disables the limit. It is not a geometric distance guarantee.
         reduction: reduction factor must be in the range [0.0,1.0]
+        decimate(target_size(Int)) aims for that many facets without an error limit.
         Example:
         mesh.decimate(0.5, 0.1) # reduction by up to 10 percent
-        mesh.decimate(0.5, 0.9) # reduction by up to 90 percent"""
+        mesh.decimate(0.5, 0.9) # reduction by up to 90 percent
+        mesh.decimate(1000) # target 1000 facets, without an error limit"""
         ...
 
     def mergeFacets(self) -> Any:
