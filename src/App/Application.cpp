@@ -2091,8 +2091,8 @@ void Application::setActiveDocument(const char* Name)
     }
 }
 
-static int _TransSignalCount;
-static bool _TransSignalled;
+static std::atomic<int> _TransSignalCount {0};
+static std::atomic<bool> _TransSignalled {false};
 static thread_local unsigned collaborationTransactionSignalSuppressionDepth;
 
 void Application::beginCollaborationTransactionSignalSuppression()
@@ -2116,8 +2116,7 @@ Application::TransactionSignaller::TransactionSignaller(bool abort, bool signal)
         return;
     }
     ++_TransSignalCount;
-    if(signal && !_TransSignalled) {
-        _TransSignalled = true;
+    if(signal && !_TransSignalled.exchange(true)) {
         GetApplication().signalBeforeCloseTransaction(abort);
     }
 }
@@ -2126,8 +2125,7 @@ Application::TransactionSignaller::~TransactionSignaller() {
     if (suppressed) {
         return;
     }
-    if(--_TransSignalCount == 0 && _TransSignalled) {
-        _TransSignalled = false;
+    if(--_TransSignalCount == 0 && _TransSignalled.exchange(false)) {
         try {
             GetApplication().signalCloseTransaction(abort);
         }

@@ -1149,11 +1149,11 @@ private:
     inline static std::atomic<CloseTestHook> _postCollaborationAccessDrainTestHook {nullptr};
     inline static std::atomic<CloseTestHook> _preCollaborationClosingTestHook {nullptr};
 
-    // Protects only descriptions; global and closing transaction IDs have a separate contract.
-    mutable std::mutex _transactionDescriptionsMutex;
+    // Protects transaction descriptions and the global/closing transaction IDs.
+    // Never hold it while calling into documents or emitting signals.
+    mutable std::mutex _transactionStateMutex;
     std::map<int, TransactionDescription> _activeTransactionDescriptions; // Maps transaction ID to transaction name
-    
-    int currentlyClosingID {0};
+    std::set<int> _closingTransactions;
 
     // This is the transaction ID for a global transaction
     // Documents will take this ID if it is non-zero

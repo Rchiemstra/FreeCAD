@@ -679,3 +679,285 @@ TEST_F(DocumentCollaborationConcurrencyTest,
         EXPECT_EQ(application.getTransactionName(ids[i]), "description " + std::to_string(i));
     }
 }
+
+TEST_F(DocumentCollaborationConcurrencyTest,
+       distinctTransactionsRejectReentrantCloseWhilePeerIsClosing)
+{
+    const std::string otherDocumentName =
+        App::GetApplication().getUniqueDocumentName("transactionClosingPeer");
+    auto* otherDocument = App::GetApplication().newDocument(
+        otherDocumentName.c_str(), "collaborationConcurrencyUser");
+    ASSERT_NE(otherDocument, nullptr);
+    const auto closeOtherDocument = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(otherDocumentName.c_str())) {
+            App::GetApplication().closeDocument(otherDocumentName.c_str());
+        }
+    });
+    auto& application = App::GetApplication();
+    auto* first = _document->getObject("SourceA");
+    auto* second = otherDocument->addObject<App::FeatureTest>("PeerTransactionTarget");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    _document->clearUndos();
+    otherDocument->clearUndos();
+
+    const int firstId = _document->setActiveTransaction(
+        App::TransactionName {.name = "first closing", .temporary = false});
+    const int secondId = otherDocument->setActiveTransaction(
+        App::TransactionName {.name = "second closing", .temporary = false});
+    ASSERT_NE(firstId, App::NullTransaction);
+    ASSERT_NE(secondId, App::NullTransaction);
+    ASSERT_NE(firstId, secondId);
+    first->Label.setValue("first changed");
+    second->Label.setValue("second changed");
+    ASSERT_TRUE(_document->hasPendingTransaction());
+    ASSERT_TRUE(otherDocument->hasPendingTransaction());
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool firstEntered = false;
+    bool secondEntered = false;
+    bool releaseFirst = false;
+    bool releaseSecond = false;
+    bool reentrantResult = true;
+    bool reentrantCalled = false;
+
+    const fastsignals::scoped_connection firstConnection =
+        _document->signalCommitTransaction.connect([&](const App::Document&) {
+            {
+                std::unique_lock lock(mutex);
+                firstEntered = true;
+                changed.notify_all();
+                changed.wait(lock, [&] { return releaseFirst; });
+            }
+            reentrantCalled = true;
+            reentrantResult = application.closeActiveTransaction(
+                App::TransactionCloseMode::Commit, firstId);
+            {
+                std::lock_guard lock(mutex);
+                releaseSecond = true;
+            }
+            changed.notify_all();
+        });
+    const fastsignals::scoped_connection secondConnection =
+        otherDocument->signalCommitTransaction.connect([&](const App::Document&) {
+            std::unique_lock lock(mutex);
+            secondEntered = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return releaseSecond; });
+        });
+
+    auto firstClose = std::async(std::launch::async, [&] {
+        return application.closeActiveTransaction(
+            App::TransactionCloseMode::Commit, firstId);
+    });
+    const auto releaseWorkers = qScopeGuard([&] {
+        {
+            std::lock_guard lock(mutex);
+            releaseFirst = true;
+            releaseSecond = true;
+        }
+        changed.notify_all();
+    });
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(
+            lock, tests::scaledTimeout(std::chrono::seconds(30)),
+            [&] { return firstEntered; }));
+    }
+    auto secondClose = std::async(std::launch::async, [&] {
+        return application.closeActiveTransaction(
+            App::TransactionCloseMode::Commit, secondId);
+    });
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(
+            lock, tests::scaledTimeout(std::chrono::seconds(30)),
+            [&] { return secondEntered; }));
+        releaseFirst = true;
+    }
+    changed.notify_all();
+
+    EXPECT_TRUE(firstClose.get());
+    EXPECT_TRUE(secondClose.get());
+    EXPECT_TRUE(reentrantCalled);
+    EXPECT_FALSE(reentrantResult);
+    EXPECT_FALSE(application.transactionIsActive(firstId));
+    EXPECT_FALSE(application.transactionIsActive(secondId));
+    EXPECT_FALSE(_document->hasPendingTransaction());
+    EXPECT_FALSE(otherDocument->hasPendingTransaction());
+}
+
+TEST_F(DocumentCollaborationConcurrencyTest,
+       globalTransactionOpenSerializesAgainstConcurrentCloseCompletion)
+{
+    auto& application = App::GetApplication();
+    if (const int existing = application.getGlobalTransaction();
+        existing != App::NullTransaction) {
+        ASSERT_TRUE(application.abortTransaction(existing));
+    }
+    auto* target = _document->getObject("SourceA");
+    ASSERT_NE(target, nullptr);
+    _document->clearUndos();
+    int initialId = App::NullTransaction;
+    int peerId = App::NullTransaction;
+    int firstId = App::NullTransaction;
+    const auto cleanup = qScopeGuard([&] {
+        for (const int id : {firstId, peerId, initialId}) {
+            if (id != App::NullTransaction) {
+                application.abortTransaction(id);
+            }
+        }
+    });
+    initialId = application.openGlobalTransaction(
+        App::TransactionName {.name = "initial global", .temporary = false});
+    ASSERT_NE(initialId, App::NullTransaction);
+    target->Label.setValue("initial global changed");
+    ASSERT_TRUE(_document->hasPendingTransaction());
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool initialCommitEntered = false;
+    bool releaseInitial = false;
+    const fastsignals::scoped_connection connection =
+        _document->signalCommitTransaction.connect([&](const App::Document&) {
+            std::unique_lock lock(mutex);
+            initialCommitEntered = true;
+            changed.notify_all();
+            changed.wait(lock, [&] { return releaseInitial; });
+        });
+
+    auto opening = std::async(std::launch::async, [&] {
+        return application.openGlobalTransaction(
+            App::TransactionName {.name = "opened first", .temporary = false});
+    });
+    const auto releaseOpening = qScopeGuard([&] {
+        {
+            std::lock_guard lock(mutex);
+            releaseInitial = true;
+        }
+        changed.notify_all();
+    });
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(
+            lock, tests::scaledTimeout(std::chrono::seconds(30)),
+            [&] { return initialCommitEntered; }));
+    }
+    peerId = application.openGlobalTransaction(
+        App::TransactionName {.name = "opened peer", .temporary = false});
+    ASSERT_NE(peerId, App::NullTransaction);
+    ASSERT_NE(peerId, initialId);
+    {
+        std::lock_guard lock(mutex);
+        releaseInitial = true;
+    }
+    changed.notify_all();
+    firstId = opening.get();
+    ASSERT_NE(firstId, App::NullTransaction);
+    ASSERT_NE(firstId, peerId);
+
+    EXPECT_EQ(application.getGlobalTransaction(), firstId);
+    EXPECT_EQ(application.getTransactionName(firstId), "opened first");
+    EXPECT_TRUE(application.transactionIsActive(firstId));
+    EXPECT_FALSE(application.transactionIsActive(peerId));
+    EXPECT_FALSE(_document->hasPendingTransaction());
+}
+
+TEST_F(DocumentCollaborationConcurrencyTest,
+       globalTransactionOpenRenamesTemporaryTransaction)
+{
+    auto& application = App::GetApplication();
+    if (const int existing = application.getGlobalTransaction();
+        existing != App::NullTransaction) {
+        ASSERT_TRUE(application.abortTransaction(existing));
+    }
+    int tempId = App::NullTransaction;
+    const auto cleanup = qScopeGuard([&] {
+        if (tempId != App::NullTransaction) {
+            application.abortTransaction(tempId);
+        }
+    });
+    tempId = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary", .temporary = true});
+    ASSERT_NE(tempId, App::NullTransaction);
+    const int renamedId = application.openGlobalTransaction(
+        App::TransactionName {.name = "", .temporary = false});
+    EXPECT_EQ(renamedId, tempId);
+    EXPECT_EQ(application.getGlobalTransaction(), tempId);
+    EXPECT_EQ(application.getTransactionName(tempId), "Command");
+    EXPECT_FALSE(application.transactionTmpName(tempId));
+    EXPECT_TRUE(application.abortTransaction(tempId));
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+}
+
+TEST_F(DocumentCollaborationConcurrencyTest,
+       defaultCloseResolvesActiveDocumentBookingThenGlobalTransaction)
+{
+    auto& application = App::GetApplication();
+    auto* target = _document->getObject("SourceA");
+    ASSERT_NE(target, nullptr);
+    _document->clearUndos();
+    const auto restoreActiveDocument = qScopeGuard([&] {
+        application.setActiveDocument(_document);
+    });
+    application.setActiveDocument(_document);
+    const int documentId = _document->setActiveTransaction(
+        App::TransactionName {.name = "default document close", .temporary = false});
+    ASSERT_NE(documentId, App::NullTransaction);
+    const auto cleanupDocument = qScopeGuard([&] {
+        application.abortTransaction(documentId);
+    });
+    target->Label.setValue("default document changed");
+    ASSERT_TRUE(_document->hasPendingTransaction());
+    EXPECT_TRUE(application.closeActiveTransaction());
+    EXPECT_FALSE(application.transactionIsActive(documentId));
+    EXPECT_FALSE(_document->hasPendingTransaction());
+
+    if (const int existing = application.getGlobalTransaction();
+        existing != App::NullTransaction) {
+        ASSERT_TRUE(application.abortTransaction(existing));
+    }
+    const int globalId = application.openGlobalTransaction(
+        App::TransactionName {.name = "default global close", .temporary = false});
+    ASSERT_NE(globalId, App::NullTransaction);
+    const auto cleanupGlobal = qScopeGuard([&] {
+        application.abortTransaction(globalId);
+    });
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    EXPECT_TRUE(application.closeActiveTransaction(App::TransactionCloseMode::Abort));
+    EXPECT_FALSE(application.transactionIsActive(globalId));
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+}
+
+TEST_F(DocumentCollaborationConcurrencyTest,
+       globalTransactionOpenKeepsLockedCurrentTransaction)
+{
+    auto& application = App::GetApplication();
+    if (const int existing = application.getGlobalTransaction();
+        existing != App::NullTransaction) {
+        ASSERT_TRUE(application.abortTransaction(existing));
+    }
+    auto* target = _document->getObject("SourceA");
+    ASSERT_NE(target, nullptr);
+    _document->clearUndos();
+    const int busyId = application.openGlobalTransaction(
+        App::TransactionName {.name = "busy global", .temporary = false});
+    ASSERT_NE(busyId, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] {
+        _document->unlockTransaction();
+        application.abortTransaction(busyId);
+    });
+    target->Label.setValue("busy global changed");
+    ASSERT_TRUE(_document->hasPendingTransaction());
+    _document->lockTransaction();
+    const int keptId = application.openGlobalTransaction(
+        App::TransactionName {.name = "blocked replacement", .temporary = false});
+    EXPECT_EQ(keptId, busyId);
+    EXPECT_EQ(application.getGlobalTransaction(), busyId);
+    EXPECT_EQ(application.getTransactionName(busyId), "busy global");
+    EXPECT_TRUE(application.transactionIsActive(busyId));
+    _document->unlockTransaction();
+    EXPECT_TRUE(application.abortTransaction(busyId));
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+}
