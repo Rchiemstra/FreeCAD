@@ -28,7 +28,9 @@
 #include "AutoTransaction.h"
 #include "Application.h"
 #include "Document.h"
+#include "DocumentExecutionLane.h"
 #include "DocumentLifetimeSnapshot.h"
+#include "DocumentWouldBlock.h"
 #include "Transactions.h"
 
 
@@ -38,6 +40,30 @@ using namespace App;
 
 namespace
 {
+enum class TransactionOwnerAccess
+{
+    Direct,
+    Dispatch,
+};
+
+std::optional<TransactionOwnerAccess> transactionOwnerAccess(Document& document)
+{
+    if (!MainThreadSignalConfig::hasHooks() || document.isCollaborationOwnerThread()) {
+        return TransactionOwnerAccess::Direct;
+    }
+    if (!document.executionLane() || !DocumentWouldBlock::isGuiThread()) {
+        return std::nullopt;
+    }
+    return TransactionOwnerAccess::Dispatch;
+}
+
+void requireGlobalTransactionOwner()
+{
+    if (MainThreadSignalConfig::hasHooks() && !MainThreadSignalConfig::isMainThread()) {
+        throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+    }
+}
+
 auto admitDocuments(Application& application)
 {
     std::vector<std::unique_ptr<Internal::DocumentLifetimeAdmission>> admissions;
@@ -85,8 +111,20 @@ int Application::setActiveTransaction(TransactionName name)
     }
 
     if (_pActiveDoc != nullptr) {
+        const auto access = transactionOwnerAccess(*_pActiveDoc);
+        if (!access) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        if (*access == TransactionOwnerAccess::Dispatch) {
+            Document* document = _pActiveDoc;
+            return document->executionLane()->dispatchToOwner(
+                [document, name = std::move(name)]() mutable {
+                    return document->setActiveTransaction(std::move(name));
+                });
+        }
         return _pActiveDoc->setActiveTransaction(name);
     }
+    requireGlobalTransactionOwner();
     return openGlobalTransaction(name);
 }
 
@@ -224,7 +262,6 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     if (id == NullTransaction || id == currentlyClosingID) {
         return false;
     }
-    currentlyClosingID = id;
 
     // Capture identities without retaining admissions across callbacks. Observers
     // may close another participant before its turn.
@@ -232,7 +269,9 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     {
         Internal::DocumentLifetimeHandle handle;
         DocumentIdentity identity;
+        bool dispatch {false};
     };
+    bool ownsDocument = false;
     std::vector<Participant> participants;
     for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(*this)) {
         auto admission = handle.admit();
@@ -240,20 +279,19 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             continue;
         }
         auto* document = admission->document();
+        ownsDocument = ownsDocument || document->isCollaborationOwnerThread();
         if (document->getBookedTransactionID() != id) {
             continue;
         }
         if (document->isTransactionLocked() || document->transacting()) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
-            currentlyClosingID = 0;
             return false;
         }
         if (document->transacting()) {
             FC_LOG("pending " << (abort ? "abort" : "close") << " transaction");
-            currentlyClosingID = 0;
             return false;
         }
-        participants.push_back({handle, admission->identity()});
+        participants.push_back({handle, admission->identity(), false});
     }
 
     // A shared transaction ID does not provide atomic rollback or publication
@@ -263,9 +301,32 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         FC_WARN("cannot commit transaction " << id
                                                << " across multiple documents without a typed "
                                                   "atomic adapter");
-        currentlyClosingID = 0;
         return false;
     }
+
+    if (MainThreadSignalConfig::hasHooks()) {
+        if (participants.empty()) {
+            if (!MainThreadSignalConfig::isMainThread() && !ownsDocument) {
+                throw DocumentWouldBlock(
+                    "transaction control from a foreign thread is unavailable in the GUI");
+            }
+        }
+        else {
+            for (auto& participant : participants) {
+                auto admission = participant.handle.admit(participant.identity);
+                if (!admission) {
+                    continue;
+                }
+                const auto access = transactionOwnerAccess(*admission->document());
+                if (!access) {
+                    throw DocumentWouldBlock(
+                        "transaction control from a foreign thread is unavailable in the GUI");
+                }
+                participant.dispatch = (*access == TransactionOwnerAccess::Dispatch);
+            }
+        }
+    }
+    currentlyClosingID = id;
 
     std::string transactionName;
     {
@@ -289,11 +350,19 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             continue;
         }
         auto* doc = admission->document();
-        if (abort) {
-            doc->abortApplicationTransactionThroughCoordinator();
+        const auto closeDocument = [doc, abort]() {
+            if (abort) {
+                doc->abortApplicationTransactionThroughCoordinator();
+            }
+            else {
+                static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
+            }
+        };
+        if (participant.dispatch) {
+            doc->executionLane()->dispatchToOwner(closeDocument);
         }
         else {
-            static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
+            closeDocument();
         }
     }
     currentlyClosingID = 0;
