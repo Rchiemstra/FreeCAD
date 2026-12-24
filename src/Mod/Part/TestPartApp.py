@@ -177,6 +177,32 @@ class PartTestCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("PartTest")
 
+    def testOffsetSurfaceExplainsC0Corner(self):
+        surface = Part.BSplineSurface()
+        surface.buildFromPolesMultsKnots(
+            [[App.Vector(0, 0, 0), App.Vector(0, 10, 0)],
+             [App.Vector(5, 0, 0), App.Vector(5, 10, 0)],
+             [App.Vector(10, 0, 5), App.Vector(10, 10, 5)]],
+            [2, 1, 2], [2, 2], [0.0, 0.5, 1.0], [0.0, 1.0], False, False, 1, 1,
+        )
+        with self.assertRaises(Part.OCCError) as error:
+            Part.OffsetSurface(surface, 1.0)
+        self.assertIn("C1-continuous", str(error.exception))
+        self.assertIn("split at C0 knots", str(error.exception))
+        self.assertIn("no C1 Surface", str(error.exception))
+
+    def testToroidRadiusErrorSuggestsAlternatives(self):
+        toroid = Part.Toroid()
+        with self.assertRaises(RuntimeError) as error:
+            toroid.MinorRadius = toroid.MajorRadius + 1.0
+        self.assertIn("Minor radius must be positive and lower than major radius", str(error.exception))
+        self.assertIn("Part.makeTorus", str(error.exception))
+        self.assertIn("surface of revolution", str(error.exception))
+        with self.assertRaises(RuntimeError) as error:
+            toroid.MajorRadius = toroid.MinorRadius / 2.0
+        self.assertIn("Major radius must be positive and higher than minor radius", str(error.exception))
+        self.assertIn("Part.makeTorus", str(error.exception))
+
     def testBoxCase(self):
         self.Box = self.Doc.addObject("Part::Box", "Box")
         self.Doc.recompute()
