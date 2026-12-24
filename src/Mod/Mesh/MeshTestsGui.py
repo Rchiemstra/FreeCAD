@@ -36,22 +36,32 @@ class PivyTestCases(unittest.TestCase):
         self._pick_action.apply(view.getSoRenderManager().getSceneGraph())
         return self._pick_action.getPickedPoint()
 
-    def _wait_for_scene(self, predicate, timeout_ms=5000):
+    def _wait_for_scene(self, node, predicate, timeout_ms=5000):
         from PySide import QtCore
 
         loop = QtCore.QEventLoop()
-        poll = QtCore.QTimer()
         deadline = QtCore.QTimer()
-        poll.setInterval(10)
         deadline.setSingleShot(True)
-        poll.timeout.connect(lambda: predicate() and loop.quit())
         deadline.timeout.connect(loop.quit)
-        poll.start()
-        deadline.start(timeout_ms)
-        loop.exec()
-        poll.stop()
-        deadline.stop()
-        return predicate()
+        result = [None]
+
+        def observe(*_args):
+            result[0] = predicate()
+            if result[0] and loop.isRunning():
+                loop.quit()
+
+        sensor = coin.SoNodeSensor(observe, None)
+        sensor.setPriority(0)
+        sensor.attach(node)
+        try:
+            observe()
+            if not result[0]:
+                deadline.start(timeout_ms)
+                loop.exec()
+        finally:
+            deadline.stop()
+            sensor.detach()
+        return result[0]
 
     def _scene_diagnostics(self, view, base_triangles=0):
         feature = self.doc.ActiveObject
@@ -72,9 +82,19 @@ class PivyTestCases(unittest.TestCase):
         planarMeshObject = self._mesh_points()
         self._show_mesh(planarMeshObject)
         view = FreeCADGui.ActiveDocument.ActiveView.getViewer()
+        # Queue a visibility transition to wait on a delayed scene change.
+        feature = self.doc.ActiveObject
+        feature.ViewObject.Visibility = False
+        FreeCADGui.updateGui()
+        from PySide import QtCore
+        QtCore.QTimer.singleShot(
+            0, lambda: setattr(feature.ViewObject, "Visibility", True)
+        )
         # Live Coin catches up with a committed recompute on a later event
         # loop pass, so wait for the mesh to become pickable.
-        pp = self._wait_for_scene(lambda: self._ray_pick(view))
+        pp = self._wait_for_scene(
+            view.getSoRenderManager().getSceneGraph(), lambda: self._ray_pick(view)
+        )
         self.assertIsNotNone(pp, self._scene_diagnostics(view))
         det = pp.getDetail()
         self.assertEqual(det.getTypeId(), coin.SoFaceDetail.getClassTypeId())
@@ -95,7 +115,7 @@ class PivyTestCases(unittest.TestCase):
             pc.apply(view.getSceneGraph())
             return pc.getTriangleCount() - pre_mesh_tc
 
-        mesh_tc = self._wait_for_scene(mesh_triangles)
+        mesh_tc = self._wait_for_scene(view.getSceneGraph(), mesh_triangles)
         self.assertEqual(mesh_tc, 2, self._scene_diagnostics(view, pre_mesh_tc))
 
     def test_merge_mesh_command(self):
