@@ -881,7 +881,7 @@ bool DocumentRecomputeCoordinator::poll(const DocumentRecomputeId id)
             node.state = DocumentRecomputeFeatureState::Committing;
             node.diagnostic = commit.message;
             node.executed = false;
-            changed = true;
+            // A retained payload made no progress; other nodes may have changed.
             // Return to the owner pump so GUI refresh and cancellation can
             // progress. The next poll revalidates session, lifetime and revision.
             continue;
