@@ -71,3 +71,5 @@ class MeshPartWorkbench(Workbench):
 
 
 # Gui.addWorkbench(MeshPartWorkbench())
+
+FreeCAD.__unit_test__ += ["MeshPartTestsGui"]

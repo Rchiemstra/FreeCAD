@@ -233,6 +233,9 @@ class Document(PropertyContainer):
         """
         Open a new Undo/Redo transaction.
 
+        In the GUI, call from the GUI or document owner thread; other threads
+        raise DocumentWouldBlock rather than wait for the owner.
+
         This function no long creates a new transaction, but calls
         FreeCAD.setActiveTransaction(name) instead, which will auto creates a
         transaction with the given name when any change happened in any opened document.
@@ -243,13 +246,19 @@ class Document(PropertyContainer):
 
     def abortTransaction(self) -> None:
         """
-        Abort an Undo/Redo transaction (rollback)
+        Abort an Undo/Redo transaction (rollback).
+
+        In the GUI, call from the GUI or document owner thread; other threads
+        raise DocumentWouldBlock rather than wait for the owner.
         """
         ...
 
     def commitTransaction(self) -> None:
         """
-        Commit an Undo/Redo transaction
+        Commit an Undo/Redo transaction.
+
+        In the GUI, call from the GUI or document owner thread; other threads
+        raise DocumentWouldBlock rather than wait for the owner.
         """
         ...
 

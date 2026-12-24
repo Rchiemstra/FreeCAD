@@ -11,13 +11,21 @@
 #include <App/DocumentObject.h>
 #include <App/FeatureTest.h>
 #include <App/MutationClassification.h>
+#include <Base/Exception.h>
 #include <Base/Interpreter.h>
+#include <Base/Tools.h>
 #include <Gui/Application.h>
+#include <Gui/Control.h>
+#include <Gui/DockWindowManager.h>
 #include <Gui/Document.h>
 #include <Gui/DocumentExecutionIngress.h>
+#include <Gui/MainWindow.h>
+#include <Gui/MDIView.h>
 #include <Gui/ViewProviderDocumentObject.h>
 
+#include <atomic>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace
@@ -76,6 +84,99 @@ protected:
         _document = nullptr;
     }
 
+    void expectWorkbenchEditAdmissionRefused(const char* guiModule,
+                                             const char* testModule,
+                                             const char* testClass,
+                                             const char* testMethod,
+                                             std::string_view propertyName,
+                                             std::string_view objectPrefix,
+                                             const char* setup = "_edit_guard_case.setUp()")
+    {
+        auto& interpreter = Base::Interpreter();
+        const auto availability = std::string("import importlib.util\n")
+            + "available = 'yes' if importlib.util.find_spec('" + guiModule
+            + "') and importlib.util.find_spec('" + testModule + "') else 'no'\n";
+        if (interpreter.runStringWithKey(availability.c_str(), "available") != "yes") {
+            GTEST_SKIP() << guiModule << " is not built";
+        }
+        interpreter.runString("import FreeCAD as App, FreeCADGui as Gui");
+        if (!Gui::getMainWindow()) {
+            new Gui::MainWindow;
+        }
+        if (!Gui::Control().taskPanel()) {
+            auto* manager = Gui::DockWindowManager::instance();
+            auto* tasks = manager->findRegisteredDockWindow("Std_TaskView");
+            ASSERT_NE(tasks, nullptr);
+            ASSERT_NE(manager->addDockWindow("Tasks", tasks, Qt::RightDockWidgetArea), nullptr);
+        }
+        const auto create = std::string("import ") + testModule + "\n"
+            + "_edit_guard_case = " + testModule + "." + testClass + "('" + testMethod + "')\n";
+        ASSERT_NO_THROW(interpreter.runString(create.c_str()));
+        auto cleanup = Base::ScopeGuard([&] {
+            try {
+                interpreter.runString(
+                    "try:\n    if hasattr(_edit_guard_case, 'doc'):\n        _edit_guard_case.tearDown()\n"
+                    "finally:\n    _edit_guard_case.doCleanups()\n    del _edit_guard_case\n");
+            }
+            catch (const Base::Exception& error) {
+                ADD_FAILURE() << error.what();
+            }
+            catch (const std::exception& error) {
+                ADD_FAILURE() << error.what();
+            }
+        });
+        try {
+            interpreter.runString(setup);
+        }
+        catch (const Base::Exception& error) {
+            FAIL() << error.what();
+        }
+        const auto name = interpreter.runStringWithKey(
+            "document_name = _edit_guard_case.doc.Name", "document_name");
+        auto* document = App::GetApplication().getDocument(name.c_str());
+        ASSERT_NE(document, nullptr);
+        auto* guiDocument = Gui::Application::Instance->getDocument(document);
+        ASSERT_NE(guiDocument, nullptr);
+        Gui::Application::Instance->setActiveDocument(guiDocument);
+        if (auto* view = guiDocument->getActiveView()) {
+            Gui::getMainWindow()->setActiveWindow(view);
+        }
+
+        std::atomic<unsigned> observed {0};
+        std::atomic<unsigned> refused {0};
+        fastsignals::scoped_connection observer = App::GetApplication().signalBeforeChangeObject.connect(
+            [&](const App::DocumentObject& object, const App::Property& property) {
+                const auto* objectName = object.getNameInDocument();
+                const auto* propName = property.getName();
+                if (object.getDocument() != document || !objectName || !propName
+                    || propertyName != propName || !std::string_view(objectName).starts_with(objectPrefix)) {
+                    return;
+                }
+                ++observed;
+                try {
+                    App::beginAtomicPresentationMutationTarget(*document);
+                    // This is an admission probe only. If a guard is missing,
+                    // release the admitted target immediately without mutating it.
+                    App::endAtomicPresentationMutationTarget(*document);
+                }
+                catch (const Base::RuntimeError& error) {
+                    if (std::string_view(error.what()).find("property setter is active")
+                        != std::string_view::npos) {
+                        ++refused;
+                    }
+                }
+            });
+        const auto run = std::string("_edit_guard_case.") + testMethod + "()";
+        try {
+            interpreter.runString(run.c_str());
+        }
+        catch (const Base::Exception& error) {
+            FAIL() << error.what();
+        }
+        EXPECT_GT(observed.load(), 0U);
+        EXPECT_EQ(refused.load(), observed.load());
+    }
+
     std::string _docName;
     App::Document* _document {nullptr};
     Gui::Document* _guiDocument {nullptr};
@@ -99,6 +200,28 @@ TEST_F(PropertyMutationFrameStateGuiTest, DirectCloseIngressRespectsActiveMutati
     EXPECT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
     EXPECT_EQ(App::GetApplication().getDocument(_docName.c_str()), nullptr);
     _document = nullptr;
+}
+
+TEST_F(PropertyMutationFrameStateGuiTest, MeshPartTrimRefusesAtomicTargetDuringEdit)
+{
+    expectWorkbenchEditAdmissionRefused("MeshPartGui", "MeshPartTestsGui", "TrimByPlaneTest",
+                                       "test_trim_below", "Mesh", "Mesh");
+}
+
+TEST_F(PropertyMutationFrameStateGuiTest, PointsMergeRefusesAtomicTargetDuringEdit)
+{
+    // The native GUI runner does not initialize Python workbenches. Import the
+    // actual command module and establish the same test document directly.
+    expectWorkbenchEditAdmissionRefused("PointsGui", "PointsTestsGui", "PointsCommandTests",
+                                       "test_merge_point_clouds", "Points", "Merged",
+                                       "import PointsGui\n_edit_guard_case.doc = App.newDocument('PointsCommandTest')");
+}
+
+TEST_F(PropertyMutationFrameStateGuiTest, ReverseEngineeringRefusesAtomicTargetDuringEdit)
+{
+    expectWorkbenchEditAdmissionRefused("ReverseEngineeringGui", "ReverseEngineeringTestsGui",
+                                       "TaskSegmentationTest", "test_unused_mesh_from_automatic_segmentation",
+                                       "Mesh", "Unused");
 }
 
 TEST_F(PropertyMutationFrameStateGuiTest, DetachedViewProviderGuardDocumentIsNull)
