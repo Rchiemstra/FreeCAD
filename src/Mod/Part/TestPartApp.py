@@ -1506,3 +1506,89 @@ class PartShapeCacheRestrictedCases(unittest.TestCase):
         result = self.doc.commitCompatibilityMutation(read_shape)
         self.assertTrue(result["committed"], result)
         self.assertEqual(len(shapes[0].Solids), 1)
+
+
+class ShapeFixFaceToleranceWarningTests(unittest.TestCase):
+    def run_warning_case(self, radius):
+        # ConsoleObserverStd writes warnings at the C file-descriptor level;
+        # isolate capture in a child rather than redirecting the suite's stderr.
+        import json
+        import os
+        import re
+        import subprocess
+        import tempfile
+        import sys
+
+        script = """
+import json, math, FreeCAD as App, Part
+App.Console.SetStatus('Console', 'Wrn', True)
+surface = Part.Cylinder()
+surface.Radius = 10
+boundary = Part.Cylinder()
+boundary.Radius = {radius!r}
+wire = boundary.toShape(0, math.pi, 0, 5).OuterWire
+fix = Part.ShapeFix.Face(surface, 1e-7, True)
+fix.MaxTolerance = 0.0001
+fix.add(wire)
+status = fix.perform()
+face = fix.face()
+print('SHAPEFIX_REPORT=' + json.dumps({{
+    'status': status, 'valid': face.isValid(),
+    'max_tolerance': max(edge.Tolerance for edge in face.Edges),
+}}))
+""".format(radius=radius)
+        executable_name = "FreeCADCmd.exe" if sys.platform.startswith("win") else "FreeCADCmd"
+        candidates = [
+            os.path.join(FreeCAD.getHomePath(), "bin", executable_name),
+            os.path.join(os.path.dirname(sys.executable), executable_name),
+            os.path.join(FreeCAD.getHomePath(), "bin", executable_name.lower()),
+        ]
+        executable = next((path for path in candidates if os.path.isfile(path)), candidates[0])
+        with tempfile.TemporaryDirectory(dir=os.environ.get("FREECAD_USER_HOME")) as directory:
+            path = os.path.join(directory, "shapefix_warning.py")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(script)
+            home = os.path.join(directory, "home")
+            os.mkdir(home)
+            env = dict(os.environ, FREECAD_USER_HOME=home)
+            result = subprocess.run(
+                [executable, path], env=env, text=True,
+                capture_output=True, timeout=60, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        match = re.search(r"SHAPEFIX_REPORT=(\{[^\n]*\})", result.stdout)
+        self.assertIsNotNone(match, result.stdout + result.stderr)
+        return json.loads(match.group(1)), result.stderr
+
+    def test_on_surface_and_off_surface_warning(self):
+        good, good_stderr = self.run_warning_case(10.0)
+        self.assertIsInstance(good["status"], bool)
+        self.assertTrue(good["valid"])
+        self.assertLessEqual(good["max_tolerance"], 0.0001)
+        self.assertNotIn("ShapeFix.Face: largest edge tolerance", good_stderr)
+
+        bad, bad_stderr = self.run_warning_case(10.5)
+        self.assertTrue(bad["status"])
+        self.assertTrue(bad["valid"])
+        self.assertGreater(bad["max_tolerance"], 0.49)
+        import re
+        warning = re.search(
+            r"ShapeFix\.Face: largest edge tolerance ([0-9.eE+-]+) exceeds MaxTolerance ([0-9.eE+-]+)",
+            bad_stderr,
+        )
+        self.assertIsNotNone(warning, bad_stderr)
+        self.assertAlmostEqual(float(warning.group(1)), bad["max_tolerance"], delta=1e-5)
+        self.assertAlmostEqual(float(warning.group(2)), 0.0001)
+
+    def test_seam_replacement_documents_shared_edge_count(self):
+        surface = Part.Cylinder()
+        surface.Radius = 10
+        edges = [Part.makeCircle(10, FreeCAD.Vector(0, 0, z)) for z in (0, 5)]
+        fix = Part.ShapeFix.Face(surface, 1e-7, True)
+        for edge in edges:
+            fix.add(Part.Wire([edge]))
+        before = fix.face().Edges
+        self.assertEqual(sum(any(edge.isSame(current) for current in before) for edge in edges), 2)
+        self.assertIsInstance(fix.perform(), bool)
+        after = fix.result().Edges
+        self.assertEqual(sum(any(edge.isSame(current) for current in after) for edge in edges), 0)
