@@ -227,6 +227,13 @@ protected:
             auto lane = current->executionLane()->shared_from_this();
             Gui::AutoSaver::instance()->cancelRecoveryWrite(*current);
             EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
+            // The lane reports idle while the writer's dispatch is still unwinding,
+            // and a GUI close is refused until that dispatch is released. This later
+            // dispatch completes only after the lane has released both of them.
+            const auto released = lane->postToOwner([] {});
+            EXPECT_TRUE(processEventsUntil([&] {
+                return released.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            }));
         }
         document = App::GetApplication().getDocument(documentName.c_str());
         if (document) {

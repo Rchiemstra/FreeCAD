@@ -30,6 +30,7 @@
 
 #include <Base/Observer.h>
 #include <Base/Parameter.h>
+#include <FCGlobal.h>
 
 namespace App
 {
@@ -41,7 +42,7 @@ namespace Gui
 
 struct NotificationAreaP;
 
-class NotificationArea: public QPushButton
+class GuiExport NotificationArea: public QPushButton
 {
     enum class TrayIcon
     {
@@ -77,8 +78,9 @@ public:
 
 private:
     void showInNotificationArea();
+    void pushNotificationOnGui(const QString& notifiername, const QString& message, Base::LogStyle level);
     bool confirmationRequired(Base::LogStyle level);
-    void showConfirmationDialog(const QString& notifiername, const QString& message);
+    bool showConfirmationDialog(const QString& notifiername, const QString& message);
     void slotRestoreFinished(const App::Document&);
     void cleanupNotificationsPanel();
     void updateUnreadIndicator();

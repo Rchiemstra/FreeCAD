@@ -108,6 +108,7 @@ public:
         void clear();
         TopoShape getTopoShape(const TopoShape& parent, int index);
         std::vector<TopoShape> getTopoShapes(const TopoShape& parent);
+        /// The caller holds the cacheMutex of the owner.
         TopoDS_Shape stripLocation(const TopoDS_Shape& parent, const TopoDS_Shape& child);
         int find(const TopoDS_Shape& parent, const TopoDS_Shape& subShape);
         TopoDS_Shape find(const TopoDS_Shape& parent, int index);
@@ -120,6 +121,17 @@ public:
     explicit TopoShapeCache(const TopoDS_Shape& tds);
     void insertRelation(const ShapeRelationKey& key, const QVector<Data::MappedElement>& value);
     bool isTouched(const TopoDS_Shape& tds) const;
+
+    /// Access to cachedElementMap and subLocation while other threads may copy a
+    /// TopoShape with this cache. Every such copy stores its element map here.
+    Data::ElementMapPtr getElementMap() const;
+    bool hasElementMap() const;
+    void setElementMap(const Data::ElementMapPtr& elementMap);
+    TopLoc_Location getSubLocation() const;
+
+    /// Drop the sub shapes that belong to an older element map.
+    void clearSubShapes();
+
     Ancestry& getAncestry(TopAbs_ShapeEnum type);
     int countShape(TopAbs_ShapeEnum type);
     int findShape(const TopoDS_Shape& parent, const TopoDS_Shape& subShape);
@@ -144,9 +156,10 @@ public:
     std::map<ShapeRelationKey, QVector<Data::MappedElement>> relations;
 
 private:
-    // TopoShape copies share this cache. Protect lazy topology-map construction;
-    // other mutable cache state still requires caller synchronization.
-    std::mutex initializationMutex;
+    // TopoShape copies share this cache, also between threads. Protects the element
+    // map, the locations and the ancestry cache; relations still require caller
+    // synchronization.
+    mutable std::mutex cacheMutex;
 };
 
 }  // namespace Part

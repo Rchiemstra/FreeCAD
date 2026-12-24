@@ -609,6 +609,43 @@ class ScoringScopeTests(unittest.TestCase):
 
 
 class NinjaAndCompileTests(unittest.TestCase):
+    def test_instrumented_library_selects_both_qt_and_google_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            (build / "tests").mkdir()
+            edges = {}
+            for name in ("Gui_tests_run", "PropertyItem_Tests_run", "Other_Tests_run"):
+                output = f"tests/{name}"
+                (build / output).touch()
+                library = "libOther.so" if name == "Other_Tests_run" else "libFreeCADGui.so"
+                edges[output] = gate.NinjaEdge(output, "LINK", ["main.o"], {}, [library])
+            binaries = gate.relevant_test_binaries(build, edges, ["lib/libFreeCADGui.so"], set())
+            self.assertCountEqual([path.name for path in binaries], ["Gui_tests_run", "PropertyItem_Tests_run"])
+
+    def test_native_runner_uses_each_framework_and_checks_results(self):
+        build = Path("/build")
+        qt = build / "tests" / "PropertyItem_Tests_run"
+        gtest = build / "tests" / "App_tests_run"
+        env = {"PATH": "/bin", "QT_QPA_PLATFORM": "xcb"}
+        with mock.patch.object(gate, "_run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "Totals: 5 passed, 0 failed, 1 skipped\n", "")
+            self.assertEqual(gate.run_native_test(qt, build, env), 3)
+            self.assertEqual(run.call_args.args[0], [str(qt)])
+            self.assertEqual(run.call_args.kwargs["cwd"], build)
+            self.assertEqual(run.call_args.kwargs["env"]["QT_QPA_PLATFORM"], "offscreen")
+            for summary in ("", "Totals: 2 passed, 0 failed, 0 skipped", "Totals: 5 passed, 1 failed, 0 skipped"):
+                run.return_value = subprocess.CompletedProcess([], 0, summary, "")
+                self.assertEqual(gate.run_native_test(qt, build, env), 0)
+            run.return_value = subprocess.CompletedProcess([], 0, "[==========] 4 tests from 1 test suite ran.", "")
+            self.assertEqual(gate.run_native_test(gtest, build, env), 4)
+            self.assertEqual(run.call_args.args[0], [str(gtest), "--gtest_brief=1"])
+            self.assertEqual(run.call_args.kwargs["cwd"], Path("/tmp"))
+            self.assertEqual(run.call_args.kwargs["env"]["PATH"].split(os.pathsep)[0], str(gtest.parent))
+            self.assertEqual(env, {"PATH": "/bin", "QT_QPA_PLATFORM": "xcb"})
+            run.return_value = subprocess.CompletedProcess([], 0, "Totals: 5 passed, 0 failed, 0 skipped", "Coin error")
+            with self.assertRaises(ValueError):
+                gate.run_native_test(qt, build, env)
+
     def test_ninja_expansion_rewrites_objects_and_output(self):
         text = """
 rule CXX
@@ -1749,6 +1786,33 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         # atexit callbacks. The startup hook must save before this shortcut.
         with self.program.open("a", encoding="utf-8") as program:
             program.write("sys.stdout.flush()\ntry: sys.exit(0)\nexcept SystemExit as error: os._exit(error.code)\n")
+
+    def test_mesh_app_suite_uses_flat_copy_and_app_registration(self):
+        name = "src/Mod/Mesh/App/MeshTestsApp.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\n", encoding="utf-8")
+        built = self.build / "Mod/Mesh/MeshTestsApp.py"
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = built.with_name("Init.py")
+        init.write_text("FreeCAD.__unit_test__ += ['MeshTestsApp']\n", encoding="utf-8")
+        built.with_name("InitGui.py").write_text("FreeCAD.__unit_test__ += ['MeshTestsGui']\n", encoding="utf-8")
+        self.assertEqual(gate.freecad_python_targets(self.root, self.build, {name}),
+                         ({built.resolve(): name}, ["MeshTestsApp"]))
+        nested = self.build / "Mod/Mesh/App/MeshTestsApp.py"
+        nested.parent.mkdir()
+        nested.write_bytes(source.read_bytes())
+        built.write_text("stale\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "build copy does not match"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+        built.write_bytes(source.read_bytes())
+        nested.write_text("stale\n", encoding="utf-8")
+        self.assertEqual(gate.freecad_python_targets(self.root, self.build, {name}),
+                         ({built.resolve(): name}, ["MeshTestsApp"]))
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite']\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "no MeshTestsApp suite registered"):
+            gate.freecad_python_targets(self.root, self.build, {name})
 
     def test_selects_scored_freecad_files_and_content_verified_build_copies(self):
         test = self.root / "src/Mod/Draft/drafttests/test_widget.py"

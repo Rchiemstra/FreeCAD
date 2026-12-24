@@ -26,6 +26,7 @@
 #include <cmath>
 #include <format>
 #include <limits>
+#include <new>
 #include <numbers>
 #include <sstream>
 #include <string>
@@ -499,7 +500,7 @@ const Quantity Quantity::Gon                    ( 360.0 / 400.0         , Unit::
 // include the Scanner and the Parser for the 'Quantity's
 
 // NOLINTNEXTLINE
-Quantity QuantResult;
+static thread_local Quantity QuantResult;
 
 /* helper function for tuning number strings with groups in a locale agnostic way... */
 // NOLINTBEGIN
@@ -540,8 +541,9 @@ double num_change(char* yytext, char dez_delim, char grp_delim)
 #endif
 
 // error func
-void Quantity_yyerror(const char* errorinfo)
+void Quantity_yyerror(void* scanner, const char* errorinfo)
 {
+    (void)scanner;
     throw Base::ParserError(errorinfo);
 }
 
@@ -566,8 +568,11 @@ namespace QuantityParser
 // NOLINTNEXTLINE
 #define YYINITDEPTH 20
 // show parser the lexer method
-#define yylex QuantityLexer
-int QuantityLexer();
+int QuantityLexer(Quantity& yylval, void* yyscanner);
+static int yylex(Quantity* yylval, void* scanner)
+{
+    return QuantityLexer(*yylval, scanner);
+}
 
 // Parser, defined in Quantity.y
 // NOLINTNEXTLINE
@@ -579,26 +584,35 @@ int QuantityLexer();
 # include "Quantity.lex.c"
 #endif  // DOXYGEN_SHOULD_SKIP_THIS
 
-class StringBufferCleaner
+/// The state of the lexer for one input text.
+class Scanner
 {
 public:
-    explicit StringBufferCleaner(YY_BUFFER_STATE buffer)
-        : my_string_buffer {buffer}
-    {}
-    ~StringBufferCleaner()
+    explicit Scanner(const char* text)
     {
-        // free the scan buffer
-        yy_delete_buffer(my_string_buffer);
-        BEGIN(INITIAL);
+        if (yylex_init(&scanner) != 0) {
+            throw std::bad_alloc();
+        }
+        yy_scan_string(text, scanner);
+    }
+    ~Scanner()
+    {
+        // also frees the scan buffer
+        yylex_destroy(scanner);
     }
 
-    StringBufferCleaner(const StringBufferCleaner&) = delete;
-    StringBufferCleaner(StringBufferCleaner&&) = delete;
-    StringBufferCleaner& operator=(const StringBufferCleaner&) = delete;
-    StringBufferCleaner& operator=(StringBufferCleaner&&) = delete;
+    Scanner(const Scanner&) = delete;
+    Scanner(Scanner&&) = delete;
+    Scanner& operator=(const Scanner&) = delete;
+    Scanner& operator=(Scanner&&) = delete;
+
+    void* get() const
+    {
+        return scanner;
+    }
 
 private:
-    YY_BUFFER_STATE my_string_buffer;
+    void* scanner {nullptr};
 };
 
 }  // namespace QuantityParser
@@ -709,12 +723,11 @@ Quantity Quantity::parseUserInput(const std::string& string, const NumericLocale
 Quantity Quantity::parse(const std::string& string)
 {
     // parse from buffer
-    QuantityParser::YY_BUFFER_STATE my_string_buffer = QuantityParser::yy_scan_string(string.c_str());
-    QuantityParser::StringBufferCleaner cleaner(my_string_buffer);
-    // set the global return variables
+    QuantityParser::Scanner scanner(string.c_str());
+    // set the return variable of this thread
     QuantResult = Quantity(std::numeric_limits<double>::min());
     // run the parser
-    QuantityParser::yyparse();
+    QuantityParser::yyparse(scanner.get());
 
     return QuantResult;
 }

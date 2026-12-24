@@ -58,6 +58,31 @@ try:
         raise RuntimeError(f"chain final value mismatch: expected 60.5, got {final_val}")
     App.closeDocument(doc_chain.Name)
 
+    # Load Part/OCCT through a small, separate recompute before timed work.
+    doc_warmup = App.newDocument("PerfPartWarmup")
+    box_a = doc_warmup.addObject("Part::Box", "WarmupBoxA")
+    box_b = doc_warmup.addObject("Part::Box", "WarmupBoxB")
+    box_b.Placement.Base = App.Vector(1.0, 0.0, 0.0)
+    warmup_fuse = doc_warmup.addObject("Part::MultiFuse", "WarmupFuse")
+    warmup_fuse.Shapes = [box_a, box_b]
+    t0 = time.perf_counter()
+    doc_warmup.recompute()
+    part_warmup_sec = time.perf_counter() - t0
+    if warmup_fuse.Shape.isNull() or warmup_fuse.Shape.Volume <= 0:
+        raise RuntimeError("invalid warmup fused solid")
+    # Exercise save/reopen separately before measuring the real roundtrip.
+    warmup_path = scratch / "perf_warmup.FCStd"
+    t0 = time.perf_counter()
+    doc_warmup.saveAs(str(warmup_path))
+    App.closeDocument(doc_warmup.Name)
+    reopened_warmup = App.openDocument(str(warmup_path))
+    reopened_warmup.recompute()
+    save_reopen_warmup_sec = time.perf_counter() - t0
+    reopened_warmup_fuse = reopened_warmup.getObject("WarmupFuse")
+    if reopened_warmup_fuse is None or reopened_warmup_fuse.Shape.Volume <= 0:
+        raise RuntimeError("reopened warmup fused solid missing or empty")
+    App.closeDocument(reopened_warmup.Name)
+
     # 2. Part primitives + boolean fuse recompute throughput.
     doc_part = App.newDocument("PerfPart")
     t0 = time.perf_counter()
@@ -91,6 +116,8 @@ try:
 
     result["metrics"] = {
         "chain_recompute_sec": round(chain_sec, 4),
+        "part_warmup_sec": round(part_warmup_sec, 4),
+        "save_reopen_warmup_sec": round(save_reopen_warmup_sec, 4),
         "part_primitives_recompute_sec": round(part_sec, 4),
         "save_reopen_roundtrip_sec": round(roundtrip_sec, 4),
     }

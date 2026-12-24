@@ -1086,6 +1086,8 @@ private:
     std::vector<FileTypeItem> _mExportTypes;
     std::map<std::string,Document*> DocMap;
     mutable std::map<std::string,Document*> DocFileMap;
+    mutable std::mutex _documentPathCacheMutex;
+    mutable std::uint64_t _documentPathCacheGeneration {0};
     std::map<std::string,Base::Reference<ParameterManager>> mpcPramManager;
     std::map<std::string,std::string> &_mConfig;
     std::unique_ptr<CollaborationRegistry> _collaborationRegistry;

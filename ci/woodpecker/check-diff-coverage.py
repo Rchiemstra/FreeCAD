@@ -1368,7 +1368,7 @@ def relevant_test_binaries(
     seen = {path.resolve() for path in chosen}
     linked_names = {Path(item).name for item in linked_outputs}
     for edge in edges.values():
-        if not Path(edge.output).name.endswith("_tests_run"):
+        if not Path(edge.output).name.endswith(("_tests_run", "_Tests_run")):
             continue
         inputs = edge.explicit + edge.implicit
         if not (set(inputs) & objects or any(Path(item).name in linked_names for item in inputs)):
@@ -1382,6 +1382,29 @@ def relevant_test_binaries(
         chosen.append(path)
         seen.add(resolved)
     return chosen
+
+
+def run_native_test(binary: Path, build_dir: Path, env: dict[str, str]) -> int:
+    """Run the test framework selected by tests/CMakeLists.txt in its own environment."""
+    # QCoreApplication can resolve a bare argv[0] through PATH when a test
+    # starts an isolated copy of itself. Prefer the instrumented runner.
+    env = {**env, "PATH": str(binary.parent) + os.pathsep + env.get("PATH", os.defpath)}
+    qt_test = binary.name.endswith("_Tests_run")
+    command = [str(binary)]
+    if qt_test:
+        env["QT_QPA_PLATFORM"] = "offscreen"
+    else:
+        command.append("--gtest_brief=1")
+    cwd = Path("/tmp") if binary.name == "App_tests_run" else build_dir
+    proc = _run(command, cwd=cwd, env=env)
+    output = proc.stdout + proc.stderr
+    require_clean(output)
+    if qt_test:
+        # QtTest includes initTestCase and cleanupTestCase in the pass count.
+        # A suite with just those two callbacks has executed no test cases.
+        totals = re.search(r"^Totals:\s+(\d+) passed, 0 failed,", output, re.MULTILINE)
+        return max(0, int(totals[1]) - 2) if totals else 0
+    return gtest_cases_ran(output)
 
 
 def require_cpp_execution(gcda_files, executed_tests):
@@ -1634,6 +1657,14 @@ def freecad_python_targets(
                 raise RuntimeError(f"no FreeCADInitTests suite registered for {name}")
             registered = ["FreeCADInitTests"]
             built = build_dir / source
+        elif name == "src/Mod/Mesh/App/MeshTestsApp.py":
+            # MeshScripts flattens this resource, and its suite is registered
+            # by Init.py rather than the workbench's GUI suite in InitGui.py.
+            registered = registered_suites(build_dir / "Mod" / "Mesh" / "Init.py")
+            if "MeshTestsApp" not in registered:
+                raise RuntimeError(f"no MeshTestsApp suite registered for {name}")
+            registered = ["MeshTestsApp"]
+            built = build_dir / "Mod" / "Mesh" / "MeshTestsApp.py"
         else:
             if source.parts[:2] != ("src", "Mod") or len(source.parts) < 4:
                 raise RuntimeError(f"no module GUI suite for embedded Python: {name}")
@@ -1921,13 +1952,7 @@ def run_cpp_coverage(
     if not binaries and not suites:
         binaries = binaries_to_run(tree, lib_dir, linked_outputs)
     def run_binary(binary: Path) -> int:
-        proc = _run(
-            [str(binary), "--gtest_brief=1"],
-            cwd=Path("/tmp") if binary.name == "App_tests_run" else build_dir,
-            env=private_home(env, private / "home" / binary.name),
-        )
-        require_clean(proc.stdout + proc.stderr)
-        return gtest_cases_ran(proc.stdout + proc.stderr)
+        return run_native_test(binary, build_dir, private_home(env, private / "home" / binary.name))
 
     # gcov merges the counters of processes that share an object file under a
     # file lock, so the programs can run at the same time.

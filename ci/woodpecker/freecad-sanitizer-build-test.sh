@@ -73,6 +73,32 @@ case "$mode" in
     exit 2
     ;;
 esac
+
+# ThreadSanitizer accepts at most 28 random address bits here. With more, most
+# programs stop at start, before their first test (#1085). run_checked_gtest turns the
+# random layout off with setarch, but Docker's default profile refuses that
+# call, so then the host setting decides.
+check_tsan_address_layout() {
+  if setarch "$(uname -m)" -R true 2>/dev/null; then
+    return 0
+  fi
+  bits=$(cat "${FREECAD_MMAP_RND_BITS_FILE:-/proc/sys/vm/mmap_rnd_bits}" 2>/dev/null) || bits=""
+  case "$bits" in
+    ''|*[!0-9]*)
+      echo "WARN: cannot read vm.mmap_rnd_bits; ThreadSanitizer needs 28 or less on the CI host" >&2
+      ;;
+    *)
+      if [ "$bits" -gt 28 ]; then
+        echo "FATAL: the CI host has vm.mmap_rnd_bits=$bits, but ThreadSanitizer programs only start with 28 or less" >&2
+        echo "FATAL: run this on the host, not in the container: sudo sysctl -w vm.mmap_rnd_bits=28" >&2
+        return 1
+      fi
+      ;;
+  esac
+}
+if [ "$phase" = test ] && [ "$mode" = tsan ]; then
+  check_tsan_address_layout
+fi
 build_dir="${FREECAD_SANITIZER_BUILD_DIR:-$repo_root/build/$variant}"
 results=$(mktemp -d "/tmp/fc-${mode}.XXXXXX")
 
@@ -238,7 +264,7 @@ require_instrumented_integration() {
     exit 1
   fi
   echo "== [$mode] Python integration via instrumented FreeCADCmd =="
-  FREECAD_CMD="$cmd" FREECAD_INTEGRATION_JOBS=1 \
+  FREECAD_CMD="$cmd" FREECAD_INTEGRATION_JOBS=1 FREECAD_TEST_TIME_SCALE="${FREECAD_TEST_TIME_SCALE:-4}" \
     sh "$script_dir/freecad-integration-tests.sh"
 }
 
