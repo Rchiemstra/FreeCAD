@@ -97,6 +97,7 @@
 #include <Mod/Part/App/TopoShapeWirePy.h>
 
 #include "OCCError.h"
+#include "VolumeProperties.h"
 #include "PartPyCXX.h"
 #include "ShapeMapHasher.h"
 #include "TopoShapeMapper.h"
@@ -2921,7 +2922,7 @@ Py::Float TopoShapePy::getVolume() const
         throw Py::RuntimeError("shape is invalid");
     }
     GProp_GProps props;
-    BRepGProp::VolumeProperties(shape, props);
+    Part::Internal::volumeProperties(shape, props);
     return Py::Float(props.Mass());
 }
 

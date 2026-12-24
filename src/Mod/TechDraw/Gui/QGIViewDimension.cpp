@@ -34,6 +34,8 @@
 # include <QPainterPath>
 # include <QSvgGenerator>
 
+#include <QVariant>
+
 #include <App/Application.h>
 #include <Base/Console.h>
 #include <Base/Parameter.h>
@@ -284,6 +286,9 @@ void QGIViewDimension::updateView(bool update)
     //     m_refFlag->show();
     // }
 
+#if defined(FREECAD_TECHDRAW_REPLAY_TEST_API)
+    setProperty("_testViewUpdateCount", property("_testViewUpdateCount").toULongLong() + 1);
+#endif
     draw();
 }
 

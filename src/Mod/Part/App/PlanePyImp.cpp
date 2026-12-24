@@ -37,7 +37,7 @@
 
 #include "PlanePy.h"
 #include "PlanePy.cpp"
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -58,6 +58,7 @@ PyObject* PlanePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  // Python 
 
 // constructor method
 int PlanePy::PyInit(PyObject* args, PyObject* kwds)
+try
 {
     // plane and distance for offset
     PyObject* pPlane;
@@ -179,6 +180,10 @@ int PlanePy::PyInit(PyObject* args, PyObject* kwds)
         "   (as equation: Ax + By + Cz + D = 0.0)"
     );
     return -1;
+}
+catch (...)
+{
+    return translateConstructorException();
 }
 
 Py::Object PlanePy::getPosition() const

@@ -37,6 +37,7 @@ from Test.GuiRecompute import (
     close_document,
     recompute_document,
     save_document_as,
+    scaled_timeout,
     touch_on_owner_thread,
     undo_document,
     wait_for_mutation_ready,
@@ -57,6 +58,77 @@ class TestGuiDocument(unittest.TestCase):
         # Close the document
         if self.doc is not None and self.doc.Name in FreeCAD.listDocuments():
             close_document(self.doc)
+
+    def testForeignThreadPythonAddRemoveAreRefusedBeforeSideEffects(self):
+        target = self.doc.addObject("Part::Feature", "StructuralTarget")
+        before = tuple(obj.Name for obj in self.doc.Objects)
+        proxy_calls = []
+
+        class Proxy:
+            @property
+            def __object__(self):
+                proxy_calls.append("read __object__")
+                return None
+
+            def attach(self, obj):
+                proxy_calls.append("attach")
+
+        proxy = Proxy()
+        results = []
+        finished = threading.Event()
+
+        def worker():
+            try:
+                for name, action in (
+                    ("add", lambda: self.doc.addObject("Part::Feature", "ForeignObject")),
+                    ("add-invalid", lambda: self.doc.addObject("NotARegisteredType", "Invalid")),
+                    ("add-proxy", lambda: self.doc.addObject(
+                        "Part::FeaturePython", "ForeignProxy", proxy, None, True)),
+                    ("remove-name", lambda: self.doc.removeObject("StructuralTarget")),
+                    ("remove-missing", lambda: self.doc.removeObject("NoSuchObject")),
+                    ("remove-object", lambda: self.doc.removeObject(target)),
+                ):
+                    try:
+                        action()
+                    except Exception as error:
+                        results.append((name, error))
+                    else:
+                        results.append((name, None))
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        self.assertTrue(finished.wait(scaled_timeout(10)), "structural calls did not return")
+        thread.join(timeout=scaled_timeout(10))
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([name for name, _ in results],
+                         ["add", "add-invalid", "add-proxy", "remove-name",
+                          "remove-missing", "remove-object"])
+        for name, error in results:
+            with self.subTest(operation=name):
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn("foreign thread", str(error))
+        self.assertEqual(proxy_calls, [])
+        self.assertEqual(tuple(obj.Name for obj in self.doc.Objects), before)
+        self.assertIs(self.doc.getObject("StructuralTarget"), target)
+
+    def testGuiPythonAddRemoveAndUndoStillWork(self):
+        self.doc.UndoMode = 1
+        target = self.doc.addObject("Part::Feature", "GuiStructuralTarget")
+        self.doc.clearUndos()
+        self.doc.openTransaction("GUI remove")
+        self.doc.removeObject(target.Name)
+        self.doc.commitTransaction()
+        self.assertIsNone(self.doc.getObject("GuiStructuralTarget"))
+        undo_document(self.doc)
+        self.assertIsNotNone(self.doc.getObject("GuiStructuralTarget"))
+        self.doc.openTransaction("GUI add")
+        self.doc.addObject("Part::Feature", "GuiStructuralAdded")
+        self.doc.commitTransaction()
+        self.assertIsNotNone(self.doc.getObject("GuiStructuralAdded"))
+        undo_document(self.doc)
+        self.assertIsNone(self.doc.getObject("GuiStructuralAdded"))
 
     def testForeignThreadTransactionControlIsRefused(self):
         self.doc.UndoMode = 1
@@ -103,6 +175,29 @@ class TestGuiDocument(unittest.TestCase):
         self.doc.abortTransaction()
         self.assertEqual(target.Label, "changed in GUI transaction")
         self.assertEqual(self.doc.UndoNames, ["GUI transaction"])
+
+    def testCloseDocumentReportsFailedCommandImmediately(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from Test import GuiRecompute
+
+        handle = SimpleNamespace(
+            done=lambda: True,
+            status=lambda: {"kind": "Close", "state": "Failed",
+                            "diagnostic": "close refused by test", "terminal": True},
+        )
+        fake = SimpleNamespace(closeAsync=lambda: handle)
+        waits = []
+
+        def complete_once(predicate, timeout_seconds, describe=None):
+            waits.append(describe)
+            self.assertTrue(predicate())
+
+        with patch.object(FreeCAD, "getDocument", return_value=fake), \
+             patch.object(GuiRecompute, "_pump_gui_until", side_effect=complete_once):
+            with self.assertRaisesRegex(RuntimeError, "close refused by test"):
+                GuiRecompute.close_document(self.doc)
+        self.assertEqual(len(waits), 1)
 
     def testSaveAsRelabelRunsOnGuiThread(self):
         notifications = []

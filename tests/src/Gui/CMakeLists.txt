@@ -9,6 +9,7 @@ add_executable(ViewDropDocking_tests_run
         ViewDropDockingMain.cpp
         ViewDropDocking.cpp
         WslgMenu.cpp
+        ${CMAKE_SOURCE_DIR}/src/Gui/FreeCADStyle.cpp
         ${CMAKE_SOURCE_DIR}/src/Gui/WslgMenu.cpp
         OpenGLViewportResize.cpp
         ${CMAKE_SOURCE_DIR}/src/Gui/OpenGLViewportResize.cpp)
@@ -89,6 +90,7 @@ add_executable(Gui_tests_run
         SelectionTest.cpp
         SelectionPythonThread.cpp
         SelectionRecomputeDeletion.cpp
+        SplashScreenThreadDispatch.cpp
         SoMouseWheelEventTest.cpp
 )
 

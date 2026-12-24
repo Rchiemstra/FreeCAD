@@ -110,9 +110,98 @@ class ClosestCurveParameterTests(unittest.TestCase):
         self.assert_nearest(line, point, 3)
 
 
+class PartGeometryConstructorErrors(unittest.TestCase):
+    @staticmethod
+    def bounded_surface():
+        surface = Part.BSplineSurface()
+        surface.buildFromPolesMultsKnots(
+            [[App.Vector(0, 0, 0), App.Vector(0, 10, 0)],
+             [App.Vector(10, 0, 0), App.Vector(10, 10, 0)]],
+            [2, 2], [2, 2], [0.0, 1.0], [0.0, 1.0], False, False, 1, 1,
+        )
+        return surface
+
+    def test_valid_and_invalid_constructor_inputs(self):
+        surface = self.bounded_surface()
+        self.assertIsInstance(Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.0),
+                              Part.RectangularTrimmedSurface)
+        self.assertIsInstance(Part.RectangularTrimmedSurface(surface, 0.0, 1.0, True),
+                              Part.RectangularTrimmedSurface)
+        origin, normal, zero = App.Vector(), App.Vector(0, 0, 1), App.Vector()
+        self.assertIsInstance(Part.Circle(origin, normal, 2.0), Part.Circle)
+        self.assertIsInstance(Part.Plane(origin, normal), Part.Plane)
+        for make in (
+            lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.1),
+            lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.1, True),
+            lambda: Part.Circle(origin, zero, 2.0),
+            lambda: Part.Plane(origin, zero),
+        ):
+            with self.subTest(make=make):
+                with self.assertRaises(Part.OCCError) as error:
+                    make()
+                self.assertTrue(str(error.exception))
+        with self.assertRaises(TypeError):
+            Part.Circle("invalid")
+        with self.assertRaises(TypeError):
+            Part.Plane("invalid")
+
+    def test_constructor_errors_propagate_on_python_thread(self):
+        import threading
+
+        failures = []
+
+        def worker():
+            try:
+                surface = self.bounded_surface()
+                for make in (
+                    lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.1),
+                    lambda: Part.Circle(App.Vector(), App.Vector(), 1.0),
+                    lambda: Part.Plane(App.Vector(), App.Vector()),
+                ):
+                    try:
+                        make()
+                    except Part.OCCError:
+                        continue
+                    failures.append("constructor unexpectedly succeeded")
+            except Exception as error:
+                failures.append(repr(error))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive(), "constructor worker did not finish")
+        self.assertEqual(failures, [])
+
+
 class PartTestCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("PartTest")
+
+    def testOffsetSurfaceExplainsC0Corner(self):
+        surface = Part.BSplineSurface()
+        surface.buildFromPolesMultsKnots(
+            [[App.Vector(0, 0, 0), App.Vector(0, 10, 0)],
+             [App.Vector(5, 0, 0), App.Vector(5, 10, 0)],
+             [App.Vector(10, 0, 5), App.Vector(10, 10, 5)]],
+            [2, 1, 2], [2, 2], [0.0, 0.5, 1.0], [0.0, 1.0], False, False, 1, 1,
+        )
+        with self.assertRaises(Part.OCCError) as error:
+            Part.OffsetSurface(surface, 1.0)
+        self.assertIn("C1-continuous", str(error.exception))
+        self.assertIn("split at C0 knots", str(error.exception))
+        self.assertIn("no C1 Surface", str(error.exception))
+
+    def testToroidRadiusErrorSuggestsAlternatives(self):
+        toroid = Part.Toroid()
+        with self.assertRaises(RuntimeError) as error:
+            toroid.MinorRadius = toroid.MajorRadius + 1.0
+        self.assertIn("Minor radius must be positive and lower than major radius", str(error.exception))
+        self.assertIn("Part.makeTorus", str(error.exception))
+        self.assertIn("surface of revolution", str(error.exception))
+        with self.assertRaises(RuntimeError) as error:
+            toroid.MajorRadius = toroid.MinorRadius / 2.0
+        self.assertIn("Major radius must be positive and higher than minor radius", str(error.exception))
+        self.assertIn("Part.makeTorus", str(error.exception))
 
     def testBoxCase(self):
         self.Box = self.Doc.addObject("Part::Box", "Box")
@@ -1556,6 +1645,55 @@ class PartShapeCacheRestrictedCases(unittest.TestCase):
         result = self.doc.commitCompatibilityMutation(read_shape)
         self.assertTrue(result["committed"], result)
         self.assertEqual(len(shapes[0].Solids), 1)
+
+
+class RationalVolumePropertiesTests(unittest.TestCase):
+    """Rational NURBS retain the properties of their analytic solids."""
+
+    def assert_close(self, actual, expected, scale=1.0):
+        self.assertAlmostEqual(actual, expected, delta=1e-6 * max(abs(expected), scale))
+
+    def check_shape(self, shape, analytic_volume):
+        shape.translate(Base.Vector(3, 5, 7))
+        original = shape.Solids[0]
+        nurbs = shape.toNurbs().Solids[0]
+        self.assert_close(original.Volume, analytic_volume)
+        self.assert_close(nurbs.Volume, analytic_volume)
+        self.assert_close(nurbs.Mass, original.Mass)
+        self.assertLess(nurbs.CenterOfMass.distanceToPoint(original.CenterOfMass), 1e-6)
+
+        original_matrix = original.MatrixOfInertia
+        nurbs_matrix = nurbs.MatrixOfInertia
+        inertia_scale = max(abs(getattr(original_matrix, f"A{i}{i}")) for i in range(1, 4))
+        for row in range(1, 4):
+            for column in range(1, 4):
+                name = f"A{row}{column}"
+                self.assert_close(getattr(nurbs_matrix, name), getattr(original_matrix, name),
+                                  inertia_scale)
+        for actual, expected in zip(nurbs.StaticMoments, original.StaticMoments):
+            self.assert_close(actual, expected, analytic_volume * 30)
+        for key in ("Moments", "RadiusOfGyration"):
+            actual = sorted(nurbs.PrincipalProperties[key])
+            expected = sorted(original.PrincipalProperties[key])
+            for value, reference in zip(actual, expected):
+                self.assert_close(value, reference)
+        axis_point = Base.Vector()
+        axis = Base.Vector(0, 0, 1)
+        self.assert_close(nurbs.getMomentOfInertia(axis_point, axis),
+                          original.getMomentOfInertia(axis_point, axis))
+        self.assert_close(nurbs.getRadiusOfGyration(axis_point, axis),
+                          original.getRadiusOfGyration(axis_point, axis))
+
+    def test_analytic_and_nurbs_volume_properties(self):
+        cases = (
+            ("cylinder", Part.makeCylinder(10, 20), math.pi * 10**2 * 20),
+            ("sphere", Part.makeSphere(10), 4 * math.pi * 10**3 / 3),
+            ("torus", Part.makeTorus(20, 5), 2 * math.pi**2 * 20 * 5**2),
+            ("box_nonrational", Part.makeBox(10, 20, 30), 10 * 20 * 30),
+        )
+        for name, shape, volume in cases:
+            with self.subTest(shape=name):
+                self.check_shape(shape, volume)
 
 
 class ShapeFixFaceToleranceWarningTests(unittest.TestCase):

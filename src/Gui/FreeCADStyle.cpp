@@ -22,8 +22,27 @@
  ***************************************************************************/
 
 #include "FreeCADStyle.h"
+#include "DockWidget.h"
+
+#include <QMenuBar>
 
 using namespace Gui;
+
+FreeCADStyle::FreeCADStyle()
+    : FreeCADStyle(usesWslgX11())
+{}
+
+int FreeCADStyle::styleHint(StyleHint hint, const QStyleOption* option,
+                           const QWidget* widget, QStyleHintReturn* data) const
+{
+    // Qt caches this delay when it creates the containing menu. Keep a short
+    // dwell for passing over an item and leave deeper flyouts on Fusion's delay.
+    if (wslg && hint == SH_Menu_SubMenuPopupDelay && widget
+        && qobject_cast<QMenuBar*>(widget->parentWidget())) {
+        return 100;
+    }
+    return QProxyStyle::styleHint(hint, option, widget, data);
+}
 
 bool FreeCADStyle::eventFilter(QObject* obj, QEvent* event)
 {
