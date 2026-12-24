@@ -20,7 +20,9 @@
  *                                                                         *
  ***************************************************************************/
 
+#include <atomic>
 #include <format>
+#include <memory>
 #include <string_view>
 #include <QApplication>
 #include <QClipboard>
@@ -30,6 +32,7 @@
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QFontMetricsF>
+#include <QMetaObject>
 #include <QMutex>
 #include <QPainter>
 #include <QRegularExpression>
@@ -64,6 +67,8 @@ public:
 
     explicit SplashObserver(QSplashScreen* splasher = nullptr)
         : splash(splasher)
+        , alive(std::make_shared<std::atomic_bool>(true))
+        , ownerThread(QThread::currentThread())
         , alignment(Qt::AlignBottom | Qt::AlignLeft)
         , textColor(Qt::black)
     {
@@ -109,6 +114,7 @@ public:
     }
     ~SplashObserver() override
     {
+        alive->store(false);
         Base::Console().detachObserver(this);
     }
     const char* name() override
@@ -155,14 +161,36 @@ public:
             }
         }
 
-        splash->showMessage(msg.replace(QLatin1String("\n"), QString()), alignment, textColor);
+        if (!deliverMessage(msg)) {
+            return;
+        }
+
         QMutex mutex;
         QMutexLocker ml(&mutex);
         QWaitCondition().wait(&mutex, 50);
     }
 
 private:
+    bool deliverMessage(QString text)
+    {
+        const QString message = text.replace(QLatin1String("\n"), QString());
+        if (QThread::currentThread() != ownerThread) {
+            auto deliver =
+                [alive = alive, splash = splash, message, alignment = alignment, textColor = textColor] {
+                    if (alive->load()) {
+                        splash->showMessage(message, alignment, textColor);
+                    }
+                };
+            QMetaObject::invokeMethod(QCoreApplication::instance(), deliver, Qt::QueuedConnection);
+            return false;
+        }
+        splash->showMessage(message, alignment, textColor);
+        return true;
+    }
+
     QSplashScreen* splash;
+    std::shared_ptr<std::atomic_bool> alive;
+    const QThread* ownerThread;
     int alignment;
     QColor textColor;
 };
