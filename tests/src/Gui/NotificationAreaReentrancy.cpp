@@ -21,6 +21,8 @@
 #include <QEvent>
 #include <QEventLoop>
 #include <QLabel>
+#include <QMenu>
+#include <QMouseEvent>
 #include <QMessageBox>
 #include <QPointer>
 #include <QScopeGuard>
@@ -286,6 +288,132 @@ TEST(NotificationDispatchDeathTest, MissingApplicationDropsDelivery)
         ::testing::ExitedWithCode(EXIT_SUCCESS),
         ""
     );
+}
+
+TEST_F(NotificationAreaReentrancyTest, deleteAllBeforeExpiryKeepsLaterNotificationAlive)
+{
+    auto* mainWindow = Gui::MainWindow::getInstance();
+    ASSERT_NE(mainWindow, nullptr);
+    auto* area = mainWindow->statusBar()->findChild<QWidget*>(QStringLiteral("notificationArea"));
+    auto* panel = mainWindow->findChild<QWidget*>(QStringLiteral("Notifications"));
+    auto* observer = Base::Console().get("NotificationAreaObserver");
+    ASSERT_NE(area, nullptr);
+    ASSERT_NE(panel, nullptr);
+    ASSERT_NE(observer, nullptr);
+    auto* tree = panel->findChild<QTreeWidget*>();
+    ASSERT_NE(tree, nullptr);
+    auto* dock = qobject_cast<QDockWidget*>(panel->parentWidget());
+    QWidget* shown = dock ? static_cast<QWidget*>(dock) : panel;
+    const bool mainWasVisible = mainWindow->isVisible();
+    const bool shownWasHidden = shown->isHidden();
+    const bool autoRemove = preferences->GetBool("AutoRemoveUserNotifications", false);
+    const auto restore = qScopeGuard([&] {
+        preferences->SetBool("AutoRemoveUserNotifications", autoRemove);
+        shown->setVisible(!shownWasHidden);
+        mainWindow->setVisible(mainWasVisible);
+    });
+    preferences->SetBool("AutoRemoveUserNotifications", true);
+    preferences->SetInt("NotificationTime", 2);
+    mainWindow->show();
+    shown->show();
+    shown->raise();
+    ASSERT_TRUE(tree->isVisible());
+
+    const auto contains = [&](const QString& text) {
+        for (int i = 0; i < tree->topLevelItemCount(); ++i) {
+            if (tree->topLevelItem(i)->text(2).contains(text)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const auto send = [&](const char* text) {
+        observer->sendLog("ExpiryTest", text, Base::LogStyle::Notification,
+                          Base::IntendedRecipient::User, Base::ContentType::Translated);
+    };
+    const auto oldText = QStringLiteral("old expiry item");
+    const auto newText = QStringLiteral("new expiry item");
+
+    QEventLoop popupLoop;
+    class PopupFilter: public QObject
+    {
+    public:
+        QEventLoop* loop = nullptr;
+        bool seen = false;
+        bool eventFilter(QObject* object, QEvent* event) override
+        {
+            auto* label = qobject_cast<QLabel*>(object);
+            if (event->type() == QEvent::Show && label
+                && object->inherits("Gui::NotificationLabel")
+                && label->text().contains(QStringLiteral("old expiry item"))) {
+                seen = true;
+                QTimer::singleShot(0, loop, &QEventLoop::quit);
+            }
+            return false;
+        }
+    } filter;
+    filter.loop = &popupLoop;
+    qApp->installEventFilter(&filter);
+    const auto removeFilter = qScopeGuard([&] { qApp->removeEventFilter(&filter); });
+    const auto deadline = tests::scaledTimeout(std::chrono::seconds(10));
+    QTimer::singleShot(deadline, &popupLoop, &QEventLoop::quit);
+    send("old expiry item");
+    ASSERT_TRUE(contains(oldText));
+    popupLoop.exec();
+    ASSERT_TRUE(filter.seen);
+
+    bool deleted = false;
+    QTimer choose;
+    choose.setSingleShot(true);
+    QObject::connect(&choose, &QTimer::timeout, &choose, [&] {
+        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+            // NotificationArea's context menu makes Delete All its default action.
+            if (auto* action = menu->defaultAction(); action && action->isEnabled()
+                && contains(oldText)) {
+                action->trigger();
+                deleted = true;
+            }
+            menu->close();
+        }
+    });
+    QTimer menuTimeout;
+    menuTimeout.setSingleShot(true);
+    QObject::connect(&menuTimeout, &QTimer::timeout, area, [] {
+        if (auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+            menu->close();
+        }
+    });
+    choose.start(0);
+    menuTimeout.start(deadline);
+    const QPoint point = area->rect().center();
+    QMouseEvent click(QEvent::MouseButtonPress, point, area->mapToGlobal(point),
+                      Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+    {
+        DeadlockWatchdog watchdog(std::chrono::seconds(60));
+        QApplication::sendEvent(area, &click);
+    }
+    choose.stop();
+    menuTimeout.stop();
+    ASSERT_TRUE(deleted);
+    ASSERT_FALSE(contains(oldText));
+
+    send("new expiry item");
+    ASSERT_TRUE(contains(newText));
+    QEventLoop expiryLoop;
+    bool removed = false;
+    const auto connection = QObject::connect(
+        tree->model(), &QAbstractItemModel::rowsRemoved, tree, [&](const QModelIndex&, int, int) {
+            if (!contains(newText)) {
+                removed = true;
+                expiryLoop.quit();
+            }
+        }
+    );
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+    QTimer::singleShot(deadline, &expiryLoop, &QEventLoop::quit);
+    expiryLoop.exec();
+    EXPECT_TRUE(removed) << "the later notification did not expire";
+    EXPECT_FALSE(contains(newText));
 }
 
 TEST_F(NotificationAreaReentrancyTest, warningRaisedWhileNotificationShowsDoesNotDeadlock)
