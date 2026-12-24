@@ -41,6 +41,7 @@
 #include "HLRBRep/HLRBRep_PolyAlgoPy.cpp"
 #include "TopoShapePy.h"
 #include "Tools.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -54,6 +55,7 @@ PyObject* HLRBRep_PolyAlgoPy::PyMake(struct _typeobject*, PyObject*, PyObject*)
 // constructor method
 int HLRBRep_PolyAlgoPy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     PyObject* shape = nullptr;
     if (!PyArg_ParseTuple(args, "|O!", &Part::TopoShapePy::Type, &shape)) {
         return -1;
@@ -73,6 +75,7 @@ int HLRBRep_PolyAlgoPy::PyInit(PyObject* args, PyObject* /*kwds*/)
     }
 
     return 0;
+    });
 }
 
 // returns a string which represents the object e.g. when printed in python

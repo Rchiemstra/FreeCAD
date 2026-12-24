@@ -120,6 +120,8 @@ public:
 
     explicit TopoShapeCache(const TopoDS_Shape& tds);
     void insertRelation(const ShapeRelationKey& key, const QVector<Data::MappedElement>& value);
+    bool getRelation(const ShapeRelationKey& key, QVector<Data::MappedElement>& value) const;
+    void clearRelations();
     bool isTouched(const TopoDS_Shape& tds) const;
 
     /// Access to cachedElementMap and subLocation while other threads may copy a
@@ -157,8 +159,7 @@ public:
 
 private:
     // TopoShape copies share this cache, also between threads. Protects the element
-    // map, the locations and the ancestry cache; relations still require caller
-    // synchronization.
+    // map, the locations, the ancestry cache and the related-element cache.
     mutable std::mutex cacheMutex;
 };
 

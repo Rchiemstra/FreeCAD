@@ -40,6 +40,7 @@
 #include "HLRBRep/HLRBRep_AlgoPy.cpp"
 #include "TopoShapePy.h"
 #include "Tools.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -53,11 +54,13 @@ PyObject* HLRBRep_AlgoPy::PyMake(struct _typeobject*, PyObject*, PyObject*)
 // constructor method
 int HLRBRep_AlgoPy::PyInit(PyObject* /*args*/, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     // The lifetime of the HLRBRep_Algo is controlled by the hAlgo handle
     HLRBRep_Algo* algo = new HLRBRep_Algo();
     hAlgo = algo;
     setTwinPointer(algo);
     return 0;
+    });
 }
 
 // returns a string which represents the object e.g. when printed in python

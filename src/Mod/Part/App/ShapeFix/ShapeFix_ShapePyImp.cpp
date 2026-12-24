@@ -32,6 +32,7 @@
 #include "ShapeFix/ShapeFix_SolidPy.h"
 #include "ShapeFix/ShapeFix_WirePy.h"
 #include "TopoShapePy.h"
+#include "OCCConstructorError.h"
 
 
 using namespace Part;
@@ -51,6 +52,7 @@ PyObject* ShapeFix_ShapePy::PyMake(struct _typeobject*, PyObject*, PyObject*)  /
 // constructor method
 int ShapeFix_ShapePy::PyInit(PyObject* args, PyObject* /*kwds*/)
 {
+    return translateConstructorException([&]() -> int {
     PyObject* shape = nullptr;
     if (!PyArg_ParseTuple(args, "|O!", &TopoShapePy::Type, &shape)) {
         return -1;
@@ -62,6 +64,7 @@ int ShapeFix_ShapePy::PyInit(PyObject* args, PyObject* /*kwds*/)
     }
 
     return 0;
+    });
 }
 
 PyObject* ShapeFix_ShapePy::init(PyObject* args)
