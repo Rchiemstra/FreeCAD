@@ -1926,6 +1926,57 @@ protected:
 };
 
 TEST_F(DocumentCollaborationPythonCompatibilityTest,
+       pythonStructuralIngressRejectsForeignGuiWorkerBeforeArgumentAccess)
+{
+    Base::PyGILStateLocker gil;
+    PyObjectRef document(_document->getPyObject());
+    ASSERT_NE(document.get(), nullptr);
+    const auto count = _document->countObjects();
+
+    const auto callWithMissingArgument = [&](bool refused) {
+        Base::PyGILStateLocker workerGil;
+        bool correct = true;
+        for (const char* method : {"addObject", "removeObject"}) {
+            PyObjectRef result(PyObject_CallMethod(document.get(), method, nullptr));
+            correct = correct && !result.get();
+            correct = correct && PyErr_ExceptionMatches(refused ? PyExc_RuntimeError : PyExc_TypeError);
+            if (refused && PyErr_Occurred()) {
+                PyObject* type = nullptr;
+                PyObject* value = nullptr;
+                PyObject* traceback = nullptr;
+                PyErr_Fetch(&type, &value, &traceback);
+                PyObjectRef typeRef(type), valueRef(value), tracebackRef(traceback);
+                PyObjectRef message(value ? PyObject_Str(value) : nullptr);
+                const char* text = message.get() ? PyUnicode_AsUTF8(message.get()) : nullptr;
+                correct = correct && text && std::string(text).find("foreign thread") != std::string::npos;
+            }
+            PyErr_Clear();
+        }
+        return correct;
+    };
+
+    // Headless callers and the simulated GUI thread reach normal argument validation.
+    EXPECT_TRUE(callWithMissingArgument(false));
+    BlockingDocumentDispatcher dispatcher;
+    EXPECT_TRUE(callWithMissingArgument(false));
+
+    // No add/remove is performed on either path, including on an unpatched build.
+    {
+        Base::PyGILStateRelease release;
+        auto foreign = std::async(std::launch::async, [&] { return callWithMissingArgument(true); });
+        auto owner = _document->executionLane()->postToOwner([&] {
+            return callWithMissingArgument(false);
+        });
+        ASSERT_EQ(foreign.wait_for(10s), std::future_status::ready);
+        EXPECT_TRUE(foreign.get());
+        ASSERT_EQ(owner.wait_for(10s), std::future_status::ready);
+        EXPECT_TRUE(owner.get());
+    }
+    EXPECT_EQ(_document->countObjects(), count);
+    EXPECT_EQ(_document->getObject("Target"), _target);
+}
+
+TEST_F(DocumentCollaborationPythonCompatibilityTest,
        indexedLinkListRejectsInvalidLaterValueBeforeEffects)
 {
     Base::PyGILStateLocker gil;

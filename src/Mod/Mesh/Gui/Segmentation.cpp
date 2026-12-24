@@ -145,6 +145,7 @@ void Segmentation::accept()
         for (const auto& jt : data) {
             Mesh::MeshObject* segment = mesh->meshFromSegment(jt);
             auto* feaSegm = group->addObject<Mesh::Feature>("Segment");
+            App::Property::ValueChangeGuard valueChange(feaSegm->Mesh);
             Mesh::MeshObject* feaMesh = feaSegm->Mesh.startEditing();
             feaMesh->swap(*segment);
             feaSegm->Mesh.finishEditing();

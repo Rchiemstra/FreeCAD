@@ -457,6 +457,9 @@ class Document(PropertyContainer):
         """
         Add an object to document.
 
+        In the GUI, call from the GUI or document owner thread; other threads
+        are refused.
+
         Args:
             type: the type of the document object to create.
                   Call method supportedTypes() to get a list of possible values.
@@ -511,6 +514,9 @@ class Document(PropertyContainer):
     def removeObject(self, object: str | DocumentObject, /) -> None:
         """
         Remove an object from the document.
+
+        In the GUI, call from the GUI or document owner thread; other threads
+        are refused.
         """
         ...
 

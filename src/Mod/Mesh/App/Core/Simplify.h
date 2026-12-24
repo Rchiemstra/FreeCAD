@@ -13,6 +13,7 @@
 // * Fix compiler warnings
 // * Remove macros loop,i,j,k
 
+#include <algorithm>
 #include <vector>
 
 using vec3f = Base::Vector3f;
@@ -88,7 +89,7 @@ public:
     std::vector<Vertex> vertices;
     std::vector<Ref> refs;
 
-    void simplify_mesh(int target_count, double tolerance, double aggressiveness=7);
+    void simplify_mesh(int target_count, double squaredTolerance, double aggressiveness=7);
 
 private:
     // Helper functions
@@ -105,16 +106,17 @@ private:
 // Main simplification function
 //
 // target_count   : target nr. of triangles
-// tolerance      : tolerance for the quadratic errors
+// squaredTolerance : limit in squared-distance units (0 disables the limit)
 // aggressiveness : sharpness to increase the threshold.
 //                  5..8 are good numbers
 //                  more iterations yield higher quality
-// If the passed tolerance is > 0 then this will be used to check
-// the quadratic error metric of all triangles. If none of them is below
-// the tolerance the algorithm will stop at this point. The number of the
+// A positive squared tolerance limits the quadratic error metric of all
+// triangles. It caps the
+// collapse threshold; this metric is not a bound on geometric distance. If no
+// error is below that limit the algorithm will stop at this point. The number of the
 // remaining triangles usually will be higher than \a target_count
 //
-void Simplify::simplify_mesh(int target_count, double tolerance, double aggressiveness)
+void Simplify::simplify_mesh(int target_count, double squaredTolerance, double aggressiveness)
 {
     // init
     //printf("%s - start\n",__FUNCTION__);
@@ -153,8 +155,9 @@ void Simplify::simplify_mesh(int target_count, double tolerance, double aggressi
         // If it does not, try to adjust the 3 parameters
         //
         double threshold = 0.000000001*pow(double(iteration+3),aggressiveness);
-        if (tolerance > 0.0)
+        if (squaredTolerance > 0.0)
         {
+            threshold = std::min(threshold, squaredTolerance);
             bool canContinue = false;
             for (std::size_t i=0;i<triangles.size();++i)
             {
@@ -163,7 +166,7 @@ void Simplify::simplify_mesh(int target_count, double tolerance, double aggressi
                     continue;
                 if (t.dirty)
                     continue;
-                if (fabs(t.err[3])<tolerance)
+                if (fabs(t.err[3])<squaredTolerance)
                 {
                     canContinue = true;
                     break;
@@ -198,7 +201,9 @@ void Simplify::simplify_mesh(int target_count, double tolerance, double aggressi
 
                     // Compute vertex to collapse to
                     vec3f p;
-                    calculate_error(i0,i1,p);
+                    const double error = calculate_error(i0,i1,p);
+                    if (squaredTolerance > 0.0 && fabs(error) > squaredTolerance)
+                        continue;
 
                     deleted0.resize(v0.tcount); // normals temporarily
                     deleted1.resize(v1.tcount); // normals temporarily

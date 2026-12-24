@@ -24,6 +24,8 @@
  ***************************************************************************/
 
 
+#include <QVariant>
+
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectPy.h>
@@ -77,11 +79,33 @@ public:
         add_varargs_method("getSceneForPage", &Module::getSceneForPage,
             "QGSPage = getSceneForPage(page) -- get the scene for a DrawPage."
         );
+#if defined(FREECAD_TECHDRAW_REPLAY_TEST_API)
+        add_varargs_method("_testViewUpdateCount", &Module::testViewUpdateCount,
+                           "Return the test-only redraw count for a drawing scene item.");
+#endif
         initialize("This is a module for displaying drawings"); // register with Python
     }
     ~Module() override {}
 
 private:
+#if defined(FREECAD_TECHDRAW_REPLAY_TEST_API)
+    Py::Object testViewUpdateCount(const Py::Tuple& args)
+    {
+        PyObject* wrapper = nullptr;
+        if (!PyArg_ParseTuple(args.ptr(), "O!", &App::DocumentObjectPy::Type, &wrapper)) {
+            throw Py::Exception();
+        }
+        auto* object = static_cast<App::DocumentObjectPy*>(wrapper)->getDocumentObjectPtr();
+        auto* provider = dynamic_cast<ViewProviderDrawingView*>(
+            Gui::Application::Instance->getViewProvider(object));
+        auto* view = provider ? provider->getQView() : nullptr;
+        if (!view) {
+            throw Py::ValueError("An open drawing view is required");
+        }
+        return Py::asObject(PyLong_FromUnsignedLongLong(
+            view->property("_testViewUpdateCount").toULongLong()));
+    }
+#endif
     Py::Object invoke_method_varargs(void *method_def, const Py::Tuple &args) override
     {
         try {

@@ -36,6 +36,7 @@
 #include <Base/Parameter.h>
 #include <App/Application.h>
 #include <App/DocumentObject.h>
+#include <Gui/SyntheticPropertyReplay.h>
 #include <Gui/ActionFunction.h>
 #include <Gui/Control.h>
 #include <Gui/MainWindow.h>
@@ -187,6 +188,12 @@ void ViewProviderDimension::updateData(const App::Property* prop)
         prop == &(getViewObject()->Inverted) ||
         prop == &(getViewObject()->ShowSupplementary)) {
 
+        // A full provider refresh replays every property with its final value.
+        // Redraw the dimension once and respect the page's update policy.
+        if (Gui::SyntheticPropertyReplay::consume(this, prop)
+            && (prop != &getViewObject()->X || !getViewObject()->keepUpdated())) {
+            return;
+        }
         QGIView* qgiv = getQView();
         if (qgiv) {
             qgiv->updateView(true);

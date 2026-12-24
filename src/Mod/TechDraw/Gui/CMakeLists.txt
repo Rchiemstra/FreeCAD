@@ -477,6 +477,10 @@ add_library(TechDrawGui SHARED
     ${MRTE_SRCS}
 )
 
+if(ENABLE_DEVELOPER_TESTS)
+    target_compile_definitions(TechDrawGui PRIVATE FREECAD_TECHDRAW_REPLAY_TEST_API)
+endif()
+
 if(FREECAD_USE_PCH)
     target_precompile_headers(TechDrawGui PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:"${CMAKE_CURRENT_LIST_DIR}/PreCompiled.h">

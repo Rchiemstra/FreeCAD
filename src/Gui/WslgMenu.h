@@ -5,6 +5,7 @@
 #include <functional>
 #include <utility>
 
+#include <QHash>
 #include <QObject>
 #include <QPointer>
 #include <QtGui/qtguiglobal.h>
@@ -17,8 +18,8 @@ namespace Gui
 {
 
 // WSLg can display the last frame of an unmapped X11 popup for another
-// second (microsoft/wslg#1495). Keep menu-bar dropdowns in the main window's
-// X11 surface when they fit. Qt still owns the popup, input grabs and layout.
+// second (microsoft/wslg#1495). Keep the menu bar's entire popup chain on the
+// main window's X11 surface when it fits. Qt still owns input grabs and layout.
 class WslgMenuEventFilter: public QObject
 {
 public:
@@ -46,7 +47,7 @@ private:
 
     Reparent reparent;
     std::function<void()> syncDisplay;
-    QPointer<QWindow> embedded;
+    QHash<QWindow*, QPointer<QWidget>> embedded;
 };
 
 }  // namespace Gui

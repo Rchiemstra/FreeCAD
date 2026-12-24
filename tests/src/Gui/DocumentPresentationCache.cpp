@@ -6,11 +6,15 @@
 #include <Inventor/sensors/SoOneShotSensor.h>
 #include <Inventor/sensors/SoSensorManager.h>
 #include <Inventor/SoPath.h>
+#include <Inventor/SbViewportRegion.h>
+#include <Inventor/actions/SoGetBoundingBoxAction.h>
 #include <Inventor/actions/SoGetPrimitiveCountAction.h>
 #include <Inventor/actions/SoSearchAction.h>
 #include <Inventor/nodes/SoMaterial.h>
 #include <Inventor/nodes/SoMaterialBinding.h>
 #include <Inventor/nodes/SoSeparator.h>
+#include <Inventor/nodes/SoIndexedLineSet.h>
+#include <Inventor/nodes/SoPointSet.h>
 
 #include <QApplication>
 #include <QEvent>
@@ -36,6 +40,7 @@
 
 #if defined(FREECAD_TEST_PART_CAPTURE_CACHE)
 #include <Mod/Part/Gui/DocumentPresentationCapture.h>
+#include <Mod/Part/Gui/ShapeGeometry.h>
 #include <Mod/Part/Gui/ViewProviderExt.h>
 #include <Mod/Part/Gui/SoFCShapeObject.h>
 #include <Mod/Part/Gui/SoBrepFaceSet.h>
@@ -45,9 +50,12 @@
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRep_Builder.hxx>
+#include <BRep_Tool.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
 #include <BRepAlgoAPI_Fuse.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopoDS.hxx>
 #include <TopoDS_Compound.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Vertex.hxx>
@@ -176,10 +184,15 @@ TEST(DocumentPresentationCacheTest, AtomicRevisionSwap)
 {
     Gui::DocumentPresentationCache cache;
     cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
+    EXPECT_FALSE(cache.snapshot());
+    EXPECT_FALSE(cache.current());
 
     auto first = makeDelta(1, 1, "revision-a");
     EXPECT_EQ(cache.tryCommit(std::move(first)), Gui::PresentationCommitResult::Accepted);
 
+    const auto pinned = cache.snapshot();
+    ASSERT_TRUE(pinned);
+    EXPECT_EQ(pinned, cache.snapshot());
     const auto committed = cache.current();
     ASSERT_TRUE(committed.has_value());
     EXPECT_EQ(committed->revision.sequence, 1U);
@@ -188,6 +201,8 @@ TEST(DocumentPresentationCacheTest, AtomicRevisionSwap)
     auto second = makeDelta(2, 2, "revision-b");
     EXPECT_EQ(cache.tryCommit(std::move(second)), Gui::PresentationCommitResult::Accepted);
 
+    EXPECT_NE(pinned, cache.snapshot());
+    EXPECT_EQ(pinned->tree.front().label, "revision-a");
     const auto swapped = cache.current();
     ASSERT_TRUE(swapped.has_value());
     EXPECT_EQ(swapped->revision.sequence, 2U);
@@ -279,7 +294,7 @@ TEST(PresentationApplySchedulerTest, PackedTriplesRenderThreeFacesWithCopiedAppe
 TEST(PresentationApplySchedulerTest, SkipsMalformedGeometry)
 {
     ensureCoinInitialized();
-    for (int malformed = 0; malformed < 6; ++malformed) {
+    for (int malformed = 0; malformed < 9; ++malformed) {
         SCOPED_TRACE(malformed);
         Gui::DocumentPresentationCache cache;
         cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
@@ -293,10 +308,41 @@ TEST(PresentationApplySchedulerTest, SkipsMalformedGeometry)
             case 3: buffer.indices[0] = static_cast<std::uint32_t>(-1); break;
             case 4: buffer.indices[0] = 9; break;
             case 5: buffer.topology = {1, 3}; break;
+            case 6: buffer.edgeIndices = {0, 9, -1}; break;
+            case 7: buffer.edgeIndices = {0, 1, -2}; break;
+            case 8: buffer.normals = {0, 0, 1}; break;
         }
         scheduler.enqueue(std::move(delta));
         ASSERT_TRUE(scheduler.pump(0).committedRevision);
         EXPECT_EQ(cache.committedCoinRoot()->getNumChildren(), 0);
+    }
+}
+
+TEST(PresentationApplySchedulerTest, RespectsPartDisplayModes)
+{
+    ensureCoinInitialized();
+    using Mode = Gui::PresentationDrawMode;
+    for (const auto mode : {Mode::FlatLines, Mode::Shaded, Mode::Wireframe, Mode::Points}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        Gui::DocumentPresentationCache cache;
+        cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
+        Gui::PresentationApplyScheduler scheduler(cache);
+        auto delta = makeTriangleDelta();
+        auto& buffer = delta.renderBuffers.front();
+        buffer.drawMode = mode;
+        buffer.pointStartIndex = 6;
+        buffer.edgeIndices = {0, 1, 2, 0, -1};
+        scheduler.enqueue(std::move(delta));
+        ASSERT_TRUE(scheduler.pump(0).committedRevision);
+        auto* root = cache.committedCoinRoot();
+        EXPECT_EQ(triangleCount(root), mode == Mode::Shaded || mode == Mode::FlatLines ? 3 : 0);
+        SoSearchAction search;
+        search.setType(SoIndexedLineSet::getClassTypeId());
+        search.apply(root);
+        EXPECT_EQ(search.getPath() != nullptr, mode == Mode::Wireframe || mode == Mode::FlatLines);
+        search.setType(SoPointSet::getClassTypeId());
+        search.apply(root);
+        EXPECT_EQ(search.getPath() != nullptr, mode != Mode::Shaded);
     }
 }
 
@@ -311,6 +357,37 @@ TEST(PresentationApplySchedulerTest, SkipsHiddenObjectBuffer)
     scheduler.enqueue(std::move(delta));
     ASSERT_TRUE(scheduler.pump(0).committedRevision);
     EXPECT_EQ(cache.committedCoinRoot()->getNumChildren(), 0);
+}
+
+TEST(PresentationApplySchedulerTest, FreeWireAndIsolatedVertexNeedNoFaces)
+{
+    ensureCoinInitialized();
+    Gui::DocumentPresentationCache cache;
+    cache.bindDocumentIdentity(TestDocumentInstance, TestDocumentEpoch);
+    Gui::PresentationApplyScheduler scheduler(cache);
+    auto delta = makeDelta(1, 1, "wire");
+    Gui::PresentationRenderBuffer wire;
+    wire.stableObjectIdentity = "wire";
+    wire.drawMode = Gui::PresentationDrawMode::FlatLines;
+    wire.vertices = {0, 0, 0, 1, 0, 0};
+    wire.edgeIndices = {0, 1, -1};
+    wire.pointStartIndex = 2;  // Empty vertex tail after the two line coordinates.
+    delta.renderBuffers.push_back(std::move(wire));
+    Gui::PresentationRenderBuffer vertex;
+    vertex.stableObjectIdentity = "vertex";
+    vertex.drawMode = Gui::PresentationDrawMode::FlatLines;
+    vertex.vertices = {3, 0, 0};
+    vertex.pointStartIndex = 0;
+    delta.renderBuffers.push_back(std::move(vertex));
+    scheduler.enqueue(std::move(delta));
+    ASSERT_TRUE(scheduler.pump(0).committedRevision);
+    auto* root = cache.committedCoinRoot();
+    ASSERT_EQ(root->getNumChildren(), 2);
+    SoGetPrimitiveCountAction count;
+    count.apply(root);
+    EXPECT_EQ(count.getTriangleCount(), 0);
+    EXPECT_EQ(count.getLineCount(), 1);
+    EXPECT_EQ(count.getPointCount(), 1);
 }
 
 namespace
@@ -378,6 +455,56 @@ protected:
 };
 
 #if defined(FREECAD_TEST_PARTDESIGN_DATUM_EXTENTS)
+TEST_F(PartPresentationCaptureTest, BodyRendersOnePlacedShapeInThroughAndTipModes)
+{
+    Base::Interpreter().runString(
+        "import PartDesignGui\n"
+        "feature.Visibility = False\n"
+        "group = doc.addObject('App::Part', 'Parent')\n"
+        "body = group.newObject('PartDesign::Body', 'Body')\n"
+        "solid = body.newObject('PartDesign::Feature', 'Solid')\n"
+        "solid.Shape = Part.makeBox(1, 2, 4)\n"
+        "solid.Placement = App.Placement(App.Vector(3, 0, 0), App.Rotation(App.Vector(1,0,0), 90))\n"
+        "body.Tip = solid\n"
+        "body.Placement = App.Placement(App.Vector(0, 5, 0), App.Rotation())\n"
+        "group.Placement = App.Placement(App.Vector(7, 0, 9), App.Rotation())\n"
+        "body.ViewObject.DisplayModeBody = 'Through'\n"
+        "solid.ViewObject.DisplayMode = 'Flat Lines'\n"
+        "solid.Visibility = True\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    guiDocument->catchUpIdleLivePresentation();
+    QApplication::processEvents();
+
+    const auto check = [&](const char* expected, float x) {
+        captureAndApplyBoundary();
+        const auto packet = guiDocument->presentationCache().current();
+        ASSERT_TRUE(packet);
+        ASSERT_EQ(packet->renderBuffers.size(), 1U);
+        const auto& buffer = packet->renderBuffers.front();
+        ASSERT_EQ(buffer.stableObjectIdentity,
+                  document->collaborationObjectIdentity(*document->getObject(expected)));
+        EXPECT_FALSE(buffer.edgeIndices.empty());
+        auto* root = guiDocument->presentationCache().committedCoinRoot();
+        EXPECT_EQ(triangleCount(root), 12);
+        SoGetBoundingBoxAction bounds(SbViewportRegion(800, 600));
+        bounds.apply(root);
+        const auto box = bounds.getBoundingBox();
+        EXPECT_TRUE(box.getMin().equals(SbVec3f(x, 1, 9), 1e-4F));
+        EXPECT_TRUE(box.getMax().equals(SbVec3f(x + 1, 5, 11), 1e-4F));
+    };
+    check("Solid", 10);
+    // The local tessellation is still cached after moving an ancestor.
+    Base::Interpreter().runString(
+        "group.Placement = App.Placement(App.Vector(12, 0, 9), App.Rotation())\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    check("Solid", 15);
+    Base::Interpreter().runString("body.ViewObject.DisplayModeBody = 'Tip'\n");
+    check("Body", 15);
+    Base::Interpreter().runString("group.Visibility = False\n");
+    captureAndApplyBoundary();
+    EXPECT_EQ(triangleCount(guiDocument->presentationCache().committedCoinRoot()), 0);
+}
+
 // A deferred Placement replay must preserve the conservative wildcard fence
 // used by structural compatibility edits, even though PropertyLength publishes
 // that revision whenever its setter is called.
@@ -599,8 +726,64 @@ TEST_F(PartPresentationCaptureTest, PlaneRefreshDoesNotMarkFileChanged)
     connection.disconnect();
 }
 
+TEST_F(PartPresentationCaptureTest, UsesLiveAngularDeflectionAfterShapeChange)
+{
+    Base::Interpreter().runString(
+        "feature.ViewObject.DisplayMode = 'Flat Lines'\n"
+        "feature.ViewObject.AngularDeflection = 30\n"
+        "feature.Shape = Part.makeCylinder(10, 4)\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    guiDocument->catchUpIdleLivePresentation();
+    captureAndApplyBoundary();
+    const auto coarse = triangleCount(guiDocument->presentationCache().committedCoinRoot());
+    ASSERT_GT(coarse, 0);
+
+    Base::Interpreter().runString(
+        "feature.ViewObject.AngularDeflection = 5\n"
+        "feature.Shape = Part.makeCylinder(10, 5)\n");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    guiDocument->catchUpIdleLivePresentation();
+    captureAndApplyBoundary();
+    EXPECT_GT(triangleCount(guiDocument->presentationCache().committedCoinRoot()), coarse);
+}
+
+TEST_F(PartPresentationCaptureTest, WireframeKeepsEdgesWithoutFillingFaces)
+{
+    Base::Interpreter().runString("feature.ViewObject.DisplayMode = 'Wireframe'\n");
+    captureAndApplyBoundary();
+    auto* root = guiDocument->presentationCache().committedCoinRoot();
+    ASSERT_NE(root, nullptr);
+    SoGetPrimitiveCountAction count;
+    count.apply(root);
+    EXPECT_EQ(count.getTriangleCount(), 0);
+    EXPECT_GT(count.getLineCount(), 0);
+}
+
+TEST_F(PartPresentationCaptureTest, PointsModeKeepsOnlyTopologicalVertices)
+{
+    Base::Interpreter().runString(
+        "feature.ViewObject.DisplayMode = 'Points'\n"
+        "feature.ViewObject.PointSize = 6.0\n"
+        "feature.ViewObject.PointColor = (0.25, 0.5, 0.75)\n");
+    captureAndApplyBoundary();
+    const auto packet = guiDocument->presentationCache().current();
+    ASSERT_TRUE(packet);
+    ASSERT_EQ(packet->renderBuffers.size(), 1U);
+    const auto& buffer = packet->renderBuffers.front();
+    EXPECT_EQ(buffer.drawMode, Gui::PresentationDrawMode::Points);
+    EXPECT_FLOAT_EQ(buffer.pointSize, 6.0F);
+    EXPECT_FLOAT_EQ(buffer.pointColor[1], 0.5F);
+    SoGetPrimitiveCountAction count;
+    count.apply(guiDocument->presentationCache().committedCoinRoot());
+    EXPECT_EQ(count.getTriangleCount(), 0);
+    EXPECT_EQ(count.getLineCount(), 0);
+    EXPECT_EQ(count.getPointCount(), 9);
+}
+
 TEST_F(PartPresentationCaptureTest, ShownGeometryReturnsAtNextDocumentBoundary)
 {
+    // Part2DObject defaults to wireframe. Use a face mode for triangle counts.
+    Base::Interpreter().runString("feature.ViewObject.DisplayMode = 'Flat Lines'\n");
     object->Visibility.setValue(false);
     captureAndApplyBoundary();
     auto packet = guiDocument->presentationCache().current();
@@ -628,11 +811,14 @@ TEST_F(PartPresentationCaptureTest, ShownGeometryReturnsAtNextDocumentBoundary)
 
 TEST_F(PartPresentationCaptureTest, DocumentBoundaryCopiesAppearanceOnGuiThread)
 {
+    Base::Interpreter().runString("feature.ViewObject.DisplayMode = 'Flat Lines'\n");
     auto* geometry = dynamic_cast<Gui::ViewProviderGeometryObject*>(provider);
     ASSERT_NE(geometry, nullptr);
     auto material = geometry->ShapeAppearance[0];
     material.uuid.clear();
     material.diffuseColor = Base::Color(0.2F, 0.4F, 0.6F);
+    material.specularColor = Base::Color(0.8F, 0.6F, 0.4F);
+    material.shininess = 0.75F;
     material.transparency = 0.35F;
     geometry->ShapeAppearance.setValue(material);
     ASSERT_EQ(geometry->ShapeAppearance[0].diffuseColor, material.diffuseColor);
@@ -643,6 +829,8 @@ TEST_F(PartPresentationCaptureTest, DocumentBoundaryCopiesAppearanceOnGuiThread)
     ASSERT_EQ(packet->renderBuffers.size(), 1U);
     const auto& appearance = packet->renderBuffers.front().material;
     EXPECT_EQ(appearance.diffuseColor, (std::vector<float> {0.2F, 0.4F, 0.6F}));
+    EXPECT_EQ(appearance.specularColor, (std::vector<float> {0.8F, 0.6F, 0.4F}));
+    EXPECT_EQ(appearance.shininess, (std::vector<float> {0.75F}));
     EXPECT_EQ(appearance.transparency, (std::vector<float> {0.35F}));
     EXPECT_EQ(triangleCount(guiDocument->presentationCache().committedCoinRoot()), 3);
 }
@@ -650,6 +838,7 @@ TEST_F(PartPresentationCaptureTest, DocumentBoundaryCopiesAppearanceOnGuiThread)
 TEST_F(PartPresentationCaptureTest, DocumentBoundaryExpandsFaceColoursOverUnequalTriangleCounts)
 {
     Base::Interpreter().runString(
+        "feature.ViewObject.DisplayMode = 'Flat Lines'\n"
         "feature.Shape = Part.makeCompound([Part.Face(Part.makePolygon([\n"
         "    App.Vector(x, y, 0) for x, y in points])) for points in (\n"
         "    [(0, 0), (1, 0), (0, 1), (0, 0)],\n"
@@ -849,6 +1038,73 @@ TEST_F(PartPresentationCaptureTest, CaptureCacheReusesPackedGeometryFromBothProd
             EXPECT_TRUE(reused.material.transparency.empty());
         }
         EXPECT_EQ(PartGui::presentationCaptureCacheStatistics().tessellations, before + 1);
+    }
+}
+
+TEST_F(PartPresentationCaptureTest, LiveViewReusesCapturedMeshIncludingPicking)
+{
+    const auto identity = document->collaborationObjectIdentity(*object);
+    auto* view = dynamic_cast<PartGui::ViewProviderPartExt*>(provider);
+    ASSERT_NE(view, nullptr);
+    auto* feature = dynamic_cast<Part::Feature*>(object);
+    ASSERT_NE(feature, nullptr);
+    const auto stored = feature->Shape.getValue();
+    TopExp_Explorer faces(stored, TopAbs_FACE);
+    ASSERT_TRUE(faces.More());
+    const auto face = TopoDS::Face(faces.Current());
+    TopLoc_Location location;
+    const auto originalMesh = BRep_Tool::Triangulation(face, location);
+    const double deviation = view->Deviation.getValue();
+    const double angle = view->AngularDeflection.getValue() == 15.0 ? 20.0 : 15.0;
+    const auto settings = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Mod/Part");
+    const bool fromUV = settings->GetBool("NormalsFromUVNodes", true);
+    ASSERT_TRUE(Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
+        Gui::PresentationRenderBuffer buffer;
+        return PartGui::capturePartPresentationRenderBuffer(
+            *object, identity, stored, deviation, angle, fromUV, buffer);
+    }));
+    // A real provider refresh must use the packed copy. A second tessellation
+    // would clean the BRep and replace the live face's triangulation.
+    ASSERT_TRUE(view->Visibility.getValue());
+    view->AngularDeflection.setValue(angle);
+    EXPECT_EQ(BRep_Tool::Triangulation(face, location), originalMesh);
+
+    const auto shape = BRepPrimAPI_MakeCylinder(4, 10).Shape();
+    const auto captured = Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
+        Gui::PresentationRenderBuffer buffer;
+        return PartGui::capturePartPresentationRenderBuffer(
+            *document, identity, shape, 0.2, 15.0, true, buffer);
+    });
+    ASSERT_TRUE(captured);
+    PartGui::ShapeGeometry live;
+    ASSERT_TRUE(PartGui::cachedPresentationGeometry(*object, shape, 0.2, 15.0, true, live));
+    PartGui::ShapeGeometry expected;
+    ASSERT_TRUE(PartGui::tessellateShape(shape, expected, 0.2, 15.0, true));
+    EXPECT_EQ(live.vertices, expected.vertices);
+    EXPECT_EQ(live.normals, expected.normals);
+    EXPECT_EQ(live.faceIndices, expected.faceIndices);
+    EXPECT_EQ(live.faceParts, expected.faceParts);
+    EXPECT_EQ(live.edgeIndices, expected.edgeIndices);
+    EXPECT_EQ(live.lineToEdge, expected.lineToEdge);
+    EXPECT_EQ(live.pointStartIndex, expected.pointStartIndex);
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, shape, 0.2, 5.0, true, live));
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, shape, 0.2, 15.0, false, live));
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, shape.Reversed(), 0.2, 15.0, true, live));
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(*object, {}, 0.2, 15.0, true, live));
+    App::DocumentObject detached;
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(detached, shape, 0.2, 15.0, true, live));
+    EXPECT_EQ(live.faceIndices, expected.faceIndices);
+    EXPECT_EQ(live.lineToEdge, expected.lineToEdge);
+
+    // Neither a detached object nor the GUI thread may start a capture, even
+    // when the same geometry is already available for live display.
+    for (const auto* candidate : {&detached, object}) {
+        auto buffer = makeTriangleDelta().renderBuffers.front();
+        EXPECT_FALSE(PartGui::capturePartPresentationRenderBuffer(
+            *candidate, identity, shape, 0.2, 15.0, true, buffer));
+        EXPECT_TRUE(buffer.vertices.empty());
+        EXPECT_TRUE(buffer.indices.empty());
     }
 }
 
@@ -1135,6 +1391,10 @@ TEST_F(PartPresentationCaptureTest, CaptureCacheDoesNotPublishInvalidatedMiss)
             *document, identity, shape, 0.2, 28.65, false, buffer));
     });
     EXPECT_TRUE(pause.wait());
+    PartGui::ShapeGeometry pending;
+    EXPECT_FALSE(PartGui::cachedPresentationGeometry(
+        *object, shape, 0.2, 28.65, false, pending));
+    EXPECT_TRUE(pending.vertices.empty());
     Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] { feature->Shape.setValue(shape); });
     pause.resume();
     held.join();

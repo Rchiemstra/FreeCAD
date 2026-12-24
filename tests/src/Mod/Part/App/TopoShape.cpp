@@ -10,6 +10,8 @@
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <gp_Pln.hxx>
 #include <Base/Console.h>
+#include <BRepBuilderAPI_NurbsConvert.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include "PartTestHelpers.h"
 #include <Mod/Part/App/TopoShape.h>
 #include <Mod/Part/App/TopoShapeOpCode.h>
@@ -269,3 +271,16 @@ TEST_F(TopoShapeTest, distToShapeReportsDistanceAndEverySolution)
 }
 
 // clang-format on
+
+
+TEST_F(TopoShapeTest, RationalCylinderCenterOfGravity)
+{
+    const TopoDS_Shape cylinder = BRepPrimAPI_MakeCylinder(10.0, 20.0).Shape();
+    const Part::TopoShape analytic(cylinder);
+    const Part::TopoShape nurbs(BRepBuilderAPI_NurbsConvert(cylinder).Shape());
+    Base::Vector3d center;
+    Base::Vector3d nurbsCenter;
+    ASSERT_TRUE(analytic.getCenterOfGravity(center));
+    ASSERT_TRUE(nurbs.getCenterOfGravity(nurbsCenter));
+    EXPECT_LT((center - nurbsCenter).Length(), 1e-6);
+}

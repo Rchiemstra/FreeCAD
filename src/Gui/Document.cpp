@@ -2129,8 +2129,7 @@ bool Document::prefersCommittedPresentation() const noexcept
 void Document::syncCommittedPresentationInViewers()
 {
     SoSeparator* committedRoot = presentationCache().committedCoinRoot();
-    const bool hasCommittedPresentation = presentationCache().current().has_value();
-    const bool preferCommitted = committedRoot != nullptr && hasCommittedPresentation
+    const bool preferCommitted = committedRoot != nullptr
         && (d->_preferCommittedPresentation
             || documentExecutionLaneBusy(*d->_pcDocument));
     bool committedInstalled = false;

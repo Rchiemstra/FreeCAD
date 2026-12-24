@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -49,22 +50,17 @@ void appendIndices(const std::vector<std::int32_t>& source, std::vector<std::uin
     }
 }
 
-std::pair<double, double> defaultPartTessellationDeviation()
-{
-    ParameterGrp::handle hGrp =
-        App::GetApplication().GetUserParameter().GetGroup("BaseApp")->GetGroup("Preferences")->GetGroup(
-            "View");
-    hGrp = hGrp->GetGroup("Geometry");
-    const double deviation = hGrp->GetFloat("Deviation", 0.2);
-    const double angularDeflection = hGrp->GetFloat("MeshAngularDeflection", 28.65);
-    return {deviation, angularDeflection};
-}
-
 // The mutex protects only cache metadata. Concurrent misses may mesh twice;
 // private OCC copies keep their mutable triangulations independent.
 struct CaptureCache
 {
     using Key = std::pair<App::DocumentInstanceId, std::string>;
+    struct Tessellation
+    {
+        double deviation;
+        double angularDeflection;
+        bool normalsFromUV;
+    };
     struct Entry;
     using Entries = std::list<std::shared_ptr<Entry>>;
     struct Entry
@@ -75,16 +71,23 @@ struct CaptureCache
         double angularDeflection;
         bool normalsFromUV;
         std::shared_ptr<const Gui::PresentationRenderBuffer> buffer;
+        std::vector<int> lineToEdge;
         std::size_t bytes {0};
         std::uint64_t generation {0};
         Entries::iterator position;
+
+        bool matches(const TopoDS_Shape& other, double linear, double angle, bool uv) const
+        {
+            return shape.IsEqual(other) && deviation == linear && angularDeflection == angle
+                && normalsFromUV == uv;
+        }
     };
 
     CaptureCache()
         : deleteConnection(App::GetApplication().signalDeleteDocument.connect(
-              [this](const App::Document& document) { invalidate(document); }))
+              [this](const App::Document& document) { invalidate(document, true); }))
         , objectDeleteConnection(App::GetApplication().signalDeletedObject.connect(
-              [this](const App::DocumentObject& object) { invalidate(object); }))
+              [this](const App::DocumentObject& object) { invalidate(object, true); }))
         , shapeChangeConnection(App::GetApplication().signalChangedObject.connect(
               [this](const App::DocumentObject& object, const App::Property& property) {
                   if (dynamic_cast<const Part::PropertyPartShape*>(&property)) {
@@ -93,10 +96,13 @@ struct CaptureCache
               }))
     {}
 
-    void invalidate(const App::Document& document)
+    void invalidate(const App::Document& document, bool closing = false)
     {
         const auto instance = document.collaborationIdentity().instanceId;
         std::lock_guard lock(mutex);
+        if (closing) {
+            std::erase_if(settings, [instance](const auto& item) { return item.first.first == instance; });
+        }
         for (auto it = index.begin(); it != index.end();) {
             const auto entry = (it++)->second;
             if (entry->key.first == instance) {
@@ -105,11 +111,16 @@ struct CaptureCache
         }
     }
 
-    void invalidate(const App::DocumentObject& object)
+    void invalidate(const App::DocumentObject& object, bool deleted = false)
     {
         const auto* document = object.getDocument();
         if (!document) {
             return;
+        }
+        if (deleted) {
+            const auto instance = document->collaborationIdentity().instanceId;
+            std::lock_guard lock(mutex);
+            settings.erase({instance, object.getID()});
         }
         if (!document->containsObject(&object)) {
             // Deferred deletion replay runs after the stable object identity
@@ -138,6 +149,9 @@ struct CaptureCache
     }
 
     std::mutex mutex;
+    // View settings survive shape invalidation. The numeric object ID is
+    // still available when a deferred deletion loses its collaboration ID.
+    std::map<std::pair<App::DocumentInstanceId, long>, Tessellation> settings;
     Entries entries;  // Published entries, most recently used first.
     std::map<Key, std::shared_ptr<Entry>> index;  // Includes in-flight misses.
     std::size_t bytes {0};
@@ -165,10 +179,29 @@ bool capturePartFeaturePresentationRenderBuffer(const App::DocumentObject& objec
     if (!feature || !object.getDocument() || App::DocumentWouldBlock::isGuiThread()) {
         return false;
     }
-    const auto [deviation, angularDeflection] = defaultPartTessellationDeviation();
+    const auto& document = *object.getDocument();
+    const auto instance = document.collaborationIdentity().instanceId;
+    std::optional<CaptureCache::Tessellation> live;
+    {
+        auto& cache = captureCache();
+        std::lock_guard lock(cache.mutex);
+        if (auto it = cache.settings.find({instance, object.getID()}); it != cache.settings.end()) {
+            live = it->second;
+        }
+    }
+    if (live) {
+        return capturePartPresentationRenderBuffer(
+            document, stableObjectIdentity, feature->Shape.getValue(), live->deviation,
+            live->angularDeflection, live->normalsFromUV, buffer);
+    }
+    // Before the first live display use the Part workbench defaults.
+    const auto settings = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/Mod/Part");
     return capturePartPresentationRenderBuffer(
-        *object.getDocument(), stableObjectIdentity, feature->Shape.getValue(),
-        deviation, angularDeflection, false, buffer);
+        document, stableObjectIdentity, feature->Shape.getValue(),
+        settings->GetFloat("MeshDeviation", 0.2),
+        settings->GetFloat("MeshAngularDeflection", 28.65),
+        settings->GetBool("NormalsFromUVNodes", true), buffer);
 }
 
 const Gui::DocumentPresentationCaptureRegistrar partPresentationCaptureRegistrar {
@@ -176,20 +209,8 @@ const Gui::DocumentPresentationCaptureRegistrar partPresentationCaptureRegistrar
     capturePartFeaturePresentationRenderBuffer,
 };
 
-}  // namespace
-
-bool capturePartPresentationRenderBuffer(const App::DocumentObject& object,
-                                        const std::string& stableObjectIdentity,
-                                        const TopoDS_Shape& renderedShape,
-                                        double deviation,
-                                        double angularDeflection,
-                                        bool normalsFromUV,
-                                        Gui::PresentationRenderBuffer& buffer)
+TopoDS_Shape presentationShape(const App::DocumentObject& object, const TopoDS_Shape& renderedShape)
 {
-    if (!object.getDocument() || App::DocumentWouldBlock::isGuiThread()) {
-        buffer = Gui::PresentationRenderBuffer {};
-        return false;
-    }
     TopoDS_Shape shape = renderedShape;
     if (const auto* feature = dynamic_cast<const Part::Feature*>(&object)) {
         const auto& stored = feature->Shape.getValue();
@@ -214,6 +235,90 @@ bool capturePartPresentationRenderBuffer(const App::DocumentObject& object,
             }
         }
     }
+    return shape;
+}
+
+}  // namespace
+
+bool cachedPresentationGeometry(const App::DocumentObject& object,
+                                const TopoDS_Shape& renderedShape,
+                                double deviation, double angularDeflection, bool normalsFromUV,
+                                ShapeGeometry& geometry)
+{
+    const auto* doc = object.getDocument();
+    if (!doc || !doc->containsObject(&object) || renderedShape.IsNull()) {
+        return false;
+    }
+    const auto shape = presentationShape(object, renderedShape);
+    const CaptureCache::Key key {doc->collaborationIdentity().instanceId,
+                                 doc->collaborationObjectIdentity(object)};
+    auto& cache = captureCache();
+    std::shared_ptr<const CaptureCache::Entry> entry;
+    {
+        std::lock_guard lock(cache.mutex);
+        auto it = cache.index.find(key);
+        if (it == cache.index.end() || !it->second->buffer
+            || !it->second->matches(shape, deviation, angularDeflection, normalsFromUV)) {
+            return false;
+        }
+        entry = it->second;
+        cache.entries.splice(cache.entries.begin(), cache.entries, entry->position);
+    }
+
+    // Only the private, successfully packed meshes above can reach this path.
+    // Rebuild Coin's triangle delimiters and restore the exact picking map.
+    const auto& buffer = *entry->buffer;
+    const auto unpack = [](const auto& source, auto& target) {
+        target.resize(source.size() / 3);
+        for (std::size_t i = 0; i < target.size(); ++i) {
+            target[i] = {source[3 * i], source[3 * i + 1], source[3 * i + 2]};
+        }
+    };
+    unpack(buffer.vertices, geometry.vertices);
+    unpack(buffer.normals, geometry.normals);
+    geometry.faceIndices.resize(buffer.indices.size() / 3 * 4);
+    for (std::size_t i = 0, j = 0; i < buffer.indices.size(); i += 3, j += 4) {
+        geometry.faceIndices[j] = buffer.indices[i];
+        geometry.faceIndices[j + 1] = buffer.indices[i + 1];
+        geometry.faceIndices[j + 2] = buffer.indices[i + 2];
+        geometry.faceIndices[j + 3] = -1;
+    }
+    geometry.faceParts.assign(buffer.topology.begin(), buffer.topology.end());
+    geometry.edgeIndices = buffer.edgeIndices;
+    geometry.pointStartIndex = buffer.pointStartIndex;
+    geometry.lineToEdge = entry->lineToEdge;
+    return true;
+}
+
+void setPresentationTessellation(const App::DocumentObject& object,
+                                 double deviation, double angularDeflection, bool normalsFromUV)
+{
+    const auto* document = object.getDocument();
+    if (!document) {
+        return;
+    }
+    auto& cache = captureCache();
+    std::lock_guard lock(cache.mutex);
+    const auto identity = App::GetApplication().collaborationRegistry().identity(*document);
+    if (identity && identity->state == App::DocumentLifecycleState::Live) {
+        cache.settings[{identity->instanceId, object.getID()}] = {
+            deviation, angularDeflection, normalsFromUV};
+    }
+}
+
+bool capturePartPresentationRenderBuffer(const App::DocumentObject& object,
+                                        const std::string& stableObjectIdentity,
+                                        const TopoDS_Shape& renderedShape,
+                                        double deviation,
+                                        double angularDeflection,
+                                        bool normalsFromUV,
+                                        Gui::PresentationRenderBuffer& buffer)
+{
+    if (!object.getDocument() || App::DocumentWouldBlock::isGuiThread()) {
+        buffer = Gui::PresentationRenderBuffer {};
+        return false;
+    }
+    const auto shape = presentationShape(object, renderedShape);
     return capturePartPresentationRenderBuffer(
         *object.getDocument(), stableObjectIdentity, shape,
         deviation, angularDeflection, normalsFromUV, buffer);
@@ -253,9 +358,7 @@ bool capturePartPresentationRenderBuffer(const App::Document& document,
             entry = found->second;
             // IsEqual includes Location and Orientation. Shape property changes
             // separately invalidate even when TShape identity stays unchanged.
-            if (entry->shape.IsEqual(shape) && entry->deviation == deviation
-                && entry->angularDeflection == angularDeflection
-                && entry->normalsFromUV == normalsFromUV) {
+            if (entry->matches(shape, deviation, angularDeflection, normalsFromUV)) {
                 hit = entry->buffer;
                 if (hit) {
                     cache.entries.splice(cache.entries.begin(), cache.entries, entry->position);
@@ -315,6 +418,8 @@ bool capturePartPresentationRenderBuffer(const App::Document& document,
     appendVectors(geometry.normals, buffer.normals);
     appendIndices(geometry.faceIndices, buffer.indices);
     appendIndices(geometry.faceParts, buffer.topology);
+    buffer.edgeIndices = std::move(geometry.edgeIndices);
+    buffer.pointStartIndex = geometry.pointStartIndex;
 
     // Cache only successfully tessellated, nonempty geometry.
     if (!buffer.vertices.empty() && !stableObjectIdentity.empty()) {
@@ -323,6 +428,8 @@ bool capturePartPresentationRenderBuffer(const App::Document& document,
             + packed->normals.capacity() * sizeof(float)
             + packed->indices.capacity() * sizeof(std::uint32_t)
             + packed->topology.capacity() * sizeof(std::uint32_t)
+            + packed->edgeIndices.capacity() * sizeof(std::int32_t)
+            + geometry.lineToEdge.capacity() * sizeof(int)
             + packed->stableObjectIdentity.capacity();
         std::lock_guard lock(cache.mutex);
         // Do not dereference the document here: it may have closed mid-mesh.
@@ -340,6 +447,7 @@ bool capturePartPresentationRenderBuffer(const App::Document& document,
             entry->position = cache.entries.begin();
             entry->bytes = bytes;
             entry->buffer = std::move(packed);
+            entry->lineToEdge = std::move(geometry.lineToEdge);
             cache.bytes += bytes;
         }
     }
