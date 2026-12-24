@@ -24,6 +24,7 @@
 
 
 #include <Base/Interpreter.h>
+#include <Base/Tools.h>
 
 #include "AutoTransaction.h"
 #include "Application.h"
@@ -135,30 +136,58 @@ int Application::openGlobalTransaction(TransactionName name)
     }
 
     FC_WARN("Setting a global transaction with name='" << name.name);
-    if (_globalTransactionID != 0 && transactionTmpName(_globalTransactionID)) {
-        setTransactionName(_globalTransactionID, name);
-    } else {
-        FC_LOG("set global transaction '" << name.name << "'");
-
-        if (_globalTransactionID != 0 && !commitTransaction(_globalTransactionID)) {
-            FC_WARN("could not close current global transaction");
-            return _globalTransactionID;
+    while (true) { int globalId = NullTransaction;
+        bool temporary = false;
+        {
+            std::lock_guard<std::mutex> lock(_transactionStateMutex);
+            globalId = _globalTransactionID;
+            if (globalId != NullTransaction) {
+                temporary = _activeTransactionDescriptions.at(globalId).name.temporary;
+            }
+        }
+        if (globalId != NullTransaction && temporary) {
+            setTransactionName(globalId, name);
+            std::lock_guard<std::mutex> lock(_transactionStateMutex);
+            if (_globalTransactionID == globalId) {
+                return globalId;
+            }
+            continue;
         }
 
-        _globalTransactionID = Transaction::getNewID();
-        setTransactionDescription(
-            _globalTransactionID,
-            TransactionDescription {
-                .initiator = nullptr,
-                .name = name
+        FC_LOG("set global transaction '" << name.name << "'");
+        if (globalId != NullTransaction) {
+            if (!commitTransaction(globalId)) {
+                FC_WARN("could not close current global transaction");
+                std::lock_guard<std::mutex> lock(_transactionStateMutex);
+                if (_globalTransactionID == globalId) {
+                    return globalId;
+                }
+                continue;
             }
-        );
-    }
+        }
 
-    return _globalTransactionID;
+        const int newId = Transaction::getNewID();
+        {
+            std::lock_guard<std::mutex> lock(_transactionStateMutex);
+            if (_globalTransactionID != NullTransaction) {
+                continue;
+            }
+            _globalTransactionID = newId;
+            _activeTransactionDescriptions.emplace(
+                newId,
+                TransactionDescription {
+                    .initiator = nullptr,
+                    .name = name
+                }
+            );
+        }
+        logTransactionDescription("transaction rename to", name.name);
+        return newId;
+    }
 }
 int Application::getGlobalTransaction() const
 {
+    std::lock_guard<std::mutex> lock(_transactionStateMutex);
     return _globalTransactionID;
 }
 bool Application::transactionIsActive(int tid) const
@@ -185,7 +214,7 @@ std::optional<TransactionDescription> Application::transactionDescription(int ti
     if (tid == NullTransaction) {
         return std::nullopt;
     }
-    std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+    std::lock_guard<std::mutex> lock(_transactionStateMutex);
     auto found = _activeTransactionDescriptions.find(tid);
     if (found != _activeTransactionDescriptions.end()) {
         return std::optional<TransactionDescription>(found->second);
@@ -199,7 +228,7 @@ void Application::setTransactionDescription(int tid, const TransactionDescriptio
     }
     std::optional<TransactionDescription> previous;
     {
-        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
         auto found = _activeTransactionDescriptions.find(tid);
         if (found == _activeTransactionDescriptions.end()) {
             _activeTransactionDescriptions.emplace(tid, desc);
@@ -217,7 +246,7 @@ void Application::setTransactionDescription(int tid, const TransactionDescriptio
         for (const auto& admission : admitDocuments(*this)) {
             admission->document()->renameTransaction(desc.name.name, tid);
         }
-        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
         auto found = _activeTransactionDescriptions.find(tid);
         if (found == _activeTransactionDescriptions.end()
             || found->second.initiator != previous->initiator
@@ -235,7 +264,7 @@ void Application::setTransactionName(int tid, const TransactionName& name)
         return;
     }
     {
-        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
         auto found = _activeTransactionDescriptions.find(tid);
         if (found == _activeTransactionDescriptions.end() || !found->second.name.temporary) {
             return;
@@ -251,17 +280,23 @@ void Application::setTransactionName(int tid, const TransactionName& name)
 bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
 {
     bool abort = (mode == TransactionCloseMode::Abort);
-    
-    if (id == NullTransaction) {
-        if (_pActiveDoc != nullptr && _pActiveDoc->getBookedTransactionID() != NullTransaction) {
-            id = _pActiveDoc->getBookedTransactionID();
-        } else {
+
+    if (id == NullTransaction && _pActiveDoc != nullptr) {
+        id = _pActiveDoc->getBookedTransactionID();
+    }
+    {
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
+        if (id == NullTransaction) {
             id = _globalTransactionID;
         }
+        if (id == NullTransaction || !_closingTransactions.insert(id).second) {
+            return false;
+        }
     }
-    if (id == NullTransaction || id == currentlyClosingID) {
-        return false;
-    }
+    Base::ScopeGuard closingGuard([&] {
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
+        _closingTransactions.erase(id);
+    });
 
     // Capture identities without retaining admissions across callbacks. Observers
     // may close another participant before its turn.
@@ -326,21 +361,20 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             }
         }
     }
-    currentlyClosingID = id;
 
     std::string transactionName;
     {
-        std::lock_guard<std::mutex> lock(_transactionDescriptionsMutex);
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
         const auto found = _activeTransactionDescriptions.find(id);
         if (found != _activeTransactionDescriptions.end()) {
             transactionName = std::move(found->second.name.name);
             _activeTransactionDescriptions.erase(found);
         }
+        if (id == _globalTransactionID) {
+            _globalTransactionID = NullTransaction;
+        }
     }
     logTransactionDescription("close transaction", transactionName, abort ? " 1" : " 0");
-    if (id == _globalTransactionID) {
-        _globalTransactionID = 0;
-    }
 
     TransactionSignaller signaller(abort, false);
 
@@ -365,7 +399,6 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             closeDocument();
         }
     }
-    currentlyClosingID = 0;
 
     return true;
 }
