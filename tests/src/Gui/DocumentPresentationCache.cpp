@@ -759,7 +759,7 @@ TEST_F(PartPresentationCaptureTest, PointsModeKeepsOnlyTopologicalVertices)
         "feature.ViewObject.PointSize = 6.0\n"
         "feature.ViewObject.PointColor = (0.25, 0.5, 0.75)\n");
     captureAndApplyBoundary();
-    const auto packet = guiDocument->presentationCache().snapshot();
+    const auto packet = guiDocument->presentationCache().current();
     ASSERT_TRUE(packet);
     ASSERT_EQ(packet->renderBuffers.size(), 1U);
     const auto& buffer = packet->renderBuffers.front();
