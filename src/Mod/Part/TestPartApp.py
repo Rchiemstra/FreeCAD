@@ -60,6 +60,38 @@ def getCoincidentVertexes(vtx1, vtx2):
     return pairs
 
 
+class PartShellSewingTest(unittest.TestCase):
+    def test_independent_faces_and_sewing_option(self):
+        faces = [Part.makePlane(10, 10), Part.makePlane(10, 10, App.Vector(10, 0, 0))]
+        for make in (Part.Shell, Part.makeShell):
+            with self.subTest(constructor=make):
+                self.assertEqual(len(make(faces).Edges), 7)
+                self.assertEqual(len(make(faces, sew=False).Edges), 8)
+                self.assertEqual(len(make(faces, sew=True).Edges), 7)
+        self.assertEqual(len(Part.Shell(faces=faces, sew=False).Edges), 8)
+        self.assertEqual(len(Part.Shell(faces=faces).Edges), 7)
+        shell = Part.Shell()
+        for face in faces:
+            shell.add(face)
+        self.assertEqual(len(shell.Edges), 8)
+        self.assertEqual(len(Part.Shell(faces, False).Edges), 8)
+        self.assertEqual(len(Part.makeShell(faces, "op", False).Edges), 8)
+        self.assertEqual(len(Part.makeShell(faces, "op").Edges), 7)
+        self.assertTrue(Part.Shell().isNull())
+        for make in (Part.Shell, Part.makeShell):
+            with self.assertRaisesRegex(ValueError, "Null shape"):
+                make([])
+
+    def test_already_shared_edges_are_preserved(self):
+        faces = Part.makeBox(10, 10, 10).Faces
+        pair = next((a, b) for i, a in enumerate(faces) for b in faces[i + 1:]
+                    if any(x.isSame(y) for x in a.Edges for y in b.Edges))
+        for make in (Part.Shell, Part.makeShell):
+            with self.subTest(constructor=make):
+                self.assertEqual(len(make(pair).Edges), 7)
+                self.assertEqual(len(make(pair, sew=False).Edges), 7)
+
+
 class PartTestCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("PartTest")

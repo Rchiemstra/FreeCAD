@@ -15,7 +15,10 @@ from typing import Final, Dict
 )
 class TopoShapeShell(TopoShape):
     """
-    Create a shell out of a list of faces
+    Create a shell out of a list of faces.
+
+    Shell(faces, sew=True): set sew=False to keep unshared edges unchanged.
+    Shell() creates an empty shell.
 
     Author: Juergen Riegel (Juergen.Riegel@web.de)
     Licence: LGPL
