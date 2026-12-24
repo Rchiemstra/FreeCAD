@@ -176,6 +176,79 @@ class TestGuiDocument(unittest.TestCase):
         self.assertEqual(target.Label, "changed in GUI transaction")
         self.assertEqual(self.doc.UndoNames, ["GUI transaction"])
 
+    def testForeignThreadTransactionLoopDuringGuiUpdates(self):
+        self.doc.UndoMode = 1
+        target = self.doc.addObject("Part::Feature", "LoopTarget")
+        objects_before = tuple(obj.Name for obj in self.doc.Objects)
+        self.doc.clearUndos()
+        self.doc.openTransaction("GUI loop transaction")
+        target.Label = "changed in GUI transaction"
+        history_before = (self.doc.UndoCount, self.doc.UndoNames, self.doc.RedoNames)
+        operations = (
+            ("open", lambda: self.doc.openTransaction("foreign loop")),
+            ("add", lambda: self.doc.addObject("Part::Feature", "ForeignLoopObject")),
+            ("abort", self.doc.abortTransaction),
+        )
+        loops = 3
+        steps = [step for _ in range(loops) for step in operations]
+        expected = [name for name, _action in steps]
+        barrier = threading.Barrier(2)
+        results = []
+
+        def worker():
+            try:
+                for name, action in steps:
+                    barrier.wait(timeout=scaled_timeout(10))
+                    try:
+                        action()
+                    except Exception as error:
+                        results.append((name, error))
+                    else:
+                        results.append((name, None))
+                        barrier.abort()
+                        return
+                    barrier.wait(timeout=scaled_timeout(10))
+            except threading.BrokenBarrierError:
+                return
+            except BaseException as error:
+                results.append(("worker", error))
+                barrier.abort()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            for _name, _action in steps:
+                barrier.wait(timeout=scaled_timeout(10))
+                # Pump GUI work in lockstep with each foreign call.
+                FreeCADGui.updateGui()
+                barrier.wait(timeout=scaled_timeout(10))
+        except threading.BrokenBarrierError:
+            pass
+        finally:
+            barrier.abort()
+            thread.join(timeout=scaled_timeout(10))
+        self.assertFalse(thread.is_alive(), "foreign loop worker did not stop")
+        self.assertFalse(
+            [name for name, error in results if error is None],
+            f"foreign thread call was unexpectedly accepted: {results}",
+        )
+        self.assertEqual(
+            [name for name, _error in results], expected,
+            f"foreign loop stopped before all steps: {results}",
+        )
+        for name, error in results:
+            with self.subTest(operation=name):
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn("foreign thread", str(error))
+        self.assertEqual(tuple(obj.Name for obj in self.doc.Objects), objects_before)
+        self.assertIsNone(self.doc.getObject("ForeignLoopObject"))
+        self.assertEqual(target.Label, "changed in GUI transaction")
+        self.assertEqual(
+            (self.doc.UndoCount, self.doc.UndoNames, self.doc.RedoNames), history_before)
+        self.doc.commitTransaction()
+        self.assertEqual(self.doc.UndoNames, ["GUI loop transaction"])
+        self.assertEqual(target.Label, "changed in GUI transaction")
+
     def testCloseDocumentReportsFailedCommandImmediately(self):
         from types import SimpleNamespace
         from unittest.mock import patch
