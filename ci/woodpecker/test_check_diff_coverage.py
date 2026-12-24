@@ -609,6 +609,43 @@ class ScoringScopeTests(unittest.TestCase):
 
 
 class NinjaAndCompileTests(unittest.TestCase):
+    def test_instrumented_library_selects_both_qt_and_google_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            (build / "tests").mkdir()
+            edges = {}
+            for name in ("Gui_tests_run", "PropertyItem_Tests_run", "Other_Tests_run"):
+                output = f"tests/{name}"
+                (build / output).touch()
+                library = "libOther.so" if name == "Other_Tests_run" else "libFreeCADGui.so"
+                edges[output] = gate.NinjaEdge(output, "LINK", ["main.o"], {}, [library])
+            binaries = gate.relevant_test_binaries(build, edges, ["lib/libFreeCADGui.so"], set())
+            self.assertCountEqual([path.name for path in binaries], ["Gui_tests_run", "PropertyItem_Tests_run"])
+
+    def test_native_runner_uses_each_framework_and_checks_results(self):
+        build = Path("/build")
+        qt = build / "tests" / "PropertyItem_Tests_run"
+        gtest = build / "tests" / "App_tests_run"
+        env = {"PATH": "/bin", "QT_QPA_PLATFORM": "xcb"}
+        with mock.patch.object(gate, "_run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "Totals: 5 passed, 0 failed, 1 skipped\n", "")
+            self.assertEqual(gate.run_native_test(qt, build, env), 3)
+            self.assertEqual(run.call_args.args[0], [str(qt)])
+            self.assertEqual(run.call_args.kwargs["cwd"], build)
+            self.assertEqual(run.call_args.kwargs["env"]["QT_QPA_PLATFORM"], "offscreen")
+            for summary in ("", "Totals: 2 passed, 0 failed, 0 skipped", "Totals: 5 passed, 1 failed, 0 skipped"):
+                run.return_value = subprocess.CompletedProcess([], 0, summary, "")
+                self.assertEqual(gate.run_native_test(qt, build, env), 0)
+            run.return_value = subprocess.CompletedProcess([], 0, "[==========] 4 tests from 1 test suite ran.", "")
+            self.assertEqual(gate.run_native_test(gtest, build, env), 4)
+            self.assertEqual(run.call_args.args[0], [str(gtest), "--gtest_brief=1"])
+            self.assertEqual(run.call_args.kwargs["cwd"], Path("/tmp"))
+            self.assertEqual(run.call_args.kwargs["env"]["PATH"].split(os.pathsep)[0], str(gtest.parent))
+            self.assertEqual(env, {"PATH": "/bin", "QT_QPA_PLATFORM": "xcb"})
+            run.return_value = subprocess.CompletedProcess([], 0, "Totals: 5 passed, 0 failed, 0 skipped", "Coin error")
+            with self.assertRaises(ValueError):
+                gate.run_native_test(qt, build, env)
+
     def test_ninja_expansion_rewrites_objects_and_output(self):
         text = """
 rule CXX

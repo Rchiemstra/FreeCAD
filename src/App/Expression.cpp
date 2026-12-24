@@ -41,8 +41,10 @@
 #include <numbers>
 #include <cctype>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <new>
 #include <sstream>
-#include <stack>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -3551,7 +3553,7 @@ bool isModuleImported(PyObject *module) {
  *
  * @throws Base::Exception A generic parser error.
  */
-void ExpressionParser_yyerror(const char *errorinfo)
+void ExpressionParser_yyerror(void* /*scanner*/, const char *errorinfo)
 {
     (void)errorinfo;
 }
@@ -3586,30 +3588,33 @@ double num_change(char* yytext,char dez_delim,char grp_delim)
     return ret_val;
 }
 
+// Every thread has its own copy of the variables of a running parser.
+
 /// The resulting expression after a successful parsing.
-static ExpressionPtr ScanResult = ExpressionPtr {};
+static thread_local ExpressionPtr ScanResult;
 
 /// The DocumentObject that will own the expression.
-static const App::DocumentObject* DocumentObject = nullptr;
+static thread_local const App::DocumentObject* DocumentObject = nullptr;
 
 /// Whether the parsed string is a unit only.
-static bool unitExpression = false;
+static thread_local bool unitExpression = false;
 
 /// Whether the parsed string is a full expression.
-static bool valueExpression = false;
+static thread_local bool valueExpression = false;
 
-/// Label string primitive.
-static std::stack<std::string> labels;
+static thread_local int last_column = 0;
+static thread_local int column = 0;
 
-/// Registered functions during parsing.
+/// Registered functions during parsing, filled once by registerFunctions().
 static std::map<std::string, FunctionExpression::Function> registered_functions;
-
-static int last_column;
-static int column;
+static void registerFunctions();
 
 // show the parser the lexer method
-#define yylex ExpressionParserlex
-int ExpressionParserlex();
+int ExpressionParserlex(semantic_type& yylval, void* yyscanner);
+static int yylex(semantic_type* yylval, void* scanner)
+{
+    return ExpressionParserlex(*yylval, scanner);
+}
 
 #if defined(__clang__)
 # pragma clang diagnostic push
@@ -3630,25 +3635,48 @@ int ExpressionParserlex();
 #include "Expression.lex.c"
 #endif // DOXYGEN_SHOULD_SKIP_THIS
 
-class StringBufferCleaner
+/// The state of the lexer for one input text.
+class Scanner
 {
 public:
-    explicit StringBufferCleaner(YY_BUFFER_STATE buffer)
-        : my_string_buffer {buffer}
-    {}
-    ~StringBufferCleaner()
+    explicit Scanner(const char* text)
     {
-        // free the scan buffer
-        yy_delete_buffer(my_string_buffer);
+        registerFunctions();
+        if (ExpressionParserlex_init(&scanner) != 0) {
+            throw std::bad_alloc();
+        }
+        ExpressionParser_scan_string(text, scanner);
+        column = 0;
+    }
+    ~Scanner()
+    {
+        // also frees the scan buffer
+        ExpressionParserlex_destroy(scanner);
     }
 
-    StringBufferCleaner(const StringBufferCleaner&) = delete;
-    StringBufferCleaner(StringBufferCleaner&&) = delete;
-    StringBufferCleaner& operator=(const StringBufferCleaner&) = delete;
-    StringBufferCleaner& operator=(StringBufferCleaner&&) = delete;
+    Scanner(const Scanner&) = delete;
+    Scanner(Scanner&&) = delete;
+    Scanner& operator=(const Scanner&) = delete;
+    Scanner& operator=(Scanner&&) = delete;
+
+    void* get() const
+    {
+        return scanner;
+    }
+
+    int nextToken()
+    {
+        return ExpressionParserlex(value, scanner);
+    }
+
+    const char* text() const
+    {
+        return ExpressionParserget_text(scanner);
+    }
 
 private:
-    YY_BUFFER_STATE my_string_buffer;
+    void* scanner {nullptr};
+    semantic_type value;
 };
 
 #if defined(__clang__)
@@ -3663,17 +3691,18 @@ private:
 
 static void initParser(const App::DocumentObject *owner)
 {
-    static bool has_registered_functions = false;
-
     using namespace App::ExpressionParser;
 
     ScanResult.reset();
     App::ExpressionParser::DocumentObject = owner;
-    labels = std::stack<std::string>();
-    column = 0;
     unitExpression = valueExpression = false;
+}
 
-    if (!has_registered_functions) {
+static void registerFunctions()
+{
+    static std::once_flag registered;
+
+    std::call_once(registered, [] {
         registered_functions["abs"] = FunctionExpression::ABS;
         registered_functions["acos"] = FunctionExpression::ACOS;
         registered_functions["asin"] = FunctionExpression::ASIN;
@@ -3749,22 +3778,18 @@ static void initParser(const App::DocumentObject *owner)
         registered_functions["sum"] = FunctionExpression::SUM;
         registered_functions["and"] = FunctionExpression::AND;
         registered_functions["or"] = FunctionExpression::OR;
-
-        has_registered_functions = true;
-    }
+    });
 }
 
 std::vector<std::tuple<int, int, std::string> > tokenize(const std::string &str)
 {
-    ExpressionParser::YY_BUFFER_STATE buf = ExpressionParser_scan_string(str.c_str());
-    ExpressionParser::StringBufferCleaner cleaner(buf);
+    ExpressionParser::Scanner scanner(str.c_str());
     std::vector<std::tuple<int, int, std::string> > result;
     int token;
 
-    column = 0;
     try {
-        while ( (token  = ExpressionParserlex()) != 0)
-            result.emplace_back(token, ExpressionParser::last_column, yytext);
+        while ( (token  = scanner.nextToken()) != 0)
+            result.emplace_back(token, ExpressionParser::last_column, scanner.text());
     }
     catch (...) {
         // Ignore all exceptions
@@ -3791,13 +3816,12 @@ std::vector<std::tuple<int, int, std::string> > tokenize(const std::string &str)
 ExpressionPtr App::ExpressionParser::parse(const App::DocumentObject* owner, const char* buffer)
 {
     // parse from buffer
-    ExpressionParser::YY_BUFFER_STATE my_string_buffer = ExpressionParser::ExpressionParser_scan_string (buffer);
-    ExpressionParser::StringBufferCleaner cleaner(my_string_buffer);
+    ExpressionParser::Scanner scanner(buffer);
 
     initParser(owner);
 
     // run the parser
-    int result = ExpressionParser::ExpressionParser_yyparse ();
+    int result = ExpressionParser::ExpressionParser_yyparse (scanner.get());
 
     if (result != 0) {
         throw ParserError(std::format("Failed to parse expression '{}'", buffer));
@@ -4078,13 +4102,12 @@ std::unique_ptr<UnitExpression> ExpressionParser::parseUnit(
 )
 {
     // parse from buffer
-    ExpressionParser::YY_BUFFER_STATE my_string_buffer = ExpressionParser::ExpressionParser_scan_string (buffer);
-    ExpressionParser::StringBufferCleaner cleaner(my_string_buffer);
+    ExpressionParser::Scanner scanner(buffer);
 
     initParser(owner);
 
     // run the parser
-    int result = ExpressionParser::ExpressionParser_yyparse ();
+    int result = ExpressionParser::ExpressionParser_yyparse (scanner.get());
 
     if (result != 0)
         throw ParserError("Failed to parse expression.");
@@ -4122,10 +4145,9 @@ std::unique_ptr<UnitExpression> ExpressionParser::parseUnit(
 namespace {
 std::tuple<int, int> getTokenAndStatus(const std::string & str)
 {
-    ExpressionParser::YY_BUFFER_STATE buf = ExpressionParser::ExpressionParser_scan_string(str.c_str());
-    ExpressionParser::StringBufferCleaner cleaner(buf);
-    int token = ExpressionParser::ExpressionParserlex();
-    int status = ExpressionParser::ExpressionParserlex();
+    ExpressionParser::Scanner scanner(str.c_str());
+    int token = scanner.nextToken();
+    int status = scanner.nextToken();
 
     return std::make_tuple(token, status);
 }

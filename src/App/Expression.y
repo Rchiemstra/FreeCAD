@@ -28,11 +28,13 @@
 %{
 #define YYSTYPE App::ExpressionParser::semantic_type
 
-std::stack<FunctionExpression::Function> functions;                /**< Function identifier */
-
 #define yyparse ExpressionParser_yyparse
 #define yyerror ExpressionParser_yyerror
 %}
+
+/* Keep the parser state in local variables; scanner is the state object of the lexer */
+%define api.pure full
+%param {void* scanner}
 
      %token FUNC
      %token ONE

@@ -58,7 +58,7 @@
 #define YYSKELETON_NAME "yacc.c"
 
 /* Pure parsers.  */
-#define YYPURE 0
+#define YYPURE 2
 
 /* Push parsers.  */
 #define YYPUSH 0
@@ -74,12 +74,10 @@
 
 #define YYSTYPE App::ExpressionParser::semantic_type
 
-std::stack<FunctionExpression::Function> functions;                /**< Function identifier */
-
 #define yyparse ExpressionParser_yyparse
 #define yyerror ExpressionParser_yyerror
 
-#line 80 "Expression.tab.c"
+#line 78 "Expression.tab.c"
 
 # ifndef YY_CAST
 #  ifdef __cplusplus
@@ -556,15 +554,15 @@ static const yytype_int8 yytranslate[] =
 /* YYRLINE[YYN] -- Source line where rule number YYN was defined.  */
 static const yytype_uint8 yyrline[] =
 {
-       0,    83,    83,    84,    87,    88,    89,    92,    93,    94,
-      95,    96,    97,    98,    99,   100,   101,   102,   103,   104,
-     105,   106,   107,   108,   109,   110,   111,   112,   113,   114,
-     117,   118,   119,   120,   122,   123,   124,   125,   126,   127,
-     130,   134,   135,   137,   138,   139,   140,   141,   142,   143,
-     146,   147,   151,   152,   160,   161,   162,   166,   167,   171,
-     176,   181,   187,   194,   201,   208,   212,   213,   214,   215,
-     216,   217,   218,   219,   223,   224,   225,   229,   230,   234,
-     235
+       0,    85,    85,    86,    89,    90,    91,    94,    95,    96,
+      97,    98,    99,   100,   101,   102,   103,   104,   105,   106,
+     107,   108,   109,   110,   111,   112,   113,   114,   115,   116,
+     119,   120,   121,   122,   124,   125,   126,   127,   128,   129,
+     132,   136,   137,   139,   140,   141,   142,   143,   144,   145,
+     148,   149,   153,   154,   162,   163,   164,   168,   169,   173,
+     178,   183,   189,   196,   203,   210,   214,   215,   216,   217,
+     218,   219,   220,   221,   225,   226,   227,   231,   232,   236,
+     237
 };
 #endif
 
@@ -837,7 +835,7 @@ enum { YYENOMEM = -2 };
       }                                                           \
     else                                                          \
       {                                                           \
-        yyerror (YY_("syntax error: cannot back up")); \
+        yyerror (scanner, YY_("syntax error: cannot back up")); \
         YYERROR;                                                  \
       }                                                           \
   while (0)
@@ -870,7 +868,7 @@ do {                                                                      \
     {                                                                     \
       YYFPRINTF (stderr, "%s ", Title);                                   \
       yy_symbol_print (stderr,                                            \
-                  Kind, Value); \
+                  Kind, Value, scanner); \
       YYFPRINTF (stderr, "\n");                                           \
     }                                                                     \
 } while (0)
@@ -882,10 +880,11 @@ do {                                                                      \
 
 static void
 yy_symbol_value_print (FILE *yyo,
-                       yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep)
+                       yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep, void* scanner)
 {
   FILE *yyoutput = yyo;
   YY_USE (yyoutput);
+  YY_USE (scanner);
   if (!yyvaluep)
     return;
   YY_IGNORE_MAYBE_UNINITIALIZED_BEGIN
@@ -900,12 +899,12 @@ yy_symbol_value_print (FILE *yyo,
 
 static void
 yy_symbol_print (FILE *yyo,
-                 yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep)
+                 yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep, void* scanner)
 {
   YYFPRINTF (yyo, "%s %s (",
              yykind < YYNTOKENS ? "token" : "nterm", yysymbol_name (yykind));
 
-  yy_symbol_value_print (yyo, yykind, yyvaluep);
+  yy_symbol_value_print (yyo, yykind, yyvaluep, scanner);
   YYFPRINTF (yyo, ")");
 }
 
@@ -939,7 +938,7 @@ do {                                                            \
 
 static void
 yy_reduce_print (yy_state_t *yyssp, YYSTYPE *yyvsp,
-                 int yyrule)
+                 int yyrule, void* scanner)
 {
   int yylno = yyrline[yyrule];
   int yynrhs = yyr2[yyrule];
@@ -952,7 +951,7 @@ yy_reduce_print (yy_state_t *yyssp, YYSTYPE *yyvsp,
       YYFPRINTF (stderr, "   $%d = ", yyi + 1);
       yy_symbol_print (stderr,
                        YY_ACCESSING_SYMBOL (+yyssp[yyi + 1 - yynrhs]),
-                       &yyvsp[(yyi + 1) - (yynrhs)]);
+                       &yyvsp[(yyi + 1) - (yynrhs)], scanner);
       YYFPRINTF (stderr, "\n");
     }
 }
@@ -960,7 +959,7 @@ yy_reduce_print (yy_state_t *yyssp, YYSTYPE *yyvsp,
 # define YY_REDUCE_PRINT(Rule)          \
 do {                                    \
   if (yydebug)                          \
-    yy_reduce_print (yyssp, yyvsp, Rule); \
+    yy_reduce_print (yyssp, yyvsp, Rule, scanner); \
 } while (0)
 
 /* Nonzero means print parse trace.  It is left uninitialized so that
@@ -1001,9 +1000,10 @@ int yydebug;
 
 static void
 yydestruct (const char *yymsg,
-            yysymbol_kind_t yykind, YYSTYPE *yyvaluep)
+            yysymbol_kind_t yykind, YYSTYPE *yyvaluep, void* scanner)
 {
   YY_USE (yyvaluep);
+  YY_USE (scanner);
   if (!yymsg)
     yymsg = "Deleting";
   YY_SYMBOL_PRINT (yymsg, yykind, yyvaluep, yylocationp);
@@ -1012,43 +1012,43 @@ yydestruct (const char *yymsg,
   switch (yykind)
     {
     case YYSYMBOL_exp: /* exp  */
-#line 75 "Expression.y"
+#line 77 "Expression.y"
             { delete ((*yyvaluep).expr); }
 #line 1015 "Expression.tab.c"
         break;
 
     case YYSYMBOL_num: /* num  */
-#line 75 "Expression.y"
+#line 77 "Expression.y"
             { delete ((*yyvaluep).expr); }
 #line 1021 "Expression.tab.c"
         break;
 
     case YYSYMBOL_args: /* args  */
-#line 77 "Expression.y"
+#line 79 "Expression.y"
             { std::vector<Expression*>::const_iterator i = ((*yyvaluep).arguments).begin(); while (i != ((*yyvaluep).arguments).end()) { delete *i; ++i; } }
 #line 1027 "Expression.tab.c"
         break;
 
     case YYSYMBOL_range: /* range  */
-#line 75 "Expression.y"
+#line 77 "Expression.y"
             { delete ((*yyvaluep).expr); }
 #line 1033 "Expression.tab.c"
         break;
 
     case YYSYMBOL_unit_exp: /* unit_exp  */
-#line 75 "Expression.y"
+#line 77 "Expression.y"
             { delete ((*yyvaluep).expr); }
 #line 1039 "Expression.tab.c"
         break;
 
     case YYSYMBOL_indexer: /* indexer  */
-#line 76 "Expression.y"
+#line 78 "Expression.y"
             { delete ((*yyvaluep).component); }
 #line 1045 "Expression.tab.c"
         break;
 
     case YYSYMBOL_indexable: /* indexable  */
-#line 75 "Expression.y"
+#line 77 "Expression.y"
             { delete ((*yyvaluep).expr); }
 #line 1051 "Expression.tab.c"
         break;
@@ -1060,13 +1060,6 @@ yydestruct (const char *yymsg,
 }
 
 
-/* Lookahead token kind.  */
-int yychar;
-
-/* The semantic value of the lookahead symbol.  */
-YYSTYPE yylval;
-/* Number of syntax errors so far.  */
-int yynerrs;
 
 
 
@@ -1076,8 +1069,21 @@ int yynerrs;
 `----------*/
 
 int
-yyparse (void)
+yyparse (void* scanner)
 {
+/* Lookahead token kind.  */
+int yychar;
+
+
+/* The semantic value of the lookahead symbol.  */
+/* Default value used for initialization, for pacifying older GCCs
+   or non-GCC compilers.  */
+YY_INITIAL_VALUE (static YYSTYPE yyval_default;)
+YYSTYPE yylval YY_INITIAL_VALUE (= yyval_default);
+
+    /* Number of syntax errors so far.  */
+    int yynerrs = 0;
+
     yy_state_fast_t yystate = 0;
     /* Number of tokens to shift before error messages enabled.  */
     int yyerrstatus = 0;
@@ -1230,7 +1236,7 @@ yybackup:
   if (yychar == YYEMPTY)
     {
       YYDPRINTF ((stderr, "Reading a token\n"));
-      yychar = yylex ();
+      yychar = yylex (&yylval, scanner);
     }
 
   if (yychar <= YYEOF)
@@ -1318,380 +1324,380 @@ yyreduce:
   switch (yyn)
     {
   case 2: /* input: exp  */
-#line 83 "Expression.y"
+#line 85 "Expression.y"
                                                 { ScanResult = std::unique_ptr<Expression>((yyvsp[0].expr)); valueExpression = true;                                        }
-#line 1321 "Expression.tab.c"
-    break;
-
-  case 3: /* input: unit_exp  */
-#line 84 "Expression.y"
-                                                { ScanResult = std::unique_ptr<Expression>((yyvsp[0].expr)); unitExpression = true;                                         }
 #line 1327 "Expression.tab.c"
     break;
 
-  case 4: /* unit_num: num unit_exp  */
-#line 87 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-1].expr), OperatorExpression::UNIT, (yyvsp[0].expr));  }
+  case 3: /* input: unit_exp  */
+#line 86 "Expression.y"
+                                                { ScanResult = std::unique_ptr<Expression>((yyvsp[0].expr)); unitExpression = true;                                         }
 #line 1333 "Expression.tab.c"
     break;
 
-  case 5: /* unit_num: '(' exp ')' unit_exp  */
-#line 88 "Expression.y"
-                                                  { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::UNIT, (yyvsp[0].expr)); }
+  case 4: /* unit_num: num unit_exp  */
+#line 89 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-1].expr), OperatorExpression::UNIT, (yyvsp[0].expr));  }
 #line 1339 "Expression.tab.c"
     break;
 
-  case 6: /* unit_num: num us_building_unit num us_building_unit  */
-#line 89 "Expression.y"
-                                                                         { (yyval.expr) = new OperatorExpression(DocumentObject, new OperatorExpression(DocumentObject, (yyvsp[-3].expr), OperatorExpression::UNIT, (yyvsp[-2].expr)), OperatorExpression::ADD, new OperatorExpression(DocumentObject, (yyvsp[-1].expr), OperatorExpression::UNIT, (yyvsp[0].expr)));}
+  case 5: /* unit_num: '(' exp ')' unit_exp  */
+#line 90 "Expression.y"
+                                                  { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::UNIT, (yyvsp[0].expr)); }
 #line 1345 "Expression.tab.c"
     break;
 
-  case 7: /* exp: num  */
-#line 92 "Expression.y"
-                                                { (yyval.expr) = (yyvsp[0].expr);                                                                        }
+  case 6: /* unit_num: num us_building_unit num us_building_unit  */
+#line 91 "Expression.y"
+                                                                         { (yyval.expr) = new OperatorExpression(DocumentObject, new OperatorExpression(DocumentObject, (yyvsp[-3].expr), OperatorExpression::UNIT, (yyvsp[-2].expr)), OperatorExpression::ADD, new OperatorExpression(DocumentObject, (yyvsp[-1].expr), OperatorExpression::UNIT, (yyvsp[0].expr)));}
 #line 1351 "Expression.tab.c"
     break;
 
-  case 8: /* exp: unit_num  */
-#line 93 "Expression.y"
+  case 7: /* exp: num  */
+#line 94 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[0].expr);                                                                        }
 #line 1357 "Expression.tab.c"
     break;
 
-  case 9: /* exp: STRING  */
-#line 94 "Expression.y"
-                                                { (yyval.expr) = new StringExpression(DocumentObject, (yyvsp[0].string));                                  }
+  case 8: /* exp: unit_num  */
+#line 95 "Expression.y"
+                                                { (yyval.expr) = (yyvsp[0].expr);                                                                        }
 #line 1363 "Expression.tab.c"
     break;
 
-  case 10: /* exp: identifier  */
-#line 95 "Expression.y"
-                                                { (yyval.expr) = new VariableExpression(DocumentObject, (yyvsp[0].path));                                }
+  case 9: /* exp: STRING  */
+#line 96 "Expression.y"
+                                                { (yyval.expr) = new StringExpression(DocumentObject, (yyvsp[0].string));                                  }
 #line 1369 "Expression.tab.c"
     break;
 
-  case 11: /* exp: MINUSSIGN exp  */
-#line 96 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[0].expr), OperatorExpression::NEG, new NumberExpression(DocumentObject, Quantity(-1))); }
+  case 10: /* exp: identifier  */
+#line 97 "Expression.y"
+                                                { (yyval.expr) = new VariableExpression(DocumentObject, (yyvsp[0].path));                                }
 #line 1375 "Expression.tab.c"
     break;
 
-  case 12: /* exp: '+' exp  */
-#line 97 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[0].expr), OperatorExpression::POS, new NumberExpression(DocumentObject, Quantity(1))); }
+  case 11: /* exp: MINUSSIGN exp  */
+#line 98 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[0].expr), OperatorExpression::NEG, new NumberExpression(DocumentObject, Quantity(-1))); }
 #line 1381 "Expression.tab.c"
     break;
 
-  case 13: /* exp: exp '+' exp  */
-#line 98 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::ADD, (yyvsp[0].expr));   }
+  case 12: /* exp: '+' exp  */
+#line 99 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[0].expr), OperatorExpression::POS, new NumberExpression(DocumentObject, Quantity(1))); }
 #line 1387 "Expression.tab.c"
     break;
 
-  case 14: /* exp: exp MINUSSIGN exp  */
-#line 99 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::SUB, (yyvsp[0].expr));   }
+  case 13: /* exp: exp '+' exp  */
+#line 100 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::ADD, (yyvsp[0].expr));   }
 #line 1393 "Expression.tab.c"
     break;
 
-  case 15: /* exp: exp '*' exp  */
-#line 100 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MUL, (yyvsp[0].expr));   }
+  case 14: /* exp: exp MINUSSIGN exp  */
+#line 101 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::SUB, (yyvsp[0].expr));   }
 #line 1399 "Expression.tab.c"
     break;
 
-  case 16: /* exp: exp '/' exp  */
-#line 101 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
+  case 15: /* exp: exp '*' exp  */
+#line 102 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MUL, (yyvsp[0].expr));   }
 #line 1405 "Expression.tab.c"
     break;
 
-  case 17: /* exp: exp '%' exp  */
-#line 102 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MOD, (yyvsp[0].expr));   }
+  case 16: /* exp: exp '/' exp  */
+#line 103 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
 #line 1411 "Expression.tab.c"
     break;
 
-  case 18: /* exp: exp '/' unit_exp  */
-#line 103 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
+  case 17: /* exp: exp '%' exp  */
+#line 104 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MOD, (yyvsp[0].expr));   }
 #line 1417 "Expression.tab.c"
     break;
 
-  case 19: /* exp: exp '^' exp  */
-#line 104 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::POW, (yyvsp[0].expr));   }
+  case 18: /* exp: exp '/' unit_exp  */
+#line 105 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
 #line 1423 "Expression.tab.c"
     break;
 
-  case 20: /* exp: exp EQ exp  */
-#line 105 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::EQ, (yyvsp[0].expr));    }
+  case 19: /* exp: exp '^' exp  */
+#line 106 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::POW, (yyvsp[0].expr));   }
 #line 1429 "Expression.tab.c"
     break;
 
-  case 21: /* exp: exp NEQ exp  */
-#line 106 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::NEQ, (yyvsp[0].expr));   }
+  case 20: /* exp: exp EQ exp  */
+#line 107 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::EQ, (yyvsp[0].expr));    }
 #line 1435 "Expression.tab.c"
     break;
 
-  case 22: /* exp: exp LT exp  */
-#line 107 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::LT, (yyvsp[0].expr));    }
+  case 21: /* exp: exp NEQ exp  */
+#line 108 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::NEQ, (yyvsp[0].expr));   }
 #line 1441 "Expression.tab.c"
     break;
 
-  case 23: /* exp: exp GT exp  */
-#line 108 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::GT, (yyvsp[0].expr));    }
+  case 22: /* exp: exp LT exp  */
+#line 109 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::LT, (yyvsp[0].expr));    }
 #line 1447 "Expression.tab.c"
     break;
 
-  case 24: /* exp: exp GTE exp  */
-#line 109 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::GTE, (yyvsp[0].expr));   }
+  case 23: /* exp: exp GT exp  */
+#line 110 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::GT, (yyvsp[0].expr));    }
 #line 1453 "Expression.tab.c"
     break;
 
-  case 25: /* exp: exp LTE exp  */
-#line 110 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::LTE, (yyvsp[0].expr));   }
+  case 24: /* exp: exp GTE exp  */
+#line 111 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::GTE, (yyvsp[0].expr));   }
 #line 1459 "Expression.tab.c"
     break;
 
-  case 26: /* exp: indexable  */
-#line 111 "Expression.y"
-                                                { (yyval.expr) = (yyvsp[0].expr);                                                                        }
+  case 25: /* exp: exp LTE exp  */
+#line 112 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::LTE, (yyvsp[0].expr));   }
 #line 1465 "Expression.tab.c"
     break;
 
-  case 27: /* exp: FUNC args ')'  */
-#line 112 "Expression.y"
-                                                { (yyval.expr) = new FunctionExpression(DocumentObject, (yyvsp[-2].func).first, std::move((yyvsp[-2].func).second), (yyvsp[-1].arguments));}
+  case 26: /* exp: indexable  */
+#line 113 "Expression.y"
+                                                { (yyval.expr) = (yyvsp[0].expr);                                                                        }
 #line 1471 "Expression.tab.c"
     break;
 
-  case 28: /* exp: exp '?' exp ':' exp  */
-#line 113 "Expression.y"
-                                                { (yyval.expr) = new ConditionalExpression(DocumentObject, (yyvsp[-4].expr), (yyvsp[-2].expr), (yyvsp[0].expr));                     }
+  case 27: /* exp: FUNC args ')'  */
+#line 114 "Expression.y"
+                                                { (yyval.expr) = new FunctionExpression(DocumentObject, (yyvsp[-2].func).first, std::move((yyvsp[-2].func).second), (yyvsp[-1].arguments));}
 #line 1477 "Expression.tab.c"
     break;
 
-  case 29: /* exp: '(' exp ')'  */
-#line 114 "Expression.y"
-                                                { (yyval.expr) = (yyvsp[-1].expr); }
+  case 28: /* exp: exp '?' exp ':' exp  */
+#line 115 "Expression.y"
+                                                { (yyval.expr) = new ConditionalExpression(DocumentObject, (yyvsp[-4].expr), (yyvsp[-2].expr), (yyvsp[0].expr));                     }
 #line 1483 "Expression.tab.c"
     break;
 
-  case 30: /* num: ONE  */
-#line 117 "Expression.y"
-                                                { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((yyvsp[0].fvalue)));                        }
+  case 29: /* exp: '(' exp ')'  */
+#line 116 "Expression.y"
+                                                { (yyval.expr) = (yyvsp[-1].expr); }
 #line 1489 "Expression.tab.c"
     break;
 
-  case 31: /* num: NUM  */
-#line 118 "Expression.y"
+  case 30: /* num: ONE  */
+#line 119 "Expression.y"
                                                 { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((yyvsp[0].fvalue)));                        }
 #line 1495 "Expression.tab.c"
     break;
 
-  case 32: /* num: INTEGER  */
-#line 119 "Expression.y"
-                                                { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue)));                }
+  case 31: /* num: NUM  */
+#line 120 "Expression.y"
+                                                { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((yyvsp[0].fvalue)));                        }
 #line 1501 "Expression.tab.c"
     break;
 
-  case 33: /* num: CONSTANT  */
-#line 120 "Expression.y"
-                                                { (yyval.expr) = new ConstantExpression(DocumentObject, (yyvsp[0].constant).name, Quantity((yyvsp[0].constant).fvalue));      }
+  case 32: /* num: INTEGER  */
+#line 121 "Expression.y"
+                                                { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue)));                }
 #line 1507 "Expression.tab.c"
     break;
 
-  case 34: /* args: exp  */
+  case 33: /* num: CONSTANT  */
 #line 122 "Expression.y"
-                                                { (yyval.arguments).push_back((yyvsp[0].expr));                                                               }
+                                                { (yyval.expr) = new ConstantExpression(DocumentObject, (yyvsp[0].constant).name, Quantity((yyvsp[0].constant).fvalue));      }
 #line 1513 "Expression.tab.c"
     break;
 
-  case 35: /* args: range  */
-#line 123 "Expression.y"
+  case 34: /* args: exp  */
+#line 124 "Expression.y"
                                                 { (yyval.arguments).push_back((yyvsp[0].expr));                                                               }
 #line 1519 "Expression.tab.c"
     break;
 
-  case 36: /* args: args ',' exp  */
-#line 124 "Expression.y"
-                                                { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
+  case 35: /* args: range  */
+#line 125 "Expression.y"
+                                                { (yyval.arguments).push_back((yyvsp[0].expr));                                                               }
 #line 1525 "Expression.tab.c"
     break;
 
-  case 37: /* args: args ';' exp  */
-#line 125 "Expression.y"
+  case 36: /* args: args ',' exp  */
+#line 126 "Expression.y"
                                                 { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
 #line 1531 "Expression.tab.c"
     break;
 
-  case 38: /* args: args ',' range  */
-#line 126 "Expression.y"
+  case 37: /* args: args ';' exp  */
+#line 127 "Expression.y"
                                                 { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
 #line 1537 "Expression.tab.c"
     break;
 
-  case 39: /* args: args ';' range  */
-#line 127 "Expression.y"
+  case 38: /* args: args ',' range  */
+#line 128 "Expression.y"
                                                 { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
 #line 1543 "Expression.tab.c"
     break;
 
-  case 40: /* range: id_or_cell ':' id_or_cell  */
-#line 130 "Expression.y"
-                                                { (yyval.expr) = new RangeExpression(DocumentObject, (yyvsp[-2].string), (yyvsp[0].string));                               }
+  case 39: /* args: args ';' range  */
+#line 129 "Expression.y"
+                                                { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
 #line 1549 "Expression.tab.c"
     break;
 
-  case 41: /* us_building_unit: USUNIT  */
-#line 134 "Expression.y"
-                                                { (yyval.expr) = new UnitExpression(DocumentObject, (yyvsp[0].quantity).scaler, (yyvsp[0].quantity).unitStr );                }
+  case 40: /* range: id_or_cell ':' id_or_cell  */
+#line 132 "Expression.y"
+                                                { (yyval.expr) = new RangeExpression(DocumentObject, (yyvsp[-2].string), (yyvsp[0].string));                               }
 #line 1555 "Expression.tab.c"
     break;
 
-  case 42: /* other_unit: UNIT  */
-#line 135 "Expression.y"
+  case 41: /* us_building_unit: USUNIT  */
+#line 136 "Expression.y"
                                                 { (yyval.expr) = new UnitExpression(DocumentObject, (yyvsp[0].quantity).scaler, (yyvsp[0].quantity).unitStr );                }
 #line 1561 "Expression.tab.c"
     break;
 
-  case 43: /* unit_exp: other_unit  */
+  case 42: /* other_unit: UNIT  */
 #line 137 "Expression.y"
-                                                { (yyval.expr) = (yyvsp[0].expr); }
+                                                { (yyval.expr) = new UnitExpression(DocumentObject, (yyvsp[0].quantity).scaler, (yyvsp[0].quantity).unitStr );                }
 #line 1567 "Expression.tab.c"
     break;
 
-  case 44: /* unit_exp: us_building_unit  */
-#line 138 "Expression.y"
+  case 43: /* unit_exp: other_unit  */
+#line 139 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[0].expr); }
 #line 1573 "Expression.tab.c"
     break;
 
-  case 45: /* unit_exp: unit_exp '/' unit_exp  */
-#line 139 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
+  case 44: /* unit_exp: us_building_unit  */
+#line 140 "Expression.y"
+                                                { (yyval.expr) = (yyvsp[0].expr); }
 #line 1579 "Expression.tab.c"
     break;
 
-  case 46: /* unit_exp: unit_exp '*' unit_exp  */
-#line 140 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MUL, (yyvsp[0].expr));   }
+  case 45: /* unit_exp: unit_exp '/' unit_exp  */
+#line 141 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
 #line 1585 "Expression.tab.c"
     break;
 
-  case 47: /* unit_exp: unit_exp '^' integer  */
-#line 141 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::POW, new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue))));   }
+  case 46: /* unit_exp: unit_exp '*' unit_exp  */
+#line 142 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MUL, (yyvsp[0].expr));   }
 #line 1591 "Expression.tab.c"
     break;
 
-  case 48: /* unit_exp: unit_exp '^' MINUSSIGN integer  */
-#line 142 "Expression.y"
-                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-3].expr), OperatorExpression::POW, new OperatorExpression(DocumentObject, new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue))), OperatorExpression::NEG, new NumberExpression(DocumentObject, Quantity(-1))));   }
+  case 47: /* unit_exp: unit_exp '^' integer  */
+#line 143 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::POW, new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue))));   }
 #line 1597 "Expression.tab.c"
     break;
 
-  case 49: /* unit_exp: '(' unit_exp ')'  */
-#line 143 "Expression.y"
-                                                { (yyval.expr) = (yyvsp[-1].expr);                                                                        }
+  case 48: /* unit_exp: unit_exp '^' MINUSSIGN integer  */
+#line 144 "Expression.y"
+                                                { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-3].expr), OperatorExpression::POW, new OperatorExpression(DocumentObject, new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue))), OperatorExpression::NEG, new NumberExpression(DocumentObject, Quantity(-1))));   }
 #line 1603 "Expression.tab.c"
     break;
 
-  case 50: /* integer: INTEGER  */
-#line 146 "Expression.y"
-                 { (yyval.ivalue) = (yyvsp[0].ivalue); }
+  case 49: /* unit_exp: '(' unit_exp ')'  */
+#line 145 "Expression.y"
+                                                { (yyval.expr) = (yyvsp[-1].expr);                                                                        }
 #line 1609 "Expression.tab.c"
     break;
 
-  case 51: /* integer: ONE  */
-#line 147 "Expression.y"
-             { (yyval.ivalue) = (yyvsp[0].fvalue); }
+  case 50: /* integer: INTEGER  */
+#line 148 "Expression.y"
+                 { (yyval.ivalue) = (yyvsp[0].ivalue); }
 #line 1615 "Expression.tab.c"
     break;
 
-  case 52: /* id_or_cell: IDENTIFIER  */
-#line 151 "Expression.y"
-                                            { (yyval.string) = std::move((yyvsp[0].string)); }
+  case 51: /* integer: ONE  */
+#line 149 "Expression.y"
+             { (yyval.ivalue) = (yyvsp[0].fvalue); }
 #line 1621 "Expression.tab.c"
     break;
 
-  case 53: /* id_or_cell: CELLADDRESS  */
-#line 152 "Expression.y"
+  case 52: /* id_or_cell: IDENTIFIER  */
+#line 153 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].string)); }
 #line 1627 "Expression.tab.c"
     break;
 
-  case 54: /* path_component: id_or_cell  */
-#line 160 "Expression.y"
+  case 53: /* id_or_cell: CELLADDRESS  */
+#line 154 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].string)); }
 #line 1633 "Expression.tab.c"
     break;
 
-  case 55: /* path_component: UNIT  */
-#line 161 "Expression.y"
-                                            { (yyval.string) = std::move((yyvsp[0].quantity).unitStr); }
+  case 54: /* path_component: id_or_cell  */
+#line 162 "Expression.y"
+                                            { (yyval.string) = std::move((yyvsp[0].string)); }
 #line 1639 "Expression.tab.c"
     break;
 
-  case 56: /* path_component: USUNIT  */
-#line 162 "Expression.y"
+  case 55: /* path_component: UNIT  */
+#line 163 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].quantity).unitStr); }
 #line 1645 "Expression.tab.c"
     break;
 
-  case 57: /* identifier: id_or_cell  */
-#line 166 "Expression.y"
-                                            { (yyval.path) = ObjectIdentifier(DocumentObject); (yyval.path) << ObjectIdentifier::SimpleComponent((yyvsp[0].string)); }
+  case 56: /* path_component: USUNIT  */
+#line 164 "Expression.y"
+                                            { (yyval.string) = std::move((yyvsp[0].quantity).unitStr); }
 #line 1651 "Expression.tab.c"
     break;
 
-  case 58: /* identifier: iden  */
-#line 167 "Expression.y"
-                                            { (yyval.path) = std::move((yyvsp[0].path)); }
+  case 57: /* identifier: id_or_cell  */
+#line 168 "Expression.y"
+                                            { (yyval.path) = ObjectIdentifier(DocumentObject); (yyval.path) << ObjectIdentifier::SimpleComponent((yyvsp[0].string)); }
 #line 1657 "Expression.tab.c"
     break;
 
+  case 58: /* identifier: iden  */
+#line 169 "Expression.y"
+                                            { (yyval.path) = std::move((yyvsp[0].path)); }
+#line 1663 "Expression.tab.c"
+    break;
+
   case 59: /* iden: '.' STRING '.' path_component  */
-#line 171 "Expression.y"
+#line 173 "Expression.y"
                                             { /* Path to property of a sub-object of the current object*/
                                                 (yyval.path) = ObjectIdentifier(DocumentObject,true);
                                                 (yyval.path).setDocumentObjectName(DocumentObject,false,ObjectIdentifier::String(std::move((yyvsp[-2].string)),true),true);
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                             }
-#line 1667 "Expression.tab.c"
+#line 1673 "Expression.tab.c"
     break;
 
   case 60: /* iden: '.' path_component  */
-#line 176 "Expression.y"
+#line 178 "Expression.y"
                                             { /* Path to property of the current document object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject,true);
                                                 (yyval.path).setDocumentObjectName(DocumentObject);
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                             }
-#line 1677 "Expression.tab.c"
+#line 1683 "Expression.tab.c"
     break;
 
   case 61: /* iden: object '.' STRING '.' path_component  */
-#line 181 "Expression.y"
+#line 183 "Expression.y"
                                             { /* Path to property of a sub-object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyval.path).setDocumentObjectName(std::move((yyvsp[-4].string_or_identifier)), true, ObjectIdentifier::String(std::move((yyvsp[-2].string)),true),true);
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1688 "Expression.tab.c"
+#line 1694 "Expression.tab.c"
     break;
 
   case 62: /* iden: object '.' path_component  */
-#line 187 "Expression.y"
+#line 189 "Expression.y"
                                             { /* Path to property of a given document object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyvsp[-2].string_or_identifier).checkImport(DocumentObject);
@@ -1699,11 +1705,11 @@ yyreduce:
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1700 "Expression.tab.c"
+#line 1706 "Expression.tab.c"
     break;
 
   case 63: /* iden: document '#' object '.' path_component  */
-#line 194 "Expression.y"
+#line 196 "Expression.y"
                                              { /* Path to property from an external document, within a named document object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyval.path).setDocumentName(std::move((yyvsp[-4].string_or_identifier)), true);
@@ -1711,118 +1717,118 @@ yyreduce:
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1712 "Expression.tab.c"
+#line 1718 "Expression.tab.c"
     break;
 
   case 64: /* iden: document '#' object '.' STRING '.' path_component  */
-#line 202 "Expression.y"
+#line 204 "Expression.y"
                                             {   (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyval.path).setDocumentName(std::move((yyvsp[-6].string_or_identifier)), true);
                                                 (yyval.path).setDocumentObjectName(std::move((yyvsp[-4].string_or_identifier)), true, ObjectIdentifier::String(std::move((yyvsp[-2].string)),true));
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1723 "Expression.tab.c"
-    break;
-
-  case 65: /* iden: iden '.' path_component  */
-#line 208 "Expression.y"
-                                            { (yyval.path)= std::move((yyvsp[-2].path)); (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string))); }
 #line 1729 "Expression.tab.c"
     break;
 
-  case 66: /* indexer: '[' exp ']'  */
-#line 212 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-1].expr));   }
+  case 65: /* iden: iden '.' path_component  */
+#line 210 "Expression.y"
+                                            { (yyval.path)= std::move((yyvsp[-2].path)); (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string))); }
 #line 1735 "Expression.tab.c"
     break;
 
-  case 67: /* indexer: '[' exp ':' ']'  */
-#line 213 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-2].expr),0,0,true); }
+  case 66: /* indexer: '[' exp ']'  */
+#line 214 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-1].expr));   }
 #line 1741 "Expression.tab.c"
     break;
 
-  case 68: /* indexer: '[' ':' exp ']'  */
-#line 214 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-1].expr)); }
+  case 67: /* indexer: '[' exp ':' ']'  */
+#line 215 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-2].expr),0,0,true); }
 #line 1747 "Expression.tab.c"
     break;
 
-  case 69: /* indexer: '[' ':' ':' exp ']'  */
-#line 215 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent(0,0,(yyvsp[-1].expr)); }
+  case 68: /* indexer: '[' ':' exp ']'  */
+#line 216 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-1].expr)); }
 #line 1753 "Expression.tab.c"
     break;
 
-  case 70: /* indexer: '[' exp ':' exp ']'  */
-#line 216 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-3].expr),(yyvsp[-1].expr));}
+  case 69: /* indexer: '[' ':' ':' exp ']'  */
+#line 217 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent(0,0,(yyvsp[-1].expr)); }
 #line 1759 "Expression.tab.c"
     break;
 
-  case 71: /* indexer: '[' exp ':' ':' exp ']'  */
-#line 217 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-4].expr),0,(yyvsp[-1].expr)); }
+  case 70: /* indexer: '[' exp ':' exp ']'  */
+#line 218 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-3].expr),(yyvsp[-1].expr));}
 #line 1765 "Expression.tab.c"
     break;
 
-  case 72: /* indexer: '[' ':' exp ':' exp ']'  */
-#line 218 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-3].expr),(yyvsp[-1].expr)); }
+  case 71: /* indexer: '[' exp ':' ':' exp ']'  */
+#line 219 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-4].expr),0,(yyvsp[-1].expr)); }
 #line 1771 "Expression.tab.c"
     break;
 
-  case 73: /* indexer: '[' exp ':' exp ':' exp ']'  */
-#line 219 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-5].expr),(yyvsp[-3].expr),(yyvsp[-1].expr));}
+  case 72: /* indexer: '[' ':' exp ':' exp ']'  */
+#line 220 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-3].expr),(yyvsp[-1].expr)); }
 #line 1777 "Expression.tab.c"
     break;
 
-  case 74: /* indexable: identifier indexer  */
-#line 223 "Expression.y"
-                                            { (yyval.expr) = new VariableExpression(DocumentObject,(yyvsp[-1].path)); (yyval.expr)->addComponent((yyvsp[0].component)); }
+  case 73: /* indexer: '[' exp ':' exp ':' exp ']'  */
+#line 221 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-5].expr),(yyvsp[-3].expr),(yyvsp[-1].expr));}
 #line 1783 "Expression.tab.c"
     break;
 
-  case 75: /* indexable: indexable indexer  */
-#line 224 "Expression.y"
-                                            { (yyvsp[-1].expr)->addComponent(std::move((yyvsp[0].component))); (yyval.expr) = (yyvsp[-1].expr); }
+  case 74: /* indexable: identifier indexer  */
+#line 225 "Expression.y"
+                                            { (yyval.expr) = new VariableExpression(DocumentObject,(yyvsp[-1].path)); (yyval.expr)->addComponent((yyvsp[0].component)); }
 #line 1789 "Expression.tab.c"
     break;
 
-  case 76: /* indexable: indexable '.' path_component  */
-#line 225 "Expression.y"
-                                            { (yyvsp[-2].expr)->addComponent(Expression::createComponent((yyvsp[0].string))); (yyval.expr) = (yyvsp[-2].expr); }
+  case 75: /* indexable: indexable indexer  */
+#line 226 "Expression.y"
+                                            { (yyvsp[-1].expr)->addComponent(std::move((yyvsp[0].component))); (yyval.expr) = (yyvsp[-1].expr); }
 #line 1795 "Expression.tab.c"
     break;
 
-  case 77: /* document: STRING  */
-#line 229 "Expression.y"
-                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), true); }
+  case 76: /* indexable: indexable '.' path_component  */
+#line 227 "Expression.y"
+                                            { (yyvsp[-2].expr)->addComponent(Expression::createComponent((yyvsp[0].string))); (yyval.expr) = (yyvsp[-2].expr); }
 #line 1801 "Expression.tab.c"
     break;
 
-  case 78: /* document: IDENTIFIER  */
-#line 230 "Expression.y"
-                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), false, true);}
+  case 77: /* document: STRING  */
+#line 231 "Expression.y"
+                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), true); }
 #line 1807 "Expression.tab.c"
     break;
 
-  case 79: /* object: STRING  */
-#line 234 "Expression.y"
-                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), true); }
+  case 78: /* document: IDENTIFIER  */
+#line 232 "Expression.y"
+                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), false, true);}
 #line 1813 "Expression.tab.c"
     break;
 
-  case 80: /* object: id_or_cell  */
-#line 235 "Expression.y"
-                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), false);}
+  case 79: /* object: STRING  */
+#line 236 "Expression.y"
+                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), true); }
 #line 1819 "Expression.tab.c"
     break;
 
+  case 80: /* object: id_or_cell  */
+#line 237 "Expression.y"
+                                            { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), false);}
+#line 1825 "Expression.tab.c"
+    break;
 
-#line 1823 "Expression.tab.c"
+
+#line 1829 "Expression.tab.c"
 
       default: break;
     }
@@ -1869,7 +1875,7 @@ yyerrlab:
   if (!yyerrstatus)
     {
       ++yynerrs;
-      yyerror (YY_("syntax error"));
+      yyerror (scanner, YY_("syntax error"));
     }
 
   if (yyerrstatus == 3)
@@ -1886,7 +1892,7 @@ yyerrlab:
       else
         {
           yydestruct ("Error: discarding",
-                      yytoken, &yylval);
+                      yytoken, &yylval, scanner);
           yychar = YYEMPTY;
         }
     }
@@ -1942,7 +1948,7 @@ yyerrlab1:
 
 
       yydestruct ("Error: popping",
-                  YY_ACCESSING_SYMBOL (yystate), yyvsp);
+                  YY_ACCESSING_SYMBOL (yystate), yyvsp, scanner);
       YYPOPSTACK (1);
       yystate = *yyssp;
       YY_STACK_PRINT (yyss, yyssp);
@@ -1980,7 +1986,7 @@ yyabortlab:
 | yyexhaustedlab -- YYNOMEM (memory exhaustion) comes here.  |
 `-----------------------------------------------------------*/
 yyexhaustedlab:
-  yyerror (YY_("memory exhausted"));
+  yyerror (scanner, YY_("memory exhausted"));
   yyresult = 2;
   goto yyreturnlab;
 
@@ -1995,7 +2001,7 @@ yyreturnlab:
          user semantic actions for why this is necessary.  */
       yytoken = YYTRANSLATE (yychar);
       yydestruct ("Cleanup: discarding lookahead",
-                  yytoken, &yylval);
+                  yytoken, &yylval, scanner);
     }
   /* Do not reclaim the symbols of the rule whose action triggered
      this YYABORT or YYACCEPT.  */
@@ -2004,7 +2010,7 @@ yyreturnlab:
   while (yyssp != yyss)
     {
       yydestruct ("Cleanup: popping",
-                  YY_ACCESSING_SYMBOL (+*yyssp), yyvsp);
+                  YY_ACCESSING_SYMBOL (+*yyssp), yyvsp, scanner);
       YYPOPSTACK (1);
     }
 #ifndef yyoverflow
@@ -2015,5 +2021,5 @@ yyreturnlab:
   return yyresult;
 }
 
-#line 238 "Expression.y"
+#line 240 "Expression.y"
 
