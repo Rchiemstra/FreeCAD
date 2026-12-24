@@ -12,6 +12,7 @@ GuiExport bool isSoftwareRenderer(const QString& renderer);
 class GuiExport SoftwareRendererWarning
 {
 public:
+    bool warnCurrentContext();
     bool warnIfNeeded(const QString& renderer, const QString& platform, bool interactive);
 
 private:

@@ -3,7 +3,12 @@
 #include "PreCompiled.h"
 #include "SoftwareRendererWarning.h"
 
+#include <App/Application.h>
 #include <Base/Console.h>
+
+#include <QGuiApplication>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
 
 namespace Gui::Internal
 {
@@ -24,10 +29,25 @@ bool isHeadlessTestPlatform(const QString& platform)
 }
 }  // namespace
 
+bool SoftwareRendererWarning::warnCurrentContext()
+{
+    auto* context = QOpenGLContext::currentContext();
+    if (!context) {
+        return false;
+    }
+    const auto* renderer = reinterpret_cast<const char*>(
+        context->functions()->glGetString(GL_RENDERER));
+    return warnIfNeeded(QString::fromUtf8(renderer), QGuiApplication::platformName(),
+                        App::Application::Config()["RunMode"] == "Gui");
+}
+
 bool SoftwareRendererWarning::warnIfNeeded(const QString& renderer, const QString& platform,
                                            bool interactive)
 {
-    if (!interactive || isHeadlessTestPlatform(platform) || !isSoftwareRenderer(renderer)
+    const auto preferences = App::GetApplication().GetParameterGroupByPath(
+        "User parameter:BaseApp/Preferences/View");
+    if (!preferences->GetBool("WarnOnSoftwareRenderer", true) || !interactive
+        || isHeadlessTestPlatform(platform) || !isSoftwareRenderer(renderer)
         || warned.exchange(true, std::memory_order_relaxed)) {
         return false;
     }

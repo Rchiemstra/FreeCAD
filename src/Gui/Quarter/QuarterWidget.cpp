@@ -173,12 +173,8 @@ public:
 
     void initializeGL() override
     {
-        // Read the renderer from the 3D view's current context.
-        const auto* renderer = reinterpret_cast<const char*>(
-            context()->functions()->glGetString(GL_RENDERER));
         static Gui::Internal::SoftwareRendererWarning warning;
-        warning.warnIfNeeded(QString::fromUtf8(renderer), QGuiApplication::platformName(),
-                             App::Application::Config()["RunMode"] == "Gui");
+        warning.warnCurrentContext();
 #if defined (_DEBUG) && 0
         QOpenGLContext *context = QOpenGLContext::currentContext();
         if (context && context->hasExtension(QByteArrayLiteral("GL_KHR_debug"))) {
