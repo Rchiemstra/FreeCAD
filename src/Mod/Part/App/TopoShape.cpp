@@ -184,6 +184,7 @@
 #include "ProgressIndicator.h"
 #include "Tools.h"
 #include "TopoShape.h"
+#include "VolumeProperties.h"
 #include "TopoShapeCompoundPy.h"
 #include "TopoShapeCompSolidPy.h"
 #include "TopoShapeEdgePy.h"
@@ -1192,7 +1193,7 @@ bool getShapeProperties(const TopoDS_Shape& shape, GProp_GProps& prop)
 {
     TopExp_Explorer xpSolid(shape, TopAbs_SOLID);
     if (xpSolid.More()) {
-        BRepGProp::VolumeProperties(shape, prop);
+        Part::Internal::volumeProperties(shape, prop);
         return true;
     }
 
