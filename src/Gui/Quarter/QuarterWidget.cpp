@@ -59,6 +59,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QMetaObject>
+#include <QOpenGLContext>
 #include <QOpenGLDebugLogger>
 #include <QOpenGLDebugMessage>
 #include <QOpenGLFunctions>
@@ -83,7 +84,9 @@
 #include <Inventor/scxml/ScXML.h>
 #include <Inventor/scxml/SoScXMLStateMachine.h>
 
+#include <App/Application.h>
 #include <Base/Profiler.h>
+#include <Gui/SoftwareRendererWarning.h>
 
 #include "QuarterWidget.h"
 #include "InteractionMode.h"
@@ -170,6 +173,12 @@ public:
 
     void initializeGL() override
     {
+        // Read the renderer from the 3D view's current context.
+        const auto* renderer = reinterpret_cast<const char*>(
+            context()->functions()->glGetString(GL_RENDERER));
+        static Gui::Internal::SoftwareRendererWarning warning;
+        warning.warnIfNeeded(QString::fromUtf8(renderer), QGuiApplication::platformName(),
+                             App::Application::Config()["RunMode"] == "Gui");
 #if defined (_DEBUG) && 0
         QOpenGLContext *context = QOpenGLContext::currentContext();
         if (context && context->hasExtension(QByteArrayLiteral("GL_KHR_debug"))) {

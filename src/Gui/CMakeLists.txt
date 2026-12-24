@@ -1351,6 +1351,7 @@ SET(FreeCADGui_CPP_SRCS
     StatusBarLabel.cpp
     PreferencePackManager.cpp
     ProgramInformation.cpp
+    SoftwareRendererWarning.cpp
     Thumbnail.cpp
     Utilities.cpp
     WaitCursor.cpp
@@ -1413,6 +1414,7 @@ SET(FreeCADGui_SRCS
     SpaceballEvent.h
     PreferencePackManager.h
     ProgramInformation.h
+    SoftwareRendererWarning.h
     Thumbnail.h
     Tools.h
     Utilities.h
