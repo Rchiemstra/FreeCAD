@@ -34,9 +34,8 @@
 #define strdup _strdup
 #endif
 
-extern std::stack<FunctionExpression::Function> functions;                /**< Function identifier */
-extern int last_column;
-extern int column;
+/* The semantic value belongs to the running parser, so that several threads can parse at once. */
+#define YY_DECL int ExpressionParserlex(semantic_type& yylval, yyscan_t yyscanner)
 
 #define COUNTCHARS do { last_column = column; column += yyleng; } while (0)
 
@@ -46,6 +45,9 @@ extern int column;
 
 /* change the name of the scanner class. */
 %option prefix="ExpressionParser"
+
+/* keep the scanner state in an object instead of global variables */
+%option reentrant
 
 /* the manual says "somewhat more optimized" */
 %option batch
