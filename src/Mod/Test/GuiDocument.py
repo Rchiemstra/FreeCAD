@@ -58,6 +58,52 @@ class TestGuiDocument(unittest.TestCase):
         if self.doc is not None and self.doc.Name in FreeCAD.listDocuments():
             close_document(self.doc)
 
+    def testForeignThreadTransactionControlIsRefused(self):
+        self.doc.UndoMode = 1
+        target = self.doc.addObject("Part::Feature", "TransactionTarget")
+        self.doc.clearUndos()
+        self.doc.openTransaction("GUI transaction")
+        target.Label = "changed in GUI transaction"
+        history_before = (self.doc.UndoCount, self.doc.UndoNames)
+        results = []
+        finished = threading.Event()
+
+        def worker():
+            try:
+                for name, action in (
+                    ("open", lambda: self.doc.openTransaction("foreign")),
+                    ("commit", self.doc.commitTransaction),
+                    ("abort", self.doc.abortTransaction),
+                ):
+                    try:
+                        action()
+                    except Exception as error:
+                        results.append((name, error))
+                    else:
+                        results.append((name, None))
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        self.assertTrue(finished.wait(10), "transaction calls did not return")
+        thread.join()
+        self.assertEqual([name for name, _ in results], ["open", "commit", "abort"])
+        for name, error in results:
+            with self.subTest(operation=name):
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn("foreign thread", str(error))
+        self.assertEqual(target.Label, "changed in GUI transaction")
+        self.assertEqual((self.doc.UndoCount, self.doc.UndoNames), history_before)
+        self.doc.commitTransaction()
+        self.assertEqual(target.Label, "changed in GUI transaction")
+        self.assertEqual(self.doc.UndoNames, ["GUI transaction"])
+        self.doc.openTransaction("GUI abort")
+        target.Label = "temporary change"
+        self.doc.abortTransaction()
+        self.assertEqual(target.Label, "changed in GUI transaction")
+        self.assertEqual(self.doc.UndoNames, ["GUI transaction"])
+
     def testCloseDocumentReportsFailedCommandImmediately(self):
         from types import SimpleNamespace
         from unittest.mock import patch
