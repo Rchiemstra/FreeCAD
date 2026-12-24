@@ -168,6 +168,18 @@ bool isLeftButtonPress(const SoEvent* const ev)
     return SoMouseButtonEvent::isButtonPressEvent(ev, SoMouseButtonEvent::BUTTON1);
 }
 
+SbViewVolume getViewVolumeForAspectRatio(const SoCamera* camera, float aspectRatio)
+{
+    SbViewVolume viewVolume = camera->getViewVolume(aspectRatio);
+
+    // See note in Coin docs for SoCamera::getViewVolume re: viewport mapping
+    if (aspectRatio < 1.0F) {
+        viewVolume.scale(1.0F / aspectRatio);
+    }
+
+    return viewVolume;
+}
+
 }  // namespace
 
 class FCSphereSheetProjector: public SbSphereSheetProjector
@@ -1606,7 +1618,7 @@ void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
         if (!cam) {  // no camera
             return;
         }
-        SbViewVolume vv = cam->getViewVolume(ratio);
+        SbViewVolume vv = getViewVolumeForAspectRatio(cam, ratio);
 
         SbLine line;
         SbVec2f currpos = ev->getNormalizedPosition(vp);
@@ -1638,7 +1650,7 @@ void NavigationStyle::saveCursorPosition(const SoEvent* const ev)
         // To drag around the center point of the bbox we have to determine
         // its projection on the screen because this information is used in
         // NavigationStyle::spin() for the panning
-        SbViewVolume vv = cam->getViewVolume(ratio);
+        SbViewVolume vv = getViewVolumeForAspectRatio(cam, ratio);
         vv.projectToScreen(boundingBoxCenter, boundingBoxCenter);
         SbVec2s size = vp.getViewportSizePixels();
         auto tox = static_cast<short>(boundingBoxCenter[0] * size[0]);
