@@ -367,43 +367,59 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
         }
     }
 
-    TransactionSignaller signaller(abort, false);
-
-    for (const auto& participant : participants) {
-        auto admission = participant.handle.admit(participant.identity);
-        if (!admission || admission->document()->getBookedTransactionID() != id) {
-            continue;
-        }
-        auto* doc = admission->document();
-        const auto closeDocument = [doc, abort]() {
-            if (abort) {
-                doc->abortApplicationTransactionThroughCoordinator();
-            }
-            else {
-                static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
-            }
-        };
-        if (participant.dispatch) {
-            doc->executionLane()->dispatchToOwner(closeDocument);
-        }
-        else {
-            closeDocument();
-        }
-    }
-
     std::string transactionName;
+    std::optional<TransactionDescription> transactionDescription;
+    bool clearedGlobalTransaction = false;
     {
         std::lock_guard<std::mutex> lock(_transactionStateMutex);
         const auto found = _activeTransactionDescriptions.find(id);
         if (found != _activeTransactionDescriptions.end()) {
-            transactionName = std::move(found->second.name.name);
+            transactionDescription = found->second;
+            transactionName = transactionDescription->name.name;
             _activeTransactionDescriptions.erase(found);
         }
         if (id == _globalTransactionID) {
             _globalTransactionID = NullTransaction;
+            clearedGlobalTransaction = true;
         }
     }
     logTransactionDescription("close transaction", transactionName, abort ? " 1" : " 0");
+
+    try {
+        TransactionSignaller signaller(abort, false);
+
+        for (const auto& participant : participants) {
+            auto admission = participant.handle.admit(participant.identity);
+            if (!admission || admission->document()->getBookedTransactionID() != id) {
+                continue;
+            }
+            auto* doc = admission->document();
+            const auto closeDocument = [doc, abort]() {
+                if (abort) {
+                    doc->abortApplicationTransactionThroughCoordinator();
+                }
+                else {
+                    static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
+                }
+            };
+            if (participant.dispatch) {
+                doc->executionLane()->dispatchToOwner(closeDocument);
+            }
+            else {
+                closeDocument();
+            }
+        }
+    }
+    catch (...) {
+        std::lock_guard<std::mutex> lock(_transactionStateMutex);
+        if (transactionDescription) {
+            _activeTransactionDescriptions.emplace(id, *transactionDescription);
+        }
+        if (clearedGlobalTransaction && _globalTransactionID == NullTransaction) {
+            _globalTransactionID = id;
+        }
+        throw;
+    }
 
     return true;
 }
