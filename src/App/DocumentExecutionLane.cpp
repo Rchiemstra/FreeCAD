@@ -16,6 +16,7 @@
 #include "Property.h"
 #include "RecomputeHandle.h"
 
+#include <Base/Console.h>
 #include <Base/Exception.h>
 #include <Base/Persistence.h>
 
@@ -1346,15 +1347,28 @@ void DocumentExecutionLane::executeActiveCommand()
             else {
                 finalState = closedResult ? DocumentCommandState::Completed
                                           : DocumentCommandState::Failed;
-                finalDiagnostic = closedResult ? "close completed" : "close failed";
+                finalDiagnostic = closedResult
+                    ? "close completed"
+                    : "close was refused; the document may be busy or unavailable";
             }
             const bool closedOk = closeException.empty() && closedResult;
             if (closedOk) {
                 std::lock_guard lock(_mutex);
                 _ownerDocumentAlive = false;
             }
-            // Finish the admitted Close command before the lane thread exits; do
-            // not touch _document after closeDocument() returns.
+            // GUI-origin Python close requests already carry this flag for
+            // recovery cancellation. Programmatic non-GUI closes stay silent.
+            if (!closedOk && notifyBeforeClose) {
+                try {
+                    Base::Console().userError(
+                        "Document", "Could not close document '{}': {}\n",
+                        documentName, finalDiagnostic);
+                }
+                catch (...) {
+                    // Logging must not prevent publication of the terminal receipt.
+                }
+            }
+            // Do not touch the document after closeDocument() returns.
             completeActiveCommand(finalState, finalDiagnostic);
             if (closedOk) {
                 requestShutdown("document closed");
