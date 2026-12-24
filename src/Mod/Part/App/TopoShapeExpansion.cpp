@@ -749,7 +749,7 @@ bool TopoShape::canMapElement(const TopoShape& other) const
     }
     initCache();
     other.initCache();
-    _cache->relations.clear();
+    _cache->clearRelations();
     return true;
 }
 
@@ -6411,12 +6411,7 @@ bool TopoShape::getRelatedElementsCached(
     if (!_cache) {
         return false;
     }
-    auto it = _cache->relations.find(ShapeRelationKey(name, sameType));
-    if (it == _cache->relations.end()) {
-        return false;
-    }
-    names = it->second;
-    return true;
+    return _cache->getRelation(ShapeRelationKey(name, sameType), names);
 }
 
 Data::MappedElement TopoShape::chooseMatchingSubShapeByPlaneOrLine(
