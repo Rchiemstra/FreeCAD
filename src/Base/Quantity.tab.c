@@ -58,7 +58,7 @@
 #define YYSKELETON_NAME "yacc.c"
 
 /* Pure parsers.  */
-#define YYPURE 0
+#define YYPURE 2
 
 /* Push parsers.  */
 #define YYPUSH 0
@@ -151,10 +151,9 @@ typedef int YYSTYPE;
 #endif
 
 
-extern YYSTYPE yylval;
 
 
-int yyparse (void);
+int yyparse (void* scanner);
 
 
 
@@ -585,10 +584,10 @@ static const yytype_int8 yytranslate[] =
 /* YYRLINE[YYN] -- Source line where rule number YYN was defined.  */
 static const yytype_int8 yyrline[] =
 {
-       0,    46,    46,    47,    48,    49,    50,    51,    53,    54,
-      55,    56,    57,    58,    59,    60,    61,    62,    63,    64,
-      65,    66,    67,    68,    69,    70,    71,    72,    73,    74,
-      75,    78,    79,    80,    81,    82,    83,    85,    86
+       0,    50,    50,    51,    52,    53,    54,    55,    57,    58,
+      59,    60,    61,    62,    63,    64,    65,    66,    67,    68,
+      69,    70,    71,    72,    73,    74,    75,    76,    77,    78,
+      79,    82,    83,    84,    85,    86,    87,    89,    90
 };
 #endif
 
@@ -798,7 +797,7 @@ enum { YYENOMEM = -2 };
       }                                                           \
     else                                                          \
       {                                                           \
-        yyerror (YY_("syntax error: cannot back up")); \
+        yyerror (scanner, YY_("syntax error: cannot back up")); \
         YYERROR;                                                  \
       }                                                           \
   while (0)
@@ -831,7 +830,7 @@ do {                                                                      \
     {                                                                     \
       YYFPRINTF (stderr, "%s ", Title);                                   \
       yy_symbol_print (stderr,                                            \
-                  Kind, Value); \
+                  Kind, Value, scanner); \
       YYFPRINTF (stderr, "\n");                                           \
     }                                                                     \
 } while (0)
@@ -843,10 +842,11 @@ do {                                                                      \
 
 static void
 yy_symbol_value_print (FILE *yyo,
-                       yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep)
+                       yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep, void* scanner)
 {
   FILE *yyoutput = yyo;
   YY_USE (yyoutput);
+  YY_USE (scanner);
   if (!yyvaluep)
     return;
   YY_IGNORE_MAYBE_UNINITIALIZED_BEGIN
@@ -861,12 +861,12 @@ yy_symbol_value_print (FILE *yyo,
 
 static void
 yy_symbol_print (FILE *yyo,
-                 yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep)
+                 yysymbol_kind_t yykind, YYSTYPE const * const yyvaluep, void* scanner)
 {
   YYFPRINTF (yyo, "%s %s (",
              yykind < YYNTOKENS ? "token" : "nterm", yysymbol_name (yykind));
 
-  yy_symbol_value_print (yyo, yykind, yyvaluep);
+  yy_symbol_value_print (yyo, yykind, yyvaluep, scanner);
   YYFPRINTF (yyo, ")");
 }
 
@@ -900,7 +900,7 @@ do {                                                            \
 
 static void
 yy_reduce_print (yy_state_t *yyssp, YYSTYPE *yyvsp,
-                 int yyrule)
+                 int yyrule, void* scanner)
 {
   int yylno = yyrline[yyrule];
   int yynrhs = yyr2[yyrule];
@@ -913,7 +913,7 @@ yy_reduce_print (yy_state_t *yyssp, YYSTYPE *yyvsp,
       YYFPRINTF (stderr, "   $%d = ", yyi + 1);
       yy_symbol_print (stderr,
                        YY_ACCESSING_SYMBOL (+yyssp[yyi + 1 - yynrhs]),
-                       &yyvsp[(yyi + 1) - (yynrhs)]);
+                       &yyvsp[(yyi + 1) - (yynrhs)], scanner);
       YYFPRINTF (stderr, "\n");
     }
 }
@@ -921,7 +921,7 @@ yy_reduce_print (yy_state_t *yyssp, YYSTYPE *yyvsp,
 # define YY_REDUCE_PRINT(Rule)          \
 do {                                    \
   if (yydebug)                          \
-    yy_reduce_print (yyssp, yyvsp, Rule); \
+    yy_reduce_print (yyssp, yyvsp, Rule, scanner); \
 } while (0)
 
 /* Nonzero means print parse trace.  It is left uninitialized so that
@@ -962,9 +962,10 @@ int yydebug;
 
 static void
 yydestruct (const char *yymsg,
-            yysymbol_kind_t yykind, YYSTYPE *yyvaluep)
+            yysymbol_kind_t yykind, YYSTYPE *yyvaluep, void* scanner)
 {
   YY_USE (yyvaluep);
+  YY_USE (scanner);
   if (!yymsg)
     yymsg = "Deleting";
   YY_SYMBOL_PRINT (yymsg, yykind, yyvaluep, yylocationp);
@@ -975,13 +976,6 @@ yydestruct (const char *yymsg,
 }
 
 
-/* Lookahead token kind.  */
-int yychar;
-
-/* The semantic value of the lookahead symbol.  */
-YYSTYPE yylval;
-/* Number of syntax errors so far.  */
-int yynerrs;
 
 
 
@@ -991,8 +985,21 @@ int yynerrs;
 `----------*/
 
 int
-yyparse (void)
+yyparse (void* scanner)
 {
+/* Lookahead token kind.  */
+int yychar;
+
+
+/* The semantic value of the lookahead symbol.  */
+/* Default value used for initialization, for pacifying older GCCs
+   or non-GCC compilers.  */
+YY_INITIAL_VALUE (static YYSTYPE yyval_default;)
+YYSTYPE yylval YY_INITIAL_VALUE (= yyval_default);
+
+    /* Number of syntax errors so far.  */
+    int yynerrs = 0;
+
     yy_state_fast_t yystate = 0;
     /* Number of tokens to shift before error messages enabled.  */
     int yyerrstatus = 0;
@@ -1145,7 +1152,7 @@ yybackup:
   if (yychar == YYEMPTY)
     {
       YYDPRINTF ((stderr, "Reading a token\n"));
-      yychar = yylex ();
+      yychar = yylex (&yylval, scanner);
     }
 
   if (yychar <= YYEOF)
@@ -1233,229 +1240,229 @@ yyreduce:
   switch (yyn)
     {
   case 2: /* input: %empty  */
-#line 46 "Quantity.y"
+#line 50 "Quantity.y"
                                                 { QuantResult = Quantity(std::numeric_limits<double>::min()); /* empty input */ }
-#line 1236 "Quantity.tab.c"
+#line 1243 "Quantity.tab.c"
     break;
 
   case 3: /* input: num  */
-#line 47 "Quantity.y"
+#line 51 "Quantity.y"
                                                 { QuantResult = yyvsp[0];             }
-#line 1242 "Quantity.tab.c"
+#line 1249 "Quantity.tab.c"
     break;
 
   case 4: /* input: unit  */
-#line 48 "Quantity.y"
+#line 52 "Quantity.y"
                                                 { QuantResult = yyvsp[0];             }
-#line 1248 "Quantity.tab.c"
+#line 1255 "Quantity.tab.c"
     break;
 
   case 5: /* input: quantity  */
-#line 49 "Quantity.y"
+#line 53 "Quantity.y"
                                                 { QuantResult = yyvsp[0];             }
-#line 1254 "Quantity.tab.c"
+#line 1261 "Quantity.tab.c"
     break;
 
   case 6: /* input: quantity quantity  */
-#line 50 "Quantity.y"
+#line 54 "Quantity.y"
                                                 { QuantResult = yyvsp[-1] + yyvsp[0];        }
-#line 1260 "Quantity.tab.c"
+#line 1267 "Quantity.tab.c"
     break;
 
   case 7: /* input: quantity quantity quantity  */
-#line 51 "Quantity.y"
+#line 55 "Quantity.y"
                                                 { QuantResult = yyvsp[-2] + yyvsp[-1] + yyvsp[0];	}
-#line 1266 "Quantity.tab.c"
+#line 1273 "Quantity.tab.c"
     break;
 
   case 8: /* num: NUM  */
-#line 53 "Quantity.y"
+#line 57 "Quantity.y"
                                                 { yyval = yyvsp[0]; }
-#line 1272 "Quantity.tab.c"
+#line 1279 "Quantity.tab.c"
     break;
 
   case 9: /* num: ONE  */
-#line 54 "Quantity.y"
+#line 58 "Quantity.y"
                                                 { yyval = yyvsp[0]; }
-#line 1278 "Quantity.tab.c"
+#line 1285 "Quantity.tab.c"
     break;
 
   case 10: /* num: num '+' num  */
-#line 55 "Quantity.y"
+#line 59 "Quantity.y"
                                                 { yyval = Quantity(yyvsp[-2].getValue() + yyvsp[0].getValue());     }
-#line 1284 "Quantity.tab.c"
+#line 1291 "Quantity.tab.c"
     break;
 
   case 11: /* num: num MINUSSIGN num  */
-#line 56 "Quantity.y"
+#line 60 "Quantity.y"
                                                 { yyval = Quantity(yyvsp[-2].getValue() - yyvsp[0].getValue());     }
-#line 1290 "Quantity.tab.c"
+#line 1297 "Quantity.tab.c"
     break;
 
   case 12: /* num: num '*' num  */
-#line 57 "Quantity.y"
+#line 61 "Quantity.y"
                                                 { yyval = Quantity(yyvsp[-2].getValue() * yyvsp[0].getValue());     }
-#line 1296 "Quantity.tab.c"
+#line 1303 "Quantity.tab.c"
     break;
 
   case 13: /* num: num '/' num  */
-#line 58 "Quantity.y"
+#line 62 "Quantity.y"
                                                 { yyval = Quantity(yyvsp[-2].getValue() / yyvsp[0].getValue());     }
-#line 1302 "Quantity.tab.c"
+#line 1309 "Quantity.tab.c"
     break;
 
   case 14: /* num: '+' num  */
-#line 59 "Quantity.y"
+#line 63 "Quantity.y"
                                                 { yyval = Quantity(yyvsp[0].getValue());                     }
-#line 1308 "Quantity.tab.c"
+#line 1315 "Quantity.tab.c"
     break;
 
   case 15: /* num: MINUSSIGN num  */
-#line 60 "Quantity.y"
+#line 64 "Quantity.y"
                                                 { yyval = Quantity(-yyvsp[0].getValue());                    }
-#line 1314 "Quantity.tab.c"
+#line 1321 "Quantity.tab.c"
     break;
 
   case 16: /* num: num '^' num  */
-#line 61 "Quantity.y"
+#line 65 "Quantity.y"
                                                 { yyval = Quantity(pow(yyvsp[-2].getValue(), yyvsp[0].getValue())); }
-#line 1320 "Quantity.tab.c"
+#line 1327 "Quantity.tab.c"
     break;
 
   case 17: /* num: '(' num ')'  */
-#line 62 "Quantity.y"
+#line 66 "Quantity.y"
                                                 { yyval = yyvsp[-1]; }
-#line 1326 "Quantity.tab.c"
+#line 1333 "Quantity.tab.c"
     break;
 
   case 18: /* num: ACOS '(' num ')'  */
-#line 63 "Quantity.y"
+#line 67 "Quantity.y"
                                                 { yyval = Quantity(acos(yyvsp[-1].getValue()));   }
-#line 1332 "Quantity.tab.c"
+#line 1339 "Quantity.tab.c"
     break;
 
   case 19: /* num: ASIN '(' num ')'  */
-#line 64 "Quantity.y"
+#line 68 "Quantity.y"
                                                 { yyval = Quantity(asin(yyvsp[-1].getValue()));   }
-#line 1338 "Quantity.tab.c"
+#line 1345 "Quantity.tab.c"
     break;
 
   case 20: /* num: ATAN '(' num ')'  */
-#line 65 "Quantity.y"
+#line 69 "Quantity.y"
                                                 { yyval = Quantity(atan(yyvsp[-1].getValue()));   }
-#line 1344 "Quantity.tab.c"
+#line 1351 "Quantity.tab.c"
     break;
 
   case 21: /* num: ABS '(' num ')'  */
-#line 66 "Quantity.y"
+#line 70 "Quantity.y"
                                                 { yyval = Quantity(fabs(yyvsp[-1].getValue()));   }
-#line 1350 "Quantity.tab.c"
+#line 1357 "Quantity.tab.c"
     break;
 
   case 22: /* num: EXP '(' num ')'  */
-#line 67 "Quantity.y"
+#line 71 "Quantity.y"
                                                 { yyval = Quantity(exp(yyvsp[-1].getValue()));    }
-#line 1356 "Quantity.tab.c"
+#line 1363 "Quantity.tab.c"
     break;
 
   case 23: /* num: LOG '(' num ')'  */
-#line 68 "Quantity.y"
+#line 72 "Quantity.y"
                                                 { yyval = Quantity(log(yyvsp[-1].getValue()));    }
-#line 1362 "Quantity.tab.c"
+#line 1369 "Quantity.tab.c"
     break;
 
   case 24: /* num: LOG10 '(' num ')'  */
-#line 69 "Quantity.y"
+#line 73 "Quantity.y"
                                                 { yyval = Quantity(log10(yyvsp[-1].getValue()));  }
-#line 1368 "Quantity.tab.c"
+#line 1375 "Quantity.tab.c"
     break;
 
   case 25: /* num: SIN '(' num ')'  */
-#line 70 "Quantity.y"
+#line 74 "Quantity.y"
                                                 { yyval = Quantity(sin(yyvsp[-1].getValue()));    }
-#line 1374 "Quantity.tab.c"
+#line 1381 "Quantity.tab.c"
     break;
 
   case 26: /* num: SINH '(' num ')'  */
-#line 71 "Quantity.y"
+#line 75 "Quantity.y"
                                                 { yyval = Quantity(sinh(yyvsp[-1].getValue()));   }
-#line 1380 "Quantity.tab.c"
+#line 1387 "Quantity.tab.c"
     break;
 
   case 27: /* num: TAN '(' num ')'  */
-#line 72 "Quantity.y"
+#line 76 "Quantity.y"
                                                 { yyval = Quantity(tan(yyvsp[-1].getValue()));    }
-#line 1386 "Quantity.tab.c"
+#line 1393 "Quantity.tab.c"
     break;
 
   case 28: /* num: TANH '(' num ')'  */
-#line 73 "Quantity.y"
+#line 77 "Quantity.y"
                                                 { yyval = Quantity(tanh(yyvsp[-1].getValue()));   }
-#line 1392 "Quantity.tab.c"
+#line 1399 "Quantity.tab.c"
     break;
 
   case 29: /* num: SQRT '(' num ')'  */
-#line 74 "Quantity.y"
+#line 78 "Quantity.y"
                                                 { yyval = Quantity(sqrt(yyvsp[-1].getValue()));   }
-#line 1398 "Quantity.tab.c"
+#line 1405 "Quantity.tab.c"
     break;
 
   case 30: /* num: COS '(' num ')'  */
-#line 75 "Quantity.y"
+#line 79 "Quantity.y"
                                                 { yyval = Quantity(cos(yyvsp[-1].getValue()));    }
-#line 1404 "Quantity.tab.c"
+#line 1411 "Quantity.tab.c"
     break;
 
   case 31: /* unit: UNIT  */
-#line 78 "Quantity.y"
+#line 82 "Quantity.y"
                                                 { yyval = yyvsp[0];                  }
-#line 1410 "Quantity.tab.c"
+#line 1417 "Quantity.tab.c"
     break;
 
   case 32: /* unit: ONE '/' unit  */
-#line 79 "Quantity.y"
+#line 83 "Quantity.y"
                                                 { yyval = Quantity(1.0)/yyvsp[0];    }
-#line 1416 "Quantity.tab.c"
+#line 1423 "Quantity.tab.c"
     break;
 
   case 33: /* unit: unit '*' unit  */
-#line 80 "Quantity.y"
+#line 84 "Quantity.y"
                                                 { yyval = yyvsp[-2] * yyvsp[0];             }
-#line 1422 "Quantity.tab.c"
+#line 1429 "Quantity.tab.c"
     break;
 
   case 34: /* unit: unit '/' unit  */
-#line 81 "Quantity.y"
+#line 85 "Quantity.y"
                                                 { yyval = yyvsp[-2] / yyvsp[0];             }
-#line 1428 "Quantity.tab.c"
+#line 1435 "Quantity.tab.c"
     break;
 
   case 35: /* unit: unit '^' num  */
-#line 82 "Quantity.y"
+#line 86 "Quantity.y"
                                                 { yyval = yyvsp[-2].pow (yyvsp[0]);         }
-#line 1434 "Quantity.tab.c"
+#line 1441 "Quantity.tab.c"
     break;
 
   case 36: /* unit: '(' unit ')'  */
-#line 83 "Quantity.y"
+#line 87 "Quantity.y"
                                                 { yyval = yyvsp[-1];                  }
-#line 1440 "Quantity.tab.c"
+#line 1447 "Quantity.tab.c"
     break;
 
   case 37: /* quantity: num unit  */
-#line 85 "Quantity.y"
+#line 89 "Quantity.y"
                                                 { yyval = yyvsp[-1]*yyvsp[0];               }
-#line 1446 "Quantity.tab.c"
+#line 1453 "Quantity.tab.c"
     break;
 
   case 38: /* quantity: num '/' unit  */
-#line 86 "Quantity.y"
+#line 90 "Quantity.y"
                                                 { yyval = Quantity(yyvsp[-2])/yyvsp[0];     }
-#line 1452 "Quantity.tab.c"
+#line 1459 "Quantity.tab.c"
     break;
 
 
-#line 1456 "Quantity.tab.c"
+#line 1463 "Quantity.tab.c"
 
       default: break;
     }
@@ -1502,7 +1509,7 @@ yyerrlab:
   if (!yyerrstatus)
     {
       ++yynerrs;
-      yyerror (YY_("syntax error"));
+      yyerror (scanner, YY_("syntax error"));
     }
 
   if (yyerrstatus == 3)
@@ -1519,7 +1526,7 @@ yyerrlab:
       else
         {
           yydestruct ("Error: discarding",
-                      yytoken, &yylval);
+                      yytoken, &yylval, scanner);
           yychar = YYEMPTY;
         }
     }
@@ -1575,7 +1582,7 @@ yyerrlab1:
 
 
       yydestruct ("Error: popping",
-                  YY_ACCESSING_SYMBOL (yystate), yyvsp);
+                  YY_ACCESSING_SYMBOL (yystate), yyvsp, scanner);
       YYPOPSTACK (1);
       yystate = *yyssp;
       YY_STACK_PRINT (yyss, yyssp);
@@ -1613,7 +1620,7 @@ yyabortlab:
 | yyexhaustedlab -- YYNOMEM (memory exhaustion) comes here.  |
 `-----------------------------------------------------------*/
 yyexhaustedlab:
-  yyerror (YY_("memory exhausted"));
+  yyerror (scanner, YY_("memory exhausted"));
   yyresult = 2;
   goto yyreturnlab;
 
@@ -1628,7 +1635,7 @@ yyreturnlab:
          user semantic actions for why this is necessary.  */
       yytoken = YYTRANSLATE (yychar);
       yydestruct ("Cleanup: discarding lookahead",
-                  yytoken, &yylval);
+                  yytoken, &yylval, scanner);
     }
   /* Do not reclaim the symbols of the rule whose action triggered
      this YYABORT or YYACCEPT.  */
@@ -1637,7 +1644,7 @@ yyreturnlab:
   while (yyssp != yyss)
     {
       yydestruct ("Cleanup: popping",
-                  YY_ACCESSING_SYMBOL (+*yyssp), yyvsp);
+                  YY_ACCESSING_SYMBOL (+*yyssp), yyvsp, scanner);
       YYPOPSTACK (1);
     }
 #ifndef yyoverflow
@@ -1648,4 +1655,4 @@ yyreturnlab:
   return yyresult;
 }
 
-#line 89 "Quantity.y"
+#line 93 "Quantity.y"

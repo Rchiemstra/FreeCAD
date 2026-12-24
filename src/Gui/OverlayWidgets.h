@@ -483,6 +483,7 @@ public:
 protected:
     void mouseMoveEvent(QMouseEvent* ev) override;
     void mousePressEvent(QMouseEvent* ev) override;
+    void mouseDoubleClickEvent(QMouseEvent* ev) override;
     void mouseReleaseEvent(QMouseEvent* ev) override;
     void paintEvent(QPaintEvent* ev) override;
     void keyPressEvent(QKeyEvent* ke) override;
