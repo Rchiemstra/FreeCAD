@@ -142,6 +142,7 @@ class WorkflowQualityGateTests(unittest.TestCase):
             "freecad-mcp-live-gui-2",
             "freecad-clang-production",
             "freecad-sanitizer-probes",
+            "freecad-generated-parsers",
             "freecad-asan",
             "freecad-ubsan",
             "freecad-lsan",
@@ -320,6 +321,61 @@ class WorkflowQualityGateTests(unittest.TestCase):
             self.assertIn("-DFREECAD_USE_SANITIZER_UBSAN=ON", cmake_text)
             self.assertNotIn("FREECAD_USE_SANITIZER_ASAN", cmake_text)
             self.assertNotEqual(built.returncode, 0)
+
+    def test_tsan_stops_early_when_the_host_memory_layout_is_too_random(self):
+        # Base run #1059: 12 of 17 programs stopped before their first test and
+        # the log did not name the host setting (#1085).
+        def run(bits, setarch_status, mode="tsan"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stubs = root / "stubs"
+                stubs.mkdir()
+                (stubs / "setarch").write_text(f"#!/bin/sh\nexit {setarch_status}\n", encoding="utf-8")
+                (stubs / "setarch").chmod(0o755)
+                bits_file = root / "mmap_rnd_bits"
+                if bits is not None:
+                    bits_file.write_text(f"{bits}\n", encoding="utf-8")
+                env = os.environ.copy()
+                env["PATH"] = f"{stubs}{os.pathsep}{env['PATH']}"
+                env["FREECAD_MMAP_RND_BITS_FILE"] = str(bits_file)
+                env["CI_COMMIT_SHA"] = "abc123"
+                env["FREECAD_CI_IMAGE"] = "example/image:1"
+                env["FREECAD_ARTIFACT_COMPILER"] = "g++ 13.2.0"
+                env["FREECAD_ARTIFACT_ROOT"] = str(root / "empty-store")
+                env["SANITIZER_PHASE"] = "test"
+                env["SANITIZER_MODE"] = mode
+                env.pop("FREECAD_ARTIFACT_URL", None)
+                env.pop("CCACHE_DIR", None)
+                env.pop("FREECAD_CI_BUILD_CACHE", None)
+                result = subprocess.run(
+                    ["sh", str(CI_SCRIPTS / "freecad-sanitizer-build-test.sh")],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                # The store is empty, so every run fails; only the reason differs.
+                self.assertNotEqual(result.returncode, 0)
+                return result.stdout + result.stderr
+
+        fatal = "FATAL: the CI host has vm.mmap_rnd_bits=32"
+        stopped = run(32, setarch_status=1)
+        self.assertIn(fatal, stopped)
+        self.assertIn("sudo sysctl -w vm.mmap_rnd_bits=28", stopped)
+        self.assertNotIn("ARTIFACT", stopped)
+
+        for output in (
+            run(28, setarch_status=1),
+            run(32, setarch_status=0),
+            run(32, setarch_status=1, mode="ubsan"),
+        ):
+            self.assertNotIn("mmap_rnd_bits", output)
+            self.assertIn("ARTIFACT", output)
+
+        unknown = run(None, setarch_status=1)
+        self.assertIn("WARN: cannot read vm.mmap_rnd_bits", unknown)
+        self.assertIn("ARTIFACT", unknown)
 
     def test_artifact_builds_include_the_freecad_executables(self):
         # build_artifact.py publish requires bin/FreeCAD and bin/FreeCADCmd.

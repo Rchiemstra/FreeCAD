@@ -27,10 +27,16 @@
  * on Win32. The C++ scanner uses STL streams instead. */
 #define YY_NO_UNISTD_H
 
+/* The semantic value belongs to the running parser, so that several threads can parse at once. */
+#define YY_DECL int QuantityLexer(Quantity& yylval, yyscan_t yyscanner)
+
 %}
 
 /*** Flex Declarations and Options ***/
 
+
+/* keep the scanner state in an object instead of global variables */
+%option reentrant
 
 /* the manual says "somewhat more optimized" */
 %option batch
@@ -53,7 +59,7 @@ CGRP     '\,'[0-9][0-9][0-9]
 "\["            { BEGIN(C_COMMENT); }
 <C_COMMENT>"\]" { BEGIN(INITIAL); }
 <C_COMMENT>.    { ;}
-<C_COMMENT><<EOF>> { Quantity_yyerror("Unterminated quantity comment"); }
+<C_COMMENT><<EOF>> { Quantity_yyerror(yyscanner, "Unterminated quantity comment"); }
 
 
 [ \t]   ;

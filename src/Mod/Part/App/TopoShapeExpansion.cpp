@@ -156,16 +156,13 @@ void TopoShape::initCache(int reset) const
 Data::ElementMapPtr TopoShape::resetElementMap(Data::ElementMapPtr elementMap)
 {
     if (_cache && elementMap != this->elementMap(false)) {
-        for (auto& info : _cache->shapeAncestryCache) {
-            info.clear();
-        }
+        _cache->clearSubShapes();
     }
     else {
         initCache();
     }
     if (elementMap) {
-        _cache->cachedElementMap = elementMap;
-        _cache->subLocation.Identity();
+        _cache->setElementMap(elementMap);
         _subLocation.Identity();
         _parentCache.reset();
     }
@@ -184,8 +181,8 @@ void TopoShape::flushElementMap() const
 {
     initCache();
     if (!elementMap(false) && this->_cache) {
-        if (this->_cache->cachedElementMap) {
-            const_cast<TopoShape*>(this)->resetElementMap(this->_cache->cachedElementMap);
+        if (auto cached = this->_cache->getElementMap()) {
+            const_cast<TopoShape*>(this)->resetElementMap(cached);
         }
         else if (this->_parentCache) {
             TopoShape parent(this->Tag, this->Hasher, this->_parentCache->shape);
@@ -194,7 +191,7 @@ void TopoShape::flushElementMap() const
             TopoShape self(
                 this->Tag,
                 this->Hasher,
-                this->_Shape.Located(this->_subLocation * this->_cache->subLocation)
+                this->_Shape.Located(this->_subLocation * this->_cache->getSubLocation())
             );
             self._cache = _cache;
             self.mapSubElement(parent);
@@ -741,7 +738,7 @@ std::vector<TopoDS_Shape> TopoShape::findAncestorsShapes(
 bool TopoShape::hasPendingElementMap() const
 {
     return !elementMap(false) && this->_cache
-        && (this->_parentCache || this->_cache->cachedElementMap);
+        && (this->_parentCache || this->_cache->hasElementMap());
 }
 
 bool TopoShape::canMapElement(const TopoShape& other) const

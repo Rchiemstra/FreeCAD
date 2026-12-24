@@ -176,6 +176,7 @@ class ValgrindReportTests(unittest.TestCase):
             xml = (
                 "<?xml version='1.0'?>"
                 "<valgrindoutput><tool>memcheck</tool>"
+                f"<args><argv><exe>{escape(sys.executable)}</exe></argv></args>"
                 "<status><state>FINISHED</state></status>"
                 "<error><kind>InvalidRead</kind><what>Invalid read of size 4</what>"
                 "<stack><frame><fn>Document::recompute</fn><file>Document.cpp</file><line>42</line></frame>"
@@ -186,7 +187,7 @@ class ValgrindReportTests(unittest.TestCase):
             stderr = StringIO()
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(self.mod.main([
-                    "summarize", "--reports", str(root), "--name", "App_tests_run", "--limit", "4",
+                    "summarize", "--build-dir", str(Path(sys.executable).parent), "--reports", str(root), "--name", "App_tests_run", "--limit", "4",
                 ]), 0)
             text = stderr.getvalue()
             self.assertIn("InvalidRead", text)
@@ -255,6 +256,42 @@ class ValgrindReportTests(unittest.TestCase):
             self.assertEqual(self.run_main("inventory", "--tool", "memcheck", "--reports", root,
                                            "--expect", expect)[0], 1)
 
+    def test_summary_and_baseline_ignore_out_of_build_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build, sibling = root / "build", root / "build-extra"
+            build.mkdir()
+            sibling.mkdir()
+            executable, helper = build / "program", sibling / "helper"
+            executable.touch()
+            helper.touch()
+            # CI retains reports but deletes the fetched build and its programs.
+            executable.unlink()
+            build.rmdir()
+            helper.unlink()
+            sibling.rmdir()
+
+            def write(name, exe, content):
+                (root / name).write_text(content.replace(
+                    escape(sys.executable), escape(str(exe))), encoding="utf-8")
+
+            write("scenario.1.xml", executable, memcheck(possible(2, "in_build")))
+            write("scenario.2.xml", helper, memcheck(possible(9, "in_build"),
+                                                      possible(9, "helper_only")))
+            output = root / "baseline.txt"
+            code, _, _ = self.run_main("possibly-lost", "--build-dir", build,
+                                        "--reports", root, "--output", output)
+            self.assertEqual(code, 0)
+            self.assertIn("scenario\t2\tin_build", output.read_text())
+            self.assertNotIn("helper_only", output.read_text())
+            write("scenario.1.xml", helper, report("InvalidWrite"))
+            write("scenario.2.xml", executable, report("InvalidRead"))
+            code, _, err = self.run_main("summarize", "--build-dir", build,
+                                         "--reports", root, "--name", "scenario", "--limit", "1")
+            self.assertEqual(code, 0)
+            self.assertIn("InvalidRead", err)
+            self.assertNotIn("InvalidWrite", err)
+
     def test_possibly_lost_memory_is_compared_with_the_baseline_and_never_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -320,7 +357,7 @@ class ValgrindReportTests(unittest.TestCase):
                 memcheck(possible(1, "malloc", "control()")), encoding="utf-8"
             )
             output = Path(tmp, "baseline.txt")
-            code, _, err = self.run_main("possibly-lost", "--reports", first, second, "--output", output)
+            code, _, err = self.run_main("possibly-lost", "--build-dir", str(Path(sys.executable).parent), "--reports", first, second, "--output", output)
             self.assertEqual(code, 0)
             self.assertIn("skipped:", err)
             text = output.read_text(encoding="utf-8")
@@ -338,7 +375,7 @@ class ValgrindReportTests(unittest.TestCase):
             self.assertNotIn("POSSIBLY-LOST", out)
             empty = Path(tmp, "empty")
             empty.mkdir()
-            self.assertEqual(self.run_main("possibly-lost", "--reports", empty, "--output", output)[0], 1)
+            self.assertEqual(self.run_main("possibly-lost", "--build-dir", str(Path(sys.executable).parent), "--reports", empty, "--output", output)[0], 1)
 
     def test_call_chains_name_the_caller_without_templates_and_versions(self):
         def chain(*functions: str, library: str = "/lib/libFreeCADApp.so") -> str:
@@ -376,14 +413,14 @@ class ValgrindReportTests(unittest.TestCase):
             root = self.mod.parse_report(path)
             self.assertEqual(self.mod.evaluate_memcheck(root), ([], ["Leak_StillReachable"]))
             self.assertEqual([len(error) for error in root.findall("error")], [1, 3])
-            code, _, err = self.run_main("summarize", "--reports", tmp)
+            code, _, err = self.run_main("summarize", "--build-dir", str(Path(sys.executable).parent), "--reports", tmp)
             self.assertEqual(code, 0)
             self.assertIn("no errors in finished reports", err)
             defect = "<error><kind>InvalidRead</kind><what>Invalid read</what></error>"
             Path(tmp, "control-defect.5.xml").write_text(memcheck(defect), encoding="utf-8")
-            _, _, err = self.run_main("summarize", "--reports", tmp)
+            _, _, err = self.run_main("summarize", "--build-dir", str(Path(sys.executable).parent), "--reports", tmp)
             self.assertNotIn("control-defect", err)
-            _, _, err = self.run_main("summarize", "--reports", tmp, "--name", "control-defect")
+            _, _, err = self.run_main("summarize", "--build-dir", str(Path(sys.executable).parent), "--reports", tmp, "--name", "control-defect")
             self.assertIn("control-defect.5.xml InvalidRead", err)
             path.write_text("<valgrindoutput><tool>memcheck</tool>", encoding="utf-8")
             with self.assertRaisesRegex(self.mod.ReportError, "unreadable report"):
