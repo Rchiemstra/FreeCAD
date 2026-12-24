@@ -32,6 +32,7 @@
 #include <App/DocumentObject.h>
 #include <Base/Parameter.h>
 #include <Gui/Control.h>
+#include <Gui/SyntheticPropertyReplay.h>
 #include <Gui/Selection/Selection.h>
 
 #include <Mod/TechDraw/App/DrawComplexSection.h>
@@ -119,7 +120,12 @@ void ViewProviderViewSection::updateData(const App::Property* prop)
         prop == &(getViewObject()->NameGeomPattern)    ||
         prop == &(getViewObject()->HatchScale)  ||
         prop == &(getViewObject()->HatchRotation) ) {
-        updateGraphic();
+        // Each forced redraw trims all hatch lines. A full property replay
+        // needs at most one redraw, and a paused page needs none.
+        if (!Gui::SyntheticPropertyReplay::consume(this, prop)
+            || (prop == &getViewObject()->HatchScale && getViewObject()->keepUpdated())) {
+            updateGraphic();
+        }
     }
 
     ViewProviderViewPart::updateData(prop);

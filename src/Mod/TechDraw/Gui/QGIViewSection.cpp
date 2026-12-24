@@ -25,6 +25,8 @@
 # include <cmath>
 
 
+#include <QVariant>
+
 #include <Mod/TechDraw/App/DrawViewSection.h>
 
 #include "QGIViewSection.h"
@@ -136,6 +138,9 @@ void QGIViewSection::updateView(bool update)
     auto viewPart( dynamic_cast<TechDraw::DrawViewSection *>(getViewObject()) );
     if (!viewPart)
         return;
+#if defined(FREECAD_TECHDRAW_REPLAY_TEST_API)
+    setProperty("_testViewUpdateCount", property("_testViewUpdateCount").toULongLong() + 1);
+#endif
     draw();
     QGIView::updateView(update);
 }
