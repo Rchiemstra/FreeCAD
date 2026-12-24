@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QMainWindow>
 #include <QMouseEvent>
 #include <QtTest/QTest>
 
@@ -58,6 +59,42 @@ private:
     OverlayDragFrame* originalFrame = nullptr;
     QDockWidget* originalFloating = nullptr;
 };
+
+TEST_F(OverlayTitleBarDragTest, doubleClickFloatsAndRedocksInOriginalArea)
+{
+    QMainWindow host;
+    QDockWidget dock(&host);
+    auto* title = new OverlayTitleBar(&dock);
+    title->setFixedHeight(24);
+    dock.setTitleBarWidget(title);
+    dock.setWidget(new QWidget);
+    host.addDockWidget(Qt::BottomDockWidgetArea, &dock);
+    host.show();
+
+    const auto doubleClick = [title](Qt::MouseButton button) {
+        // The QWidget overload leaves the button pressed after the double-click.
+        QTest::mouseDClick(title, button);
+        QTest::mouseRelease(title, button);
+    };
+    doubleClick(Qt::RightButton);
+    EXPECT_FALSE(dock.isFloating());
+    dock.setFeatures(QDockWidget::NoDockWidgetFeatures);
+    doubleClick(Qt::LeftButton);
+    EXPECT_FALSE(dock.isFloating());
+    dock.setFeatures(QDockWidget::DockWidgetFloatable);
+    setDrag(title, nullptr, nullptr);
+    QTest::mouseDClick(title, Qt::LeftButton);
+    EXPECT_FALSE(dock.isFloating());
+    EXPECT_EQ(dragging(), title);
+    title->endDrag();
+    QTest::mouseRelease(title, Qt::LeftButton);
+
+    doubleClick(Qt::LeftButton);
+    EXPECT_TRUE(dock.isFloating());
+    doubleClick(Qt::LeftButton);
+    EXPECT_FALSE(dock.isFloating());
+    EXPECT_EQ(host.dockWidgetArea(&dock), Qt::BottomDockWidgetArea);
+}
 
 TEST_F(OverlayTitleBarDragTest, escapeHidesBothDragPreviews)
 {

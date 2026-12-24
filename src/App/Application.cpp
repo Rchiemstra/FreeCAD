@@ -594,6 +594,18 @@ void Application::setupPythonException(PyObject* module)
 // Interface
 
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
+namespace
+{
+std::atomic<void (*)()> documentPathCacheTestHook {nullptr};
+}
+namespace App::Internal
+{
+AppExport void setDocumentPathCacheTestHook(void (*hook)()) noexcept
+{
+    documentPathCacheTestHook.store(hook);
+}
+}  // namespace App::Internal
+
 std::size_t Internal::documentConstructionLifetimeCountForTesting()
 {
     auto& app = GetApplication();
@@ -1039,7 +1051,11 @@ void Application::finalizePreparedDocumentClose(
         // replace this name while its entry remains present.
         DocMap.erase(documentName);
     }
-    DocFileMap.erase(documentFileMapPath);
+    {
+        std::lock_guard lock(_documentPathCacheMutex);
+        DocFileMap.erase(documentFileMapPath);
+        ++_documentPathCacheGeneration;
+    }
     std::optional<DocumentIdentity> closedIdentity;
     runIrrevocableCloseStep("Closed tombstone publication", [&] {
         closedIdentity = _collaborationRegistry->completePreparedDocumentClose(
@@ -1621,10 +1637,23 @@ Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCa
             gatesLoaded = true;
         }
     };
-    decltype(DocFileMap) temporaryFileMap;
-    const auto* fileMap = &DocFileMap;
+    const auto absolutePath = Base::FileInfo(path).filePath();
+    std::uint64_t generation;
+    bool rebuild;
+    {
+        std::lock_guard lock(_documentPathCacheMutex);
+        generation = _documentPathCacheGeneration;
+        rebuild = DocFileMap.empty();
+        if (!rebuild) {
+            const auto found = DocFileMap.find(absolutePath);
+            if (found != DocFileMap.end()) {
+                return found->second;
+            }
+        }
+    }
     std::vector<std::unique_ptr<DocumentCollaborationService::LifecyclePin>> cachePins;
-    if (DocFileMap.empty()) {
+    if (rebuild) {
+        decltype(DocFileMap) snapshot;
         loadGates();
         bool allAdmitted = true;
         for (const auto& gate : gates) {
@@ -1636,21 +1665,27 @@ Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCa
             }
             const auto& file = document->FileName.getStrValue();
             if (!file.empty()) {
-                temporaryFileMap[Base::FileInfo(file.c_str()).filePath()] = document;
+                snapshot[Base::FileInfo(file.c_str()).filePath()] = document;
                 cachePins.push_back(std::move(pin));
             }
         }
-        if (allAdmitted) {
-            DocFileMap = std::move(temporaryFileMap);
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        if (const auto hook = documentPathCacheTestHook.load()) {
+            hook();
         }
-        else {
-            // Retry the cache population after the sealed document is available.
-            fileMap = &temporaryFileMap;
+#endif
+        const auto found = snapshot.find(absolutePath);
+        Document* result = found == snapshot.end() ? nullptr : found->second;
+        if (allAdmitted) {
+            std::lock_guard lock(_documentPathCacheMutex);
+            if (generation == _documentPathCacheGeneration) {
+                DocFileMap = std::move(snapshot);
+            }
+        }
+        if (result) {
+            return result;
         }
     }
-    const auto it = fileMap->find(Base::FileInfo(path).filePath());
-    if(it != fileMap->end())
-        return it->second;
     cachePins.clear();
 
     if (checkCanonical == PathMatchMode::MatchAbsolute) {
@@ -1972,8 +2007,14 @@ Document* Application::openDocumentPrivate(const char * FileName,
     try {
         // read the document
         newDoc->restore(File.filePath().c_str(),true,objNames);
-        if(!DocFileMap.empty())
-            DocFileMap[Base::FileInfo(newDoc->FileName.getValue()).filePath()] = newDoc;
+        const auto documentPath = Base::FileInfo(newDoc->FileName.getValue()).filePath();
+        {
+            std::lock_guard lock(_documentPathCacheMutex);
+            if (!DocFileMap.empty()) {
+                DocFileMap[documentPath] = newDoc;
+            }
+            ++_documentPathCacheGeneration;
+        }
         return newDoc;
     }
     // if the project file itself is corrupt then
@@ -2813,7 +2854,11 @@ void Application::slotStartSaveDocument(const Document& doc, const std::string& 
 
 void Application::slotFinishSaveDocument(const Document& doc, const std::string& filename)
 {
-    DocFileMap.clear();
+    {
+        std::lock_guard lock(_documentPathCacheMutex);
+        DocFileMap.clear();
+        ++_documentPathCacheGeneration;
+    }
     try {
         this->signalFinishSaveDocument(doc, filename);
     }
