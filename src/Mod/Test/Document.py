@@ -71,6 +71,78 @@ class DocumentBasicCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("CreateTest")
 
+    def _setDuplicateLabels(self, enabled):
+        preferences = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Document")
+        previous = preferences.GetBool("DuplicateLabels", False)
+        self.addCleanup(preferences.SetBool, "DuplicateLabels", previous)
+        preferences.SetBool("DuplicateLabels", enabled)
+
+    def testNumericPartLabelsKeepTheirNumbers(self):
+        self._setDuplicateLabels(False)
+        labels = []
+        for name, label in (("A", "PN-10042"), ("B", "PN-10042"),
+                            ("C", "PN-10042"), ("D", "PN-9"), ("E", "PN-9")):
+            obj = self.Doc.addObject("App::FeatureTest", name)
+            obj.Label = label
+            labels.append(obj.Label)
+        self.assertEqual(labels, ["PN-10042", "PN-10042_001", "PN-10042_002",
+                                  "PN-9", "PN-9_001"])
+        another = self.Doc.addObject("App::FeatureTest", "F")
+        another.Label = "PN-10042_001"
+        self.assertEqual(another.Label, "PN-10042_003")
+
+    def testNumericLabelUsesFirstFreeSuffix(self):
+        self._setDuplicateLabels(False)
+        for name, label in (("A", "PN-10042"), ("B", "PN-10042_002")):
+            obj = self.Doc.addObject("App::FeatureTest", name)
+            obj.Label = label
+        duplicate = self.Doc.addObject("App::FeatureTest", "C")
+        duplicate.Label = "PN-10042"
+        self.assertEqual(duplicate.Label, "PN-10042_001")
+        another = self.Doc.addObject("App::FeatureTest", "D")
+        another.Label = "PN-10042"
+        self.assertEqual(another.Label, "PN-10042_003")
+
+    def testGeneratedNumericLabelsKeepCountingOnCopy(self):
+        self._setDuplicateLabels(False)
+        first = self.Doc.addObject("App::FeatureTest", "Body")
+        second = self.Doc.addObject("App::FeatureTest", "Body")
+        self.assertEqual((first.Label, second.Label), ("Body", "Body001"))
+        self.assertEqual(self.Doc.copyObject(second).Label, "Body002")
+
+    def testNumberOnlyAndUnderscoreLabels(self):
+        self._setDuplicateLabels(False)
+        for label in ("42", "CODE_007"):
+            first = self.Doc.addObject("App::FeatureTest", "A")
+            second = self.Doc.addObject("App::FeatureTest", "B")
+            first.Label = label
+            second.Label = label
+            self.assertEqual(second.Label, label + "_001")
+
+    def testDefaultNumericLabelWhenUnnumberedLabelIsAbsent(self):
+        self._setDuplicateLabels(False)
+        default = self.Doc.addObject("App::FeatureTest", "Body007")
+        duplicate = self.Doc.addObject("App::FeatureTest", "A")
+        duplicate.Label = default.Label
+        self.assertEqual(duplicate.Label, "Body008")
+
+    def testNumericLabelMatchingNameOfRenamedObject(self):
+        self._setDuplicateLabels(False)
+        obj = self.Doc.addObject("App::FeatureTest", "Code42")
+        obj.Label = "Other"
+        first = self.Doc.addObject("App::FeatureTest", "A")
+        second = self.Doc.addObject("App::FeatureTest", "B")
+        first.Label = "Code42"
+        second.Label = "Code42"
+        self.assertEqual(second.Label, "Code42_001")
+
+    def testNumericLabelsCanStillBeDuplicatedByPreference(self):
+        self._setDuplicateLabels(True)
+        first = self.Doc.addObject("App::FeatureTest", "A")
+        second = self.Doc.addObject("App::FeatureTest", "B")
+        first.Label = second.Label = "PN-10042"
+        self.assertEqual((first.Label, second.Label), ("PN-10042", "PN-10042"))
+
     def saveAndRestore(self):
         # saving and restoring
         SaveName = tempfile.gettempdir() + os.sep + "CreateTest.FCStd"
@@ -991,72 +1063,6 @@ class DocumentDuplicateLabelCases(unittest.TestCase):
         second = self.Doc.addObject("App::FeatureTest", "Label")
         self.assertEqual(first.Label, "Label")
         self.assertEqual(second.Label, "Label001")
-
-    def testNumericPartLabelsKeepTheirNumbers(self):
-        self.Params.SetBool("DuplicateLabels", False)
-        labels = []
-        for name, label in (("A", "PN-10042"), ("B", "PN-10042"),
-                            ("C", "PN-10042"), ("D", "PN-9"), ("E", "PN-9")):
-            obj = self.Doc.addObject("App::FeatureTest", name)
-            obj.Label = label
-            labels.append(obj.Label)
-        self.assertEqual(labels, ["PN-10042", "PN-10042_001", "PN-10042_002",
-                                  "PN-9", "PN-9_001"])
-        another = self.Doc.addObject("App::FeatureTest", "F")
-        another.Label = "PN-10042_001"
-        self.assertEqual(another.Label, "PN-10042_003")
-
-    def testNumericLabelUsesFirstFreeSuffix(self):
-        self.Params.SetBool("DuplicateLabels", False)
-        for name, label in (("A", "PN-10042"), ("B", "PN-10042_002")):
-            obj = self.Doc.addObject("App::FeatureTest", name)
-            obj.Label = label
-        duplicate = self.Doc.addObject("App::FeatureTest", "C")
-        duplicate.Label = "PN-10042"
-        self.assertEqual(duplicate.Label, "PN-10042_001")
-        another = self.Doc.addObject("App::FeatureTest", "D")
-        another.Label = "PN-10042"
-        self.assertEqual(another.Label, "PN-10042_003")
-
-    def testGeneratedNumericLabelsKeepCountingOnCopy(self):
-        self.Params.SetBool("DuplicateLabels", False)
-        first = self.Doc.addObject("App::FeatureTest", "Body")
-        second = self.Doc.addObject("App::FeatureTest", "Body")
-        self.assertEqual((first.Label, second.Label), ("Body", "Body001"))
-        self.assertEqual(self.Doc.copyObject(second).Label, "Body002")
-
-    def testNumberOnlyAndUnderscoreLabels(self):
-        self.Params.SetBool("DuplicateLabels", False)
-        for label in ("42", "CODE_007"):
-            first = self.Doc.addObject("App::FeatureTest", "A")
-            second = self.Doc.addObject("App::FeatureTest", "B")
-            first.Label = label
-            second.Label = label
-            self.assertEqual(second.Label, label + "_001")
-
-    def testDefaultNumericLabelWhenUnnumberedLabelIsAbsent(self):
-        self.Params.SetBool("DuplicateLabels", False)
-        default = self.Doc.addObject("App::FeatureTest", "Body007")
-        duplicate = self.Doc.addObject("App::FeatureTest", "A")
-        duplicate.Label = default.Label
-        self.assertEqual(duplicate.Label, "Body008")
-
-    def testNumericLabelMatchingNameOfRenamedObject(self):
-        self.Params.SetBool("DuplicateLabels", False)
-        obj = self.Doc.addObject("App::FeatureTest", "Code42")
-        obj.Label = "Other"
-        first = self.Doc.addObject("App::FeatureTest", "A")
-        second = self.Doc.addObject("App::FeatureTest", "B")
-        first.Label = "Code42"
-        second.Label = "Code42"
-        self.assertEqual(second.Label, "Code42_001")
-
-    def testNumericLabelsCanStillBeDuplicatedByPreference(self):
-        self.Params.SetBool("DuplicateLabels", True)
-        first = self.Doc.addObject("App::FeatureTest", "A")
-        second = self.Doc.addObject("App::FeatureTest", "B")
-        first.Label = second.Label = "PN-10042"
-        self.assertEqual((first.Label, second.Label), ("PN-10042", "PN-10042"))
 
     def testCopyObjectPreservesDuplicateLabel(self):
         # With duplicate labels allowed, copying an object must not rename the
