@@ -108,6 +108,11 @@ target_link_libraries(Gui_tests_run PRIVATE
     FreeCADGui
 )
 
+if(TARGET MeasureGui)
+    target_sources(Gui_tests_run PRIVATE ViewProviderMeasureLifetime.cpp)
+    target_link_libraries(Gui_tests_run PRIVATE MeasureGui)
+endif()
+
 if(TARGET PartGui)
     target_link_libraries(Gui_tests_run PRIVATE PartGui)
     target_compile_definitions(Gui_tests_run PRIVATE FREECAD_TEST_PART_CAPTURE_CACHE)

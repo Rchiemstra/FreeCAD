@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <exception>
 #include <memory>
 
 namespace Assembly
@@ -24,6 +25,36 @@ namespace
 {
 constexpr auto snapshotName = "Assembly.InterferenceScanResult";
 constexpr auto preparedName = "Assembly.PreparedInterferenceScan";
+
+[[noreturn]] void motionBindingError(const char* message)
+{
+    if (PyErr_Occurred()) {
+        throw Py::Exception();
+    }
+    throw Py::RuntimeError(message);
+}
+
+[[noreturn]] void translateMotionBindingException()
+{
+    try {
+        throw;
+    }
+    catch (const Py::BaseException&) {
+        throw;
+    }
+    catch (const Base::Exception& error) {
+        motionBindingError(error.what());
+    }
+    catch (const Standard_Failure& error) {
+        motionBindingError(error.GetMessageString());
+    }
+    catch (const std::exception& error) {
+        motionBindingError(error.what());
+    }
+    catch (...) {
+        motionBindingError("Unknown C++ exception in Assembly motion binding");
+    }
+}
 
 // No document pointers: only the document thread prepares this snapshot.
 struct PreparedScan
@@ -290,11 +321,8 @@ Py::Object motionInterferenceLeavesPy(const Py::Tuple& args)
         out["exclusions"] = exclusions;
         return out;
     }
-    catch (const Base::Exception& error) {
-        throw Py::RuntimeError(error.what());
-    }
-    catch (const Standard_Failure& error) {
-        throw Py::RuntimeError(error.GetMessageString());
+    catch (...) {
+        translateMotionBindingException();
     }
 }
 
@@ -454,7 +482,7 @@ Py::Object runPreparedInterferenceScanPy(const Py::Tuple& args)
     }
 }
 
-Py::Object motionSimulationFrameTimesPy(const Py::Tuple& args)
+Py::Object motionSimulationFrameTimesPy(const Py::Tuple& args) try
 {
     PyObject* hostPy = nullptr;
     if (!PyArg_ParseTuple(args.ptr(), "O!", &App::DocumentObjectPy::Type, &hostPy)) {
@@ -470,6 +498,9 @@ Py::Object motionSimulationFrameTimesPy(const Py::Tuple& args)
         times.append(Py::Float(time));
     }
     return times;
+}
+catch (...) {
+    translateMotionBindingException();
 }
 
 Py::Object tessellateInterferenceShapePy(const Py::Tuple& args)
@@ -566,8 +597,8 @@ Py::Object withMotionSweepStatePy(const Py::Tuple& args, bool mutation)
         }
         return Py::asObject(result);
     }
-    catch (const Base::Exception& error) {
-        throw Py::RuntimeError(error.what());
+    catch (...) {
+        translateMotionBindingException();
     }
 }
 }  // namespace Assembly
