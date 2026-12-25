@@ -25,6 +25,7 @@
 #include <FCConfig.h>
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
 # include <array>
+# include <cstddef>
 # include <cstdint>
 # include <cstdlib>
 # include <fstream>
@@ -34,6 +35,7 @@
 # include <iostream>
 # include <csignal>
 # include <sys/syscall.h>
+# include <ucontext.h>
 # include <unistd.h>
 # include <OSD.hxx>
 # include <OSD_WhoAmI.hxx>
@@ -64,6 +66,12 @@ using namespace Part;
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
 static OSD_SignalMode OSD_WasSetSignal = OSD_SignalMode_AsIs;  // NOLINT
 static std::uintptr_t heapStart = 0;
+static std::uintptr_t allocatorStart = 0;
+static std::uintptr_t allocatorEnd = 0;
+
+// glibc keeps malloc/free and their internal helpers between these two exported functions.
+extern "C" void* __default_morecore(std::ptrdiff_t) __attribute__((weak));
+extern "C" void __libc_freeres() __attribute__((weak));
 
 static std::uintptr_t findHeapStart()
 {
@@ -83,10 +91,24 @@ static std::uintptr_t findHeapStart()
     return start;
 }
 
+static std::uintptr_t faultProgramCounter(const Standard_Address theContext)
+{
+# if defined(__x86_64__)
+    const auto* context = static_cast<const ucontext_t*>(theContext);
+    return static_cast<std::uintptr_t>(context->uc_mcontext.gregs[REG_RIP]);
+# elif defined(__aarch64__)
+    const auto* context = static_cast<const ucontext_t*>(theContext);
+    return static_cast<std::uintptr_t>(context->uc_mcontext.pc);
+# else
+    static_cast<void>(theContext);
+    return 0;
+# endif
+}
+
 static void SegvHandler(
     const int /*theSignal*/,
     siginfo_t* theSigInfo,
-    const Standard_Address /*theContext*/
+    const Standard_Address theContext
 )
 {
     // A SIGSEGV may fire inside malloc() or free() while the heap lock is held or the heap is
@@ -95,12 +117,17 @@ static void SegvHandler(
     constexpr char message[] = "SIGSEGV 'segmentation violation' detected.\n";
     [[maybe_unused]] const ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);
 
-    // Keep the recovery path only when the heap is usable and an OCCT handler is active on this
-    // thread. Otherwise OSD_SIGNAL_THROW would allocate on an unusable heap or exit the process.
+    // Keep the recovery path only when the heap is usable, the fault did not occur inside the
+    // allocator (which may hold the heap lock even when the fault address is elsewhere), and an
+    // OCCT handler is active on this thread. Otherwise OSD_SIGNAL_THROW would allocate on an
+    // unusable heap or exit the process.
     const auto faultAddress = reinterpret_cast<std::uintptr_t>(theSigInfo->si_addr);
+    const auto programCounter = faultProgramCounter(theContext);
     const auto heapEnd = static_cast<std::uintptr_t>(syscall(SYS_brk, 0));
     const bool heapUnsafe = faultAddress - heapStart < heapEnd - heapStart;
-    if (heapUnsafe || !Standard_ErrorHandler::IsInTryBlock()) {
+    const bool allocatorUnsafe
+        = programCounter - allocatorStart < allocatorEnd - allocatorStart;
+    if (heapUnsafe || allocatorUnsafe || !Standard_ErrorHandler::IsInTryBlock()) {
         abort();
     }
 
@@ -314,6 +341,8 @@ SignalException::SignalException()
     if (nestCount == 0) {
         if (heapStart == 0) {
             heapStart = findHeapStart();
+            allocatorStart = reinterpret_cast<std::uintptr_t>(&__default_morecore);
+            allocatorEnd = reinterpret_cast<std::uintptr_t>(&__libc_freeres);
         }
         setSignal(OSD_SignalMode_Set);
     }

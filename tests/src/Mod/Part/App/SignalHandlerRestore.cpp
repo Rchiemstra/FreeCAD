@@ -358,6 +358,90 @@ bool mallocUsesProgramBreak()
     static_cast<void>(block);
     _exit(2);
 }
+
+[[noreturn]] void corruptUnsortedBinAndMalloc()
+{
+    // Drain any pre-existing unsorted chunks so the freed block is the only
+    // unsorted chunk and is visited by the next malloc while the arena lock is held.
+    void* volatile drain = std::malloc(64 * 1024 * 1024);  // NOLINT
+    static_cast<void>(drain);
+    void* block = std::malloc(0x500);  // NOLINT
+    void* neighbor = std::malloc(0x40);  // NOLINT
+    if (block == nullptr || neighbor == nullptr) {
+        _exit(3);
+    }
+    const auto blockAddress = reinterpret_cast<std::uintptr_t>(block);
+    std::free(block);  // NOLINT
+    void* unmapped = mmap(
+        nullptr,
+        4096,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0
+    );
+    if (unmapped == MAP_FAILED) {
+        _exit(3);
+    }
+    static_cast<void>(munmap(unmapped, 4096));
+    const auto badAddress = reinterpret_cast<std::uintptr_t>(unmapped) + 0x100;
+    // block is in the unsorted bin: corrupt its bk pointer so the following malloc
+    // faults on an address outside the main heap while holding the arena lock.
+    reinterpret_cast<std::uintptr_t*>(blockAddress)[1] = badAddress;
+    void* volatile result = std::malloc(0x500);  // NOLINT
+    static_cast<void>(result);
+    _exit(2);
+}
+
+[[noreturn]] void crashInMallocWithBadPointer(bool withOccErrorHandler)
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    if (withOccErrorHandler) {
+        Standard_ErrorHandler occtErrorHandler;
+        if (setjmp(occtErrorHandler.Label()) == 0) {
+            corruptUnsortedBinAndMalloc();
+        }
+        // Recovering here would mean the handler allocated with the arena lock held.
+        _exit(4);
+    }
+    corruptUnsortedBinAndMalloc();
+}
+
+[[noreturn]] void crashInFreeWithBadPointer()
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    Standard_ErrorHandler occtErrorHandler;
+    if (setjmp(occtErrorHandler.Label()) == 0) {
+        void* unmapped = mmap(
+            nullptr,
+            4096,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
+        if (unmapped == MAP_FAILED) {
+            _exit(3);
+        }
+        const auto badPointer
+            = reinterpret_cast<std::uintptr_t>(unmapped) + 0x100;
+        static_cast<void>(munmap(unmapped, 4096));
+        // Reading the chunk header of the unmapped pointer faults inside free() at an
+        // address outside the main heap.
+        std::free(reinterpret_cast<void*>(badPointer));  // NOLINT
+        _exit(2);
+    }
+    // Recovering here would mean the handler treated the allocator crash as an OCCT error.
+    _exit(4);
+}
 # endif
 
 }  // namespace
@@ -421,6 +505,30 @@ TEST(PartSignalExceptionDeathTest, segvHandlerWorksWithoutHeapInsideOccTryBlock)
     }
     EXPECT_EXIT(
         crashInsideMallocWithPartSignalGuard(true),
+        ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerAbortsOnMallocBadPointerInsideOccTryBlock)
+{
+    if (!mallocUsesProgramBreak()) {
+        GTEST_SKIP() << "Another allocator is active, for example under Memcheck";
+    }
+    EXPECT_EXIT(
+        crashInMallocWithBadPointer(true),
+        ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerAbortsOnFreeBadPointerInsideOccTryBlock)
+{
+    if (!mallocUsesProgramBreak()) {
+        GTEST_SKIP() << "Another allocator is active, for example under Memcheck";
+    }
+    EXPECT_EXIT(
+        crashInFreeWithBadPointer(),
         ::testing::KilledBySignal(SIGABRT),
         "SIGSEGV 'segmentation violation' detected[.]"
     );
