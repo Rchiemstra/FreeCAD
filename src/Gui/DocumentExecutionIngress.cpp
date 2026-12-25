@@ -923,7 +923,8 @@ bool submitNextDocumentRecompute(
 {
     for (; index < groups->size(); ++index) {
         auto group = std::move((*groups)[index]);
-        auto* document = App::GetApplication().getDocument(group.documentName.c_str());
+        auto* guiDocument = findGuiDocumentByName(group.documentName.c_str());
+        auto* document = guiDocument ? guiDocument->getDocument() : nullptr;
         if (!document || document->executionHandle().identity() != group.documentIdentity) {
             continue;
         }
@@ -941,7 +942,7 @@ bool submitNextDocumentRecompute(
 
 }  // namespace
 
-bool requestDocumentRecomputeByDocument(const std::vector<App::DocumentObject*>& objects)
+bool requestDocumentRecompute(const std::vector<App::DocumentObject*>& objects)
 {
     auto groups = std::make_shared<std::vector<DocumentRecomputeGroup>>();
     std::map<std::string, std::size_t> groupByDocument;

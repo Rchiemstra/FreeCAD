@@ -225,7 +225,7 @@ public:
             obj->touch();
             auto targets = obj->getInListRecursive();
             targets.insert(targets.begin(), obj);
-            requestDocumentRecomputeByDocument(targets);
+            requestDocumentRecompute(targets);
             touched = false;
         }
 

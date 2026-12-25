@@ -527,15 +527,13 @@ TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeSubmitsOnlyTargetsInB
     unrelated->touch();
     App::DocumentObject detached;
     RecomputeSignalWaiter waiter({{document, object}, {document, sibling}, {foreign, foreignObject}});
-    ASSERT_TRUE(
-        Gui::requestDocumentRecomputeByDocument({object, sibling, nullptr, &detached, foreignObject})
-    );
+    ASSERT_TRUE(Gui::requestDocumentRecompute({object, sibling, nullptr, &detached, foreignObject}));
     EXPECT_TRUE(waiter.wait());
     EXPECT_FALSE(object->isTouched());
     EXPECT_FALSE(sibling->isTouched());
     EXPECT_FALSE(foreignObject->isTouched());
     EXPECT_TRUE(unrelated->isTouched());
-    EXPECT_FALSE(Gui::requestDocumentRecomputeByDocument({}));
+    EXPECT_FALSE(Gui::requestDocumentRecompute({}));
 }
 
 TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeSkipsSameNameReplacement)
@@ -553,9 +551,7 @@ TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeSkipsSameNameReplacem
     closedObject->touch();
     laterObject->touch();
     RecomputeSignalWaiter waiter({{document, object}, {later, laterObject}});
-    ASSERT_TRUE(
-        Gui::requestDocumentRecomputeByDocument({object, replacedObject, closedObject, laterObject})
-    );
+    ASSERT_TRUE(Gui::requestDocumentRecompute({object, replacedObject, closedObject, laterObject}));
     ASSERT_TRUE(App::GetApplication().closeDocument(replacedName.c_str()));
     ASSERT_TRUE(App::GetApplication().closeDocument(closed->getName()));
     auto* replacement = &createDocument("replacement", replacedName);
@@ -578,7 +574,7 @@ TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeRejectsBusyDocumentWi
     RecomputeSignalWaiter waiter({{busy, blocker}});
     const auto outcome = Gui::submitDocumentRecompute(*busy);
     ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
-    EXPECT_FALSE(Gui::requestDocumentRecomputeByDocument({blocker}));
+    EXPECT_FALSE(Gui::requestDocumentRecompute({blocker}));
     App::FeatureTestAsyncBlocker::releaseBlocker();
     EXPECT_TRUE(waiter.wait());
     EXPECT_FALSE(blocker->isTouched());
