@@ -3,8 +3,10 @@
 #include <gtest/gtest.h>
 
 #include <boost/core/ignore_unused.hpp>
+#include <numbers>
 #include <stdexcept>
 #include "Mod/Part/App/Geometry.h"
+#include "Mod/Part/App/Geometry2d.h"
 #include "Mod/Part/App/OCCConstructorError.h"
 #include <Base/Interpreter.h>
 #include <Base/Tools.h>
@@ -120,4 +122,103 @@ TEST_F(GeometryTest, testTrimBSpline)
     EXPECT_DOUBLE_EQ(periodicBSpline2.getLastParameter(), param1 + period);
     EXPECT_DOUBLE_EQ(nonPeriodicBSpline1.getFirstParameter(), param1);
     EXPECT_DOUBLE_EQ(nonPeriodicBSpline1.getLastParameter(), param2);
+}
+
+namespace
+{
+class NullGeom2dCurve: public Part::Geom2dCurve
+{
+public:
+    const Handle(Geom2d_Geometry) & handle() const override
+    {
+        return nullCurve;
+    }
+    Part::Geometry2d* clone() const override
+    {
+        return nullptr;
+    }
+
+private:
+    Handle(Geom2d_Geometry) nullCurve;
+};
+}  // namespace
+
+TEST_F(GeometryTest, ClosestParameterCircleArcEndpoints)
+{
+    constexpr double pi = std::numbers::pi;
+    const Base::Vector2d point(10.0, -5.0);
+
+    Part::Geom2dArcOfCircle arc;
+    arc.setRadius(10.0);
+    arc.setRange(0.0, 1.5 * pi);
+
+    double parameter = -1.0;
+    ASSERT_TRUE(arc.closestParameter(point, parameter));
+    EXPECT_NEAR(parameter, 0.0, 1e-7);
+
+    ASSERT_TRUE(arc.closestParameter(Base::Vector2d(5.0, -10.0), parameter));
+    EXPECT_NEAR(parameter, 1.5 * pi, 1e-7);
+
+    Part::Geom2dArcOfCircle quarter;
+    quarter.setRadius(10.0);
+    quarter.setRange(0.0, 0.5 * pi);
+
+    parameter = -1.0;
+    ASSERT_TRUE(quarter.closestParameter(point, parameter));
+    EXPECT_NEAR(parameter, 0.0, 1e-7);
+
+    ASSERT_TRUE(quarter.closestParameter(Base::Vector2d(-5.0, 10.0), parameter));
+    EXPECT_NEAR(parameter, 0.5 * pi, 1e-7);
+}
+
+TEST_F(GeometryTest, ClosestParameterCircleArcInterior)
+{
+    constexpr double pi = std::numbers::pi;
+    Part::Geom2dArcOfCircle arc;
+    arc.setRadius(10.0);
+    arc.setRange(0.0, 1.5 * pi);
+
+    double parameter = -1.0;
+    ASSERT_TRUE(arc.closestParameter(Base::Vector2d(10.0, 10.0), parameter));
+    EXPECT_NEAR(parameter, 0.25 * pi, 1e-7);
+    ASSERT_TRUE(arc.closestParameter(Base::Vector2d(0.0, 10.0), parameter));
+    EXPECT_NEAR(parameter, 0.5 * pi, 1e-7);
+}
+
+TEST_F(GeometryTest, ClosestParameterOpenBSpline)
+{
+    Part::Geom2dBSplineCurve spline;
+
+    double parameter = -1.0;
+    ASSERT_TRUE(spline.closestParameter(Base::Vector2d(0.5, 1.0), parameter));
+    EXPECT_NEAR(parameter, 0.5, 1e-7);
+    ASSERT_TRUE(spline.closestParameter(Base::Vector2d(-1.0, 1.0), parameter));
+    EXPECT_NEAR(parameter, 0.0, 1e-7);
+    ASSERT_TRUE(spline.closestParameter(Base::Vector2d(2.0, 1.0), parameter));
+    EXPECT_NEAR(parameter, 1.0, 1e-7);
+}
+
+TEST_F(GeometryTest, ClosestParameterUnboundedAndClosed)
+{
+    Part::Geom2dLine line(Base::Vector2d(1.0, 2.0), Base::Vector2d(3.0, 4.0));
+    double parameter = -1.0;
+    ASSERT_TRUE(line.closestParameter(Base::Vector2d(4.0, 6.0), parameter));
+    EXPECT_NEAR(parameter, 5.0, 1e-7);
+
+    Part::Geom2dCircle circle;
+    circle.setRadius(10.0);
+    const Base::Vector2d point(10.0, -5.0);
+    ASSERT_TRUE(circle.closestParameter(point, parameter));
+    const Base::Vector2d foot = circle.pointAtParameter(parameter);
+    const double scale = 10.0 / std::sqrt(125.0);
+    EXPECT_NEAR(foot.x, point.x * scale, 1e-7);
+    EXPECT_NEAR(foot.y, point.y * scale, 1e-7);
+}
+
+TEST_F(GeometryTest, ClosestParameterNullCurve)
+{
+    NullGeom2dCurve curve;
+    double parameter = 42.0;
+    EXPECT_FALSE(curve.closestParameter(Base::Vector2d(1.0, 2.0), parameter));
+    EXPECT_DOUBLE_EQ(parameter, 42.0);
 }

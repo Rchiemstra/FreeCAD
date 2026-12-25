@@ -43,7 +43,6 @@
 #include <Geom2dAdaptor_Curve.hxx>
 #include <Geom2dAPI_ExtremaCurveCurve.hxx>
 #include <Geom2dAPI_InterCurveCurve.hxx>
-#include <Geom2dAPI_ProjectPointOnCurve.hxx>
 #include <Geom2dConvert_ApproxCurve.hxx>
 #if OCC_VERSION_HEX >= 0x080000
 # include <GeomLProp_CLProps.hxx>
@@ -63,6 +62,7 @@
 #include "Geom2d/Curve2dPy.h"
 #include "Geom2d/Curve2dPy.cpp"
 #include "Geom2d/BSplineCurve2dPy.h"
+#include "Geometry2d.h"
 #include "GeometrySurfacePy.h"
 #include "OCCError.h"
 #include "Tools.h"
@@ -719,9 +719,7 @@ PyObject* Curve2dPy::parameter(PyObject* args)
                 return nullptr;
             }
             Base::Vector2d v = Py::toVector2d(p);
-            gp_Pnt2d pnt(v.x, v.y);
-            Geom2dAPI_ProjectPointOnCurve ppc(pnt, c);
-            double val = ppc.LowerDistanceParameter();
+            double val = closestParameterOnCurve(c, v);
             return Py::new_reference_to(Py::Float(val));
         }
     }
