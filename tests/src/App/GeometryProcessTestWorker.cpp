@@ -113,6 +113,18 @@ int main(const int argc, char** argv)
     if (operation == "Test.NoHeartbeat") {
         hang();
     }
+    if (operation == "Test.ChildHang") {
+        const auto child = spawnChild();
+        std::ofstream pid(environment("FREECAD_GEOMETRY_RESULT") + ".child-pid",
+                          std::ios::out | std::ios::trunc);
+        pid << child << '\n';
+        pid.close();
+        if (child == 0) {
+            return 15;
+        }
+        heartbeat();
+        hang();
+    }
     heartbeat();
     if (operation == "Test.CooperativeCancel") {
         const std::filesystem::path cancel = environment("FREECAD_GEOMETRY_CANCEL");
@@ -123,17 +135,6 @@ int main(const int argc, char** argv)
             }
             std::this_thread::sleep_for(5ms);
         }
-    }
-    if (operation == "Test.ChildHang") {
-        const auto child = spawnChild();
-        std::ofstream pid(environment("FREECAD_GEOMETRY_RESULT") + ".child-pid",
-                          std::ios::out | std::ios::trunc);
-        pid << child << '\n';
-        pid.close();
-        if (child == 0) {
-            return 15;
-        }
-        hang();
     }
     if (operation == "Test.Hang") {
         hang();
