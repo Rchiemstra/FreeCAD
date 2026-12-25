@@ -568,7 +568,7 @@ static void linkConvert(bool unlink)
             }
         }
         if (!recomputes.empty()) {
-            requestDocumentRecompute(*recomputes.front()->getDocument(), recomputes);
+            requestDocumentRecompute(recomputes);
         }
 
         App::GetApplication().commitTransaction(tid);
