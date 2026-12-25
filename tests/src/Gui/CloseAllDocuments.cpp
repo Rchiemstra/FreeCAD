@@ -1982,6 +1982,75 @@ TEST_F(CloseAllDocumentsTest, closeFailureOnOwnerRestoresTransactionState)
     EXPECT_STREQ(target->Label.getValue(), "before");
 }
 
+TEST_F(CloseAllDocumentsTest, autoTransactionDestructorReportsCloseFailure)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("AutoCloseFailure");
+    ASSERT_NE(document, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    ASSERT_TRUE(waitForLaneIdle(lane));
+    const int id = document->openTransaction("Auto close failure");
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+
+    {
+        App::ScopedDocumentMutation blocked(*document);
+        EXPECT_NO_THROW({ App::AutoTransaction transaction(id); });
+    }
+    // The close failed, so the transaction is still open and can be closed normally.
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(document->getBookedTransactionID(), id);
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    {
+        App::AutoTransaction transaction(id);
+    }
+    EXPECT_FALSE(application.transactionIsActive(id));
+    EXPECT_EQ(document->getAvailableUndos(), 1);
+}
+
+TEST_F(CloseAllDocumentsTest, wouldBlockFromStartedCloseIsNotQueued)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("StartedCloseWouldBlock");
+    ASSERT_NE(document, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    ASSERT_TRUE(waitForLaneIdle(lane));
+    const int id = document->openTransaction("Started close");
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+
+    std::atomic<int> commits {0};
+    {
+        const fastsignals::scoped_connection connection = document->signalCommitTransaction.connect(
+            [&commits](const App::Document&) {
+                ++commits;
+                throw App::DocumentWouldBlock("test commit observer");
+            }
+        );
+        // The close already ran on the owner: report the failure, do not close a second time.
+        EXPECT_THROW(
+            application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
+            App::DocumentWouldBlock
+        );
+        ASSERT_TRUE(waitForLaneIdle(lane));
+    }
+    EXPECT_EQ(commits.load(), 1);
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    EXPECT_EQ(document->getAvailableUndos(), 1);
+    static_cast<void>(application.abortTransaction(id));
+    expectDocumentTransactionUsable(*document, target);
+}
+
 TEST_F(CloseAllDocumentsTest, closingLaneRestoresTransactionState)
 {
     auto& application = App::GetApplication();
@@ -2107,6 +2176,62 @@ TEST_F(CloseAllDocumentsTest, queuedCloseDoesNotCloseNextTransaction)
     EXPECT_EQ(document->getBookedTransactionID(), App::NullTransaction);
     EXPECT_STREQ(target->Label.getValue(), "changed");
     EXPECT_EQ(document->getAvailableUndos(), 1);
+}
+
+TEST_F(CloseAllDocumentsTest, queuedCloseReportsBlockedDocument)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCloseBlocked");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Blocked queued close", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+    EXPECT_NO_THROW(held.command->commitCommand());
+    expectCloseQueued(held, opened, "Blocked queued close");
+
+    // Runs before the queued close, which then finds the document blocked.
+    const auto blocked = std::make_shared<std::unique_ptr<App::ScopedDocumentMutation>>();
+    auto blockedFuture = held.lane->postToOwner([blocked, document = held.document] {
+        *blocked = std::make_unique<App::ScopedDocumentMutation>(*document);
+    });
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_NO_THROW(blockedFuture.get());
+    ASSERT_NE(*blocked, nullptr);
+    blocked->reset();
+
+    // The failed close changed nothing in the document.
+    EXPECT_EQ(counters.commits.load(), 0);
+    EXPECT_EQ(held.document->getBookedTransactionID(), opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed");
+    held.document->commitTransaction();
+    expectTransactionClosed(held, opened);
+    expectDocumentTransactionUsable(*held.document, held.target);
+}
+
+TEST_F(CloseAllDocumentsTest, queuedCloseReportsObserverFailure)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCloseObserver");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Failing observer", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    std::atomic<int> commits {0};
+    {
+        const fastsignals::scoped_connection connection
+            = held.document->signalCommitTransaction.connect([&commits](const App::Document&) {
+                  ++commits;
+                  throw std::runtime_error("test commit observer");
+              });
+        EXPECT_NO_THROW(held.command->commitCommand());
+        expectCloseQueued(held, opened, "Failing observer");
+        ASSERT_TRUE(held.releaseAndWaitIdle());
+    }
+    EXPECT_EQ(commits.load(), 1);
+    expectTransactionClosed(held, opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed");
+    expectDocumentTransactionUsable(*held.document, held.target);
 }
 
 TEST_F(CloseAllDocumentsTest, secondCloseOfQueuedTransactionReturnsFalse)

@@ -477,11 +477,6 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
                     catch (const std::exception& e) {
                         Base::Console().error("Deferred transaction close failed: {}\n", e.what());
                     }
-                    catch (...) {
-                        Base::Console().error(
-                            "Deferred transaction close failed with an unknown exception\n"
-                        );
-                    }
                 };
             static_cast<void>(doc->executionLane()->postToOwnerWhenIdle(queuedClose));
         }
