@@ -252,10 +252,17 @@ class TestDragFeedbackGui(unittest.TestCase):
                 self.arm.Placement.Base.z = z
                 self.feedback._lastStart = -float("inf")
                 self.feedback.step()
-                self.wait(lambda: self.feedback._future is None)
-                self.wait(lambda: bool(self.feedback.findings))
-                # Pending presentation is drained by timer polls, each with a fixed item budget.
-                self.wait(lambda: not self.feedback._timer.isActive())
+                self.assertIsNotNone(self.feedback._future)
+                self.feedback._future.result(timeout=5)
+                # Drive the polls deterministically instead of waiting for wall-clock
+                # timer ticks; each poll presents at most four items. 100 polls cover
+                # the finite highlight items regardless of machine speed.
+                with patch("Assembly.DragFeedback.time.monotonic", return_value=0):
+                    for _ in range(100):
+                        self.feedback._poll()
+                self.assertTrue(self.feedback.findings)
+                self.assertIsNone(self.feedback._future)
+                self.assertFalse(self.feedback._timer.isActive())
         self.assertEqual(copies, {self.arm.Name + ".": 1, self.obstacle.Name + ".": 1})
         self.assertNotIn(threading.get_ident(), threads, "Highlight meshing must run on the worker")
         self.assertEqual(self.feedback._root.getChild(0).getNumChildren(), 4,
