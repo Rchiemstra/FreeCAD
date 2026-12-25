@@ -295,11 +295,26 @@ bool Geom2dCurve::normal(double u, gp_Dir2d& dir) const
     return false;
 }
 
+namespace
+{
+bool hasFiniteEndpoints(const Handle(Geom2d_Curve) & curve)
+{
+    if (!Handle(Geom2d_BoundedCurve)::DownCast(curve).IsNull()) {
+        return true;
+    }
+    Handle(Geom2d_OffsetCurve) offset = Handle(Geom2d_OffsetCurve)::DownCast(curve);
+    if (!offset.IsNull()) {
+        return hasFiniteEndpoints(offset->BasisCurve());
+    }
+    return false;
+}
+}  // namespace
+
 double Part::closestParameterOnCurve(const Handle(Geom2d_Curve) & curve, const Base::Vector2d& point)
 {
     const gp_Pnt2d pnt(point.x, point.y);
     Geom2dAPI_ProjectPointOnCurve ppc(pnt, curve);
-    if (!Handle(Geom2d_BoundedCurve)::DownCast(curve).IsNull()) {
+    if (hasFiniteEndpoints(curve)) {
         double parameter = curve->FirstParameter();
         double distance = pnt.SquareDistance(curve->Value(parameter));
         const double last = curve->LastParameter();
