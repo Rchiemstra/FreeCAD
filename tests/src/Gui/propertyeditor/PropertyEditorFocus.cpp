@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <QAbstractItemDelegate>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QFileDialog>
@@ -93,6 +94,21 @@ public:
     }
 };
 
+class NumberModel: public QIdentityProxyModel
+{
+public:
+    QList<QVariant> edits;
+
+    bool setData(const QModelIndex&, const QVariant& value, int role) override
+    {
+        if (role != Qt::EditRole) {
+            return false;
+        }
+        edits.append(value);
+        return true;
+    }
+};
+
 class PaintTrackingPropertyEditor: public Gui::PropertyEditor::PropertyEditor
 {
 public:
@@ -117,6 +133,10 @@ public:
     {
         tests::initApplication();
         Gui::PropertyEditor::PropertyIntegerItem::init();
+        Gui::PropertyEditor::PropertyIntegerConstraintItem::init();
+        Gui::PropertyEditor::PropertyFloatItem::init();
+        Gui::PropertyEditor::PropertyFloatConstraintItem::init();
+        Gui::PropertyEditor::PropertyStringItem::init();
         Gui::PropertyEditor::PropertyUnitItem::init();
         Gui::PropertyEditor::PropertyUnitConstraintItem::init();
         Gui::PropertyEditor::PropertyVectorItem::init();
@@ -185,6 +205,209 @@ private Q_SLOTS:
         else {
             QCOMPARE(model->edits, QList<double> {20.0});
         }
+    }
+
+    void submitNumberWhenLeavingEditor_data()
+    {
+        QTest::addColumn<QString>("propertyType");
+        QTest::addColumn<double>("oldValue");
+        QTest::addColumn<double>("step");
+        QTest::addColumn<int>("key");
+
+        struct Variant
+        {
+            const char* name;
+            const char* type;
+            double oldValue;
+            double step;
+        };
+        const Variant variants[] = {
+            {"integer", "App::PropertyInteger", 22.0, 1.0},
+            {"integer-constraint", "App::PropertyIntegerConstraint", 22.0, 5.0},
+            {"float", "App::PropertyFloat", 22.0, 1.0},
+            {"float-constraint", "App::PropertyFloatConstraint", 22.0, 0.5},
+        };
+        struct Action
+        {
+            const char* name;
+            int key;
+        };
+        const Action actions[] = {
+            {"return", int(Qt::Key_Return)},
+            {"tab", int(Qt::Key_Tab)},
+            {"backtab", int(Qt::Key_Backtab)},
+            {"focus-out", 0},
+            {"escape", int(Qt::Key_Escape)},
+            {"up", int(Qt::Key_Up)},
+            {"down", int(Qt::Key_Down)},
+        };
+        for (const auto& variant : variants) {
+            for (const auto& action : actions) {
+                const QByteArray name = QByteArray(variant.name) + '-' + action.name;
+                QTest::newRow(name.constData()) << QString::fromLatin1(variant.type)
+                                                << variant.oldValue << variant.step << action.key;
+            }
+        }
+    }
+
+    void submitNumberWhenLeavingEditor()
+    {
+        QFETCH(QString, propertyType);
+        QFETCH(double, oldValue);
+        QFETCH(double, step);
+        QFETCH(int, key);
+
+        TestDocument fixture;
+        auto* property = fixture.object->addDynamicProperty(
+            propertyType.toUtf8().constData(),
+            "Number",
+            "Values"
+        );
+        QVERIFY(property);
+        static const App::PropertyIntegerConstraint::Constraints integerConstraints {0, 1000, 5};
+        static const App::PropertyFloatConstraint::Constraints floatConstraints {0.0, 1000.0, 0.5};
+        const bool isFloat = propertyType == QLatin1String("App::PropertyFloat")
+            || propertyType == QLatin1String("App::PropertyFloatConstraint");
+        if (propertyType == QLatin1String("App::PropertyIntegerConstraint")) {
+            static_cast<App::PropertyIntegerConstraint*>(property)->setConstraints(&integerConstraints);
+        }
+        else if (propertyType == QLatin1String("App::PropertyFloatConstraint")) {
+            static_cast<App::PropertyFloatConstraint*>(property)->setConstraints(&floatConstraints);
+        }
+        if (isFloat) {
+            static_cast<App::PropertyFloat*>(property)->setValue(oldValue);
+        }
+        else {
+            static_cast<App::PropertyInteger*>(property)->setValue(static_cast<long>(oldValue));
+        }
+
+        Gui::PropertyEditor::PropertyEditor view;
+        view.setAutomaticDocumentUpdate(true);
+        view.buildUp({{"Number", {property}}});
+        auto* model = new NumberModel;
+        model->setParent(&view);
+        model->setSourceModel(view.model());
+        view.setModel(model);
+        view.expandAll();
+        view.show();
+        view.activateWindow();
+        QCoreApplication::processEvents();
+        const auto index = model->index(0, 1, model->index(0, 0));
+        view.openEditor(index);
+        auto* spin = qobject_cast<QAbstractSpinBox*>(view.indexWidget(index));
+        QVERIFY(spin);
+        spin->setFocus();
+        QVERIFY(spin->hasFocus());
+        spin->selectAll();
+        QTest::keyClicks(spin, QStringLiteral("250"));
+        QVERIFY(model->edits.isEmpty());
+
+        if (key == 0) {
+            view.setFocus();
+        }
+        else if (key == Qt::Key_Backtab) {
+            QTest::keyClick(spin, Qt::Key_Tab, Qt::ShiftModifier);
+        }
+        else {
+            QTest::keyClick(spin, static_cast<Qt::Key>(key));
+        }
+
+        if (key == Qt::Key_Escape) {
+            QVERIFY(model->edits.isEmpty());
+            const double value = isFloat
+                ? static_cast<App::PropertyFloat*>(property)->getValue()
+                : double(static_cast<App::PropertyInteger*>(property)->getValue());
+            QCOMPARE(value, oldValue);
+            return;
+        }
+        const double expected = key == Qt::Key_Up ? 250.0 + step
+            : key == Qt::Key_Down                 ? 250.0 - step
+                                                  : 250.0;
+        QCOMPARE(model->edits.size(), 1);
+        QCOMPARE(model->edits.front().typeId(), isFloat ? QMetaType::Double : QMetaType::Int);
+        QCOMPARE(model->edits.front().toDouble(), expected);
+    }
+
+    void numberEditorClosesDuringPreClose_data()
+    {
+        QTest::addColumn<QString>("propertyType");
+        QTest::newRow("integer") << QStringLiteral("App::PropertyInteger");
+        QTest::newRow("float") << QStringLiteral("App::PropertyFloat");
+    }
+
+    void numberEditorClosesDuringPreClose()
+    {
+        QFETCH(QString, propertyType);
+        TestDocument fixture;
+        auto* property = fixture.object->addDynamicProperty(
+            propertyType.toUtf8().constData(),
+            "Number",
+            "Values"
+        );
+        QVERIFY(property);
+        Gui::PropertyEditor::PropertyEditor view;
+        view.setAutomaticDocumentUpdate(true);
+        view.buildUp({{"Number", {property}}});
+        auto* model = new NumberModel;
+        model->setParent(&view);
+        model->setSourceModel(view.model());
+        view.setModel(model);
+        const auto index = model->index(0, 1, model->index(0, 0));
+        view.openEditor(index);
+        auto* editor = view.indexWidget(index);
+        QVERIFY(editor);
+        auto* spin = qobject_cast<QAbstractSpinBox*>(editor);
+        QVERIFY(spin);
+        spin->selectAll();
+        QTest::keyClicks(spin, QStringLiteral("250"));
+        QPointer<QWidget> guardedEditor(editor);
+        bool closed = false;
+        auto close = [&] {
+            if (!closed) {
+                closed = true;
+                view.closeEditor();
+                QCoreApplication::sendPostedEvents(editor, QEvent::DeferredDelete);
+            }
+        };
+        if (qobject_cast<QSpinBox*>(spin)) {
+            QObject::connect(
+                static_cast<QSpinBox*>(spin),
+                qOverload<int>(&QSpinBox::valueChanged),
+                &view,
+                [&](int) { close(); }
+            );
+        }
+        else {
+            QObject::connect(
+                static_cast<QDoubleSpinBox*>(spin),
+                qOverload<double>(&QDoubleSpinBox::valueChanged),
+                &view,
+                [&](double) { close(); }
+            );
+        }
+        QFocusEvent focusOut(QEvent::FocusOut, Qt::OtherFocusReason);
+        QCoreApplication::sendEvent(editor, &focusOut);
+        QVERIFY(closed);
+        QVERIFY(!guardedEditor);
+    }
+
+    void nonSpinEditorIgnoresNumberPreClose()
+    {
+        TestDocument fixture;
+        auto* property = fixture.object->addDynamicProperty("App::PropertyString", "Text", "Values");
+        QVERIFY(property);
+        Gui::PropertyEditor::PropertyEditor view;
+        view.buildUp({{"Text", {property}}});
+        auto* model = new NumberModel;
+        model->setParent(&view);
+        model->setSourceModel(view.model());
+        view.setModel(model);
+        const auto index = model->index(0, 1, model->index(0, 0));
+        view.openEditor(index);
+        auto* editor = view.indexWidget(index);
+        QVERIFY(editor);
+        QTest::keyClick(editor, Qt::Key_Tab);
+        QCOMPARE(QString::fromUtf8(static_cast<App::PropertyString*>(property)->getValue()), QString());
     }
 
     void refreshRepaintsReadOnlyChanges_data()
