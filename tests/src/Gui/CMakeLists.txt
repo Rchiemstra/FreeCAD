@@ -93,6 +93,7 @@ add_executable(Gui_tests_run
         SelectionRecomputeDeletion.cpp
         SplashScreenThreadDispatch.cpp
         SoMouseWheelEventTest.cpp
+        SwigModuleImport.cpp
 )
 
 # Qt tests
