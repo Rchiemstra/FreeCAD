@@ -286,7 +286,7 @@ public:
                     }
                     // The owner still needs the GUI thread to finish terminal publication.
                     // Keep the event loop running until the lane is idle.
-                    static_cast<void>(document->executionLane()->postToOwnerWhenIdle(
+                    dispatches.push_back(document->executionLane()->postToOwnerWhenIdle(
                         [this, guard = QPointer(&loop)] {
                             QMetaObject::invokeMethod(
                                 qApp,
@@ -306,12 +306,22 @@ public:
 
     bool wait()
     {
+        const auto timeout = tests::scaledTimeout(10s);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         if (pending) {
             QTimer watchdog;
             watchdog.setSingleShot(true);
             QObject::connect(&watchdog, &QTimer::timeout, &loop, &QEventLoop::quit);
-            watchdog.start(tests::scaledTimeout(10s));
+            watchdog.start(timeout);
             loop.exec();
+        }
+        // The queued GUI notification can arrive before the idle callback returns.
+        // Its future becomes ready only after the lane releases dispatch admission.
+        for (auto& dispatch : dispatches) {
+            if (dispatch.wait_until(deadline) != std::future_status::ready) {
+                return false;
+            }
+            dispatch.get();
         }
         return pending == 0;
     }
@@ -319,6 +329,7 @@ public:
 private:
     std::vector<std::pair<App::Document*, App::DocumentObject*>> remaining;
     std::size_t pending = remaining.size();
+    std::vector<std::future<void>> dispatches;
     std::vector<fastsignals::scoped_connection> connections;
     QEventLoop loop;
 };
@@ -577,6 +588,7 @@ TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeRejectsBusyDocumentWi
     EXPECT_FALSE(Gui::requestDocumentRecompute({blocker}));
     App::FeatureTestAsyncBlocker::releaseBlocker();
     EXPECT_TRUE(waiter.wait());
+    EXPECT_TRUE(busy->executionLane()->permitsApplicationClose());
     EXPECT_FALSE(blocker->isTouched());
 }
 
