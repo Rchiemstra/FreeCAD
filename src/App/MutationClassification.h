@@ -206,9 +206,11 @@ private:
 
 namespace Internal
 {
-AppExport void beginPropertyValueMutationAdmission(const Document* document,
-                                                   const Property* property);
+AppExport void beginPropertyValueMutationAdmission(Document* document,
+                                                   const Property* property,
+                                                   bool guarded);
 AppExport void endPropertyValueMutationAdmission(const Property* property) noexcept;
+AppExport void endAllPropertyValueMutationAdmissions(const Property* property) noexcept;
 
 /** Whether the calling thread currently holds an ambient property setter. */
 [[nodiscard]] AppExport bool callerHasAmbientPropertySetter();

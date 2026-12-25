@@ -2123,7 +2123,7 @@ TEST_F(CollaborationAuthorityRemovalTest,
     std::promise<void> allowExit;
     auto allowExitFuture = allowExit.get_future();
     std::thread leakyWorker([&] {
-        Internal::beginPropertyValueMutationAdmission(&document(), &feature->Integer);
+        Internal::beginPropertyValueMutationAdmission(&document(), &feature->Integer, true);
         leakedEntered.set_value();
         allowExitFuture.wait();
     });
@@ -2152,8 +2152,8 @@ TEST_F(CollaborationAuthorityRemovalTest,
     EXPECT_TRUE(waiterEntered.load(std::memory_order_acquire));
 
     // Null arguments to internal begin/end helpers are safe no-ops.
-    EXPECT_NO_THROW(Internal::beginPropertyValueMutationAdmission(nullptr, &feature->Integer));
-    EXPECT_NO_THROW(Internal::beginPropertyValueMutationAdmission(&document(), nullptr));
+    EXPECT_NO_THROW(Internal::beginPropertyValueMutationAdmission(nullptr, &feature->Integer, true));
+    EXPECT_NO_THROW(Internal::beginPropertyValueMutationAdmission(&document(), nullptr, true));
     EXPECT_NO_THROW(Internal::endPropertyValueMutationAdmission(nullptr));
 
     // Foreign thread and owner-lane hop enforcement while a target is active.

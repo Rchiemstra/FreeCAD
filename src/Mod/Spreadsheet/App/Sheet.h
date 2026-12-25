@@ -136,6 +136,8 @@ public:
 
     void setCell(App::CellAddress address, const char* value);
 
+    void setRangeFromPython(const char* address, const char* contents);
+
     void clearAll();
 
     void clear(App::CellAddress address, bool all = true);
