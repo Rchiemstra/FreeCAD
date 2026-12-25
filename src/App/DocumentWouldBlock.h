@@ -10,6 +10,8 @@
 namespace App
 {
 
+class Document;
+
 /**
  * Raised when a synchronous document API is invoked on the GUI thread while the
  * execution lane owns model work. Callers should use async APIs instead.
@@ -24,6 +26,7 @@ public:
 
     [[nodiscard]] static bool isGuiThread() noexcept;
     static void throwIfGuiThread(const char* syncApi, const char* asyncApi);
+    [[nodiscard]] static bool rejectForeignGuiStructuralMutation(const Document* document);
 };
 
 }  // namespace App

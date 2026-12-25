@@ -113,6 +113,82 @@ class TestGuiDocument(unittest.TestCase):
         self.assertEqual(tuple(obj.Name for obj in self.doc.Objects), before)
         self.assertIs(self.doc.getObject("StructuralTarget"), target)
 
+    def testForeignThreadStructuralHelpersAreRefusedBeforeSideEffects(self):
+        target = self.doc.addObject("Part::Feature", "StructuralHelperTarget")
+        group = self.doc.addObject("App::DocumentObjectGroup", "StructuralHelperGroup")
+        child = self.doc.addObject("Part::Feature", "StructuralHelperChild")
+        group.addObject(child)
+        source = FreeCAD.newDocument("StructuralHelperSource")
+        try:
+            move_source = source.addObject("Part::Feature", "StructuralHelperMoveSource")
+            with tempfile.TemporaryDirectory() as directory:
+                archive = os.path.join(directory, "StructuralHelperSource.FCStd")
+                save_document_as(source, archive)
+                objects_before = tuple(obj.Name for obj in self.doc.Objects)
+                group_before = tuple(obj.Name for obj in group.Group)
+                source_before = tuple(obj.Name for obj in source.Objects)
+                results = []
+                finished = threading.Event()
+
+                def worker():
+                    try:
+                        for name, action in (
+                            ("merge-project", lambda: self.doc.mergeProject(archive)),
+                            ("copy-object", lambda: self.doc.copyObject(target)),
+                            ("move-object", lambda: self.doc.moveObject(move_source)),
+                            ("group-new-object", lambda: group.newObject(
+                                "Part::Feature", "StructuralHelperCreated")),
+                            ("group-remove-objects-from-document",
+                             group.removeObjectsFromDocument),
+                            ("clear-document", self.doc.clearDocument),
+                        ):
+                            try:
+                                action()
+                            except Exception as error:
+                                results.append((name, error))
+                            else:
+                                results.append((name, None))
+                    finally:
+                        finished.set()
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                self.assertTrue(
+                    finished.wait(scaled_timeout(10)),
+                    "structural helper calls did not return",
+                )
+                thread.join(timeout=scaled_timeout(10))
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(
+                    [name for name, _ in results],
+                    [
+                        "merge-project",
+                        "copy-object",
+                        "move-object",
+                        "group-new-object",
+                        "group-remove-objects-from-document",
+                        "clear-document",
+                    ],
+                )
+                for name, error in results:
+                    with self.subTest(operation=name):
+                        self.assertIsInstance(error, RuntimeError)
+                        self.assertIn("foreign thread", str(error))
+                self.assertEqual(
+                    tuple(obj.Name for obj in self.doc.Objects), objects_before
+                )
+                self.assertEqual(tuple(obj.Name for obj in group.Group), group_before)
+                self.assertIs(self.doc.getObject("StructuralHelperTarget"), target)
+                self.assertEqual(
+                    tuple(obj.Name for obj in source.Objects), source_before
+                )
+                self.assertIs(
+                    source.getObject("StructuralHelperMoveSource"), move_source
+                )
+                self.assertIsNone(self.doc.getObject("StructuralHelperMoveSource"))
+        finally:
+            close_document(source)
+
     def testGuiPythonAddRemoveAndUndoStillWork(self):
         self.doc.UndoMode = 1
         target = self.doc.addObject("Part::Feature", "GuiStructuralTarget")

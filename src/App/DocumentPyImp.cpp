@@ -70,17 +70,6 @@ using namespace App;
 namespace
 {
 
-bool rejectForeignGuiStructuralMutation(const Document& document)
-{
-    if (MainThreadSignalConfig::hasHooks() && !DocumentWouldBlock::isGuiThread()
-        && !document.isCollaborationOwnerThread()) {
-        PyErr_SetString(PyExc_RuntimeError,
-                        "object add/remove from a foreign thread is unavailable in the GUI");
-        return true;
-    }
-    return false;
-}
-
 [[noreturn]] void raiseSubmitOutcome(const DocumentCommandSubmitOutcome& outcome)
 {
     const char* fallback = documentCommandSubmitResultName(outcome.result);
@@ -1274,6 +1263,10 @@ PyObject* DocumentPy::getUniqueObjectName(PyObject* args)
 
 PyObject* DocumentPy::mergeProject(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     char* filename;
     if (!PyArg_ParseTuple(args, "s", &filename)) {
         return nullptr;
@@ -1313,7 +1306,7 @@ PyObject* DocumentPy::exportGraphviz(PyObject* args)
 
 PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
 {
-    if (rejectForeignGuiStructuralMutation(*getDocumentPtr())) {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
         return nullptr;
     }
 
@@ -1423,7 +1416,7 @@ PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
 
 PyObject* DocumentPy::removeObject(PyObject* args)
 {
-    if (rejectForeignGuiStructuralMutation(*getDocumentPtr())) {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
         return nullptr;
     }
 
@@ -1465,6 +1458,10 @@ PyObject* DocumentPy::removeObject(PyObject* args)
 
 PyObject* DocumentPy::copyObject(PyObject* args, PyObject* kwd)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     PyObject* obj;
     PyObject* rec = Py_False;
     PyObject* retAll = Py_False;
@@ -1572,14 +1569,22 @@ PyObject* DocumentPy::importLinks(PyObject* args)
 
 PyObject* DocumentPy::moveObject(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     PyObject *obj, *rec = Py_False;
     if (!PyArg_ParseTuple(args, "O!|O!", &(DocumentObjectPy::Type), &obj, &PyBool_Type, &rec)) {
         return nullptr;
     }
 
     DocumentObjectPy* docObj = static_cast<DocumentObjectPy*>(obj);
-    DocumentObject* move =
-        getDocumentPtr()->moveObject(docObj->getDocumentObjectPtr(), Base::asBoolean(rec));
+    DocumentObject* object = docObj->getDocumentObjectPtr();
+    Document* source = object ? object->getDocument() : nullptr;
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(source)) {
+        return nullptr;
+    }
+    DocumentObject* move = getDocumentPtr()->moveObject(object, Base::asBoolean(rec));
     if (move) {
         return move->getPyObject();
     }
@@ -2582,6 +2587,9 @@ PyObject* DocumentPy::clearUndos(PyObject* args)
 
 PyObject* DocumentPy::clearDocument(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
     if (!PyArg_ParseTuple(args, "")) {
         return nullptr;
     }
