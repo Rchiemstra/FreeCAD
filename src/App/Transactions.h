@@ -244,6 +244,8 @@ public:
 private:
     void applyImpl(Document& doc, bool forward, bool propagateErrors);
 
+    static void withdrawExpressionOwner(const TransactionalObject* object);
+
     void changeProperty(TransactionalObject* Obj,
                         std::function<void(TransactionObject* to)> changeFunc);
 

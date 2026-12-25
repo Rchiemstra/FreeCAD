@@ -10036,6 +10036,7 @@ void Document::releaseObjectDuringCreationNotification(const DocumentObject* obj
         // Keep the established backlink-teardown contract: Destroy is set
         // immediately before the object is actually deleted.
         retired->second->setStatus(ObjectStatus::Destroy, true);
+        PropertyExpressionContainer::withdrawOwner(retired->second.get());
         d->creationNotificationRetirements.erase(retired);
     }
 }
@@ -10509,6 +10510,10 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
             pcObject->_recomputeBacklinkTarget->nameInDocument = nullptr;
         }
 
+        if (tobedestroyed && !creationPending) {
+            PropertyExpressionContainer::withdrawOwner(tobedestroyed.get());
+        }
+
         if (creationPending && tobedestroyed) {
             // The creation callback removed the object it was notified about.
             // creationPending means the pin below is held, so the document
@@ -10589,15 +10594,20 @@ void Document::clearObjectDependenciesForDocumentTeardown()
     for (auto* owner : d->objectArray) {
         owner->ExpressionEngine.breakLink(owner, true);
     }
-    std::lock_guard lock(Internal::recomputeBacklinkMutex());
-    for (auto* object : d->objectArray) {
-        auto& target = *object->_recomputeBacklinkTarget;
-        Internal::withdrawRecomputeObjectAttachment(target);
-        target.attached = false;
-        target.ownerDocument = nullptr;
-        target.clearBinding();
+    {
+        std::lock_guard lock(Internal::recomputeBacklinkMutex());
+        for (auto* object : d->objectArray) {
+            auto& target = *object->_recomputeBacklinkTarget;
+            Internal::withdrawRecomputeObjectAttachment(target);
+            target.attached = false;
+            target.ownerDocument = nullptr;
+            target.clearBinding();
+        }
+        d->xlinkTargets.clear();
     }
-    d->xlinkTargets.clear();
+    for (auto* object : d->objectArray) {
+        PropertyExpressionContainer::withdrawOwner(object);
+    }
 }
 
 Document::XLinkObjectRead::XLinkObjectRead(

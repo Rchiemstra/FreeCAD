@@ -2194,11 +2194,14 @@ TEST_F(ExpressionRegistryTest, copyMarkedDuringAVisitIsWaitedFor)
     EXPECT_TRUE(outcome.withdrawnAfterVisit);
 }
 
-TEST_F(ExpressionRegistryTest, unmarkedWithdrawalDoesNotWaitForAVisit)
+TEST_F(ExpressionRegistryTest, unmarkedWithdrawalWaitsForAnUnpinnedVisit)
 {
-    EXPECT_FALSE(withdrawalWaitsForHeldVisit(
-        [](HookedContainer&) {}, [](HookedContainer&) {},
-        [&] { fire(Site::Relabel); }).waited);
+    const auto outcome = withdrawalWaitsForHeldVisit(
+        [](HookedContainer&) {},
+        [](HookedContainer&) {},
+        [&] { fire(Site::Relabel); });
+    EXPECT_TRUE(outcome.waited);
+    EXPECT_TRUE(outcome.withdrawnAfterVisit);
 }
 
 TEST_F(ExpressionRegistryTest, detachedContainerMayWithdrawFromInsideItsOwnVisit)
@@ -2221,6 +2224,799 @@ TEST_F(ExpressionRegistryTest, detachedWithdrawalAfterAThrowingVisitDoesNotWait)
     detached->onRelabel = [] { throw Base::RuntimeError("callback failed"); };
     EXPECT_ANY_THROW(fire(Site::Relabel));
     delete detached;
+}
+
+namespace
+{
+struct RemovedOwnerProbe
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool visitEntered = false;
+    bool releaseVisit = false;
+    bool expressionDestroyed = false;
+    bool withdrawalWaiting = false;
+    bool destroyedBeforeWithdrawal = false;
+    bool ownerUsable = false;
+    bool purgeFinished = false;
+};
+
+class RemovedOwnerExpression final: public App::NumberExpression
+{
+public:
+    RemovedOwnerExpression(const App::DocumentObject* owner,
+                           std::shared_ptr<RemovedOwnerProbe> probe,
+                           std::function<void()> whileBlocked)
+        : App::NumberExpression(owner, Base::Quantity(1.0))
+        , probe(std::move(probe))
+        , whileBlocked(std::move(whileBlocked))
+    {}
+
+    ~RemovedOwnerExpression() override
+    {
+        auto local = probe;
+        if (blocked.load()) {
+            std::lock_guard lock(local->mutex);
+            local->expressionDestroyed = true;
+            local->changed.notify_all();
+        }
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        return new RemovedOwnerExpression(getOwner(), probe, whileBlocked);
+    }
+
+    bool _relabeledDocument(const std::string&, const std::string&,
+                            App::ExpressionVisitor&) override
+    {
+        auto local = probe;
+        auto callback = whileBlocked;
+        std::unique_lock lock(local->mutex);
+        blocked = true;
+        local->visitEntered = true;
+        local->changed.notify_all();
+        local->changed.wait(lock, [&] { return local->releaseVisit; });
+        const bool destroyed = local->expressionDestroyed;
+        lock.unlock();
+        if (destroyed) {
+            throw Base::RuntimeError("owner destroyed during visit");
+        }
+        if (callback) {
+            callback();
+        }
+        return false;
+    }
+
+private:
+    std::shared_ptr<RemovedOwnerProbe> probe;
+    std::function<void()> whileBlocked;
+    std::atomic<bool> blocked {false};
+};
+
+std::atomic<RemovedOwnerProbe*> activeRemovedOwnerProbe {nullptr};
+std::atomic<int> removedOwnerHookCalls {0};
+
+void countRemovedOwnerWithdrawHook()
+{
+    ++removedOwnerHookCalls;
+}
+
+void removedOwnerWithdrawHook()
+{
+    auto* probe = activeRemovedOwnerProbe.load(std::memory_order_acquire);
+    if (!probe) {
+        return;
+    }
+    std::lock_guard lock(probe->mutex);
+    probe->withdrawalWaiting = true;
+    probe->destroyedBeforeWithdrawal = probe->expressionDestroyed;
+    probe->changed.notify_all();
+}
+
+struct StopOwnerVisit
+{};
+}  // namespace
+
+TEST_F(ExpressionRegistryTest, removedOwnerWaitsForCallbackBeforeHistoryPurge)
+{
+    auto* removed = doc->addObject("App::FeatureTest", "RemovedExpressionOwner");
+    const std::string removedName = removed->getNameInDocument();
+    const auto probe = std::make_shared<RemovedOwnerProbe>();
+    bool ownerUsable = false;
+    removed->setExpression(
+        App::ObjectIdentifier::parse(removed, "Float"),
+        std::make_shared<RemovedOwnerExpression>(removed, probe, [&] {
+            ownerUsable = removed->getPropertyByName("Float") != nullptr
+                && !removed->ExpressionEngine.getExpressions().empty();
+            std::lock_guard lock(probe->mutex);
+            probe->ownerUsable = ownerUsable;
+            probe->changed.notify_all();
+        })
+    );
+    doc->openTransaction("remove expression owner");
+    doc->removeObject(removedName.c_str());
+    doc->commitTransaction();
+
+    activeRemovedOwnerProbe.store(probe.get(), std::memory_order_release);
+    App::registerExpressionContainerWithdrawWaitHook(removedOwnerWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+        activeRemovedOwnerProbe.store(nullptr, std::memory_order_release);
+    });
+
+    std::string visitError;
+    std::thread visitor([&] {
+        try {
+            App::GetApplication().signalRelabelDocument(*doc);
+        }
+        catch (const Base::Exception& e) {
+            visitError = e.what();
+        }
+        catch (...) {
+            visitError = "unknown exception";
+        }
+    });
+    bool entered = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        entered = probe->changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return probe->visitEntered;
+        });
+        if (!entered) {
+            probe->releaseVisit = true;
+            probe->changed.notify_all();
+        }
+    }
+    if (!entered) {
+        visitor.join();
+        FAIL() << "visit did not enter";
+    }
+
+    std::thread remover([&] {
+        doc->clearUndos();
+        std::lock_guard lock(probe->mutex);
+        probe->purgeFinished = true;
+        probe->changed.notify_all();
+    });
+    bool observed = false;
+    bool waited = false;
+    bool finishedBeforeRelease = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        observed = probe->changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return probe->withdrawalWaiting || probe->purgeFinished;
+        });
+        waited = probe->withdrawalWaiting;
+        finishedBeforeRelease = probe->purgeFinished;
+        probe->releaseVisit = true;
+        probe->changed.notify_all();
+    }
+    visitor.join();
+    remover.join();
+
+    EXPECT_TRUE(observed);
+    EXPECT_TRUE(waited);
+    EXPECT_FALSE(finishedBeforeRelease);
+    EXPECT_FALSE(probe->destroyedBeforeWithdrawal);
+    EXPECT_TRUE(probe->ownerUsable);
+    EXPECT_TRUE(ownerUsable);
+    EXPECT_TRUE(visitError.empty()) << visitError;
+}
+
+TEST_F(ExpressionRegistryTest, clearingHistoryInsideARemovedOwnersCallbackDoesNotWait)
+{
+    auto* removed = doc->addObject("App::FeatureTest", "RemovedSelfPurgeOwner");
+    const std::string removedName = removed->getNameInDocument();
+    const auto probe = std::make_shared<RemovedOwnerProbe>();
+    bool cleared = false;
+    removed->setExpression(
+        App::ObjectIdentifier::parse(removed, "Float"),
+        std::make_shared<RemovedOwnerExpression>(removed, probe, [&] {
+            doc->clearUndos();
+            cleared = true;
+            throw StopOwnerVisit {};
+        })
+    );
+    doc->openTransaction("remove expression owner");
+    doc->removeObject(removedName.c_str());
+    doc->commitTransaction();
+
+    removedOwnerHookCalls = 0;
+    App::registerExpressionContainerWithdrawWaitHook(countRemovedOwnerWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+    });
+    {
+        std::lock_guard lock(probe->mutex);
+        probe->releaseVisit = true;
+    }
+
+    bool caught = false;
+    try {
+        App::GetApplication().signalRelabelDocument(*doc);
+    }
+    catch (const StopOwnerVisit&) {
+        caught = true;
+    }
+    EXPECT_TRUE(caught);
+    EXPECT_TRUE(cleared);
+    EXPECT_EQ(removedOwnerHookCalls.load(), 0);
+}
+
+TEST_F(ExpressionRegistryTest, throwingCallbackReleasesRemovedOwnerBeforePurge)
+{
+    auto* removed = doc->addObject("App::FeatureTest", "RemovedThrowingOwner");
+    const std::string removedName = removed->getNameInDocument();
+    holdOnRelabel(*removed, [] { throw Base::RuntimeError("callback failed"); });
+    doc->openTransaction("remove expression owner");
+    doc->removeObject(removedName.c_str());
+    doc->commitTransaction();
+
+    EXPECT_ANY_THROW(App::GetApplication().signalRelabelDocument(*doc));
+    removedOwnerHookCalls = 0;
+    App::registerExpressionContainerWithdrawWaitHook(countRemovedOwnerWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+    });
+    EXPECT_NO_THROW(doc->clearUndos());
+    EXPECT_EQ(removedOwnerHookCalls.load(), 0);
+}
+
+TEST_F(ExpressionRegistryTest, removedOwnerContainersAreNotVisitedAfterPurge)
+{
+    class OwnerWithExternalContainer final: public App::DocumentObject
+    {
+    public:
+        App::PropertyExpressionContainer* extra = nullptr;
+
+        void visitProperties(const std::function<void(App::Property*)>& visitor) const override
+        {
+            App::DocumentObject::visitProperties(visitor);
+            if (extra) {
+                visitor(extra);
+            }
+        }
+    };
+
+    auto owned = std::make_unique<OwnerWithExternalContainer>();
+    auto* removed = owned.get();
+    ASSERT_TRUE(doc->addObject(removed, "RemovedPurgeOwner"));
+    owned.release();
+    const std::string removedName = removed->getNameInDocument();
+    auto orphan = std::make_unique<HookedContainer>();
+    orphan->setContainer(removed);
+    removed->extra = orphan.get();
+    doc->openTransaction("remove owner");
+    doc->removeObject(removedName.c_str());
+    doc->commitTransaction();
+    doc->clearUndos();
+
+    int calls = 0;
+    orphan->onRelabel = [&] { ++calls; };
+    fire(Site::Relabel);
+    EXPECT_EQ(calls, 0);
+    orphan->setContainer(nullptr);
+    orphan.reset();
+}
+
+namespace
+{
+struct TeardownWaitProbe
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool armedTrigger = false;
+    bool armedVisit = false;
+    bool triggerReached = false;
+    bool detachedBeforeVisit = false;
+    bool visitEntered = false;
+    bool releaseVisit = false;
+    bool destructorStarted = false;
+    bool expressionDestroyed = false;
+    bool withdrawalWaiting = false;
+    bool destructorStartedBeforeWithdrawal = false;
+    bool destroyedBeforeWithdrawal = false;
+    bool teardownFinished = false;
+    bool triggerOnce(const App::DocumentObject* target)
+    {
+        std::unique_lock lock(mutex);
+        if (!armedTrigger || triggered) {
+            return false;
+        }
+        triggered = true;
+        detachedBeforeVisit =
+            target && !App::Internal::recomputeObjectAttachment(target).has_value();
+        triggerReached = true;
+        changed.notify_all();
+        changed.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&] { return visitEntered || releaseVisit; }
+        );
+        return true;
+    }
+
+    bool triggered = false;
+};
+
+class BlockingTeardownExpression final: public App::NumberExpression
+{
+public:
+    BlockingTeardownExpression(const App::DocumentObject* owner,
+                               std::shared_ptr<TeardownWaitProbe> probe)
+        : App::NumberExpression(owner, Base::Quantity(1.0))
+        , probe(std::move(probe))
+    {}
+
+    ~BlockingTeardownExpression() override
+    {
+        auto local = probe;
+        std::lock_guard lock(local->mutex);
+        if (blocked) {
+            local->expressionDestroyed = true;
+            local->changed.notify_all();
+        }
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        return new BlockingTeardownExpression(getOwner(), probe);
+    }
+
+    bool _relabeledDocument(const std::string& oldName,
+                            const std::string& newName,
+                            App::ExpressionVisitor& visitor) override
+    {
+        auto local = probe;
+        std::unique_lock lock(local->mutex);
+        if (!local->armedVisit) {
+            lock.unlock();
+            return App::NumberExpression::_relabeledDocument(oldName, newName, visitor);
+        }
+        blocked = true;
+        local->visitEntered = true;
+        local->changed.notify_all();
+        local->changed.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&] { return local->releaseVisit; }
+        );
+        const bool destroyed = local->expressionDestroyed;
+        lock.unlock();
+        if (destroyed) {
+            throw Base::RuntimeError("owner destroyed during unpinned visit");
+        }
+        return false;
+    }
+
+private:
+    std::shared_ptr<TeardownWaitProbe> probe;
+    bool blocked = false;
+};
+
+class DestructorTrackerObject final: public App::DocumentObject
+{
+public:
+    explicit DestructorTrackerObject(std::shared_ptr<TeardownWaitProbe> probe,
+                                     bool triggerOnDestroy = false)
+        : probe(std::move(probe))
+        , triggerOnDestroy(triggerOnDestroy)
+    {}
+
+    ~DestructorTrackerObject() override
+    {
+        {
+            std::lock_guard lock(probe->mutex);
+            probe->destructorStarted = true;
+            probe->changed.notify_all();
+        }
+        if (triggerOnDestroy) {
+            probe->triggerOnce(this);
+        }
+    }
+
+private:
+    std::shared_ptr<TeardownWaitProbe> probe;
+    bool triggerOnDestroy = false;
+};
+
+class CloseTriggerObject final: public App::DocumentObject
+{
+public:
+    CloseTriggerObject(const App::DocumentObject* target,
+                       std::shared_ptr<TeardownWaitProbe> probe)
+        : target(target)
+        , probe(std::move(probe))
+    {}
+
+    void visitProperties(const std::function<void(App::Property*)>& visitor) const override
+    {
+        App::DocumentObject::visitProperties(visitor);
+        if (target && !App::Internal::recomputeObjectAttachment(target).has_value()) {
+            probe->triggerOnce(target);
+        }
+    }
+
+private:
+    const App::DocumentObject* target;
+    std::shared_ptr<TeardownWaitProbe> probe;
+};
+
+class CopyDestroyTriggerExpression final: public App::NumberExpression
+{
+public:
+    CopyDestroyTriggerExpression(const App::DocumentObject* owner,
+                                 const App::DocumentObject* target,
+                                 std::shared_ptr<TeardownWaitProbe> probe,
+                                 bool isCopy)
+        : App::NumberExpression(owner, Base::Quantity(2.0))
+        , target(target)
+        , probe(std::move(probe))
+        , isCopy(isCopy)
+    {}
+
+    ~CopyDestroyTriggerExpression() override
+    {
+        if (!isCopy) {
+            return;
+        }
+        std::unique_lock lock(probe->mutex);
+        if (!probe->armedTrigger) {
+            return;
+        }
+        probe->detachedBeforeVisit =
+            target && !App::Internal::recomputeObjectAttachment(target).has_value();
+        probe->triggerReached = true;
+        probe->changed.notify_all();
+        probe->changed.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&] { return probe->visitEntered || probe->releaseVisit; }
+        );
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        return new CopyDestroyTriggerExpression(getOwner(), target, probe, true);
+    }
+
+private:
+    const App::DocumentObject* target;
+    std::shared_ptr<TeardownWaitProbe> probe;
+    bool isCopy = false;
+};
+
+std::atomic<TeardownWaitProbe*> activeTeardownWaitProbe {nullptr};
+
+void teardownWaitWithdrawHook()
+{
+    auto* probe = activeTeardownWaitProbe.load(std::memory_order_acquire);
+    if (!probe) {
+        return;
+    }
+    std::lock_guard lock(probe->mutex);
+    probe->withdrawalWaiting = true;
+    probe->destructorStartedBeforeWithdrawal = probe->destructorStarted;
+    probe->destroyedBeforeWithdrawal = probe->expressionDestroyed;
+    probe->changed.notify_all();
+}
+}  // namespace
+
+TEST_F(ExpressionRegistryTest, closeDocumentWaitsForUnpinnedVisitAfterDetach)
+{
+    auto& application = App::GetApplication();
+    const std::string otherName = application.getUniqueDocumentName("registry-close-relabel");
+    auto* otherDoc = application.newDocument(otherName.c_str(), "testUser");
+    ASSERT_NE(otherDoc, nullptr);
+    const auto closeOther = qScopeGuard([&] { application.closeDocument(otherName.c_str()); });
+    otherDoc->Label.setValue("registry-close-relabel-updated");
+
+    const auto probe = std::make_shared<TeardownWaitProbe>();
+    auto ownedTarget = std::make_unique<DestructorTrackerObject>(probe, true);
+    auto* targetObj = ownedTarget.get();
+    auto ownedTrigger = std::make_unique<CloseTriggerObject>(targetObj, probe);
+    auto* triggerObj = ownedTrigger.get();
+    // Added in both insertion and name order so A_Trigger runs before B_Target
+    // in both clearObjectDependenciesForDocumentTeardown and clearDocument.
+    ASSERT_TRUE(doc->addObject(triggerObj, "A_Trigger"));
+    ownedTrigger.release();
+    ASSERT_TRUE(doc->addObject(targetObj, "B_Target"));
+    ownedTarget.release();
+    ASSERT_NE(targetObj->addDynamicProperty("App::PropertyFloat", "Float"), nullptr);
+    targetObj->setExpression(
+        App::ObjectIdentifier::parse(targetObj, "Float"),
+        std::make_shared<BlockingTeardownExpression>(targetObj, probe)
+    );
+
+    activeTeardownWaitProbe.store(probe.get(), std::memory_order_release);
+    App::registerExpressionContainerWithdrawWaitHook(teardownWaitWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+        activeTeardownWaitProbe.store(nullptr, std::memory_order_release);
+    });
+
+    {
+        std::lock_guard lock(probe->mutex);
+        probe->armedTrigger = true;
+    }
+
+    std::thread remover([&] {
+        application.closeDocument(name.c_str());
+        std::lock_guard lock(probe->mutex);
+        probe->teardownFinished = true;
+        probe->changed.notify_all();
+    });
+
+    bool triggerReached = false;
+    bool detachedBeforeVisit = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        triggerReached = probe->changed.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&] { return probe->triggerReached || probe->teardownFinished; }
+        ) && probe->triggerReached;
+        detachedBeforeVisit = probe->detachedBeforeVisit;
+        if (triggerReached) {
+            probe->armedVisit = true;
+        }
+        else {
+            probe->releaseVisit = true;
+            probe->changed.notify_all();
+        }
+    }
+    if (!triggerReached) {
+        remover.join();
+        FAIL() << "close teardown trigger did not fire";
+    }
+
+    std::string visitError;
+    std::thread visitor([&] {
+        try {
+            application.signalRelabelDocument(*otherDoc);
+        }
+        catch (const Base::Exception& e) {
+            visitError = e.what();
+        }
+        catch (...) {
+            visitError = "unknown exception";
+        }
+    });
+
+    bool observed = false;
+    bool waited = false;
+    bool finishedBeforeRelease = false;
+    bool destructorStartedBeforeWithdrawal = false;
+    bool destroyedBeforeWithdrawal = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        observed = probe->changed.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&] { return probe->withdrawalWaiting || probe->teardownFinished; }
+        );
+        waited = probe->withdrawalWaiting;
+        finishedBeforeRelease = probe->teardownFinished;
+        destructorStartedBeforeWithdrawal = probe->destructorStartedBeforeWithdrawal
+            || (probe->teardownFinished && probe->destructorStarted);
+        destroyedBeforeWithdrawal = probe->destroyedBeforeWithdrawal
+            || (probe->teardownFinished && probe->expressionDestroyed);
+        probe->releaseVisit = true;
+        probe->changed.notify_all();
+    }
+    visitor.join();
+    remover.join();
+
+    EXPECT_TRUE(detachedBeforeVisit);
+    EXPECT_TRUE(observed);
+    EXPECT_TRUE(waited);
+    EXPECT_FALSE(finishedBeforeRelease);
+    EXPECT_FALSE(destructorStartedBeforeWithdrawal);
+    EXPECT_FALSE(destroyedBeforeWithdrawal);
+    EXPECT_TRUE(visitError.empty()) << visitError;
+}
+
+TEST_F(ExpressionRegistryTest, unattachedOwnerContainerWithdrawWaitsForUnpinnedVisit)
+{
+    auto unattached = std::make_unique<App::FeatureTest>();
+    ASSERT_FALSE(App::Internal::recomputeObjectAttachment(unattached.get()).has_value());
+    const auto probe = std::make_shared<RemovedOwnerProbe>();
+    const auto path = App::ObjectIdentifier::parse(object, "Float");
+    object->setExpression(
+        path,
+        std::make_shared<RemovedOwnerExpression>(object, probe, std::function<void()> {})
+    );
+    unattached->ExpressionEngine.Paste(object->ExpressionEngine);
+    object->setExpression(path, {});
+
+    activeRemovedOwnerProbe.store(probe.get(), std::memory_order_release);
+    App::registerExpressionContainerWithdrawWaitHook(removedOwnerWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+        activeRemovedOwnerProbe.store(nullptr, std::memory_order_release);
+    });
+
+    std::string visitError;
+    std::thread visitor([&] {
+        try {
+            App::GetApplication().signalRelabelDocument(*doc);
+        }
+        catch (const Base::Exception& e) {
+            visitError = e.what();
+        }
+        catch (...) {
+            visitError = "unknown exception";
+        }
+    });
+    bool entered = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        entered = probe->changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return probe->visitEntered;
+        });
+        if (!entered) {
+            probe->releaseVisit = true;
+            probe->changed.notify_all();
+        }
+    }
+    if (!entered) {
+        visitor.join();
+        FAIL() << "visit did not enter unattached owner";
+    }
+
+    std::thread remover([&] {
+        unattached.reset();
+        std::lock_guard lock(probe->mutex);
+        probe->purgeFinished = true;
+        probe->changed.notify_all();
+    });
+    bool observed = false;
+    bool waited = false;
+    bool finishedBeforeRelease = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        observed = probe->changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return probe->withdrawalWaiting || probe->purgeFinished;
+        });
+        waited = probe->withdrawalWaiting;
+        finishedBeforeRelease = probe->purgeFinished;
+        probe->releaseVisit = true;
+        probe->changed.notify_all();
+    }
+    visitor.join();
+    remover.join();
+
+    EXPECT_TRUE(observed);
+    EXPECT_TRUE(waited);
+    EXPECT_FALSE(finishedBeforeRelease);
+    EXPECT_FALSE(probe->destroyedBeforeWithdrawal);
+    EXPECT_TRUE(visitError.empty()) << visitError;
+}
+
+TEST_F(ExpressionRegistryTest, cancelledAddAndRemoveInOneTransactionWaitsForUnpinnedVisit)
+{
+    auto& application = App::GetApplication();
+    const std::string otherName = application.getUniqueDocumentName("registry-txcancel-relabel");
+    auto* otherDoc = application.newDocument(otherName.c_str(), "testUser");
+    ASSERT_NE(otherDoc, nullptr);
+    const auto closeOther = qScopeGuard([&] { application.closeDocument(otherName.c_str()); });
+    otherDoc->Label.setValue("registry-txcancel-relabel-updated");
+
+    const auto probe = std::make_shared<TeardownWaitProbe>();
+    auto owned = std::make_unique<DestructorTrackerObject>(probe);
+    auto* targetObj = owned.get();
+    ASSERT_NE(targetObj->addDynamicProperty("App::PropertyFloat", "Float"), nullptr);
+    const auto sourcePath = App::ObjectIdentifier::parse(object, "Float");
+    object->setExpression(
+        sourcePath,
+        std::make_shared<CopyDestroyTriggerExpression>(object, targetObj, probe, false)
+    );
+    targetObj->ExpressionEngine.Paste(object->ExpressionEngine);
+    object->setExpression(sourcePath, {});
+
+    doc->openTransaction("AddAndRemoveOneTransaction");
+    const auto finishTransaction = qScopeGuard([&] { doc->commitTransaction(); });
+    ASSERT_TRUE(doc->addObject(targetObj, "CancelledInTx"));
+    owned.release();
+    const std::string targetName = targetObj->getNameInDocument();
+    // Replaces the initial expression so the transaction holds a copy of
+    // CopyDestroyTriggerExpression, whose destructor runs in Transaction::addObjectNew
+    // right after detach and right before withdrawExpressionOwner/delete.
+    targetObj->setExpression(
+        App::ObjectIdentifier::parse(targetObj, "Float"),
+        std::make_shared<BlockingTeardownExpression>(targetObj, probe)
+    );
+
+    activeTeardownWaitProbe.store(probe.get(), std::memory_order_release);
+    App::registerExpressionContainerWithdrawWaitHook(teardownWaitWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+        activeTeardownWaitProbe.store(nullptr, std::memory_order_release);
+    });
+
+    {
+        std::lock_guard lock(probe->mutex);
+        probe->armedTrigger = true;
+    }
+
+    std::thread remover([&] {
+        doc->removeObject(targetName.c_str());
+        std::lock_guard lock(probe->mutex);
+        probe->teardownFinished = true;
+        probe->changed.notify_all();
+    });
+
+    bool triggerReached = false;
+    bool detachedBeforeVisit = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        triggerReached = probe->changed.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&] { return probe->triggerReached || probe->teardownFinished; }
+        ) && probe->triggerReached;
+        detachedBeforeVisit = probe->detachedBeforeVisit;
+        if (triggerReached) {
+            probe->armedVisit = true;
+        }
+        else {
+            probe->releaseVisit = true;
+            probe->changed.notify_all();
+        }
+    }
+    if (!triggerReached) {
+        remover.join();
+        FAIL() << "cancelled transaction trigger did not fire";
+    }
+
+    std::string visitError;
+    std::thread visitor([&] {
+        try {
+            application.signalRelabelDocument(*otherDoc);
+        }
+        catch (const Base::Exception& e) {
+            visitError = e.what();
+        }
+        catch (...) {
+            visitError = "unknown exception";
+        }
+    });
+
+    bool observed = false;
+    bool waited = false;
+    bool finishedBeforeRelease = false;
+    bool destructorStartedBeforeWithdrawal = false;
+    bool destroyedBeforeWithdrawal = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        observed = probe->changed.wait_for(
+            lock,
+            std::chrono::seconds(30),
+            [&] { return probe->withdrawalWaiting || probe->teardownFinished; }
+        );
+        waited = probe->withdrawalWaiting;
+        finishedBeforeRelease = probe->teardownFinished;
+        destructorStartedBeforeWithdrawal = probe->destructorStartedBeforeWithdrawal
+            || (probe->teardownFinished && probe->destructorStarted);
+        destroyedBeforeWithdrawal = probe->destroyedBeforeWithdrawal
+            || (probe->teardownFinished && probe->expressionDestroyed);
+        probe->releaseVisit = true;
+        probe->changed.notify_all();
+    }
+    visitor.join();
+    remover.join();
+
+    EXPECT_TRUE(detachedBeforeVisit);
+    EXPECT_TRUE(observed);
+    EXPECT_TRUE(waited);
+    EXPECT_FALSE(finishedBeforeRelease);
+    EXPECT_FALSE(destructorStartedBeforeWithdrawal);
+    EXPECT_FALSE(destroyedBeforeWithdrawal);
+    EXPECT_TRUE(visitError.empty()) << visitError;
 }
 
 namespace
