@@ -23,10 +23,10 @@
  ******************************************************************************/
 
 
-#include <BRepGProp.hxx>
 #include <GProp_GProps.hxx>
 #include <Precision.hxx>
 
+#include <Mod/Part/App/VolumeProperties.h>
 
 #include "FeatureMultiTransform.h"
 #include "FeatureAddSub.h"
@@ -102,7 +102,7 @@ const std::list<gp_Trsf> MultiTransform::getTransformations(
     if (!originals.empty()) {
         if (auto* feature = freecad_cast<PartDesign::FeatureAddSub*>(originals.front())) {
             GProp_GProps props;
-            BRepGProp::VolumeProperties(feature->AddSubShape.getShape().getShape(), props);
+            Part::Internal::volumeProperties(feature->AddSubShape.getShape().getShape(), props);
             cog = props.CentreOfMass();
         }
     }
