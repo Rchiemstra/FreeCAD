@@ -31,6 +31,8 @@
 #include <QTimer>
 #include <QWindow>
 
+#include <atomic>
+#include <mutex>
 
 #include "ProgressBar.h"
 #include "MainWindow.h"
@@ -51,7 +53,8 @@ struct SequencerBarPrivate
     QElapsedTimer progressTime;
     QElapsedTimer checkAbortTime;
     QString text;
-    bool guiThread;
+    std::atomic<bool> guiThread;
+    std::mutex stateMutex;
 };
 
 struct ProgressBarPrivate
@@ -156,7 +159,12 @@ void SequencerBar::startStep()
         d->checkAbortTime.start();
         d->measureTime.start();
         QMetaObject::invokeMethod(d->bar, "aboutToShow", Qt::QueuedConnection);
-        d->bar->enterControlEvents(d->guiThread);
+        ProgressBar* bar = d->bar;
+        QMetaObject::invokeMethod(
+            bar,
+            [bar]() { bar->enterControlEvents(false); },
+            Qt::QueuedConnection
+        );
     }
     else {
         d->guiThread = true;
@@ -263,11 +271,11 @@ void SequencerBar::setValue(int step)
         if (elapsed > 100) {
             d->progressTime.restart();
             if (thr != currentThread) {
+                ProgressBar* bar = d->bar;
                 QMetaObject::invokeMethod(
-                    d->bar,
-                    "setValueEx",
-                    Qt::/*Blocking*/ QueuedConnection,
-                    Q_ARG(int, d->bar->value() + 1)
+                    bar,
+                    [bar]() { bar->setValueEx(bar->value() + 1); },
+                    Qt::QueuedConnection
                 );
             }
             else {
@@ -282,15 +290,17 @@ void SequencerBar::setValue(int step)
         if (elapsed > 100) {
             d->progressTime.restart();
             if (thr != currentThread) {
+                ProgressBar* bar = d->bar;
                 QMetaObject::invokeMethod(
-                    d->bar,
-                    "setValueEx",
-                    Qt::/*Blocking*/ QueuedConnection,
-                    Q_ARG(int, step)
+                    bar,
+                    [this, bar, step]() {
+                        bar->setValueEx(step);
+                        if (bar->isVisible()) {
+                            showRemainingTime();
+                        }
+                    },
+                    Qt::QueuedConnection
                 );
-                if (d->bar->isVisible()) {
-                    showRemainingTime();
-                }
             }
             else {
                 d->bar->setValueEx(step);
@@ -313,7 +323,11 @@ void SequencerBar::showRemainingTime()
     int progress = d->bar->value();
     int totalSteps = d->bar->maximum() - d->bar->minimum();
 
-    QString txt = d->text;
+    QString txt;
+    {
+        std::lock_guard lock(d->stateMutex);
+        txt = d->text;
+    }
     // More than 5 percent complete or more than 5 secs have elapsed.
     if (progress * 20 > totalSteps || elapsed > 5000) {
         int rest = (int)((double)totalSteps / progress * elapsed) - elapsed;
@@ -360,7 +374,13 @@ void SequencerBar::resetData()
             Q_ARG(int, 1),
             Q_ARG(QString, QString())
         );
-        d->bar->leaveControlEvents(d->guiThread);
+        const bool guiThread = d->guiThread;
+        ProgressBar* bar = d->bar;
+        QMetaObject::invokeMethod(
+            bar,
+            [bar, guiThread]() { bar->leaveControlEvents(guiThread); },
+            Qt::QueuedConnection
+        );
     }
     else {
         d->bar->resetEx();
@@ -392,17 +412,21 @@ void SequencerBar::setText(const char* pszTxt)
     QThread* thr = d->bar->thread();  // this is the main thread
 
     // print message to the statusbar
-    d->text = pszTxt ? QString::fromUtf8(pszTxt) : QLatin1String("");
+    const QString text = pszTxt ? QString::fromUtf8(pszTxt) : QString();
+    {
+        std::lock_guard lock(d->stateMutex);
+        d->text = text;
+    }
     if (thr != currentThread) {
         QMetaObject::invokeMethod(
             getMainWindow(),
             "showMessage",
             Qt::/*Blocking*/ QueuedConnection,
-            Q_ARG(QString, d->text)
+            Q_ARG(QString, text)
         );
     }
     else {
-        getMainWindow()->showMessage(d->text);
+        getMainWindow()->showMessage(text);
     }
 }
 

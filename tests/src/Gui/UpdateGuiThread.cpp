@@ -20,13 +20,19 @@
 
 #include "MainThreadHooks.h"
 
+#include <QAbstractButton>
 #include <QApplication>
 #include <QEventLoop>
+#include <QKeyEvent>
+#include <QMessageBox>
 #include <QTimer>
 #include <QtTest/QTest>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -136,6 +142,79 @@ protected:
     ErrorLogCapture errors;
     std::optional<tests::ScopedMainThreadHooks> hooks;
 };
+
+void waitForProgressUpdateWindow()
+{
+    QEventLoop loop;
+    QTimer::singleShot(150, &loop, &QEventLoop::quit);
+    loop.exec();
+}
+
+bool runWorkerProgressStep(
+    size_t steps,
+    const char* label,
+    const std::function<void()>& verify
+)
+{
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool started = false;
+    bool proceed = false;
+    bool updated = false;
+    bool finish = false;
+    std::thread worker([&] {
+        Base::SequencerLauncher launcher(label, steps);
+        {
+            std::lock_guard lock(mutex);
+            started = true;
+        }
+        condition.notify_all();
+        {
+            std::unique_lock lock(mutex);
+            condition.wait(lock, [&] { return proceed; });
+        }
+        launcher.next();
+        {
+            std::lock_guard lock(mutex);
+            updated = true;
+        }
+        condition.notify_all();
+        std::unique_lock lock(mutex);
+        condition.wait(lock, [&] { return finish; });
+    });
+    bool ready = false;
+    {
+        std::unique_lock lock(mutex);
+        ready = condition.wait_for(lock, std::chrono::seconds(5), [&] { return started; });
+    }
+    if (ready) {
+        waitForProgressUpdateWindow();
+    }
+    {
+        std::lock_guard lock(mutex);
+        proceed = true;
+    }
+    condition.notify_all();
+    bool complete = false;
+    {
+        std::unique_lock lock(mutex);
+        complete = condition.wait_for(lock, std::chrono::seconds(5), [&] { return updated; });
+    }
+    if (complete) {
+        QCoreApplication::sendPostedEvents();
+        QCoreApplication::processEvents();
+        verify();
+    }
+    {
+        std::lock_guard lock(mutex);
+        finish = true;
+    }
+    condition.notify_all();
+    worker.join();
+    QCoreApplication::sendPostedEvents();
+    QCoreApplication::processEvents();
+    return ready && complete;
+}
 
 }  // namespace
 
@@ -309,6 +388,139 @@ TEST_F(UpdateGuiThreadTest, progressIndicatorOffMainThreadDoesNotLogOrThrow)
     });
     sequencer.join();
     EXPECT_TRUE(sequencerError.empty()) << sequencerError;
+    EXPECT_TRUE(errors.errors.empty()) << errors.errors;
+}
+
+TEST_F(UpdateGuiThreadTest, workerSequencerQueuesGuiChangesUntilGuiThreadRuns)
+{
+    auto* sequencer = Gui::SequencerBar::instance();
+    ASSERT_NE(sequencer->getProgressBar(), nullptr);
+    QCoreApplication::sendPostedEvents();
+    QCoreApplication::processEvents();
+    ASSERT_FALSE(sequencer->isRunning());
+
+    class DeliveryFilter: public QObject
+    {
+    public:
+        bool delivered {false};
+        bool eventFilter(QObject*, QEvent* event) override
+        {
+            if (event->type() == QEvent::MouseMove) {
+                delivered = true;
+                return true;
+            }
+            return false;
+        }
+    } delivery;
+    QObject target;
+    target.installEventFilter(&delivery);
+    const auto moveIsDelivered = [&] {
+        delivery.delivered = false;
+        QEvent event(QEvent::MouseMove);
+        QCoreApplication::sendEvent(&target, &event);
+        return delivery.delivered;
+    };
+    ASSERT_TRUE(moveIsDelivered());
+
+    std::mutex gateMutex;
+    std::condition_variable gate;
+    bool started = false;
+    bool release = false;
+    std::thread worker([&] {
+        Base::SequencerLauncher launcher("worker sequencer", 1);
+        {
+            std::lock_guard lock(gateMutex);
+            started = true;
+        }
+        gate.notify_all();
+        std::unique_lock lock(gateMutex);
+        gate.wait(lock, [&] { return release; });
+    });
+    {
+        std::unique_lock lock(gateMutex);
+        const bool ready = gate.wait_for(
+            lock,
+            std::chrono::seconds(5),
+            [&] { return started; }
+        );
+        EXPECT_TRUE(ready);
+    }
+
+    // The worker must not install the progress event filter itself. Until the
+    // GUI thread runs queued work, its own event filter sees the event.
+    const bool deliveredBeforeGuiRuns = moveIsDelivered();
+    {
+        std::lock_guard lock(gateMutex);
+        release = true;
+    }
+    gate.notify_all();
+    worker.join();
+    QCoreApplication::sendPostedEvents();
+    QCoreApplication::processEvents();
+
+    EXPECT_TRUE(deliveredBeforeGuiRuns);
+    EXPECT_TRUE(moveIsDelivered());
+}
+
+TEST_F(UpdateGuiThreadTest, workerSequencerProgressUpdatesAreQueuedToGuiThread)
+{
+    auto* sequencer = Gui::SequencerBar::instance();
+    auto* bar = static_cast<Gui::ProgressBar*>(sequencer->getProgressBar());
+    ASSERT_NE(bar, nullptr);
+    QCoreApplication::sendPostedEvents();
+    QCoreApplication::processEvents();
+    ASSERT_FALSE(sequencer->isRunning());
+
+    const auto expectProgress = [bar](int expected) {
+        EXPECT_EQ(bar->value(), expected);
+        EXPECT_EQ(bar->maximum(), 2);
+    };
+
+    bar->setUserEnabled(true);
+    bar->hide();
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(runWorkerProgressStep(2, nullptr, [&] { expectProgress(2); }));
+
+    auto* window = Gui::MainWindow::getInstance();
+    ASSERT_NE(window, nullptr);
+    const bool windowWasVisible = window->isVisible();
+    if (!windowWasVisible) {
+        window->show();
+        QCoreApplication::processEvents();
+    }
+    bar->show();
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(bar->isVisible());
+    ASSERT_TRUE(runWorkerProgressStep(2, "worker visible update", [&] { expectProgress(2); }));
+    bar->hide();
+
+    ASSERT_TRUE(runWorkerProgressStep(0, "worker unknown steps", [bar] {
+        EXPECT_EQ(bar->minimum(), 0);
+        EXPECT_EQ(bar->maximum(), 0);
+    }));
+
+    {
+        Base::SequencerLauncher launcher("gui sequencer", 1);
+        EXPECT_TRUE(sequencer->isBlocking());
+        QObject target;
+        QKeyEvent escape(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+        QCoreApplication::sendEvent(&target, &escape);
+        EXPECT_TRUE(sequencer->wasCanceled());
+        QTimer::singleShot(0, [] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (box) {
+                box->button(QMessageBox::No)->click();
+            }
+        });
+        sequencer->checkAbort();
+        EXPECT_FALSE(sequencer->wasCanceled());
+    }
+    QCoreApplication::sendPostedEvents();
+    QCoreApplication::processEvents();
+    if (!windowWasVisible) {
+        window->hide();
+        QCoreApplication::processEvents();
+    }
     EXPECT_TRUE(errors.errors.empty()) << errors.errors;
 }
 

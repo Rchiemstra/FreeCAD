@@ -189,11 +189,13 @@ bool SequencerBase::wasCanceled() const
 
 void SequencerBase::tryToCancel()
 {
+    std::lock_guard<std::recursive_mutex> locker(SequencerP::mutex);
     this->_bCanceled = true;
 }
 
 void SequencerBase::rejectCancel()
 {
+    std::lock_guard<std::recursive_mutex> locker(SequencerP::mutex);
     this->_bCanceled = false;
 }
 
@@ -204,6 +206,7 @@ int SequencerBase::progressInPercent() const
 
 void SequencerBase::resetData()
 {
+    std::lock_guard<std::recursive_mutex> locker(SequencerP::mutex);
     this->_bCanceled = false;
 }
 
