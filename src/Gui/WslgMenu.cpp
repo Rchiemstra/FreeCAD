@@ -91,10 +91,16 @@ bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
             }
             else {
                 // Context menus and button menus are top-level popups without
-                // a menu bar or popup parent. Keep them on their owner window.
+                // a menu bar or popup parent. Keep them on the active window;
+                // an inactive parent (e.g. the main window's NaviCube menu over
+                // a floating view) would put the menu behind the clicked view.
                 auto* parent = menu->parentWidget();
-                owner = parent && !qobject_cast<QMenu*>(parent) ? parent->window()
-                                                                : QApplication::activeWindow();
+                auto* parentWindow = parent && !qobject_cast<QMenu*>(parent)
+                    ? parent->window()
+                    : nullptr;
+                owner = parentWindow && parentWindow->isActiveWindow()
+                    ? parentWindow
+                    : QApplication::activeWindow();
             }
         }
 

@@ -8,6 +8,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QProcess>
+#include <QSignalSpy>
 #include <QStandardPaths>
 #include <QWindow>
 #include <QtTest/QTest>
@@ -224,6 +225,31 @@ TEST_F(WslgMenuTest, parentedContextMenuEmbedsIntoItsWidgetWindow)
     const auto host = owner.windowHandle();
 
     context.popup(QPoint(100, 100));
+    ASSERT_TRUE(context.isVisible());
+    EXPECT_EQ(parents, QList<QWindow*> {host});
+    context.hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {host, nullptr}));
+    EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, parentedContextMenuUsesTheActiveWindow)
+{
+    QWidget other;
+    other.setGeometry(300, 50, 600, 400);
+    other.show();
+    QSignalSpy activated(other.windowHandle(), &QWindow::activeChanged);
+    other.activateWindow();
+    if (!other.isActiveWindow()) {
+        ASSERT_TRUE(activated.wait(1000));
+    }
+    ASSERT_TRUE(other.isActiveWindow());
+    ASSERT_EQ(QApplication::activeWindow(), &other);
+
+    QMenu context(&owner);
+    context.addAction(QStringLiteral("Item"));
+    const auto host = other.windowHandle();
+
+    context.popup(QPoint(350, 150));
     ASSERT_TRUE(context.isVisible());
     EXPECT_EQ(parents, QList<QWindow*> {host});
     context.hide();
