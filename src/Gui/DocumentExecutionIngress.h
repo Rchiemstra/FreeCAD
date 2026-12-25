@@ -233,4 +233,7 @@ GuiExport bool requestDocumentRecompute(
     int options = 0,
     bool quiet = false);
 
+/** Submit each nonempty group of objects to its owning document. */
+GuiExport bool requestDocumentRecompute(const std::vector<App::DocumentObject*>& objects);
+
 }  // namespace Gui

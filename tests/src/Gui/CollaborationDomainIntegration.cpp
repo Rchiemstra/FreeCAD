@@ -33,6 +33,7 @@ using namespace std::chrono_literals;
 #include <QOpenGLContext>
 #include <QOpenGLFramebufferObject>
 #include <QOpenGLWidget>
+#include <QPointer>
 #include <QPushButton>
 #include <QScopeGuard>
 #include <QTemporaryDir>
@@ -44,17 +45,23 @@ using namespace std::chrono_literals;
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentObjectGroup.h>
+#include <App/FeatureTest.h>
+#include <App/Link.h>
 #include <App/PropertyStandard.h>
 #include <App/MutationClassification.h>
 #include <App/RecoveryAdmission.h>
 #include <Base/Interpreter.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
+#include <Gui/Command.h>
 #include <Gui/Document.h>
 #include <Gui/DocumentExecutionIngress.h>
 #include <Mod/Part/Gui/DocumentRecomputeIngress.h>
 #include <Gui/MainWindow.h>
 #include <Gui/Selection/Selection.h>
+#include <Gui/TaskElementColors.h>
+#include <Gui/Tree.h>
 #include <Gui/View3DInventor.h>
 #include <Gui/View3DInventorViewer.h>
 #include <Gui/ViewProviderDocumentObject.h>
@@ -259,6 +266,74 @@ bool waitForRecomputeIdle(App::Document& document)
     return lane->isIdle();
 }
 
+class RecomputeSignalWaiter
+{
+public:
+    explicit RecomputeSignalWaiter(
+        std::initializer_list<std::pair<App::Document*, App::DocumentObject*>> expected
+    )
+        : remaining(expected)
+    {
+        for (const auto& [document, target] : remaining) {
+            connections.emplace_back(document->signalRecomputed.connect(
+                [this,
+                 document,
+                 target](const App::Document&, const std::vector<App::DocumentObject*>& objects) {
+                    // Only the requested target counts, not early notifications.
+                    if (std::ranges::find(objects, target) == objects.end()
+                        || !std::erase(remaining, std::pair {document, target})) {
+                        return;
+                    }
+                    // The owner still needs the GUI thread to finish terminal publication.
+                    // Keep the event loop running until the lane is idle.
+                    dispatches.push_back(document->executionLane()->postToOwnerWhenIdle(
+                        [this, guard = QPointer(&loop)] {
+                            QMetaObject::invokeMethod(
+                                qApp,
+                                [this, guard] {
+                                    if (guard && --pending == 0) {
+                                        loop.quit();
+                                    }
+                                },
+                                Qt::QueuedConnection
+                            );
+                        }
+                    ));
+                }
+            ));
+        }
+    }
+
+    bool wait()
+    {
+        const auto timeout = tests::scaledTimeout(10s);
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        if (pending) {
+            QTimer watchdog;
+            watchdog.setSingleShot(true);
+            QObject::connect(&watchdog, &QTimer::timeout, &loop, &QEventLoop::quit);
+            watchdog.start(timeout);
+            loop.exec();
+        }
+        // The queued GUI notification can arrive before the idle callback returns.
+        // Its future becomes ready only after the lane releases dispatch admission.
+        for (auto& dispatch : dispatches) {
+            if (dispatch.wait_until(deadline) != std::future_status::ready) {
+                return false;
+            }
+            dispatch.get();
+        }
+        return pending == 0;
+    }
+
+private:
+    std::vector<std::pair<App::Document*, App::DocumentObject*>> remaining;
+    std::size_t pending = remaining.size();
+    std::vector<std::future<void>> dispatches;
+    std::vector<fastsignals::scoped_connection> connections;
+    QEventLoop loop;
+};
+
 class CollaborationDomainIntegrationTest: public ::testing::Test
 {
 protected:
@@ -287,12 +362,39 @@ protected:
         guiDocument->setModified(false);
     }
 
+    template<typename T>
+    T* addObject(App::Document& doc, const char* name)
+    {
+        auto* added = doc.addObject<T>(name);
+        EXPECT_NE(added, nullptr);
+        return added;
+    }
+
+    App::Document& createDocument(const char* prefix, const std::string& name = {})
+    {
+        App::DocumentInitFlags flags;
+        flags.createView = false;
+        const auto documentName = name.empty() ? App::GetApplication().getUniqueDocumentName(prefix)
+                                               : name;
+        auto* created = App::GetApplication().newDocument(documentName.c_str(), prefix, flags);
+        if (!created) {
+            throw std::runtime_error("could not create test document");
+        }
+        extraDocumentNames.push_back(documentName);
+        return *created;
+    }
+
     void TearDown() override
     {
-        if (document && App::GetApplication().getDocument(documentName.c_str())) {
-            App::GetApplication().closeDocument(documentName.c_str());
-            QApplication::processEvents();
+        for (auto it = extraDocumentNames.rbegin(); it != extraDocumentNames.rend(); ++it) {
+            if (App::GetApplication().getDocument(it->c_str())) {
+                EXPECT_TRUE(App::GetApplication().closeDocument(it->c_str())) << *it;
+            }
         }
+        if (document && App::GetApplication().getDocument(documentName.c_str())) {
+            EXPECT_TRUE(App::GetApplication().closeDocument(documentName.c_str())) << documentName;
+        }
+        QApplication::processEvents();
     }
 
     App::Document* document {nullptr};
@@ -300,6 +402,7 @@ protected:
     Gui::Document* guiDocument {nullptr};
     std::string documentName;
     QTemporaryDir baselineDirectory;
+    std::vector<std::string> extraDocumentNames;
 };
 
 }  // namespace
@@ -331,6 +434,162 @@ TEST_F(CollaborationDomainIntegrationTest, foreignRecomputeSelectionDoesNotSubmi
     ASSERT_TRUE(waitForRecomputeIdle(*document));
     EXPECT_EQ(outcome.result, App::DocumentCommandSubmitResult::Unsupported);
     EXPECT_TRUE(object->isTouched());
+}
+
+TEST_F(CollaborationDomainIntegrationTest, linkReplaceRecomputesParentsInBothDocuments)
+{
+    Gui::Selection().clearCompleteSelection();
+    Gui::TreeWidget tree("link-replace-recompute");
+    tree.show();
+    const auto clearSelection = qScopeGuard([] { Gui::Selection().clearCompleteSelection(); });
+    auto* first = &createDocument("replaceFirst");
+    auto* second = &createDocument("replaceSecond");
+    auto* firstParent = addObject<App::DocumentObjectGroup>(*first, "FirstParent");
+    auto* firstChild = addObject<App::DocumentObjectGroup>(*first, "FirstChild");
+    auto* secondParent = addObject<App::DocumentObjectGroup>(*second, "SecondParent");
+    auto* secondChild = addObject<App::DocumentObjectGroup>(*second, "SecondChild");
+    firstParent->addObject(firstChild);
+    secondParent->addObject(secondChild);
+    Gui::Test::recomputeWithoutBlockingGui(*first);
+    Gui::Test::recomputeWithoutBlockingGui(*second);
+    Gui::TreeWidget::updateStatus(false);
+    QApplication::processEvents();
+    for (const auto* parentName : {"FirstParent", "SecondParent"}) {
+        const auto items = tree.findItems(
+            QString::fromLatin1(parentName),
+            Qt::MatchExactly | Qt::MatchRecursive,
+            0
+        );
+        ASSERT_EQ(items.size(), 1);
+        tree.expandItem(items.front());
+    }
+    QApplication::processEvents();
+    ASSERT_TRUE(Gui::Selection().addSelection(first->getName(), "FirstChild"));
+    ASSERT_TRUE(Gui::Selection().addSelection(second->getName(), "SecondChild"));
+    auto selected = Gui::TreeWidget::getSelection();
+    ASSERT_EQ(selected.size(), 2U);
+    for (const auto& entry : selected) {
+        ASSERT_NE(entry.parentVp, nullptr);
+        const auto* child = entry.vp->getObject();
+        EXPECT_TRUE(
+            (child == firstChild && entry.parentVp->getObject() == firstParent)
+            || (child == secondChild && entry.parentVp->getObject() == secondParent)
+        );
+    }
+    RecomputeSignalWaiter waiter({{first, firstParent}, {second, secondParent}});
+    auto& commands = Gui::Application::Instance->commandManager();
+    ASSERT_NE(commands.getCommandByName("Std_LinkReplace"), nullptr);
+    commands.runCommandByName("Std_LinkReplace");
+    EXPECT_TRUE(waiter.wait());
+    ASSERT_EQ(firstParent->getObjects().size(), 1U);
+    ASSERT_EQ(secondParent->getObjects().size(), 1U);
+    EXPECT_EQ(firstParent->getObjects().front()->getLinkedObject(false), firstChild);
+    EXPECT_EQ(secondParent->getObjects().front()->getLinkedObject(false), secondChild);
+    EXPECT_FALSE(firstParent->isTouched());
+    EXPECT_FALSE(secondParent->isTouched());
+}
+
+TEST_F(CollaborationDomainIntegrationTest, elementColorsAcceptRecomputesForeignLinkAndEditedObject)
+{
+    auto* foreign = &createDocument("colorsForeign");
+    QTemporaryDir foreignDirectory;
+    ASSERT_TRUE(foreignDirectory.isValid());
+    const auto foreignPath = foreignDirectory.filePath(QStringLiteral("foreign.FCStd"));
+    Gui::Test::saveAsWithoutBlockingGui(*foreign, foreignPath.toUtf8().constData());
+    auto* edited = addObject<App::DocumentObjectGroup>(*document, "Edited");
+    auto* link = addObject<App::Link>(*foreign, "Link");
+    link->setLink(-1, edited);
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    Gui::Test::recomputeWithoutBlockingGui(*foreign);
+    const auto dependents = edited->getInListRecursive();
+    ASSERT_NE(std::find(dependents.begin(), dependents.end(), link), dependents.end());
+    ASSERT_TRUE(std::none_of(dependents.begin(), dependents.end(), [this](const auto* dependent) {
+        return dependent->getDocument() == document;
+    }));
+    auto* vp = freecad_cast<Gui::ViewProviderDocumentObject*>(
+        Gui::Application::Instance->getViewProvider(edited)
+    );
+    ASSERT_NE(vp, nullptr);
+    RecomputeSignalWaiter waiter({{document, edited}, {foreign, link}});
+    {
+        Gui::ElementColors colors(vp, true);
+        auto* recompute = colors.findChild<QCheckBox*>(QStringLiteral("recompute"));
+        ASSERT_NE(recompute, nullptr);
+        recompute->setChecked(true);
+        link->touch();
+        ASSERT_TRUE(colors.accept());
+        EXPECT_TRUE(waiter.wait());
+        EXPECT_FALSE(edited->isTouched());
+        EXPECT_FALSE(link->isTouched());
+    }
+}
+
+TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeSubmitsOnlyTargetsInBothDocuments)
+{
+    auto* foreign = &createDocument("groupedRecompute");
+    auto* sibling = addObject<App::FeatureTest>(*document, "Sibling");
+    auto* foreignObject = addObject<App::FeatureTest>(*foreign, "Target");
+    auto* unrelated = addObject<App::FeatureTest>(*document, "Unrelated");
+    Gui::Test::recomputeWithoutBlockingGui(*document);
+    Gui::Test::recomputeWithoutBlockingGui(*foreign);
+    object->touch();
+    sibling->touch();
+    foreignObject->touch();
+    unrelated->touch();
+    App::DocumentObject detached;
+    RecomputeSignalWaiter waiter({{document, object}, {document, sibling}, {foreign, foreignObject}});
+    ASSERT_TRUE(Gui::requestDocumentRecompute({object, sibling, nullptr, &detached, foreignObject}));
+    EXPECT_TRUE(waiter.wait());
+    EXPECT_FALSE(object->isTouched());
+    EXPECT_FALSE(sibling->isTouched());
+    EXPECT_FALSE(foreignObject->isTouched());
+    EXPECT_TRUE(unrelated->isTouched());
+    EXPECT_FALSE(Gui::requestDocumentRecompute({}));
+}
+
+TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeSkipsSameNameReplacement)
+{
+    auto* replaced = &createDocument("groupedReplaced");
+    auto* closed = &createDocument("groupedClosed");
+    const auto replacedName = std::string(replaced->getName());
+    auto* replacedObject = addObject<App::FeatureTest>(*replaced, "Target");
+    auto* closedObject = addObject<App::FeatureTest>(*closed, "ClosedTarget");
+    auto* later = &createDocument("groupedLater");
+    auto* laterObject = addObject<App::FeatureTest>(*later, "Target");
+    Gui::Test::recomputeWithoutBlockingGui(*later);
+    object->touch();
+    replacedObject->touch();
+    closedObject->touch();
+    laterObject->touch();
+    RecomputeSignalWaiter waiter({{document, object}, {later, laterObject}});
+    ASSERT_TRUE(Gui::requestDocumentRecompute({object, replacedObject, closedObject, laterObject}));
+    ASSERT_TRUE(App::GetApplication().closeDocument(replacedName.c_str()));
+    ASSERT_TRUE(App::GetApplication().closeDocument(closed->getName()));
+    auto* replacement = &createDocument("replacement", replacedName);
+    ASSERT_STREQ(replacement->getName(), replacedName.c_str());
+    auto* replacementObject = addObject<App::FeatureTest>(*replacement, "Target");
+    replacementObject->touch();
+    EXPECT_TRUE(waiter.wait());
+    EXPECT_FALSE(object->isTouched());
+    EXPECT_FALSE(laterObject->isTouched());
+    EXPECT_TRUE(replacementObject->isTouched());
+}
+
+TEST_F(CollaborationDomainIntegrationTest, groupedRecomputeRejectsBusyDocumentWithoutFallback)
+{
+    auto* busy = &createDocument("groupedBusy");
+    auto* blocker = addObject<App::FeatureTestAsyncBlocker>(*busy, "Blocker");
+    App::FeatureTestAsyncBlocker::resetBlocker();
+    const auto release = qScopeGuard([] { App::FeatureTestAsyncBlocker::releaseBlocker(); });
+    blocker->touch();
+    RecomputeSignalWaiter waiter({{busy, blocker}});
+    const auto outcome = Gui::submitDocumentRecompute(*busy);
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    EXPECT_FALSE(Gui::requestDocumentRecompute({blocker}));
+    App::FeatureTestAsyncBlocker::releaseBlocker();
+    EXPECT_TRUE(waiter.wait());
+    EXPECT_TRUE(busy->executionLane()->permitsApplicationClose());
+    EXPECT_FALSE(blocker->isTouched());
 }
 
 TEST_F(CollaborationDomainIntegrationTest, mixedAndEmptyRecomputeSelectionsPreserveIntent)

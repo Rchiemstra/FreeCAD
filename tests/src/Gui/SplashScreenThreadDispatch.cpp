@@ -8,6 +8,7 @@
 #include <QMutexLocker>
 #include <QPainter>
 #include <QPixmap>
+#include <QSplashScreen>
 #include <QThread>
 
 #include <Base/Console.h>
@@ -28,6 +29,23 @@ public:
     RecordingSplashScreen()
         : Gui::SplashScreen(makePixmap())
     {}
+
+    void recordMessage(const std::string& message)
+    {
+        QObject::connect(
+            this,
+            &QSplashScreen::messageChanged,
+            this,
+            [this, expected = QString::fromStdString(message)](const QString& text) {
+                if (text == expected) {
+                    messageThreads.push_back(QThread::currentThread());
+                }
+            },
+            Qt::DirectConnection
+        );
+    }
+
+    std::vector<QThread*> messageThreads;
 
     void drawContents(QPainter* painter) override
     {
@@ -91,14 +109,15 @@ TEST_F(SplashScreenThreadDispatchTest, workerLogIsQueuedToGuiThread)
     splash.clearPaintThreads();
 
     const std::string message = "Splash dispatch worker message";
+    splash.recordMessage(message);
     std::thread worker([&] { Base::Console().log("{}", message); });
     worker.join();
 
-    EXPECT_EQ(splash.message(), QStringLiteral("before"));
+    EXPECT_TRUE(splash.messageThreads.empty());
     EXPECT_TRUE(splash.paintedOnGuiThreadOnly());
 
     QApplication::processEvents();
-    EXPECT_EQ(splash.message(), QString::fromStdString(message));
+    EXPECT_EQ(splash.messageThreads, std::vector<QThread*>({QCoreApplication::instance()->thread()}));
     EXPECT_TRUE(splash.paintedOnGuiThreadOnly());
 }
 
@@ -126,9 +145,13 @@ TEST_F(SplashScreenThreadDispatchTest, guiThreadLogUpdatesSplashDirectly)
     splash.clearPaintThreads();
 
     const std::string message = "Splash dispatch gui message";
+    splash.recordMessage(message);
     Base::Console().log("{}", message);
 
-    EXPECT_EQ(splash.message(), QString::fromStdString(message));
+    EXPECT_EQ(splash.messageThreads, std::vector<QThread*>({QCoreApplication::instance()->thread()}));
+    EXPECT_TRUE(splash.paintedOnGuiThreadOnly());
+    QApplication::processEvents();
+    EXPECT_EQ(splash.messageThreads, std::vector<QThread*>({QCoreApplication::instance()->thread()}));
     EXPECT_TRUE(splash.paintedOnGuiThreadOnly());
 }
 

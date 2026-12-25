@@ -21,11 +21,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -51,7 +53,9 @@ public:
                       const std::filesystem::path& root,
                       const std::chrono::milliseconds startupHeartbeat
                       = GeometryProcessBackendOptions {}.startupHeartbeatTimeout,
-                      const std::chrono::milliseconds heartbeat = 2s)
+                      const std::chrono::milliseconds heartbeat = 2s,
+                      std::function<void(GeometryJobId, const GeometryJobProgress&)>
+                          progressPublished = {})
     {
         GeometryProcessBackendOptions options;
         options.executable = executable;
@@ -61,6 +65,7 @@ public:
         options.heartbeatTimeout = tests::scaledTimeout(heartbeat);
         options.terminationGrace = tests::scaledTimeout(250ms);
         options.completedArtifactRetention = 1h;
+        options.progressPublished = std::move(progressPublished);
         manager.startProcessBackend(std::move(options));
     }
 
@@ -266,28 +271,52 @@ bool waitForNoJobDirectories(const std::filesystem::path& root,
     return false;
 }
 
-std::optional<unsigned long> findChildPid(const std::filesystem::path& root,
-                                          const std::chrono::milliseconds timeout = 5s)
+std::optional<unsigned long> readChildPid(const std::filesystem::path& root)
 {
-    const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(timeout);
-    while (std::chrono::steady_clock::now() < deadline) {
-        std::error_code error;
-        for (std::filesystem::recursive_directory_iterator iterator(root, error), end;
-             !error && iterator != end;
-             iterator.increment(error)) {
-            if (iterator->is_regular_file(error)
-                && iterator->path().filename() == "result.fcg.child-pid") {
-                std::ifstream pid(iterator->path());
-                unsigned long value = 0;
-                if (pid >> value && value != 0) {
-                    return value;
-                }
+    std::error_code error;
+    for (std::filesystem::recursive_directory_iterator iterator(root, error), end;
+         !error && iterator != end;
+         iterator.increment(error)) {
+        if (iterator->is_regular_file(error)
+            && iterator->path().filename() == "result.fcg.child-pid") {
+            std::ifstream pid(iterator->path());
+            unsigned long value = 0;
+            if (pid >> value && value != 0) {
+                return value;
             }
         }
-        std::this_thread::sleep_for(5ms);
     }
     return std::nullopt;
 }
+
+class HeartbeatSignal
+{
+public:
+    void publish(const GeometryJobProgress& progress)
+    {
+        if (progress.fraction <= 0.05) {
+            return;
+        }
+        {
+            std::lock_guard lock(mutex);
+            observed = true;
+        }
+        condition.notify_all();
+    }
+
+    bool wait(const std::chrono::milliseconds timeout = 30s)
+    {
+        std::unique_lock lock(mutex);
+        return condition.wait_for(lock,
+                                  tests::scaledTimeout(timeout),
+                                  [this] { return observed; });
+    }
+
+private:
+    std::mutex mutex;
+    std::condition_variable condition;
+    bool observed {false};
+};
 
 bool processIsAlive(const unsigned long processId)
 {
@@ -550,11 +579,20 @@ TEST(GeometryProcessBackendTest, classifiesCrashOomTimeoutAndLostHeartbeat)
 TEST(GeometryProcessBackendTest, cancellationTerminatesTheCompleteWorkerTree)
 {
     TemporaryDirectory directory;
+    HeartbeatSignal heartbeat;
     GeometryJobManager manager(1, 2);
     Internal::GeometryProcessBackendTestAccess::start(
-        manager, GEOMETRY_PROCESS_TEST_WORKER_PATH, directory.path);
+        manager,
+        GEOMETRY_PROCESS_TEST_WORKER_PATH,
+        directory.path,
+        Internal::GeometryProcessBackendOptions {}.startupHeartbeatTimeout,
+        2s,
+        [&heartbeat](const GeometryJobId, const GeometryJobProgress& progress) {
+            heartbeat.publish(progress);
+        });
     const auto id = manager.submit(request("Test.ChildHang"), archive());
-    const auto child = findChildPid(directory.path);
+    ASSERT_TRUE(heartbeat.wait(30s));
+    const auto child = readChildPid(directory.path);
     ASSERT_TRUE(child.has_value());
     ASSERT_TRUE(processIsAlive(*child));
     ASSERT_TRUE(manager.cancel(id));
@@ -569,12 +607,20 @@ TEST(GeometryProcessBackendTest, cancellationTerminatesTheCompleteWorkerTree)
 TEST(GeometryProcessBackendTest, cancellationOffersABoundedCooperativeExitFirst)
 {
     TemporaryDirectory directory;
+    HeartbeatSignal heartbeat;
     GeometryJobManager manager(1, 2);
     Internal::GeometryProcessBackendTestAccess::start(
-        manager, GEOMETRY_PROCESS_TEST_WORKER_PATH, directory.path);
+        manager,
+        GEOMETRY_PROCESS_TEST_WORKER_PATH,
+        directory.path,
+        Internal::GeometryProcessBackendOptions {}.startupHeartbeatTimeout,
+        2s,
+        [&heartbeat](const GeometryJobId, const GeometryJobProgress& progress) {
+            heartbeat.publish(progress);
+        });
     const auto id = manager.submit(request("Test.CooperativeCancel"), archive());
     // Only a running worker can exit cooperatively; its first heartbeat reports 0.1.
-    ASSERT_TRUE(waitForProgress(manager, id, 5s, 0.05));
+    ASSERT_TRUE(heartbeat.wait(30s));
     ASSERT_TRUE(manager.cancel(id));
     const auto status = waitForTerminal(manager, id);
     ASSERT_TRUE(status.has_value());
