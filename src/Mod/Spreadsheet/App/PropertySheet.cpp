@@ -520,6 +520,8 @@ void PropertySheet::pasteCells(XMLReader& reader, Range dstRange)
         return;
     }
 
+    Sheet::WriterSpanScope writerScope(owner);
+
     int dstRows = dstRange.rowCount();
     int dstCols = dstRange.colCount();
     CellAddress dstFrom = dstRange.from();

@@ -21,7 +21,10 @@
 #include <App/PropertyLinks.h>
 #include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Interpreter.h>
+#include <Base/Reader.h>
+#include <Base/Stream.h>
 #include <Base/Tools.h>
+#include <Base/Writer.h>
 #include <Mod/Spreadsheet/App/Sheet.h>
 #include <Mod/Spreadsheet/App/Cell.h>
 #include <Mod/Spreadsheet/App/PropertySheet.h>
@@ -33,6 +36,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <memory>
@@ -209,6 +213,84 @@ void probeWriterExclusionOnGetDocument(const App::DocumentObject* object)
         writerProbeLeaked = true;
     }
 }
+
+class FailureIntegerCommandProbe final
+{
+public:
+    FailureIntegerCommandProbe(App::Document& document, App::FeatureTest& failure)
+        : _document(document)
+        , _failure(failure)
+        , _handle(document.executionHandle())
+    {
+        _failure.Integer.setValue(1);
+        const auto key = App::DocumentRevisionKey::objectProperty("Failure", "Integer");
+        _command.kind = App::DocumentCommandKind::Edit;
+        _command.document = _handle.identity();
+        _command.expectedRevisions = document.collaborationRevisions().capture({key});
+        _command.edit = App::DocumentCommandEditPayload {};
+        _command.edit->operationId = "spreadsheet-writer-refusal";
+        App::DocumentCommandPropertyValue value;
+        value.stableObjectIdentity = document.collaborationObjectIdentity(failure);
+        value.propertyName = "Integer";
+        value.copiedValue = dumpIntegerCommandValue(7);
+        _command.edit->propertyValues.push_back(std::move(value));
+    }
+
+    void submit()
+    {
+        if (handled.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        const auto outcome = _handle.trySubmit(std::move(_command));
+        accepted = outcome.accepted();
+        if (!accepted) {
+            return;
+        }
+        App::DocumentCommandHandle commandHandle(outcome.commandId, _handle.identity());
+        auto* lane = _document.executionLane();
+        if (!lane) {
+            waitFailure = "document has no execution lane";
+            return;
+        }
+        try {
+            auto settled = lane->postToOwnerWhenIdle([] {});
+            if (settled.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+                != std::future_status::ready) {
+                waitFailure = "timed out waiting for the accepted command to become terminal";
+                return;
+            }
+        }
+        catch (const App::DocumentWouldBlock& error) {
+            waitFailure = std::string("could not post idle work to the execution lane: ")
+                + error.what();
+            return;
+        }
+        snapshot = commandHandle.status();
+        terminal = snapshot.terminal();
+    }
+
+    void expectWriterRefused()
+    {
+        EXPECT_TRUE(accepted);
+        ASSERT_TRUE(waitFailure.empty()) << waitFailure;
+        EXPECT_TRUE(terminal);
+        EXPECT_EQ(snapshot.state, App::DocumentCommandState::Failed) << snapshot.diagnostic;
+        EXPECT_NE(snapshot.diagnostic.find("writer"), std::string::npos) << snapshot.diagnostic;
+        EXPECT_EQ(_failure.Integer.getValue(), 1);
+    }
+
+    bool accepted {false};
+    bool terminal {false};
+    std::string waitFailure;
+    App::DocumentCommandSnapshot snapshot;
+    std::atomic<bool> handled {false};
+
+private:
+    App::Document& _document;
+    App::FeatureTest& _failure;
+    App::DocumentHandle _handle;
+    App::DocumentCommand _command;
+};
 
 class SpreadsheetCollaborationCompatibilityTest: public ::testing::Test
 {
@@ -787,6 +869,77 @@ protected:
             EXPECT_EQ(_sheet->getPropertyByName("Amount"), aliasProperty);
             EXPECT_EQ(_sheet->getColumnWidth(0), 120);
             EXPECT_EQ(_sheet->getRowHeight(0), 44);
+        });
+    }
+
+    std::string snapshotSheetState()
+    {
+        std::ostringstream out;
+        for (const auto& address : _sheet->getCells()->getUsedCells()) {
+            const auto* cell = _sheet->getCell(address);
+            if (!cell) {
+                continue;
+            }
+            out << "cell " << address.toString() << '\n';
+            cell->save(out, "", false);
+        }
+        out << "columns";
+        for (const auto& [column, width] : _sheet->getColumnWidths()) {
+            out << ' ' << column << ':' << width;
+        }
+        out << "\nrows";
+        for (const auto& [row, height] : _sheet->getRowHeights()) {
+            out << ' ' << row << ':' << height;
+        }
+        std::vector<std::pair<const char*, App::Property*>> properties;
+        _sheet->getPropertyNamedList(properties);
+        std::sort(properties.begin(), properties.end(), [](const auto& lhs, const auto& rhs) {
+            return std::strcmp(lhs.first, rhs.first) < 0;
+        });
+        out << "\nproperties";
+        for (const auto& [name, property] : properties) {
+            out << ' ' << name << '@' << static_cast<const void*>(property);
+        }
+        out << '\n';
+        return out.str();
+    }
+
+    void seedRefusalSheet()
+    {
+        _sheet->setCell("A1", "7");
+        _sheet->setAlias(App::CellAddress("A1"), "Amount");
+        _sheet->setCell("B1", "8");
+        _sheet->setAlias(App::CellAddress("B1"), "Other");
+        _sheet->setColumnWidth(0, 120);
+        _sheet->setColumnWidth(1, 130);
+        _sheet->setRowHeight(0, 44);
+        _sheet->setRowHeight(1, 55);
+        ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "Amount"), nullptr);
+        ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "Other"), nullptr);
+    }
+
+    void expectWriterExclusionRefusedPreservingState(
+        const std::function<void()>& operation,
+        const std::function<void()>& setup = {}
+    )
+    {
+        seedRefusalSheet();
+        if (setup) {
+            setup();
+        }
+        const std::string before = snapshotSheetState();
+        App::Internal::DocumentExecutionLaneTestAccess::withWriterExclusion(*_document, [&] {
+            bool threw = false;
+            std::thread([&] {
+                try {
+                    operation();
+                }
+                catch (...) {
+                    threw = true;
+                }
+            }).join();
+            EXPECT_TRUE(threw);
+            EXPECT_EQ(snapshotSheetState(), before);
         });
     }
 
@@ -2131,4 +2284,295 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesI
 TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesRemoveRows)
 {
     expectWriterExclusionRefused([&] { _sheet->removeRows(0, 1); });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandRefusedBetweenClearAllChanges)
+{
+    seedRefusalSheet();
+    ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "A1"), nullptr);
+    FailureIntegerCommandProbe probe(*_document, *_failure);
+    bool probed = false;
+    fastsignals::scoped_connection connection
+        = App::GetApplication().signalRemoveDynamicProperty.connect(
+            [&](const App::Property& property) {
+                if (property.getContainer() != _sheet || property.getName() == nullptr
+                    || std::strcmp(property.getName(), "A1") != 0 || probed) {
+                    return;
+                }
+                probed = true;
+                probe.submit();
+            }
+        );
+    _sheet->clearAll();
+    connection.disconnect();
+    ASSERT_TRUE(probed);
+    probe.expectWriterRefused();
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandRefusedBetweenRemoveColumnsChanges)
+{
+    _sheet->setCell("A1", "7");
+    _sheet->setCell("A2", "8");
+    _sheet->setAlias(App::CellAddress("A1"), "FirstAlias");
+    _sheet->setAlias(App::CellAddress("A2"), "SecondAlias");
+    ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "FirstAlias"), nullptr);
+    ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "SecondAlias"), nullptr);
+    FailureIntegerCommandProbe probe(*_document, *_failure);
+    bool probed = false;
+    bool firstGone = false;
+    fastsignals::scoped_connection connection
+        = App::GetApplication().signalRemoveDynamicProperty.connect(
+            [&](const App::Property& property) {
+                if (property.getContainer() != _sheet || property.getName() == nullptr
+                    || std::strcmp(property.getName(), "SecondAlias") != 0 || probed) {
+                    return;
+                }
+                probed = true;
+                firstGone = _sheet->getDynamicPropertyByName("FirstAlias") == nullptr;
+                probe.submit();
+            }
+        );
+    _sheet->removeColumns(0, 1);
+    connection.disconnect();
+    ASSERT_TRUE(probed);
+    EXPECT_TRUE(firstGone);
+    probe.expectWriterRefused();
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandRefusedBetweenImportFromFileChanges)
+{
+    ScopedTemporaryDirectory directory("spreadsheetImportWriter");
+    const auto file = directory.path / "input.tsv";
+    {
+        std::ofstream out(file);
+        out << "1\t2\n";
+    }
+    _sheet->setCell("A1", "7");
+    _sheet->setCell("A2", "8");
+    ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "A1"), nullptr);
+    ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "A2"), nullptr);
+    FailureIntegerCommandProbe probe(*_document, *_failure);
+    bool probed = false;
+    bool firstGone = false;
+    fastsignals::scoped_connection connection
+        = App::GetApplication().signalRemoveDynamicProperty.connect(
+            [&](const App::Property& property) {
+                if (property.getContainer() != _sheet || property.getName() == nullptr
+                    || std::strcmp(property.getName(), "A2") != 0 || probed) {
+                    return;
+                }
+                probed = true;
+                firstGone = _sheet->getDynamicPropertyByName("A1") == nullptr;
+                probe.submit();
+            }
+        );
+    EXPECT_TRUE(_sheet->importFromFile(file.string(), '\t', '"', '\\'));
+    connection.disconnect();
+    ASSERT_TRUE(probed);
+    EXPECT_TRUE(firstGone);
+    probe.expectWriterRefused();
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesClearAll)
+{
+    expectWriterExclusionRefusedPreservingState([&] { _sheet->clearAll(); });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesImportFromFile)
+{
+    ScopedTemporaryDirectory directory("spreadsheetImportRefusal");
+    const auto file = directory.path / "input.tsv";
+    {
+        std::ofstream out(file);
+        out << "1\t2\n";
+    }
+    expectWriterExclusionRefusedPreservingState([&] {
+        if (!_sheet->importFromFile(file.string(), '\t', '"', '\\')) {
+            throw std::runtime_error("importFromFile returned false");
+        }
+    });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesMergeCells)
+{
+    expectWriterExclusionRefusedPreservingState(
+        [&] { _sheet->mergeCells(App::Range("A1:B1")); }
+    );
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesSplitCell)
+{
+    expectWriterExclusionRefusedPreservingState(
+        [&] { _sheet->splitCell(App::CellAddress("A1")); },
+        [&] {
+            if (!_sheet->mergeCells(App::Range("A1:B1"))) {
+                throw std::runtime_error("failed to merge setup cells");
+            }
+        }
+    );
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesClear)
+{
+    expectWriterExclusionRefusedPreservingState(
+        [&] { _sheet->clear(App::CellAddress("A1")); }
+    );
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesSetAlias)
+{
+    expectWriterExclusionRefusedPreservingState(
+        [&] { _sheet->setAlias(App::CellAddress("B1"), "Renamed"); }
+    );
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesSetSpans)
+{
+    expectWriterExclusionRefusedPreservingState(
+        [&] { _sheet->setSpans(App::CellAddress("A1"), 2, 2); }
+    );
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesRangeOperations)
+{
+    seedRefusalSheet();
+    const std::string before = snapshotSheetState();
+    App::Internal::DocumentExecutionLaneTestAccess::withWriterExclusion(*_document, [&] {
+        const std::vector<std::function<void()>> operations = {
+            [&] {
+                _sheet->setAlignment(
+                    App::Range("A1:B1"),
+                    Spreadsheet::Cell::ALIGNMENT_RIGHT
+                );
+            },
+            [&] {
+                _sheet->setStyle(App::Range("A1:B1"), std::set<std::string> {"bold"});
+            },
+            [&] {
+                _sheet->setForeground(App::Range("A1:B1"), Base::Color(1, 0, 0, 1));
+            },
+            [&] {
+                _sheet->setBackground(App::Range("A1:B1"), Base::Color(0, 1, 0, 1));
+            },
+            [&] { _sheet->setDisplayUnit(App::Range("A1:B1"), "mm"); },
+            [&] { _sheet->setComputedUnit(App::Range("A1:B1"), Base::Unit::Length); },
+        };
+        for (const auto& operation : operations) {
+            bool threw = false;
+            std::thread([&] {
+                try {
+                    operation();
+                }
+                catch (...) {
+                    threw = true;
+                }
+            }).join();
+            EXPECT_TRUE(threw);
+        }
+        EXPECT_EQ(snapshotSheetState(), before);
+    });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesPasteCells)
+{
+    std::string copied;
+    expectWriterExclusionRefusedPreservingState(
+        [&] {
+            Base::StringIStreambuf buffer(copied);
+            std::istream in(nullptr);
+            in.rdbuf(&buffer);
+            Base::XMLReader reader("<memory>", in);
+            _sheet->getCells()->pasteCells(reader, App::Range("C1"));
+        },
+        [&] {
+            Base::StringWriter writer;
+            _sheet->getCells()->copyCells(writer, {App::Range("A1")});
+            copied = writer.getString();
+        }
+    );
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, PythonRangeOperationsHoldOneWriterSpan)
+{
+    seedSheet();
+    _sheet->setCell("B1", "8");
+    Base::PyGILStateLocker gil;
+    PyObjectRef sheet(_sheet->getPyObject());
+    ASSERT_NE(sheet.get(), nullptr);
+
+    expectWriterSpanBeforeNestedSetters([&] {
+        PyObjectRef result(
+            PyObject_CallMethod(sheet.get(), "setStyle", "sss", "A1:B1", "bold", "add")
+        );
+        if (!result.get()) {
+            PyErr_Print();
+            throw std::runtime_error("setStyle failed");
+        }
+    });
+    expectWriterSpanBeforeNestedSetters([&] {
+        PyObjectRef result(
+            PyObject_CallMethod(sheet.get(), "setAlignment", "sss", "A1:B1", "right", "keep")
+        );
+        if (!result.get()) {
+            PyErr_Print();
+            throw std::runtime_error("setAlignment failed");
+        }
+    });
+    expectWriterSpanBeforeNestedSetters([&] {
+        PyObjectRef result(PyObject_CallMethod(sheet.get(), "clearForeground", "s", "A1:B1"));
+        if (!result.get()) {
+            PyErr_Print();
+            throw std::runtime_error("clearForeground failed");
+        }
+    });
+    expectWriterSpanBeforeNestedSetters([&] {
+        PyObjectRef result(PyObject_CallMethod(sheet.get(), "clearBackground", "s", "A1:B1"));
+        if (!result.get()) {
+            PyErr_Print();
+            throw std::runtime_error("clearBackground failed");
+        }
+    });
+    expectWriterSpanBeforeNestedSetters([&] {
+        PyObjectRef result(PyObject_CallMethod(sheet.get(), "clear", "s", "A1:B1"));
+        if (!result.get()) {
+            PyErr_Print();
+            throw std::runtime_error("clear failed");
+        }
+    });
+    EXPECT_EQ(cellText("A1"), "");
+    EXPECT_EQ(cellText("B1"), "");
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterSpansReenterWithinCommandForNewWriters)
+{
+    seedSheet();
+    _sheet->setCell("B1", "8");
+    ScopedTemporaryDirectory directory("spreadsheetReenterWriter");
+    const auto file = directory.path / "input.tsv";
+    {
+        std::ofstream out(file);
+        out << "1\t2\n";
+    }
+    App::Internal::DocumentExecutionLaneTestAccess::withWriterExclusion(*_document, [&] {
+        EXPECT_NO_THROW(
+            _sheet->setAlignment(App::Range("A1:B1"), Spreadsheet::Cell::ALIGNMENT_RIGHT)
+        );
+        EXPECT_NO_THROW(_sheet->setStyle(App::Range("A1:B1"), std::set<std::string> {"bold"}));
+        EXPECT_NO_THROW(
+            _sheet->setForeground(App::Range("A1:B1"), Base::Color(1, 0, 0, 1))
+        );
+        EXPECT_NO_THROW(
+            _sheet->setBackground(App::Range("A1:B1"), Base::Color(0, 1, 0, 1))
+        );
+        EXPECT_NO_THROW(_sheet->setDisplayUnit(App::Range("A1:B1"), "mm"));
+        EXPECT_NO_THROW(_sheet->setComputedUnit(App::Range("A1:B1"), Base::Unit::Length));
+        EXPECT_NO_THROW(_sheet->setAlias(App::CellAddress("B1"), "SecondAlias"));
+        EXPECT_NO_THROW(_sheet->setSpans(App::CellAddress("B1"), 1, 1));
+        EXPECT_NO_THROW(_sheet->mergeCells(App::Range("A1:B1")));
+        EXPECT_NO_THROW(_sheet->splitCell(App::CellAddress("A1")));
+        EXPECT_NO_THROW(_sheet->clear(App::CellAddress("B1")));
+        EXPECT_NO_THROW(_sheet->setCell("C1", "9"));
+        EXPECT_TRUE(_sheet->importFromFile(file.string(), '\t', '"', '\\'));
+        EXPECT_NO_THROW(_sheet->clearAll());
+    });
 }
