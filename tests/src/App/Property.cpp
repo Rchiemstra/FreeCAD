@@ -1015,6 +1015,65 @@ TEST(PropertyPythonObject, RestoreFailurePreservesObjectMarkers)
 
 App::Document* RenameProperty::doc {nullptr};
 
+namespace App::TransactionPropertyTest
+{
+class CountedInteger final: public PropertyInteger
+{
+    TYPESYSTEM_HEADER_WITH_OVERRIDE();
+
+public:
+    CountedInteger()
+    {
+        ++live;
+    }
+    ~CountedInteger() override
+    {
+        --live;
+    }
+
+    Property* Copy() const override
+    {
+        auto* copy = new CountedInteger;
+        copy->_lValue = _lValue;
+        return copy;
+    }
+
+    static inline std::atomic<int> live {0};
+};
+}  // namespace App::TransactionPropertyTest
+
+TYPESYSTEM_SOURCE(App::TransactionPropertyTest::CountedInteger, App::PropertyInteger)
+
+TEST_F(RenameProperty, clearingUndoReleasesChangedPropertySnapshot)
+{
+    using App::TransactionPropertyTest::CountedInteger;
+    if (CountedInteger::getClassTypeId().isBad()) {
+        CountedInteger::init();
+    }
+    auto* tracked = static_cast<CountedInteger*>(
+        varSet->addDynamicProperty("App::TransactionPropertyTest::CountedInteger", "Tracked")
+    );
+    ASSERT_NE(tracked, nullptr);
+
+    for (bool renameFirst : {false, true}) {
+        SCOPED_TRACE(renameFirst ? "rename then change" : "change then rename");
+        const int live = CountedInteger::live;
+        doc->openTransaction("Change and rename");
+        if (renameFirst) {
+            EXPECT_TRUE(varSet->renameDynamicProperty(tracked, "Tracked"));
+        }
+        tracked->setValue(tracked->getValue() + 1);
+        if (!renameFirst) {
+            EXPECT_TRUE(varSet->renameDynamicProperty(tracked, "Renamed"));
+        }
+        doc->commitTransaction();
+        EXPECT_EQ(CountedInteger::live.load(), live + (renameFirst ? 0 : 1));
+        doc->clearUndos();
+        EXPECT_EQ(CountedInteger::live.load(), live);
+        EXPECT_EQ(varSet->getDynamicPropertyByName(renameFirst ? "Tracked" : "Renamed"), tracked);
+    }
+}
+
 // Tests whether we can rename a property
 TEST_F(RenameProperty, simple)
 {

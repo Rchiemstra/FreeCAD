@@ -507,7 +507,10 @@ private:
 
     void publishProgress(const GeometryJobId id, GeometryJobProgress progress) noexcept
     {
-        static_cast<void>(manager.reportProgress(id, std::move(progress)));
+        static_cast<void>(manager.reportProgress(id, progress));
+        if (options.progressPublished) {
+            options.progressPublished(id, progress);
+        }
     }
 
     void dispatch(const std::stop_token stopToken)

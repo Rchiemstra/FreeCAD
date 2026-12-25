@@ -45,6 +45,7 @@
 #include <Base/Exception.h>
 #include <Base/Tools.h>
 #include <Mod/Part/App/PartFeature.h>
+#include <Mod/Part/App/VolumeProperties.h>
 #include <Mod/Part/App/TopoShape.h>
 
 #include "Measurement.h"
@@ -977,7 +978,7 @@ double Measurement::volume() const
             if (shape.IsNull() || shape.Infinite()) {
                 continue;
             }
-            BRepGProp::VolumeProperties(shape, props);
+            Part::Internal::volumeProperties(shape, props);
             result += props.Mass();
         }
     }
@@ -1046,7 +1047,7 @@ Base::Vector3d Measurement::massCenter() const
                 if (shape.IsNull()) {
                     continue;
                 }
-                BRepGProp::VolumeProperties(shape, props);
+                Part::Internal::volumeProperties(shape, props);
                 gprops.Add(props);
                 // Get inertia properties
             }

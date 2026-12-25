@@ -26,6 +26,10 @@
 #include <Base/Console.h>
 #include <Base/Exception.h>
 
+#include <Gui/DocumentExecutionIngress.h>
+
+#include <QTimer>
+
 #include <Standard_Failure.hxx>
 
 FC_LOG_LEVEL_INIT("Part", true, true);
@@ -57,10 +61,17 @@ void QtPreviewUpdateScheduler::schedulePreviewRecompute(App::DocumentObject* obj
 void QtPreviewUpdateScheduler::flush()
 {
     scheduled = false;
+    bool retry = false;
 
     // use std::exchange to prevent race conditions on updates that could occur during a flush
     for (auto objects = std::exchange(this->toBeUpdated, {}); auto& object : objects) {
         if (object.expired()) {
+            continue;
+        }
+        if (auto* document = object->getDocument();
+            document && Gui::documentExecutionLaneBusy(*document)) {
+            toBeUpdated.emplace(*object);
+            retry = true;
             continue;
         }
 
@@ -75,6 +86,11 @@ void QtPreviewUpdateScheduler::flush()
                 FC_ERR("Preview update failed: " << e.what());
             }
         }
+    }
+
+    if (retry) {
+        scheduled = true;
+        QTimer::singleShot(10, this, &QtPreviewUpdateScheduler::flush);
     }
 }
 

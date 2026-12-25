@@ -35,6 +35,20 @@ void setAdmissionBlockedHookForTesting(void (*hook)()) noexcept
 }
 #endif
 
+namespace App::Internal
+{
+class PropertyWriterSpan final
+{
+public:
+    explicit PropertyWriterSpan(Document* document)
+        : _span(document)
+    {}
+
+private:
+    Document::WriterSpanScope _span;
+};
+}  // namespace App::Internal
+
 namespace
 {
 void notifyAdmissionBlockedForTesting() noexcept
@@ -236,8 +250,9 @@ void releasePropertySetterAdmission(bool ambient) noexcept
 struct PendingPropertySpan
 {
     const App::Property* property {nullptr};
-    bool ambient {false};
+    std::optional<bool> ambient;
     std::size_t sequence {0};
+    std::unique_ptr<App::Internal::PropertyWriterSpan> writer;
 };
 
 struct PropertyMutationAdmissionThreadState
@@ -249,9 +264,11 @@ struct PropertyMutationAdmissionThreadState
     ~PropertyMutationAdmissionThreadState() noexcept
     {
         while (!pending.empty()) {
-            const bool ambient = pending.back().ambient;
+            const auto ambient = pending.back().ambient;
             pending.pop_back();
-            releasePropertySetterAdmission(ambient);
+            if (ambient) {
+                releasePropertySetterAdmission(*ambient);
+            }
         }
     }
 };
@@ -823,9 +840,11 @@ App::CollaborationPropertyMutationScope::~CollaborationPropertyMutationScope() n
 {
     auto& pending = propertyMutationAdmissionThreadState().pending;
     while (pending.size() > _pendingWatermark) {
-        const bool pendingAmbient = pending.back().ambient;
+        const auto pendingAmbient = pending.back().ambient;
         pending.pop_back();
-        releasePropertySetterAdmission(pendingAmbient);
+        if (pendingAmbient) {
+            releasePropertySetterAdmission(*pendingAmbient);
+        }
     }
     if (_acquired) {
         releasePropertySetterAdmission(_ambient);
@@ -861,23 +880,33 @@ App::Property::ValueChangeGuard::~ValueChangeGuard() noexcept
     state.owners.erase(std::next(owner).base());
     std::erase_if(state.pending, [this](const PendingPropertySpan& span) {
         if (span.property == _property && span.sequence >= _firstSequence) {
-            releasePropertySetterAdmission(span.ambient);
+            if (span.ambient) {
+                releasePropertySetterAdmission(*span.ambient);
+            }
             return true;
         }
         return false;
     });
 }
 
-void App::Internal::beginPropertyValueMutationAdmission(const Document* document,
-                                                        const Property* property)
+void App::Internal::beginPropertyValueMutationAdmission(Document* document,
+                                                        const Property* property,
+                                                        bool guarded)
 {
     if (!document || !property) {
         return;
     }
     auto& state = propertyMutationAdmissionThreadState();
     state.pending.reserve(state.pending.size() + 1);
-    const bool ambient = acquirePropertySetterAdmission(*document);
-    state.pending.push_back({property, ambient, state.nextSequence++});
+    auto writer = std::make_unique<PropertyWriterSpan>(document);
+    std::optional<bool> ambient;
+    if (guarded) {
+        ambient = acquirePropertySetterAdmission(*document);
+    }
+    else {
+        enforceAtomicPresentationMutationTarget(*document);
+    }
+    state.pending.push_back({property, ambient, state.nextSequence++, std::move(writer)});
 }
 
 void App::Internal::endPropertyValueMutationAdmission(const Property* property) noexcept
@@ -886,12 +915,28 @@ void App::Internal::endPropertyValueMutationAdmission(const Property* property) 
     for (auto it = pending.end(); it != pending.begin();) {
         --it;
         if (it->property == property) {
-            const bool ambient = it->ambient;
+            const auto ambient = it->ambient;
             pending.erase(it);
-            releasePropertySetterAdmission(ambient);
+            if (ambient) {
+                releasePropertySetterAdmission(*ambient);
+            }
             return;
         }
     }
+}
+
+void App::Internal::endAllPropertyValueMutationAdmissions(const Property* property) noexcept
+{
+    auto& pending = propertyMutationAdmissionThreadState().pending;
+    std::erase_if(pending, [property](const PendingPropertySpan& span) {
+        if (span.property != property) {
+            return false;
+        }
+        if (span.ambient) {
+            releasePropertySetterAdmission(*span.ambient);
+        }
+        return true;
+    });
 }
 
 bool App::Internal::callerHasAmbientPropertySetter()

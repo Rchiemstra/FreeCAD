@@ -218,6 +218,7 @@ struct DocumentRevisionPublicationRequest;
 struct DocumentIdentity;
 struct DocumentRevisionIdentityBinding;
 struct DocumentRecomputeSnapshot;
+struct DocumentWriterGate;
 struct CollaborationDeferredExternalRecompute;
 struct RecoverySnapshotSaveOptions;
 namespace Internal
@@ -231,6 +232,7 @@ struct RecomputeObjectAttachment;
 class PreparedLabelReferenceUpdates;
 class NestedCommitBookingTestAccess;
 class DocumentExecutionLaneTestAccess;
+class PropertyWriterSpan;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 class DocumentRecomputeTeardownTestAccess;
 #endif
@@ -1813,6 +1815,7 @@ public:
     friend class Internal::GenericIsolatedRecomputeAccess;
     friend class Internal::NestedCommitBookingTestAccess;
     friend class Internal::DocumentExecutionLaneTestAccess;
+    friend class Internal::PropertyWriterSpan;
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
     friend class Internal::DocumentRecomputeTeardownTestAccess;
 #endif
@@ -2160,6 +2163,50 @@ private:
 
     private:
         Document* _document {nullptr};
+    };
+
+    /**
+     * Whole-command writer exclusion held across revision-fence validation and
+     * command effects. Acquisition is nonblocking: a command that overlaps an
+     * active property setter or writer span is refused without effects.
+     */
+    class AppExport WriterExclusionScope final
+    {
+    public:
+        explicit WriterExclusionScope(Document& document);
+        ~WriterExclusionScope() noexcept;
+
+        WriterExclusionScope(const WriterExclusionScope&) = delete;
+        WriterExclusionScope& operator=(const WriterExclusionScope&) = delete;
+
+        /** Reassign an acquired exclusion to the thread running a marshalled effect. */
+        void transferToCurrentThread() noexcept;
+
+        [[nodiscard]] bool acquired() const noexcept { return _acquired; }
+
+    private:
+        std::shared_ptr<DocumentWriterGate> _gate;
+        bool _acquired {false};
+    };
+
+    /**
+     * Cooperative writer span held by ordinary property setters and
+     * participating Spreadsheet writers. Non-owner spans are refused while a
+     * command holds WriterExclusionScope; same-thread spans reenter the owning
+     * command's own effects.
+     */
+    class AppExport WriterSpanScope final
+    {
+    public:
+        explicit WriterSpanScope(Document* document);
+        explicit WriterSpanScope(Document& document);
+        ~WriterSpanScope() noexcept;
+
+        WriterSpanScope(const WriterSpanScope&) = delete;
+        WriterSpanScope& operator=(const WriterSpanScope&) = delete;
+
+    private:
+        std::shared_ptr<DocumentWriterGate> _gate;
     };
 
     std::recursive_mutex& collaborationCommitMutex() noexcept;

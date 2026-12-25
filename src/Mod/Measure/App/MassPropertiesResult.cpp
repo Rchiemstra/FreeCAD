@@ -26,6 +26,7 @@
 #include <App/Datums.h>
 
 #include <Mod/Part/App/PartFeature.h>
+#include <Mod/Part/App/VolumeProperties.h>
 #include <Mod/Part/App/Tools.h>
 #include <Base/BaseClass.h>
 #include <Base/Matrix.h>
@@ -184,7 +185,7 @@ MassPropertiesData CalculateMassProperties(
         }
 
         GProp_GProps volProps;
-        BRepGProp::VolumeProperties(shape, volProps);
+        Part::Internal::volumeProperties(shape, volProps);
         globalVolumeProps.Add(volProps);
 
         GProp_GProps surfProps;

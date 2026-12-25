@@ -9,11 +9,16 @@
 #include <Base/CrashReporter/Writer.h>
 #include <Base/CrashReporter/Manager.h>
 #include <Base/Version.h>
+#include <Base/SystemHandler.h>
 #include <src/TempDirectory.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>  // IWYU pragma: keep
 #include <fstream>
+#include <sstream>
+#include <string>
+#include <utility>
 
 #ifdef FC_OS_WIN32
 # ifndef WIN32_LEAN_AND_MEAN
@@ -28,9 +33,17 @@
 #else
 # include <csignal>
 # include <cstdlib>
+# include <sys/mman.h>
 # include <sys/resource.h>
 # include <thread>
 # include <unistd.h>
+#endif
+
+#if defined(FC_OS_LINUX) && defined(FC_DEBUG)
+# include <setjmp.h>
+
+// The native coverage runner supplies this hook only in instrumented runs.
+extern "C" [[gnu::weak]] void fcSaveNativeTestCoverage();
 #endif
 
 /// For tests that need a fault that specifically contains an address
@@ -237,6 +250,136 @@ void overwriteAtOffset(std::vector<char>& buffer, std::size_t offset, const t& v
 {
     std::memcpy(buffer.data() + offset, &value, sizeof(value));
 }
+
+#if defined(FC_OS_LINUX)
+# if defined(FC_DEBUG)
+namespace
+{
+sigjmp_buf abortReturn;
+
+void returnFromControlledAbort(int)
+{
+    siglongjmp(abortReturn, 1);
+}
+
+void exerciseFallbackDiagnostic()
+{
+    // This child raises a signal deliberately. Only the signal-safe diagnostic
+    // and termination path run between the saved context and the jump.
+    if (sigsetjmp(abortReturn, 1) == 0) {
+        alarm(10);
+        Base::SystemHandler::installSegfaultHandler();
+        std::signal(SIGABRT, returnFromControlledAbort);
+        std::raise(SIGSEGV);
+        _exit(2);
+    }
+    // Flush outside the handler. The separate death test checks real termination.
+    if (fcSaveNativeTestCoverage) {
+        fcSaveNativeTestCoverage();
+    }
+    _exit(0);
+}
+}  // namespace
+
+TEST_F(CrashReporterTests, fallbackSegfaultDiagnosticPrecedesAbort)  // NOLINT
+{
+    EXPECT_EXIT(
+        exerciseFallbackDiagnostic(),
+        ::testing::ExitedWithCode(0),
+        "FreeCAD encountered a segmentation fault and must close[.]"
+    );
+}
+# endif
+
+TEST_F(CrashReporterTests, fallbackSegfaultHandlerReportsAndTerminates)  // NOLINT
+{
+# if defined(FC_DEBUG)
+    const auto expectedTermination = ::testing::KilledBySignal(SIGABRT);
+# else
+    const auto expectedTermination = ::testing::ExitedWithCode(1);
+# endif
+    EXPECT_EXIT(
+        {
+            const rlimit noCoreDumps {};
+            setrlimit(RLIMIT_CORE, &noCoreDumps);
+            alarm(10);  // Bound a failure if the handler gets stuck.
+            Base::SystemHandler::installSegfaultHandler();
+            std::raise(SIGSEGV);
+            _exit(2);
+        },
+        expectedTermination,
+        "FreeCAD encountered a segmentation fault and must close[.]"
+    );
+}
+
+# if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+namespace
+{
+// Address range of the program break, which holds the main arena of malloc.
+std::pair<std::uintptr_t, std::uintptr_t> programBreakRange()
+{
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        if (line.find("[heap]") != std::string::npos) {
+            std::istringstream range(line);
+            std::uintptr_t first = 0;
+            std::uintptr_t last = 0;
+            char dash = 0;
+            range >> std::hex >> first >> dash >> last;
+            return {first, last};
+        }
+    }
+    return {0, 0};
+}
+
+bool mallocUsesProgramBreak()
+{
+    void* block = std::malloc(64);  // NOLINT
+    const auto address = reinterpret_cast<std::uintptr_t>(block);  // NOLINT
+    std::free(block);  // NOLINT
+    const auto [first, last] = programBreakRange();
+    return first <= address && address < last;
+}
+
+[[noreturn]] void crashInsideMalloc()
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);  // Bound a failure if the handler gets stuck.
+    const auto [first, last] = programBreakRange();
+    Base::SystemHandler::installSegfaultHandler();
+    if (first == 0
+        || mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) {  // NOLINT
+        _exit(3);
+    }
+    void* volatile block = std::malloc(64);  // NOLINT
+    static_cast<void>(block);
+    _exit(2);
+}
+}  // namespace
+
+// The heap is not usable when the crash is inside malloc. A handler that
+// allocates faults again while SIGSEGV is blocked, and the kernel then ends the
+// process with SIGSEGV instead of the expected termination.
+TEST_F(CrashReporterTests, fallbackSegfaultHandlerWorksWithoutHeap)  // NOLINT
+{
+    if (!mallocUsesProgramBreak()) {
+        GTEST_SKIP() << "Another allocator is active, for example under Memcheck";
+    }
+#  if defined(FC_DEBUG)
+    const auto expectedTermination = ::testing::KilledBySignal(SIGABRT);
+#  else
+    const auto expectedTermination = ::testing::ExitedWithCode(1);
+#  endif
+    EXPECT_EXIT(
+        crashInsideMalloc(),
+        expectedTermination,
+        "FreeCAD encountered a segmentation fault and must close[.]"
+    );
+}
+# endif
+#endif
 
 TEST_F(CrashReporterTests, parseMissingFileThrows)  // NOLINT
 {

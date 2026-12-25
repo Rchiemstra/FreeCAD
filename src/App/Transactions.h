@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <memory>
 #include <unordered_map>
 #include <Base/Factory.h>
 #include <Base/Persistence.h>
@@ -353,6 +354,11 @@ protected:
     /// Struct to maintain property information.
     struct PropData: DynamicProperty::PropData
     {
+        // DynamicProperty::PropData::property is also used for borrowed live
+        // properties (for example during a rename). Only this member owns a
+        // transaction copy. Map node transfers carry the ownership with the
+        // record, while the inherited pointer remains the replay view.
+        std::unique_ptr<Property> snapshot;
         Base::Type propertyType;
         const Property* propertyOrig = nullptr;
         // for property renaming

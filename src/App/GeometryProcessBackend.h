@@ -24,6 +24,8 @@ struct GeometryProcessBackendOptions
     std::chrono::hours completedArtifactRetention {24};
     /** Test seam: called when a job is prepared, right before its worker would start. */
     std::function<void(GeometryJobId)> workerPrepared;
+    /** Test seam: called on the job thread after progress is published. */
+    std::function<void(GeometryJobId, const GeometryJobProgress&)> progressPublished;
 };
 
 /** FREECAD_GEOMETRY_WORKER_TIME_SCALE, from 1 (also when it is not set) to 100. Set it where the
