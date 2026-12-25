@@ -25,11 +25,11 @@
 #include <FCConfig.h>
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
 # include <array>
+# include <cstdlib>
 # include <mutex>
-# include <boost/stacktrace.hpp>
-# include <stdexcept>
 # include <iostream>
 # include <csignal>
+# include <unistd.h>
 # include <OSD.hxx>
 # include <OSD_WhoAmI.hxx>
 # include <OSD_SIGHUP.hxx>
@@ -59,20 +59,18 @@ using namespace Part;
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
 static OSD_SignalMode OSD_WasSetSignal = OSD_SignalMode_AsIs;  // NOLINT
 
-static void SegvHandler(const int theSignal, siginfo_t* theSigInfo, const Standard_Address /*theContext*/)
+static void SegvHandler(
+    const int /*theSignal*/,
+    siginfo_t* /*theSigInfo*/,
+    const Standard_Address /*theContext*/
+)
 {
-    std::cerr << "\nStacktrace:" << std::endl;
-    std::cerr << "SIGSEGV signal raised: " << theSignal << std::endl;
-    std::cerr << boost::stacktrace::stacktrace() << std::endl;
-    std::cerr << "\n" << std::endl;
-    if (theSigInfo != nullptr) {
-        sigset_t set;
-        sigemptyset(&set);
-        sigaddset(&set, SIGSEGV);
-        sigprocmask(SIG_UNBLOCK, &set, nullptr);
-        OSD_SIGNAL_THROW(OSD_SIGSEGV, "SIGSEGV 'segmentation violation' detected.");
-    }
-    exit(SIGSEGV);
+    // A SIGSEGV may fire inside malloc() or free() while the heap lock is held or the heap is
+    // damaged. Keep the handler strictly async-signal-safe: write a fixed message directly to
+    // stderr and abort without allocating (no streams, stacktrace, or OCCT exception object).
+    constexpr char message[] = "SIGSEGV 'segmentation violation' detected.\n";
+    [[maybe_unused]] const ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);
+    abort();
 }
 
 static void throw_exc(const int theSignal, siginfo_t* /*theSigInfo*/, const Standard_Address /*theContext*/)
