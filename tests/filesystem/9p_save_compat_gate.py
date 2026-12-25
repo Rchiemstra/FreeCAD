@@ -17,8 +17,9 @@ still held leaves the destination name unresolvable:
   an unchanged SHA-256 of the installed file;
 * a save after an edit reports Written and really does replace those bytes;
 * repeated saves do not accumulate .displaced predecessors;
-* nothing but the document and its lock anchor is left behind, so recovery
-  evidence matches doc/save-artifact-contract.md.
+* nothing but the document is left behind after normal saves (a lock file is
+  excluded explicitly where the platform retains it), so recovery evidence
+  matches doc/save-artifact-contract.md.
 
 Never call sys.exit() here: under FreeCADCmd that discards the script's output.
 The final ``9P_GATE_RESULT:`` line is the machine-readable verdict, and
@@ -57,11 +58,13 @@ def sha256_of(path):
 
 
 def stray_artifacts(document_name):
-    """Everything in the gate directory that is neither the document nor its lock anchor.
+    """Everything in the gate directory that is neither the document nor its lock file.
 
-    The zero-byte ``<document>.FreeCAD-save.lock`` is a persistent rendezvous
-    name for a kernel byte-range lock, not a leftover, so it is excluded here by
-    contract rather than by accident. See doc/save-artifact-contract.md.
+    The zero-byte ``<document>.FreeCAD-save.lock`` is a rendezvous name for a
+    kernel byte-range lock, not a leftover. On POSIX a normal release removes
+    it; Windows retains it, and an abandoned lock may leave it behind. It is
+    excluded here by contract rather than by accident. See
+    doc/save-artifact-contract.md.
     """
     allowed = {document_name, document_name + ".FreeCAD-save.lock"}
     return sorted(n for n in os.listdir(TARGET_DIR) if n not in allowed)
@@ -160,8 +163,9 @@ else:
 
     # --- Recovery evidence must match the artifact contract -----------------
     # A clean save leaves nothing to recover: no EphemeralPartial .tmp, no
-    # VerifiedSerialization, no DisplacedCanonical, no .cas-* evidence. The lock
-    # anchor is excluded by contract, not because it happened to be there.
+    # VerifiedSerialization, no DisplacedCanonical, no .cas-* evidence. On POSIX
+    # the lock file is removed on release; any retained on Windows (or left by a
+    # crashed process) is excluded by contract, not by accident.
     strays = stray_artifacts(os.path.basename(target))
     check(not strays,
           "no recovery or temporary artifacts remain after successful saves",
