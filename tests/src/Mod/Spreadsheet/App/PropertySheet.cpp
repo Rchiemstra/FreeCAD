@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <ostream>
@@ -21,6 +22,7 @@
 #include <App/Property.h>
 #include <App/PropertyStandard.h>
 #include <App/Transactions.h>
+#include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Mod/Spreadsheet/App/Sheet.h>
 #include <Mod/Spreadsheet/App/PropertySheet.h>
@@ -588,4 +590,245 @@ TEST(PropertySheetRegistryTest, withdrawalReleasesGilForRename)
     EXPECT_FALSE(probe->visitorFailed);
     EXPECT_FALSE(probe->removalFailed);
     EXPECT_NE(target->getPropertyByName("Moved"), nullptr);
+}
+
+namespace
+{
+class HookedCellExpression final: public App::Expression
+{
+public:
+    HookedCellExpression(const App::DocumentObject* owner, std::function<void()> hook)
+        : App::Expression(owner)
+        , hook(std::move(hook))
+    {}
+
+    App::ExpressionPtr simplify() const override
+    {
+        return copy();
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        return new HookedCellExpression(getOwner(), {});
+    }
+
+    void _toString(std::ostream& ss, bool, int) const override
+    {
+        ss << "1";
+    }
+
+    Py::Object _getPyValue() const override
+    {
+        return Py::Object();
+    }
+
+    bool _relabeledDocument(const std::string&,
+                            const std::string&,
+                            App::ExpressionVisitor&) override
+    {
+        if (const auto local = hook) {
+            local();
+        }
+        return false;
+    }
+
+private:
+    std::function<void()> hook;
+};
+
+class BlockingRemovedSheetExpression final: public App::Expression
+{
+public:
+    BlockingRemovedSheetExpression(const App::DocumentObject* owner,
+                                   std::shared_ptr<SheetSnapshotProbe> probe)
+        : App::Expression(owner)
+        , probe(std::move(probe))
+    {}
+
+    ~BlockingRemovedSheetExpression() override
+    {
+        auto local = probe;
+        if (blocked.load()) {
+            std::lock_guard lock(local->mutex);
+            local->expressionDestroyed = true;
+            local->changed.notify_all();
+        }
+    }
+
+    App::ExpressionPtr simplify() const override
+    {
+        return copy();
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        return new BlockingRemovedSheetExpression(getOwner(), probe);
+    }
+
+    void _toString(std::ostream& ss, bool, int) const override
+    {
+        ss << "1";
+    }
+
+    Py::Object _getPyValue() const override
+    {
+        return Py::Object();
+    }
+
+    bool _relabeledDocument(const std::string&,
+                            const std::string&,
+                            App::ExpressionVisitor&) override
+    {
+        auto local = probe;
+        std::unique_lock lock(local->mutex);
+        blocked = true;
+        local->visitEntered = true;
+        local->changed.notify_all();
+        local->changed.wait(lock, [&] { return local->releaseVisit; });
+        if (local->expressionDestroyed) {
+            throw Base::RuntimeError("sheet owner destroyed during visit");
+        }
+        return false;
+    }
+
+private:
+    std::shared_ptr<SheetSnapshotProbe> probe;
+    std::atomic<bool> blocked {false};
+};
+}  // namespace
+
+TEST(PropertySheetRegistryTest, attachedSheetRemovalOnAnotherThreadIsRefusedDuringCellCallback)
+{
+    tests::initApplication();
+    auto& application = App::GetApplication();
+    const std::string docName =
+        application.getUniqueDocumentName("PropertySheetAttachedRemoval");
+    auto* doc = application.newDocument(docName.c_str());
+    ASSERT_NE(doc, nullptr);
+    const auto closeDocument = qScopeGuard([&] { application.closeDocument(docName.c_str()); });
+    auto* sheet = freecad_cast<Spreadsheet::Sheet*>(
+        doc->addObject("Spreadsheet::Sheet", "Sheet")
+    );
+    ASSERT_NE(sheet, nullptr);
+    doc->Label.setValue(std::string(doc->Label.getValue()) + "-relabeled");
+    const std::string sheetName = sheet->getNameInDocument();
+
+    int calls = 0;
+    std::string refusal;
+    std::map<App::ObjectIdentifier, App::ExpressionPtr> expressions;
+    expressions.emplace(
+        App::ObjectIdentifier(sheet, std::string("A1")),
+        std::make_unique<HookedCellExpression>(sheet, [&] {
+            ++calls;
+            std::thread other([&] {
+                try {
+                    doc->removeObject(sheetName.c_str());
+                }
+                catch (const Base::Exception& e) {
+                    refusal = e.what();
+                }
+            });
+            other.join();
+            EXPECT_NE(doc->getObject(sheetName.c_str()), nullptr);
+        })
+    );
+    sheet->getCells()->setExpressions(std::move(expressions));
+
+    EXPECT_NO_THROW(application.signalRelabelDocument(*doc));
+    EXPECT_EQ(calls, 1);
+    EXPECT_NE(refusal.find("in use by an external link"), std::string::npos) << refusal;
+    EXPECT_NO_THROW(doc->removeObject(sheetName.c_str()));
+    EXPECT_EQ(doc->getObject(sheetName.c_str()), nullptr);
+}
+
+TEST(PropertySheetRegistryTest, removedSheetHistoryPurgeWaitsForCellCallback)
+{
+    tests::initApplication();
+    auto& application = App::GetApplication();
+    const std::string docName =
+        application.getUniqueDocumentName("PropertySheetRemovedPurge");
+    auto* doc = application.newDocument(docName.c_str());
+    ASSERT_NE(doc, nullptr);
+    const auto closeDocument = qScopeGuard([&] { application.closeDocument(docName.c_str()); });
+    auto* sheet = freecad_cast<Spreadsheet::Sheet*>(
+        doc->addObject("Spreadsheet::Sheet", "Sheet")
+    );
+    ASSERT_NE(sheet, nullptr);
+    doc->Label.setValue(std::string(doc->Label.getValue()) + "-relabeled");
+    const std::string sheetName = sheet->getNameInDocument();
+
+    auto probe = std::make_shared<SheetSnapshotProbe>();
+    std::map<App::ObjectIdentifier, App::ExpressionPtr> expressions;
+    expressions.emplace(
+        App::ObjectIdentifier(sheet, std::string("A1")),
+        std::make_unique<BlockingRemovedSheetExpression>(sheet, probe)
+    );
+    sheet->getCells()->setExpressions(std::move(expressions));
+    doc->openTransaction("remove sheet");
+    doc->removeObject(sheetName.c_str());
+    doc->commitTransaction();
+
+    activeSheetSnapshotProbe.store(probe.get(), std::memory_order_release);
+    App::registerExpressionContainerWithdrawWaitHook(sheetSnapshotWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+        activeSheetSnapshotProbe.store(nullptr, std::memory_order_release);
+    });
+
+    bool visitorFailed = false;
+    std::thread visitor([&] {
+        try {
+            App::GetApplication().signalRelabelDocument(*doc);
+        }
+        catch (...) {
+            visitorFailed = true;
+        }
+    });
+    bool entered = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        entered = probe->changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return probe->visitEntered;
+        });
+        if (!entered) {
+            probe->releaseVisit = true;
+            probe->changed.notify_all();
+        }
+    }
+    if (!entered) {
+        visitor.join();
+        FAIL() << "visit did not enter";
+    }
+
+    std::thread remover([&] {
+        doc->clearUndos();
+        std::lock_guard lock(probe->mutex);
+        probe->removalFinished = true;
+        probe->changed.notify_all();
+    });
+    bool observed = false;
+    bool waited = false;
+    bool finishedBeforeRelease = false;
+    bool destroyedBeforeWithdrawal = false;
+    {
+        std::unique_lock lock(probe->mutex);
+        observed = probe->changed.wait_for(lock, std::chrono::seconds(30), [&] {
+            return probe->withdrawalWaited || probe->removalFinished;
+        });
+        waited = probe->withdrawalWaited;
+        finishedBeforeRelease = probe->removalFinished;
+        destroyedBeforeWithdrawal = probe->destroyedBeforeWithdrawal;
+        probe->releaseVisit = true;
+        probe->changed.notify_all();
+    }
+    visitor.join();
+    remover.join();
+
+    EXPECT_TRUE(observed);
+    EXPECT_TRUE(waited);
+    EXPECT_FALSE(finishedBeforeRelease);
+    EXPECT_FALSE(destroyedBeforeWithdrawal);
+    EXPECT_FALSE(visitorFailed);
 }

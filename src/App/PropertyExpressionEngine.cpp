@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <thread>
 #include <vector>
@@ -42,6 +43,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Base/Tools.h>
@@ -70,15 +72,22 @@ namespace
 // Tracks every living PropertyExpressionContainer, including undo/redo
 // snapshots. The mutex protects the registry only and is never held while a
 // callback runs. A visit works on a snapshot and skips entries that were
-// withdrawn in the meantime. It does not pin attached owners: that still
-// needs the owner/document admission.
+// withdrawn in the meantime. An attached owner is held by a document read
+// while its callback runs, so it cannot be removed or closed meanwhile.
 class ExpressionContainerRegistry
 {
+    struct Visitor
+    {
+        std::thread::id thread;
+        bool hasRead = false;
+        bool operator==(const Visitor&) const = default;
+    };
+
     struct Record
     {
         std::uint64_t serial = 0;
         bool detached = false;
-        std::vector<std::thread::id> visitors;
+        std::vector<Visitor> visitors;
     };
 
 public:
@@ -91,7 +100,7 @@ public:
     }
 
     // A detached copy is only touched by its own callbacks. Its withdrawal
-    // waits for a visit on another thread; attached owners never wait.
+    // waits for any visit on another thread.
     void markDetached(PropertyExpressionContainer* container)
     {
         std::lock_guard lock(mutex);
@@ -113,22 +122,45 @@ public:
         records.erase(found);
         const auto self = std::this_thread::get_id();
         const auto mayLeave = [&] {
-            return !record->detached
-                || std::ranges::all_of(record->visitors, [&](auto id) { return id == self; });
+            return std::ranges::all_of(record->visitors, [&](const Visitor& visitor) {
+                return visitor.thread == self || (!record->detached && visitor.hasRead);
+            });
         };
         if (!mayLeave()) {
-            // A caller such as Document::clearUndos() may hold the GIL, while
-            // a visiting rename needs it for expression dependency lookups.
-            if (Py_IsInitialized() && PyGILState_Check()) {
-                releaseGil.emplace();
+            waitForVisitors(lock, releaseGil, mayLeave);
+        }
+    }
+
+    // A removed owner is not held by a document read, so withdraw every
+    // container it owns before its destructor starts and wait for other visitors.
+    void withdrawOwner(const PropertyContainer* owner)
+    {
+        std::vector<PropertyExpressionContainer*> owned;
+        owner->visitProperties([&](Property* property) {
+            if (auto* container = dynamic_cast<PropertyExpressionContainer*>(property)) {
+                owned.push_back(container);
             }
-#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
-            // Runs under the registry mutex: it must only notify.
-            if (const auto hook = _withdrawWaitHook.load(std::memory_order_acquire)) {
-                hook();
+        });
+        std::optional<Base::PyGILStateRelease> releaseGil;
+        std::unique_lock lock(mutex);
+        std::vector<std::shared_ptr<Record>> withdrawn;
+        withdrawn.reserve(owned.size());
+        for (auto* container : owned) {
+            if (const auto found = records.find(container); found != records.end()) {
+                withdrawn.push_back(found->second);
+                records.erase(found);
             }
-#endif
-            released.wait(lock, mayLeave);
+        }
+        const auto self = std::this_thread::get_id();
+        const auto mayLeave = [&] {
+            return std::ranges::all_of(withdrawn, [&](const auto& record) {
+                return std::ranges::all_of(record->visitors, [&](const Visitor& visitor) {
+                    return visitor.thread == self;
+                });
+            });
+        };
+        if (!mayLeave()) {
+            waitForVisitors(lock, releaseGil, mayLeave);
         }
     }
 
@@ -146,6 +178,32 @@ public:
             }
         }
         for (const auto& [container, serial] : entries) {
+            // The owner address is only a key: the owner may be in destruction.
+            const DocumentObject* key = nullptr;
+            {
+                std::lock_guard lock(mutex);
+                const auto found = records.find(container);
+                if (found == records.end() || found->second->serial != serial) {
+                    continue;
+                }
+                if (!found->second->detached) {
+                    key = static_cast<const DocumentObject*>(container->getContainer());
+                }
+            }
+            // Outside the registry mutex: the read takes the document locks.
+            std::shared_ptr<DocumentObject> read;
+            if (const auto attachment = key ? Internal::recomputeObjectAttachment(key)
+                                            : std::nullopt) {
+                const std::weak_ptr<Internal::CollaborationServiceLifetimeGate> never;
+                if (attachment->lifetimeGate.owner_before(never)
+                    || never.owner_before(attachment->lifetimeGate)) {
+                    read = DocumentObject::retainAttachedObject(key);
+                    if (!read) {
+                        continue;  // Removal has begun, or the document is gone.
+                    }
+                }
+            }
+            const Visitor entry {std::this_thread::get_id(), static_cast<bool>(read)};
             std::shared_ptr<Record> lease;
             {
                 std::lock_guard lock(mutex);
@@ -153,22 +211,68 @@ public:
                 if (found == records.end() || found->second->serial != serial) {
                     continue;
                 }
-                // Always recorded: a copy may be marked detached during the visit.
+                // The address may have been given to a new object meanwhile.
+                if (read
+                    && static_cast<const PropertyContainer*>(read.get())
+                        != container->getContainer()) {
+                    continue;
+                }
+                // Always recorded: a copy may be marked detached during the visit,
+                // and unpinned visits must always be waited for on withdrawal.
                 lease = found->second;
-                lease->visitors.push_back(std::this_thread::get_id());
+                lease->visitors.push_back(entry);
             }
-            Base::ScopeGuard release([&] {
-                std::lock_guard lock(mutex);
-                // Remove exactly one entry: visits of one thread may nest.
-                const auto self = std::ranges::find(lease->visitors, std::this_thread::get_id());
-                lease->visitors.erase(self);
-                released.notify_all();
-            });
+            // Declared after the read: the lease ends first, the read last.
+            Base::ScopeGuard release([&] { releaseVisit(*lease, entry); });
             callback(*container);
         }
     }
 
 private:
+    void releaseVisit(Record& lease, const Visitor& entry)
+    {
+        std::lock_guard lock(mutex);
+        // Remove exactly one entry: visits of one thread may nest.
+        const auto self = std::ranges::find(lease.visitors, entry);
+        lease.visitors.erase(self);
+        released.notify_all();
+    }
+
+    void waitForVisitors(std::unique_lock<std::mutex>& lock,
+                         std::optional<Base::PyGILStateRelease>& releaseGil,
+                         const std::function<bool()>& mayLeave)
+    {
+        // A caller such as Document::clearUndos() may hold the GIL, while
+        // a visiting rename needs it for expression dependency lookups.
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            releaseGil.emplace();
+        }
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        // Runs under the registry mutex: it must only notify.
+        if (const auto hook = _withdrawWaitHook.load(std::memory_order_acquire)) {
+            hook();
+        }
+#endif
+        // A visitor may be blocked on a notification marshalled to the GUI
+        // thread. That thread must keep serving those tasks while it waits, or
+        // both sides wait for each other. Without a service hook (headless),
+        // wait for the release event itself.
+        constexpr auto serviceSlice = std::chrono::milliseconds(2);
+        const bool onMainThread = MainThreadSignalConfig::isMainThread();
+        while (!mayLeave()) {
+            if (!onMainThread) {
+                released.wait(lock, mayLeave);
+                continue;
+            }
+            lock.unlock();
+            const bool serviced = MainThreadSignalConfig::serviceMarshalledTasks(serviceSlice);
+            lock.lock();
+            if (!serviced) {
+                released.wait(lock, mayLeave);
+            }
+        }
+    }
+
     std::mutex mutex;
     std::condition_variable released;
     std::map<PropertyExpressionContainer*, std::shared_ptr<Record>> records;
@@ -282,6 +386,11 @@ PropertyExpressionContainer::~PropertyExpressionContainer()
 void PropertyExpressionContainer::withdrawExpressionContainer()
 {
     expressionContainers().withdraw(this);
+}
+
+void PropertyExpressionContainer::withdrawOwner(const PropertyContainer* owner)
+{
+    expressionContainers().withdrawOwner(owner);
 }
 
 void PropertyExpressionContainer::markTransactionSnapshot(Property* copy)

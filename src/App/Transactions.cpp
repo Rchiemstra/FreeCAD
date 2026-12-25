@@ -56,6 +56,11 @@ Transaction::Transaction(int id)
     transID = id;
 }
 
+void Transaction::withdrawExpressionOwner(const TransactionalObject* object)
+{
+    PropertyExpressionContainer::withdrawOwner(object);
+}
+
 Transaction::~Transaction()
 {
     auto& index = _Objects.get<0>();
@@ -98,6 +103,7 @@ Transaction::~Transaction()
                     }
                 }
                 if (!retained) {
+                    withdrawExpressionOwner(It.first);
                     delete It.first;
                 }
             }
@@ -269,6 +275,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                             const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object))
                                 ->setStatus(ObjectStatus::Destroy, true);
                         }
+                        withdrawExpressionOwner(object);
                         delete object;
                     }
                 }
@@ -500,6 +507,7 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
             auto first = pos->first;
             index.erase(pos);
             delete second;
+            withdrawExpressionOwner(first);
             delete first;
         }
         else {
