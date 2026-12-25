@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -152,11 +153,13 @@ QStatusBar* commandStatusBar(const App::DocumentCommandHandle& command)
 void scheduleDocumentCommandStatusRefresh(
     App::DocumentCommandHandle command,
     QPointer<DocumentCommandProgress> progress = {},
-    int delay = 100)
+    int delay = 100,
+    std::function<void()> onTerminal = {}
+)
 {
     // Do not flash the indicator for fast edits. Share the existing completion
     // check and observe copied state only, without advancing the command.
-    scheduleGuiSingleShot(delay, [command, progress]() mutable {
+    scheduleGuiSingleShot(delay, [command, progress, onTerminal = std::move(onTerminal)]() mutable {
         const auto snapshot = command.status();
         if (snapshot.terminal()) {
             if (progress) {
@@ -170,6 +173,9 @@ void scheduleDocumentCommandStatusRefresh(
                     App::documentCommandStateName(snapshot.state),
                     snapshot.diagnostic.empty() ? "no diagnostic was provided"
                                                 : snapshot.diagnostic.c_str());
+            }
+            if (onTerminal) {
+                onTerminal();
             }
             return;
         }
@@ -190,7 +196,7 @@ void scheduleDocumentCommandStatusRefresh(
             progress->deleteLater();
             progress = nullptr;
         }
-        scheduleDocumentCommandStatusRefresh(command, progress, 50);
+        scheduleDocumentCommandStatusRefresh(command, progress, 50, std::move(onTerminal));
     });
 }
 
@@ -840,17 +846,31 @@ bool prepareDocumentForImmediateSave(App::Document& document, const bool skipRec
     return true;
 }
 
-App::DocumentCommandSubmitOutcome submitDocumentRecompute(
+static App::DocumentCommandSubmitOutcome submitDocumentRecomputeWithCompletion(
     App::Document& document,
-    const DocumentRecomputeSubmitRequest& request)
+    const DocumentRecomputeSubmitRequest& request,
+    std::function<void()> onTerminal
+)
 {
     auto command = makeDocumentRecomputeCommand(document, request);
     const auto outcome = document.executionHandle().trySubmit(std::move(command));
     if (outcome.accepted() && outcome.commandId != 0) {
         scheduleDocumentCommandStatusRefresh(
-            App::DocumentCommandHandle(outcome.commandId, document.executionHandle().identity()));
+            App::DocumentCommandHandle(outcome.commandId, document.executionHandle().identity()),
+            {},
+            100,
+            std::move(onTerminal)
+        );
     }
     return outcome;
+}
+
+App::DocumentCommandSubmitOutcome submitDocumentRecompute(
+    App::Document& document,
+    const DocumentRecomputeSubmitRequest& request
+)
+{
+    return submitDocumentRecomputeWithCompletion(document, request, {});
 }
 
 App::DocumentCommandSubmitOutcome submitDocumentRecomputeObjects(
@@ -884,6 +904,63 @@ bool requestDocumentRecompute(
 
     reportDocumentCommandSubmitBlocked(document, outcome, quiet);
     return false;
+}
+
+namespace
+{
+
+struct DocumentRecomputeGroup
+{
+    std::string documentName;
+    App::DocumentRevisionIdentityBinding documentIdentity;
+    DocumentRecomputeSubmitRequest request;
+};
+
+bool submitNextDocumentRecompute(
+    std::shared_ptr<std::vector<DocumentRecomputeGroup>> groups,
+    std::size_t index
+)
+{
+    for (; index < groups->size(); ++index) {
+        auto group = std::move((*groups)[index]);
+        auto* document = App::GetApplication().getDocument(group.documentName.c_str());
+        if (!document || document->executionHandle().identity() != group.documentIdentity) {
+            continue;
+        }
+        const auto outcome
+            = submitDocumentRecomputeWithCompletion(*document, group.request, [groups, index]() {
+                  submitNextDocumentRecompute(groups, index + 1);
+              });
+        if (outcome.accepted()) {
+            return true;
+        }
+        reportDocumentCommandSubmitBlocked(*document, outcome);
+    }
+    return false;
+}
+
+}  // namespace
+
+bool requestDocumentRecomputeByDocument(const std::vector<App::DocumentObject*>& objects)
+{
+    auto groups = std::make_shared<std::vector<DocumentRecomputeGroup>>();
+    std::map<std::string, std::size_t> groupByDocument;
+    for (auto* object : objects) {
+        if (!object || !object->isAttachedToDocument()) {
+            continue;
+        }
+        auto* document = object->getDocument();
+        const std::string documentName = document->getName();
+        const auto [it, inserted] = groupByDocument.try_emplace(documentName, groups->size());
+        if (inserted) {
+            groups->push_back({documentName, document->executionHandle().identity(), {}});
+        }
+        (*groups)[it->second].request.featureIds.emplace_back(object->getNameInDocument());
+    }
+    if (groups->empty()) {
+        return false;
+    }
+    return submitNextDocumentRecompute(std::move(groups), 0);
 }
 
 }  // namespace Gui

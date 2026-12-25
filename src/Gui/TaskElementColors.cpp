@@ -223,7 +223,9 @@ public:
         if (touched && ui->recompute->isChecked()) {
             auto obj = vp->getObject();
             obj->touch();
-            requestDocumentRecompute(*obj->getDocument(), obj->getInListRecursive());
+            auto targets = obj->getInListRecursive();
+            targets.insert(targets.begin(), obj);
+            requestDocumentRecomputeByDocument(targets);
             touched = false;
         }
 
