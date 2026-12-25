@@ -15,7 +15,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -50,6 +49,14 @@ public:
     {
         return manager.finish(std::move(result));
     }
+
+    static std::optional<GeometryJobStatus> waitForTerminal(
+        GeometryJobManager& manager,
+        GeometryJobId id,
+        std::chrono::steady_clock::time_point deadline)
+    {
+        return manager.waitForTerminal(id, deadline);
+    }
 };
 
 }  // namespace App::Internal
@@ -82,27 +89,6 @@ GeometryJobRequest request(std::string key,
     value.coalescing = coalescing;
     value.deadline = std::chrono::steady_clock::now() + 2s;
     return value;
-}
-
-std::optional<GeometryJobStatus> waitForTerminal(GeometryJobManager& manager,
-                                                 GeometryJobId id,
-                                                 std::chrono::milliseconds timeout = 2s)
-{
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline) {
-        auto snapshot = manager.status(id);
-        if (snapshot
-            && (snapshot->state == GeometryJobState::Completed
-                || snapshot->state == GeometryJobState::Cancelled
-                || snapshot->state == GeometryJobState::DeadlineExceeded
-                || snapshot->state == GeometryJobState::WorkerCrashed
-                || snapshot->state == GeometryJobState::WorkerOutOfMemory
-                || snapshot->state == GeometryJobState::Failed)) {
-            return snapshot;
-        }
-        std::this_thread::sleep_for(1ms);
-    }
-    return std::nullopt;
 }
 
 GeometryJobResult completed(GeometryJobId id)
@@ -338,18 +324,24 @@ TEST(GeometryJobManagerTest, expiresQueuedAndRunningDeadlinesWithoutPollingDepen
     auto queuedRequest = request("queued-deadline");
     queuedRequest.deadline = std::chrono::steady_clock::now() + 30ms;
     const auto queuedId = manager.submit(std::move(queuedRequest));
-    auto queuedTerminal = waitForTerminal(manager, queuedId);
+    const auto queuedWaitDeadline = std::chrono::steady_clock::now() + 2s;
+    auto queuedTerminal = Internal::GeometryJobManagerTestAccess::waitForTerminal(
+        manager, queuedId, queuedWaitDeadline);
     ASSERT_TRUE(queuedTerminal.has_value());
     EXPECT_EQ(queuedTerminal->state, GeometryJobState::DeadlineExceeded);
+    EXPECT_LT(std::chrono::steady_clock::now(), queuedWaitDeadline);
     EXPECT_EQ(manager.queuedCount(), 0U);
 
     auto runningRequest = request("running-deadline");
     runningRequest.deadline = std::chrono::steady_clock::now() + 30ms;
     const auto runningId = manager.submit(std::move(runningRequest));
     ASSERT_TRUE(Internal::GeometryJobManagerTestAccess::takeNext(manager).has_value());
-    auto runningTerminal = waitForTerminal(manager, runningId);
+    const auto runningWaitDeadline = std::chrono::steady_clock::now() + 2s;
+    auto runningTerminal = Internal::GeometryJobManagerTestAccess::waitForTerminal(
+        manager, runningId, runningWaitDeadline);
     ASSERT_TRUE(runningTerminal.has_value());
     EXPECT_EQ(runningTerminal->state, GeometryJobState::DeadlineExceeded);
+    EXPECT_LT(std::chrono::steady_clock::now(), runningWaitDeadline);
     EXPECT_TRUE(runningTerminal->cancellationRequested);
     EXPECT_EQ(manager.activeCount(), 0U);
     EXPECT_FALSE(Internal::GeometryJobManagerTestAccess::finish(
