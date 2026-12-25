@@ -48,8 +48,10 @@
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentExecutionStall.h>
 #include <App/DocumentWouldBlock.h>
+#include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
 #include <App/RecoverySnapshot.h>
+#include <App/ScopedDocumentMutation.h>
 #include <App/DocumentObject.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
@@ -61,6 +63,7 @@
 #include <Gui/EditorView.h>
 #include <Gui/MainWindow.h>
 #include <Gui/MDIView.h>
+#include <Gui/Selection/Selection.h>
 #include <Gui/TextEdit.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <src/App/InitApplication.h>
@@ -150,6 +153,56 @@ public:
 
 private:
     std::function<void()> callback;
+};
+
+class HeldRecomputeFeature: public App::FeatureTest
+{
+public:
+    bool canRecomputeOnWorker() const override
+    {
+        const App::Document* document = getDocument();
+        if (!armed.load(std::memory_order_acquire) || !document
+            || !document->isCollaborationOwnerThread()) {
+            return false;
+        }
+        std::unique_lock lock(mutex);
+        started = true;
+        changed.notify_all();
+        changed.wait(lock, [this] { return released; });
+        return false;
+    }
+
+    void arm()
+    {
+        {
+            std::lock_guard lock(mutex);
+            started = false;
+            released = false;
+        }
+        armed.store(true, std::memory_order_release);
+    }
+
+    bool waitUntilStarted(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, timeout, [this] { return started; });
+    }
+
+    void release()
+    {
+        {
+            std::lock_guard lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+    }
+
+private:
+    mutable std::mutex mutex;
+    mutable std::condition_variable changed;
+    mutable bool started {false};
+    mutable bool released {false};
+    std::atomic_bool armed {false};
 };
 
 class CloseAllDocumentsTest: public ::testing::Test
@@ -386,6 +439,280 @@ protected:
             return;
         }
         target->click();
+    }
+
+    [[nodiscard]] static auto shortenGuiSyncAdmissionTimeout(const long timeoutMs = 20)
+    {
+        auto preferences = App::GetApplication().GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Document"
+        );
+        const long previous = preferences->GetInt("GuiSyncAdmissionTimeoutMs", 500);
+        preferences->SetInt("GuiSyncAdmissionTimeoutMs", timeoutMs);
+        return qScopeGuard([preferences, previous] {
+            preferences->SetInt("GuiSyncAdmissionTimeoutMs", previous);
+        });
+    }
+
+    static bool waitForLaneIdle(App::DocumentExecutionLane* lane)
+    {
+        if (!lane) {
+            ADD_FAILURE() << "document execution lane is missing";
+            return false;
+        }
+        struct IdleWait
+        {
+            QEventLoop loop;
+            std::atomic_bool reached {false};
+        };
+        auto wait = std::make_shared<IdleWait>();
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(10)), &wait->loop, &QEventLoop::quit);
+        try {
+            const auto idle = lane->postToOwnerWhenIdle([wait] {
+                QMetaObject::invokeMethod(
+                    &wait->loop,
+                    [wait] {
+                        wait->reached.store(true, std::memory_order_release);
+                        wait->loop.quit();
+                    },
+                    Qt::QueuedConnection
+                );
+            });
+            static_cast<void>(idle);
+            wait->loop.exec();
+        }
+        catch (const std::exception& error) {
+            ADD_FAILURE() << "could not wait for the document execution lane: " << error.what();
+            return false;
+        }
+        const bool laneIdle = wait->reached.load(std::memory_order_acquire);
+        if (!laneIdle) {
+            ADD_FAILURE() << "document execution lane did not become idle";
+        }
+        return laneIdle;
+    }
+
+    static bool waitForBlockerStarted(HeldRecomputeFeature* blocker)
+    {
+        struct BlockerWait
+        {
+            QEventLoop loop;
+            std::atomic_bool started {false};
+        };
+        auto wait = std::make_shared<BlockerWait>();
+        std::thread waiter([wait, blocker] {
+            const bool started = blocker->waitUntilStarted(
+                tests::scaledTimeout(std::chrono::seconds(5))
+            );
+            wait->started.store(started, std::memory_order_release);
+            QMetaObject::invokeMethod(&wait->loop, [wait] { wait->loop.quit(); }, Qt::QueuedConnection);
+        });
+        wait->loop.exec();
+        waiter.join();
+        return wait->started.load(std::memory_order_acquire);
+    }
+
+    void expectNoOpenTransaction(App::Document& document, const char* context)
+    {
+        auto& application = App::GetApplication();
+        EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction) << context;
+        EXPECT_EQ(document.getBookedTransactionID(), App::NullTransaction) << context;
+        EXPECT_FALSE(document.hasPendingTransaction()) << context;
+    }
+
+    void expectDocumentTransactionUsable(App::Document& document, App::DocumentObject* target)
+    {
+        ASSERT_NE(target, nullptr);
+        auto& application = App::GetApplication();
+        const int transactionId = document.openTransaction("After held recompute");
+        ASSERT_NE(transactionId, App::NullTransaction);
+        EXPECT_TRUE(application.transactionIsActive(transactionId));
+        target->Label.setValue("after held recompute");
+        ASSERT_TRUE(document.hasPendingTransaction());
+        document.commitTransaction();
+        EXPECT_FALSE(application.transactionIsActive(transactionId));
+        EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+        EXPECT_EQ(document.getBookedTransactionID(), App::NullTransaction);
+        EXPECT_FALSE(document.hasPendingTransaction());
+        EXPECT_STREQ(target->Label.getValue(), "after held recompute");
+    }
+
+    // A document with a feature whose recompute stays held until the blocker is released.
+    struct HeldDocument
+    {
+        HeldDocument() = default;
+        HeldDocument(const HeldDocument&) = delete;
+        HeldDocument& operator=(const HeldDocument&) = delete;
+
+        ~HeldDocument()
+        {
+            if (blocker && !released) {
+                blocker->release();
+            }
+            if (lane && !idle && App::GetApplication().getDocument(name.c_str())) {
+                waitForLaneIdle(lane);
+            }
+        }
+
+        // Let the held recompute finish and wait until the lane has run all queued work.
+        [[nodiscard]] bool releaseAndWaitIdle()
+        {
+            blocker->release();
+            released = true;
+            idle = waitForLaneIdle(lane);
+            return idle;
+        }
+
+        std::string name;
+        App::Document* document {nullptr};
+        App::DocumentObject* target {nullptr};
+        HeldRecomputeFeature* blocker {nullptr};
+        App::DocumentExecutionLane* lane {nullptr};
+        Gui::Command* command {nullptr};
+        std::shared_ptr<void> restoreTimeout;  // restores the admission timeout when destroyed
+        bool released {false};
+        bool idle {false};
+    };
+
+    // Counts the commit and abort signals of one document.
+    struct CloseCounters
+    {
+        explicit CloseCounters(App::Document& document)
+            : commitConnection(document.signalCommitTransaction.connect([this](const App::Document&) {
+                ++commits;
+            }))
+            , abortConnection(document.signalAbortTransaction.connect([this](const App::Document&) {
+                ++aborts;
+            }))
+        {}
+
+        std::atomic<int> commits {0};
+        std::atomic<int> aborts {0};
+        fastsignals::scoped_connection commitConnection;
+        fastsignals::scoped_connection abortConnection;
+    };
+
+    void startHeldDocument(HeldDocument& held, const char* prefix)
+    {
+        auto& application = App::GetApplication();
+        held.document = createDocument(prefix);
+        ASSERT_NE(held.document, nullptr);
+        held.name = held.document->getName();
+        if (const int existing = application.getGlobalTransaction();
+            existing != App::NullTransaction) {
+            ASSERT_TRUE(application.abortTransaction(existing));
+        }
+        held.target = held.document->addObject("App::FeatureTest", "TransactionTarget");
+        ASSERT_NE(held.target, nullptr);
+        held.target->Label.setValue("before");
+        auto* blocker = new HeldRecomputeFeature;
+        ASSERT_TRUE(held.document->addObject(blocker, "BlockingRecompute"));
+        blocker->arm();
+        held.blocker = blocker;
+        auto* guiDocument = Gui::Application::Instance->getDocument(held.document);
+        ASSERT_NE(guiDocument, nullptr);
+        Gui::Application::Instance->setActiveDocument(guiDocument);
+        ASSERT_EQ(Gui::Application::Instance->activeDocument(), guiDocument);
+        held.lane = held.document->executionLane();
+        ASSERT_NE(held.lane, nullptr);
+        held.document->clearUndos();
+        held.document->purgeTouched();
+        // Make the GUI call give up quickly, so the busy lane is reached.
+        auto guard = shortenGuiSyncAdmissionTimeout();
+        held.restoreTimeout = std::make_shared<decltype(guard)>(std::move(guard));
+        ASSERT_TRUE(waitForLaneIdle(held.lane));
+    }
+
+    // Open a command transaction, change the label and start the held recompute.
+    void openCommandAndHoldRecompute(HeldDocument& held, const char* transactionName, int& opened)
+    {
+        held.command = Gui::Application::Instance->commandManager().getCommandByName("Std_Refresh");
+        ASSERT_NE(held.command, nullptr);
+        opened = held.command->openCommand(transactionName);
+        ASSERT_NE(opened, App::NullTransaction);
+        ASSERT_EQ(held.command->transactionID(), opened);
+        held.target->Label.setValue("changed");
+        held.blocker->touch();
+        Gui::Command::updateActive();
+        ASSERT_TRUE(waitForBlockerStarted(held.blocker));
+    }
+
+    // The close of \p id is queued: nothing is closed yet, the name stays registered.
+    static void expectCloseQueued(HeldDocument& held, int id, const char* transactionName)
+    {
+        auto& application = App::GetApplication();
+        EXPECT_TRUE(application.transactionIsActive(id));
+        EXPECT_EQ(application.getTransactionName(id), transactionName);
+        EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+        EXPECT_EQ(held.document->getBookedTransactionID(), id);
+        EXPECT_TRUE(held.document->hasPendingTransaction());
+    }
+
+    static void expectTransactionClosed(HeldDocument& held, int id)
+    {
+        EXPECT_FALSE(App::GetApplication().transactionIsActive(id));
+        EXPECT_EQ(App::GetApplication().getGlobalTransaction(), App::NullTransaction);
+        EXPECT_EQ(held.document->getBookedTransactionID(), App::NullTransaction);
+        EXPECT_FALSE(held.document->hasPendingTransaction());
+    }
+
+    void runHeldRecomputeCommand(const char* prefix, const char* commandName, bool withSelection)
+    {
+        HeldDocument held;
+        startHeldDocument(held, prefix);
+        ASSERT_NE(held.blocker, nullptr);
+        auto& application = App::GetApplication();
+        auto documentPreferences = application.GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Document"
+        );
+        // The old preference must not bring the transaction back.
+        const bool previousTransactionOnRecompute
+            = documentPreferences->GetBool("TransactionOnRecompute", false);
+        documentPreferences->SetBool("TransactionOnRecompute", true);
+        const auto restoreTransactionOnRecompute = qScopeGuard([&] {
+            documentPreferences->SetBool("TransactionOnRecompute", previousTransactionOnRecompute);
+        });
+        Gui::Selection().clearSelection();
+        const auto clearSelection = qScopeGuard([] { Gui::Selection().clearSelection(); });
+        held.blocker->touch();
+        ASSERT_TRUE(held.document->mustExecute());
+        if (withSelection) {
+            ASSERT_TRUE(
+                Gui::Selection().addSelection(held.document->getName(), held.blocker->getNameInDocument())
+            );
+        }
+        expectNoOpenTransaction(*held.document, "before recompute command");
+        auto& commandManager = Gui::Application::Instance->commandManager();
+        if (std::string(commandName) == "Std_Refresh") {
+            if (auto* existing = commandManager.getCommandByName(commandName)) {
+                commandManager.removeCommand(existing);
+                Gui::CreateDocCommands();
+            }
+        }
+        auto* command = commandManager.getCommandByName(commandName);
+        ASSERT_NE(command, nullptr);
+        ASSERT_TRUE(command->isActive());
+        command->invoke(0);
+        ASSERT_TRUE(waitForBlockerStarted(held.blocker))
+            << "recompute did not reach the held feature";
+        expectNoOpenTransaction(*held.document, "after recompute command returned");
+        ASSERT_TRUE(held.releaseAndWaitIdle());
+        expectDocumentTransactionUsable(*held.document, held.target);
+    }
+
+    void runHeldRecomputeSave()
+    {
+        HeldDocument held;
+        startHeldDocument(held, "HeldRecomputeSave");
+        ASSERT_NE(held.blocker, nullptr);
+        held.blocker->touch();
+        ASSERT_TRUE(held.document->mustExecute());
+        expectNoOpenTransaction(*held.document, "before immediate save");
+        EXPECT_FALSE(Gui::prepareDocumentForImmediateSave(*held.document, false));
+        ASSERT_TRUE(waitForBlockerStarted(held.blocker))
+            << "save recompute did not reach the held feature";
+        expectNoOpenTransaction(*held.document, "after immediate save returned");
+        ASSERT_TRUE(held.releaseAndWaitIdle());
+        expectDocumentTransactionUsable(*held.document, held.target);
     }
 
     Gui::MainWindow* window {nullptr};
@@ -1585,153 +1912,306 @@ TEST_F(CloseAllDocumentsTest, stalledSubmitDocumentCloseClearsPendingSaveAndWait
     EXPECT_TRUE(window->isVisible());
 }
 
-TEST_F(CloseAllDocumentsTest, busyLaneCloseKeepsTransactionState)
+TEST_F(CloseAllDocumentsTest, busyLaneQueuesCloseOfGlobalTransaction)
 {
-    registerStalledLaneAdapter();
-    StalledLaneStop = std::stop_source {};
-    {
-        std::lock_guard lock(StalledLaneMutex);
-        StalledLaneStarted = false;
-    }
+    HeldDocument held;
+    startHeldDocument(held, "BusyTransactionClose");
+    ASSERT_NE(held.blocker, nullptr);
     auto& application = App::GetApplication();
-    auto* document = createDocument("BusyTransactionClose", false);
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "Busy global", .temporary = false}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    application.setActiveDocument(held.document);
+    held.target->Label.setValue("pending busy");
+    ASSERT_EQ(held.document->getBookedTransactionID(), id);
+    held.blocker->touch();
+    Gui::Command::updateActive();
+    ASSERT_TRUE(waitForBlockerStarted(held.blocker));
+
+    EXPECT_TRUE(application.closeActiveTransaction(App::TransactionCloseMode::Commit, id));
+    expectCloseQueued(held, id, "Busy global");
+    {
+        // Ending an AutoTransaction of the queued id must not close it again.
+        App::AutoTransaction transaction(id);
+    }
+    expectCloseQueued(held, id, "Busy global");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    expectTransactionClosed(held, id);
+    EXPECT_STREQ(held.target->Label.getValue(), "pending busy");
+    EXPECT_EQ(held.document->getAvailableUndos(), 1);
+    ASSERT_TRUE(held.document->undo());
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+}
+
+TEST_F(CloseAllDocumentsTest, closeFailureOnOwnerRestoresTransactionState)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("OwnerCloseFailure");
     ASSERT_NE(document, nullptr);
     auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
     ASSERT_NE(target, nullptr);
     target->Label.setValue("before");
     document->clearUndos();
-    auto preferences = application.GetParameterGroupByPath(
-        "User parameter:BaseApp/Preferences/Document");
-    const long previousTimeout = preferences->GetInt("GuiSyncAdmissionTimeoutMs", 500);
-    preferences->SetInt("GuiSyncAdmissionTimeoutMs", 20);
-    const auto restoreTimeout = qScopeGuard([&] {
-        preferences->SetInt("GuiSyncAdmissionTimeoutMs", previousTimeout);
-    });
-    const auto restoreActiveDocument = qScopeGuard([&] {
-        application.setActiveDocument(document);
-    });
-    if (const int existing = application.getGlobalTransaction();
-        existing != App::NullTransaction) {
-        ASSERT_TRUE(application.abortTransaction(existing));
-    }
-
-    auto handle = document->executionHandle();
     auto* lane = document->executionLane();
     ASSERT_NE(lane, nullptr);
-    App::DocumentCommand command;
-    command.kind = App::DocumentCommandKind::Recompute;
-    command.document = handle.identity();
-    command.recompute = App::DocumentCommandRecomputePayload {};
-    command.recompute->coalescingKey = std::string("lane-stall:") + StalledLaneToken;
-    const auto outcome = handle.trySubmit(std::move(command));
-    ASSERT_TRUE(outcome.accepted());
-    bool released = false;
-    bool laneIdle = false;
-    const auto releaseLane = [&] {
-        if (released) {
-            return laneIdle;
-        }
-        released = true;
-        StalledLaneStop.request_stop();
-        static_cast<void>(
-            App::DocumentCommandHandle(outcome.commandId, handle.identity()).cancel(
-                "test teardown"));
-        struct IdleWait
-        {
-            QEventLoop loop;
-            std::atomic_bool reached {false};
-        };
-        auto wait = std::make_shared<IdleWait>();
-        QTimer::singleShot(tests::scaledTimeout(10s), &wait->loop, &QEventLoop::quit);
-        try {
-            const auto idle = lane->postToOwnerWhenIdle([wait] {
-                QMetaObject::invokeMethod(
-                    &wait->loop,
-                    [wait] {
-                        wait->reached.store(true, std::memory_order_release);
-                        wait->loop.quit();
-                    },
-                    Qt::QueuedConnection);
-            });
-            static_cast<void>(idle);
-            wait->loop.exec();
-        }
-        catch (const std::exception& error) {
-            ADD_FAILURE() << "could not wait for the document execution lane: " << error.what();
-            return false;
-        }
-        laneIdle = wait->reached.load(std::memory_order_acquire);
-        if (!laneIdle) {
-            ADD_FAILURE() << "document execution lane did not become idle";
-        }
-        return laneIdle;
-    };
-    const auto release = qScopeGuard([&] { releaseLane(); });
-    {
-        std::unique_lock lock(StalledLaneMutex);
-        ASSERT_TRUE(StalledLaneCv.wait_for(
-            lock,
-            tests::scaledTimeout(5s),
-            [] { return StalledLaneStarted.load(std::memory_order_acquire); }));
-    }
-
-    application.setActiveDocument(static_cast<App::Document*>(nullptr));
-    const auto id = application.openGlobalTransaction(
-        App::TransactionName {.name = "Busy global", .temporary = false});
+    ASSERT_TRUE(waitForLaneIdle(lane));
+    const int id = document->openTransaction("Close failure");
     ASSERT_NE(id, App::NullTransaction);
-    const auto abortGlobal = qScopeGuard([&] {
-        if (application.getGlobalTransaction() == id) {
-            static_cast<void>(application.abortTransaction(id));
-        }
-    });
-    application.setActiveDocument(document);
-    target->Label.setValue("pending busy");
+    target->Label.setValue("changed");
     ASSERT_EQ(document->getBookedTransactionID(), id);
     ASSERT_TRUE(document->hasPendingTransaction());
 
-    EXPECT_THROW(
-        application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
-        App::DocumentWouldBlock);
-    EXPECT_TRUE(application.transactionIsActive(id));
-    EXPECT_EQ(application.getTransactionName(id), "Busy global");
-    EXPECT_EQ(application.getGlobalTransaction(), id);
-    EXPECT_EQ(document->getBookedTransactionID(), id);
-    EXPECT_TRUE(document->hasPendingTransaction());
-
     {
-        App::AutoTransaction transaction(id);
+        App::ScopedDocumentMutation blocked(*document);
+        EXPECT_THROW(
+            application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
+            Base::RuntimeError
+        );
     }
     EXPECT_TRUE(application.transactionIsActive(id));
-    EXPECT_EQ(application.getTransactionName(id), "Busy global");
-    EXPECT_EQ(application.getGlobalTransaction(), id);
+    EXPECT_EQ(application.getTransactionName(id), "Close failure");
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
     EXPECT_EQ(document->getBookedTransactionID(), id);
     EXPECT_TRUE(document->hasPendingTransaction());
-
-    ASSERT_TRUE(releaseLane());
+    EXPECT_STREQ(target->Label.getValue(), "changed");
     EXPECT_TRUE(application.abortTransaction(id));
-    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
     EXPECT_FALSE(application.transactionIsActive(id));
     EXPECT_STREQ(target->Label.getValue(), "before");
+}
 
-    const int localId = document->openTransaction("Busy local");
-    ASSERT_NE(localId, App::NullTransaction);
-    target->Label.setValue("pending local");
-    ASSERT_EQ(document->getBookedTransactionID(), localId);
+TEST_F(CloseAllDocumentsTest, closingLaneRestoresTransactionState)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("ClosingLaneTransaction");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    auto handle = document->executionHandle();
+    auto lanePin = App::DocumentExecutionLane::find(handle.instanceId());
+    ASSERT_NE(lanePin, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    const int id = document->openTransaction("Closing lane");
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document->getBookedTransactionID(), id);
     ASSERT_TRUE(document->hasPendingTransaction());
-    {
-        App::MainThreadSignalConfig::BlockingInvokeScope blocking;
-        EXPECT_THROW(
-            application.closeActiveTransaction(App::TransactionCloseMode::Commit, localId),
-            App::DocumentWouldBlock);
-    }
-    EXPECT_TRUE(application.transactionIsActive(localId));
-    EXPECT_EQ(application.getTransactionName(localId), "Busy local");
+    lanePin->requestShutdown("test closing lane");
+    lanePin->joinThread();
+
+    EXPECT_THROW(
+        application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
+        App::DocumentWouldBlock
+    );
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(application.getTransactionName(id), "Closing lane");
     EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
-    EXPECT_EQ(document->getBookedTransactionID(), localId);
+    EXPECT_EQ(document->getBookedTransactionID(), id);
     EXPECT_TRUE(document->hasPendingTransaction());
-    EXPECT_TRUE(application.abortTransaction(localId));
-    EXPECT_FALSE(application.transactionIsActive(localId));
-    EXPECT_STREQ(target->Label.getValue(), "before");
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    ASSERT_TRUE(application.closeDocument(name.c_str()));
+}
+
+TEST_F(CloseAllDocumentsTest, commitCommandQueuesCloseWhileRecomputeHeld)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCommitCommand");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Queued commit", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+
+    EXPECT_NO_THROW(held.command->commitCommand());
+    EXPECT_EQ(held.command->transactionID(), App::NullTransaction);
+    expectCloseQueued(held, opened, "Queued commit");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.commits.load(), 1);
+    expectTransactionClosed(held, opened);
+    const auto undoNames = held.document->getAvailableUndoNames();
+    ASSERT_EQ(undoNames.size(), 1u);
+    EXPECT_EQ(undoNames.front(), "Queued commit");
+    ASSERT_TRUE(held.document->undo());
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+}
+
+TEST_F(CloseAllDocumentsTest, abortCommandQueuesCloseWhileRecomputeHeld)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedAbortCommand");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Queued abort", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+
+    EXPECT_NO_THROW(held.command->abortCommand());
+    EXPECT_EQ(held.command->transactionID(), App::NullTransaction);
+    expectCloseQueued(held, opened, "Queued abort");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.aborts.load(), 1);
+    expectTransactionClosed(held, opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+    EXPECT_EQ(held.document->getAvailableUndos(), 0);
+}
+
+TEST_F(CloseAllDocumentsTest, queuedCloseDoesNotCloseNextTransaction)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCloseNextTransaction");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Queued close next", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    EXPECT_NO_THROW(held.command->commitCommand());
+    ASSERT_TRUE(application.transactionIsActive(opened));
+
+    // The next command opens its transaction before the queued close runs.
+    auto* document = held.document;
+    auto* target = held.target;
+    auto nextId = std::make_shared<std::atomic<int>>(App::NullTransaction);
+    auto nextFuture = held.lane->postToOwner([document, target, nextId] {
+        nextId->store(
+            document->setActiveTransaction(
+                App::TransactionName {.name = "Next command", .temporary = false}
+            ),
+            std::memory_order_release
+        );
+        target->Label.setValue("next command");
+    });
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    ASSERT_EQ(
+        nextFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(10))),
+        std::future_status::ready
+    );
+    EXPECT_NO_THROW(nextFuture.get());
+    const int next = nextId->load(std::memory_order_acquire);
+    ASSERT_NE(next, App::NullTransaction);
+    ASSERT_NE(next, opened);
+    EXPECT_FALSE(application.transactionIsActive(opened));
+    EXPECT_TRUE(application.transactionIsActive(next));
+    EXPECT_EQ(application.getTransactionName(next), "Next command");
+    EXPECT_EQ(document->getBookedTransactionID(), next);
+    EXPECT_STREQ(target->Label.getValue(), "next command");
+    // The committed step and the still open "Next command" step.
+    EXPECT_EQ(document->getAvailableUndos(), 2);
+    ASSERT_TRUE(application.abortTransaction(next));
+    EXPECT_EQ(document->getBookedTransactionID(), App::NullTransaction);
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    EXPECT_EQ(document->getAvailableUndos(), 1);
+}
+
+TEST_F(CloseAllDocumentsTest, secondCloseOfQueuedTransactionReturnsFalse)
+{
+    HeldDocument held;
+    startHeldDocument(held, "SecondQueuedClose");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Single queued close", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+
+    EXPECT_NO_THROW(held.command->commitCommand());
+    EXPECT_FALSE(application.closeActiveTransaction(App::TransactionCloseMode::Commit, opened));
+    EXPECT_FALSE(application.closeActiveTransaction(App::TransactionCloseMode::Abort, opened));
+    expectCloseQueued(held, opened, "Single queued close");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.commits.load(), 1);
+    EXPECT_EQ(counters.aborts.load(), 0);
+    expectTransactionClosed(held, opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed");
+    const auto undoNames = held.document->getAvailableUndoNames();
+    ASSERT_EQ(undoNames.size(), 1u);
+    EXPECT_EQ(undoNames.front(), "Single queued close");
+}
+
+TEST_F(CloseAllDocumentsTest, abortClosesIdleParticipantAndQueuesBusyOne)
+{
+    HeldDocument held;
+    startHeldDocument(held, "AbortQueueBusy");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    auto* idleDocument = createDocument("AbortQueueIdle", false);
+    ASSERT_NE(idleDocument, nullptr);
+    auto* idleTarget = idleDocument->addObject("App::FeatureTest", "IdleTarget");
+    ASSERT_NE(idleTarget, nullptr);
+    idleTarget->Label.setValue("before idle");
+    idleDocument->clearUndos();
+    const int id = held.document->openTransaction("Shared abort");
+    ASSERT_NE(id, App::NullTransaction);
+    ASSERT_EQ(idleDocument->openTransaction("Shared abort", id), id);
+    held.target->Label.setValue("changed busy");
+    idleTarget->Label.setValue("changed idle");
+    held.blocker->touch();
+    Gui::Command::updateActive();
+    ASSERT_TRUE(waitForBlockerStarted(held.blocker));
+
+    EXPECT_TRUE(application.abortTransaction(id));
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(idleDocument->getBookedTransactionID(), App::NullTransaction);
+    EXPECT_STREQ(idleTarget->Label.getValue(), "before idle");
+    EXPECT_EQ(held.document->getBookedTransactionID(), id);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed busy");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    expectTransactionClosed(held, id);
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+    EXPECT_EQ(held.document->getAvailableUndos(), 0);
+}
+
+TEST_F(CloseAllDocumentsTest, laneCloseDropsQueuedClose)
+{
+    HeldDocument held;
+    startHeldDocument(held, "DroppedQueuedClose");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Dropped queued close", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+    EXPECT_NO_THROW(held.command->commitCommand());
+    ASSERT_TRUE(application.transactionIsActive(opened));
+
+    // Application::closeDocument() drops the queued tasks this way once it cannot be undone.
+    held.lane->commitApplicationClose();
+    held.lane->cancelApplicationClose();
+    EXPECT_FALSE(application.transactionIsActive(opened));
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.commits.load(), 0);
+    // The dropped close never ran, so the transaction is still open in the document.
+    EXPECT_EQ(held.document->getBookedTransactionID(), opened);
+    EXPECT_FALSE(application.transactionIsActive(opened));
+}
+
+TEST_F(CloseAllDocumentsTest, refreshSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeCommand("HeldRecomputeRefresh", "Std_Refresh", false);
+}
+
+TEST_F(CloseAllDocumentsTest, recomputeSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeCommand("HeldRecomputeDocument", "Std_Recompute", false);
+}
+
+TEST_F(CloseAllDocumentsTest, recomputeSelectionSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeCommand("HeldRecomputeSelection", "Std_Recompute", true);
+}
+
+TEST_F(CloseAllDocumentsTest, prepareImmediateSaveSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeSave();
 }
 
 TEST_F(CloseAllDocumentsTest, cleanDocumentClosesWithoutActiveWindow)

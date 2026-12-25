@@ -87,12 +87,10 @@ void StdCmdFeatRecompute::activated(int iMsg)
             return;
         }
 
-        App::AutoTransaction committer(doc, "Recompute");
         requestDocumentRecompute(*doc);
         return;
     }
 
-    App::AutoTransaction committer(selectedObjectsByDocument.begin()->first, "Recompute object");
     for (auto& [doc, objects] : selectedObjectsByDocument) {
         requestDocumentRecompute(*doc, objects, true);
     }

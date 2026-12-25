@@ -298,10 +298,34 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             return false;
         }
     }
-    Base::ScopeGuard closingGuard([&] {
-        std::lock_guard<std::mutex> lock(_transactionStateMutex);
-        _closingTransactions.erase(id);
-    });
+    // Shared with a queued close, so the clean-up runs when that close has run or was dropped.
+    struct CloseCleanup
+    {
+        CloseCleanup(Application* app, int transactionId)
+            : application(app)
+            , id(transactionId)
+        {}
+        CloseCleanup(const CloseCleanup&) = delete;
+        CloseCleanup(CloseCleanup&&) = delete;
+        CloseCleanup& operator=(const CloseCleanup&) = delete;
+        CloseCleanup& operator=(CloseCleanup&&) = delete;
+        ~CloseCleanup()
+        {
+            std::lock_guard<std::mutex> lock(application->_transactionStateMutex);
+            if (eraseDescription) {
+                application->_activeTransactionDescriptions.erase(id);
+            }
+            if (eraseClosingMark) {
+                application->_closingTransactions.erase(id);
+            }
+        }
+
+        Application* application;
+        int id;
+        bool eraseDescription {false};
+        bool eraseClosingMark {true};
+    };
+    const auto cleanup = std::make_shared<CloseCleanup>(this, id);
 
     // Capture identities without retaining admissions across callbacks. Observers
     // may close another participant before its turn.
@@ -365,20 +389,18 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
     }
 
     std::string transactionName;
-    std::optional<TransactionDescription> transactionDescription;
     bool clearedGlobalTransaction = false;
     {
         std::lock_guard<std::mutex> lock(_transactionStateMutex);
         const auto found = _activeTransactionDescriptions.find(id);
         if (found != _activeTransactionDescriptions.end()) {
-            transactionDescription = found->second;
-            transactionName = transactionDescription->name.name;
-            _activeTransactionDescriptions.erase(found);
+            transactionName = found->second.name.name;
         }
         if (id == _globalTransactionID) {
             _globalTransactionID = NullTransaction;
             clearedGlobalTransaction = true;
         }
+        cleanup->eraseDescription = true;
     }
     logTransactionDescription("close transaction", transactionName, abort ? " 1" : " 0");
 
@@ -388,9 +410,10 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             return;
         }
         std::lock_guard<std::mutex> lock(_transactionStateMutex);
-        if (transactionDescription) {
-            _activeTransactionDescriptions.emplace(id, *transactionDescription);
-        }
+        // A queued close may still run; it must not erase the restored state.
+        cleanup->eraseDescription = false;
+        cleanup->eraseClosingMark = false;
+        _closingTransactions.erase(id);
         if (clearedGlobalTransaction && _globalTransactionID == NullTransaction) {
             _globalTransactionID = id;
         }
@@ -404,7 +427,10 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
             continue;
         }
         auto* doc = admission->document();
-        const auto closeDocument = [doc, abort]() {
+        // Shared: the lane may still hold a copy of closeDocument after the caller timed out.
+        const auto started = std::make_shared<std::atomic_bool>(false);
+        const auto closeDocument = [doc, abort, started]() {
+            started->store(true, std::memory_order_release);
             if (abort) {
                 doc->abortApplicationTransactionThroughCoordinator();
             }
@@ -412,11 +438,52 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
                 static_cast<void>(doc->commitApplicationTransactionThroughCoordinator());
             }
         };
-        if (participant.dispatch) {
+        if (!participant.dispatch) {
+            closeDocument();
+            continue;
+        }
+        try {
             doc->executionLane()->dispatchToOwner(closeDocument);
         }
-        else {
-            closeDocument();
+        catch (const DocumentWouldBlock&) {
+            if (started->load(std::memory_order_acquire)) {
+                throw;
+            }
+            // The lane is busy; queue the close to run once the recompute is idle.
+            const auto queuedClose =
+                [handle = participant.handle, identity = participant.identity, id, abort, cleanup]() {
+                    try {
+                        const auto admission = handle.admit(identity);
+                        if (!admission) {
+                            return;
+                        }
+                        auto* queuedDocument = admission->document();
+                        if (queuedDocument->getBookedTransactionID() != id) {
+                            return;
+                        }
+                        TransactionSignaller signaller(abort, false);
+                        if (abort) {
+                            queuedDocument->abortApplicationTransactionThroughCoordinator();
+                        }
+                        else {
+                            static_cast<void>(
+                                queuedDocument->commitApplicationTransactionThroughCoordinator()
+                            );
+                        }
+                    }
+                    catch (const Base::Exception& e) {
+                        e.reportException();
+                    }
+                    catch (const std::exception& e) {
+                        Base::Console().error("Deferred transaction close failed: {}\n", e.what());
+                    }
+                    catch (...) {
+                        Base::Console().error(
+                            "Deferred transaction close failed with an unknown exception\n"
+                        );
+                    }
+                };
+            static_cast<void>(doc->executionLane()->postToOwnerWhenIdle(queuedClose));
         }
     }
     closed = true;
