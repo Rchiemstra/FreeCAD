@@ -145,8 +145,24 @@ Sheet::~Sheet()
  * is a valid cell address name before removing it.
  */
 
+struct Sheet::WriterSpanScope::Impl
+{
+    explicit Impl(Sheet* sheet)
+        : scope(sheet->getDocument())
+    {}
+
+    App::Document::WriterSpanScope scope;
+};
+
+Sheet::WriterSpanScope::WriterSpanScope(Sheet* sheet)
+    : _impl(std::make_unique<Impl>(sheet))
+{}
+
+Sheet::WriterSpanScope::~WriterSpanScope() noexcept = default;
+
 void Sheet::clearAll()
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.clear();
 
     std::vector<std::string> propNames = props.getDynamicPropertyNames();
@@ -225,6 +241,7 @@ bool Sheet::getCharsFromPrefs(char& delim, char& quote, char& escape, std::strin
 
 bool Sheet::importFromFile(const std::string& filename, char delimiter, char quoteChar, char escapeChar)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     Base::FileInfo fi(filename);
     Base::ifstream file(fi, std::ios::in);
     int row = 0;
@@ -392,6 +409,7 @@ bool Sheet::exportToFile(const std::string& filename, char delimiter, char quote
 
 bool Sheet::mergeCells(const Range& range)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     return cells.mergeCells(range.from(), range.to());
 }
 
@@ -405,6 +423,7 @@ bool Sheet::mergeCells(const Range& range)
 
 void Sheet::splitCell(CellAddress address)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.splitCell(address);
 }
 
@@ -1357,6 +1376,7 @@ short Sheet::mustExecute() const
 
 void Sheet::clear(CellAddress address, bool /*all*/)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     if (!App::Internal::SpreadsheetCellClearOperation::requiresBoundary(getDocument())) {
         if (auto cell = getCell(address)) {
             // Remove alias, if defined
@@ -1645,6 +1665,7 @@ void Sheet::setAlignment(CellAddress address, int alignment)
 
 void Sheet::setAlignment(App::Range range, int alignment)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setAlignment(range, alignment);
 }
 
@@ -1667,6 +1688,7 @@ void Sheet::setStyle(CellAddress address, const std::set<std::string>& style)
 
 void Sheet::setStyle(Range range, const std::set<std::string>& style)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setStyle(range, style);
 }
 
@@ -1689,6 +1711,7 @@ void Sheet::setForeground(CellAddress address, const Color& color)
 
 void Sheet::setForeground(App::Range range, const Color& color)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setForeground(range, color);
 }
 
@@ -1721,6 +1744,7 @@ void Sheet::setBackground(CellAddress address, const Color& color)
 
 void Sheet::setBackground(App::Range range, const Color& color)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setBackground(range, color);
 }
 
@@ -1753,6 +1777,7 @@ void Sheet::setDisplayUnit(CellAddress address, const std::string& unit)
 
 void Sheet::setDisplayUnit(App::Range range, const std::string& unit)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setDisplayUnit(range, unit);
 }
 
@@ -1775,6 +1800,7 @@ void Sheet::setComputedUnit(CellAddress address, const Base::Unit& unit)
 
 void Sheet::setComputedUnit(App::Range range, const Base::Unit& unit)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setComputedUnit(range, unit);
 }
 
@@ -1787,6 +1813,7 @@ void Sheet::setComputedUnit(App::Range range, const Base::Unit& unit)
 
 void Sheet::setAlias(CellAddress address, const std::string& alias)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     std::string existingAlias = getAddressFromAlias(alias);
 
     if (!existingAlias.empty()) {
@@ -1882,6 +1909,7 @@ bool Sheet::isValidAlias(const std::string& candidate)
 
 void Sheet::setSpans(CellAddress address, int rows, int columns)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setSpans(address, rows, columns);
 }
 

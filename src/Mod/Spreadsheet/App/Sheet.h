@@ -30,6 +30,7 @@
 #endif
 
 #include <map>
+#include <memory>
 #include <tuple>
 #include <set>
 #include <string>
@@ -89,6 +90,21 @@ public:
     {
         return "SpreadsheetGui::ViewProviderSheet";
     }
+
+    /// Holds one document writer span for the lifetime of a multi-change sheet operation.
+    class SpreadsheetExport WriterSpanScope final
+    {
+    public:
+        explicit WriterSpanScope(Sheet* sheet);
+        ~WriterSpanScope() noexcept;
+
+        WriterSpanScope(const WriterSpanScope&) = delete;
+        WriterSpanScope& operator=(const WriterSpanScope&) = delete;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> _impl;
+    };
 
     bool importFromFile(
         const std::string& filename,

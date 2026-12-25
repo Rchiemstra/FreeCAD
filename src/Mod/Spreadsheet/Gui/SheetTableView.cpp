@@ -655,6 +655,7 @@ void SheetTableView::pasteClipboard()
 {
     App::AutoTransaction committer(sheet->getDocument()->openTransaction("Paste Cell"));
     try {
+        Spreadsheet::Sheet::WriterSpanScope writerScope(sheet);
         bool copy = true;
         auto ranges = sheet->getCopyOrCutRange(copy);
         if (ranges.empty()) {
