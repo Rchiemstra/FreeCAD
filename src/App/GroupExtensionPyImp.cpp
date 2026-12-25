@@ -24,7 +24,9 @@
 
 
 
+#include "Document.h"
 #include "DocumentObject.h"
+#include "DocumentWouldBlock.h"
 
 // inclusion of the generated files (generated out of GroupExtensionPy.xml)
 #include "GroupExtensionPy.h"
@@ -42,6 +44,11 @@ std::string GroupExtensionPy::representation() const
 
 PyObject* GroupExtensionPy::newObject(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(
+            getGroupExtensionPtr()->getExtendedObject()->getDocument())) {
+        return nullptr;
+    }
+
     char *sType, *sName = nullptr;
     if (!PyArg_ParseTuple(args, "s|s", &sType, &sName)) {
         return nullptr;
@@ -253,6 +260,10 @@ PyObject* GroupExtensionPy::removeObjects(PyObject* args)
 
 PyObject* GroupExtensionPy::removeObjectsFromDocument(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(
+            getGroupExtensionPtr()->getExtendedObject()->getDocument())) {
+        return nullptr;
+    }
     if (!PyArg_ParseTuple(args, "")) {
         return nullptr;
     }

@@ -2,6 +2,8 @@
 
 #include "DocumentWouldBlock.h"
 
+#include "Document.h"
+
 #include <Python.h>
 
 #include <format>
@@ -41,6 +43,17 @@ void DocumentWouldBlock::throwIfGuiThread(const char* syncApi, const char* async
     }
     throw DocumentWouldBlock(
         std::format("{} would block the GUI thread; use {} instead", syncApi, asyncApi));
+}
+
+bool DocumentWouldBlock::rejectForeignGuiStructuralMutation(const Document* document)
+{
+    if (!document || !MainThreadSignalConfig::hasHooks() || isGuiThread()
+        || document->isCollaborationOwnerThread()) {
+        return false;
+    }
+    PyErr_SetString(PyExc_RuntimeError,
+                    "object add/remove from a foreign thread is unavailable in the GUI");
+    return true;
 }
 
 }  // namespace App

@@ -11,6 +11,7 @@
 #include "App/Document.h"
 #include "App/DocumentCollaborationService.h"
 #include "App/DocumentExecutionLane.h"
+#include "App/DocumentObjectGroup.h"
 #include "App/DocumentObserverPython.h"
 #include "App/DocumentPy.h"
 #include "App/DocumentRevisionIndex.h"
@@ -1974,6 +1975,149 @@ TEST_F(DocumentCollaborationPythonCompatibilityTest,
     }
     EXPECT_EQ(_document->countObjects(), count);
     EXPECT_EQ(_document->getObject("Target"), _target);
+}
+
+TEST_F(DocumentCollaborationPythonCompatibilityTest,
+       pythonStructuralHelperIngressRejectsForeignGuiWorkerBeforeArgumentAccess)
+{
+    Base::PyGILStateLocker gil;
+    auto* group = _document->addObject<App::DocumentObjectGroup>("HelperGroup");
+    ASSERT_NE(group, nullptr);
+    PyObjectRef document(_document->getPyObject());
+    ASSERT_NE(document.get(), nullptr);
+    PyObjectRef groupExtension(group->getExtensionPyObject());
+    ASSERT_NE(groupExtension.get(), nullptr);
+    const auto count = _document->countObjects();
+
+    struct MethodCall
+    {
+        const char* name;
+        bool extraArgument;
+    };
+    const std::array documentCalls {
+        MethodCall {"mergeProject", false},
+        MethodCall {"copyObject", false},
+        MethodCall {"moveObject", false},
+        MethodCall {"clearDocument", true},
+    };
+    const std::array groupCalls {
+        MethodCall {"newObject", false},
+        MethodCall {"removeObjectsFromDocument", true},
+    };
+    const auto expectRefusal = [](bool refused) {
+        if (!refused) {
+            return true;
+        }
+        bool correct = PyErr_ExceptionMatches(PyExc_RuntimeError);
+        if (PyErr_Occurred()) {
+            PyObject* type = nullptr;
+            PyObject* value = nullptr;
+            PyObject* traceback = nullptr;
+            PyErr_Fetch(&type, &value, &traceback);
+            PyObjectRef typeRef(type), valueRef(value), tracebackRef(traceback);
+            PyObjectRef message(value ? PyObject_Str(value) : nullptr);
+            const char* text = message.get() ? PyUnicode_AsUTF8(message.get()) : nullptr;
+            correct = correct && text
+                && std::string(text).find("foreign thread") != std::string::npos;
+        }
+        return correct;
+    };
+    const auto callWithInvalidArgument = [&](PyObject* target,
+                                             const auto& calls,
+                                             bool refused) {
+        Base::PyGILStateLocker workerGil;
+        bool correct = true;
+        for (const auto& call : calls) {
+            PyObjectRef result(call.extraArgument
+                ? PyObject_CallMethod(target, call.name, "O", Py_None)
+                : PyObject_CallMethod(target, call.name, nullptr));
+            correct = correct && !result.get();
+            correct = correct
+                && PyErr_ExceptionMatches(refused ? PyExc_RuntimeError : PyExc_TypeError);
+            correct = correct && expectRefusal(refused);
+            PyErr_Clear();
+        }
+        return correct;
+    };
+
+    // Headless callers and the simulated GUI thread reach normal argument validation.
+    EXPECT_TRUE(callWithInvalidArgument(document.get(), documentCalls, false));
+    EXPECT_TRUE(callWithInvalidArgument(groupExtension.get(), groupCalls, false));
+    BlockingDocumentDispatcher dispatcher;
+    EXPECT_TRUE(callWithInvalidArgument(document.get(), documentCalls, false));
+    EXPECT_TRUE(callWithInvalidArgument(groupExtension.get(), groupCalls, false));
+
+    // No structural helper mutation is performed on either path.
+    {
+        Base::PyGILStateRelease release;
+        auto foreign = std::async(std::launch::async, [&] {
+            return callWithInvalidArgument(document.get(), documentCalls, true)
+                && callWithInvalidArgument(groupExtension.get(), groupCalls, true);
+        });
+        auto owner = _document->executionLane()->postToOwner([&] {
+            return callWithInvalidArgument(document.get(), documentCalls, false)
+                && callWithInvalidArgument(groupExtension.get(), groupCalls, false);
+        });
+        ASSERT_EQ(foreign.wait_for(10s), std::future_status::ready);
+        EXPECT_TRUE(foreign.get());
+        ASSERT_EQ(owner.wait_for(10s), std::future_status::ready);
+        EXPECT_TRUE(owner.get());
+    }
+    EXPECT_EQ(_document->countObjects(), count);
+    EXPECT_EQ(_document->getObject("HelperGroup"), group);
+    EXPECT_EQ(_document->getObject("Target"), _target);
+
+    // moveObject checks the source document as well as the target.
+    const auto sourceName = App::GetApplication().getUniqueDocumentName("pythonMoveSource");
+    ScopedDocumentClose closeSource(sourceName);
+    auto* sourceDocument =
+        App::GetApplication().newDocument(sourceName.c_str(), "Move source");
+    ASSERT_NE(sourceDocument, nullptr);
+    auto* sourceObject = sourceDocument->addObject<App::FeatureTest>("MoveSource");
+    ASSERT_NE(sourceObject, nullptr);
+    PyObjectRef sourceObjectPy(sourceObject->getPyObject());
+    ASSERT_NE(sourceObjectPy.get(), nullptr);
+    {
+        Base::PyGILStateRelease release;
+        auto sourceRejected = _document->executionLane()->postToOwner([&] {
+            Base::PyGILStateLocker workerGil;
+            PyObjectRef result(
+                PyObject_CallMethod(document.get(), "moveObject", "O", sourceObjectPy.get()));
+            bool correct = !result.get()
+                && PyErr_ExceptionMatches(PyExc_RuntimeError);
+            correct = correct && expectRefusal(true);
+            PyErr_Clear();
+            return correct;
+        });
+        ASSERT_EQ(sourceRejected.wait_for(10s), std::future_status::ready);
+        EXPECT_TRUE(sourceRejected.get());
+    }
+    EXPECT_EQ(sourceDocument->getObject("MoveSource"), sourceObject);
+    EXPECT_EQ(_document->getObject("MoveSource"), nullptr);
+
+    // Same-document and retired-object moves keep their existing behavior.
+    PyObjectRef targetPy(_target->getPyObject());
+    ASSERT_NE(targetPy.get(), nullptr);
+    {
+        PyObjectRef result(
+            PyObject_CallMethod(document.get(), "moveObject", "O", targetPy.get()));
+        EXPECT_EQ(result.get(), nullptr);
+        EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_ValueError));
+        PyErr_Clear();
+    }
+    {
+        auto* removed = _document->addObject<App::FeatureTest>("MoveInvalid");
+        ASSERT_NE(removed, nullptr);
+        PyObjectRef removedPy(removed->getPyObject());
+        ASSERT_NE(removedPy.get(), nullptr);
+        _document->removeObject("MoveInvalid");
+        PyObjectRef result(
+            PyObject_CallMethod(document.get(), "moveObject", "O", removedPy.get()));
+        EXPECT_EQ(result.get(), nullptr);
+        EXPECT_TRUE(PyErr_ExceptionMatches(PyExc_ValueError));
+        PyErr_Clear();
+    }
+    EXPECT_EQ(_document->countObjects(), count);
 }
 
 TEST_F(DocumentCollaborationPythonCompatibilityTest,
