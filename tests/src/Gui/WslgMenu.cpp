@@ -472,8 +472,13 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
     QTest::keyClick(file, Qt::Key_Escape);
     EXPECT_EQ(parentOf(file), x11.rootWindow(display));
 
+    QSignalSpy activated(owner.windowHandle(), &QWindow::activeChanged);
     owner.activateWindow();
-    QApplication::processEvents();
+    if (!owner.isActiveWindow()) {
+        ASSERT_TRUE(activated.wait(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(5)).count())));
+    }
+    ASSERT_TRUE(owner.isActiveWindow());
     QMenu context;
     context.addAction(QStringLiteral("Context item"));
     context.popup(QPoint(100, 100));
