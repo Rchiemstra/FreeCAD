@@ -21,19 +21,21 @@ class TestSwigNodeGettersGui(unittest.TestCase):
         self.doc = None
 
     def test_01_node_getters_succeed_without_prior_pivy_import(self):
-        self.assertNotIn(
-            "pivy.coin",
-            sys.modules,
-            "pivy.coin was already imported before the first node getter call",
-        )
-
         obj = self.doc.addObject("App::FeaturePython", "NodeGetterTarget")
         link = self.doc.addObject("App::Link", "NodeGetterLink")
         link.LinkedObject = obj
         self.doc.recompute()
 
-        root = obj.ViewObject.RootNode
-        self.assertIn("pivy.coin", sys.modules)
+        # GUI startup can import Pivy. Isolate the first lookup from that cache
+        # and restore both the module and its package binding afterwards.
+        cached_coin = sys.modules.pop("pivy.coin", None)
+        try:
+            root = obj.ViewObject.RootNode
+            self.assertIn("pivy.coin", sys.modules)
+        finally:
+            if cached_coin is not None:
+                sys.modules["pivy.coin"] = cached_coin
+                sys.modules["pivy"].coin = cached_coin
 
         switch_node = obj.ViewObject.SwitchNode
         annotation = obj.ViewObject.Annotation
