@@ -171,10 +171,14 @@ class TestPreviewNodeAccess(unittest.TestCase):
         vext = viewProvider.previewExtension
         try:
             with patch.dict(sys.modules, {"pivy.coin": None}):
-                for attribute in ("PreviewRootNode", "PreviewShapeNode"):
-                    with self.assertRaises(ImportError) as raised:
-                        getattr(vext, attribute)
-                    self.assertIn("pivy.coin", str(raised.exception))
+                for target in (vext, captureObject.ViewObject):
+                    for attribute in ("PreviewRootNode", "PreviewShapeNode"):
+                        with self.assertRaises(ImportError) as raised:
+                            getattr(target, attribute)
+                        self.assertIn("pivy.coin", str(raised.exception))
+                        with self.assertRaises(ImportError) as raised:
+                            hasattr(target, attribute)
+                        self.assertIn("pivy.coin", str(raised.exception))
         finally:
             del viewProvider.previewExtension
 
@@ -265,11 +269,17 @@ class TestPreviewNodeAccessBeforeAttach(unittest.TestCase):
         FreeCAD.closeDocument(self.document.Name)
 
     def testPreviewRootNodeRaisesInsteadOfCrashing(self):
-        # ExtensionContainerPy::getCustomAttributes() replaces the getter's
-        # RuntimeError with AttributeError; what matters is that accessing the
-        # node raises at all rather than segfaulting.
+        for attribute in ("PreviewRootNode", "PreviewShapeNode"):
+            with self.assertRaises(RuntimeError) as raised:
+                getattr(self.object.ViewObject, attribute)
+            self.assertIn("Preview extension is not attached", str(raised.exception))
+            with self.assertRaises(RuntimeError) as raised:
+                hasattr(self.object.ViewObject, attribute)
+            self.assertIn("Preview extension is not attached", str(raised.exception))
+
+        self.assertFalse(hasattr(self.object.ViewObject, "NoSuchPreviewAttribute"))
         with self.assertRaises(AttributeError):
-            self.object.ViewObject.PreviewRootNode
+            getattr(self.object.ViewObject, "NoSuchPreviewAttribute")
 
 
 class TwoNodeViewProvider(PreviewViewProvider):
