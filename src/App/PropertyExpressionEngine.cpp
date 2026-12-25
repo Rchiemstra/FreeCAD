@@ -33,6 +33,7 @@
 #endif
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <boost/graph/topological_sort.hpp>
 #include <boost/unordered/unordered_map.hpp>
 #include <boost_graph_adjacency_list.hpp>
@@ -41,6 +42,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
+#include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Base/Tools.h>
 #include <Base/Writer.h>
@@ -101,6 +103,7 @@ public:
     // Idempotent: the derived destructors withdraw before their state goes.
     void withdraw(PropertyExpressionContainer* container)
     {
+        std::optional<Base::PyGILStateRelease> releaseGil;
         std::unique_lock lock(mutex);
         const auto found = records.find(container);
         if (found == records.end()) {
@@ -114,6 +117,11 @@ public:
                 || std::ranges::all_of(record->visitors, [&](auto id) { return id == self; });
         };
         if (!mayLeave()) {
+            // A caller such as Document::clearUndos() may hold the GIL, while
+            // a visiting rename needs it for expression dependency lookups.
+            if (Py_IsInitialized() && PyGILState_Check()) {
+                releaseGil.emplace();
+            }
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
             // Runs under the registry mutex: it must only notify.
             if (const auto hook = _withdrawWaitHook.load(std::memory_order_acquire)) {
