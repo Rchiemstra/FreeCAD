@@ -425,6 +425,7 @@ private:
 
     void expireDeadlines(const std::chrono::steady_clock::time_point now)
     {
+        bool expired = false;
         for (auto& [id, job] : jobs) {
             if (isTerminal(job.state) || job.request.deadline > now) {
                 continue;
@@ -440,8 +441,11 @@ private:
                          GeometryJobState::DeadlineExceeded,
                          "geometry job deadline exceeded");
             eraseActiveIdentity(job);
+            expired = true;
         }
-        condition.notify_all();
+        if (expired) {
+            condition.notify_all();
+        }
     }
 
     void monitorDeadlines()
