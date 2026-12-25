@@ -787,8 +787,6 @@ struct Application::DocumentCloseAdmission
     DocumentCloseAdmission(Application& app, Document& document)
         : document(document)
         , service(&document.collaborationService())
-        // Resolve the pathname before publishing Closing. It can allocate.
-        , filePath(Base::FileInfo(document.FileName.getValue()).filePath())
         , gate(app.collaborationServiceLifetimeGate(*service))
     {
         if (!gate) {
@@ -938,7 +936,6 @@ struct Application::DocumentCloseAdmission
 
     Document& document;
     DocumentCollaborationService* const service;
-    const std::string filePath;
 
 private:
     bool callerOwnsAccess() const
@@ -1039,14 +1036,13 @@ bool Application::closeDocument(const char* name, bool* retryWhenStable)
     admission.drainAccess();
 
     Base::ConsoleRefreshDisabler disabler;
-    finalizePreparedDocumentClose(name, *document, admission.filePath, *preparedClose, admission.service);
+    finalizePreparedDocumentClose(name, *document, *preparedClose, admission.service);
     return true;
 }
 
 void Application::finalizePreparedDocumentClose(
     const std::string& documentName,
     Document& document,
-    const std::string& documentFileMapPath,
     const CollaborationRegistry::PreparedDocumentClose& preparedClose,
     const DocumentCollaborationService* collaborationService
 )
@@ -1076,7 +1072,9 @@ void Application::finalizePreparedDocumentClose(
     }
     {
         std::lock_guard lock(_documentPathCacheMutex);
-        DocFileMap.erase(documentFileMapPath);
+        std::erase_if(DocFileMap, [&document](const auto& entry) {
+            return entry.second == &document;
+        });
         ++_documentPathCacheGeneration;
     }
     std::optional<DocumentIdentity> closedIdentity;
@@ -1406,7 +1404,6 @@ bool Application::closeAllDocuments()
         finalizePreparedDocumentClose(
             entry.name,
             entry.admission->document,
-            entry.admission->filePath,
             (*prepared)[i],
             entry.admission->service
         );
@@ -1660,6 +1657,10 @@ Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCa
             gatesLoaded = true;
         }
     };
+    const auto fileNameSnapshot = [](const Internal::DocumentFileNameState& state) {
+        std::lock_guard lock(state.mutex);
+        return state.fileName;
+    };
     const auto absolutePath = Base::FileInfo(path).filePath();
     std::uint64_t generation;
     bool rebuild;
@@ -1686,7 +1687,7 @@ Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCa
                 allAdmitted = false;
                 continue;
             }
-            const auto& file = document->FileName.getStrValue();
+            const auto file = fileNameSnapshot(*gate->fileNameState);
             if (!file.empty()) {
                 snapshot[Base::FileInfo(file.c_str()).filePath()] = document;
                 cachePins.push_back(std::move(pin));
@@ -1724,7 +1725,8 @@ Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCa
         if (!document) {
             continue;
         }
-        QFileInfo fi(QString::fromUtf8(document->FileName.getValue()));
+        const auto documentFileName = fileNameSnapshot(*gate->fileNameState);
+        QFileInfo fi(QString::fromUtf8(documentFileName.c_str()));
         if (canonicalPath == fi.canonicalFilePath()) {
             if (checkCanonical == PathMatchMode::MatchCanonical) {
                 return document;
@@ -1732,8 +1734,8 @@ Document *Application::getDocumentByPath(const char *path, PathMatchMode checkCa
             const bool samePath = (canonicalPath == QString::fromUtf8(filepath.c_str()));
             FC_WARN("Identical physical path '" << canonicalPath.toUtf8().constData() << "'\n"
                     << (samePath?"":"  for file '") << (samePath?"":filepath.c_str()) << (samePath?"":"'\n")
-                    << "  with existing document '" << document->Label.getValue()
-                    << "' in path: '" << document->FileName.getValue() << "'");
+                    << "  with existing document '" << gate->fileNameState->labelSnapshot()
+                    << "' in path: '" << documentFileName << "'");
             break;
         }
     }
@@ -2873,13 +2875,16 @@ void Application::slotStartSaveDocument(const Document& doc, const std::string& 
     this->signalStartSaveDocument(doc, filename);
 }
 
+void Application::invalidateDocumentPathCache() const noexcept
+{
+    std::lock_guard lock(_documentPathCacheMutex);
+    DocFileMap.clear();
+    ++_documentPathCacheGeneration;
+}
+
 void Application::slotFinishSaveDocument(const Document& doc, const std::string& filename)
 {
-    {
-        std::lock_guard lock(_documentPathCacheMutex);
-        DocFileMap.clear();
-        ++_documentPathCacheGeneration;
-    }
+    invalidateDocumentPathCache();
     try {
         this->signalFinishSaveDocument(doc, filename);
     }

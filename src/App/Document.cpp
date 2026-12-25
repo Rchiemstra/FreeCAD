@@ -8097,16 +8097,21 @@ void Document::storeDocumentStringProperty(const PropertyString& property,
 {
     auto snapshot = replacement;
     auto& state = *d->fileNameState;
-    std::lock_guard lock(state.mutex);
-    value.swap(replacement);
-    if (&property == &Label) {
-        state.documentLabel.swap(snapshot);
+    {
+        std::lock_guard lock(state.mutex);
+        value.swap(replacement);
+        if (&property == &Label) {
+            state.documentLabel.swap(snapshot);
+        }
+        else if (&property == &FileName) {
+            state.fileName.swap(snapshot);
+        }
+        else {
+            state.transientDir.swap(snapshot);
+        }
     }
-    else if (&property == &FileName) {
-        state.fileName.swap(snapshot);
-    }
-    else {
-        state.transientDir.swap(snapshot);
+    if (&property == &FileName) {
+        GetApplication().invalidateDocumentPathCache();
     }
 }
 
