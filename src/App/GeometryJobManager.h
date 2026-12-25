@@ -149,6 +149,10 @@ private:
         GeometryArchive& inputArchive);
     [[nodiscard]] bool reportProgress(GeometryJobId id, GeometryJobProgress progress);
     [[nodiscard]] bool finish(GeometryJobResult result);
+    /** Block until a submitted job is terminal or \p deadline elapses. Test seam. */
+    [[nodiscard]] std::optional<GeometryJobStatus> waitForTerminal(
+        GeometryJobId id,
+        std::chrono::steady_clock::time_point deadline);
     void startProcessBackend(Internal::GeometryProcessBackendOptions options);
 
     class Impl;

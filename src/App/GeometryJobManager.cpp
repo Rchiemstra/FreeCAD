@@ -256,6 +256,18 @@ public:
         return result;
     }
 
+    std::optional<GeometryJobStatus> waitForTerminal(
+        const GeometryJobId id,
+        const std::chrono::steady_clock::time_point deadline)
+    {
+        std::unique_lock lock(mutex);
+        condition.wait_until(lock, deadline, [&] {
+            return isTerminal(jobs.at(id).state);
+        });
+        lock.unlock();
+        return status(id);
+    }
+
     std::optional<GeometryJobDispatch> takeNext(GeometryArchive* inputArchive = nullptr)
     {
         std::lock_guard lock(mutex);
@@ -429,6 +441,7 @@ private:
                          "geometry job deadline exceeded");
             eraseActiveIdentity(job);
         }
+        condition.notify_all();
     }
 
     void monitorDeadlines()
@@ -499,6 +512,13 @@ std::optional<GeometryJobStatus> GeometryJobManager::status(const GeometryJobId 
 std::optional<GeometryJobResult> GeometryJobManager::takeResult(const GeometryJobId id)
 {
     return _impl->takeResult(id);
+}
+
+std::optional<GeometryJobStatus> GeometryJobManager::waitForTerminal(
+    const GeometryJobId id,
+    const std::chrono::steady_clock::time_point deadline)
+{
+    return _impl->waitForTerminal(id, deadline);
 }
 
 std::size_t GeometryJobManager::activeCapacity() const noexcept
