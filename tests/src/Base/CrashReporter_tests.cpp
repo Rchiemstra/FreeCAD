@@ -9,6 +9,7 @@
 #include <Base/CrashReporter/Writer.h>
 #include <Base/CrashReporter/Manager.h>
 #include <Base/Version.h>
+#include <Base/SystemHandler.h>
 #include <src/TempDirectory.h>
 
 #include <algorithm>
@@ -31,6 +32,13 @@
 # include <sys/resource.h>
 # include <thread>
 # include <unistd.h>
+#endif
+
+#if defined(FC_OS_LINUX) && defined(FC_DEBUG)
+# include <setjmp.h>
+
+// The native coverage runner supplies this hook only in instrumented runs.
+extern "C" [[gnu::weak]] void fcSaveNativeTestCoverage();
 #endif
 
 /// For tests that need a fault that specifically contains an address
@@ -237,6 +245,68 @@ void overwriteAtOffset(std::vector<char>& buffer, std::size_t offset, const t& v
 {
     std::memcpy(buffer.data() + offset, &value, sizeof(value));
 }
+
+#if defined(FC_OS_LINUX)
+# if defined(FC_DEBUG)
+namespace
+{
+sigjmp_buf abortReturn;
+
+void returnFromControlledAbort(int)
+{
+    siglongjmp(abortReturn, 1);
+}
+
+void exerciseFallbackDiagnostic()
+{
+    // This child raises a signal deliberately. Only the signal-safe diagnostic
+    // and termination path run between the saved context and the jump.
+    if (sigsetjmp(abortReturn, 1) == 0) {
+        alarm(10);
+        Base::SystemHandler::installSegfaultHandler();
+        std::signal(SIGABRT, returnFromControlledAbort);
+        std::raise(SIGSEGV);
+        _exit(2);
+    }
+    // Flush outside the handler. The separate death test checks real termination.
+    if (fcSaveNativeTestCoverage) {
+        fcSaveNativeTestCoverage();
+    }
+    _exit(0);
+}
+}  // namespace
+
+TEST_F(CrashReporterTests, fallbackSegfaultDiagnosticPrecedesAbort)  // NOLINT
+{
+    EXPECT_EXIT(
+        exerciseFallbackDiagnostic(),
+        ::testing::ExitedWithCode(0),
+        "FreeCAD encountered a segmentation fault and must close[.]"
+    );
+}
+# endif
+
+TEST_F(CrashReporterTests, fallbackSegfaultHandlerReportsAndTerminates)  // NOLINT
+{
+# if defined(FC_DEBUG)
+    const auto expectedTermination = ::testing::KilledBySignal(SIGABRT);
+# else
+    const auto expectedTermination = ::testing::ExitedWithCode(1);
+# endif
+    EXPECT_EXIT(
+        {
+            const rlimit noCoreDumps {};
+            setrlimit(RLIMIT_CORE, &noCoreDumps);
+            alarm(10);  // Bound a failure if the handler gets stuck.
+            Base::SystemHandler::installSegfaultHandler();
+            std::raise(SIGSEGV);
+            _exit(2);
+        },
+        expectedTermination,
+        "FreeCAD encountered a segmentation fault and must close[.]"
+    );
+}
+#endif
 
 TEST_F(CrashReporterTests, parseMissingFileThrows)  // NOLINT
 {
