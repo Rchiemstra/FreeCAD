@@ -253,7 +253,24 @@ private:
             hook();
         }
 #endif
-        released.wait(lock, mayLeave);
+        // A visitor may be blocked on a notification marshalled to the GUI
+        // thread. That thread must keep serving those tasks while it waits, or
+        // both sides wait for each other. Without a service hook (headless),
+        // wait for the release event itself.
+        constexpr auto serviceSlice = std::chrono::milliseconds(2);
+        const bool onMainThread = MainThreadSignalConfig::isMainThread();
+        while (!mayLeave()) {
+            if (!onMainThread) {
+                released.wait(lock, mayLeave);
+                continue;
+            }
+            lock.unlock();
+            const bool serviced = MainThreadSignalConfig::serviceMarshalledTasks(serviceSlice);
+            lock.lock();
+            if (!serviced) {
+                released.wait(lock, mayLeave);
+            }
+        }
     }
 
     std::mutex mutex;

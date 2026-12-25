@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
+#include <deque>
 #include <new>
 #include <filesystem>
 #include <functional>
@@ -38,6 +39,9 @@
 #include "App/PropertyExpressionEngine.h"
 #include "App/PropertyLinks.h"
 #include "App/private/RecomputeBacklinkTarget.h"
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+#include "App/private/MainThreadSignalTestHooks.h"
+#endif
 #include "App/Transactions.h"
 
 #include "src/App/InitApplication.h"
@@ -2403,6 +2407,191 @@ TEST_F(ExpressionRegistryTest, removedOwnerWaitsForCallbackBeforeHistoryPurge)
     EXPECT_TRUE(probe->ownerUsable);
     EXPECT_TRUE(ownerUsable);
     EXPECT_TRUE(visitError.empty()) << visitError;
+}
+
+namespace
+{
+// Makes the test thread the GUI thread. A blocking task from another thread
+// waits until the GUI thread serves it; its deadline is only the failure limit.
+class MarshalledTaskGui final
+{
+public:
+    MarshalledTaskGui()
+        : mainThread(std::this_thread::get_id())
+    {
+        active.store(this, std::memory_order_release);
+        previous = App::Test::exchangeMainThreadSignalHooks({&isMain, &invoke, &service});
+    }
+
+    ~MarshalledTaskGui()
+    {
+        static_cast<void>(App::Test::exchangeMainThreadSignalHooks(previous));
+        active.store(nullptr, std::memory_order_release);
+    }
+
+    MarshalledTaskGui(const MarshalledTaskGui&) = delete;
+    MarshalledTaskGui& operator=(const MarshalledTaskGui&) = delete;
+
+    bool waitForQueuedTask(const std::chrono::milliseconds limit)
+    {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, limit, [&] { return queued > 0; });
+    }
+
+    bool timedOut()
+    {
+        std::lock_guard lock(mutex);
+        return expired;
+    }
+
+private:
+    struct Task
+    {
+        std::function<void()> fn;
+        bool blocking = false;
+        bool done = false;
+    };
+
+    static bool isMain()
+    {
+        auto* gui = active.load(std::memory_order_acquire);
+        return !gui || std::this_thread::get_id() == gui->mainThread;
+    }
+
+    static void invoke(std::function<void()>&& fn, const bool blocking)
+    {
+        auto* gui = active.load(std::memory_order_acquire);
+        if (!gui || std::this_thread::get_id() == gui->mainThread) {
+            fn();
+            return;
+        }
+        gui->post(std::move(fn), blocking);
+    }
+
+    static void service(const std::chrono::milliseconds maxWait)
+    {
+        auto* gui = active.load(std::memory_order_acquire);
+        if (gui && std::this_thread::get_id() == gui->mainThread) {
+            gui->serve(maxWait);
+        }
+    }
+
+    void post(std::function<void()>&& fn, const bool blocking)
+    {
+        auto task = std::make_shared<Task>();
+        task->fn = std::move(fn);
+        task->blocking = blocking;
+        std::unique_lock lock(mutex);
+        if (expired) {
+            return;  // The GUI thread stopped serving: drop later tasks too.
+        }
+        tasks.push_back(task);
+        ++queued;
+        changed.notify_all();
+        if (blocking
+            && !changed.wait_for(lock, tests::scaledTimeout(std::chrono::seconds(20)), [&] {
+                   return task->done;
+               })) {
+            expired = true;
+            tasks.clear();
+        }
+    }
+
+    void serve(const std::chrono::milliseconds maxWait)
+    {
+        std::deque<std::shared_ptr<Task>> batch;
+        {
+            std::unique_lock lock(mutex);
+            changed.wait_for(lock, maxWait, [&] { return !tasks.empty(); });
+            batch.swap(tasks);
+        }
+        for (const auto& task : batch) {
+            {
+                std::optional<App::MainThreadSignalConfig::BlockingInvokeScope> scope;
+                if (task->blocking) {
+                    scope.emplace();
+                }
+                task->fn();
+            }
+            std::lock_guard lock(mutex);
+            task->done = true;
+            changed.notify_all();
+        }
+    }
+
+    static inline std::atomic<MarshalledTaskGui*> active {nullptr};
+    const std::thread::id mainThread;
+    App::Test::MainThreadSignalHooks previous {};
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::shared_ptr<Task>> tasks;
+    int queued = 0;
+    bool expired = false;
+};
+}  // namespace
+
+TEST_F(ExpressionRegistryTest, historyPurgeServesTheGuiTaskOfARenameOnARemovedOwner)
+{
+    // A worker renames a property that a removed object's expression uses. The
+    // rename marshals signalBeforeChangeObject to the GUI thread while that
+    // thread purges the history and waits for the visit to end.
+    ASSERT_NE(object->addDynamicProperty("App::PropertyFloat", "Source"), nullptr);
+    auto* renamed = object->addDynamicProperty("App::PropertyFloat", "Renamed");
+    ASSERT_NE(renamed, nullptr);
+    auto* removed = doc->addObject("App::FeatureTest", "RenamedSourceUser");
+    const std::string removedName = removed->getNameInDocument();
+    const App::Property* engine = &removed->ExpressionEngine;
+    removed->setExpression(
+        App::ObjectIdentifier::parse(removed, "Float"),
+        std::shared_ptr<App::Expression>(App::Expression::parse(
+            removed, std::string(object->getNameInDocument()) + ".Source")));
+    doc->openTransaction("remove expression user");
+    doc->removeObject(removedName.c_str());
+    doc->commitTransaction();
+    // The history purge withdraws the removed owner's detached snapshot.
+    App::markExpressionContainerSnapshotForTest(removed->ExpressionEngine);
+
+    // Only the GUI thread runs this slot.
+    const auto guiThread = std::this_thread::get_id();
+    bool servedOnGui = false;
+    fastsignals::scoped_connection watch = doc->signalBeforeChangeObject.connect(
+        [&](const App::DocumentObject&, const App::Property& property) {
+            servedOnGui |= &property == engine && std::this_thread::get_id() == guiThread;
+        });
+
+    MarshalledTaskGui gui;
+    std::string renameError;
+    std::thread worker([&] {
+        try {
+            App::GetApplication().signalRenameDynamicProperty(*renamed, "Source");
+        }
+        catch (const Base::Exception& e) {
+            renameError = e.what();
+        }
+        catch (...) {
+            renameError = "unknown exception";
+        }
+    });
+    const bool queued = gui.waitForQueuedTask(tests::scaledTimeout(std::chrono::seconds(30)));
+    if (queued) {
+        doc->clearUndos();
+    }
+    worker.join();
+
+    ASSERT_TRUE(queued) << "the rename marshalled no task: " << renameError;
+    EXPECT_FALSE(gui.timedOut()) << "the history purge did not serve the rename's GUI task";
+    EXPECT_TRUE(servedOnGui);
+    EXPECT_TRUE(renameError.empty()) << renameError;
+
+    // A withdrawal on a non-GUI thread still waits for its release event.
+    const auto outcome = withdrawalWaitsForHeldVisit(
+        [](HookedContainer& container) {
+            App::markExpressionContainerSnapshotForTest(container);
+        },
+        [](HookedContainer&) {},
+        [&] { fire(Site::Relabel); });
+    EXPECT_TRUE(outcome.waited);
+    EXPECT_TRUE(outcome.withdrawnAfterVisit);
 }
 
 TEST_F(ExpressionRegistryTest, clearingHistoryInsideARemovedOwnersCallbackDoesNotWait)
