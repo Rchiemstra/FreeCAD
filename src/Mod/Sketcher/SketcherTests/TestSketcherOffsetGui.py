@@ -1577,6 +1577,8 @@ class TestSketcherOffsetGui(SketcherGuiTestCase):
         self.linked_fixture()
         dialog = self.rework_edit_dialog()
         FreeCADGui.activeDocument().resetEdit()
+        # Settle the recompute scheduled by leaving edit before removing the target.
+        self.recompute_gui_document()
         if close_document:
             name = self.doc.Name
             FreeCAD.closeDocument(name)
@@ -1597,6 +1599,9 @@ class TestSketcherOffsetGui(SketcherGuiTestCase):
     def check_linked_command_updates_shape(self, operation):
         self.linked_fixture()
         FreeCADGui.activeDocument().resetEdit()
+        # Leaving sketch edit may schedule a recompute; settle it before adding
+        # the dependent object from the GUI thread.
+        self.recompute_gui_document()
         extrusion = self.doc.addObject("Part::Extrusion", "DependentExtrusion")
         extrusion.Base = self.sketch
         extrusion.Dir = FreeCAD.Vector(0, 0, 5)

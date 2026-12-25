@@ -839,7 +839,8 @@ class TestOnViewParameterGui(SketcherGuiTestCase):
             self.wait_until(lambda: self.active_task_dialog() is None, timeout_ms=1000),
             "Expected leaving sketch edit mode to close the task dialog",
         )
-        FreeCADGui.ActiveDocument.setEdit(self.sketch.Name)
+        self.recompute_gui_document()
+        self.assertTrue(FreeCADGui.ActiveDocument.setEdit(self.sketch.Name))
         self.assertTrue(
             self.wait_until(
                 lambda: self.origin_marker_is("CIRCLE_FILLED"),

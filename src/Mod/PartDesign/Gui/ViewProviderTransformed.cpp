@@ -93,9 +93,9 @@ Gui::ViewProvider* ViewProviderTransformed::startEditing(int ModNum)
 
 bool ViewProviderTransformed::setEdit(int ModNum)
 {
+    bool result = ViewProvider::setEdit(ModNum);
     recomputeFeature(false);
-
-    return ViewProvider::setEdit(ModNum);
+    return result;
 }
 
 void ViewProviderTransformed::attachPreview()

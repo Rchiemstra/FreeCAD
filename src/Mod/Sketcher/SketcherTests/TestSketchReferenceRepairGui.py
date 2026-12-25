@@ -1292,6 +1292,7 @@ class TestSketchReferenceRepairGui(SketcherGuiTestCase):
         self.assertIsNotNone(constraint_row.data(QtCore.Qt.ForegroundRole))
         name = sketch.Name
         Gui.activeDocument().resetEdit()
+        self.recompute_gui_document()
         self.doc.removeObject(name)
         replacement = self.doc.addObject("Sketcher::SketchObject", name)
         replacement.addGeometry(Part.LineSegment(App.Vector(50, 50, 0),
