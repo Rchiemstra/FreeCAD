@@ -35,6 +35,7 @@
 #include "Document.h"
 #include "DocumentObject.h"
 #include "Property.h"
+#include "PropertyExpressionEngine.h"
 
 
 FC_LOG_LEVEL_INIT("App", true, true)
@@ -864,6 +865,7 @@ void TransactionObject::setProperty(const Property* pcProp)
         data.property = data.snapshot.get();
         data.propertyType = pcProp->getTypeId();
         data.property->setStatusValue(pcProp->getStatus());
+        PropertyExpressionContainer::markTransactionSnapshot(data.property);
     }
 }
 
@@ -901,6 +903,7 @@ void TransactionObject::arrangeMoveProperty(const Property* pcProp,
     data.property = data.snapshot.get();
     data.propertyType = pcProp->getTypeId();
     data.property->setStatusValue(pcProp->getStatus());
+    PropertyExpressionContainer::markTransactionSnapshot(data.property);
     data.source = pcProp->getContainer();
 
     // the target information
@@ -939,6 +942,7 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         data.property = data.snapshot.get();
         data.propertyType = pcProp->getTypeId();
         data.property->setStatusValue(pcProp->getStatus());
+        PropertyExpressionContainer::markTransactionSnapshot(data.property);
     }
 }
 
