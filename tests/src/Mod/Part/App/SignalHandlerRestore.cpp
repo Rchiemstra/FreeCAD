@@ -18,6 +18,7 @@
 # include <unistd.h>
 # include <utility>
 # include <BRepPrimAPI_MakeBox.hxx>
+# include <OSD_SIGSEGV.hxx>
 # include <Standard_ErrorHandler.hxx>
 # include <gp_Pnt.hxx>
 # include "Mod/Part/App/FCBRepAlgoAPI_Cut.h"
@@ -238,6 +239,28 @@ void returnFromControlledSegvAbort(int)
     _exit(0);
 }
 
+[[noreturn]] void recoverFromSegvInsideOccTryBlock()
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    Standard_ErrorHandler occtErrorHandler;
+    if (setjmp(occtErrorHandler.Label()) == 0) {
+        std::raise(SIGSEGV);
+        _exit(2);
+    }
+    // The handler must longjmp into the active OCCT handler instead of aborting.
+    if (!occtErrorHandler.Catches(STANDARD_TYPE(OSD_SIGSEGV))) {
+        _exit(3);
+    }
+    if (fcSaveNativeTestCoverage) {
+        fcSaveNativeTestCoverage();
+    }
+    _exit(0);
+}
+
 # if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 // Address range of the program break, which holds the main arena of malloc.
 // Read directly via POSIX open/read so it allocates nothing and stays fork-safe.
@@ -343,6 +366,15 @@ TEST(PartSignalExceptionDeathTest, segvHandlerDiagnosticPrecedesAbort)
 {
     EXPECT_EXIT(
         exerciseSegvDiagnostic(),
+        ::testing::ExitedWithCode(0),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerRecoversInsideOccTryBlock)
+{
+    EXPECT_EXIT(
+        recoverFromSegvInsideOccTryBlock(),
         ::testing::ExitedWithCode(0),
         "SIGSEGV 'segmentation violation' detected[.]"
     );
