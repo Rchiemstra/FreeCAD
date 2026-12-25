@@ -29,6 +29,7 @@
 #include <TopoDS_Solid.hxx>
 #include <Message_ProgressRange.hxx>
 
+#include "ShapeFix/ShapeFixToleranceWarning.h"
 #include "ShapeFix/ShapeFix_SolidPy.h"
 #include "ShapeFix/ShapeFix_SolidPy.cpp"
 #include "ShapeFix/ShapeFix_ShellPy.h"
@@ -90,7 +91,9 @@ PyObject* ShapeFix_SolidPy::perform(PyObject* args)
         return nullptr;
     }
 
-    Standard_Boolean ok = getShapeFix_SolidPtr()->Perform();
+    auto* tool = getShapeFix_SolidPtr();
+    Standard_Boolean ok = tool->Perform();
+    warnShapeFixTolerance("Solid", tool->Shape(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok ? true : false));
 }
 

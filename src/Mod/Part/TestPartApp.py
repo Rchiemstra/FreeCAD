@@ -1810,7 +1810,7 @@ class RationalVolumePropertiesTests(unittest.TestCase):
 
 
 class ShapeFixFaceToleranceWarningTests(unittest.TestCase):
-    def run_warning_case(self, radius):
+    def run_warning_case(self, radius, kind="Face"):
         # ConsoleObserverStd writes warnings at the C file-descriptor level;
         # isolate capture in a child rather than redirecting the suite's stderr.
         import json
@@ -1828,16 +1828,34 @@ surface.Radius = 10
 boundary = Part.Cylinder()
 boundary.Radius = {radius!r}
 wire = boundary.toShape(0, math.pi, 0, 5).OuterWire
-fix = Part.ShapeFix.Face(surface, 1e-7, True)
+face_fix = Part.ShapeFix.Face(surface, 1e-7, True)
+face_fix.add(wire)
+face = face_fix.face()
+kind = {kind!r}
+if kind == 'Face':
+    fix = face_fix
+elif kind == 'Wire':
+    fix = Part.ShapeFix.Wire(wire, face, 1e-7)
+elif kind == 'Shape':
+    fix = Part.ShapeFix.Shape(face)
+else:
+    shell = Part.Shell()
+    shell.add(face)
+    if kind == 'Shell':
+        fix = Part.ShapeFix.Shell(shell)
+    else:
+        solid = Part.ShapeFix.Solid().solidFromShell(shell)
+        fix = Part.ShapeFix.Solid(solid)
 fix.MaxTolerance = 0.0001
-fix.add(wire)
 status = fix.perform()
-face = fix.face()
+result = getattr(fix, {{'Face': 'face', 'Wire': 'wire', 'Shape': 'shape',
+                       'Shell': 'shape', 'Solid': 'shape'}}[kind])()
 print('SHAPEFIX_REPORT=' + json.dumps({{
-    'status': status, 'valid': face.isValid(),
-    'max_tolerance': max(edge.Tolerance for edge in face.Edges),
+    'status': status, 'valid': result.isValid(),
+    'max_tolerance': max(edge.Tolerance for edge in result.Edges),
+    'limit': fix.MaxTolerance,
 }}))
-""".format(radius=radius)
+""".format(radius=radius, kind=kind)
         executable_name = "FreeCADCmd.exe" if sys.platform.startswith("win") else "FreeCADCmd"
         candidates = [
             os.path.join(FreeCAD.getHomePath(), "bin", executable_name),
@@ -1880,6 +1898,32 @@ print('SHAPEFIX_REPORT=' + json.dumps({{
         self.assertIsNotNone(warning, bad_stderr)
         self.assertAlmostEqual(float(warning.group(1)), bad["max_tolerance"], delta=1e-5)
         self.assertAlmostEqual(float(warning.group(2)), 0.0001)
+
+    def test_other_shape_fix_tolerance_warnings(self):
+        import re
+
+        for kind in ("Shape", "Shell", "Solid", "Wire"):
+            with self.subTest(kind=kind):
+                good, good_stderr = self.run_warning_case(10.0, kind)
+                self.assertIsInstance(good["status"], bool)
+                self.assertLessEqual(good["max_tolerance"], good["limit"])
+                self.assertNotIn(f"ShapeFix.{kind}: largest edge tolerance", good_stderr)
+
+                bad, bad_stderr = self.run_warning_case(10.5, kind)
+                self.assertIsInstance(bad["status"], bool)
+                self.assertGreater(bad["max_tolerance"], bad["limit"])
+                warning = re.search(
+                    rf"ShapeFix\.{kind}: largest edge tolerance ([0-9.eE+-]+) exceeds MaxTolerance ([0-9.eE+-]+)",
+                    bad_stderr,
+                )
+                self.assertIsNotNone(warning, bad_stderr)
+                self.assertAlmostEqual(float(warning.group(1)), bad["max_tolerance"], delta=1e-5)
+                self.assertAlmostEqual(float(warning.group(2)), bad["limit"])
+
+    def test_empty_wire_tool_perform_returns_false(self):
+        fix = Part.ShapeFix.Wire()
+        self.assertFalse(fix.isLoaded())
+        self.assertFalse(fix.perform())
 
     def test_seam_replacement_documents_shared_edge_count(self):
         surface = Part.Cylinder()
