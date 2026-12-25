@@ -8,6 +8,7 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QProcess>
+#include <QSignalSpy>
 #include <QStandardPaths>
 #include <QWindow>
 #include <QtTest/QTest>
@@ -188,9 +189,105 @@ TEST_F(WslgMenuTest, openingAContextMenuDoesNotDisplaceTheEmbeddedSubmenu)
     ASSERT_TRUE(submenu->isVisible());
     context.hide();
     EXPECT_TRUE(recent->isVisible());
-    EXPECT_EQ(parents, (QList<QWindow*> {owner.windowHandle(), owner.windowHandle()}));
+    const auto host = owner.windowHandle();
+    EXPECT_EQ(parents, (QList<QWindow*> {host, host, host, host, nullptr, nullptr}));
     EXPECT_EQ(syncCount, 0);
     file->hide();
+    EXPECT_EQ(parents.count(nullptr), 4);
+}
+
+TEST_F(WslgMenuTest, contextMenuAndSubmenuEmbedOnTheOwnerWindow)
+{
+    QMenu context;
+    auto* submenu = context.addMenu(QStringLiteral("More"));
+    submenu->addAction(QStringLiteral("Item"));
+    const auto host = owner.windowHandle();
+
+    context.popup(QPoint(100, 100));
+    ASSERT_TRUE(context.isVisible());
+    EXPECT_EQ(parents, QList<QWindow*> {host});
+    context.setActiveAction(submenu->menuAction());
+    QTest::keyClick(&context, Qt::Key_Right);
+    ASSERT_TRUE(submenu->isVisible());
+    EXPECT_EQ(parents, (QList<QWindow*> {host, host}));
+    QTest::keyClick(submenu, Qt::Key_Escape);
+    EXPECT_FALSE(submenu->isVisible());
+    EXPECT_EQ(parents, (QList<QWindow*> {host, host, nullptr}));
+    context.hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {host, host, nullptr, nullptr}));
+    EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, parentedContextMenuEmbedsIntoItsWidgetWindow)
+{
+    QMenu context(&owner);
+    context.addAction(QStringLiteral("Item"));
+    const auto host = owner.windowHandle();
+
+    context.popup(QPoint(100, 100));
+    ASSERT_TRUE(context.isVisible());
+    EXPECT_EQ(parents, QList<QWindow*> {host});
+    context.hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {host, nullptr}));
+    EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, parentedContextMenuUsesTheActiveWindow)
+{
+    QWidget other;
+    other.setGeometry(300, 50, 600, 400);
+    other.show();
+    QSignalSpy activated(other.windowHandle(), &QWindow::activeChanged);
+    other.activateWindow();
+    if (!other.isActiveWindow()) {
+        ASSERT_TRUE(activated.wait(1000));
+    }
+    ASSERT_TRUE(other.isActiveWindow());
+    ASSERT_EQ(QApplication::activeWindow(), &other);
+
+    QMenu context(&owner);
+    context.addAction(QStringLiteral("Item"));
+    const auto host = other.windowHandle();
+
+    context.popup(QPoint(350, 150));
+    ASSERT_TRUE(context.isVisible());
+    EXPECT_EQ(parents, QList<QWindow*> {host});
+    context.hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {host, nullptr}));
+    EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, menuParentedToAMenuFallsBackToTheActiveWindow)
+{
+    QMenu parent;
+    auto* child = parent.addMenu(QStringLiteral("Child"));
+    child->addAction(QStringLiteral("Item"));
+    const auto host = owner.windowHandle();
+
+    child->popup(QPoint(100, 100));
+    ASSERT_TRUE(child->isVisible());
+    EXPECT_EQ(parents, QList<QWindow*> {host});
+    child->hide();
+    EXPECT_EQ(parents, (QList<QWindow*> {host, nullptr}));
+    EXPECT_EQ(syncCount, 0);
+}
+
+TEST_F(WslgMenuTest, oversizedContextMenuMinimizesOnHide)
+{
+    QMenu context(&owner);
+    context.addAction(QStringLiteral("Item"));
+    context.setMinimumWidth(owner.width() + 1);
+    fallback = &context;
+
+    context.popup(QPoint(100, 100));
+    ASSERT_TRUE(context.isVisible());
+    QApplication::processEvents();
+    const QSize size = context.size();
+    ASSERT_GT(size.width(), owner.width());
+    context.hide();
+    EXPECT_EQ(syncCount, 1);
+    EXPECT_EQ(context.windowHandle()->size(), size);
+    EXPECT_TRUE(parents.isEmpty());
 }
 
 TEST_F(WslgMenuTest, oversizedMenuStaysTopLevelAndRecoversItsSizeOnEveryClose)
@@ -220,12 +317,6 @@ TEST_F(WslgMenuTest, ignoresOtherPopupsAndNonPopupMenus)
     popup.hide();
     QMenu menu;
     menu.addAction(QStringLiteral("Item"));
-    menu.popup(QPoint(50, 50));
-    menu.hide();
-    auto* submenu = file->addMenu(QStringLiteral("Recent"));
-    submenu->addAction(QStringLiteral("Recent file"));
-    submenu->popup(QPoint(100, 100));
-    submenu->hide();
     menu.setWindowFlags(Qt::Tool);
     menu.show();
     menu.hide();
@@ -380,6 +471,21 @@ TEST_F(WslgMenuTest, nativeParentChangesOnlyWhileDropdownFits)
     EXPECT_EQ(parentOf(file), owner.winId());
     QTest::keyClick(file, Qt::Key_Escape);
     EXPECT_EQ(parentOf(file), x11.rootWindow(display));
+
+    QSignalSpy activated(owner.windowHandle(), &QWindow::activeChanged);
+    owner.activateWindow();
+    if (!owner.isActiveWindow()) {
+        ASSERT_TRUE(activated.wait(
+            static_cast<int>(tests::scaledTimeout(std::chrono::seconds(5)).count())));
+    }
+    ASSERT_TRUE(owner.isActiveWindow());
+    QMenu context;
+    context.addAction(QStringLiteral("Context item"));
+    context.popup(QPoint(100, 100));
+    ASSERT_TRUE(context.isVisible());
+    EXPECT_EQ(parentOf(&context), owner.winId());
+    context.hide();
+    EXPECT_EQ(parentOf(&context), x11.rootWindow(display));
 
     owner.resize(600, bar.height() + 5);
     bar.setActiveAction(file->menuAction());

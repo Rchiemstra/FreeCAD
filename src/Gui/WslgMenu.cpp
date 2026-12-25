@@ -81,16 +81,26 @@ bool WslgMenuEventFilter::eventFilter(QObject* object, QEvent* event)
             }
         }
         else {
-            // Toolbars and Panels are parentless menus attached to a QAction.
-            // During Show the active popup is still the menu opening this one.
-            auto* parent = qobject_cast<QMenu*>(QApplication::activePopupWidget());
-            auto* action = parent ? parent->activeAction() : nullptr;
-            if (!action || action->menu() != menu) {
-                return false;
+            // Toolbars, Panels and submenus are attached to a QAction of the
+            // active popup menu. During Show the active popup is still the
+            // menu opening this one.
+            auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            auto* action = popup ? popup->activeAction() : nullptr;
+            if (action && action->menu() == menu) {
+                owner = embedded.value(popup->windowHandle());
             }
-            owner = embedded.value(parent->windowHandle());
-            if (!owner) {
-                return false;
+            else {
+                // Context menus and button menus are top-level popups without
+                // a menu bar or popup parent. Keep them on the active window;
+                // an inactive parent (e.g. the main window's NaviCube menu over
+                // a floating view) would put the menu behind the clicked view.
+                auto* parent = menu->parentWidget();
+                auto* parentWindow = parent && !qobject_cast<QMenu*>(parent)
+                    ? parent->window()
+                    : nullptr;
+                owner = parentWindow && parentWindow->isActiveWindow()
+                    ? parentWindow
+                    : QApplication::activeWindow();
             }
         }
 
