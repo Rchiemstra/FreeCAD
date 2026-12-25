@@ -31,6 +31,7 @@ add_executable(App_tests_run
         DocumentRevisionIndex.cpp
         DocumentObject.cpp
         DocumentObserver.cpp
+        ExtensionContainer.cpp
         Expression.cpp
         ExpressionParser.cpp
         GeometryArchive.cpp

@@ -170,7 +170,13 @@ PyObject* ExtensionContainerPy::getCustomAttributes(const char* attr) const
             Py_DECREF(func);
             func = nullptr;
         }
-        PyErr_Clear();  // clear the error set inside Py_FindMethod
+        else if (func) {
+            break;
+        }
+        else if (!PyErr_ExceptionMatches(PyExc_AttributeError)) {
+            throw Py::Exception();
+        }
+        PyErr_Clear();  // clear the AttributeError from PyObject_GenericGetAttr
     }
 
     return func;
