@@ -299,7 +299,7 @@ double Part::closestParameterOnCurve(const Handle(Geom2d_Curve) & curve, const B
 {
     const gp_Pnt2d pnt(point.x, point.y);
     Geom2dAPI_ProjectPointOnCurve ppc(pnt, curve);
-    if (!Handle(Geom2d_BoundedCurve)::DownCast(curve).IsNull() && !curve->IsClosed()) {
+    if (!Handle(Geom2d_BoundedCurve)::DownCast(curve).IsNull()) {
         double parameter = curve->FirstParameter();
         double distance = pnt.SquareDistance(curve->Value(parameter));
         const double last = curve->LastParameter();

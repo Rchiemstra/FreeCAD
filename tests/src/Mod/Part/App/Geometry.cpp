@@ -12,6 +12,7 @@
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
 #include <BRepBuilderAPI_MakeVertex.hxx>
+#include <TColgp_Array1OfPnt2d.hxx>
 #include "PartTestHelpers.h"
 #include "App/MappedElement.h"
 
@@ -196,6 +197,20 @@ TEST_F(GeometryTest, ClosestParameterOpenBSpline)
     EXPECT_NEAR(parameter, 0.0, 1e-7);
     ASSERT_TRUE(spline.closestParameter(Base::Vector2d(2.0, 1.0), parameter));
     EXPECT_NEAR(parameter, 1.0, 1e-7);
+}
+
+TEST_F(GeometryTest, ClosestParameterClosedBezierCorner)
+{
+    TColgp_Array1OfPnt2d poles(1, 4);
+    poles.SetValue(1, gp_Pnt2d(0.0, 0.0));
+    poles.SetValue(2, gp_Pnt2d(1.0, 1.0));
+    poles.SetValue(3, gp_Pnt2d(1.0, -1.0));
+    poles.SetValue(4, gp_Pnt2d(0.0, 0.0));
+    Part::Geom2dBezierCurve curve(new Geom2d_BezierCurve(poles));
+
+    double parameter = -1.0;
+    ASSERT_TRUE(curve.closestParameter(Base::Vector2d(-1.0, 0.0), parameter));
+    EXPECT_TRUE(std::abs(parameter) < 1e-7 || std::abs(parameter - 1.0) < 1e-7);
 }
 
 TEST_F(GeometryTest, ClosestParameterUnboundedAndClosed)
