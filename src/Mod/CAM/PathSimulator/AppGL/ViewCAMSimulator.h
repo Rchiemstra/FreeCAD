@@ -25,6 +25,7 @@
 #pragma once
 
 #include <Gui/MDIViewWithCamera.h>
+#include <Mod/CAM/PathGlobal.h>
 
 class SoCamera;
 
@@ -41,7 +42,7 @@ class Dummy3DViewer;
 class View3DSettings;
 class CAMSettings;
 
-class ViewCAMSimulator: public Gui::MDIViewWithCamera
+class CAMSimulatorExport ViewCAMSimulator: public Gui::MDIViewWithCamera
 {
     TYPESYSTEM_HEADER_WITH_OVERRIDE();
 
@@ -51,6 +52,7 @@ public:
         QWidget* parent,
         Qt::WindowFlags wflags = Qt::WindowFlags()
     );
+    ~ViewCAMSimulator() override;
 
     ViewCAMSimulator* clone() override;
     ViewCAMSimulator* clone(Gui::Document* doc);
