@@ -108,6 +108,11 @@ public:
 
     void checkAbort() override;
 
+    /** Sets the time in milliseconds that must pass between two updates of the progress bar.
+     * The default is 100. Do not call it while a sequencer is running.
+     */
+    void setUpdateInterval(int ms);
+
 protected:
     /** Construction */
     SequencerBar();

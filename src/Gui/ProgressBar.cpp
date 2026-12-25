@@ -55,6 +55,26 @@ struct SequencerBarPrivate
     QString text;
     std::atomic<bool> guiThread;
     std::mutex stateMutex;
+    std::atomic<unsigned> startedSteps {0};
+    int updateInterval {100};  // milliseconds
+
+    // Runs a change of a worker thread on the thread of the progress bar. It is
+    // dropped when another step was started since: the bar, the event filter and
+    // the status text then belong to that step.
+    template<typename Change>
+    void queueForCurrentStep(Change change)
+    {
+        const unsigned step = startedSteps;
+        QMetaObject::invokeMethod(
+            bar,
+            [this, step, change] {
+                if (startedSteps == step) {
+                    change();
+                }
+            },
+            Qt::QueuedConnection
+        );
+    }
 };
 
 struct ProgressBarPrivate
@@ -146,28 +166,26 @@ void SequencerBar::startStep()
 {
     QThread* currentThread = QThread::currentThread();
     QThread* thr = d->bar->thread();  // this is the main thread
+    ++d->startedSteps;
     if (thr != currentThread) {
         d->guiThread = false;
-        QMetaObject::invokeMethod(
-            d->bar,
-            "setRangeEx",
-            Qt::QueuedConnection,
-            Q_ARG(int, 0),
-            Q_ARG(int, (int)nTotalSteps)
-        );
         d->progressTime.start();
         d->checkAbortTime.start();
-        d->measureTime.start();
-        QMetaObject::invokeMethod(d->bar, "aboutToShow", Qt::QueuedConnection);
-        ProgressBar* bar = d->bar;
-        QMetaObject::invokeMethod(
-            bar,
-            [bar]() { bar->enterControlEvents(false); },
-            Qt::QueuedConnection
-        );
+        d->queueForCurrentStep([this, steps = (int)nTotalSteps] {
+            // the previous step may not have come to its clean-up
+            d->bar->resetEx();
+            d->bar->aboutToHide();
+            d->bar->setRangeEx(0, steps);
+            d->measureTime.start();
+            d->bar->aboutToShow();
+            d->bar->enterControlEvents(false);
+        });
     }
     else {
         d->guiThread = true;
+        // the previous step may not have come to its clean-up
+        d->bar->resetEx();
+        d->bar->aboutToHide();
         d->bar->setRangeEx(0, (int)nTotalSteps);
         d->progressTime.start();
         d->checkAbortTime.start();
@@ -180,7 +198,7 @@ void SequencerBar::startStep()
 
 void SequencerBar::stopStep()
 {
-    QMetaObject::invokeMethod(d->bar, "aboutToHide", Qt::QueuedConnection);
+    d->queueForCurrentStep([this] { d->bar->aboutToHide(); });
 }
 
 void SequencerBar::checkAbort()
@@ -251,13 +269,18 @@ void SequencerBar::setProgress(size_t step)
     QThread* currentThread = QThread::currentThread();
     QThread* thr = d->bar->thread();  // this is the main thread
     if (thr != currentThread) {
-        QMetaObject::invokeMethod(d->bar, "show", Qt::QueuedConnection);
+        d->queueForCurrentStep([this] { d->bar->show(); });
     }
     else {
         d->bar->show();
     }
 
     setValue((int)step);
+}
+
+void SequencerBar::setUpdateInterval(int ms)
+{
+    d->updateInterval = ms;
 }
 
 void SequencerBar::setValue(int step)
@@ -267,16 +290,10 @@ void SequencerBar::setValue(int step)
     // if number of total steps is unknown then increment only by one
     if (nTotalSteps == 0) {
         int elapsed = d->progressTime.elapsed();
-        // allow an update every 100 milliseconds only
-        if (elapsed > 100) {
+        if (elapsed >= d->updateInterval) {
             d->progressTime.restart();
             if (thr != currentThread) {
-                ProgressBar* bar = d->bar;
-                QMetaObject::invokeMethod(
-                    bar,
-                    [bar]() { bar->setValueEx(bar->value() + 1); },
-                    Qt::QueuedConnection
-                );
+                d->queueForCurrentStep([this] { d->bar->setValueEx(d->bar->value() + 1); });
             }
             else {
                 d->bar->setValueEx(d->bar->value() + 1);
@@ -286,21 +303,15 @@ void SequencerBar::setValue(int step)
     }
     else {
         int elapsed = d->progressTime.elapsed();
-        // allow an update every 100 milliseconds only
-        if (elapsed > 100) {
+        if (elapsed >= d->updateInterval) {
             d->progressTime.restart();
             if (thr != currentThread) {
-                ProgressBar* bar = d->bar;
-                QMetaObject::invokeMethod(
-                    bar,
-                    [this, bar, step]() {
-                        bar->setValueEx(step);
-                        if (bar->isVisible()) {
-                            showRemainingTime();
-                        }
-                    },
-                    Qt::QueuedConnection
-                );
+                d->queueForCurrentStep([this, step] {
+                    d->bar->setValueEx(step);
+                    if (d->bar->isVisible()) {
+                        showRemainingTime();
+                    }
+                });
             }
             else {
                 d->bar->setValueEx(step);
@@ -356,31 +367,20 @@ void SequencerBar::showRemainingTime()
 
 void SequencerBar::resetData()
 {
+    {
+        std::lock_guard lock(d->stateMutex);
+        d->text.clear();
+    }
     QThread* currentThread = QThread::currentThread();
     QThread* thr = d->bar->thread();  // this is the main thread
     if (thr != currentThread) {
-        QMetaObject::invokeMethod(d->bar, "resetEx", Qt::QueuedConnection);
-        QMetaObject::invokeMethod(d->bar, "aboutToHide", Qt::QueuedConnection);
-        QMetaObject::invokeMethod(
-            getMainWindow(),
-            "showMessage",
-            Qt::/*Blocking*/ QueuedConnection,
-            Q_ARG(QString, QString())
-        );
-        QMetaObject::invokeMethod(
-            getMainWindow(),
-            "setPaneText",
-            Qt::/*Blocking*/ QueuedConnection,
-            Q_ARG(int, 1),
-            Q_ARG(QString, QString())
-        );
-        const bool guiThread = d->guiThread;
-        ProgressBar* bar = d->bar;
-        QMetaObject::invokeMethod(
-            bar,
-            [bar, guiThread]() { bar->leaveControlEvents(guiThread); },
-            Qt::QueuedConnection
-        );
+        d->queueForCurrentStep([this, guiThread = d->guiThread.load()] {
+            d->bar->resetEx();
+            d->bar->aboutToHide();
+            d->bar->leaveControlEvents(guiThread);
+            getMainWindow()->setPaneText(1, QString());
+            getMainWindow()->showMessage(QString());
+        });
     }
     else {
         d->bar->resetEx();
@@ -418,11 +418,18 @@ void SequencerBar::setText(const char* pszTxt)
         d->text = text;
     }
     if (thr != currentThread) {
+        // show the text that is current when the call runs, which may be a newer one
         QMetaObject::invokeMethod(
-            getMainWindow(),
-            "showMessage",
-            Qt::/*Blocking*/ QueuedConnection,
-            Q_ARG(QString, text)
+            d->bar,
+            [this] {
+                QString current;
+                {
+                    std::lock_guard lock(d->stateMutex);
+                    current = d->text;
+                }
+                getMainWindow()->showMessage(current);
+            },
+            Qt::QueuedConnection
         );
     }
     else {
