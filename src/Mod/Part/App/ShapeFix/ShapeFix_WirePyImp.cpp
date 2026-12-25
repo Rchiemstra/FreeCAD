@@ -29,6 +29,7 @@
 
 #include <Base/PlacementPy.h>
 
+#include "ShapeFix/ShapeFixToleranceWarning.h"
 #include "ShapeFix/ShapeFix_WirePy.h"
 #include "ShapeFix/ShapeFix_WirePy.cpp"
 #include "ShapeFix/ShapeFix_EdgePy.h"
@@ -273,7 +274,9 @@ PyObject* ShapeFix_WirePy::perform(PyObject* args)
         return nullptr;
     }
 
-    Standard_Boolean ok = getShapeFix_WirePtr()->Perform();
+    auto* tool = getShapeFix_WirePtr();
+    Standard_Boolean ok = tool->Perform();
+    warnShapeFixTolerance("Wire", tool->Wire(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok));
 }
 

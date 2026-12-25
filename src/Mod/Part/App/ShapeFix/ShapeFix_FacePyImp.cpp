@@ -35,6 +35,7 @@
 #include <Base/Console.h>
 
 
+#include "ShapeFix/ShapeFixToleranceWarning.h"
 #include "ShapeFix/ShapeFix_FacePy.h"
 #include "ShapeFix/ShapeFix_FacePy.cpp"
 #include "ShapeFix/ShapeFix_WirePy.h"
@@ -405,23 +406,7 @@ try
     requireFaceSurface(*getShapeFix_FacePtr());
     auto* tool = getShapeFix_FacePtr();
     Standard_Boolean ok = tool->Perform();
-    const TopoDS_Shape result = tool->Result();
-    double largestTolerance = 0.0;
-    if (!result.IsNull()) {
-        for (TopExp_Explorer edges(result, TopAbs_EDGE); edges.More(); edges.Next()) {
-            largestTolerance = std::max(
-                largestTolerance, BRep_Tool::Tolerance(TopoDS::Edge(edges.Current()))
-            );
-        }
-    }
-    const double maxTolerance = tool->MaxTolerance();
-    if (largestTolerance > maxTolerance) {
-        Base::Console().warning(
-            "ShapeFix.Face: largest edge tolerance {} exceeds MaxTolerance {}\n",
-            largestTolerance,
-            maxTolerance
-        );
-    }
+    warnShapeFixTolerance("Face", tool->Result(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok));
 }
 catch (...) {
