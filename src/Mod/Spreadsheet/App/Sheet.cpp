@@ -462,6 +462,21 @@ void Sheet::setCell(const char* address, const char* contents)
     setCell(CellAddress(address), contents);
 }
 
+void Sheet::setRangeFromPython(const char* address, const char* contents)
+{
+    App::Document::WriterSpanScope writerScope(getDocument());
+    std::string cellAddress = getAddressFromAlias(address).c_str();
+    if (!cellAddress.empty()) {
+        setCell(cellAddress.c_str(), contents);
+    }
+    else {
+        Range rangeIter(address);
+        do {
+            setCell(rangeIter.address().c_str(), contents);
+        } while (rangeIter.next());
+    }
+}
+
 /**
  * Set cell at \a address to \a value. If a merged cell is specified, the upper right corner of the
  * merged cell must be specified.
@@ -474,7 +489,7 @@ void Sheet::setCell(const char* address, const char* contents)
 void Sheet::setCell(CellAddress address, const char* value)
 {
     assert(value);
-
+    App::Document::WriterSpanScope writerScope(getDocument());
 
     if (*value == '\0') {
         clear(address, false);
@@ -1603,6 +1618,7 @@ void Sheet::removeRows(int row, int count)
 
 void Sheet::setContent(CellAddress address, const char* value)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setContent(address, value);
 }
 

@@ -238,6 +238,7 @@ class TestSketchClipboardGui(SketcherGuiTestCase):
         for reference in ("deleted_name", "deleted_index", "cleared_name"):
             with self.subTest(reference=reference):
                 Gui.activeDocument().resetEdit()
+                self.recompute_gui_document()
                 self.sketch = self.make_sketch("Source")
                 driver = self.sketch.addConstraint(Sketcher.Constraint("Distance", 0, 12.0))
                 self.sketch.renameConstraint(1, "Width")
@@ -348,6 +349,7 @@ class TestSketchClipboardGui(SketcherGuiTestCase):
                         if qualified and local:
                             continue
                         Gui.activeDocument().resetEdit()
+                        self.recompute_gui_document()
                         self.sketch = self.make_sketch("Source")
                         driver = self.sketch.addConstraint(
                             Sketcher.Constraint("Distance", 0, 12.0)
@@ -385,6 +387,7 @@ class TestSketchClipboardGui(SketcherGuiTestCase):
         for history in ("undo", "undo_redo", "undo_redo_undo"):
             with self.subTest(history=history):
                 Gui.activeDocument().resetEdit()
+                self.recompute_gui_document()
                 self.sketch = self.doc.addObject("Sketcher::SketchObject", "Source")
                 for index, length in enumerate((5.0, 12.0, 12.0)):
                     self.sketch.addGeometry(Part.LineSegment(

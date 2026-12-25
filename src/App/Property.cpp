@@ -187,7 +187,7 @@ Property::Property()
 
 Property::~Property()
 {
-    Internal::endPropertyValueMutationAdmission(this);
+    Internal::endAllPropertyValueMutationAdmissions(this);
 }
 
 const char* Property::getName() const
@@ -421,6 +421,10 @@ void Property::touch()
     Document::PropertyMutationFrameGuard frameGuard(
         father ? father->propertyMutationGuardDocument() : nullptr
     );
+    std::optional<Document::WriterSpanScope> writerScope;
+    if (auto* document = documentFromPropertyContainer(father)) {
+        writerScope.emplace(document);
+    }
     CollaborationPropertyMutationScope mutationScope(
         documentFromPropertyContainer(father)
     );
@@ -437,6 +441,10 @@ void Property::purgeTouched()
 {
     if (!isTouched()) {
         return;
+    }
+    std::optional<Document::WriterSpanScope> writerScope;
+    if (auto* document = documentFromPropertyContainer(father)) {
+        writerScope.emplace(document);
     }
     CollaborationPropertyMutationScope mutationScope(
         documentFromPropertyContainer(father)
@@ -484,12 +492,7 @@ void Property::aboutToSetValue()
     );
     if (father) {
         auto* document = documentFromPropertyContainer(father);
-        if (ValueChangeGuard::owns(*this)) {
-            Internal::beginPropertyValueMutationAdmission(document, this);
-        }
-        else {
-            enforceAtomicPresentationMutationTarget(document);
-        }
+        Internal::beginPropertyValueMutationAdmission(document, this, ValueChangeGuard::owns(*this));
         try {
             father->onBeforeChange(this);
         }
@@ -548,9 +551,11 @@ void Property::setStatusValue(unsigned long status)
         father ? father->propertyMutationGuardDocument() : nullptr
     );
     std::optional<CollaborationPropertyMutationScope> mutationScope;
+    std::optional<Document::WriterSpanScope> writerScope;
     const bool onlyRuntimeLockerBits = ((status ^ oldStatus) & ~runtimeLockerMask) == 0;
     if (status != oldStatus && father && !onlyRuntimeLockerBits) {
         if (auto* document = documentFromPropertyContainer(father)) {
+            writerScope.emplace(document);
             mutationScope.emplace(document);
             // User3/Touched and other non-schema flags are temporary lockers
             // (e.g. GeoFeatureGroupExtension::extensionOnChanged). Persistence

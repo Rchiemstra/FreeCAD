@@ -38,6 +38,7 @@ from PySide.QtGui import QApplication
 
 from PartDesignTests.TestMaterial import TestMaterial
 from PartDesignTests.TestAllowanceProfileGui import TestAllowanceProfileGui
+from PartDesignTests.TestCommandRecomputeGui import TestCommandRecomputeGui
 from PartDesignTests.TestTaskFeatureCompletion import TestTaskFeatureCompletion
 from PartDesignTests.TestActiveObject import TestActiveObject
 from PartDesignTests.TestSuppressed import TestSuppressedStrikethrough

@@ -74,6 +74,7 @@ class TestAllowanceProfileGui(unittest.TestCase):
         p, panel = self.create()
         panel.input.setText("0.2 mm")
         self.assertTrue(panel.accept())
+        recompute_document(self.doc)
         Gui.activeDocument().setEdit(p.Name)
         panel = p.ViewObject.Proxy.panel
         panel.input.setText("0.4 mm")

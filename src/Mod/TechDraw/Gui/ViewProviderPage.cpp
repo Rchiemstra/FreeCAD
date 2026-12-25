@@ -358,12 +358,17 @@ void ViewProviderPage::switchToMdiViewPage()
 // Called by MDIViewPage::closeEvent() so we don't call removeWindow() re-entrantly
 // from inside QMdiSubWindow's own close-event chain (which would make the subwindow
 // briefly top-level and visible as a maximized window).  Qt handles QMdiSubWindow
-// cleanup; we only need to null our references and update visibility state.
+// cleanup; null our references and update visibility unless the document is closing.
 void ViewProviderPage::onMDIViewClosed()
 {
     m_mdiView = nullptr;
     m_graphicsView = nullptr;
-    ViewProviderDocumentObject::hide();
+    // The view is already being destroyed when its document closes. Hiding
+    // here would mirror visibility back into the model during Close.
+    const auto* guiDocument = pcObject ? getDocument() : nullptr;
+    if (!guiDocument || !guiDocument->isAboutToClose()) {
+        ViewProviderDocumentObject::hide();
+    }
 }
 
 void ViewProviderPage::removeMDIView()
