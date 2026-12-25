@@ -71,6 +71,7 @@ add_executable(Gui_tests_run
         StyleParameters/ColorShadingTest.cpp
         InputHintTest.cpp
         MainWindow.cpp
+        MDIViewSmallArea.cpp
         TreeDocumentRename.cpp
         TreeWidgetDestruction.cpp
         NotificationAreaReentrancy.cpp
@@ -114,6 +115,11 @@ target_link_libraries(Gui_tests_run PRIVATE
 if(TARGET MeasureGui)
     target_sources(Gui_tests_run PRIVATE ViewProviderMeasureLifetime.cpp)
     target_link_libraries(Gui_tests_run PRIVATE MeasureGui)
+endif()
+
+if(TARGET CAMSimulator)
+    target_compile_definitions(Gui_tests_run PRIVATE FREECAD_TEST_CAM_SIMULATOR)
+    target_link_libraries(Gui_tests_run PRIVATE CAMSimulator)
 endif()
 
 if(TARGET PartGui)

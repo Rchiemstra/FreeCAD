@@ -50,6 +50,9 @@ AbstractSplitView::AbstractSplitView(Gui::Document* pcDocument, QWidget* parent,
     : MDIView(pcDocument, parent, wflags)
 {
     _viewerPy = nullptr;
+    // A snapped window can leave less space than MDIView's 400 x 300 size hint.
+    // Keep the split view aligned with the visible part of the MDI area.
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     // important for highlighting
     setMouseTracking(true);
 }
