@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdlib>
 #include <new>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <string>
@@ -35,6 +37,7 @@
 #include "App/ObjectIdentifier.h"
 #include "App/PropertyExpressionEngine.h"
 #include "App/PropertyLinks.h"
+#include "App/Transactions.h"
 
 #include "src/App/InitApplication.h"
 #include "src/TimeScale.h"
@@ -2057,4 +2060,223 @@ TEST_F(ExpressionRegistryTest, detachedWithdrawalAfterAThrowingVisitDoesNotWait)
     EXPECT_ANY_THROW(fire(Site::Relabel));
     delete detached;
 }
+
+namespace
+{
+struct RealSnapshotProbe
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool visitEntered = false;
+    bool releaseVisit = false;
+    bool expressionDestroyed = false;
+    bool withdrawalWaited = false;
+    bool destroyedBeforeWithdrawal = false;
+    bool removalFinished = false;
+};
+
+class BlockingSnapshotExpression final: public App::NumberExpression
+{
+public:
+    BlockingSnapshotExpression(const App::DocumentObject* owner,
+                               bool copied,
+                               std::shared_ptr<RealSnapshotProbe> probe)
+        : App::NumberExpression(owner, Base::Quantity(1.0))
+        , copied(copied)
+        , probe(std::move(probe))
+    {}
+
+    ~BlockingSnapshotExpression() override
+    {
+        if (blocked) {
+            std::lock_guard lock(probe->mutex);
+            probe->expressionDestroyed = true;
+            probe->changed.notify_all();
+        }
+    }
+
+protected:
+    App::Expression* _copy() const override
+    {
+        return new BlockingSnapshotExpression(getOwner(), true, probe);
+    }
+
+    bool _relabeledDocument(const std::string&,
+                            const std::string&,
+                            App::ExpressionVisitor&) override
+    {
+        if (copied) {
+            std::unique_lock lock(probe->mutex);
+            blocked = true;
+            probe->visitEntered = true;
+            probe->changed.notify_all();
+            probe->changed.wait(lock, [&] { return probe->releaseVisit; });
+        }
+        return false;
+    }
+
+private:
+    bool copied;
+    bool blocked = false;
+    std::shared_ptr<RealSnapshotProbe> probe;
+};
+
+std::atomic<RealSnapshotProbe*> activeRealSnapshotProbe {nullptr};
+
+void realSnapshotWithdrawHook()
+{
+    auto* probe = activeRealSnapshotProbe.load(std::memory_order_acquire);
+    if (!probe) {
+        return;
+    }
+    std::lock_guard lock(probe->mutex);
+    probe->withdrawalWaited = true;
+    probe->destroyedBeforeWithdrawal = probe->expressionDestroyed;
+    probe->changed.notify_all();
+}
+}  // namespace
+
+struct RealSnapshotOutcome
+{
+    bool waited = false;
+    bool destroyedBeforeWithdrawal = false;
+    bool timedOut = false;
+};
+
+static RealSnapshotOutcome withdrawTransactionSnapshot(
+    App::Document& doc,
+    const std::shared_ptr<RealSnapshotProbe>& probe,
+    std::unique_ptr<App::Transaction> transaction)
+{
+    RealSnapshotOutcome outcome;
+    activeRealSnapshotProbe.store(probe.get(), std::memory_order_release);
+    App::registerExpressionContainerWithdrawWaitHook(realSnapshotWithdrawHook);
+    const auto cleanup = qScopeGuard([] {
+        App::registerExpressionContainerWithdrawWaitHook(nullptr);
+        activeRealSnapshotProbe.store(nullptr, std::memory_order_release);
+    });
+
+    std::thread visitor([&] { App::GetApplication().signalRelabelDocument(doc); });
+    {
+        std::unique_lock lock(probe->mutex);
+        if (!probe->changed.wait_for(
+                lock,
+                std::chrono::seconds(30),
+                [&] { return probe->visitEntered; }
+            )) {
+            probe->releaseVisit = true;
+            probe->changed.notify_all();
+            lock.unlock();
+            visitor.join();
+            transaction.reset();
+            outcome.timedOut = true;
+            return outcome;
+        }
+    }
+
+    std::thread remover([&] {
+        transaction.reset();
+        std::lock_guard lock(probe->mutex);
+        probe->removalFinished = true;
+        probe->changed.notify_all();
+    });
+    {
+        std::unique_lock lock(probe->mutex);
+        if (!probe->changed.wait_for(
+                lock,
+                std::chrono::seconds(30),
+                [&] { return probe->withdrawalWaited || probe->removalFinished; }
+            )) {
+            outcome.timedOut = true;
+        }
+        outcome.waited = probe->withdrawalWaited;
+        outcome.destroyedBeforeWithdrawal = probe->destroyedBeforeWithdrawal;
+        probe->releaseVisit = true;
+        probe->changed.notify_all();
+    }
+    visitor.join();
+    remover.join();
+    return outcome;
+}
+
+enum class SnapshotSite { SetProperty, ArrangeMove, AddOrRemove };
+
+class RealSnapshotSiteTest: public ::testing::Test,
+                            public ::testing::WithParamInterface<SnapshotSite>
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+
+    void SetUp() override
+    {
+        name = App::GetApplication().getUniqueDocumentName("registry-real");
+        doc = App::GetApplication().newDocument(name.c_str(), "testUser");
+        ASSERT_NE(doc, nullptr);
+        object = doc->addObject("App::FeatureTest");
+        target = doc->addObject("App::FeatureTest");
+        ASSERT_NE(object, nullptr);
+        ASSERT_NE(target, nullptr);
+        doc->Label.setValue("registry-relabelled");
+        probe = std::make_shared<RealSnapshotProbe>();
+        const auto path = App::ObjectIdentifier::parse(object, "Float");
+        object->setExpression(
+            path,
+            std::make_shared<BlockingSnapshotExpression>(object, false, probe)
+        );
+    }
+
+    void TearDown() override
+    {
+        App::GetApplication().closeDocument(name.c_str());
+    }
+
+    std::unique_ptr<App::Transaction> snapshot(SnapshotSite site) const
+    {
+        auto transaction = std::make_unique<App::Transaction>();
+        switch (site) {
+            case SnapshotSite::SetProperty:
+                transaction->addObjectChange(object, &object->ExpressionEngine);
+                break;
+            case SnapshotSite::ArrangeMove:
+                transaction->arrangeMoveProperty(
+                    object,
+                    &object->ExpressionEngine,
+                    target,
+                    nullptr
+                );
+                break;
+            case SnapshotSite::AddOrRemove:
+                transaction->addOrRemoveProperty(object, &object->ExpressionEngine, false);
+                break;
+        }
+        return transaction;
+    }
+
+    std::string name;
+    App::Document* doc = nullptr;
+    App::DocumentObject* object = nullptr;
+    App::DocumentObject* target = nullptr;
+    std::shared_ptr<RealSnapshotProbe> probe;
+};
+
+TEST_P(RealSnapshotSiteTest, realUndoCopyWaitsAndWithdrawsBeforeDerivedState)
+{
+    const auto outcome = withdrawTransactionSnapshot(*doc, probe, snapshot(GetParam()));
+    EXPECT_FALSE(outcome.timedOut);
+    EXPECT_TRUE(outcome.waited);
+    EXPECT_FALSE(outcome.destroyedBeforeWithdrawal);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    RealUndoCopies,
+    RealSnapshotSiteTest,
+    ::testing::Values(
+        SnapshotSite::SetProperty,
+        SnapshotSite::ArrangeMove,
+        SnapshotSite::AddOrRemove
+    )
+);
 #endif
