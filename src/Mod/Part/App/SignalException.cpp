@@ -73,6 +73,14 @@ static std::uintptr_t allocatorEnd = 0;
 extern "C" void* __default_morecore(std::ptrdiff_t) __attribute__((weak));
 extern "C" void __libc_freeres() __attribute__((weak));
 
+# if defined(__x86_64__)
+#  define PART_SIGNAL_FAULT_PC(context) ((context)->uc_mcontext.gregs[REG_RIP])
+# elif defined(__aarch64__)
+#  define PART_SIGNAL_FAULT_PC(context) ((context)->uc_mcontext.pc)
+# else
+#  define PART_SIGNAL_FAULT_PC(context) (static_cast<void>(context), 0)
+# endif
+
 static std::uintptr_t findHeapStart()
 {
     std::ifstream maps("/proc/self/maps");
@@ -93,16 +101,8 @@ static std::uintptr_t findHeapStart()
 
 static std::uintptr_t faultProgramCounter(const Standard_Address theContext)
 {
-# if defined(__x86_64__)
     const auto* context = static_cast<const ucontext_t*>(theContext);
-    return static_cast<std::uintptr_t>(context->uc_mcontext.gregs[REG_RIP]);
-# elif defined(__aarch64__)
-    const auto* context = static_cast<const ucontext_t*>(theContext);
-    return static_cast<std::uintptr_t>(context->uc_mcontext.pc);
-# else
-    static_cast<void>(theContext);
-    return 0;
-# endif
+    return static_cast<std::uintptr_t>(PART_SIGNAL_FAULT_PC(context));
 }
 
 static void SegvHandler(
