@@ -3,10 +3,15 @@
 #include <gtest/gtest.h>
 #include <QScopeGuard>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
+#include <new>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -40,6 +45,8 @@
 namespace App
 {
 AppExport void registerExpressionContainerUndoConnectTestHook(void (*hook)()) noexcept;
+AppExport void markExpressionContainerSnapshotForTest(PropertyExpressionContainer& container);
+AppExport void registerExpressionContainerWithdrawWaitHook(void (*hook)()) noexcept;
 }  // namespace App
 #endif
 
@@ -1632,3 +1639,422 @@ TEST_F(DerivedExternalExpressionTest, fullReloadRestoresPreparationAfterPartialS
     ASSERT_TRUE(result.committed()) << result.message;
     EXPECT_EQ(driven->Value.getValue(), App::decodeColumn("C"));
 }
+
+// The registry visits expression containers through value snapshots. These tests
+// drive every visiting site and use latches only; a broken lease hangs instead of
+// passing by timing.
+namespace
+{
+class HookedContainer final: public App::PropertyExpressionContainer
+{
+public:
+    std::function<void()> onRelabel;
+    std::function<void()> onRename;
+    std::function<void()> onMove;
+    std::function<void()> beforeWithdraw;
+    std::function<void()> afterWithdraw;
+
+    ~HookedContainer() override
+    {
+        if (beforeWithdraw) {
+            beforeWithdraw();
+        }
+        withdrawExpressionContainer();
+        if (afterWithdraw) {
+            afterWithdraw();
+        }
+    }
+
+    unsigned int getMemSize() const override { return 0; }
+    App::Property* Copy() const override { return nullptr; }
+    void Paste(const App::Property&) override {}
+    void getLinksTo(std::vector<App::ObjectIdentifier>&, App::DocumentObject*, const char*,
+                    bool) const override
+    {}
+    bool adjustLink(const std::set<App::DocumentObject*>&) override { return false; }
+    App::Property* CopyOnLinkReplace(const App::DocumentObject*, App::DocumentObject*,
+                                     App::DocumentObject*) const override
+    {
+        return nullptr;
+    }
+    std::map<App::ObjectIdentifier, const App::Expression*> getExpressions() const override
+    {
+        return {};
+    }
+    void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&&) override {}
+
+protected:
+    // The callback may destroy this object, so run a local copy.
+    void onRelabeledDocument(const App::Document&) override { run(onRelabel); }
+    void onRenameDynamicProperty(const App::Property&, const char*) override { run(onRename); }
+    void onMoveDynamicProperty(const App::Property&, const App::DocumentObject&) override
+    {
+        run(onMove);
+    }
+
+private:
+    static void run(const std::function<void()>& hook)
+    {
+        if (const auto local = hook) {
+            local();
+        }
+    }
+};
+
+enum class Site { Relabel, Rename, Move, Undo };
+}  // namespace
+
+class ExpressionRegistryTest: public ::testing::Test
+{
+protected:
+    static void SetUpTestSuite()
+    {
+        tests::initApplication();
+    }
+
+    void SetUp() override
+    {
+        name = App::GetApplication().getUniqueDocumentName("registry");
+        doc = App::GetApplication().newDocument(name.c_str(), "testUser");
+        object = doc->addObject("App::FeatureTest");
+        property = object->addDynamicProperty("App::PropertyString", "Moved");
+        doc->Label.setValue("registry-relabelled");
+    }
+
+    void TearDown() override
+    {
+        App::GetApplication().closeDocument(name.c_str());
+    }
+
+    void hook(HookedContainer& container, Site site, std::function<void()> fn)
+    {
+        (site == Site::Relabel ? container.onRelabel
+         : site == Site::Rename ? container.onRename
+                                : container.onMove) = std::move(fn);
+    }
+
+    void fire(Site site)
+    {
+        auto& application = App::GetApplication();
+        switch (site) {
+            case Site::Relabel:
+                application.signalRelabelDocument(*doc);
+                break;
+            case Site::Rename:
+                application.signalRenameDynamicProperty(*property, "Old");
+                break;
+            case Site::Move:
+                application.signalMoveDynamicProperty(*property, *object);
+                break;
+            case Site::Undo:
+                application.signalUndoDocument(*doc);
+                break;
+        }
+    }
+
+    std::string name;
+    App::Document* doc = nullptr;
+    App::DocumentObject* object = nullptr;
+    App::Property* property = nullptr;
+};
+
+class ExpressionRegistrySiteTest: public ExpressionRegistryTest,
+                                  public ::testing::WithParamInterface<Site>
+{};
+
+INSTANTIATE_TEST_SUITE_P(Sites, ExpressionRegistrySiteTest,
+                         ::testing::Values(Site::Relabel, Site::Rename, Site::Move));
+
+TEST_P(ExpressionRegistrySiteTest, everySiteVisitsEveryRegisteredContainerOnce)
+{
+    int calls = 0;
+    std::array<std::unique_ptr<HookedContainer>, 3> containers;
+    for (auto& container : containers) {
+        container = std::make_unique<HookedContainer>();
+        hook(*container, GetParam(), [&] { ++calls; });
+    }
+    fire(GetParam());
+    EXPECT_EQ(calls, 3);
+}
+
+TEST_P(ExpressionRegistrySiteTest, containerDestroyedByAnEarlierCallbackIsSkipped)
+{
+    int calls = 0;
+    std::array<std::unique_ptr<HookedContainer>, 3> containers;
+    for (auto& container : containers) {
+        container = std::make_unique<HookedContainer>();
+        hook(*container, GetParam(), [&] {
+            ++calls;
+            for (auto& other : containers) {
+                other.reset();  // the one running is destroyed too
+            }
+        });
+    }
+    fire(GetParam());
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_P(ExpressionRegistrySiteTest, containerDestroyingItselfLetsTheVisitContinue)
+{
+    int calls = 0;
+    std::array<std::unique_ptr<HookedContainer>, 3> containers;
+    for (std::size_t i = 0; i < containers.size(); ++i) {
+        containers[i] = std::make_unique<HookedContainer>();
+        hook(*containers[i], GetParam(), [&, i] {
+            ++calls;
+            containers[i].reset();
+        });
+    }
+    fire(GetParam());
+    EXPECT_EQ(calls, 3);
+}
+
+TEST_P(ExpressionRegistrySiteTest, containerCreatedDuringTheVisitIsNotVisited)
+{
+    int calls = 0;
+    int lateCalls = 0;
+    std::unique_ptr<HookedContainer> late;
+    std::array<std::unique_ptr<HookedContainer>, 2> containers;
+    for (auto& container : containers) {
+        container = std::make_unique<HookedContainer>();
+        hook(*container, GetParam(), [&] {
+            ++calls;
+            if (!late) {
+                late = std::make_unique<HookedContainer>();
+                hook(*late, GetParam(), [&] { ++lateCalls; });
+            }
+        });
+    }
+    fire(GetParam());
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(lateCalls, 0);
+}
+
+TEST_P(ExpressionRegistrySiteTest, reusedAddressIsNotTheEntryThatWasSnapshotted)
+{
+    // Two slots; a callback replaces the other one in place at the same address.
+    alignas(HookedContainer) std::array<std::byte, 2 * sizeof(HookedContainer)> raw;
+    std::array<HookedContainer*, 2> slots {};
+    int oldCalls = 0;
+    int replacementCalls = 0;
+    bool replaced = false;
+    std::function<void(std::size_t, bool)> create = [&](std::size_t i, bool replacement) {
+        slots[i] = new (raw.data() + i * sizeof(HookedContainer)) HookedContainer;
+        hook(*slots[i], GetParam(), [&, i, replacement] {
+            if (replacement) {
+                ++replacementCalls;
+                return;
+            }
+            ++oldCalls;
+            if (!replaced) {
+                replaced = true;
+                const auto other = 1 - i;
+                slots[other]->~HookedContainer();
+                create(other, true);
+            }
+        });
+    };
+    create(0, false);
+    create(1, false);
+    fire(GetParam());
+    slots[0]->~HookedContainer();
+    slots[1]->~HookedContainer();
+    EXPECT_EQ(oldCalls, 1);
+    EXPECT_EQ(replacementCalls, 0);
+}
+
+TEST_P(ExpressionRegistrySiteTest, anotherThreadMayCreateAndDestroyDuringAHeldVisit)
+{
+    int calls = 0;
+    int extraCalls = 0;
+    std::array<std::unique_ptr<HookedContainer>, 2> containers;
+    for (auto& container : containers) {
+        container = std::make_unique<HookedContainer>();
+        hook(*container, GetParam(), [&] {
+            ++calls;
+            // The visit is held here. Registering and withdrawing on another
+            // thread must neither block on it nor be visited by it.
+            std::thread other([&] {
+                HookedContainer extra;
+                hook(extra, GetParam(), [&] { ++extraCalls; });
+            });
+            other.join();
+        });
+    }
+    fire(GetParam());
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(extraCalls, 0);
+}
+
+TEST_P(ExpressionRegistrySiteTest, destroyingAnUnvisitedContainerOnAnotherThreadSkipsIt)
+{
+    int calls = 0;
+    std::array<std::unique_ptr<HookedContainer>, 2> containers;
+    std::array<bool, 2> visited {};
+    for (std::size_t i = 0; i < containers.size(); ++i) {
+        containers[i] = std::make_unique<HookedContainer>();
+        hook(*containers[i], GetParam(), [&, i] {
+            ++calls;
+            visited[i] = true;
+            // Join before returning: the visit is held here and the other thread
+            // neither blocks on it nor is blocked by it.
+            std::thread other([&, i] { containers[1 - i].reset(); });
+            other.join();
+        });
+    }
+    fire(GetParam());
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(std::count(visited.begin(), visited.end(), true), 1);
+}
+
+TEST_P(ExpressionRegistrySiteTest, callbackExceptionTravelsAndLaterVisitsStillWork)
+{
+    HookedContainer thrower;
+    hook(thrower, GetParam(), [] { throw Base::RuntimeError("callback failed"); });
+    EXPECT_ANY_THROW(fire(GetParam()));
+    int calls = 0;
+    hook(thrower, GetParam(), [&] { ++calls; });
+    fire(GetParam());
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(ExpressionRegistryTest, undoSiteSkipsContainersWithoutAnAttachedOwner)
+{
+    // A bare container has no owner: the undo visit reaches it but leaves it alone.
+    HookedContainer bare;
+    EXPECT_NO_THROW(fire(Site::Undo));
+}
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace
+{
+// Lets a held visit continue as soon as the withdrawal either starts to wait
+// or has finished, so a missing wait fails at once and nothing depends on speed.
+struct WithdrawProbe
+{
+    std::promise<void> proceed;
+    std::atomic<bool> signalled {false};
+    std::atomic<bool> waited {false};
+    std::atomic<bool> visitEnded {false};
+    std::atomic<bool> withdrawnAfterVisit {false};
+
+    void signal()
+    {
+        if (!signalled.exchange(true)) {
+            proceed.set_value();
+        }
+    }
+};
+struct WithdrawOutcome
+{
+    bool waited;
+    bool withdrawnAfterVisit;
+};
+WithdrawProbe* activeProbe = nullptr;
+
+void clearWithdrawProbe()
+{
+    App::registerExpressionContainerWithdrawWaitHook(nullptr);
+    activeProbe = nullptr;
+}
+}  // namespace
+
+// Holds a visit of `container` inside its relabel callback (after `during` ran),
+// withdraws it on another thread and reports whether that withdrawal waited.
+static WithdrawOutcome withdrawalWaitsForHeldVisit(
+    std::function<void(HookedContainer&)> prepare,
+    std::function<void(HookedContainer&)> during,
+    const std::function<void()>& fireVisit)
+{
+    WithdrawProbe probe;
+    activeProbe = &probe;
+    App::registerExpressionContainerWithdrawWaitHook([] {
+        activeProbe->waited = true;
+        activeProbe->signal();
+    });
+    const auto cleanup = qScopeGuard(clearWithdrawProbe);
+    std::promise<void> held;
+    auto* container = new HookedContainer;
+    prepare(*container);
+    container->afterWithdraw = [&] {
+        probe.withdrawnAfterVisit = probe.visitEnded.load();
+        probe.signal();
+    };
+    container->onRelabel = [&] {
+        during(*container);
+        held.set_value();
+        probe.proceed.get_future().wait();
+        probe.visitEnded = true;
+    };
+    std::thread visitor([&] { fireVisit(); });
+    held.get_future().wait();
+    std::thread remover([&] { delete container; });
+    remover.join();
+    visitor.join();
+    return {probe.waited.load(), probe.withdrawnAfterVisit.load()};
+}
+
+TEST_F(ExpressionRegistryTest, detachedWithdrawalWaitsForAVisitOnAnotherThread)
+{
+    const auto outcome = withdrawalWaitsForHeldVisit(
+        [](HookedContainer& c) { App::markExpressionContainerSnapshotForTest(c); },
+        [](HookedContainer&) {},
+        [&] { fire(Site::Relabel); });
+    EXPECT_TRUE(outcome.waited);
+    EXPECT_TRUE(outcome.withdrawnAfterVisit);
+}
+
+TEST_F(ExpressionRegistryTest, nestedVisitOnTheSameThreadKeepsTheOuterLease)
+{
+    // The inner visit of the same copy ends first. It must not release the outer one.
+    const auto outcome = withdrawalWaitsForHeldVisit(
+        [&](HookedContainer& c) {
+            App::markExpressionContainerSnapshotForTest(c);
+            c.onRename = [] {};
+        },
+        [&](HookedContainer&) { fire(Site::Rename); },
+        [&] { fire(Site::Relabel); });
+    EXPECT_TRUE(outcome.waited);
+    EXPECT_TRUE(outcome.withdrawnAfterVisit);
+}
+
+TEST_F(ExpressionRegistryTest, copyMarkedDuringAVisitIsWaitedFor)
+{
+    // The visit started before the copy was marked.
+    const auto outcome = withdrawalWaitsForHeldVisit(
+        [](HookedContainer&) {},
+        [](HookedContainer& c) { App::markExpressionContainerSnapshotForTest(c); },
+        [&] { fire(Site::Relabel); });
+    EXPECT_TRUE(outcome.waited);
+    EXPECT_TRUE(outcome.withdrawnAfterVisit);
+}
+
+TEST_F(ExpressionRegistryTest, unmarkedWithdrawalDoesNotWaitForAVisit)
+{
+    EXPECT_FALSE(withdrawalWaitsForHeldVisit(
+        [](HookedContainer&) {}, [](HookedContainer&) {},
+        [&] { fire(Site::Relabel); }).waited);
+}
+
+TEST_F(ExpressionRegistryTest, detachedContainerMayWithdrawFromInsideItsOwnVisit)
+{
+    int calls = 0;
+    auto* detached = new HookedContainer;
+    App::markExpressionContainerSnapshotForTest(*detached);
+    detached->onRelabel = [&] {
+        ++calls;
+        delete detached;
+    };
+    fire(Site::Relabel);
+    EXPECT_EQ(calls, 1);
+}
+
+TEST_F(ExpressionRegistryTest, detachedWithdrawalAfterAThrowingVisitDoesNotWait)
+{
+    auto* detached = new HookedContainer;
+    App::markExpressionContainerSnapshotForTest(*detached);
+    detached->onRelabel = [] { throw Base::RuntimeError("callback failed"); };
+    EXPECT_ANY_THROW(fire(Site::Relabel));
+    delete detached;
+}
+#endif
