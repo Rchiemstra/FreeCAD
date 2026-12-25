@@ -19,6 +19,7 @@
 #include "App/DocumentWouldBlock.h"
 #include "App/FeatureTest.h"
 #include "App/Expression.h"
+#include "App/ExpressionParser.h"
 #include "App/GenericIsolatedRecompute.h"
 #include "App/MutationClassification.h"
 #include "App/PropertyLinks.h"
@@ -1307,6 +1308,52 @@ TEST_F(DocumentCollaborationServiceTest, localXLinkRetainsTargetInDocumentWithou
     EXPECT_STREQ(link->getSubName(), "Face1");
     EXPECT_TRUE(retainedDuringNotification);
     EXPECT_FALSE(document->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(DocumentCollaborationServiceTest, expressionVisitReachesOwnerInDocumentWithoutLane)
+{
+    struct RelabelCounter final: public NumberExpression
+    {
+        RelabelCounter(const DocumentObject* owner, int& calls)
+            : NumberExpression(owner, Base::Quantity(1.0))
+            , calls(calls)
+        {}
+        Expression* _copy() const override
+        {
+            return new RelabelCounter(getOwner(), calls);
+        }
+        bool _relabeledDocument(const std::string& oldName, const std::string& newName,
+                                ExpressionVisitor& visitor) override
+        {
+            ++calls;
+            return NumberExpression::_relabeledDocument(oldName, newName, visitor);
+        }
+        int& calls;
+    };
+    auto document = std::unique_ptr<Document, void (*)(Document*)>(
+        Internal::DocumentStructuralCompatibilityTestAccess::createDocument("RawExprVisit", "Raw"),
+        [](Document* raw) {
+            Internal::DocumentCollaborationServiceTestAccess::unregisterDocumentLifetime(*raw);
+            Internal::DocumentStructuralCompatibilityTestAccess::destroyDocument(*raw);
+        });
+    ASSERT_EQ(document->executionLane(), nullptr);
+    auto* owner = document->addObject<FeatureTest>("Owner");
+    ASSERT_NE(owner, nullptr);
+    int calls = 0;
+    // Expressions resolve their owner through the application, which a raw
+    // document is not part of: bring the expression in by Paste.
+    auto& application = GetApplication();
+    const auto sourceName = application.getUniqueDocumentName("ExprVisitSource");
+    auto* source = application.newDocument(sourceName.c_str());
+    const auto closeSource = qScopeGuard([&] { application.closeDocument(sourceName.c_str()); });
+    auto* sourceObject = source->addObject<FeatureTest>("Source");
+    sourceObject->setExpression(ObjectIdentifier::parse(sourceObject, "Float"),
+                                std::make_shared<RelabelCounter>(sourceObject, calls));
+    owner->ExpressionEngine.Paste(sourceObject->ExpressionEngine);
+    // The attachment has no lifetime gate: the visit still reaches the engine.
+    // One call for the source object, one for the pasted copy on the raw owner.
+    document->Label.setValue("RawRelabelled");
+    EXPECT_EQ(calls, 2);
 }
 
 TEST_F(DocumentCollaborationServiceTest, pythonRecomputeFacadeWithoutLaneKeepsLegacyType)

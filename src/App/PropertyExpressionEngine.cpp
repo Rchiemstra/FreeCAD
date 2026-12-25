@@ -42,6 +42,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
+#include <App/private/RecomputeBacklinkTarget.h>
 #include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Base/Tools.h>
@@ -70,8 +71,8 @@ namespace
 // Tracks every living PropertyExpressionContainer, including undo/redo
 // snapshots. The mutex protects the registry only and is never held while a
 // callback runs. A visit works on a snapshot and skips entries that were
-// withdrawn in the meantime. It does not pin attached owners: that still
-// needs the owner/document admission.
+// withdrawn in the meantime. An attached owner is held by a document read
+// while its callback runs, so it cannot be removed or closed meanwhile.
 class ExpressionContainerRegistry
 {
     struct Record
@@ -146,6 +147,31 @@ public:
             }
         }
         for (const auto& [container, serial] : entries) {
+            // The owner address is only a key: the owner may be in destruction.
+            const DocumentObject* key = nullptr;
+            {
+                std::lock_guard lock(mutex);
+                const auto found = records.find(container);
+                if (found == records.end() || found->second->serial != serial) {
+                    continue;
+                }
+                if (!found->second->detached) {
+                    key = static_cast<const DocumentObject*>(container->getContainer());
+                }
+            }
+            // Outside the registry mutex: the read takes the document locks.
+            std::shared_ptr<DocumentObject> read;
+            if (const auto attachment = key ? Internal::recomputeObjectAttachment(key)
+                                            : std::nullopt) {
+                const std::weak_ptr<Internal::CollaborationServiceLifetimeGate> never;
+                if (attachment->lifetimeGate.owner_before(never)
+                    || never.owner_before(attachment->lifetimeGate)) {
+                    read = DocumentObject::retainAttachedObject(key);
+                    if (!read) {
+                        continue;  // Removal has begun, or the document is gone.
+                    }
+                }
+            }
             std::shared_ptr<Record> lease;
             {
                 std::lock_guard lock(mutex);
@@ -153,10 +179,17 @@ public:
                 if (found == records.end() || found->second->serial != serial) {
                     continue;
                 }
+                // The address may have been given to a new object meanwhile.
+                if (read
+                    && static_cast<const PropertyContainer*>(read.get())
+                        != container->getContainer()) {
+                    continue;
+                }
                 // Always recorded: a copy may be marked detached during the visit.
                 lease = found->second;
                 lease->visitors.push_back(std::this_thread::get_id());
             }
+            // Declared after the read: the lease ends first, the read last.
             Base::ScopeGuard release([&] {
                 std::lock_guard lock(mutex);
                 // Remove exactly one entry: visits of one thread may nest.

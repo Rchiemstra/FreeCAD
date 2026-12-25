@@ -37,6 +37,7 @@
 #include "App/ObjectIdentifier.h"
 #include "App/PropertyExpressionEngine.h"
 #include "App/PropertyLinks.h"
+#include "App/private/RecomputeBacklinkTarget.h"
 #include "App/Transactions.h"
 
 #include "src/App/InitApplication.h"
@@ -52,6 +53,11 @@ AppExport void markExpressionContainerSnapshotForTest(PropertyExpressionContaine
 AppExport void registerExpressionContainerWithdrawWaitHook(void (*hook)()) noexcept;
 }  // namespace App
 #endif
+
+namespace App::Internal
+{
+void setPostMarkClosingHookForTesting(void (*hook)());
+}
 
 namespace
 {
@@ -1704,6 +1710,32 @@ private:
     }
 };
 
+// An expression on a real object: its relabel callback runs from the engine of an
+// attached owner, so the visit holds that owner while the hook runs.
+class HoldingExpression final: public App::NumberExpression
+{
+public:
+    HoldingExpression(const App::DocumentObject* owner, std::function<void()> hook)
+        : App::NumberExpression(owner, Base::Quantity(1.0))
+        , hook(std::move(hook))
+    {}
+
+protected:
+    App::Expression* _copy() const override { return new HoldingExpression(getOwner(), {}); }
+
+    bool _relabeledDocument(const std::string& oldName, const std::string& newName,
+                            App::ExpressionVisitor& visitor) override
+    {
+        if (hook) {
+            hook();
+        }
+        return App::NumberExpression::_relabeledDocument(oldName, newName, visitor);
+    }
+
+private:
+    std::function<void()> hook;
+};
+
 enum class Site { Relabel, Rename, Move, Undo };
 }  // namespace
 
@@ -1926,6 +1958,136 @@ TEST_F(ExpressionRegistryTest, undoSiteSkipsContainersWithoutAnAttachedOwner)
     // A bare container has no owner: the undo visit reaches it but leaves it alone.
     HookedContainer bare;
     EXPECT_NO_THROW(fire(Site::Undo));
+}
+
+// The visit holds an attached owner while its callback runs.
+namespace
+{
+void holdOnRelabel(App::DocumentObject& object, std::function<void()> hook)
+{
+    object.setExpression(App::ObjectIdentifier::parse(&object, "Float"),
+                         std::make_shared<HoldingExpression>(&object, std::move(hook)));
+}
+}  // namespace
+
+TEST_F(ExpressionRegistryTest, ownerCannotBeRemovedOnAnotherThreadDuringItsCallback)
+{
+    const std::string objectName = object->getNameInDocument();
+    std::string refusal;
+    int calls = 0;
+    holdOnRelabel(*object, [&] {
+        ++calls;
+        std::thread other([&] {
+            try {
+                doc->removeObject(objectName.c_str());
+            }
+            catch (const Base::Exception& e) {
+                refusal = e.what();
+            }
+        });
+        other.join();
+        EXPECT_NE(doc->getObject(objectName.c_str()), nullptr);
+    });
+    fire(Site::Relabel);
+    EXPECT_EQ(calls, 1);
+    EXPECT_NE(refusal.find("in use by an external link"), std::string::npos) << refusal;
+    EXPECT_NO_THROW(doc->removeObject(objectName.c_str()));
+    EXPECT_EQ(doc->getObject(objectName.c_str()), nullptr);
+}
+
+TEST_F(ExpressionRegistryTest, closingTheOwnerDocumentWaitsForTheCallback)
+{
+    // The hook runs on the closing thread, before it waits for admitted calls.
+    struct Closing
+    {
+        std::shared_ptr<App::Internal::CollaborationServiceLifetimeGate> gate;
+        std::thread::id visitor;
+        bool visitorAdmitted = false;
+        std::promise<void> reached;
+    };
+    static Closing* closing;
+    Closing state;
+    state.gate = App::Internal::recomputeObjectAttachment(object)->lifetimeGate.lock();
+    state.visitor = std::this_thread::get_id();
+    ASSERT_NE(state.gate, nullptr);
+    closing = &state;
+    App::Internal::setPostMarkClosingHookForTesting([] {
+        {
+            std::lock_guard lock(closing->gate->mutex);
+            closing->visitorAdmitted = closing->gate->accessOwners.contains(closing->visitor);
+        }
+        closing->reached.set_value();
+    });
+    const auto resetHook = qScopeGuard([] {
+        App::Internal::setPostMarkClosingHookForTesting(nullptr);
+        closing = nullptr;
+    });
+
+    std::atomic<bool> callbackDone {false};
+    bool doneWhenCloseReturned = false;
+    std::thread other;
+    holdOnRelabel(*object, [&] {
+        other = std::thread([&] {
+            App::GetApplication().closeDocument(name.c_str());
+            doneWhenCloseReturned = callbackDone.load();
+        });
+        state.reached.get_future().wait();
+        callbackDone = true;
+    });
+    fire(Site::Relabel);
+    ASSERT_TRUE(other.joinable());
+    other.join();
+    EXPECT_TRUE(state.visitorAdmitted);
+    EXPECT_TRUE(doneWhenCloseReturned);
+}
+
+TEST_F(ExpressionRegistryTest, ownerInRemovalIsSkippedAndOthersAreStillVisited)
+{
+    int ownerCalls = 0;
+    int bareCalls = 0;
+    int visitsInRemoval = 0;
+    HookedContainer bare;
+    bare.onRelabel = [&] { ++bareCalls; };
+    holdOnRelabel(*object, [&] { ++ownerCalls; });
+    // The deleted-object signal runs while the removal has begun.
+    fastsignals::scoped_connection connection = doc->signalDeletedObject.connect(
+        [&](const App::DocumentObject&) {
+            const int before = ownerCalls;
+            fire(Site::Relabel);
+            visitsInRemoval = ownerCalls - before;
+        });
+    doc->removeObject(object->getNameInDocument());
+    EXPECT_EQ(visitsInRemoval, 0);
+    EXPECT_EQ(ownerCalls, 0);
+    EXPECT_EQ(bareCalls, 1);
+}
+
+TEST_F(ExpressionRegistryTest, throwingCallbackReleasesTheOwner)
+{
+    const std::string objectName = object->getNameInDocument();
+    holdOnRelabel(*object, [] { throw Base::RuntimeError("callback failed"); });
+    EXPECT_ANY_THROW(fire(Site::Relabel));
+    EXPECT_NO_THROW(doc->removeObject(objectName.c_str()));
+    EXPECT_EQ(doc->getObject(objectName.c_str()), nullptr);
+}
+
+TEST_F(ExpressionRegistryTest, nestedVisitsHoldTheOwnerOnceEach)
+{
+    const std::string objectName = object->getNameInDocument();
+    int depth = 0;
+    int innerCalls = 0;
+    holdOnRelabel(*object, [&] {
+        if (depth++ == 0) {
+            fire(Site::Relabel);
+        }
+        else {
+            ++innerCalls;
+        }
+    });
+    fire(Site::Relabel);
+    EXPECT_EQ(innerCalls, 1);
+    EXPECT_NO_THROW(doc->removeObject(objectName.c_str()));
+    EXPECT_EQ(doc->getObject(objectName.c_str()), nullptr);
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
