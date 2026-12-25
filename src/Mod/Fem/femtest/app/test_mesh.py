@@ -28,6 +28,8 @@ __author__ = "Bernd Hahnebach"
 __url__ = "https://www.freecad.org"
 
 import unittest
+import os
+import tempfile
 from os.path import join
 
 import FreeCAD
@@ -51,6 +53,44 @@ class TestMeshCommon(unittest.TestCase):
     def tearDown(self):
         # tearDown is executed after every test
         FreeCAD.closeDocument(self.document.Name)
+
+    def test_mesh_property_assignment_transform_and_undo(self):
+        mesh = Fem.FemMesh()
+        mesh.addNode(0, 0, 0, 1)
+        mesh.addNode(2, 0, 0, 2)
+        mesh.addEdge([1, 2], 1)
+        obj = self.document.addObject("Fem::FemMeshObject", "Mesh")
+        obj.FemMesh = mesh
+        self.assertEqual(obj.FemMesh.NodeCount, 2)
+        self.document.openTransaction("Move mesh")
+        obj.FemMesh = FreeCAD.Placement(FreeCAD.Vector(0, 0, 3), FreeCAD.Rotation())
+        self.document.commitTransaction()
+        self.assertAlmostEqual(obj.FemMesh.BoundBox.ZMin, 3.0)
+        self.document.undo()
+        self.assertAlmostEqual(obj.FemMesh.BoundBox.ZMin, 0.0)
+        self.document.redo()
+        self.assertAlmostEqual(obj.FemMesh.BoundBox.ZMin, 3.0)
+
+    def test_mesh_property_import_and_document_roundtrip(self):
+        mesh = Fem.FemMesh()
+        mesh.addNode(0, 0, 0, 1)
+        mesh.addNode(2, 0, 0, 2)
+        mesh.addEdge([1, 2], 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mesh.unv")
+            mesh.write(path)
+            Fem.insert(path, self.document.Name)
+            imported = self.document.getObject("mesh")
+            self.assertIsNotNone(imported)
+            self.assertEqual(imported.FemMesh.NodeCount, 2)
+            filename = os.path.join(directory, "roundtrip.FCStd")
+            self.document.saveAs(filename)
+            name = self.document.Name
+            FreeCAD.closeDocument(name)
+            self.document = FreeCAD.openDocument(filename)
+            restored = self.document.getObject("mesh")
+            self.assertEqual(restored.FemMesh.NodeCount, 2)
+            self.assertEqual(restored.FemMesh.EdgeCount, 1)
 
     # ********************************************************************************************
     def test_00print(self):

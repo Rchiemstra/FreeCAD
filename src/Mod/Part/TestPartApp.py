@@ -60,9 +60,261 @@ def getCoincidentVertexes(vtx1, vtx2):
     return pairs
 
 
+class PartShellSewingTest(unittest.TestCase):
+    def test_independent_faces_and_sewing_option(self):
+        faces = [Part.makePlane(10, 10), Part.makePlane(10, 10, App.Vector(10, 0, 0))]
+        for make in (Part.Shell, Part.makeShell):
+            with self.subTest(constructor=make):
+                self.assertEqual(len(make(faces).Edges), 7)
+                self.assertEqual(len(make(faces, sew=False).Edges), 8)
+                self.assertEqual(len(make(faces, sew=True).Edges), 7)
+        self.assertEqual(len(Part.Shell(faces=faces, sew=False).Edges), 8)
+        self.assertEqual(len(Part.Shell(faces=faces).Edges), 7)
+        shell = Part.Shell()
+        for face in faces:
+            shell.add(face)
+        self.assertEqual(len(shell.Edges), 8)
+        self.assertEqual(len(Part.Shell(faces, False).Edges), 8)
+        self.assertEqual(len(Part.makeShell(faces, "op", False).Edges), 8)
+        self.assertEqual(len(Part.makeShell(faces, "op").Edges), 7)
+        self.assertTrue(Part.Shell().isNull())
+        for make in (Part.Shell, Part.makeShell):
+            with self.assertRaisesRegex(ValueError, "Null shape"):
+                make([])
+
+    def test_already_shared_edges_are_preserved(self):
+        faces = Part.makeBox(10, 10, 10).Faces
+        pair = next((a, b) for i, a in enumerate(faces) for b in faces[i + 1:]
+                    if any(x.isSame(y) for x in a.Edges for y in b.Edges))
+        for make in (Part.Shell, Part.makeShell):
+            with self.subTest(constructor=make):
+                self.assertEqual(len(make(pair).Edges), 7)
+                self.assertEqual(len(make(pair, sew=False).Edges), 7)
+
+
+class ClosestCurveParameterTests(unittest.TestCase):
+    def assert_nearest(self, curve, point, expected, tolerance=1e-8):
+        parameter = curve.parameter(point)
+        self.assertAlmostEqual(parameter, expected, delta=tolerance)
+        self.assertAlmostEqual(
+            curve.value(parameter).distanceToPoint(point),
+            curve.value(expected).distanceToPoint(point),
+            delta=1e-8,
+        )
+
+    def assert_outside_ends(self, curve, offset=1e-5):
+        first, last = curve.FirstParameter, curve.LastParameter
+        step = (last - first) * 1e-6
+        for end, inner in ((first, first + step), (last, last - step)):
+            end_point = curve.value(end)
+            outward = end_point - curve.value(inner)
+            outward.normalize()
+            with self.subTest(parameter=end):
+                self.assert_nearest(curve, end_point + outward * offset, end)
+        middle = (first + last) / 2
+        self.assert_nearest(curve, curve.value(middle), middle)
+
+    def test_arcs_include_both_endpoints(self):
+        circle = Part.Circle(Base.Vector(), Base.Vector(0, 0, 1), 10)
+        for degrees in (90, 170, 190, 270, 350):
+            with self.subTest(degrees=degrees):
+                arc = Part.ArcOfCircle(circle, 0, math.radians(degrees))
+                self.assert_outside_ends(arc, offset=1e-6)
+
+    def test_bspline_arc_and_curves_include_both_endpoints(self):
+        circle = Part.Circle(Base.Vector(), Base.Vector(0, 0, 1), 10)
+        arc = Part.ArcOfCircle(circle, 0, math.radians(270)).toBSpline()
+        self.assert_outside_ends(arc, offset=1e-4)
+        for poles in (
+            [(-10, 10), (-10, -10), (10, -10), (10, 10)],
+            [(-10, 0), (-5, 15), (5, -15), (10, 0)],
+        ):
+            with self.subTest(poles=poles):
+                spline = Part.BSplineCurve()
+                spline.buildFromPoles([Base.Vector(x, y, 0) for x, y in poles])
+                self.assert_outside_ends(spline)
+
+    def test_unbounded_line_and_circle_keep_projection(self):
+        circle = Part.Circle(Base.Vector(), Base.Vector(0, 0, 1), 10)
+        self.assert_nearest(circle, Base.Vector(0, 12, 0), math.pi / 2)
+        line = Part.Line()
+        point = line.value(3)
+        self.assert_nearest(line, point, 3)
+
+
+class PartGeometryConstructorErrors(unittest.TestCase):
+    @staticmethod
+    def bounded_surface():
+        surface = Part.BSplineSurface()
+        surface.buildFromPolesMultsKnots(
+            [[App.Vector(0, 0, 0), App.Vector(0, 10, 0)],
+             [App.Vector(10, 0, 0), App.Vector(10, 10, 0)]],
+            [2, 2], [2, 2], [0.0, 1.0], [0.0, 1.0], False, False, 1, 1,
+        )
+        return surface
+
+    def test_valid_and_invalid_constructor_inputs(self):
+        surface = self.bounded_surface()
+        self.assertIsInstance(Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.0),
+                              Part.RectangularTrimmedSurface)
+        self.assertIsInstance(Part.RectangularTrimmedSurface(surface, 0.0, 1.0, True),
+                              Part.RectangularTrimmedSurface)
+        origin, normal, zero = App.Vector(), App.Vector(0, 0, 1), App.Vector()
+        self.assertIsInstance(Part.Circle(origin, normal, 2.0), Part.Circle)
+        self.assertIsInstance(Part.Plane(origin, normal), Part.Plane)
+        for make in (
+            lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.1),
+            lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.1, True),
+            lambda: Part.Circle(origin, zero, 2.0),
+            lambda: Part.Plane(origin, zero),
+        ):
+            with self.subTest(make=make):
+                with self.assertRaises(Part.OCCError) as error:
+                    make()
+                self.assertTrue(str(error.exception))
+        with self.assertRaises(TypeError):
+            Part.Circle("invalid")
+        with self.assertRaises(TypeError):
+            Part.Plane("invalid")
+
+    def test_constructor_errors_propagate_on_python_thread(self):
+        import threading
+
+        failures = []
+
+        def worker():
+            try:
+                surface = self.bounded_surface()
+                for make in (
+                    lambda: Part.RectangularTrimmedSurface(surface, 0.0, 1.0, 0.0, 1.1),
+                    lambda: Part.Circle(App.Vector(), App.Vector(), 1.0),
+                    lambda: Part.Plane(App.Vector(), App.Vector()),
+                ):
+                    try:
+                        make()
+                    except Part.OCCError:
+                        continue
+                    failures.append("constructor unexpectedly succeeded")
+            except Exception as error:
+                failures.append(repr(error))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive(), "constructor worker did not finish")
+        self.assertEqual(failures, [])
+
+    def test_valid_remaining_geometry_constructors(self):
+        origin = App.Vector()
+        normal = App.Vector(0, 0, 1)
+        point = App.Vector(1, 0, 0)
+        v2 = App.Base.Vector2d
+        self.assertIsInstance(Part.Cone(), Part.Cone)
+        self.assertIsInstance(Part.Cone(origin, normal, 1.0, 2.0), Part.Cone)
+        cylinder = Part.Cylinder(Part.Circle(origin, normal, 2.0))
+        self.assertIsInstance(cylinder, Part.Cylinder)
+        self.assertIsInstance(Part.Cylinder(), Part.Cylinder)
+        self.assertIsInstance(Part.Ellipse(origin, 2.0, 1.0), Part.Ellipse)
+        self.assertIsInstance(Part.Ellipse(), Part.Ellipse)
+        self.assertIsInstance(Part.Hyperbola(origin, 2.0, 1.0), Part.Hyperbola)
+        self.assertIsInstance(Part.Hyperbola(), Part.Hyperbola)
+        self.assertIsInstance(Part.Parabola(point, origin, normal), Part.Parabola)
+        self.assertIsInstance(Part.Parabola(), Part.Parabola)
+        self.assertIsInstance(Part.Geom2d.Circle2d(v2(0, 0), 1.0), Part.Geom2d.Circle2d)
+        self.assertIsInstance(Part.Geom2d.Ellipse2d(v2(0, 0), 2.0, 1.0), Part.Geom2d.Ellipse2d)
+        self.assertIsInstance(Part.Geom2d.Hyperbola2d(v2(0, 0), 2.0, 1.0), Part.Geom2d.Hyperbola2d)
+        algo = Part.HLRBRep.Algo()
+        self.assertIsInstance(algo, Part.HLRBRep.Algo)
+        self.assertIsInstance(Part.HLRBRep.PolyAlgo(), Part.HLRBRep.PolyAlgo)
+        self.assertIsInstance(Part.HLRBRep.HLRToShape(algo), Part.HLRBRep.HLRToShape)
+        self.assertIsInstance(Part.ShapeFix.Edge(), Part.ShapeFix.Edge)
+        self.assertIsInstance(Part.ShapeFix.FreeBounds(), Part.ShapeFix.FreeBounds)
+        self.assertIsInstance(Part.ShapeFix.Root(), Part.ShapeFix.Root)
+        self.assertIsInstance(Part.ShapeFix.Shape(), Part.ShapeFix.Shape)
+        self.assertIsInstance(Part.ShapeFix.Shell(), Part.ShapeFix.Shell)
+        self.assertIsInstance(Part.ShapeFix.Solid(), Part.ShapeFix.Solid)
+        self.assertIsInstance(Part.ShapeFix.SplitCommonVertex(), Part.ShapeFix.SplitCommonVertex)
+        self.assertIsInstance(Part.ShapeFix.Wire(), Part.ShapeFix.Wire)
+        self.assertIsInstance(Part.ShapeFix.Wireframe(), Part.ShapeFix.Wireframe)
+
+    def test_invalid_remaining_geometry_constructors(self):
+        origin = App.Vector()
+        point = App.Vector(1, 0, 0)
+        v2 = App.Base.Vector2d
+        for make in (
+            lambda: Part.Cone(origin, origin, point, App.Vector(1, 1, 0)),
+            lambda: Part.Parabola(point, origin, origin),
+            lambda: Part.Parabola(origin, origin, App.Vector(0, 0, 1)),
+            lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
+        ):
+            with self.subTest(make=make):
+                with self.assertRaises(Part.OCCError) as error:
+                    make()
+                self.assertTrue(str(error.exception))
+
+    def test_remaining_constructor_errors_propagate_on_python_thread(self):
+        import threading
+
+        failures = []
+
+        def worker():
+            try:
+                origin = App.Vector()
+                point = App.Vector(1, 0, 0)
+                v2 = App.Base.Vector2d
+                for make in (
+                    lambda: Part.Cone(origin, origin, point, App.Vector(1, 1, 0)),
+                    lambda: Part.Parabola(point, origin, origin),
+                    lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
+                ):
+                    try:
+                        make()
+                    except Part.OCCError:
+                        continue
+                    failures.append("constructor unexpectedly succeeded")
+            except Exception as error:
+                failures.append(repr(error))
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive(), "constructor worker did not finish")
+        self.assertEqual(failures, [])
+
+
 class PartTestCases(unittest.TestCase):
     def setUp(self):
         self.Doc = FreeCAD.newDocument("PartTest")
+
+    def testOffsetSurfaceExplainsC0Corner(self):
+        surface = Part.BSplineSurface()
+        surface.buildFromPolesMultsKnots(
+            [[App.Vector(0, 0, 0), App.Vector(0, 10, 0)],
+             [App.Vector(5, 0, 0), App.Vector(5, 10, 0)],
+             [App.Vector(10, 0, 5), App.Vector(10, 10, 5)]],
+            [2, 1, 2], [2, 2], [0.0, 0.5, 1.0], [0.0, 1.0], False, False, 1, 1,
+        )
+        with self.assertRaises(Part.OCCError) as error:
+            Part.OffsetSurface(surface, 1.0)
+        self.assertIn("C1-continuous", str(error.exception))
+        self.assertIn("split at C0 knots", str(error.exception))
+        self.assertIn("no C1 Surface", str(error.exception))
+
+    def testToroidRadiusErrorSuggestsAlternatives(self):
+        toroid = Part.Toroid()
+        with self.assertRaises(RuntimeError) as error:
+            toroid.MinorRadius = toroid.MajorRadius + 1.0
+        self.assertIn("Minor radius must be positive and lower than major radius", str(error.exception))
+        self.assertIn("Part.makeTorus", str(error.exception))
+        self.assertIn("surface of revolution", str(error.exception))
+        with self.assertRaises(RuntimeError) as error:
+            toroid.MajorRadius = toroid.MinorRadius / 2.0
+        self.assertIn("Major radius must be positive and higher than minor radius", str(error.exception))
+        self.assertIn("Part.makeTorus", str(error.exception))
 
     def testBoxCase(self):
         self.Box = self.Doc.addObject("Part::Box", "Box")
@@ -1506,3 +1758,138 @@ class PartShapeCacheRestrictedCases(unittest.TestCase):
         result = self.doc.commitCompatibilityMutation(read_shape)
         self.assertTrue(result["committed"], result)
         self.assertEqual(len(shapes[0].Solids), 1)
+
+
+class RationalVolumePropertiesTests(unittest.TestCase):
+    """Rational NURBS retain the properties of their analytic solids."""
+
+    def assert_close(self, actual, expected, scale=1.0):
+        self.assertAlmostEqual(actual, expected, delta=1e-6 * max(abs(expected), scale))
+
+    def check_shape(self, shape, analytic_volume):
+        shape.translate(Base.Vector(3, 5, 7))
+        original = shape.Solids[0]
+        nurbs = shape.toNurbs().Solids[0]
+        self.assert_close(original.Volume, analytic_volume)
+        self.assert_close(nurbs.Volume, analytic_volume)
+        self.assert_close(nurbs.Mass, original.Mass)
+        self.assertLess(nurbs.CenterOfMass.distanceToPoint(original.CenterOfMass), 1e-6)
+
+        original_matrix = original.MatrixOfInertia
+        nurbs_matrix = nurbs.MatrixOfInertia
+        inertia_scale = max(abs(getattr(original_matrix, f"A{i}{i}")) for i in range(1, 4))
+        for row in range(1, 4):
+            for column in range(1, 4):
+                name = f"A{row}{column}"
+                self.assert_close(getattr(nurbs_matrix, name), getattr(original_matrix, name),
+                                  inertia_scale)
+        for actual, expected in zip(nurbs.StaticMoments, original.StaticMoments):
+            self.assert_close(actual, expected, analytic_volume * 30)
+        for key in ("Moments", "RadiusOfGyration"):
+            actual = sorted(nurbs.PrincipalProperties[key])
+            expected = sorted(original.PrincipalProperties[key])
+            for value, reference in zip(actual, expected):
+                self.assert_close(value, reference)
+        axis_point = Base.Vector()
+        axis = Base.Vector(0, 0, 1)
+        self.assert_close(nurbs.getMomentOfInertia(axis_point, axis),
+                          original.getMomentOfInertia(axis_point, axis))
+        self.assert_close(nurbs.getRadiusOfGyration(axis_point, axis),
+                          original.getRadiusOfGyration(axis_point, axis))
+
+    def test_analytic_and_nurbs_volume_properties(self):
+        cases = (
+            ("cylinder", Part.makeCylinder(10, 20), math.pi * 10**2 * 20),
+            ("sphere", Part.makeSphere(10), 4 * math.pi * 10**3 / 3),
+            ("torus", Part.makeTorus(20, 5), 2 * math.pi**2 * 20 * 5**2),
+            ("box_nonrational", Part.makeBox(10, 20, 30), 10 * 20 * 30),
+        )
+        for name, shape, volume in cases:
+            with self.subTest(shape=name):
+                self.check_shape(shape, volume)
+
+
+class ShapeFixFaceToleranceWarningTests(unittest.TestCase):
+    def run_warning_case(self, radius):
+        # ConsoleObserverStd writes warnings at the C file-descriptor level;
+        # isolate capture in a child rather than redirecting the suite's stderr.
+        import json
+        import os
+        import re
+        import subprocess
+        import tempfile
+        import sys
+
+        script = """
+import json, math, FreeCAD as App, Part
+App.Console.SetStatus('Console', 'Wrn', True)
+surface = Part.Cylinder()
+surface.Radius = 10
+boundary = Part.Cylinder()
+boundary.Radius = {radius!r}
+wire = boundary.toShape(0, math.pi, 0, 5).OuterWire
+fix = Part.ShapeFix.Face(surface, 1e-7, True)
+fix.MaxTolerance = 0.0001
+fix.add(wire)
+status = fix.perform()
+face = fix.face()
+print('SHAPEFIX_REPORT=' + json.dumps({{
+    'status': status, 'valid': face.isValid(),
+    'max_tolerance': max(edge.Tolerance for edge in face.Edges),
+}}))
+""".format(radius=radius)
+        executable_name = "FreeCADCmd.exe" if sys.platform.startswith("win") else "FreeCADCmd"
+        candidates = [
+            os.path.join(FreeCAD.getHomePath(), "bin", executable_name),
+            os.path.join(os.path.dirname(sys.executable), executable_name),
+            os.path.join(FreeCAD.getHomePath(), "bin", executable_name.lower()),
+        ]
+        executable = next((path for path in candidates if os.path.isfile(path)), candidates[0])
+        with tempfile.TemporaryDirectory(dir=os.environ.get("FREECAD_USER_HOME")) as directory:
+            path = os.path.join(directory, "shapefix_warning.py")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(script)
+            home = os.path.join(directory, "home")
+            os.mkdir(home)
+            env = dict(os.environ, FREECAD_USER_HOME=home)
+            result = subprocess.run(
+                [executable, path], env=env, text=True,
+                capture_output=True, timeout=60, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        match = re.search(r"SHAPEFIX_REPORT=(\{[^\n]*\})", result.stdout)
+        self.assertIsNotNone(match, result.stdout + result.stderr)
+        return json.loads(match.group(1)), result.stderr
+
+    def test_on_surface_and_off_surface_warning(self):
+        good, good_stderr = self.run_warning_case(10.0)
+        self.assertIsInstance(good["status"], bool)
+        self.assertTrue(good["valid"])
+        self.assertLessEqual(good["max_tolerance"], 0.0001)
+        self.assertNotIn("ShapeFix.Face: largest edge tolerance", good_stderr)
+
+        bad, bad_stderr = self.run_warning_case(10.5)
+        self.assertTrue(bad["status"])
+        self.assertTrue(bad["valid"])
+        self.assertGreater(bad["max_tolerance"], 0.49)
+        import re
+        warning = re.search(
+            r"ShapeFix\.Face: largest edge tolerance ([0-9.eE+-]+) exceeds MaxTolerance ([0-9.eE+-]+)",
+            bad_stderr,
+        )
+        self.assertIsNotNone(warning, bad_stderr)
+        self.assertAlmostEqual(float(warning.group(1)), bad["max_tolerance"], delta=1e-5)
+        self.assertAlmostEqual(float(warning.group(2)), 0.0001)
+
+    def test_seam_replacement_documents_shared_edge_count(self):
+        surface = Part.Cylinder()
+        surface.Radius = 10
+        edges = [Part.makeCircle(10, FreeCAD.Vector(0, 0, z)) for z in (0, 5)]
+        fix = Part.ShapeFix.Face(surface, 1e-7, True)
+        for edge in edges:
+            fix.add(Part.Wire([edge]))
+        before = fix.face().Edges
+        self.assertEqual(sum(any(edge.isSame(current) for current in before) for edge in edges), 2)
+        self.assertIsInstance(fix.perform(), bool)
+        after = fix.result().Edges
+        self.assertEqual(sum(any(edge.isSame(current) for current in after) for edge in edges), 0)

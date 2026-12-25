@@ -440,6 +440,7 @@ SET(Command_SRCS
     Command.h
     CommandT.h
     DocumentExecutionIngress.h
+    DocumentSaveFailureMessage.h
     GuiPythonGate.h
     ShortcutManager.h
     CommandCompleter.h
@@ -1167,6 +1168,7 @@ SET(Widget_HPP_SRCS
     NotificationBox.h
     NotificationArea.h
     NotificationClipboard.h
+    private/NotificationDispatch.h
     PrefWidgets.h
     InputField.h
     ProgressBar.h
@@ -1268,6 +1270,8 @@ SET(Workbench_SRCS
     OverlayManager.h
     OverlayWidgets.h
     MenuManager.h
+    WslgMenu.h
+    WslgMenu.cpp
     ToolBarAreaWidget.h
     ToolBarManager.h
     ToolBoxManager.h
@@ -1347,6 +1351,7 @@ SET(FreeCADGui_CPP_SRCS
     StatusBarLabel.cpp
     PreferencePackManager.cpp
     ProgramInformation.cpp
+    SoftwareRendererWarning.cpp
     Thumbnail.cpp
     Utilities.cpp
     WaitCursor.cpp
@@ -1409,6 +1414,7 @@ SET(FreeCADGui_SRCS
     SpaceballEvent.h
     PreferencePackManager.h
     ProgramInformation.h
+    SoftwareRendererWarning.h
     Thumbnail.h
     Tools.h
     Utilities.h
@@ -1529,6 +1535,15 @@ endif ()
 
 target_sources(FreeCADGui PRIVATE ${FreeCADGui_SRCS})
 target_link_libraries(FreeCADGui PUBLIC ${FreeCADGui_LIBS})
+
+# Named GUI builds do not build every ALL target, so keep the Material resource
+# copy targets as dependencies of the shared GUI library used by FreeCADMain
+# and Gui_tests_run. Guard the Material-disabled configuration.
+if(BUILD_MATERIAL)
+    add_dependencies(FreeCADGui
+        MaterialLib FluidMaterialLib AppearanceLib PatternLib MachiningLib
+        MaterialTestLib MaterialModelLib)
+endif()
 
 if(ENABLE_DEVELOPER_TESTS)
     # Keep the test-only hook identity accessor out of production, exactly like

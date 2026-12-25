@@ -65,6 +65,7 @@ void DlgSettings3DViewImp::saveSettings()
     ui->CheckBox_ShowAxisCross->onSave();
     ui->CheckBox_ShowFPS->onSave();
     ui->CheckBox_use_SW_OpenGL->onSave();
+    ui->CheckBox_warnOnSoftwareRenderer->onSave();
     ui->CheckBox_useVBO->onSave();
     ui->FloatSpinBox_EyeDistance->onSave();
     ui->FloatSpinBox_DatumScale->onSave();
@@ -84,6 +85,7 @@ void DlgSettings3DViewImp::loadSettings()
     ui->CheckBox_ShowAxisCross->onRestore();
     ui->CheckBox_ShowFPS->onRestore();
     ui->CheckBox_use_SW_OpenGL->onRestore();
+    ui->CheckBox_warnOnSoftwareRenderer->onRestore();
     ui->CheckBox_useVBO->onRestore();
     ui->FloatSpinBox_EyeDistance->onRestore();
     ui->FloatSpinBox_DatumScale->onRestore();

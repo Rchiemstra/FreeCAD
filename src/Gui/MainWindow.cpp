@@ -47,6 +47,7 @@
 #include <QRegularExpression>
 #include <QRegularExpressionMatch>
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QSettings>
 #include <QSignalMapper>
@@ -68,11 +69,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <vector>
 #include <boost/algorithm/string/predicate.hpp>
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentExecutionLane.h>
 #include <App/DocumentHandle.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
@@ -1258,7 +1261,39 @@ void setCloseAllAuthorization(
     authorization.entries.push_back({document, uid, tokens, save, applied});
 }
 
+// A refused or cancelled Close All must not resume from a save that was
+// already accepted. Clear only the close intent; the save result is still
+// observed by scheduleSaveCommandCompletion.
+void cancelPendingLaneCloses(const CloseAllAuthorization& authorization,
+                             Document::PendingLaneCloseKind kind)
+{
+    if (!Application::Instance || authorization.entries.empty()) {
+        return;
+    }
+    for (const auto& state : captureCloseAllDocumentStates()) {
+        const bool belongsToRequest = std::ranges::any_of(
+            authorization.entries, [&](const auto& entry) {
+                return entry.document == state.document && entry.uid == state.uid;
+            });
+        if (belongsToRequest) {
+            if (auto* guiDocument = Application::Instance->getDocument(state.document)) {
+                guiDocument->cancelPendingLaneClose(kind);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+void Gui::detail::moveActiveDocumentToFront(
+    std::vector<App::Document*>& documents, App::Document* activeDocument)
+{
+    if (!activeDocument) {
+        return;
+    }
+    const auto active = std::find(documents.begin(), documents.end(), activeDocument);
+    std::rotate(documents.begin(), active, std::ranges::next(active, 1, documents.end()));
+}
 
 bool MainWindow::closeAllDocuments(bool close)
 {
@@ -1268,6 +1303,10 @@ bool MainWindow::closeAllDocuments(bool close)
 
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
 {
+    const auto laneCloseKind = Document::closeAllPendingLaneCloseKind(close);
+    auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
+        cancelPendingLaneCloses(authorization, laneCloseKind);
+    });
     int failedSaves = 0;
     bool repeat = true;
 
@@ -1284,14 +1323,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         // moves the active document to the front
         MDIView* activeView = this->activeWindow();
         App::Document* activeDoc = (activeView ? activeView->getAppDocument() : nullptr);
-        if (activeDoc) {
-            for (auto it = ++docs.begin(); it != docs.end(); it++) {
-                if (*it == activeDoc) {
-                    docs.erase(it);
-                    docs.insert(docs.begin(), activeDoc);
-                }
-            }
-        }
+        Gui::detail::moveActiveDocumentToFront(docs, activeDoc);
 
         bool restart = false;
         // H4: set to true when any new async lane save is submitted this pass.
@@ -1306,7 +1338,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
             auto* entry = findCloseAllAuthorization(authorization, doc);
 
             // H4: skip documents whose async lane save is already in flight.
-            // scheduleSaveCommandCompletion will call window->close() when done.
+            // Its completion will resume the recorded close intent.
             if (gdoc->isPendingLaneClose()) {
                 if (!entry) {
                     setCloseAllAuthorization(authorization, doc, false, true);
@@ -1412,9 +1444,9 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
             const auto beforeSave = captureCloseAllDocumentStates();
             if (!doc->isSaved()) {
                 // B3: saveAs() shows a dialog. An admitted lane Save As sets the
-                // application-close pending flag and must not be judged by
+                // pending close flag and must not be judged by
                 // FileName, which the lane has not written yet (N9 / B3).
-                gdoc->saveAs(Document::PendingLaneCloseKind::Application);
+                gdoc->saveAs(laneCloseKind);
                 entry->applied = true;
                 if (gdoc->isPendingLaneClose()) {
                     anyNewPendingSave = true;
@@ -1444,7 +1476,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
             }
             entry->applied = true;
             if (doc->executionLane()) {
-                // Submit async save. Completion re-issues the application close.
+                // Submit async save. Completion resumes the recorded close intent.
                 const auto outcome = submitDocumentKindCommand(*doc, App::DocumentCommandKind::Save);
                 if (outcome.accepted()) {
                     scheduleSaveCommandCompletion(
@@ -1452,7 +1484,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                         doc->executionHandle().identity(),
                         outcome.commandId
                     );
-                    gdoc->setPendingLaneCloseAfterSave(Document::PendingLaneCloseKind::Application);
+                    gdoc->setPendingLaneCloseAfterSave(laneCloseKind);
                     anyNewPendingSave = true;
                     reportDocumentSaveAdmitted(*doc);
                 }
@@ -1490,9 +1522,9 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         }
 
         // H4: if any async lane save was submitted this pass, defer the close.
-        // scheduleSaveCommandCompletion will call window->close() when each save
-        // completes, which retries closeAllDocuments.  No event-loop pump here.
+        // Completion resumes the recorded close intent. No event-loop pump here.
         if (anyNewPendingSave) {
+            cancelPendingOnRefusal.dismiss();
             return false;
         }
 
@@ -1501,9 +1533,20 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         for (auto* doc : docs) {
             if (auto* gdoc = Application::Instance->getDocument(doc)) {
                 if (gdoc->isPendingLaneClose()) {
+                    // A stalled lane may never finish its save. Offer the same
+                    // skip choice as a direct close, instead of waiting forever.
+                    const auto* lane = doc->executionLane();
+                    if (lane && lane->isWatchdogStalled() && offerSkipStalledDocument(*gdoc)) {
+                        repeat = true;
+                        break;
+                    }
+                    cancelPendingOnRefusal.dismiss();
                     return false;
                 }
             }
+        }
+        if (repeat) {
+            continue;
         }
 
         if (failedSaves > 0) {
@@ -1542,9 +1585,14 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         }
 
         if (close) {
-            return App::GetApplication().closeAllDocuments();
+            const bool closed = App::GetApplication().closeAllDocuments();
+            if (closed) {
+                cancelPendingOnRefusal.dismiss();
+            }
+            return closed;
         }
 
+        cancelPendingOnRefusal.dismiss();
         return true;
     }
 

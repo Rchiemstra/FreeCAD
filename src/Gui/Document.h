@@ -190,8 +190,16 @@ public:
     {
         None,
         Document,
-        Application
+        Application,
+        AllDocuments
     };
+
+    /** Which close intent a Close All pass records for an accepted lane Save. */
+    [[nodiscard]] static constexpr PendingLaneCloseKind closeAllPendingLaneCloseKind(
+        bool closeDocuments) noexcept
+    {
+        return closeDocuments ? PendingLaneCloseKind::AllDocuments : PendingLaneCloseKind::Application;
+    }
 
     unsigned int getMemSize() const override;
     /// Save the document
@@ -223,6 +231,11 @@ public:
     /// Observer message from the App doc
     void setModified(bool);
     bool isModified() const;
+    /// Last document filename delivered to the GUI identity state.
+    [[nodiscard]] const std::string& externalFileChangePath() const;
+    /// External-change signature already reported to the user (empty if none).
+    [[nodiscard]] const std::string& acknowledgedExternalFileChangeSignature() const;
+    void acknowledgeExternalFileChange(std::string signature);
 
     /// getter-setter for workbench name
     void setWorkbench(const std::string& name);
@@ -456,6 +469,7 @@ public:
 
     /** Mark this document to close after the in-flight lane Save completes. */
     void setPendingLaneCloseAfterSave(PendingLaneCloseKind kind) noexcept;
+    void cancelPendingLaneClose(PendingLaneCloseKind kind) noexcept;
     /** Return true if a close is waiting on an in-flight lane Save. */
     bool isPendingLaneClose() const noexcept;
     /** Return and clear the pending close. None if nothing was pending. */
@@ -512,8 +526,8 @@ private:
     bool checkTransactionID(bool undo, int iSteps);
     /// Ask for user interaction if saving has failed
     bool askIfSavingFailed(const QString&);
-    /// Warn if saving a document from an older FreeCAD version (returns false if user cancels)
-    bool warnIfOlderVersion();
+    /// Return the warning result and indicate if Save As has already handled saving.
+    bool warnIfOlderVersion(bool& saveAsHandled);
     void syncSharedPresentationIdentity() const;
 
     struct DocumentP* d;

@@ -576,6 +576,7 @@ int PropertyDistanceList::getSize() const
 
 void PropertyDistanceList::setValue(float lValue)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList.resize(1);
     _lValueList[0] = lValue;
@@ -584,6 +585,7 @@ void PropertyDistanceList::setValue(float lValue)
 
 void PropertyDistanceList::setValues(const std::vector<float>& values)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = values;
     hasSetValue();
@@ -687,6 +689,7 @@ App::Property* PropertyDistanceList::Copy() const
 
 void PropertyDistanceList::Paste(const App::Property& from)
 {
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _lValueList = dynamic_cast<const PropertyDistanceList&>(from)._lValueList;
     hasSetValue();

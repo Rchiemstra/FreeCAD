@@ -3,11 +3,17 @@
 #include "PresentationApplyScheduler.h"
 
 #include <Inventor/nodes/SoCoordinate3.h>
+#include <Inventor/nodes/SoDrawStyle.h>
 #include <Inventor/nodes/SoIndexedFaceSet.h>
+#include <Inventor/nodes/SoIndexedLineSet.h>
 #include <Inventor/nodes/SoMaterial.h>
 #include <Inventor/nodes/SoMaterialBinding.h>
 #include <Inventor/nodes/SoNormal.h>
+#include <Inventor/nodes/SoNormalBinding.h>
+#include <Inventor/nodes/SoPointSet.h>
+#include <Inventor/nodes/SoPolygonOffset.h>
 #include <Inventor/nodes/SoSeparator.h>
+#include <Inventor/nodes/SoTransform.h>
 
 #include <algorithm>
 #include <chrono>
@@ -30,14 +36,85 @@ std::uint64_t elapsedMicros(const Clock::time_point start, const Clock::time_poi
         std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 }
 
+// The staging separator takes ownership before we start filling a node's fields.
+template<typename Node>
+Node* appendNode(SoSeparator* parent)
+{
+    auto* node = new Node;
+    parent->addChild(node);
+    return node;
+}
+
+SoSeparator* addDetail(SoSeparator* root, const std::array<float, 3>& color,
+                       float width, SoDrawStyle::Style style)
+{
+    auto* detail = appendNode<SoSeparator>(root);
+    auto* binding = appendNode<SoMaterialBinding>(detail);
+    binding->value = SoMaterialBinding::OVERALL;
+    auto* material = appendNode<SoMaterial>(detail);
+    material->diffuseColor.setValue(color.data());
+    auto* draw = appendNode<SoDrawStyle>(detail);
+    draw->style = style;
+    if (style == SoDrawStyle::LINES) {
+        draw->lineWidth = width;
+    }
+    else {
+        draw->pointSize = width;
+    }
+    return detail;
+}
+
+void addFaces(SoSeparator* root, const PresentationRenderBuffer& buffer)
+{
+    if (buffer.drawMode == PresentationDrawMode::FlatLines) {
+        appendNode<SoPolygonOffset>(root);
+    }
+    if (!buffer.normals.empty()) {
+        auto* binding = appendNode<SoNormalBinding>(root);
+        binding->value = SoNormalBinding::PER_VERTEX_INDEXED;
+        auto* normals = appendNode<SoNormal>(root);
+        const int normalCount = static_cast<int>(buffer.normals.size() / 3);
+        normals->vector.setNum(normalCount);
+        SbVec3f* vectors = normals->vector.startEditing();
+        for (int i = 0; i < normalCount; ++i) {
+            vectors[i].setValue(
+                buffer.normals[static_cast<std::size_t>(i) * 3U],
+                buffer.normals[static_cast<std::size_t>(i) * 3U + 1U],
+                buffer.normals[static_cast<std::size_t>(i) * 3U + 2U]);
+        }
+        normals->vector.finishEditing();
+    }
+
+    auto* faces = appendNode<SoIndexedFaceSet>(root);
+    const int indexCount = static_cast<int>(buffer.indices.size());
+    // Coin face sets expect -1 sentinels between triangles when using
+    // indexed triangles; append one sentinel after every three indices.
+    const int coinIndexCount = indexCount + (indexCount / 3);
+    faces->coordIndex.setNum(coinIndexCount);
+    int32_t* indices = faces->coordIndex.startEditing();
+    int out = 0;
+    for (int i = 0; i < indexCount; ++i) {
+        indices[out++] = static_cast<int32_t>(buffer.indices[static_cast<std::size_t>(i)]);
+        if ((i % 3) == 2) {
+            indices[out++] = -1;
+        }
+    }
+    faces->coordIndex.finishEditing();
+}
+
 SoSeparator* buildCoinSubtree(const PresentationRenderBuffer& buffer)
 {
     const auto maxCount = static_cast<std::size_t>(std::numeric_limits<int>::max());
     if (buffer.vertices.size() % 3 != 0 || buffer.normals.size() % 3 != 0
         || buffer.indices.size() % 3 != 0 || buffer.vertices.size() / 3 > maxCount
         || buffer.normals.size() / 3 > maxCount || buffer.indices.size() / 3 > maxCount / 4
+        || buffer.edgeIndices.size() > maxCount
+        || std::any_of(buffer.edgeIndices.begin(), buffer.edgeIndices.end(), [&](std::int32_t i) {
+               return i != -1 && static_cast<std::size_t>(i) >= buffer.vertices.size() / 3;
+           })
         || std::any_of(buffer.indices.begin(), buffer.indices.end(), [&](std::uint32_t index) {
-               return index >= buffer.vertices.size() / 3;
+               return index >= buffer.vertices.size() / 3
+                   || (!buffer.normals.empty() && index >= buffer.normals.size() / 3);
            })) {
         return nullptr;
     }
@@ -57,11 +134,31 @@ SoSeparator* buildCoinSubtree(const PresentationRenderBuffer& buffer)
     auto* root = new SoSeparator;
     root->ref();
 
+    if (!buffer.placement.isIdentity()) {
+        auto* transform = appendNode<SoTransform>(root);
+        const auto& position = buffer.placement.getPosition();
+        const double* q = buffer.placement.getRotation().getValue();
+        transform->translation.setValue(position.x, position.y, position.z);
+        transform->rotation.setValue(q[0], q[1], q[2], q[3]);
+    }
+
     const auto& appearance = buffer.material;
     if (appearance.diffuseColor.size() % 3 == 0
         && appearance.diffuseColor.size() / 3 <= maxCount
         && appearance.transparency.size() <= maxCount) {
-        auto* material = new SoMaterial;
+        auto* material = appendNode<SoMaterial>(root);
+        if (appearance.ambientColor.size() == 3) {
+            material->ambientColor.setValue(appearance.ambientColor.data());
+        }
+        if (appearance.specularColor.size() == 3) {
+            material->specularColor.setValue(appearance.specularColor.data());
+        }
+        if (appearance.emissiveColor.size() == 3) {
+            material->emissiveColor.setValue(appearance.emissiveColor.data());
+        }
+        if (!appearance.shininess.empty()) {
+            material->shininess.setValue(appearance.shininess.front());
+        }
         for (std::size_t i = 0; i < appearance.diffuseColor.size() / 3; ++i) {
             material->diffuseColor.set1Value(static_cast<int>(i),
                 appearance.diffuseColor[i * 3], appearance.diffuseColor[i * 3 + 1],
@@ -71,17 +168,15 @@ SoSeparator* buildCoinSubtree(const PresentationRenderBuffer& buffer)
             material->transparency.setValues(0, static_cast<int>(appearance.transparency.size()),
                                              appearance.transparency.data());
         }
-        root->addChild(material);
-        auto* binding = new SoMaterialBinding;
+        auto* binding = appendNode<SoMaterialBinding>(root);
         binding->value = appearance.binding == PresentationMaterialBinding::PerFace
             ? SoMaterialBinding::PER_FACE
             : appearance.binding == PresentationMaterialBinding::PerVertex
                 ? SoMaterialBinding::PER_VERTEX_INDEXED : SoMaterialBinding::OVERALL;
-        root->addChild(binding);
     }
 
     if (!buffer.vertices.empty()) {
-        auto* coords = new SoCoordinate3;
+        auto* coords = appendNode<SoCoordinate3>(root);
         const int pointCount = static_cast<int>(buffer.vertices.size() / 3);
         coords->point.setNum(pointCount);
         SbVec3f* points = coords->point.startEditing();
@@ -92,41 +187,27 @@ SoSeparator* buildCoinSubtree(const PresentationRenderBuffer& buffer)
                 buffer.vertices[static_cast<std::size_t>(i) * 3U + 2U]);
         }
         coords->point.finishEditing();
-        root->addChild(coords);
     }
 
-    if (!buffer.normals.empty()) {
-        auto* normals = new SoNormal;
-        const int normalCount = static_cast<int>(buffer.normals.size() / 3);
-        normals->vector.setNum(normalCount);
-        SbVec3f* vectors = normals->vector.startEditing();
-        for (int i = 0; i < normalCount; ++i) {
-            vectors[i].setValue(
-                buffer.normals[static_cast<std::size_t>(i) * 3U],
-                buffer.normals[static_cast<std::size_t>(i) * 3U + 1U],
-                buffer.normals[static_cast<std::size_t>(i) * 3U + 2U]);
-        }
-        normals->vector.finishEditing();
-        root->addChild(normals);
+    const bool drawFaces = buffer.drawMode == PresentationDrawMode::Shaded
+        || buffer.drawMode == PresentationDrawMode::FlatLines;
+    if (buffer.drawMode != PresentationDrawMode::Shaded && buffer.pointStartIndex >= 0
+        && static_cast<std::size_t>(buffer.pointStartIndex) < buffer.vertices.size() / 3) {
+        auto* detail = addDetail(root, buffer.pointColor, buffer.pointSize, SoDrawStyle::POINTS);
+        appendNode<SoPointSet>(detail)->startIndex = buffer.pointStartIndex;
+    }
+    if (drawFaces && !buffer.indices.empty()) {
+        // Free edges can reference coordinates outside the face normals array.
+        // Keep normal binding and polygon offset local to the faces.
+        addFaces(appendNode<SoSeparator>(root), buffer);
     }
 
-    if (!buffer.indices.empty()) {
-        auto* faces = new SoIndexedFaceSet;
-        const int indexCount = static_cast<int>(buffer.indices.size());
-        // Coin face sets expect -1 sentinels between triangles when using
-        // indexed triangles; append one sentinel after every three indices.
-        const int coinIndexCount = indexCount + (indexCount / 3);
-        faces->coordIndex.setNum(coinIndexCount);
-        int32_t* indices = faces->coordIndex.startEditing();
-        int out = 0;
-        for (int i = 0; i < indexCount; ++i) {
-            indices[out++] = static_cast<int32_t>(buffer.indices[static_cast<std::size_t>(i)]);
-            if ((i % 3) == 2) {
-                indices[out++] = -1;
-            }
-        }
-        faces->coordIndex.finishEditing();
-        root->addChild(faces);
+    if ((buffer.drawMode == PresentationDrawMode::FlatLines
+         || buffer.drawMode == PresentationDrawMode::Wireframe) && !buffer.edgeIndices.empty()) {
+        auto* detail = addDetail(root, buffer.lineColor, buffer.lineWidth, SoDrawStyle::LINES);
+        auto* lines = appendNode<SoIndexedLineSet>(detail);
+        lines->coordIndex.setValues(0, static_cast<int>(buffer.edgeIndices.size()),
+                                    buffer.edgeIndices.data());
     }
 
     return root;

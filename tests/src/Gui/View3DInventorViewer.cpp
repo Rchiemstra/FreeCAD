@@ -3,19 +3,29 @@
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 
 #include <QApplication>
 #include <QEvent>
+#include <QMdiArea>
+#include <QMdiSubWindow>
 #include <QScopeGuard>
 
 #include <Inventor/SbRotation.h>
 #include <Inventor/SbVec3f.h>
+#include <Inventor/SbViewportRegion.h>
+#include <Inventor/SoRenderManager.h>
+#include <Inventor/events/SoLocation2Event.h>
+#include <Inventor/nodes/SoCube.h>
 #include <Inventor/nodes/SoOrthographicCamera.h>
 #include <Inventor/nodes/SoPerspectiveCamera.h>
+#include <Inventor/nodes/SoSeparator.h>
+#include <Inventor/nodes/SoTranslation.h>
 #include <App/Application.h>
 #include <App/Document.h>
 #include <Gui/Action.h>
@@ -23,8 +33,10 @@
 #include <Gui/Command.h>
 #include <Gui/Document.h>
 #include <Gui/MainWindow.h>
+#include <Gui/Navigation/NavigationStyle.h>
 #include <Gui/View3DInventor.h>
 #include <Gui/View3DInventorViewer.h>
+#include <Gui/ViewProvider.h>
 
 #include <Gui/View3DInventorViewerInternal.h>
 #include <src/App/InitApplication.h>
@@ -254,6 +266,34 @@ protected:
 
 }  // namespace
 
+TEST_F(CameraCommandState, maximizedViewTracksSmallMdiViewport)
+{
+    auto* window = Gui::getMainWindow();
+    auto* area = window->getMdiArea();
+    auto* sub = qobject_cast<QMdiSubWindow*>(view->parentWidget());
+    ASSERT_NE(sub, nullptr);
+    const auto minimum = area->minimumSize();
+    const auto maximum = area->maximumSize();
+    const auto mode = area->viewMode();
+    const bool visible = window->isVisible();
+    const auto restore = qScopeGuard([&] {
+        window->setVisible(visible);
+        area->setMinimumSize(minimum);
+        area->setMaximumSize(maximum);
+        area->setViewMode(mode);
+    });
+
+    area->setViewMode(QMdiArea::TabbedView);
+    window->show();
+    sub->showMaximized();
+    for (const QSize size : {QSize(640, 480), QSize(320, 180), QSize(640, 480)}) {
+        area->setFixedSize(size);
+        QApplication::processEvents();
+        EXPECT_EQ(view->size(), area->viewport()->size());
+        EXPECT_EQ(view->visibleRegion().boundingRect().size(), view->size());
+    }
+}
+
 TEST_F(CameraCommandState, refreshPreservesCameraAndExplicitTriggerStillChangesProjection)
 {
     const auto perspective = SoPerspectiveCamera::getClassTypeId();
@@ -302,3 +342,188 @@ TEST_F(CameraCommandState, refreshPreservesCameraAndExplicitTriggerStillChangesP
         EXPECT_EQ(view->getViewer()->getCamera()->getTypeId(), type);
     }
 }
+
+class ViewportPoint: public CameraCommandState
+{
+protected:
+    void useCamera(SoType type)
+    {
+        view->getViewer()->setCameraType(type);
+        auto* camera = view->getViewer()->getCamera();
+        ASSERT_NE(camera, nullptr);
+        camera->position = SbVec3f(0.0F, 0.0F, 10.0F);
+        camera->orientation = SbRotation::identity();
+        camera->nearDistance = 1.0F;
+        camera->farDistance = 100.0F;
+        camera->focalDistance = 10.0F;
+        if (type == SoOrthographicCamera::getClassTypeId()) {
+            static_cast<SoOrthographicCamera*>(camera)->height = 10.0F;
+        }
+    }
+
+    void useViewSize(short width, short height)
+    {
+        view->getViewer()->getSoRenderManager()->setViewportRegion(SbViewportRegion(width, height));
+    }
+};
+
+TEST_F(ViewportPoint, cameraHeightFillsTheShorterSide)
+{
+    useCamera(SoOrthographicCamera::getClassTypeId());
+    // The camera height is 10, so one unit is 40 pixels in both views.
+    for (const auto& [width, height] : {std::pair<short, short> {800, 400}, {400, 800}}) {
+        SCOPED_TRACE(::testing::Message() << width << " x " << height);
+        useViewSize(width, height);
+        const SbVec2s pixel = view->getViewer()->getPointOnViewport(SbVec3f(2.5F, 4.0F, 0.0F));
+        EXPECT_NEAR(pixel[0], width / 2 + 100, 1);
+        EXPECT_NEAR(pixel[1], height / 2 + 160, 1);
+    }
+}
+
+TEST_F(ViewportPoint, pixelIsTheSameAfterRoundTrip)
+{
+    const auto* viewer = view->getViewer();
+    for (const auto type :
+         {SoOrthographicCamera::getClassTypeId(), SoPerspectiveCamera::getClassTypeId()}) {
+        useCamera(type);
+        for (const auto& [width, height] :
+             {std::pair<short, short> {900, 400}, {500, 500}, {400, 900}}) {
+            useViewSize(width, height);
+            for (const auto& [column, row] : {std::pair {1, 1}, {2, 2}, {3, 1}, {1, 3}}) {
+                const SbVec2s pixel(
+                    static_cast<short>(width * column / 4),
+                    static_cast<short>(height * row / 4)
+                );
+                SCOPED_TRACE(
+                    ::testing::Message() << type.getName().getString() << ", view " << width << " x "
+                                         << height << ", pixel " << pixel[0] << ", " << pixel[1]
+                );
+                const SbVec2s result = viewer->getPointOnViewport(viewer->getPointOnFocalPlane(pixel));
+                EXPECT_NEAR(result[0], pixel[0], 1);
+                EXPECT_NEAR(result[1], pixel[1], 1);
+            }
+        }
+    }
+}
+
+namespace
+{
+class CursorNavigationStyle: public Gui::NavigationStyle
+{
+public:
+    void saveCursor(const SoEvent* event)
+    {
+        saveCursorPosition(event);
+    }
+
+    SbVec2s cursorPosition() const
+    {
+        return localPos;
+    }
+};
+
+class FixedBoxProvider: public Gui::ViewProvider
+{
+public:
+    FixedBoxProvider()
+    {
+        root = new SoSeparator;
+        root->ref();
+        auto* translation = new SoTranslation;
+        translation->translation.setValue(2.5F, 2.5F, 0.0F);
+        auto* cube = new SoCube;
+        root->addChild(translation);
+        root->addChild(cube);
+    }
+
+    ~FixedBoxProvider() override
+    {
+        root->unref();
+    }
+
+    SoSeparator* getRoot() const override
+    {
+        return root;
+    }
+
+private:
+    SoSeparator* root {nullptr};
+};
+
+class NavigationRotationCenter: public ViewportPoint
+{
+protected:
+    static std::pair<float, float> visibleExtent(short width, short height)
+    {
+        const float ratio = static_cast<float>(width) / static_cast<float>(height);
+        const float widthSpan = 10.0F * std::max(1.0F, ratio);
+        const float heightSpan = 10.0F * std::max(1.0F, 1.0F / ratio);
+        return {widthSpan, heightSpan};
+    }
+};
+
+TEST_F(NavigationRotationCenter, focalPointAtCursorUsesAdjustedViewVolume)
+{
+    useCamera(SoOrthographicCamera::getClassTypeId());
+    CursorNavigationStyle style;
+    style.setViewer(view->getViewer());
+    style.setRotationCenterMode(Gui::NavigationStyle::RotationCenterMode::FocalPointAtCursor);
+
+    for (const auto& [width, height] :
+         {std::pair<short, short> {400, 800}, {400, 400}, {800, 400}}) {
+        SCOPED_TRACE(::testing::Message() << width << " x " << height);
+        useViewSize(width, height);
+        SoLocation2Event event;
+        event.setPosition(
+            SbVec2s(static_cast<short>(width * 3 / 4), static_cast<short>(height * 3 / 4))
+        );
+        style.saveCursor(&event);
+
+        SbBool found = false;
+        const SbVec3f center = style.getRotationCenter(found);
+        ASSERT_TRUE(found);
+        const auto [widthSpan, heightSpan] = visibleExtent(width, height);
+        EXPECT_NEAR(center[0], 0.25F * widthSpan, 1.0e-4F);
+        EXPECT_NEAR(center[1], 0.25F * heightSpan, 1.0e-4F);
+        EXPECT_NEAR(center[2], 0.0F, 1.0e-4F);
+    }
+}
+
+TEST_F(NavigationRotationCenter, boundingBoxCenterProjectionUsesAdjustedViewVolume)
+{
+    useCamera(SoOrthographicCamera::getClassTypeId());
+    if (Gui::ViewProvider::getClassTypeId().isBad()) {
+        Gui::ViewProvider::init();
+    }
+
+    FixedBoxProvider provider;
+    auto* viewer = view->getViewer();
+    viewer->addViewProvider(&provider);
+    const auto removeProvider = qScopeGuard([&] { viewer->removeViewProvider(&provider); });
+
+    CursorNavigationStyle style;
+    style.setViewer(viewer);
+    style.setRotationCenterMode(Gui::NavigationStyle::RotationCenterMode::BoundingBoxCenter);
+
+    for (const auto& [width, height] :
+         {std::pair<short, short> {400, 800}, {400, 400}, {800, 400}}) {
+        SCOPED_TRACE(::testing::Message() << width << " x " << height);
+        useViewSize(width, height);
+        SoLocation2Event event;
+        event.setPosition(SbVec2s(width / 2, height / 2));
+        style.saveCursor(&event);
+
+        SbBool found = false;
+        const SbVec3f center = style.getRotationCenter(found);
+        ASSERT_TRUE(found);
+        EXPECT_NEAR(center[0], 2.5F, 1.0e-4F);
+        EXPECT_NEAR(center[1], 2.5F, 1.0e-4F);
+        EXPECT_NEAR(center[2], 0.0F, 1.0e-4F);
+
+        const auto [widthSpan, heightSpan] = visibleExtent(width, height);
+        const auto expectedX = static_cast<short>((0.5F + 2.5F / widthSpan) * width);
+        const auto expectedY = static_cast<short>((0.5F + 2.5F / heightSpan) * height);
+        EXPECT_EQ(style.cursorPosition(), SbVec2s(expectedX, expectedY));
+    }
+}
+}  // namespace

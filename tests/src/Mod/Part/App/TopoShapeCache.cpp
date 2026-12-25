@@ -15,7 +15,9 @@
 #include <TopoDS_Edge.hxx>
 
 #include <array>
+#include <atomic>
 #include <barrier>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -359,6 +361,132 @@ TEST(TopoShapeCacheConcurrencyTest, AncestorMapInitializationFindsEveryAncestor)
             }
         }
     }
+}
+
+TEST_F(TopoShapeCacheTest, CanMapElementClearsRelationsSharedByCopies)
+{
+    const auto shape = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    Part::TopoShape source(shape, 1);
+    source.initCache();
+    Part::TopoShape copy(source);
+    Part::TopoShape other(shape, 2);
+    const Data::MappedName key("Relation");
+    const auto trace = Part::HistoryTraceType::followTypeChange;
+    const QVector<Data::MappedElement> relation {
+        {Data::IndexedName("Edge", 1), Data::MappedName("Related")},
+    };
+    QVector<Data::MappedElement> found;
+
+    EXPECT_FALSE(source.getRelatedElementsCached(key, trace, found));
+    source.cacheRelatedElements(key, trace, relation);
+    ASSERT_TRUE(copy.getRelatedElementsCached(key, trace, found));
+    EXPECT_EQ(found, relation);
+
+    ASSERT_TRUE(source.canMapElement(other));
+
+    EXPECT_FALSE(copy.getRelatedElementsCached(key, trace, found));
+}
+
+TEST_F(TopoShapeCacheTest, ConcurrentCopiesInsertAndLookUpRelations)
+{
+    const auto shape = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    constexpr int workers = 4;
+    constexpr int keysPerWorker = 512;
+    constexpr int attempts = 8;
+    const auto trace = Part::HistoryTraceType::followTypeChange;
+    constexpr int totalKeys = workers * keysPerWorker;
+    std::vector<Data::MappedName> keys;
+    std::vector<QVector<Data::MappedElement>> values;
+    keys.reserve(totalKeys);
+    values.reserve(totalKeys);
+    for (int i = 0; i < totalKeys; ++i) {
+        keys.emplace_back("Relation" + std::to_string(i));
+        values.push_back(
+            {Data::MappedElement(Data::IndexedName("Edge", i % 12 + 1), keys.back())}
+        );
+    }
+
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        Part::TopoShape source(shape, 1);
+        source.initCache();
+        std::vector<Part::TopoShape> copies;
+        copies.reserve(workers);
+        for (int worker = 0; worker < workers; ++worker) {
+            copies.emplace_back(source);
+        }
+
+        std::barrier start(workers);
+        std::atomic<int> failures {0};
+        std::vector<std::jthread> threads;
+        threads.reserve(workers);
+        for (int worker = 0; worker < workers; ++worker) {
+            threads.emplace_back([&, worker] {
+                start.arrive_and_wait();
+                for (int i = 0; i < keysPerWorker; ++i) {
+                    const int index = worker * keysPerWorker + i;
+                    copies[worker].cacheRelatedElements(keys[index], trace, values[index]);
+                    QVector<Data::MappedElement> found;
+                    if (!copies[(worker + 1) % workers].getRelatedElementsCached(
+                            keys[index],
+                            trace,
+                            found
+                        )
+                        || found != values[index]) {
+                        ++failures;
+                    }
+                }
+            });
+        }
+        threads.clear();  // Join before inspecting results or destroying the cache.
+
+        ASSERT_EQ(failures.load(), 0);
+        for (int i = 0; i < totalKeys; ++i) {
+            QVector<Data::MappedElement> found;
+            ASSERT_TRUE(source.getRelatedElementsCached(keys[i], trace, found))
+                << "relation " << i << " missing after concurrent insert";
+            ASSERT_EQ(found, values[i]);
+        }
+    }
+}
+
+TEST_F(TopoShapeCacheTest, ConcurrentCopiesReplaceTheSharedElementMapOnce)
+{
+    Part::TopoShape source(BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape());
+    const auto first = std::make_shared<Data::ElementMap>();
+    const auto second = std::make_shared<Data::ElementMap>();
+    source.resetElementMap(first);
+
+    // Every copy of the source stores the first map in the cache that all copies share;
+    // giving a copy its own map stores the second one there.
+    const auto replaceSharedMap = [&] {
+        Part::TopoShape copy(source);
+        copy.resetElementMap(second);
+    };
+    replaceSharedMap();
+
+    // The spare owners keep both maps alive should the cache release them too often.
+    constexpr int workers = 4;
+    constexpr int rounds = 2000;
+    const std::vector<Data::ElementMapPtr> spareFirst(workers * rounds * 2, first);
+    const std::vector<Data::ElementMapPtr> spareSecond(workers * rounds * 2, second);
+    const auto firstOwners = first.use_count();
+    const auto secondOwners = second.use_count();
+
+    std::barrier start(workers);
+    std::vector<std::jthread> threads;
+    for (int worker = 0; worker < workers; ++worker) {
+        threads.emplace_back([&] {
+            start.arrive_and_wait();
+            for (int round = 0; round < rounds; ++round) {
+                replaceSharedMap();
+            }
+        });
+    }
+    threads.clear();  // Join before counting the owners.
+    replaceSharedMap();
+
+    EXPECT_EQ(first.use_count(), firstOwners);
+    EXPECT_EQ(second.use_count(), secondOwners);
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

@@ -33,6 +33,8 @@
 #include <gp_Vec.hxx>
 #include <Poly_Triangle.hxx>
 
+#include <BRepBuilderAPI_Copy.hxx>
+#include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Tool.hxx>
 #include <Geom_ConicalSurface.hxx>
 #include <Geom_CylindricalSurface.hxx>
@@ -97,6 +99,8 @@ bool ViewProviderHole::onDelete(const std::vector<std::string>& arg)
 
 void ViewProviderHole::clearThreadTextures()
 {
+    m_endThreadClipper = nullptr;
+    m_textureTransform = nullptr;
     if (m_threadOverlays.empty()) {
         return;
     }
@@ -602,7 +606,7 @@ bool ViewProviderHole::generateBoreMeshData(
     indices.clear();
     uvs.clear();
 
-    const auto& boreFaces = collectBoreFaces(pcHole);
+    auto boreFaces = collectBoreFaces(pcHole);
     if (boreFaces.empty()) {
         return false;
     }
@@ -617,7 +621,22 @@ bool ViewProviderHole::generateBoreMeshData(
     double maxProj = std::numeric_limits<double>::lowest();
 
     // --- Compute projection bounds ---
-    for (const auto& face : boreFaces) {
+    for (auto& face : boreFaces) {
+        // A cached display mesh leaves the live BRep unmeshed. Generate only
+        // the missing bore triangles on a private copy for both passes below.
+        TopLoc_Location location;
+        if (BRep_Tool::Triangulation(face, location).IsNull()) {
+            try {
+                face = TopoDS::Face(BRepBuilderAPI_Copy(face).Shape());
+                const double deflection = Part::Tools::getDeflection(face, Deviation.getValue());
+                BRepMesh_IncrementalMesh mesh(
+                    face, deflection, false, Base::toRadians(AngularDeflection.getValue())
+                );
+            }
+            catch (const Standard_Failure&) {
+                return false;
+            }
+        }
         std::vector<gp_Pnt> meshPoints;
         std::vector<Poly_Triangle> meshFacets;
         if (Part::Tools::getTriangulation(face, meshPoints, meshFacets)) {
@@ -727,6 +746,8 @@ void ViewProviderHole::updateOverlay()
     auto it = m_threadOverlays.find(hole);
     if (it != m_threadOverlays.end()) {
         SoSwitch* existingSwitch = it->second;
+        m_endThreadClipper = nullptr;
+        m_textureTransform = nullptr;
         bodyVp->getRoot()->removeChild(existingSwitch);
         existingSwitch->unref();
         m_threadOverlays.erase(it);
@@ -737,6 +758,7 @@ void ViewProviderHole::updateOverlay()
             auto* threadSwitch = new SoSwitch();
             threadSwitch->ref();
             threadSwitch->addChild(newSep);
+            newSep->unref();
             bodyVp->getRoot()->addChild(threadSwitch);
             threadSwitch->whichChild = SO_SWITCH_ALL;
             m_threadOverlays[hole] = threadSwitch;

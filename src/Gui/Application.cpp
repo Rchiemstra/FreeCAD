@@ -88,6 +88,7 @@
 
 #include "Application.h"
 #include "AutoSaver.h"
+#include "NotificationArea.h"
 #include "DocumentPresentationCapture.h"
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 #include "private/GuiMainThreadSignalTestHooks.h"
@@ -337,6 +338,8 @@ struct ApplicationP
     Gui::Document* activeDocument {nullptr};
     std::optional<DeferredDocumentActivation> deferredDocumentActivation;
     std::unique_ptr<QTimer> deferredDocumentActivationTimer;
+    std::unique_ptr<QTimer> externalFileChangeTimer;
+    bool checkingExternalFileChanges {false};
 
     void cancelDeferredDocumentActivation()
     {
@@ -935,6 +938,15 @@ Application::Application(bool GUIenabled)
         DocumentObserverPython::installValueEventHandler();
         createStandardOperations();
         MacroCommand::load();
+        d->externalFileChangeTimer = std::make_unique<QTimer>();
+        d->externalFileChangeTimer->setTimerType(Qt::CoarseTimer);
+        QObject::connect(
+            d->externalFileChangeTimer.get(),
+            &QTimer::timeout,
+            qApp,
+            [this] { checkExternalFileChanges(); }
+        );
+        d->externalFileChangeTimer->start(1000);
     }
 }
 // clang-format on
@@ -944,6 +956,7 @@ Application::~Application()
     // Retire the application-owned wake before teardown can service Qt events.
     d->cancelDeferredDocumentActivation();
     d->deferredDocumentActivationTimer.reset();
+    d->externalFileChangeTimer.reset();
     AutoSaver::shutdownRecoveryWrites();
     Base::Console().log("Destruct Gui::Application\n");
 #ifdef USE_3DCONNEXION_NAVLIB
@@ -2497,6 +2510,11 @@ void Application::tryClose(QCloseEvent* e, bool allowSaveDialogs)
     }
 
     for (auto* view : d->passive) {
+        // A modified passive editor cannot prompt or save without interaction.
+        if (!allowSaveDialogs && dynamic_cast<EditorView*>(view) && view->onHasMsg("Save")) {
+            e->ignore();
+            return;
+        }
         if (!view->canClose()) {
             e->ignore();
             return;
@@ -3836,4 +3854,59 @@ App::Document* Application::reopen(App::Document* doc)
         }
     }
     return doc;
+}
+
+int Application::checkExternalFileChanges()
+{
+    auto* mainWindow = getMainWindow();
+    if (!mainWindow || d->isClosing || d->checkingExternalFileChanges) {
+        return 0;
+    }
+    d->checkingExternalFileChanges = true;
+    auto reset = qScopeGuard([this] { d->checkingExternalFileChanges = false; });
+
+    std::vector<QString> changedFiles;
+    {
+        // Defer this optional read while model mutations are active. Copy the
+        // filenames and acknowledge the changes before showing the warnings.
+        App::LivePresentationRefreshScope refresh;
+        if (!refresh.acquired()) {
+            return 0;
+        }
+        for (const auto& [appDoc, guiDoc] : d->documents) {
+            if (guiDoc->isAboutToClose()) {
+                continue;
+            }
+            const auto change = appDoc->externalFileChange(guiDoc->externalFileChangePath());
+            if (!change) {
+                continue;
+            }
+            const auto& [filePath, signature] = *change;
+            if (signature.empty()) {
+                if (!guiDoc->acknowledgedExternalFileChangeSignature().empty()) {
+                    guiDoc->acknowledgeExternalFileChange({});
+                }
+                continue;
+            }
+            if (guiDoc->acknowledgedExternalFileChangeSignature() == signature) {
+                continue;
+            }
+            changedFiles.push_back(QString::fromStdString(filePath));
+            guiDoc->acknowledgeExternalFileChange(signature);
+        }
+    }
+
+    for (const auto& file : changedFiles) {
+        const auto message =
+            QObject::tr("The file '%1' has changed on disk. Your open document is unchanged.")
+                .arg(file);
+        auto* status = mainWindow->statusBar();
+        if (auto* area = dynamic_cast<NotificationArea*>(
+                status->findChild<QWidget*>(QStringLiteral("notificationArea")))) {
+            area->pushNotification(QObject::tr("File changed on disk"), message,
+                                   Base::LogStyle::Notification);
+        }
+        status->showMessage(message);
+    }
+    return static_cast<int>(changedFiles.size());
 }

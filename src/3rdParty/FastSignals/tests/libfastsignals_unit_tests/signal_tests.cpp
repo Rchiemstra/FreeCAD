@@ -1,9 +1,28 @@
 #include "catch2/catch.hpp"
 #include <fastsignals/signal.h>
+#include <memory>
 #include <string>
 
 using namespace fastsignals;
 using namespace std::literals;
+
+namespace fastsignals::detail
+{
+struct signal_impl_test_access
+{
+	static bool mutex_is_available(signal_impl& signal) noexcept
+	{
+		std::unique_lock lock(signal.m_mutex, std::try_to_lock);
+		return lock.owns_lock();
+	}
+
+	// Only call while the signal mutex is held by the current thread.
+	static size_t id_count_locked(const signal_impl& signal) noexcept
+	{
+		return signal.m_ids.size();
+	}
+};
+} // namespace fastsignals::detail
 
 namespace
 {
@@ -33,7 +52,7 @@ private:
 
 TEST_CASE("Can connect a few slots and emit", "[signal]")
 {
-	signal<void(int)> valueChanged;
+	fastsignals::signal<void(int)> valueChanged;
 
 	int value1 = 0;
 	int value2 = 0;
@@ -55,7 +74,7 @@ TEST_CASE("Can safely pass rvalues", "[signal]")
 {
 	const std::string expected = "If the type T is a reference type, provides the member typedef type which is the type referred to by T. Otherwise type is T.";
 	std::string passedValue = expected;
-	signal<void(std::string)> valueChanged;
+	fastsignals::signal<void(std::string)> valueChanged;
 
 	std::string value1;
 	std::string value2;
@@ -74,7 +93,7 @@ TEST_CASE("Can safely pass rvalues", "[signal]")
 TEST_CASE("Can pass mutable ref", "[signal]")
 {
 	const std::string expected = "If the type T is a reference type, provides the member typedef type which is the type referred to by T. Otherwise type is T.";
-	signal<void(std::string&)> valueChanged;
+	fastsignals::signal<void(std::string&)> valueChanged;
 
 	std::string passedValue;
 	valueChanged.connect([expected](std::string& value) {
@@ -87,7 +106,7 @@ TEST_CASE("Can pass mutable ref", "[signal]")
 
 TEST_CASE("Can disconnect slot with explicit call", "[signal]")
 {
-	signal<void(int)> valueChanged;
+	fastsignals::signal<void(int)> valueChanged;
 
 	int value1 = 0;
 	int value2 = 0;
@@ -123,9 +142,215 @@ TEST_CASE("Can disconnect slot with explicit call", "[signal]")
 	REQUIRE(value3 == 17);
 }
 
+TEST_CASE("Disconnecting a slot releases its capture and retains other slots", "[signal]")
+{
+	fastsignals::signal<void()> changed;
+	auto capture = std::make_shared<int>(0);
+	std::weak_ptr<int> observed = capture;
+	auto removed = changed.connect([capture] { ++*capture; });
+	int remainingCalls = 0;
+	changed.connect([&remainingCalls] { ++remainingCalls; });
+	capture.reset();
+
+	REQUIRE_FALSE(observed.expired());
+	changed();
+	REQUIRE(*observed.lock() == 1);
+	REQUIRE(remainingCalls == 1);
+
+	removed.disconnect();
+	REQUIRE(observed.expired());
+	changed();
+	REQUIRE(remainingCalls == 2);
+}
+
+TEST_CASE("Connect stores its ID before transferring the callable", "[signal]")
+{
+	detail::signal_impl signal;
+	size_t idsWhenTransferred = 0;
+	struct ObservedCallable
+	{
+		detail::signal_impl& signal;
+		size_t& idsWhenTransferred;
+		std::shared_ptr<int> capture;
+
+		ObservedCallable(detail::signal_impl& s, size_t& ids, std::shared_ptr<int> c)
+			: signal(s)
+			, idsWhenTransferred(ids)
+			, capture(std::move(c))
+		{
+		}
+		ObservedCallable(const ObservedCallable&) = default;
+		ObservedCallable(ObservedCallable&& other) noexcept
+			: signal(other.signal)
+			, idsWhenTransferred(other.idsWhenTransferred)
+			, capture(std::move(other.capture))
+		{
+			if (!detail::signal_impl_test_access::mutex_is_available(signal))
+			{
+				idsWhenTransferred = detail::signal_impl_test_access::id_count_locked(signal);
+			}
+		}
+		void operator()() const { ++*capture; }
+	};
+	static_assert(detail::can_use_inplace_buffer<
+		detail::function_proxy_impl<ObservedCallable, void>>);
+
+	auto capture = std::make_shared<int>(0);
+	std::weak_ptr<int> observed = capture;
+	ObservedCallable callback(signal, idsWhenTransferred, capture);
+	detail::packed_function function;
+	function.init<ObservedCallable, void>(std::move(callback));
+	capture.reset();
+
+	const auto id = signal.add(std::move(function));
+	REQUIRE(idsWhenTransferred == 1);
+	REQUIRE(signal.count() == 1);
+	signal.invoke<optional_last_value<void>, void, void()>();
+	auto retained = observed.lock();
+	REQUIRE(retained);
+	REQUIRE(*retained == 1);
+	retained.reset();
+	signal.remove(id);
+	REQUIRE(observed.expired());
+	REQUIRE(signal.count() == 0);
+}
+
+TEST_CASE("Disconnect releases the final capture after unlocking", "[signal]")
+{
+	detail::signal_impl signal;
+	bool released = false;
+	bool mutexWasAvailable = false;
+	struct ReleaseProbe
+	{
+		detail::signal_impl& signal;
+		bool& released;
+		bool& mutexWasAvailable;
+		~ReleaseProbe() noexcept
+		{
+			mutexWasAvailable = detail::signal_impl_test_access::mutex_is_available(signal);
+			released = true;
+		}
+	};
+	auto capture = std::make_shared<ReleaseProbe>(signal, released, mutexWasAvailable);
+	auto callback = [capture] {};
+	detail::packed_function function;
+	function.init<decltype(callback), void>(std::move(callback));
+	const auto slotId = signal.add(std::move(function));
+	capture.reset();
+	REQUIRE_FALSE(released);
+
+	signal.remove(slotId);
+
+	REQUIRE(released);
+	REQUIRE(mutexWasAvailable);
+	REQUIRE(signal.count() == 0);
+}
+
+TEST_CASE("Disconnect all releases captures after unlocking and keeps reconnected slots", "[signal]")
+{
+	detail::signal_impl signal;
+	bool released = false;
+	bool mutexWasAvailable = false;
+	bool reconnectedCalled = false;
+	struct ReleaseProbe
+	{
+		detail::signal_impl& signal;
+		bool& released;
+		bool& mutexWasAvailable;
+		bool& reconnectedCalled;
+		~ReleaseProbe() noexcept
+		{
+			mutexWasAvailable = detail::signal_impl_test_access::mutex_is_available(signal);
+			if (mutexWasAvailable)
+			{
+				auto callback = [&called = reconnectedCalled] { called = true; };
+				detail::packed_function function;
+				function.init<decltype(callback), void>(std::move(callback));
+				signal.add(std::move(function));
+			}
+			released = true;
+		}
+	};
+	auto capture = std::make_shared<ReleaseProbe>(signal, released, mutexWasAvailable, reconnectedCalled);
+	auto callback = [capture] {};
+	detail::packed_function function;
+	function.init<decltype(callback), void>(std::move(callback));
+	const auto oldId = signal.add(std::move(function));
+	capture.reset();
+	REQUIRE_FALSE(released);
+
+	signal.remove_all();
+
+	REQUIRE(released);
+	REQUIRE(mutexWasAvailable);
+	REQUIRE(signal.count() == 1);
+	// An old connection must not remove the slot connected by the destructor.
+	signal.remove(oldId);
+	REQUIRE(signal.count() == 1);
+	signal.invoke<void, void, void()>();
+	REQUIRE(reconnectedCalled);
+}
+
+TEST_CASE("Emission releases disconnected slot capture before locking", "[signal]")
+{
+	detail::signal_impl signal;
+	bool released = false;
+	bool mutexWasAvailable = false;
+	bool reconnected = false;
+	bool reconnectedCalled = false;
+	struct ReleaseProbe
+	{
+		detail::signal_impl& signal;
+		bool& released;
+		bool& mutexWasAvailable;
+		bool& reconnected;
+		bool& reconnectedCalled;
+		~ReleaseProbe() noexcept
+		{
+			mutexWasAvailable = detail::signal_impl_test_access::mutex_is_available(signal);
+			if (mutexWasAvailable)
+			{
+				auto callback = [&called = reconnectedCalled] { called = true; };
+				detail::packed_function function;
+				function.init<decltype(callback), void>(std::move(callback));
+				signal.add(std::move(function));
+				reconnected = true;
+			}
+			released = true;
+		}
+	};
+	uint64_t firstId = 0;
+	int remainingCalls = 0;
+	auto capture = std::make_shared<ReleaseProbe>(
+		signal, released, mutexWasAvailable, reconnected, reconnectedCalled);
+	auto first = [capture, &signal, &firstId] {
+		signal.remove(firstId);
+	};
+	detail::packed_function firstFunction;
+	firstFunction.init<decltype(first), void>(std::move(first));
+	firstId = signal.add(std::move(firstFunction));
+
+	auto second = [&remainingCalls] { ++remainingCalls; };
+	detail::packed_function secondFunction;
+	secondFunction.init<decltype(second), void>(std::move(second));
+	signal.add(std::move(secondFunction));
+
+	capture.reset();
+	REQUIRE_FALSE(released);
+
+	signal.invoke<optional_last_value<void>, void, void()>();
+
+	REQUIRE(released);
+	REQUIRE(mutexWasAvailable);
+	REQUIRE(reconnected);
+	REQUIRE(reconnectedCalled);
+	REQUIRE(remainingCalls == 1);
+	REQUIRE(signal.count() == 2);
+}
+
 TEST_CASE("Can disconnect slot with scoped_connection", "[signal]")
 {
-	signal<void(int)> valueChanged;
+	fastsignals::signal<void(int)> valueChanged;
 
 	int value1 = 0;
 	int value2 = 0;
@@ -167,7 +392,7 @@ TEST_CASE("Can disconnect slot with scoped_connection", "[signal]")
 
 TEST_CASE("Can disconnect all", "[signal]")
 {
-	signal<void(int)> valueChanged;
+	fastsignals::signal<void(int)> valueChanged;
 
 	int value1 = 0;
 	int value2 = 0;
@@ -199,7 +424,7 @@ TEST_CASE("Can disconnect all", "[signal]")
 
 TEST_CASE("Can disconnect inside slot", "[signal]")
 {
-	signal<void(int)> valueChanged;
+	fastsignals::signal<void(int)> valueChanged;
 
 	int value1 = 0;
 	int value2 = 0;
@@ -236,7 +461,7 @@ TEST_CASE("Disconnects OK if signal dead first", "[signal]")
 	{
 		scoped_connection conn1;
 		{
-			signal<void(int)> valueChanged;
+			fastsignals::signal<void(int)> valueChanged;
 			conn2 = valueChanged.connect([](int) {
 			});
 			// Just unused.
@@ -260,7 +485,7 @@ TEST_CASE("Returns last called slot result with default combiner", "[signal]")
 	{
 		scoped_connection conn1;
 		{
-			signal<int(int)> absSignal;
+			fastsignals::signal<int(int)> absSignal;
 			conn2 = absSignal.connect([](int value) {
 				return value * value;
 			});
@@ -284,7 +509,7 @@ TEST_CASE("Returns last called slot result with default combiner", "[signal]")
 
 TEST_CASE("Works with custom any_of combiner", "[signal]")
 {
-	using cancellable_signal = signal<bool(std::string), any_of_combiner>;
+	using cancellable_signal = fastsignals::signal<bool(std::string), any_of_combiner>;
 	cancellable_signal startRequested;
 	auto conn1 = startRequested.connect([](std::string op) {
 		return op == "1";
@@ -308,7 +533,7 @@ TEST_CASE("Can release scoped connection", "[signal]")
 {
 	int value2 = 0;
 	int value3 = 0;
-	signal<void(int)> valueChanged;
+	fastsignals::signal<void(int)> valueChanged;
 	connection conn1;
 	{
 		scoped_connection conn2;
@@ -350,7 +575,7 @@ TEST_CASE("Can release scoped connection", "[signal]")
 
 TEST_CASE("Can use signal with more than one argument", "[signal]")
 {
-	signal<void(int, std::string, std::vector<std::string>)> event;
+	fastsignals::signal<void(int, std::string, std::vector<std::string>)> event;
 
 	int value1 = 0;
 	std::string value2;
@@ -372,7 +597,7 @@ TEST_CASE("Can blocks slots using shared_connection_block", "[signal]")
 	bool callbackShouldBeCalled = true;
 	bool callbackCalled = false;
 	const int value = 123;
-	signal<void(int)> event;
+	fastsignals::signal<void(int)> event;
 	auto conn = event.connect([&](int gotValue) {
 		CHECK(gotValue == value);
 		callbackCalled = true;
@@ -400,7 +625,7 @@ TEST_CASE("Other slots are unaffected by the block", "[signal]")
 	bool callback1Called = false;
 	bool callback2Called = false;
 	const int value = 123;
-	signal<void(int)> event;
+	fastsignals::signal<void(int)> event;
 	auto conn1 = event.connect([&](int gotValue) {
 		CHECK(gotValue == value);
 		callback1Called = true;
@@ -422,7 +647,7 @@ TEST_CASE("Multiple blocks block until last one is unblocked", "[signal]")
 	bool callbackShouldBeCalled = false;
 	bool callbackCalled = false;
 	const int value = 123;
-	signal<void(int)> event;
+	fastsignals::signal<void(int)> event;
 	auto conn = event.connect([&](int gotValue) {
 		CHECK(gotValue == value);
 		callbackCalled = true;
@@ -454,7 +679,7 @@ TEST_CASE("Can copy and move shared_connection_block objects", "[signal]")
 	bool callbackShouldBeCalled = false;
 	bool callbackCalled = false;
 	const int value = 123;
-	signal<void(int)> event;
+	fastsignals::signal<void(int)> event;
 	auto conn = event.connect([&](int gotValue) {
 		CHECK(gotValue == value);
 		callbackCalled = true;
@@ -513,7 +738,7 @@ TEST_CASE("Unblocks when shared_connection_block goes out of scope")
 {
 	bool callbackCalled = false;
 	const int value = 123;
-	signal<void(int)> event;
+	fastsignals::signal<void(int)> event;
 	auto conn = event.connect([&](int gotValue) {
 		CHECK(gotValue == value);
 		callbackCalled = true;
@@ -545,7 +770,7 @@ TEST_CASE("Unblocks when shared_connection_block goes out of scope")
 
 TEST_CASE("Can disconnect advanced slot using advanced_scoped_connection", "[signal]")
 {
-	signal<void(int)> valueChanged;
+	fastsignals::signal<void(int)> valueChanged;
 
 	int value1 = 0;
 	int value2 = 0;
@@ -589,7 +814,7 @@ TEST_CASE("Can disconnect advanced slot using advanced_scoped_connection", "[sig
 
 TEST_CASE("Can move signal", "[signal]")
 {
-	signal<void()> src;
+	fastsignals::signal<void()> src;
 
 	int srcFireCount = 0;
 	auto srcConn = src.connect([&srcFireCount] {
@@ -619,8 +844,8 @@ TEST_CASE("Can move signal", "[signal]")
 
 TEST_CASE("Can swap signals", "[signal]")
 {
-	signal<void()> s1;
-	signal<void()> s2;
+	fastsignals::signal<void()> s1;
+	fastsignals::signal<void()> s2;
 
 	int s1FireCount = 0;
 	int s2FireCount = 0;
@@ -646,7 +871,7 @@ TEST_CASE("Can swap signals", "[signal]")
 
 TEST_CASE("Signal can be destroyed inside its slot and will call the rest of its slots", "[signal]")
 {
-	std::optional<signal<void()>> s;
+	std::optional<fastsignals::signal<void()>> s;
 	s.emplace();
 	s->connect([&] {
 		s.reset();
@@ -661,13 +886,13 @@ TEST_CASE("Signal can be destroyed inside its slot and will call the rest of its
 
 TEST_CASE("Signal can be used as a slot for another signal", "[signal]")
 {
-	signal<void()> s1;
+	fastsignals::signal<void()> s1;
 	bool called = false;
 	s1.connect([&] {
 		called = true;
 	});
 
-	signal<void()> s2;
+	fastsignals::signal<void()> s2;
 	s2.connect(s1);
 
 	s2();
@@ -699,7 +924,7 @@ TEST_CASE("Releases lambda and its captured const data", "[signal]")
 	{
 		const auto captured = std::make_shared<Captured>(released);
 
-		signal<void()> changeSignal;
+		fastsignals::signal<void()> changeSignal;
 		changeSignal.connect([captured]{});
 	}
 

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "RecomputeHandle.h"
+#include "DocumentPythonCommand.h"
 #include "DocumentWouldBlock.h"
+#include "DocumentCommandHandle.h"
+#include "private/DocumentCommandReceipt.h"
+#include "private/DocumentRecomputeObservation.h"
 
 #include <cmath>
 #include <limits>
@@ -14,8 +18,66 @@
 
 using namespace App;
 
+namespace App::Internal
+{
+struct RetainedRecomputeFacade
+{
+    static std::unique_ptr<RecomputeHandle> create(Document& document)
+    {
+        auto handle = std::make_unique<RecomputeHandle>(document, DocumentRecomputeId{0});
+        handle->_command = std::make_unique<RecomputeCommandHandle>();
+        return handle;
+    }
+    static void bind(RecomputeHandle& handle, const DocumentCommandHandle& command,
+                     DocumentCommandRecomputeId id)
+    {
+        *handle._command = RecomputeCommandHandle(command, id);
+        handle._id = id;
+    }
+};
+}
+
 namespace
 {
+class RetainedRecomputeHandlePy final : public RecomputeHandlePy
+{
+public:
+    RetainedRecomputeHandlePy(RecomputeHandle* handle,
+                              std::shared_ptr<Internal::DocumentCommandReceipt> token)
+        : RecomputeHandlePy(handle), receipt(std::move(token)) {}
+    std::shared_ptr<Internal::DocumentCommandReceipt> receipt;
+};
+
+std::optional<DocumentRecomputeSnapshot> retainedSnapshot(RecomputeHandlePy* wrapper)
+{
+    auto* retained = dynamic_cast<RetainedRecomputeHandlePy*>(wrapper);
+    if (!retained || !retained->receipt) return std::nullopt;
+    std::lock_guard lock(retained->receipt->mutex);
+    if (!retained->receipt->terminal) return std::nullopt;
+    const auto& command = *retained->receipt->terminal;
+    DocumentRecomputeSnapshot result;
+    result.id = retained->receipt->recomputeId;
+    if (command.recompute) {
+        result = Internal::recomputeSnapshotFromObservation(*command.recompute);
+    }
+    if (!command.recompute || command.state == DocumentCommandState::Failed
+        || command.state == DocumentCommandState::Cancelled) {
+        result.state = command.state == DocumentCommandState::Cancelled
+            ? DocumentRecomputeState::Cancelled : DocumentRecomputeState::PartialFailure;
+        result.diagnostic = command.diagnostic;
+        if (!command.recompute) result.conflicts = command.conflicts;
+    }
+    return result;
+}
+
+DocumentRecomputeSnapshot observedSnapshot(RecomputeHandlePy* wrapper)
+{
+    if (auto snapshot = retainedSnapshot(wrapper)) return std::move(*snapshot);
+    auto snapshot = wrapper->getRecomputeHandlePtr()->status();
+    // Publication can race the native lookup or archive eviction.
+    if (auto retained = retainedSnapshot(wrapper)) return std::move(*retained);
+    return snapshot;
+}
 
 PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
 {
@@ -32,6 +94,8 @@ PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
     // see RecomputeHandle::wait()'s doc comment. Python and MCP callers have
     // no other way to find this out before they wait.
     result.setItem("owner_thread_features", Py::Long(snapshot.ownerThreadFeatures));
+    result.setItem("conflicts",
+                   Py::Object(makeRevisionConflictsPy(snapshot.conflicts), true));
 
     Py::List features;
     for (const auto& feature : snapshot.features) {
@@ -40,6 +104,8 @@ PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
         item.setItem("state", Py::String(documentRecomputeFeatureStateName(feature.state)));
         item.setItem("diagnostic", Py::String(feature.diagnostic));
         item.setItem("owner_thread", Py::Boolean(feature.ownerThreadExecution));
+        item.setItem("conflicts",
+                     Py::Object(makeRevisionConflictsPy(feature.conflicts), true));
         features.append(item);
     }
     result.setItem("features", features);
@@ -47,6 +113,29 @@ PyObject* snapshotToPython(const DocumentRecomputeSnapshot& snapshot)
 }
 
 }  // namespace
+
+PyObject* App::Internal::makeRetainedRecomputeHandlePy(
+    Document& document, std::shared_ptr<DocumentCommandReceipt> receipt)
+{
+    auto twin = RetainedRecomputeFacade::create(document);
+    auto* wrapper = new RetainedRecomputeHandlePy(twin.get(), std::move(receipt));
+    twin.release();
+    return wrapper;
+}
+
+void App::Internal::bindRetainedRecomputeHandlePy(
+    PyObject* wrapper, const DocumentCommandHandle& command,
+    std::shared_ptr<DocumentCommandReceipt> receipt)
+{
+    auto* retained = static_cast<RetainedRecomputeHandlePy*>(wrapper);
+    DocumentCommandRecomputeId id;
+    {
+        std::lock_guard lock(receipt->mutex);
+        id = receipt->recomputeId;
+    }
+    RetainedRecomputeFacade::bind(*retained->getRecomputeHandlePtr(), command, id);
+    retained->receipt = std::move(receipt);
+}
 
 std::string RecomputeHandlePy::representation() const
 {
@@ -70,7 +159,7 @@ PyObject* RecomputeHandlePy::status(PyObject* args)
     }
     PY_TRY
     {
-        return snapshotToPython(getRecomputeHandlePtr()->status());
+        return snapshotToPython(observedSnapshot(this));
     }
     PY_CATCH;
 }
@@ -82,7 +171,7 @@ PyObject* RecomputeHandlePy::progress(PyObject* args)
     }
     PY_TRY
     {
-        return PyFloat_FromDouble(getRecomputeHandlePtr()->status().progress);
+        return PyFloat_FromDouble(observedSnapshot(this).progress);
     }
     PY_CATCH;
 }
@@ -94,7 +183,7 @@ PyObject* RecomputeHandlePy::done(PyObject* args)
     }
     PY_TRY
     {
-        return PyBool_FromLong(getRecomputeHandlePtr()->status().terminal());
+        return PyBool_FromLong(observedSnapshot(this).terminal());
     }
     PY_CATCH;
 }
@@ -106,10 +195,7 @@ PyObject* RecomputeHandlePy::poll(PyObject* args)
     }
     PY_TRY
     {
-        if (DocumentWouldBlock::isGuiThread()) {
-            return PyBool_FromLong(getRecomputeHandlePtr()->status().terminal());
-        }
-        return PyBool_FromLong(getRecomputeHandlePtr()->poll());
+        return PyBool_FromLong(observedSnapshot(this).terminal());
     }
     PY_CATCH;
 }
@@ -146,7 +232,13 @@ PyObject* RecomputeHandlePy::wait(PyObject* args)
         DocumentRecomputeSnapshot snapshot;
         {
             Base::PyGILStateRelease gilRelease;
-            snapshot = getRecomputeHandlePtr()->wait(std::chrono::milliseconds(milliseconds));
+            if (auto retained = retainedSnapshot(this)) {
+                snapshot = std::move(*retained);
+            }
+            else {
+                snapshot = getRecomputeHandlePtr()->wait(std::chrono::milliseconds(milliseconds));
+                if (auto retained = retainedSnapshot(this)) snapshot = std::move(*retained);
+            }
         }
         return snapshotToPython(snapshot);
     }

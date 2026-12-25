@@ -85,6 +85,9 @@ public:
     void exportTo(const char* FileName, const char* DocName, const char* Module);
     /// Reload a partial opened document
     App::Document* reopen(App::Document* doc);
+    /// Warn when an open document's canonical file changed on disk.
+    /// Returns the number of warnings shown.
+    int checkExternalFileChanges();
     /// Prompt about recomputing if needed
     static void checkForRecomputes();
     /// Prompt about PartialRestore

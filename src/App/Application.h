@@ -29,6 +29,7 @@
 #include <QtCore/qtextstream.h>
 
 #include <deque>
+#include <functional>
 #include <list>
 #include <vector>
 #include <list>
@@ -64,6 +65,7 @@ class ConsoleObserverFile;
 namespace App
 {
 
+class Application;
 class Document;
 class DocumentObject;
 class DocumentCollaborationService;
@@ -73,6 +75,7 @@ class GeometryJobManager;
 class CollaborationRegistry;
 class ApplicationDirectories;
 class ApplicationObserver;
+class ApplicationPy;
 class Property;
 class AutoTransaction;
 class ExtensionContainer;
@@ -82,6 +85,7 @@ struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
 class DocumentCollaborationServiceTestAccess;
+class DocumentLifetimeHandle;
 class PreparedLabelReferenceUpdates;
 struct CollaborationServiceLifetimeGate;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
@@ -89,6 +93,7 @@ using DocumentConstructionTestHook = void (*)(Document&, int, const char*, void*
 AppExport void setDocumentConstructionTestHook(DocumentConstructionTestHook, void*) noexcept;
 AppExport void setDocumentConstructionDirectoryOutcomeForTesting(int) noexcept;
 AppExport std::size_t documentConstructionLifetimeCountForTesting();
+AppExport std::size_t documentConstructionActiveLifetimeCountForTesting();
 AppExport std::shared_ptr<CollaborationServiceLifetimeGate> documentConstructionGateForTesting(Document&);
 AppExport bool documentConstructionRegisteredForTesting(const DocumentCollaborationService*);
 #endif
@@ -177,6 +182,11 @@ public:
      * @return Returns true if the document was found and closed, false otherwise.
      */
     bool closeDocument(const char* name);
+    /**
+     * Close \p name and report whether a refusal was only a temporary
+     * recompute teardown or atomic presentation callback admission.
+     */
+    bool closeDocument(const char* name, bool* retryWhenStable);
 
     /** Emit @c signalDeleteDocument on the GUI thread when marshalling hooks exist. */
     void notifyDocumentPreDelete(const Document& doc);
@@ -902,6 +912,25 @@ public:
     std::set<DocumentObject*> getLinksTo(
             const DocumentObject *, int options, int maxCount=0) const;
 
+    struct AppExport AdmittedLinks
+    {
+        std::set<DocumentObject*> links;
+        std::shared_ptr<const void> admission;
+    };
+
+    /// Return links with the results and queried object retained until destroyed.
+    /// Search locks are released before returning. Object removal and document close
+    /// can be refused while the retained objects are in use.
+    [[nodiscard]] AdmittedLinks readLinksTo(
+        const DocumentObject* object, int options, int maxCount = 0) const;
+
+    /// Visit links with the results and the queried object retained through the callback.
+    /// Search locks are released before the callback. Object removal and document close
+    /// can be refused while the retained objects are in use.
+    void visitLinksTo(
+        const DocumentObject* object, int options, int maxCount,
+        const std::function<void(const std::set<DocumentObject*>&)>& visitor) const;
+
     /// Check if there is any link to the given object
     bool hasLinksTo(const DocumentObject *obj) const;
     /// @}
@@ -999,7 +1028,8 @@ private:
 
     // Caller has committed close and drained collaboration access.
     void finalizePreparedDocumentClose(
-        std::map<std::string, Document*>::iterator pos,
+        const std::string& documentName,
+        Document& document,
         const std::string& documentFileMapPath,
         const CollaborationRegistry::PreparedDocumentClose& preparedClose,
         const DocumentCollaborationService* collaborationService);
@@ -1061,12 +1091,14 @@ private:
     std::vector<FileTypeItem> _mExportTypes;
     std::map<std::string,Document*> DocMap;
     mutable std::map<std::string,Document*> DocFileMap;
+    mutable std::mutex _documentPathCacheMutex;
+    mutable std::uint64_t _documentPathCacheGeneration {0};
     std::map<std::string,Base::Reference<ParameterManager>> mpcPramManager;
     std::map<std::string,std::string> &_mConfig;
     std::unique_ptr<CollaborationRegistry> _collaborationRegistry;
     std::unique_ptr<PreparedEditExecutor> _preparedEditExecutor;
     std::unique_ptr<GeometryJobManager> _geometryJobManager;
-    std::mutex _collaborationServiceLifetimeMutex;
+    mutable std::mutex _collaborationServiceLifetimeMutex;
     std::unordered_map<const DocumentCollaborationService*,
                        std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
         _collaborationServiceLifetimeGates;
@@ -1088,19 +1120,21 @@ private:
     std::map<std::string,std::set<std::string> > _docReloadAttempts;
 
     void registerCollaborationServiceLifetime(DocumentCollaborationService& service);
-    void activateCollaborationServiceLifetime(DocumentCollaborationService& service);
+    void activateCollaborationServiceLifetime(
+        DocumentCollaborationService& service, const std::string& name, Document& document);
     [[nodiscard]] std::shared_ptr<Internal::CollaborationServiceLifetimeGate>
     collaborationServiceLifetimeGate(const DocumentCollaborationService& service);
     [[nodiscard]] std::vector<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
-    activeCollaborationServiceLifetimeGates();
+    activeCollaborationServiceLifetimeGates() const;
+    friend class Internal::DocumentLifetimeHandle;
+    friend class ApplicationPy;
+    friend class DocumentObject;
+    friend class ObjectIdentifier;
     void unregisterCollaborationServiceLifetime(const DocumentCollaborationService* service);
 
     bool _isRestoring{false};
     bool _allowPartial{false};
     bool _isClosingAll{false};
-
-    // for estimate max link depth
-    int _objCount{-1};
 
     friend class AutoTransaction;
     friend class Document;
@@ -1110,6 +1144,7 @@ private:
     friend class Internal::PreparedLabelReferenceUpdates;
 #ifdef FREECAD_DOCUMENTFILEWRITER_TEST_API
     friend std::size_t Internal::documentConstructionLifetimeCountForTesting();
+    friend std::size_t Internal::documentConstructionActiveLifetimeCountForTesting();
     friend std::shared_ptr<Internal::CollaborationServiceLifetimeGate> Internal::documentConstructionGateForTesting(Document&);
     friend bool Internal::documentConstructionRegisteredForTesting(const DocumentCollaborationService*);
 #endif
@@ -1119,9 +1154,11 @@ private:
     inline static std::atomic<CloseTestHook> _postCollaborationAccessDrainTestHook {nullptr};
     inline static std::atomic<CloseTestHook> _preCollaborationClosingTestHook {nullptr};
 
+    // Protects transaction descriptions and the global/closing transaction IDs.
+    // Never hold it while calling into documents or emitting signals.
+    mutable std::mutex _transactionStateMutex;
     std::map<int, TransactionDescription> _activeTransactionDescriptions; // Maps transaction ID to transaction name
-    
-    int currentlyClosingID {0};
+    std::set<int> _closingTransactions;
 
     // This is the transaction ID for a global transaction
     // Documents will take this ID if it is non-zero

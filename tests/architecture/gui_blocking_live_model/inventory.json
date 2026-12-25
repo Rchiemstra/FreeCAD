@@ -1532,14 +1532,6 @@
     },
     {
       "path": "src/Gui/Document.cpp",
-      "occurrence": 2,
-      "category": "live-app-dereference",
-      "subsystem": "Gui",
-      "disposition": "investigate",
-      "evidence": "for (auto doc : App::GetApplication().getDocuments()) {"
-    },
-    {
-      "path": "src/Gui/Document.cpp",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "Gui",
@@ -1729,6 +1721,14 @@
       "subsystem": "Gui",
       "disposition": "investigate",
       "evidence": "for (auto* appDocument : App::GetApplication().getDocuments()) {"
+    },
+    {
+      "path": "src/Gui/DocumentExecutionIngress.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "auto* active = App::GetApplication().getActiveDocument();"
     },
     {
       "path": "src/Gui/DocumentExecutionIngress.cpp",
@@ -4329,6 +4329,14 @@
       "subsystem": "Assembly",
       "disposition": "investigate",
       "evidence": "App::Document* doc = App::GetApplication().getDocument(docName.c_str());"
+    },
+    {
+      "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Assembly",
+      "disposition": "investigate",
+      "evidence": "auto* doc = App::GetApplication().getDocument(session->documentName.c_str());"
     },
     {
       "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",

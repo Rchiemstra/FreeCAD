@@ -11,6 +11,7 @@ INSTALL(
     FILES
         Init.py
         InitGui.py
+        MeshPartTestsGui.py
     DESTINATION
         Mod/MeshPart
 )

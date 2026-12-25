@@ -3,11 +3,15 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QProgressBar>
 #include <QTimer>
+#include <QtTest/QTest>
 
 #include <Inventor/SoRenderManager.h>
 #include <Inventor/actions/SoSearchAction.h>
+#include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoSwitch.h>
+#include <Inventor/sensors/SoNodeSensor.h>
 
 #include <App/Application.h>
 #include <App/CollaborativeOperationRegistry.h>
@@ -15,10 +19,12 @@
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentObject.h>
+#include <App/DocumentPresentationBoundary.h>
 #include <App/DocumentRevisionIndex.h>
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
 #include <App/MutationClassification.h>
+#include <App/PropertyLinks.h>
 #include <App/RecoverySnapshot.h>
 #include <App/RecoveryAdmission.h>
 #include <Gui/DocumentExecutionIngress.h>
@@ -35,11 +41,14 @@
 #include <Gui/Command.h>
 #include <Gui/Document.h>
 #include <Gui/DocumentPresentationCache.h>
+#include <Gui/DocumentPresentationCapture.h>
 #include <Gui/MainWindow.h>
 #include <Gui/PresentationApplyScheduler.h>
+#include <Gui/Selection/Selection.h>
 #include <Gui/Tree.h>
 #include <Gui/View3DInventor.h>
 #include <Gui/View3DInventorViewer.h>
+#include <Gui/ViewProvider.h>
 #include <Gui/ViewProviderDocumentObject.h>
 #include <Gui/View.h>
 #include <src/App/InitApplication.h>
@@ -64,6 +73,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 using namespace std::chrono_literals;
 
@@ -463,6 +473,18 @@ protected:
         }
     }
 
+    auto blockRecomputeUntilReleased()
+    {
+        App::FeatureTestAsyncBlocker::resetBlocker();
+        // Drain the owner's work even if an assertion fails before the explicit release.
+        return qScopeGuard([this] {
+            App::FeatureTestAsyncBlocker::releaseBlocker();
+            EXPECT_TRUE(QTest::qWaitFor([this] {
+                return !Gui::documentExecutionLaneBusy(*_document);
+            }, 5000));
+        });
+    }
+
     LivePresentationProbe* addLivePresentationProbe()
     {
         // DocumentObject has no default GUI provider, so this document can
@@ -560,6 +582,198 @@ TEST_F(CollaborationResponsivenessTest, recomputeCommandPreservesRequestForce)
         const auto command = Gui::makeDocumentRecomputeCommand(*_document, request);
         ASSERT_TRUE(command.recompute.has_value());
         EXPECT_EQ(command.recompute->force, request.force);
+    }
+}
+
+TEST_F(CollaborationResponsivenessTest, slowPropertyEditShowsProgressUntilCompletion)
+{
+    auto* window = Gui::MainWindow::getInstance();
+    ASSERT_NE(window, nullptr);
+    auto* blocker = _document->addObject<App::FeatureTestAsyncBlocker>("SlowFeature");
+    ASSERT_NE(blocker, nullptr);
+    const auto release = blockRecomputeUntilReleased();
+    blocker->touch();
+    const auto value = Gui::copyPropertyValueFromPythonRhs(_source->Label, "'Edited'");
+    ASSERT_TRUE(value);
+    const auto outcome = Gui::submitDocumentPropertyEdit(
+        *_document, {{_document->collaborationObjectIdentity(*_source), "Label", *value}},
+        "Edit label", true);
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    const auto findBar = [window] {
+        return window->findChild<QProgressBar*>(QStringLiteral("documentCommandProgress"));
+    };
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return App::FeatureTestAsyncBlocker::waitUntilStarted(0ms) && findBar();
+    }, 5000));
+    EXPECT_EQ(findBar()->minimum(), 0);
+    EXPECT_EQ(findBar()->maximum(), 0);
+    EXPECT_FALSE(findBar()->parentWidget()->isHidden());
+    EXPECT_EQ(QApplication::activeModalWidget(), nullptr);
+    App::FeatureTestAsyncBlocker::releaseBlocker();
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return !Gui::documentExecutionLaneBusy(*_document) && !findBar();
+    }, 5000));
+    EXPECT_EQ(_source->Label.getStrValue(), "Edited");
+}
+
+TEST_F(CollaborationResponsivenessTest, joinedRecomputeSharesProgressAndRespectsStatusBarPreference)
+{
+    auto* window = Gui::MainWindow::getInstance();
+    ASSERT_NE(window, nullptr);
+    auto* sequencer = window->findChild<QProgressBar*>(QStringLiteral("progressBar"));
+    ASSERT_NE(sequencer, nullptr);
+    const auto enabled = sequencer->property("userEnabled");
+    const bool hidden = sequencer->isHidden();
+    const auto restore = qScopeGuard([&] {
+        sequencer->setVisible(!hidden);
+        sequencer->setProperty("userEnabled", enabled);
+    });
+    sequencer->setProperty("userEnabled", true);
+    auto* blocker = _document->addObject<App::FeatureTestAsyncBlocker>("SlowFeature");
+    ASSERT_NE(blocker, nullptr);
+    // Let the coordinator report a finished feature before pausing the owner.
+    auto* input = dynamic_cast<App::PropertyLink*>(
+        blocker->addDynamicProperty("App::PropertyLink", "Input"));
+    ASSERT_NE(input, nullptr);
+    input->setValue(_source);
+    _source->touch();
+    const auto release = blockRecomputeUntilReleased();
+    blocker->touch();
+    const auto first = Gui::submitDocumentRecompute(*_document);
+    ASSERT_TRUE(first.accepted()) << first.diagnostic;
+    ASSERT_TRUE(QTest::qWaitFor([] {
+        return App::FeatureTestAsyncBlocker::waitUntilStarted(0ms);
+    }, 5000));
+    const auto joined = Gui::submitDocumentRecompute(*_document);
+    ASSERT_TRUE(joined.accepted()) << joined.diagnostic;
+    ASSERT_EQ(joined.commandId, first.commandId);
+
+    const auto bars = [window] {
+        return window->findChildren<QProgressBar*>(QStringLiteral("documentCommandProgress"));
+    };
+    App::DocumentCommandHandle command(first.commandId, _document->executionHandle().identity());
+    ASSERT_TRUE(
+        QTest::qWaitFor(
+            [&] {
+                const auto current = bars();
+                if (current.size() != 1 || current.front()->maximum() != 100) {
+                    return false;
+                }
+                const auto snapshot = command.status();
+                const int progress = qRound(100.0 * snapshot.progress);
+                return progress > 0 && current.front()->value() == progress;
+            },
+            5000
+        )
+    );
+    // A later poll should restore the command's value on a reset indicator.
+    auto* indicator = bars().front();
+    indicator->reset();
+    ASSERT_TRUE(
+        QTest::qWaitFor(
+            [&] {
+                const auto current = bars();
+                if (current.size() != 1 || current.front() != indicator) {
+                    return false;
+                }
+                const auto snapshot = command.status();
+                return indicator->value() == qRound(100.0 * snapshot.progress);
+            },
+            5000
+        )
+    );
+    // A blocking operation takes over the status bar until its sequencer hides.
+    sequencer->show();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return bars().isEmpty(); }, 5000));
+    EXPECT_FALSE(command.status().terminal());
+    sequencer->hide();
+    ASSERT_TRUE(QTest::qWaitFor([&] { return bars().size() == 1; }, 5000));
+    sequencer->setProperty("userEnabled", false);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return bars().isEmpty(); }, 5000));
+    EXPECT_FALSE(command.status().terminal());
+    sequencer->setProperty("userEnabled", true);
+    ASSERT_TRUE(QTest::qWaitFor([&] { return bars().size() == 1; }, 5000));
+
+    App::FeatureTestAsyncBlocker::releaseBlocker();
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return command.status().terminal() && bars().isEmpty();
+    }, 5000));
+    EXPECT_EQ(command.status().state, App::DocumentCommandState::Completed);
+}
+
+TEST_F(CollaborationResponsivenessTest, failedRecomputeClearsItsProgressIndicator)
+{
+    auto* window = Gui::MainWindow::getInstance();
+    ASSERT_NE(window, nullptr);
+    auto* blocker = _document->addObject<App::FeatureTestAsyncBlocker>("SlowFeature");
+    auto* failure = _document->addObject<App::FeatureTestException>("Failure");
+    ASSERT_NE(blocker, nullptr);
+    ASSERT_NE(failure, nullptr);
+    auto* input = dynamic_cast<App::PropertyLink*>(
+        failure->addDynamicProperty("App::PropertyLink", "Input"));
+    ASSERT_NE(input, nullptr);
+    input->setValue(blocker);
+    const auto release = blockRecomputeUntilReleased();
+    blocker->touch();
+    failure->touch();
+    const auto outcome = Gui::submitDocumentRecompute(*_document);
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    App::DocumentCommandHandle command(outcome.commandId, _document->executionHandle().identity());
+    const auto indicator = [window] {
+        return window->findChild<QProgressBar*>(QStringLiteral("documentCommandProgress"));
+    };
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return App::FeatureTestAsyncBlocker::waitUntilStarted(0ms) && indicator();
+    }, 5000));
+    App::FeatureTestAsyncBlocker::releaseBlocker();
+    ASSERT_TRUE(QTest::qWaitFor([&] {
+        return command.status().terminal() && !indicator();
+    }, 5000));
+    EXPECT_EQ(command.status().state, App::DocumentCommandState::Failed);
+    EXPECT_FALSE(command.status().diagnostic.empty());
+}
+
+TEST_F(CollaborationResponsivenessTest, progressBelongsOnlyToTheActiveDocument)
+{
+    auto* window = Gui::MainWindow::getInstance();
+    ASSERT_NE(window, nullptr);
+    auto& app = App::GetApplication();
+    auto* gui = Gui::Application::Instance;
+    const auto name = app.getUniqueDocumentName("otherProgressDocument");
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    auto* other = app.newDocument(name.c_str(), "Other", flags);
+    ASSERT_NE(other, nullptr);
+    const auto cleanup = qScopeGuard([&] {
+        gui->setActiveDocument(_guiDocument);
+        app.closeDocument(name.c_str());
+    });
+    auto* blocker = _document->addObject<App::FeatureTestAsyncBlocker>("SlowFeature");
+    ASSERT_NE(blocker, nullptr);
+    const auto indicator = [window] {
+        return window->findChild<QProgressBar*>(QStringLiteral("documentCommandProgress"));
+    };
+    for (App::Document* active : {other, static_cast<App::Document*>(nullptr), _document}) {
+        gui->setActiveDocument(active ? gui->getDocument(active) : nullptr);
+        ASSERT_EQ(app.getActiveDocument(), active);
+        const auto release = blockRecomputeUntilReleased();
+        blocker->touch();
+        const auto outcome = Gui::submitDocumentRecompute(*_document);
+        ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+        ASSERT_TRUE(QTest::qWaitFor([] {
+            return App::FeatureTestAsyncBlocker::waitUntilStarted(0ms);
+        }, 5000));
+        if (active == _document) {
+            ASSERT_TRUE(QTest::qWaitFor([&] { return indicator() != nullptr; }, 5000));
+        }
+        else {
+            // Keep the command running past the delay and at least one refresh.
+            EXPECT_FALSE(QTest::qWaitFor([&] { return indicator() != nullptr; }, 250));
+        }
+        App::FeatureTestAsyncBlocker::releaseBlocker();
+        ASSERT_TRUE(QTest::qWaitFor([&] {
+            return !Gui::documentExecutionLaneBusy(*_document) && !indicator();
+        }, 5000));
     }
 }
 
@@ -837,6 +1051,41 @@ TEST_F(CollaborationResponsivenessTest, stableCommitKeepsDeferredVisibilityRefre
     EXPECT_EQ(provider->getObject()->Visibility.getValue(), !before);
     EXPECT_EQ(provider->Visibility.getValue(), !before);
     EXPECT_FALSE(_guiDocument->hasDeferredVisibilityChange(provider));
+}
+
+TEST_F(CollaborationResponsivenessTest, committedRootSwapNeverExposesAnEmptyScene)
+{
+    Gui::View3DInventor view(_guiDocument, nullptr);
+    auto* viewer = view.getViewer();
+    ASSERT_NE(viewer, nullptr);
+    SoSearchAction search;
+    search.setName("CommittedPresentationRoot");
+    search.setSearchingAll(true);
+    search.apply(viewer->getSoRenderManager()->getSceneGraph());
+    ASSERT_NE(search.getPath(), nullptr);
+    auto* parent = dynamic_cast<SoSeparator*>(search.getPath()->getTail());
+    ASSERT_NE(parent, nullptr);
+    Gui::SoRefPtr<SoSeparator> first(new SoSeparator);
+    Gui::SoRefPtr<SoSeparator> second(new SoSeparator);
+    viewer->installCommittedPresentationRoot(first.get(), true);
+    ASSERT_EQ(parent->getNumChildren(), 1);
+
+    // An immediate sensor sees intermediate changes that a final scene check misses.
+    std::vector<int> sizes;
+    SoNodeSensor sensor([](void* data, SoSensor* sender) {
+        auto* node = static_cast<SoNodeSensor*>(sender)->getAttachedNode();
+        static_cast<std::vector<int>*>(data)->push_back(
+            static_cast<SoSeparator*>(node)->getNumChildren());
+    }, &sizes);
+    sensor.setPriority(0);
+    sensor.attach(parent);
+    viewer->installCommittedPresentationRoot(first.get(), true);
+    EXPECT_TRUE(sizes.empty());
+    viewer->installCommittedPresentationRoot(second.get(), true);
+    EXPECT_EQ(sizes, std::vector<int> {1});
+    EXPECT_EQ(parent->getChild(0), second.get());
+    viewer->installCommittedPresentationRoot(nullptr, true);
+    EXPECT_EQ(parent->getNumChildren(), 0);
 }
 
 TEST_F(CollaborationResponsivenessTest,
@@ -1336,6 +1585,84 @@ TEST_F(CollaborationResponsivenessTest,
         });
         App::enforceAtomicPresentationMutationTarget(*_document);
     }));
+}
+
+TEST_F(CollaborationResponsivenessTest, committedTreeKeepsRowVisibilityIndependentOfScene)
+{
+    Gui::TreeWidget tree("tree-visibility");
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto name = App::GetApplication().getUniqueDocumentName("treeVisibility");
+    auto* document = App::GetApplication().newDocument(name.c_str(), "tree visibility", flags);
+    const auto close = qScopeGuard([&] { App::GetApplication().closeDocument(name.c_str()); });
+    auto* gui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(gui, nullptr);
+    auto* previous = document->addObject("App::Placement", "Previous");
+    auto* current = document->addObject("App::Placement", "Current");
+    ASSERT_NE(previous, nullptr);
+    ASSERT_NE(current, nullptr);
+    previous->Visibility.setValue(false);
+    auto* provider = dynamic_cast<Gui::ViewProviderDocumentObject*>(gui->getViewProvider(current));
+    ASSERT_NE(provider, nullptr);
+    provider->ShowInTree.setValue(false);
+    ASSERT_TRUE(current->Visibility.getValue());
+    Gui::Test::recomputeWithoutBlockingGui(*document, "tree-visibility-setup");
+    Gui::TreeWidget::updateStatus(false);
+    QApplication::processEvents();
+    Gui::installDocumentPresentationBoundaryHook();
+    const auto before = gui->presentationCache().committedSequence();
+    Gui::Test::runOnDocumentOwnerWhilePumpingGui(*document, [&] {
+        App::invokeDocumentPresentationBoundary(*document);
+    });
+    QApplication::sendPostedEvents(QCoreApplication::instance(), QEvent::MetaCall);
+    ASSERT_TRUE(Gui::Test::pumpPresentationApplyUntilCommitted(*gui, before));
+    const auto rows = [&](App::DocumentObject* obj) {
+        return tree.findItems(QString::fromUtf8(obj->Label.getValue()),
+                              Qt::MatchExactly | Qt::MatchRecursive);
+    };
+    const auto previousRows = rows(previous);
+    const auto currentRows = rows(current);
+    ASSERT_EQ(previousRows.size(), 1);
+    ASSERT_EQ(currentRows.size(), 1);
+    ASSERT_FALSE(previousRows.front()->isHidden());
+    ASSERT_TRUE(currentRows.front()->isHidden());
+
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    PreparationGate gate;
+    auto work = lane->postToOwner([&] {
+        lane->beginRecoverySnapshotOwnerWork();
+        const auto endWork = qScopeGuard([&] { lane->endRecoverySnapshotOwnerWork(); });
+        return gate.enter({});
+    });
+    const auto release = qScopeGuard([&] {
+        gate.release();
+        work.wait();
+    });
+    ASSERT_TRUE(gate.waitUntilEntered());
+    ASSERT_TRUE(Gui::shouldReadCommittedPresentation(*document));
+    const auto label = Gui::committedPresentationPropertyDisplayValue(
+        *document, *previous, "Label");
+    ASSERT_TRUE(label);
+    EXPECT_EQ(*label, previous->Label.getValue());
+    ASSERT_TRUE(Gui::Selection().addSelection(name.c_str(), "Previous"));
+    Gui::Selection().clearSelection();
+
+    auto next = gui->presentationCache().current();
+    ASSERT_TRUE(next);
+    ++next->revision.sequence;
+    const auto identity = document->collaborationObjectIdentity(*previous);
+    for (auto& node : next->tree) {
+        if (node.stableObjectIdentity == identity) {
+            node.label = "Committed label";
+        }
+    }
+    ASSERT_EQ(gui->presentationCache().tryCommit(std::move(*next)),
+              Gui::PresentationCommitResult::Accepted);
+    Gui::TreeWidget::updateStatus(false);
+    EXPECT_EQ(previousRows.front()->text(0), QStringLiteral("Committed label"));
+    EXPECT_FALSE(previousRows.front()->isHidden());
+    EXPECT_TRUE(currentRows.front()->isHidden());
 }
 
 TEST_F(CollaborationResponsivenessTest,

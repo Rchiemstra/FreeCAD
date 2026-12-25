@@ -3,6 +3,12 @@
 #include <Python.h>
 #include <gtest/gtest.h>
 
+#include <QApplication>
+#include <QEventLoop>
+#include <QPointer>
+#include <QThread>
+#include <QTimer>
+
 #include <App/Application.h>
 #include <App/CleanupProcess.h>
 #include <App/Document.h>
@@ -14,38 +20,23 @@
 #include <Gui/Application.h>
 #include <Gui/GuiPythonGate.h>
 #include <src/App/InitApplication.h>
+#include <src/TimeScale.h>
 
+#include "GuiPythonGateTestAccess.h"
 #include "MainThreadHooks.h"
+#include "QtApplicationEnvironment.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
 
 using namespace std::chrono_literals;
-
-namespace Gui
-{
-class GuiPythonGateTestAccess
-{
-public:
-    static void setProbeHook(
-        void (*hook)(detail::GilProbePhase),
-        std::chrono::milliseconds timeout = 2ms)
-    {
-        GuiPythonGate::setProbeHook(hook, timeout);
-    }
-
-    static PyObject* invokeProbeShutdownAtExit()
-    {
-        return GuiPythonGate::invokeProbeShutdownAtExitForTest();
-    }
-};
-}  // namespace Gui
 
 namespace Base
 {
@@ -75,6 +66,32 @@ bool testIsMainThread()
 void testInvokeOnMain(std::function<void()>&& fn, bool /*blocking*/)
 {
     fn();
+}
+
+bool testIsQtGuiThread()
+{
+    const auto* app = QApplication::instance();
+    return app && QThread::currentThread() == app->thread();
+}
+
+void ensureGateQtApplication()
+{
+    if (!QApplication::instance()) {
+        static int argc = 1;
+        static char name[] = "GuiPythonGate";
+        static char* argv[] = {name, nullptr};
+        new QApplication(argc, argv);
+    }
+}
+
+// Drain events queued by earlier tests before this thread holds the GIL across
+// an event loop: posted view/provider destruction may need the GIL and would
+// otherwise block the GUI thread while the holder thread owns it.
+void flushPendingQtEvents()
+{
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    QCoreApplication::processEvents(QEventLoop::AllEvents);
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 }
 
 class GuiPythonGateTest : public ::testing::Test
@@ -160,6 +177,42 @@ std::size_t pumpQueuedCallbacksWithinDeadline()
     return pumped;
 }
 
+QPointer<QEventLoop> firstWakeLoop;
+std::atomic<bool> firstWakeProbeSeen {false};
+
+void onFirstWakeProbe(Gui::detail::GilProbePhase phase)
+{
+    if (phase != Gui::detail::GilProbePhase::Requested) {
+        return;
+    }
+    if (firstWakeProbeSeen.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (auto* loop = firstWakeLoop.data()) {
+        loop->quit();
+    }
+}
+
+class ScopedFirstWakeProbe
+{
+public:
+    explicit ScopedFirstWakeProbe(QEventLoop& loop)
+    {
+        firstWakeProbeSeen.store(false, std::memory_order_release);
+        firstWakeLoop = &loop;
+        Gui::GuiPythonGateTestAccess::setProbeHook(&onFirstWakeProbe);
+    }
+
+    ~ScopedFirstWakeProbe()
+    {
+        Gui::GuiPythonGateTestAccess::setProbeHook(nullptr);
+        firstWakeLoop = nullptr;
+    }
+
+    ScopedFirstWakeProbe(const ScopedFirstWakeProbe&) = delete;
+    ScopedFirstWakeProbe& operator=(const ScopedFirstWakeProbe&) = delete;
+};
+
 }  // namespace
 
 TEST_F(GuiPythonGateTest, NonModelCallbackQueuesWhenGilIsHeldElsewhere)
@@ -177,6 +230,153 @@ TEST_F(GuiPythonGateTest, NonModelCallbackQueuesWhenGilIsHeldElsewhere)
 
     EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
     EXPECT_TRUE(ran.load(std::memory_order_relaxed));
+}
+
+TEST_F(GuiPythonGateTest, NonModelCallbackBurstDrainsAcrossScheduledWakes)
+{
+    ensureGateQtApplication();
+
+    tests::ScopedMainThreadHooks hooks(&testIsQtGuiThread, &testInvokeOnMain);
+
+    constexpr int callbackCount = 65;
+    auto delivered = std::make_shared<std::atomic<int>>(0);
+    auto deliveredOnGuiThread = std::make_shared<std::atomic<bool>>(true);
+    int accepted = 0;
+
+    QEventLoop loop;
+    QPointer<QEventLoop> guardedLoop(&loop);
+
+    std::thread worker([&] {
+        for (int index = 0; index < callbackCount; ++index) {
+            const auto outcome = Gui::GuiPythonGate::tryAdmit(
+                Gui::GuiPythonGateCallbackKind::NonModel,
+                [delivered, deliveredOnGuiThread, guardedLoop, callbackCount] {
+                    if (QThread::currentThread() != QApplication::instance()->thread()) {
+                        deliveredOnGuiThread->store(false, std::memory_order_relaxed);
+                    }
+                    const int count =
+                        delivered->fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (count == callbackCount && guardedLoop) {
+                        guardedLoop->quit();
+                    }
+                });
+            if (outcome.queued()) {
+                ++accepted;
+            }
+        }
+    });
+    worker.join();
+
+    ASSERT_EQ(accepted, callbackCount);
+    QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(10)), &loop, &QEventLoop::quit);
+    loop.exec();
+
+    EXPECT_EQ(delivered->load(std::memory_order_relaxed), callbackCount);
+    EXPECT_TRUE(deliveredOnGuiThread->load(std::memory_order_relaxed));
+}
+
+TEST_F(GuiPythonGateTest, NonModelCallbackRetriesWakeAfterGilContention)
+{
+    ensureGateQtApplication();
+
+    tests::ScopedMainThreadHooks hooks(&testIsQtGuiThread, &testInvokeOnMain);
+
+    flushPendingQtEvents();
+
+    auto delivered = std::make_shared<std::atomic<bool>>(false);
+    QEventLoop deliveryLoop;
+    QPointer<QEventLoop> guardedDeliveryLoop(&deliveryLoop);
+
+    Gui::GuiPythonGateAdmissionResult admission =
+        Gui::GuiPythonGateAdmissionResult::RejectedUnsupported;
+    std::thread worker([&] {
+        admission = Gui::GuiPythonGate::tryAdmit(
+            Gui::GuiPythonGateCallbackKind::NonModel,
+            [delivered, guardedDeliveryLoop] {
+                delivered->store(true, std::memory_order_relaxed);
+                if (guardedDeliveryLoop) {
+                    guardedDeliveryLoop->quit();
+                }
+            }).result;
+    });
+    worker.join();
+    ASSERT_EQ(admission, Gui::GuiPythonGateAdmissionResult::Queued);
+
+    GilHolderThread holder;
+    ASSERT_TRUE(holder.holding());
+
+    QEventLoop wakeLoop;
+    {
+        ScopedFirstWakeProbe probe(wakeLoop);
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(5)), &wakeLoop, &QEventLoop::quit);
+        wakeLoop.exec();
+        EXPECT_TRUE(firstWakeProbeSeen.load(std::memory_order_acquire));
+    }
+
+    holder.release();
+
+    QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(5)), &deliveryLoop, &QEventLoop::quit);
+    deliveryLoop.exec();
+    EXPECT_TRUE(delivered->load(std::memory_order_relaxed));
+}
+
+TEST_F(GuiPythonGateTest, OnGuiThreadNonModelCallbacksWakeAfterGilContention)
+{
+    ensureGateQtApplication();
+
+    tests::ScopedMainThreadHooks hooks(&testIsQtGuiThread, &testInvokeOnMain);
+
+    flushPendingQtEvents();
+
+    constexpr int callbackCount = 2;
+    auto delivered = std::make_shared<std::atomic<int>>(0);
+    auto deliveredOnGuiThread = std::make_shared<std::atomic<bool>>(true);
+    QEventLoop deliveryLoop;
+    QPointer<QEventLoop> guardedDeliveryLoop(&deliveryLoop);
+    auto makeCallback = [&] {
+        return [delivered, deliveredOnGuiThread, guardedDeliveryLoop, callbackCount] {
+            if (QThread::currentThread() != QApplication::instance()->thread()) {
+                deliveredOnGuiThread->store(false, std::memory_order_relaxed);
+            }
+            if (delivered->fetch_add(1, std::memory_order_relaxed) + 1 == callbackCount
+                && guardedDeliveryLoop) {
+                guardedDeliveryLoop->quit();
+            }
+        };
+    };
+
+    GilHolderThread holder;
+    ASSERT_TRUE(holder.holding());
+
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        const auto outcome = Gui::GuiPythonGate::tryAdmit(
+            Gui::GuiPythonGateCallbackKind::NonModel,
+            makeCallback());
+        EXPECT_TRUE(outcome.queued());
+    }
+
+    const auto outcome = Gui::GuiPythonGate::tryAdmit(
+        Gui::GuiPythonGateCallbackKind::NonModel,
+        makeCallback());
+    EXPECT_TRUE(outcome.queued());
+
+    QEventLoop wakeLoop;
+    {
+        ScopedFirstWakeProbe probe(wakeLoop);
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(5)), &wakeLoop, &QEventLoop::quit);
+        wakeLoop.exec();
+        EXPECT_TRUE(firstWakeProbeSeen.load(std::memory_order_acquire));
+    }
+
+    holder.release();
+
+    QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(5)), &deliveryLoop, &QEventLoop::quit);
+    deliveryLoop.exec();
+
+    EXPECT_EQ(delivered->load(std::memory_order_relaxed), callbackCount);
+    EXPECT_TRUE(deliveredOnGuiThread->load(std::memory_order_relaxed));
 }
 
 TEST_F(GuiPythonGateTest, ModelTouchingRejectsWhenGilIsBusy)
@@ -199,6 +399,27 @@ TEST_F(GuiPythonGateTest, ClosePolicyNeverTerminatesLaneThread)
     EXPECT_EQ(App::DocumentExecutionClosePolicy::recommendedActionWhileLaneBusy(true),
               App::DocumentExecutionClosePolicy::UnresponsiveLaneAction::RequestProcessExit);
     EXPECT_NE(App::DocumentExecutionClosePolicy::unresponsiveLaneGuidance(), nullptr);
+}
+
+TEST_F(GuiPythonGateTest, ObserverEventsRemainQueuedWithoutQtApplication)
+{
+    constexpr auto marker = "FREECAD_GATE_HEADLESS_QUEUE_CHILD";
+    if (qEnvironmentVariableIsEmpty(marker)) {
+        ensureGateQtApplication();
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("GuiPythonGateTest.ObserverEventsRemainQueuedWithoutQtApplication"),
+            QString::fromLatin1(marker));
+        return;
+    }
+
+    ASSERT_EQ(QCoreApplication::instance(), nullptr);
+    Gui::GuiPythonObserverValueEvent event;
+    event.document = *_document->collaborationRevisions().documentIdentity();
+    event.observerToken = "observer-before-qt";
+    event.eventKind = "ObjectCreated";
+    event.payloadJson = "{}";
+    Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(event));
+    EXPECT_GE(pumpQueuedCallbacksWithinDeadline(), 1U);
 }
 
 TEST_F(GuiPythonGateTest, ObserverEventsEnqueueWithoutLiveModelReferences)

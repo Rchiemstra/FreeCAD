@@ -462,6 +462,21 @@ void Sheet::setCell(const char* address, const char* contents)
     setCell(CellAddress(address), contents);
 }
 
+void Sheet::setRangeFromPython(const char* address, const char* contents)
+{
+    App::Document::WriterSpanScope writerScope(getDocument());
+    std::string cellAddress = getAddressFromAlias(address).c_str();
+    if (!cellAddress.empty()) {
+        setCell(cellAddress.c_str(), contents);
+    }
+    else {
+        Range rangeIter(address);
+        do {
+            setCell(rangeIter.address().c_str(), contents);
+        } while (rangeIter.next());
+    }
+}
+
 /**
  * Set cell at \a address to \a value. If a merged cell is specified, the upper right corner of the
  * merged cell must be specified.
@@ -474,7 +489,7 @@ void Sheet::setCell(const char* address, const char* contents)
 void Sheet::setCell(CellAddress address, const char* value)
 {
     assert(value);
-
+    App::Document::WriterSpanScope writerScope(getDocument());
 
     if (*value == '\0') {
         clear(address, false);
@@ -656,7 +671,6 @@ Property* Sheet::setFloatProperty(CellAddress key, double value)
     if (!prop || !prop->is<PropertyFloat>()) {
         if (prop) {
             removeCellCache(key);
-            propAddress.erase(prop);
         }
         floatProp = freecad_cast<PropertyFloat*>(addCellCache(key, App::PropertyFloat::getClassTypeId()));
     }
@@ -683,7 +697,6 @@ Property* Sheet::setIntegerProperty(CellAddress key, long value)
     if (!prop || !prop->is<PropertyInteger>()) {
         if (prop) {
             removeCellCache(key);
-            propAddress.erase(prop);
         }
         intProp = freecad_cast<PropertyInteger*>(addCellCache(key, App::PropertyInteger::getClassTypeId()));
     }
@@ -722,7 +735,6 @@ Property* Sheet::setQuantityProperty(CellAddress key, double value, const Base::
     if (!prop || !prop->is<PropertySpreadsheetQuantity>()) {
         if (prop) {
             removeCellCache(key);
-            propAddress.erase(prop);
         }
         Property* p = addCellCache(key, Spreadsheet::PropertySpreadsheetQuantity::getClassTypeId());
         quantityProp = freecad_cast<PropertySpreadsheetQuantity*>(p);
@@ -763,7 +775,6 @@ Property* Sheet::setStringProperty(CellAddress key, const std::string& value)
     if (!stringProp) {
         if (prop) {
             removeCellCache(key);
-            propAddress.erase(prop);
         }
         stringProp = freecad_cast<PropertyString*>(addCellCache(key, App::PropertyString::getClassTypeId()));
     }
@@ -787,7 +798,6 @@ Property* Sheet::setObjectProperty(CellAddress key, Py::Object object)
     if (!pyProp) {
         if (prop) {
             removeCellCache(key);
-            propAddress.erase(prop);
         }
         pyProp = freecad_cast<PropertyPythonObject*>(addCellCache(key, App::PropertyPythonObject::getClassTypeId()));
     }
@@ -1358,16 +1368,15 @@ void Sheet::clear(CellAddress address, bool /*all*/)
         }
 
         std::string addr = address.toString();
-        if (auto prop = props.getDynamicPropertyByName(addr.c_str())) {
-            propAddress.erase(prop);
+        if (props.getDynamicPropertyByName(addr.c_str())) {
             this->removeDynamicProperty(addr.c_str());
         }
         return;
     }
 
     // Only the collaboration-boundary path preflights and retires the exact
-    // canonical cache before stored-cell callbacks. Ordinary ordering above
-    // remains unchanged, including detached and LockDynamic behavior.
+    // canonical cache before stored-cell callbacks. The ordinary path keeps
+    // its cell/alias ordering and erases the mapping only on successful removal.
     const std::string name = address.toString(CellAddress::Cell::ShowRowColumn);
     auto* property = props.getDynamicPropertyByName(name.c_str());
     std::optional<CellAddress> mappedAddress;
@@ -1609,6 +1618,7 @@ void Sheet::removeRows(int row, int count)
 
 void Sheet::setContent(CellAddress address, const char* value)
 {
+    App::Document::WriterSpanScope writerScope(getDocument());
     cells.setContent(address, value);
 }
 
@@ -2032,6 +2042,7 @@ Property* PropertySpreadsheetQuantity::Copy() const
 void PropertySpreadsheetQuantity::Paste(const Property& from)
 {
     const auto& src = dynamic_cast<const PropertySpreadsheetQuantity&>(from);
+    ValueChangeGuard valueChange(*this);
     aboutToSetValue();
     _dValue = src._dValue;
     _Unit = src._Unit;

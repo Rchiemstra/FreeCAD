@@ -130,6 +130,8 @@ generate_module_from_py(
 )
 
 generate_embed_from_py(FreeCADInit InitScript.h)
+# Source identity for tracebacks and branch coverage of the embedded bootstrap.
+configure_file(FreeCADInit.py FreeCADInit.py COPYONLY)
 generate_embed_from_py(FreeCADTest TestScript.h)
 generate_embed_from_py(FreeCADDiff DiffScript.h)
 
@@ -261,6 +263,9 @@ SET(Document_HPP_SRCS
     BackupPolicy.h
     CollaborationRegistry.h
     private/CollaborationStructuralMutationRecorder.h
+    private/LinkSearchReads.h
+    private/DocumentCommandReceipt.h
+    private/DocumentRecomputeObservation.h
     CollaborativeOperation.h
     CollaborativeOperationRegistry.h
     CollaborativeSetPropertyOperation.h
@@ -268,6 +273,7 @@ SET(Document_HPP_SRCS
     ScopedDocumentMutation.h
     DocumentFileWriter.h
     DocumentCollaborationService.h
+    DocumentLifetimeSnapshot.h
     DocumentCommand.h
     DocumentCommandHandle.h
     DocumentCommitCoordinator.h

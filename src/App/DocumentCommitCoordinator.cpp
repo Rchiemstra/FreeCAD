@@ -634,6 +634,7 @@ DocumentCommitResult DocumentCommitCoordinator::commitWithPreparationPolicyAndOp
         return commitOnOwner();
     }
 
+    Internal::SetterOwnerDispatchScope setterOwnerDispatch(_document);
     std::optional<DocumentCommitResult> result;
     std::exception_ptr failure;
     {
@@ -1042,6 +1043,16 @@ DocumentCommitResult DocumentCommitCoordinator::commitOnDocumentThreadWithOption
                           edit,
                           stageFailure("binding commit mutation target failed",
                                        exception.what()));
+    }
+
+    // Revalidate expected revisions once the mutation target owns the process,
+    // so any writer drained during target acquisition causes Conflict before
+    // recompute settlement, transaction open, or operation.apply().
+    conflicts = _document.collaborationRevisions().validate(edit.expectedRevisions());
+    if (!conflicts.empty()) {
+        return makeConflictResult(edit,
+                                  "one or more semantic revisions changed before commit",
+                                  std::move(conflicts));
     }
 
     // The eager recompute below is scoped to transaction-owned new objects

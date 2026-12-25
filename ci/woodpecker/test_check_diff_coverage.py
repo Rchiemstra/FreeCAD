@@ -84,6 +84,57 @@ class DiffAndThresholdTests(unittest.TestCase):
             {"ci/woodpecker/build_cache.py", "src/App/Widget.cpp"},
         )
 
+    def test_only_the_four_generated_parser_files_are_skipped(self):
+        generated = {
+            "src/App/Expression.lex.c",
+            "src/App/Expression.tab.c",
+            "src/Base/Quantity.lex.c",
+            "src/Base/Quantity.tab.c",
+        }
+        measured = {
+            # The files around them, and what the two parsers are made from
+            # or included by.
+            "src/App/Expression.cpp",
+            "src/App/Expression.tab.h",
+            "src/App/ExpressionParser.h",
+            "src/Base/Quantity.cpp",
+            "src/Base/Quantity.h",
+            # The same names in another folder, or other files of the same kind.
+            "src/App/Quantity.lex.c",
+            "src/App/Quantity.tab.c",
+            "src/Base/Expression.lex.c",
+            "src/Base/Expression.tab.c",
+            "src/App/Other.lex.c",
+            "src/App/Other.tab.c",
+            "src/Mod/Widget/App/Expression.tab.c",
+            "src/App/Expression.lex.cpp",
+        }
+        changed = {name: {1, 2} for name in generated | measured}
+        self.assertEqual(
+            gate.measured_sources(changed), {name: {1, 2} for name in measured},
+        )
+        self.assertEqual(gate.measured_sources({name: {1} for name in generated}), {})
+
+    def test_multiconfig_fixture_source_remains_scored(self):
+        name = "tests/multiconfig/fixture/main.c"
+        changed = {
+            name: {1},
+            "tests/src/App/ApplicationDirectories.cpp": {1},
+            "src/App/ApplicationDirectories.cpp": {1},
+        }
+        self.assertEqual(gate.measured_sources(changed), changed)
+        self.assertFalse(gate.is_test_file(name))
+        coverage = {key: {1: gate.LineCov(1, [])} for key in changed}
+        result = gate.evaluate_gate(changed, coverage, {}, 85)
+        self.assertEqual(
+            result.tests, (("tests/src/App/ApplicationDirectories.cpp", 1),),
+        )
+        self.assertEqual(dict(result.groups)["tooling"].line_total, 1)
+        self.assertEqual(dict(result.groups)["freecad"].line_total, 1)
+        missing = gate.evaluate_gate({name: {1}}, {}, {}, 85)
+        self.assertFalse(missing.ok)
+        self.assertIn("unmeasured", gate.format_gate(missing, 85))
+
     def test_threshold_accepts_exact_85_percent(self):
         self.assertTrue(gate.meets(17, 20, 85))
         self.assertFalse(gate.meets(16, 20, 85))
@@ -558,6 +609,43 @@ class ScoringScopeTests(unittest.TestCase):
 
 
 class NinjaAndCompileTests(unittest.TestCase):
+    def test_instrumented_library_selects_both_qt_and_google_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            build = Path(tmp)
+            (build / "tests").mkdir()
+            edges = {}
+            for name in ("Gui_tests_run", "PropertyItem_Tests_run", "Other_Tests_run"):
+                output = f"tests/{name}"
+                (build / output).touch()
+                library = "libOther.so" if name == "Other_Tests_run" else "libFreeCADGui.so"
+                edges[output] = gate.NinjaEdge(output, "LINK", ["main.o"], {}, [library])
+            binaries = gate.relevant_test_binaries(build, edges, ["lib/libFreeCADGui.so"], set())
+            self.assertCountEqual([path.name for path in binaries], ["Gui_tests_run", "PropertyItem_Tests_run"])
+
+    def test_native_runner_uses_each_framework_and_checks_results(self):
+        build = Path("/build")
+        qt = build / "tests" / "PropertyItem_Tests_run"
+        gtest = build / "tests" / "App_tests_run"
+        env = {"PATH": "/bin", "QT_QPA_PLATFORM": "xcb"}
+        with mock.patch.object(gate, "_run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "Totals: 5 passed, 0 failed, 1 skipped\n", "")
+            self.assertEqual(gate.run_native_test(qt, build, env), 3)
+            self.assertEqual(run.call_args.args[0], [str(qt)])
+            self.assertEqual(run.call_args.kwargs["cwd"], build)
+            self.assertEqual(run.call_args.kwargs["env"]["QT_QPA_PLATFORM"], "offscreen")
+            for summary in ("", "Totals: 2 passed, 0 failed, 0 skipped", "Totals: 5 passed, 1 failed, 0 skipped"):
+                run.return_value = subprocess.CompletedProcess([], 0, summary, "")
+                self.assertEqual(gate.run_native_test(qt, build, env), 0)
+            run.return_value = subprocess.CompletedProcess([], 0, "[==========] 4 tests from 1 test suite ran.", "")
+            self.assertEqual(gate.run_native_test(gtest, build, env), 4)
+            self.assertEqual(run.call_args.args[0], [str(gtest), "--gtest_brief=1"])
+            self.assertEqual(run.call_args.kwargs["cwd"], Path("/tmp"))
+            self.assertEqual(run.call_args.kwargs["env"]["PATH"].split(os.pathsep)[0], str(gtest.parent))
+            self.assertEqual(env, {"PATH": "/bin", "QT_QPA_PLATFORM": "xcb"})
+            run.return_value = subprocess.CompletedProcess([], 0, "Totals: 5 passed, 0 failed, 0 skipped", "Coin error")
+            with self.assertRaises(ValueError):
+                gate.run_native_test(qt, build, env)
+
     def test_ninja_expansion_rewrites_objects_and_output(self):
         text = """
 rule CXX
@@ -710,6 +798,189 @@ class CliTests(unittest.TestCase):
 
 
 class ToolSmokeTests(unittest.TestCase):
+    def make_isolated_multiconfig_fixture(self, root: Path) -> str:
+        fixture = root / "tests" / "multiconfig" / "fixture"
+        fixture.mkdir(parents=True)
+        (root / "cMake").mkdir()
+        shutil.copy2(
+            _SCRIPT.parents[2] / "cMake" / "FreeCadMacros.cmake",
+            root / "cMake" / "FreeCadMacros.cmake",
+        )
+        (fixture / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.22)\n"
+            "project(FreeCADMultiConfigPaths C)\n"
+            'include("${FREECAD_SOURCE_DIR}/cMake/FreeCadMacros.cmake")\n'
+            "add_executable(probe main.c)\n"
+            "SET_BIN_DIR(probe FreeCADCmd)\n"
+            "add_library(core SHARED main.c)\n"
+            "SET_BIN_DIR(core FreeCADApp)\n",
+            encoding="utf-8",
+        )
+        name = "tests/multiconfig/fixture/main.c"
+        (fixture / "main.c").write_text(
+            "int main(void) { return 0; }\n", encoding="utf-8",
+        )
+        return name
+
+    def test_isolated_multiconfig_fixture_runs_real_cmake_and_gcov(self):
+        needed = ("cmake", "gcc", "gcov")
+        if any(shutil.which(name) is None for name in needed):
+            self.skipTest("cmake/gcc/gcov are not installed")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            name = self.make_isolated_multiconfig_fixture(root)
+            with mock.patch.object(gate, "_run", side_effect=AssertionError("ran fixture")):
+                self.assertEqual(
+                    gate.run_multiconfig_fixture_coverage(
+                        root, {"src/App/Widget.cpp": {1}},
+                    ),
+                    {},
+                )
+            changed = gate.measured_sources({name: {1}})
+            self.assertEqual(changed, {name: {1}})
+            covered = gate.run_multiconfig_fixture_coverage(root, set(changed))
+            self.assertEqual(set(covered), {name})
+            self.assertGreater(covered[name][1].count, 0)
+            result = gate.evaluate_gate(
+                changed, covered, gate._read_sources(root, changed), 85,
+            )
+            self.assertTrue(result.ok, gate.format_gate(result, 85))
+            self.assertEqual(result.tests, ())
+            reports = dict(result.groups)
+            self.assertEqual(reports["tooling"].line_total, 1)
+            self.assertEqual(reports["tooling"].line_covered, 1)
+
+    def test_enforce_measures_changed_multiconfig_fixture_source(self):
+        needed = ("cmake", "gcc", "gcov", "git")
+        if any(shutil.which(name) is None for name in needed):
+            self.skipTest("cmake/gcc/gcov/git are not installed")
+        old = os.environ.pop("CI_COMMIT_TARGET_BRANCH", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp_name:
+                root = Path(tmp_name)
+                _git_repo(root)
+                fixture = root / "tests" / "multiconfig" / "fixture"
+                fixture.mkdir(parents=True)
+                (root / "cMake").mkdir()
+                shutil.copy2(
+                    _SCRIPT.parents[2] / "cMake" / "FreeCadMacros.cmake",
+                    root / "cMake" / "FreeCadMacros.cmake",
+                )
+                (fixture / "CMakeLists.txt").write_text(
+                    "cmake_minimum_required(VERSION 3.22)\n"
+                    "project(FreeCADMultiConfigPaths C)\n"
+                    'include("${FREECAD_SOURCE_DIR}/cMake/FreeCadMacros.cmake")\n'
+                    "add_executable(probe main.c)\n"
+                    "SET_BIN_DIR(probe FreeCADCmd)\n",
+                    encoding="utf-8",
+                )
+                _commit(root, "base fixture")
+                (fixture / "main.c").write_text(
+                    "int main(void) { return 0; }\n", encoding="utf-8",
+                )
+                _commit(root, "fixture source")
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    status = gate.enforce(root, root / "build/debug", 85, 1)
+                self.assertEqual(status, 0, out.getvalue())
+                self.assertIn(
+                    "diff-line coverage [tooling]: lines 1/1 (100.0%)",
+                    out.getvalue(),
+                )
+                self.assertNotIn("test files", out.getvalue())
+        finally:
+            if old is not None:
+                os.environ["CI_COMMIT_TARGET_BRANCH"] = old
+
+    def test_isolated_multiconfig_fixture_fails_closed(self):
+        needed = ("cmake", "gcc", "gcov")
+        if any(shutil.which(name) is None for name in needed):
+            self.skipTest("cmake/gcc/gcov are not installed")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            name = self.make_isolated_multiconfig_fixture(root)
+            fixture = root / "tests" / "multiconfig" / "fixture"
+            cmake_lists = fixture / "CMakeLists.txt"
+            original = cmake_lists.read_text(encoding="utf-8")
+            cmake_lists.unlink()
+            with self.assertRaisesRegex(RuntimeError, "no CMake fixture"):
+                gate.run_multiconfig_fixture_coverage(root, {name})
+            cmake_lists.write_text(original, encoding="utf-8")
+            real_run = gate._run
+
+            def skip_probe(command, cwd=None, env=None, merge_output=False):
+                if (
+                    isinstance(command, list) and len(command) == 1
+                    and Path(command[0]).name == "FreeCADCmd"
+                ):
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                return real_run(
+                    command, cwd=cwd, env=env, merge_output=merge_output,
+                )
+
+            with mock.patch.object(gate, "_run", side_effect=skip_probe):
+                with self.assertRaisesRegex(RuntimeError, "no \\.gcda files"):
+                    gate.run_multiconfig_fixture_coverage(root, {name})
+            with mock.patch.object(gate, "collect_gcov_coverage", return_value={}):
+                with self.assertRaisesRegex(RuntimeError, "coverage is missing"):
+                    gate.run_multiconfig_fixture_coverage(root, {name})
+            with mock.patch.object(gate, "_which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "needs cmake, gcc, gcov"):
+                    gate.run_multiconfig_fixture_coverage(root, {name})
+            with mock.patch.object(
+                gate, "_run", return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "probe is missing"):
+                    gate.run_multiconfig_fixture_coverage(root, {name})
+            with mock.patch.object(
+                gate, "collect_gcov_coverage",
+                return_value={name: {1: gate.LineCov(0, [])}},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "zero measured lines"):
+                    gate.run_multiconfig_fixture_coverage(root, {name})
+            with mock.patch.object(gate, "_which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "gcov is required"):
+                    gate.collect_gcov_coverage([], root, {name})
+
+    def test_enforce_partitions_fixture_and_main_native_coverage(self):
+        fixture = "tests/multiconfig/fixture/main.c"
+        native = "src/App/Widget.cpp"
+        fixture_cov = {fixture: {1: gate.LineCov(1, [])}}
+        native_cov = {native: {1: gate.LineCov(1, [])}}
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            build = root / "build"
+            with mock.patch.object(gate, "detect_git_base", return_value="base"), \
+                    mock.patch.object(gate, "git_diff", return_value=""), \
+                    mock.patch.object(
+                        gate, "parse_added_lines",
+                        return_value={fixture: {1}, native: {1}},
+                    ), \
+                    mock.patch.object(
+                        gate, "run_multiconfig_fixture_coverage",
+                        return_value=fixture_cov,
+                    ) as fixture_run, \
+                    mock.patch.object(
+                        gate, "run_cpp_coverage", return_value=native_cov,
+                    ) as native_run:
+                self.assertEqual(gate.enforce(root, build, 85, 1), 0)
+            fixture_run.assert_called_once_with(root, {fixture})
+            native_run.assert_called_once_with(root, build, {native}, 1)
+            with mock.patch.object(gate, "detect_git_base", return_value="base"), \
+                    mock.patch.object(gate, "git_diff", return_value=""), \
+                    mock.patch.object(
+                        gate, "parse_added_lines", return_value={native: {1}},
+                    ), \
+                    mock.patch.object(
+                        gate, "run_multiconfig_fixture_coverage",
+                        side_effect=AssertionError("measured isolated fixture"),
+                    ), \
+                    mock.patch.object(
+                        gate, "run_cpp_coverage", return_value=native_cov,
+                    ) as native_run:
+                self.assertEqual(gate.enforce(root, build, 85, 1), 0)
+            native_run.assert_called_once_with(root, build, {native}, 1)
+
     def test_smoke_tools_when_the_compilers_are_installed(self):
         needed = ("g++", "gcov", "clang++", "llvm-cov")
         if any(shutil.which(name) is None for name in needed):
@@ -919,6 +1190,50 @@ class ToolSmokeTests(unittest.TestCase):
             with mock.patch.object(gate, "unittest_cases_ran", return_value=0):
                 with self.assertRaisesRegex(RuntimeError, "TestReader executed zero tests"):
                     gate.run_cpp_coverage(root, build, names, jobs=1)
+
+    def test_property_use_gui_suite_is_selected_for_relevant_native_changes(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "InitGui.py"
+            init.parent.mkdir(parents=True)
+            changed = {"src/Gui/propertyeditor/PropertyEditor.cpp"}
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"], changed), [])
+
+            init.write_text("FreeCAD.__unit_test__ += ['TestCoreGuiPropertyUses']\n")
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"], changed),
+                             [("TestCoreGuiPropertyUses", True)])
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"], changed), [])
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"],
+                                                     {"src/Gui/MainWindow.cpp"}), [])
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"]), [])
+
+            init.write_text("FreeCAD.__unit_test__ += []\n")
+            (init.parent / "TestCoreGuiPropertyUses.py").write_text("# dedicated functional suite\n")
+            with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
+                gate.functional_suites(tree, ["lib/libFreeCADGui.so"], changed)
+
+    def test_view_proxy_gui_suite_is_selected_for_relevant_native_changes(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tree = Path(tmp_name)
+            init = tree / "Mod" / "Test" / "InitGui.py"
+            init.parent.mkdir(parents=True)
+            init.write_text("FreeCAD.__unit_test__ += ['TestViewProxyPersistenceGui']\n")
+            for source in ("src/App/PropertyPythonObject.h",
+                           "src/Gui/ViewProviderFeaturePython.cpp"):
+                with self.subTest(source=source):
+                    self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"], {source}),
+                                     [("TestViewProxyPersistenceGui", True)])
+                    self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADApp.so"], {source}), [])
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"],
+                                                     {"src/Gui/MainWindow.cpp"}), [])
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"]), [])
+            init.write_text("FreeCAD.__unit_test__ += []\n")
+            self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADGui.so"],
+                                                     {"src/Gui/ViewProviderFeaturePython.cpp"}), [])
+            (init.parent / "TestViewProxyPersistenceGui.py").write_text("# dedicated functional suite\n")
+            with self.assertRaisesRegex(RuntimeError, "core GUI coverage suite is not registered"):
+                gate.functional_suites(tree, ["lib/libFreeCADGui.so"],
+                                       {"src/Gui/ViewProviderFeaturePython.cpp"})
 
     def test_registered_functional_suites_are_kept_with_native_tests(self):
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -1472,6 +1787,33 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         with self.program.open("a", encoding="utf-8") as program:
             program.write("sys.stdout.flush()\ntry: sys.exit(0)\nexcept SystemExit as error: os._exit(error.code)\n")
 
+    def test_mesh_app_suite_uses_flat_copy_and_app_registration(self):
+        name = "src/Mod/Mesh/App/MeshTestsApp.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\n", encoding="utf-8")
+        built = self.build / "Mod/Mesh/MeshTestsApp.py"
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = built.with_name("Init.py")
+        init.write_text("FreeCAD.__unit_test__ += ['MeshTestsApp']\n", encoding="utf-8")
+        built.with_name("InitGui.py").write_text("FreeCAD.__unit_test__ += ['MeshTestsGui']\n", encoding="utf-8")
+        self.assertEqual(gate.freecad_python_targets(self.root, self.build, {name}),
+                         ({built.resolve(): name}, ["MeshTestsApp"]))
+        nested = self.build / "Mod/Mesh/App/MeshTestsApp.py"
+        nested.parent.mkdir()
+        nested.write_bytes(source.read_bytes())
+        built.write_text("stale\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "build copy does not match"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+        built.write_bytes(source.read_bytes())
+        nested.write_text("stale\n", encoding="utf-8")
+        self.assertEqual(gate.freecad_python_targets(self.root, self.build, {name}),
+                         ({built.resolve(): name}, ["MeshTestsApp"]))
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite']\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "no MeshTestsApp suite registered"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+
     def test_selects_scored_freecad_files_and_content_verified_build_copies(self):
         test = self.root / "src/Mod/Draft/drafttests/test_widget.py"
         test.parent.mkdir()
@@ -1503,6 +1845,158 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             gate.freecad_python_targets(self.root, self.build, set(expected_copies.values())),
             (expected_copies, ["TestDraftGui"]),
         )
+
+    def test_core_bootstrap_uses_registered_suite_and_verified_build_source(self):
+        name = "src/App/FreeCADInit.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\n", encoding="utf-8")
+        built = self.build / name
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = self.build / "Mod/Test/Init.py"
+        init.parent.mkdir(parents=True)
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite']\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "no FreeCADInitTests suite registered"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite', 'FreeCADInitTests']\n", encoding="utf-8")
+        self.assertEqual(
+            gate.freecad_python_targets(self.root, self.build, {name}),
+            ({built.resolve(): name}, ["FreeCADInitTests"]),
+        )
+        built.write_text("import FreeCAD\nchanged = True\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "build copy does not match"):
+            gate.freecad_python_targets(self.root, self.build, {name})
+
+    def make_multiconfig_runtime_fixture(self):
+        command = self.build / "bin/FreeCADCmd"
+        shutil.copy2(self.program, command)
+        library = self.build / "lib/libFreeCADApp.so"
+        library.parent.mkdir()
+        library.write_text("native library", encoding="utf-8")
+        part = self.build / "Mod/Part"
+        part.mkdir()
+        (part / "Init.py").write_text("# shared module", encoding="utf-8")
+        (part / "Part.so").write_text("native extension", encoding="utf-8")
+        (part / "notes.somewhere").write_text("shared resource", encoding="utf-8")
+        pivy = self.build / "Mod/pivy"
+        pivy.mkdir()
+        (pivy / "__init__.py").write_text("# bundled package", encoding="utf-8")
+        (pivy / "_coin.so").write_text("native extension", encoding="utf-8")
+        (self.build / "data").mkdir()
+        return command
+
+    def test_marked_runtime_stages_native_outputs_and_shared_resources(self):
+        self.make_multiconfig_runtime_fixture()
+        stage = self.root / "staged"
+        command = gate.stage_multiconfig_runtime(self.build, stage)
+        self.assertEqual(command, stage / "Release/bin/FreeCADCmd")
+        self.assertTrue(command.is_file())
+        self.assertTrue((command.parent / ".freecad-build-tree").is_file())
+        self.assertTrue((stage / "Release/lib/libFreeCADApp.so").is_file())
+        self.assertTrue((stage / "Release/Mod/Part/Part.so").is_file())
+        self.assertFalse((stage / "Mod/Part/Part.so").exists())
+        self.assertTrue((stage / "Mod/Part/Init.py").is_file())
+        self.assertTrue((stage / "Mod/Part/notes.somewhere").is_file())
+        self.assertTrue((stage / "Release/Mod/pivy/__init__.py").is_file())
+        self.assertFalse((stage / "Mod/pivy").exists())
+        self.assertTrue((stage / "data").is_dir())
+        self.assertTrue((self.build / "Mod/Part/Part.so").is_file())
+        shutil.rmtree(self.build / "Mod/pivy")
+        second = self.root / "copied"
+        with mock.patch.object(gate.os, "link", side_effect=OSError("cross-device")):
+            gate.stage_multiconfig_runtime(self.build, second)
+        self.assertTrue((second / "Release/Mod/Part/Part.so").is_file())
+        self.assertFalse((second / "Release/Mod/pivy").exists())
+
+    def test_marked_startup_requires_feature_test_and_sets_expected_config(self):
+        self.make_multiconfig_runtime_fixture()
+        name = "src/App/FreeCADInit.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\n", encoding="utf-8")
+        built = self.build / name
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = self.build / "Mod/Test/Init.py"
+        init.parent.mkdir(parents=True)
+        init.write_text("FreeCAD.__unit_test__ += ['FreeCADInitTests']\n", encoding="utf-8")
+        calls = []
+
+        def fake_suite(tree, suite, gui, env, home, display=None, program=None):
+            calls.append((suite, gui, program, env.get("FREECAD_TEST_BUILD_TREE_CONFIG")))
+            return 1
+
+        def run_once():
+            calls.clear()
+            with mock.patch.object(gate, "run_suite", side_effect=fake_suite), \
+                    mock.patch.object(
+                        gate, "_run", return_value=subprocess.CompletedProcess([], 0, "", ""),
+                    ), \
+                    mock.patch.object(gate, "load_json_path", return_value={}), \
+                    mock.patch.object(gate, "load_freecad_python_coverage", return_value={}):
+                gate.run_freecad_python_coverage(
+                    self.root, self.build, {name}, self.root / "coverage/marked.json",
+                )
+            return list(calls)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FREECAD_TEST_BUILD_TREE_CONFIG", None)
+            before = run_once()
+            feature = self.root / "tests/multiconfig/test_cmd_imports.py"
+            feature.parent.mkdir(parents=True)
+            feature.write_text("# feature test file present\n", encoding="utf-8")
+            after = run_once()
+        self.assertEqual(before, [("FreeCADInitTests", True, None, None)])
+        self.assertEqual(len(after), 2)
+        self.assertEqual(after[0], ("FreeCADInitTests", True, None, None))
+        suite, gui, program, expected_config = after[1]
+        self.assertEqual((suite, gui, expected_config), ("FreeCADInitTests", False, "Release"))
+        self.assertEqual(program.parts[-3:], ("Release", "bin", "FreeCADCmd"))
+
+    def test_core_bootstrap_coverage_merges_normal_and_marked_startup_branches(self):
+        _needs_pytest(self)
+        if shutil.which("xvfb-run") is None:
+            self.skipTest("xvfb-run is not installed")
+        command = self.make_multiconfig_runtime_fixture()
+        name = "src/App/FreeCADInit.py"
+        source = self.root / name
+        source.parent.mkdir(parents=True)
+        source.write_text("import FreeCAD\nif marked:\n    result = 1\nelse:\n    result = 0\n", encoding="utf-8")
+        built = self.build / name
+        built.parent.mkdir(parents=True)
+        built.write_bytes(source.read_bytes())
+        init = self.build / "Mod/Test/Init.py"
+        init.parent.mkdir(parents=True)
+        init.write_text("FreeCAD.__unit_test__ += ['FreeCADInitTests']\n", encoding="utf-8")
+        feature = self.root / "tests/multiconfig/test_cmd_imports.py"
+        feature.parent.mkdir(parents=True)
+        feature.write_text("# feature test file present\n", encoding="utf-8")
+        runs = self.root / "runs.log"
+        self.program.write_text(
+            f"#!{sys.executable} -E\n"
+            "import os, sys, types\nfrom pathlib import Path\n"
+            "sys.modules['FreeCAD'] = types.ModuleType('FreeCAD')\n"
+            "marked = (Path(__file__).parent / '.freecad-build-tree').is_file()\n"
+            f"with Path({str(runs)!r}).open('a') as log:\n"
+            "    log.write(Path(__file__).name + ':' + str(marked) + ':' + str(os.environ.get("
+            "'FREECAD_TEST_BUILD_TREE_CONFIG')) + '\\n')\n"
+            f"exec(compile(Path({name!r}).read_text(), {name!r}, 'exec'), {{'marked': marked}})\n"
+            "print('Ran 1 test in 0.1s\\n\\nOK', flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        shutil.copy2(self.program, command)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FREECAD_TEST_BUILD_TREE_CONFIG", None)
+            covered = gate.run_freecad_python_coverage(
+                self.root, self.build, {name}, self.root / "coverage/bootstrap.json")
+        self.assertEqual(runs.read_text(encoding="utf-8").splitlines(),
+                         ["FreeCAD:False:None", "FreeCADCmd:True:Release"])
+        self.assertGreater(covered[name][3].count, 0)
+        self.assertGreater(covered[name][5].count, 0)
+        self.assertEqual(covered[name][2].branches, [1, 1])
 
     def test_injected_workbench_entrypoint_uses_embedded_coverage(self):
         _needs_pytest(self)

@@ -6,13 +6,17 @@ add_subdirectory(propertyeditor)
 # These Qt components have no document dependency. Keep their input/lifetime
 # and queued-wake regressions isolated from the complete native GUI test binary.
 add_executable(ViewDropDocking_tests_run
+        ViewDropDockingMain.cpp
         ViewDropDocking.cpp
+        WslgMenu.cpp
+        ${CMAKE_SOURCE_DIR}/src/Gui/FreeCADStyle.cpp
+        ${CMAKE_SOURCE_DIR}/src/Gui/WslgMenu.cpp
         OpenGLViewportResize.cpp
         ${CMAKE_SOURCE_DIR}/src/Gui/OpenGLViewportResize.cpp)
 target_include_directories(ViewDropDocking_tests_run PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_compile_definitions(ViewDropDocking_tests_run PRIVATE FreeCADGui_EXPORTS)
 target_link_libraries(ViewDropDocking_tests_run PRIVATE
-        GTest::gtest_main Qt6::Widgets Qt6::Test Qt6::OpenGLWidgets)
+        GTest::gtest Qt6::Widgets Qt6::Test Qt6::OpenGLWidgets)
 
 # Standard C++ GTest tests
 add_executable(Gui_tests_run
@@ -37,12 +41,15 @@ add_executable(Gui_tests_run
         ExpressionDiagnosticsPresentation.cpp
         SharedPresentationCoordinator.cpp
         DocumentPresentationCache.cpp
+        DocumentExternalChange.cpp
         DocumentRecovery.cpp
         DockWidget.cpp
         DockPlatformPlacement.cpp
         OverlayTitleBarDrag.cpp
         DocumentExecutionWaitTestHelpers.cpp
         DeferredDocumentObserverDelivery.cpp
+        ApplicationExecLoopGil.cpp
+        GuiApplicationLines.cpp
         GuiPythonGate.cpp
         DocumentObserverPython.cpp
         UpdateGuiThread.cpp
@@ -65,13 +72,16 @@ add_executable(Gui_tests_run
         InputHintTest.cpp
         MainWindow.cpp
         TreeDocumentRename.cpp
+        TreeWidgetDestruction.cpp
         NotificationAreaReentrancy.cpp
         NotificationClipboardTest.cpp
         View3DCallbacks.cpp
         View3DInventorViewer.cpp
+        SoftwareRendererWarning.cpp
         SoDatumLabel.cpp
         WindowLayout.cpp
         ViewProviderDoubleClick.cpp
+        ViewProviderPythonRestore.cpp
         NativeGesturePinchTest.cpp
         NavigationAnimator.cpp
         SoTransformDragger.cpp
@@ -80,6 +90,7 @@ add_executable(Gui_tests_run
         SelectionTest.cpp
         SelectionPythonThread.cpp
         SelectionRecomputeDeletion.cpp
+        SplashScreenThreadDispatch.cpp
         SoMouseWheelEventTest.cpp
 )
 
@@ -99,6 +110,11 @@ target_link_libraries(Gui_tests_run PRIVATE
     FreeCADApp
     FreeCADGui
 )
+
+if(TARGET MeasureGui)
+    target_sources(Gui_tests_run PRIVATE ViewProviderMeasureLifetime.cpp)
+    target_link_libraries(Gui_tests_run PRIVATE MeasureGui)
+endif()
 
 if(TARGET PartGui)
     target_link_libraries(Gui_tests_run PRIVATE PartGui)

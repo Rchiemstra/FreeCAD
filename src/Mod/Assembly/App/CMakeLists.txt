@@ -61,6 +61,7 @@ SET(Assembly_SRCS
     ExtractSketchReferences.h
     ExtractReferences.cpp
     ExtractReferences.h
+    OwnerDispatchPy.h
     AssemblyObject.cpp
     AssemblyObject.h
     MotionSimulationCoordinates.cpp

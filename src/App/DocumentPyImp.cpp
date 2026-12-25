@@ -35,6 +35,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -43,6 +44,7 @@
 #include "Document.h"
 #include "DocumentCollaborationService.h"
 #include "DocumentCommand.h"
+#include "private/DocumentCommandReceipt.h"
 #include "DocumentExecutionLane.h"
 #include "DocumentHandle.h"
 #include "DocumentObject.h"
@@ -51,7 +53,9 @@
 #include "DocumentSettings.h"
 #include "DocumentSettingsPy.h"
 #include "DocumentWouldBlock.h"
+#include "MainThreadSignal.h"
 #include "MergeDocuments.h"
+#include "MutationClassification.h"
 #include "PreparedEdit.h"
 #include "RecomputeHandlePy.h"
 
@@ -65,6 +69,17 @@ using namespace App;
 
 namespace
 {
+
+bool rejectForeignGuiStructuralMutation(const Document& document)
+{
+    if (MainThreadSignalConfig::hasHooks() && !DocumentWouldBlock::isGuiThread()
+        && !document.isCollaborationOwnerThread()) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "object add/remove from a foreign thread is unavailable in the GUI");
+        return true;
+    }
+    return false;
+}
 
 [[noreturn]] void raiseSubmitOutcome(const DocumentCommandSubmitOutcome& outcome)
 {
@@ -197,13 +212,21 @@ std::string buildRecomputeCoalescingKey(const std::vector<DocumentObject*>& obje
     return key;
 }
 
-PyObject* makeAcceptedCommandHandle(Document& document, const DocumentCommandSubmitOutcome& outcome)
+PyObject* makeAcceptedCommandHandle(Document& document, DocumentCommand command)
 {
+    const auto identity = document.executionHandle().identity();
+    auto execution = document.executionHandle();
+    auto receipt = std::make_shared<Internal::DocumentCommandReceipt>();
+    Py::Object wrapper(Internal::makeRetainedDocumentCommandHandlePy(
+        DocumentCommandHandle(), receipt), true);
+    const auto outcome = Internal::RetainedCommandSubmitter::submit(
+        execution, std::move(command), receipt);
     if (!outcome.accepted()) {
         raiseSubmitOutcome(outcome);
     }
-    const auto identity = document.executionHandle().identity();
-    return makeDocumentCommandHandlePy(DocumentCommandHandle(outcome.commandId, identity));
+    Internal::bindRetainedDocumentCommandHandlePy(
+        wrapper.ptr(), DocumentCommandHandle(outcome.commandId, identity), std::move(receipt));
+    return Py::new_reference_to(wrapper);
 }
 
 PyObject* submitSimpleCommand(Document& document, const DocumentCommandKind kind)
@@ -211,7 +234,7 @@ PyObject* submitSimpleCommand(Document& document, const DocumentCommandKind kind
     DocumentCommand command;
     command.kind = kind;
     command.document = document.executionHandle().identity();
-    return makeAcceptedCommandHandle(document, document.executionHandle().trySubmit(std::move(command)));
+    return makeAcceptedCommandHandle(document, std::move(command));
 }
 
 // The synchronous Python API stays usable on the GUI thread: with an execution
@@ -246,20 +269,23 @@ PyObject* submitRecomputeCommand(Document& document,
             command.recompute->featureIds.emplace_back(object->getNameInDocument());
         }
     }
+    if (!objects.empty() && command.recompute->featureIds.empty()) {
+        throw Base::ValueError("Recompute selection contains no objects from this document");
+    }
 
-    const auto outcome = document.executionHandle().trySubmit(std::move(command));
+    const auto identity = document.executionHandle().identity();
+    auto execution = document.executionHandle();
+    auto receipt = std::make_shared<Internal::DocumentCommandReceipt>();
+    Py::Object wrapper(Internal::makeRetainedRecomputeHandlePy(document, receipt), true);
+    const auto outcome = Internal::RetainedCommandSubmitter::submit(
+        execution, std::move(command), receipt);
     if (!outcome.accepted()) {
         raiseSubmitOutcome(outcome);
     }
 
-    const auto identity = document.executionHandle().identity();
-    const DocumentCommandHandle commandHandle(outcome.commandId, identity);
-    const auto snapshot = commandHandle.status();
-    if (snapshot.recompute && snapshot.recompute->id != 0) {
-        return new RecomputeHandlePy(
-            new RecomputeHandle(document, RecomputeCommandHandle(commandHandle, snapshot.recompute->id)));
-    }
-    return makeDocumentCommandHandlePy(commandHandle);
+    Internal::bindRetainedRecomputeHandlePy(
+        wrapper.ptr(), DocumentCommandHandle(outcome.commandId, identity), std::move(receipt));
+    return Py::new_reference_to(wrapper);
 }
 
 const char* saveDispositionName(const DocumentSaveDisposition disposition)
@@ -415,8 +441,17 @@ struct AsyncMutationPayload
 /// converts it to a dict on the waiting thread, under the GIL.
 struct AsyncWaitState
 {
+    AsyncWaitState(std::shared_ptr<std::future<AsyncMutationPayload>>&& futureIn,
+                   std::shared_ptr<PythonCompatibilityCallbackError>&& callbackErrorIn,
+                   std::thread::id ownerThreadIn) noexcept
+        : future(std::move(futureIn))
+        , callbackError(std::move(callbackErrorIn))
+        , ownerThread(ownerThreadIn)
+    {}
+
     std::shared_ptr<std::future<AsyncMutationPayload>> future;
     std::shared_ptr<PythonCompatibilityCallbackError> callbackError;
+    std::thread::id ownerThread {};
     std::optional<AsyncMutationPayload> pendingResult {};
     std::atomic_bool waiting {false};
 };
@@ -894,7 +929,7 @@ PyObject* DocumentPy::saveAsync(PyObject* args)
             }
         }
 
-        return makeAcceptedCommandHandle(document, document.executionHandle().trySubmit(std::move(command)));
+        return makeAcceptedCommandHandle(document, std::move(command));
     }
     PY_CATCH;
 }
@@ -1278,6 +1313,10 @@ PyObject* DocumentPy::exportGraphviz(PyObject* args)
 
 PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
 {
+    if (rejectForeignGuiStructuralMutation(*getDocumentPtr())) {
+        return nullptr;
+    }
+
     char *sType, *sName = nullptr, *sViewType = nullptr;
     PyObject* obj = nullptr;
     PyObject* view = nullptr;
@@ -1384,6 +1423,10 @@ PyObject* DocumentPy::addObject(PyObject* args, PyObject* kwd)
 
 PyObject* DocumentPy::removeObject(PyObject* args)
 {
+    if (rejectForeignGuiStructuralMutation(*getDocumentPtr())) {
+        return nullptr;
+    }
+
     char* sName {};
     if (PyArg_ParseTuple(args, "s", &sName)) {
         DocumentObject* object = getDocumentPtr()->getObject(sName);
@@ -1443,12 +1486,13 @@ PyObject* DocumentPy::copyObject(PyObject* args, PyObject* kwd)
     if (PySequence_Check(obj)) {
         Py::Sequence seq(obj);
         for (Py_ssize_t i = 0; i < seq.size(); ++i) {
-            if (!PyObject_TypeCheck(seq[i].ptr(), &DocumentObjectPy::Type)) {
+            Py::Object item = seq[i];
+            if (!PyObject_TypeCheck(item.ptr(), &DocumentObjectPy::Type)) {
                 PyErr_SetString(PyExc_TypeError,
                                 "Expect element in sequence to be of type document object");
                 return nullptr;
             }
-            objs.push_back(static_cast<DocumentObjectPy*>(seq[i].ptr())->getDocumentObjectPtr());
+            objs.push_back(static_cast<DocumentObjectPy*>(item.ptr())->getDocumentObjectPtr());
         }
     }
     else if (!PyObject_TypeCheck(obj, &DocumentObjectPy::Type)) {
@@ -1490,12 +1534,13 @@ PyObject* DocumentPy::importLinks(PyObject* args)
     if (PySequence_Check(obj)) {
         Py::Sequence seq(obj);
         for (Py_ssize_t i = 0; i < seq.size(); ++i) {
-            if (!PyObject_TypeCheck(seq[i].ptr(), &DocumentObjectPy::Type)) {
+            Py::Object item = seq[i];
+            if (!PyObject_TypeCheck(item.ptr(), &DocumentObjectPy::Type)) {
                 PyErr_SetString(PyExc_TypeError,
                                 "Expect element in sequence to be of type document object");
                 return nullptr;
             }
-            objs.push_back(static_cast<DocumentObjectPy*>(seq[i].ptr())->getDocumentObjectPtr());
+            objs.push_back(static_cast<DocumentObjectPy*>(item.ptr())->getDocumentObjectPtr());
         }
     }
     else {
@@ -1849,9 +1894,7 @@ PyObject* DocumentPy::commitEditAsync(PyObject* args)
             raiseUnsupportedSubmit(
                 "prepared edit cannot be encoded as a pointer-free document command");
         }
-        return makeAcceptedCommandHandle(
-            *getDocumentPtr(),
-            getDocumentPtr()->executionHandle().trySubmit(std::move(*command)));
+        return makeAcceptedCommandHandle(*getDocumentPtr(), std::move(*command));
     }
     PY_CATCH;
 }
@@ -2147,6 +2190,7 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
             auto optCapture = std::move(options);
             auto cbErrCapture = callbackError;
             auto nativeCbCapture = std::move(nativeCallbackFn);
+            const auto ownerThread = lane->ownerThreadId();
             // Capture the raw pointer; safe because the owner thread holds a lane
             // self-pin that keeps the Document alive for the lambda's lifetime.
             Document* docPtr = &document;
@@ -2219,15 +2263,34 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                                         "wait() result already consumed");
                         return nullptr;
                     }
+                    // The owner may need this setter to finish before admitting
+                    // the async commit. Do not retain the setter while waiting.
+                    const bool callerHasSetter = Internal::callerHasAmbientPropertySetter();
                     // A GUI-thread wait cannot service marshalled owner tasks and
                     // would deadlock if the owner blocks on the GUI thread (N3).
-                    if (DocumentWouldBlock::isGuiThread()) {
+                    if (callerHasSetter || DocumentWouldBlock::isGuiThread()) {
                         PY_TRY {
+                            if (callerHasSetter) {
+                                throw DocumentWouldBlock(
+                                    "async mutation wait would block while a property setter is active");
+                            }
                             DocumentWouldBlock::throwIfGuiThread(
                                 "Document.commitCompatibilityMutationAsync().wait()",
                                 "await the returned wait() callable off the GUI thread");
                         }
                         PY_CATCH
+                    }
+                    // A pending wait on the document owner thread would prevent
+                    // the lane from completing this mutation; keep an already
+                    // completed receipt readable and preserve a pending one.
+                    if (state->ownerThread == std::this_thread::get_id() && !state->pendingResult
+                        && state->future->wait_for(std::chrono::seconds::zero())
+                            != std::future_status::ready) {
+                        DocumentWouldBlock(
+                            "Document.commitCompatibilityMutationAsync().wait() would block "
+                            "the document owner thread; await the returned receipt off the owner")
+                            .setPyException();
+                        return nullptr;
                     }
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
                     if (const auto hook = compatibilityWaitEntranceHook.load()) {
@@ -2321,7 +2384,7 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                 "A failed result conversion may be retried."};
 
             auto* waitStateCapsule = PyCapsule_New(
-                new AsyncWaitState {std::move(future), cbErrCapture},
+                new AsyncWaitState(std::move(future), std::move(cbErrCapture), ownerThread),
                 "App.AsyncMutationWait",
                 [](PyObject* cap) {
                     delete static_cast<AsyncWaitState*>(
@@ -2482,7 +2545,7 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
         }
         // Object creation holds close exclusion until its notifications return.
         // Reject before recovery cancellation or command submission.
-        if (getDocumentPtr()->isCloseExcluded()) {
+        if (!getDocumentPtr()->isClosable() || getDocumentPtr()->isCloseExcluded()) {
             PyErr_Format(
                 PyExc_RuntimeError,
                 "The document '%s' is not closable for the moment",
@@ -2498,18 +2561,12 @@ PyObject* DocumentPy::closeAsync(PyObject* args)
                 "Close after it returns.");
             return nullptr;
         }
-        if (DocumentWouldBlock::isGuiThread()
-            && !getDocumentPtr()->propertyMutationFrameActive()) {
-            // Completed recovery IO can still retain its GUI lifecycle pin
-            // until the executor polls completion. Cancel before Close is
-            // admitted, just as synchronous Python close does. Running IO
-            // retains its own pin and keeps admission Busy until it retires.
-            // An active property frame will make the lane reject Close, so
-            // leave recovery work untouched rather than lose it for a close
-            // that cannot happen.
-            GetApplication().signalBeforeCloseDocumentAdmission(*getDocumentPtr());
-        }
-        return submitSimpleCommand(*getDocumentPtr(), DocumentCommandKind::Close);
+        auto& document = *getDocumentPtr();
+        DocumentCommand command;
+        command.kind = DocumentCommandKind::Close;
+        command.document = document.executionHandle().identity();
+        command.notifyBeforeClose = DocumentWouldBlock::isGuiThread();
+        return makeAcceptedCommandHandle(document, std::move(command));
     }
     PY_CATCH;
 }
@@ -2600,13 +2657,14 @@ PyObject* DocumentPy::recompute(PyObject* args)
 
             Py::Sequence seq(pyobjs);
             for (Py_ssize_t i = 0; i < seq.size(); ++i) {
-                if (!PyObject_TypeCheck(seq[i].ptr(), &DocumentObjectPy::Type)) {
+                Py::Object item = seq[i];
+                if (!PyObject_TypeCheck(item.ptr(), &DocumentObjectPy::Type)) {
                     PyErr_SetString(PyExc_TypeError,
                                     "Expect element in sequence to be of type document object");
                     return nullptr;
                 }
                 objs.push_back(
-                    static_cast<DocumentObjectPy*>(seq[i].ptr())->getDocumentObjectPtr());
+                    static_cast<DocumentObjectPy*>(item.ptr())->getDocumentObjectPtr());
             }
         }
 
@@ -2655,13 +2713,14 @@ PyObject* DocumentPy::recomputeAsync(PyObject* args)
 
             Py::Sequence seq(pyobjs);
             for (Py_ssize_t i = 0; i < seq.size(); ++i) {
-                if (!PyObject_TypeCheck(seq[i].ptr(), &DocumentObjectPy::Type)) {
+                Py::Object item = seq[i];
+                if (!PyObject_TypeCheck(item.ptr(), &DocumentObjectPy::Type)) {
                     PyErr_SetString(PyExc_TypeError,
                                     "Expect element in sequence to be of type document object");
                     return nullptr;
                 }
                 objs.push_back(
-                    static_cast<DocumentObjectPy*>(seq[i].ptr())->getDocumentObjectPtr());
+                    static_cast<DocumentObjectPy*>(item.ptr())->getDocumentObjectPtr());
             }
         }
 
@@ -2843,29 +2902,33 @@ Py::List DocumentPy::getTopologicalSortedObjects() const
 
 Py::List DocumentPy::getRootObjects() const
 {
-    std::vector<DocumentObject*> objs = getDocumentPtr()->getRootObjects();
     Py::List res;
-
-    for (auto obj : objs) {
-        // Note: Here we must force the Py::Object to own this Python object as getPyObject()
-        // increments the counter
-        res.append(Py::Object(obj->getPyObject(), true));
+    try {
+        getDocumentPtr()->visitRootObjects(false, [&](const auto& roots) {
+            for (auto* root : roots) {
+                res.append(Py::Object(root->getPyObject(), true));
+            }
+        });
     }
-
+    catch (const Base::Exception& error) {
+        throw Py::RuntimeError(error.what());
+    }
     return res;
 }
 
 Py::List DocumentPy::getRootObjectsIgnoreLinks() const
 {
-    std::vector<App::DocumentObject*> objs = getDocumentPtr()->getRootObjectsIgnoreLinks();
     Py::List res;
-
-    for (auto obj : objs) {
-        // Note: Here we must force the Py::Object to own this Python object as getPyObject()
-        // increments the counter
-        res.append(Py::Object(obj->getPyObject(), true));
+    try {
+        getDocumentPtr()->visitRootObjects(true, [&](const auto& roots) {
+            for (auto* root : roots) {
+                res.append(Py::Object(root->getPyObject(), true));
+            }
+        });
     }
-
+    catch (const Base::Exception& error) {
+        throw Py::RuntimeError(error.what());
+    }
     return res;
 }
 
@@ -3045,15 +3108,16 @@ PyObject* DocumentPy::getLinksTo(PyObject* args)
             obj = static_cast<DocumentObjectPy*>(pyobj)->getDocumentObjectPtr();
         }
 
-        std::set<DocumentObject*> links;
-        getDocumentPtr()->getLinksTo(links, obj, options, count);
-        Py::Tuple ret(links.size());
-        int i = 0;
-        for (auto o : links) {
-            ret.setItem(i++, Py::Object(o->getPyObject(), true));
-        }
-
-        return Py::new_reference_to(ret);
+        PyObject* result = nullptr;
+        getDocumentPtr()->visitLinksTo(obj, options, count, [&](const auto& links) {
+            Py::Tuple ret(links.size());
+            int i = 0;
+            for (auto* link : links) {
+                ret.setItem(i++, Py::Object(link->getPyObject(), true));
+            }
+            result = Py::new_reference_to(ret);
+        });
+        return result;
     }
     PY_CATCH
 }

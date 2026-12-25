@@ -36,6 +36,7 @@
 #include <Base/Placement.h>
 
 #include <bitset>
+#include <functional>
 #include <unordered_map>
 #include <memory>
 #include <map>
@@ -628,7 +629,6 @@ public:
     /// True if every direct backlink source is an App::Link (also true when empty).
     bool hasOnlyLinkInList() const;
 
-
     /**
      * @brief Get a list of dependency edges that link to this object.
      *
@@ -999,6 +999,8 @@ public:
      */
     virtual std::vector<std::string> getSubObjects(int reason = 0) const;
 
+    using ParentPaths = std::vector<std::pair<DocumentObject*, std::string>>;
+
     /**
      * @brief Get the parent objects and the subnames of this object.
      *
@@ -1013,7 +1015,77 @@ public:
      * @return A vector of pairs containing parent DocumentObjects and their subnames.
      * @throws Base::RuntimeError If the search triggers a cycle in the dependencies in the InList.
      */
-    std::vector<std::pair<App::DocumentObject*, std::string>> getParents(int depth = 0) const;
+    ParentPaths getParents(int depth = 0) const;
+
+    /**
+     * Read parent paths while the objects and their documents are admitted.
+     * Copy values needed after the callback, and defer mutations until it returns.
+     */
+    void visitParents(int depth, const std::function<void(ParentPaths&&)>& visitor) const;
+
+    /** Retain the current attachment of an object for a short operation.
+     * Use visitAttachedObject when reading model state under the commit lock.
+     */
+    [[nodiscard]] static std::shared_ptr<DocumentObject> retainAttachedObject(
+        const DocumentObject* object);
+
+    struct AppExport AttachedObjectRead
+    {
+        const DocumentObject* object {nullptr};
+        std::shared_ptr<const void> admission;
+
+        explicit operator bool() const noexcept
+        {
+            return object != nullptr;
+        }
+    };
+
+    struct AppExport AdmittedParents
+    {
+        const DocumentObject* root {nullptr};
+        ParentPaths paths;
+        std::shared_ptr<const void> admission;
+
+        explicit operator bool() const noexcept
+        {
+            return root != nullptr;
+        }
+    };
+
+    /** Admit an attached object and its document model until the guard is destroyed. */
+    [[nodiscard]] static AttachedObjectRead readAttachedObject(const DocumentObject* object);
+
+    /** Admit the attached root and returned parents until the guard is destroyed. */
+    [[nodiscard]] static AdmittedParents readAttachedParents(
+        const DocumentObject* object, int depth = 0);
+
+    /** Return parents with this object and returned parents admitted until destroyed. */
+    [[nodiscard]] AdmittedParents readParents(int depth = 0) const;
+
+    /** Return the first group parent admitted until destroyed. */
+    [[nodiscard]] AttachedObjectRead readFirstParent() const;
+
+    /** Read an attached object while its attachment and model are admitted.
+     * An unavailable object is skipped. Copy values needed after the callback.
+     */
+    static void visitAttachedObject(
+        const DocumentObject* object, const std::function<void(const DocumentObject&)>& visitor);
+
+    /** Post work for two exact attached incarnations once the first object's owner lane is idle.
+     * Returns false if no lane dispatch is needed, allowing the caller's inline path.
+     * Unavailable attachments are skipped; the callback holds both lifetime admissions.
+     */
+    static bool postAttachedPairToOwner(
+        const DocumentObject* object, const DocumentObject* other,
+        const std::function<void(DocumentObject&, const DocumentObject&)>& callback);
+
+    /** Admit the attached root before reading it; skip the visitor if unavailable.
+     * The root and returned parents remain admitted throughout the callback.
+     * Copy values needed afterward and defer mutations until the callback returns.
+     */
+    static void visitAttachedParents(
+        const DocumentObject* object, int depth,
+        const std::function<void(const DocumentObject&, ParentPaths&&)>& visitor);
 
     /**
      * @brief Get the first parent object of this object that is a group.
@@ -1124,8 +1196,11 @@ public:
         (void)newLabel;
     }
 
+    friend class Application;
     friend class Document;
     friend class PropertyXLink;
+    friend class DocumentObjectPy;
+    void visitInList(bool recursive, const std::function<void(DocumentObject&)>& visitor) const;
     friend class Transaction;
     friend class ObjectExecution;
     friend class Internal::DocumentStructuralCompatibilityTestAccess;
@@ -1476,6 +1551,11 @@ public:
      * property.
      */
     static std::set<ObjectIdentifier> getPropertyUses(const App::Property* prop);
+
+    /** Visits property uses for an admitted property owner while expression owners remain admitted. */
+    static void visitPropertyUses(
+        const Property* prop,
+        const std::function<void(const DocumentObject*, const std::set<ObjectIdentifier>&)>& visitor);
 
 protected:
     /// Recompute only this object.

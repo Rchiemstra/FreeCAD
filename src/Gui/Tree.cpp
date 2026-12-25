@@ -761,6 +761,7 @@ TreeWidget::TreeWidget(const char* name, QWidget* parent)
 
 TreeWidget::~TreeWidget()
 {
+    deleteObjectItems();
     connectNewDocument.disconnect();
     connectDelDocument.disconnect();
     connectRenDocument.disconnect();
@@ -1862,7 +1863,7 @@ void TreeWidget::selectAllLinks(App::DocumentObject* obj)
         return;
     }
 
-    if (!obj || !obj->isAttachedToDocument()) {
+    if (!obj) {
         TREE_ERR("invalid object");
         return;
     }
@@ -1874,7 +1875,8 @@ void TreeWidget::selectAllLinks(App::DocumentObject* obj)
         _updateStatus(false);
     }
 
-    for (auto link : App::GetApplication().getLinksTo(obj, App::GetLinkRecursive)) {
+    auto admittedLinks = App::GetApplication().readLinksTo(obj, App::GetLinkRecursive);
+    for (auto link : admittedLinks.links) {
         if (!link || !link->isAttachedToDocument()) {
             TREE_ERR("invalid linked object");
             continue;
@@ -3545,6 +3547,23 @@ struct UpdateDisabler
     }
 };
 
+void TreeWidget::deleteObjectItems()
+{
+    UpdateDisabler disabler(*this, updateBlocked);
+    // Delete the object items while the owning DocumentItem (and this widget)
+    // is still alive. QTreeWidgetItem's destructor would otherwise delete them
+    // after DocumentItem's maps and vectors have already been destroyed.
+    for (const auto& v : DocumentMap) {
+        auto docItem = v.second;
+        for (const auto& w : docItem->ObjectMap) {
+            for (auto item : w.second->items) {
+                item->myOwner = nullptr;
+            }
+        }
+        qDeleteAll(docItem->takeChildren());
+    }
+}
+
 void TreeWidget::applyCommittedPresentationTreeReading()
 {
     for (const auto& entry : DocumentMap) {
@@ -3553,34 +3572,34 @@ void TreeWidget::applyCommittedPresentationTreeReading()
         if (!appDocument || !shouldReadCommittedPresentation(*appDocument)) {
             continue;
         }
-        const auto presentation = guiDocument->presentationCache().current();
+        const auto presentation = guiDocument->presentationCache().snapshot();
         if (!presentation) {
             continue;
         }
+        // A single property edit can notify the tree once per dependent object.
+        // Match labels in one pass without repeatedly scanning the document.
+        std::unordered_map<std::string, App::DocumentObject*> objects;
+        objects.reserve(presentation->tree.size());
+        for (auto* candidate : appDocument->getObjects()) {
+            objects.emplace(appDocument->collaborationObjectIdentity(*candidate), candidate);
+        }
         for (const auto& node : presentation->tree) {
-            App::DocumentObject* object = nullptr;
-            for (auto* candidate : appDocument->getObjects()) {
-                if (appDocument->collaborationObjectIdentity(*candidate)
-                    == node.stableObjectIdentity) {
-                    object = candidate;
-                    break;
-                }
-            }
-            if (!object) {
+            const auto match = objects.find(node.stableObjectIdentity);
+            if (match == objects.end()) {
                 continue;
             }
-            auto itEntry = ObjectTable.find(object);
-            if (itEntry == ObjectTable.end() || itEntry->second.empty()) {
+            const auto itEntry = ObjectTable.find(match->second);
+            if (itEntry == ObjectTable.end()) {
                 continue;
             }
-            const auto displayName = QString::fromUtf8(node.label.c_str());
             for (const auto& data : itEntry->second) {
-                if (data->label != node.label) {
-                    data->label = node.label;
+                if (data->label == node.label) {
+                    continue;
                 }
+                data->label = node.label;
+                const auto displayName = QString::fromUtf8(node.label.c_str());
                 for (auto* item : data->items) {
                     item->setText(0, displayName);
-                    item->setHidden(!node.visible);
                 }
             }
         }
@@ -5282,7 +5301,8 @@ void TreeWidget::updateChildren(
         // When a property is marked as output, it will not touch its object,
         // and thus, its property change will not be propagated through
         // recomputation. So we have to manually check for each links here.
-        for (auto link : App::GetApplication().getLinksTo(obj, App::GetLinkRecursive)) {
+        auto admittedLinks = App::GetApplication().readLinksTo(obj, App::GetLinkRecursive);
+        for (auto link : admittedLinks.links) {
             if (ChangedObjects.contains(link)) {
                 continue;
             }
@@ -6765,6 +6785,12 @@ void DocumentObjectItem::setData(int column, int role, const QVariant& value)
 {
     QVariant myValue(value);
     if (role == Qt::EditRole && column <= 1) {
+        // The inline editor also reports its value when it closes without a change,
+        // for example when it loses the focus. A transaction for that would commit
+        // the edit that is still open in the document.
+        if (value.toString() == text(column)) {
+            return;
+        }
         auto obj = object()->getObject();
         auto& label = column ? obj->Label2 : obj->Label;
 

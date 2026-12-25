@@ -5,8 +5,10 @@
 #include <BRepBndLib.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepTools.hxx>
 #include <BRep_Builder.hxx>
 #include <Bnd_Box.hxx>
+#include <Precision.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
@@ -16,20 +18,28 @@
 #include <limits>
 #include <cstdio>
 #include <sstream>
+#include <stdexcept>
 #include <algorithm>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <tuple>
 #include <utility>
 
+#include <App/Application.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/Link.h>
 #include <App/Part.h>
 #include <App/PropertyLinks.h>
 #include <App/Range.h>
+#include <App/private/RecomputeBacklinkTarget.h>
+#include <Base/Exception.h>
 #include <Base/Writer.h>
 #include <Base/Interpreter.h>
 #include <Base/Placement.h>
+#include <Base/Tools.h>
 #include <Mod/Assembly/App/AssemblyLink.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
 #include <Mod/Assembly/App/Groups.h>
@@ -37,12 +47,71 @@
 #include <Mod/Assembly/App/InterferenceScanSession.h>
 #include <Mod/Assembly/App/ReviewNote.h>
 #include <Mod/Part/App/FeaturePartBox.h>
+#include <Mod/Part/App/PartFeature.h>
 #include <Mod/PartDesign/App/Body.h>
 #include <Mod/Spreadsheet/App/Sheet.h>
 #include <src/App/InitApplication.h>
 
 namespace
 {
+
+class AssemblyWithThrowingVisibility final : public Assembly::AssemblyObject
+{
+public:
+    enum class Failure { None, Standard, FreeCAD, OpenCascade, Unknown, PendingPython, Python };
+
+    int isElementVisible(const char* element) const override
+    {
+        switch (failure) {
+            case Failure::Standard: throw std::runtime_error("test visibility failure");
+            case Failure::FreeCAD: throw Base::RuntimeError("test Base failure");
+            case Failure::OpenCascade: throw Standard_Failure("test OCC failure");
+            case Failure::Unknown: throw 42;
+            case Failure::PendingPython:
+                PyErr_SetString(PyExc_ValueError, "pending Python failure");
+                throw std::runtime_error("ignored C++ failure");
+            case Failure::Python:
+                PyErr_SetString(PyExc_ValueError, "original Python failure");
+                throw Py::Exception();
+            default: return AssemblyObject::isElementVisible(element);
+        }
+    }
+    Failure failure = Failure::None;
+};
+
+class LinkWithObservedSelection final : public App::Link
+{
+public:
+    App::DocumentObject* getLinkedObject(bool recurse = true,
+                                        Base::Matrix4D* mat = nullptr,
+                                        bool transform = false,
+                                        int depth = 0) const override
+    {
+        if (observe && !rootAdmitted.has_value()) {
+            rootAdmitted = hasReadAdmission(root);
+            selectedAdmitted = hasReadAdmission(selected);
+        }
+        return App::Link::getLinkedObject(recurse, mat, transform, depth);
+    }
+
+    const App::DocumentObject* root = nullptr;
+    const App::DocumentObject* selected = nullptr;
+    bool observe = false;
+    mutable std::optional<bool> rootAdmitted;
+    mutable std::optional<bool> selectedAdmitted;
+
+private:
+    static bool hasReadAdmission(const App::DocumentObject* object)
+    {
+        const auto attachment = App::Internal::recomputeObjectAttachment(object);
+        if (!attachment) {
+            return false;
+        }
+        std::lock_guard lock(App::Internal::recomputeBacklinkMutex());
+        const auto token = attachment->target.lock();
+        return token && token->xlinkReaders != 0;
+    }
+};
 
 Assembly::InterferenceLeaf makeLeaf(
     const char* path,
@@ -195,6 +264,65 @@ protected:
     Assembly::AssemblyObject* _assembly = nullptr;
     std::string _docName;
 };
+
+TEST_F(InterferenceScanTest, motionLeavesBindingTranslatesVisibilityException)
+{
+    auto* assembly = new AssemblyWithThrowingVisibility;
+    ASSERT_TRUE(_doc->addObject(assembly, "ThrowingAssembly"));
+    auto* box = makeBox(_doc, "VisibilityBox", Base::Vector3d(0, 0, 0));
+    assembly->addObject(box);
+    _doc->recompute();
+
+    Base::PyGILStateLocker lock;
+    Py::Object module(PyImport_ImportModule("AssemblyApp"), true);
+    ASSERT_NE(module.ptr(), nullptr);
+    Py::Object callable(PyObject_GetAttrString(module.ptr(), "_motionInterferenceLeaves"), true);
+    ASSERT_TRUE(PyCallable_Check(callable.ptr()));
+    Py::Object host(assembly->getPyObject(), true);
+    ASSERT_NE(host.ptr(), nullptr);
+    Py::Object args(PyTuple_Pack(1, host.ptr()), true);
+    ASSERT_NE(args.ptr(), nullptr);
+    struct Disarm
+    {
+        AssemblyWithThrowingVisibility* assembly;
+        ~Disarm() { assembly->failure = AssemblyWithThrowingVisibility::Failure::None; }
+    } disarm {assembly};
+    using Failure = AssemblyWithThrowingVisibility::Failure;
+    const struct
+    {
+        Failure failure;
+        PyObject* exception;
+        const char* message;
+    } cases[] = {
+        {Failure::Standard, PyExc_RuntimeError, "test visibility failure"},
+        {Failure::FreeCAD, PyExc_RuntimeError, "test Base failure"},
+        {Failure::OpenCascade, PyExc_RuntimeError, "test OCC failure"},
+        {Failure::Unknown, PyExc_RuntimeError, "Unknown C++ exception in Assembly motion binding"},
+        {Failure::PendingPython, PyExc_ValueError, "pending Python failure"},
+        {Failure::Python, PyExc_ValueError, "original Python failure"},
+    };
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.message);
+        assembly->failure = test.failure;
+        PyObject* result = PyObject_CallObject(callable.ptr(), args.ptr());
+        EXPECT_EQ(result, nullptr);
+        Py_XDECREF(result);
+        EXPECT_TRUE(PyErr_ExceptionMatches(test.exception));
+        PyObject* type = nullptr;
+        PyObject* value = nullptr;
+        PyObject* traceback = nullptr;
+        PyErr_Fetch(&type, &value, &traceback);
+        const Base::ScopeGuard clearError([&] {
+            Py_XDECREF(type);
+            Py_XDECREF(value);
+            Py_XDECREF(traceback);
+        });
+        ASSERT_NE(value, nullptr);
+        Py::Object message(PyObject_Str(value), true);
+        ASSERT_NE(message.ptr(), nullptr);
+        EXPECT_STREQ(PyUnicode_AsUTF8(message.ptr()), test.message);
+    }
+}
 
 TEST_F(InterferenceScanTest, runScanDetectsPenetrationOnSnapshotLeaves)
 {
@@ -1218,6 +1346,56 @@ TEST_F(InterferenceScanTest, resolveSelectedComponentUsesFirstOccurrenceUnderRoo
     EXPECT_EQ(spoolOcc.occurrencePrefix, "AssemblySpool.");
 }
 
+TEST_F(InterferenceScanTest, selectedPairResolvesForeignSourceAndLocalComponent)
+{
+    using namespace Assembly;
+    ScopedExternalDocument external("asmSelectionSource", "Selection Source");
+    ASSERT_NE(external.doc(), nullptr);
+    auto* source = makeBox(external.doc(), "ForeignSource", Base::Vector3d(), 10, 10, 10);
+    auto* local = makeBox(_doc, "LocalComponent", Base::Vector3d(), 10, 10, 10);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(local, nullptr);
+    ScopedSavedOwnerPath ownerPath;
+    ownerPath.assign(_doc, std::string("/tmp/") + _docName + "_selection.FCStd");
+    ScopedSavedOwnerPath sourcePath;
+    sourcePath.assign(external.doc(), std::string("/tmp/") + external.name() + "_selection.FCStd");
+    ASSERT_TRUE(_doc->save());
+    ASSERT_TRUE(external.doc()->save());
+
+    auto ownedInstance = std::make_unique<LinkWithObservedSelection>();
+    auto* instance = ownedInstance.get();
+    ASSERT_TRUE(_doc->addObject(instance, "ForeignInstance"));
+    ownedInstance.release();
+    instance->setLink(-1, source);
+    _assembly->addObject(instance);
+    _assembly->addObject(local);
+    _doc->recompute();
+
+    instance->root = _assembly;
+    instance->selected = source;
+    instance->observe = true;
+    InterferenceComponentOccurrence occurrence;
+    const bool resolved = resolveInterferenceComponentOccurrence(_assembly, source, "Face1", occurrence);
+    instance->observe = false;
+    ASSERT_TRUE(resolved);
+    EXPECT_EQ(instance->rootAdmitted, true);
+    EXPECT_EQ(instance->selectedAdmitted, true);
+    EXPECT_EQ(occurrence.component, instance);
+    EXPECT_EQ(occurrence.occurrencePrefix, "ForeignInstance.");
+
+    instance->rootAdmitted.reset();
+    instance->selectedAdmitted.reset();
+    instance->observe = true;
+    const auto scope = resolveInterferenceSelectionScope(_assembly, {{source, "Face1"}, {local, "Face2"}});
+    instance->observe = false;
+    EXPECT_EQ(instance->rootAdmitted, true);
+    EXPECT_EQ(instance->selectedAdmitted, true);
+    ASSERT_EQ(scope.mode, InterferenceScanScopeMode::SelectedPair);
+    EXPECT_EQ(scope.subelementHandleCount, 2);
+    EXPECT_EQ(scope.first.occurrencePrefix, "ForeignInstance.");
+    EXPECT_EQ(scope.second.occurrencePrefix, "LocalComponent.");
+}
+
 TEST_F(InterferenceScanTest, ordinaryGroupPathPrefixAndPenetration)
 {
     auto* folder = freecad_cast<App::DocumentObjectGroup*>(
@@ -1927,6 +2105,22 @@ TEST_F(InterferenceScanTest, hostPrecedenceExactPairAndFallbacks)
 
     using Assembly::InterferenceSelectionHandle;
     using Assembly::InterferenceScanScopeMode;
+
+    // Each face belongs to a valid occurrence, but the two faces have no common host.
+    const std::vector<InterferenceSelectionHandle> disconnected {
+        {b1box, "Face1"},
+        {c1box, "Face1"}
+    };
+    EXPECT_EQ(Assembly::resolveInterferenceSelectionScope(rootB, {disconnected[0]})
+                  .distinctOccurrenceCount,
+              1);
+    EXPECT_EQ(Assembly::resolveInterferenceSelectionScope(rootC, {disconnected[1]})
+                  .distinctOccurrenceCount,
+              1);
+    EXPECT_EQ(Assembly::resolveInterferenceHostFromHandles(disconnected, nullptr), nullptr);
+    EXPECT_EQ(Assembly::resolveInterferenceHostFromHandles(disconnected, rootB), rootB);
+    EXPECT_FALSE(Assembly::resolveInterferenceSelectedPairRequest(disconnected, nullptr).valid());
+    EXPECT_FALSE(Assembly::resolveInterferenceSelectedPairRequest(disconnected, rootB).valid());
 
     auto expectSelectedPairActive = [](App::DocumentObject* host,
                                        const std::vector<InterferenceSelectionHandle>& handles) {
@@ -5571,4 +5765,153 @@ TEST_F(InterferenceScanTest, badClearanceSheetsAvoidHostLeafCollection)
     EXPECT_EQ(stats.hostLeafCollectionPasses, 0);
     EXPECT_EQ(stats.structuralOccurrenceTraversalPasses, 0);
     EXPECT_EQ(stats.leafShapeExtractions, 0);
+}
+
+TEST_F(InterferenceScanTest, selectedPairFromNestedRootPreservesSelectionOrder)
+{
+    auto* inner = _doc->addObject<App::Part>("NestedRoot");
+    auto* first = _doc->addObject<App::Part>("FirstComponent");
+    auto* second = _doc->addObject<App::Part>("SecondComponent");
+    auto* firstBox = makeBox(_doc, "FirstBox", Base::Vector3d(), 10, 10, 10);
+    auto* secondBox = makeBox(_doc, "SecondBox", Base::Vector3d(20, 0, 0), 10, 10, 10);
+    ASSERT_TRUE(inner && first && second && firstBox && secondBox);
+    first->addObject(firstBox);
+    second->addObject(secondBox);
+    inner->addObject(first);
+    inner->addObject(second);
+    _assembly->addObject(inner);
+    _doc->recompute();
+
+    using Assembly::InterferenceSelectionHandle;
+    for (const auto& handles : {
+             std::vector<InterferenceSelectionHandle> {
+                 {inner, "FirstComponent.FirstBox.Face1"},
+                 {inner, "SecondComponent.SecondBox.Face2"}},
+             std::vector<InterferenceSelectionHandle> {
+                 {inner, "SecondComponent.SecondBox.Face2"},
+                 {inner, "FirstComponent.FirstBox.Face1"}}}) {
+        auto* host = Assembly::resolveInterferenceHostFromHandles(handles, nullptr);
+        ASSERT_EQ(host, inner);
+        const auto scope = Assembly::resolveInterferenceSelectionScope(host, handles);
+        EXPECT_EQ(scope.mode, Assembly::InterferenceScanScopeMode::SelectedPair);
+        EXPECT_EQ(scope.subelementHandleCount, 2);
+        EXPECT_EQ(scope.distinctOccurrenceCount, 2);
+        const std::vector<std::string> prefixes {
+            scope.first.occurrencePrefix, scope.second.occurrencePrefix};
+        EXPECT_TRUE(std::ranges::is_permutation(
+            prefixes, std::vector<std::string> {"FirstComponent.", "SecondComponent."}));
+        EXPECT_EQ(scope.first.occurrencePrefix,
+                  handles.front().subName.starts_with("FirstComponent")
+                      ? "FirstComponent." : "SecondComponent.");
+        // For the outer root, both faces belong to the same nested occurrence.
+        const auto outerScope = Assembly::resolveInterferenceSelectionScope(_assembly, handles);
+        EXPECT_EQ(outerScope.mode, Assembly::InterferenceScanScopeMode::AllComponents);
+        EXPECT_EQ(outerScope.subelementHandleCount, 2);
+        EXPECT_EQ(outerScope.distinctOccurrenceCount, 1);
+
+        const auto request = Assembly::resolveInterferenceSelectedPairRequest(handles, nullptr);
+        ASSERT_TRUE(request.valid());
+        EXPECT_EQ(request.host, inner);
+        EXPECT_EQ(request.first.occurrencePrefix, scope.first.occurrencePrefix);
+        EXPECT_EQ(request.second.occurrencePrefix, scope.second.occurrencePrefix);
+
+        const auto editRequest = Assembly::resolveInterferenceSelectedPairRequest(handles, _assembly);
+        ASSERT_TRUE(editRequest.valid());
+        EXPECT_EQ(editRequest.host, inner);
+        EXPECT_EQ(editRequest.first.occurrencePrefix, scope.first.occurrencePrefix);
+        EXPECT_EQ(editRequest.second.occurrencePrefix, scope.second.occurrencePrefix);
+    }
+}
+
+TEST_F(InterferenceScanTest, resolveInterferenceHostKeepsParentAdmissionActive)
+{
+    class ObservedInterferencePart final: public App::Part
+    {
+    public:
+        Base::Type getTypeId() const override
+        {
+            if (observing) {
+                if (auto* doc = getDocument()) {
+                    ++typeIdCalls;
+                    if (!doc->collaborationService().closeAdmissionActive()) {
+                        sawUnadmittedAccess = true;
+                    }
+                }
+            }
+            return App::Part::getTypeId();
+        }
+
+        mutable bool observing {false};
+        mutable int typeIdCalls {0};
+        mutable bool sawUnadmittedAccess {false};
+    };
+
+    auto ownedRoot = std::make_unique<ObservedInterferencePart>();
+    auto* observedRoot = ownedRoot.get();
+    ASSERT_TRUE(_doc->addObject(observedRoot, "ObservedHostRoot"));
+    ownedRoot.release();
+
+    auto* compA = _doc->addObject<App::Part>("ObservedCompA");
+    auto* boxA = makeBox(_doc, "ObservedBoxA", Base::Vector3d(0, 0, 0), 10, 10, 10);
+    compA->addObject(boxA);
+    auto* compB = _doc->addObject<App::Part>("ObservedCompB");
+    auto* boxB = makeBox(_doc, "ObservedBoxB", Base::Vector3d(5, 0, 0), 10, 10, 10);
+    compB->addObject(boxB);
+    observedRoot->addObject(compA);
+    observedRoot->addObject(compB);
+    _doc->recompute();
+
+    observedRoot->typeIdCalls = 0;
+    observedRoot->sawUnadmittedAccess = false;
+    observedRoot->observing = true;
+    std::vector<Assembly::InterferenceSelectionHandle> handles {{compA, {}}, {compB, {}}};
+    auto* host = Assembly::resolveInterferenceHostFromHandles(handles, nullptr);
+    observedRoot->observing = false;
+    EXPECT_EQ(host, observedRoot);
+    EXPECT_GE(observedRoot->typeIdCalls, 2);
+    EXPECT_FALSE(observedRoot->sawUnadmittedAccess);
+    EXPECT_FALSE(_doc->collaborationService().closeAdmissionActive());
+}
+
+TEST_F(InterferenceScanTest, overlappingSolidBoundsPenetrationReportsZeroSolidDistance)
+{
+    const std::string path = App::Application::getHomePath() + "/tests/brepfiles/";
+    BRep_Builder builder;
+    TopoDS_Shape body;
+    TopoDS_Shape tool;
+    ASSERT_TRUE(BRepTools::Read(body, (path + "interference25158-body.brep").c_str(), builder));
+    ASSERT_TRUE(BRepTools::Read(tool, (path + "interference25158-tool.brep").c_str(), builder));
+
+    auto* bodyFeature = _doc->addObject<Part::Feature>("OverlapBody");
+    bodyFeature->Shape.setValue(body);
+    auto* toolFeature = _doc->addObject<Part::Feature>("OverlapTool");
+    toolFeature->Shape.setValue(tool);
+    _assembly->addObject(bodyFeature);
+    _assembly->addObject(toolFeature);
+    _doc->recompute();
+
+    const auto leavesA =
+        Assembly::collectInterferenceLeavesUnderPrefix(_assembly, "OverlapBody.", true);
+    const auto leavesB =
+        Assembly::collectInterferenceLeavesUnderPrefix(_assembly, "OverlapTool.", true);
+    ASSERT_EQ(leavesA.size(), 1u);
+    ASSERT_EQ(leavesB.size(), 1u);
+
+    Assembly::InterferenceScanOptions options;
+    options.measureSelectedPairDistances = true;
+    const auto result = Assembly::runInterferenceScanBetweenLeafSets(leavesA, leavesB, options);
+    ASSERT_TRUE(result.complete);
+    EXPECT_EQ(result.counts.penetrations, 1);
+    ASSERT_EQ(result.pairs.size(), 1u);
+    const auto& pair = result.pairs.front();
+    EXPECT_TRUE(pair.distanceMeasured);
+    EXPECT_EQ(pair.solidDetection.kind, Part::InterferenceKind::Penetration);
+    EXPECT_GT(pair.solidDetection.overlapVolume, 1.0);
+    EXPECT_TRUE(std::isfinite(pair.solidDetection.minimumDistance));
+    EXPECT_GE(pair.solidDetection.minimumDistance, 0.0);
+    EXPECT_LE(pair.solidDetection.minimumDistance, Precision::Confusion());
+    EXPECT_EQ(pair.detection.kind, Part::InterferenceKind::Penetration);
+    EXPECT_TRUE(std::isfinite(pair.detection.minimumDistance));
+    EXPECT_GE(pair.detection.minimumDistance, 0.0);
+    EXPECT_LE(pair.detection.minimumDistance, Precision::Confusion());
 }

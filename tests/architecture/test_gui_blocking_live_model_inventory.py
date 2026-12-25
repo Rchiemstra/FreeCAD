@@ -3174,6 +3174,15 @@ class RepositoryInventoryTests(unittest.TestCase):
             f"expected finding {path}:{line} ({category})",
         )
 
+    def _assert_statement_site(self, path: str, statement: str, category: str) -> None:
+        source = (REPOSITORY_ROOT / path).read_text(encoding="utf-8")
+        matches = [
+            line for line, text in enumerate(source.splitlines(), 1)
+            if text.strip() == statement
+        ]
+        self.assertEqual(len(matches), 1, f"expected one statement in {path}: {statement}")
+        self._assert_site(path, matches[0], category)
+
     def test_thread_wait_instance_join_found(self) -> None:
         self._assert_site("src/Gui/Quarter/SensorManager.cpp", 82, "thread-waits")
 
@@ -3198,7 +3207,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         self._assert_gui_application_wait("connected = socket.waitForConnected(timeout / 2);")
 
     def test_thread_wait_condition_wait_found(self) -> None:
-        self._assert_site("src/Gui/SplashScreen.cpp", 161, "thread-waits")
+        self._assert_site("src/Gui/SplashScreen.cpp", 170, "thread-waits")
 
     def test_worker_thread_self_wait_is_excluded(self) -> None:
         key = ("src/Gui/Quarter/SignalThread.cpp", 71, "thread-waits")
@@ -3219,11 +3228,19 @@ class RepositoryInventoryTests(unittest.TestCase):
         self._assert_site("src/Mod/PartDesign/Gui/TaskFeaturePick.cpp", 298, "live-app-dereference")
 
     def test_getDocuments_live_dereference_found(self) -> None:
-        self._assert_site("src/Gui/CommandDoc.cpp", 2197, "live-app-dereference")
+        self._assert_statement_site(
+            "src/Gui/CommandDoc.cpp",
+            "for (auto doc : App::GetApplication().getDocuments()) {",
+            "live-app-dereference",
+        )
 
     def test_decoded_cpp_command_payload_sites_found(self) -> None:
+        self._assert_statement_site(
+            "src/Gui/CommandDoc.cpp",
+            'doCommand(Command::App, "App.ActiveDocument.restore()");',
+            "live-app-dereference",
+        )
         for path, line, category in (
-            ("src/Gui/CommandDoc.cpp", 1021, "live-app-dereference"),
             ("src/Mod/CAM/Gui/Command.cpp", 123, "live-app-dereference"),
             # Alias edit. The recompute on the next line is requestDocumentRecompute.
             ("src/Mod/Spreadsheet/Gui/SpreadsheetView.cpp", 441, "live-app-dereference"),

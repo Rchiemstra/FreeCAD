@@ -172,11 +172,23 @@ std::string canonicalizeAndSign(App::DocumentRecomputeRequest& request)
         throw std::invalid_argument("recompute plan contains a dependency cycle");
     }
 
+    std::ranges::sort(
+        request.expectedRevisions,
+        [](const auto& left, const auto& right) { return left.key < right.key; });
+
     std::string signature;
-    signature.reserve(bytes + request.features.size() * 32);
+    signature.reserve(bytes + request.features.size() * 32
+                      + request.expectedRevisions.size() * 24);
     appendField(signature, request.coalescingKey);
     signature.push_back(request.refreshRevisionFenceAfterEachCommit ? '1' : '0');
     signature.push_back('\n');
+    for (const auto& observation : request.expectedRevisions) {
+        appendField(signature,
+                    std::to_string(static_cast<int>(observation.key.kind)));
+        appendField(signature, observation.key.subject);
+        appendField(signature, observation.key.propertyName);
+        appendField(signature, std::to_string(observation.revision));
+    }
     for (const auto& feature : request.features) {
         appendField(signature, feature.featureId);
         appendField(signature, feature.operationId);
@@ -208,6 +220,7 @@ struct DocumentRecomputeCoordinator::Job
         DocumentRecomputeFeatureState state {DocumentRecomputeFeatureState::Waiting};
         std::optional<PreparedEditExecutionId> executionId;
         std::unique_ptr<PreparedEdit> pendingPreparedEdit;
+        std::vector<DocumentRevisionConflict> conflicts;
         std::string diagnostic;
         bool executed {true};
     };
@@ -218,6 +231,7 @@ struct DocumentRecomputeCoordinator::Job
     std::string signature;
     std::string sessionId;
     std::map<std::string, Node> nodes;
+    std::vector<DocumentRevisionObservation> expectedRevisions;
     bool refreshRevisionFenceAfterEachCommit {false};
     bool cancelRequested {false};
     bool sessionFinalized {false};
@@ -407,12 +421,14 @@ DocumentRecomputeId DocumentRecomputeCoordinator::submit(
         job->sessionId = sessionId;
         job->refreshRevisionFenceAfterEachCommit =
             request.refreshRevisionFenceAfterEachCommit;
+        job->expectedRevisions = std::move(request.expectedRevisions);
         for (auto& feature : request.features) {
             const std::string featureId = feature.featureId;
             job->nodes.emplace(featureId,
                                Job::Node {.request = std::move(feature),
                                           .executionId = std::nullopt,
                                           .pendingPreparedEdit = nullptr,
+                                          .conflicts = {},
                                           .diagnostic = {}});
         }
         if (job->nodes.empty()) {
@@ -439,6 +455,7 @@ void DocumentRecomputeCoordinator::scheduleReady(const DocumentRecomputeId id)
     while (true) {
         std::optional<DocumentRecomputeFeatureRequest> request;
         std::string sessionId;
+        std::vector<DocumentRevisionObservation> expectedRevisions;
         std::string selectedFeature;
         {
             std::lock_guard stateLock(_stateMutex);
@@ -504,6 +521,7 @@ void DocumentRecomputeCoordinator::scheduleReady(const DocumentRecomputeId id)
                 selectedFeature = ready->first;
                 request = ready->second.request;
                 sessionId = job.sessionId;
+                expectedRevisions = job.expectedRevisions;
             }
             else if (!changed) {
                 break;
@@ -518,7 +536,8 @@ void DocumentRecomputeCoordinator::scheduleReady(const DocumentRecomputeId id)
             const auto executionId = _service.prepareEditAsync(sessionId,
                                                                request->operationId,
                                                                request->intent,
-                                                               request->provenance);
+                                                               request->provenance,
+                                                               expectedRevisions);
             // cancelPreparedEdit() drops a document lifecycle pin, and that
             // notifies the execution lane under its mutex. trySubmit() holds
             // the lane mutex while reserving an id under _stateMutex, so
@@ -862,7 +881,7 @@ bool DocumentRecomputeCoordinator::poll(const DocumentRecomputeId id)
             node.state = DocumentRecomputeFeatureState::Committing;
             node.diagnostic = commit.message;
             node.executed = false;
-            changed = true;
+            // A retained payload made no progress; other nodes may have changed.
             // Return to the owner pump so GUI refresh and cancellation can
             // progress. The next poll revalidates session, lifetime and revision.
             continue;
@@ -883,6 +902,16 @@ bool DocumentRecomputeCoordinator::poll(const DocumentRecomputeId id)
             auto& node = job.nodes.at(featureId);
             node.diagnostic = commit.message;
             node.executed = recomputeExecuted;
+            node.conflicts = commit.conflicts;
+            if (commit.status == DocumentCommitStatus::Committed) {
+                for (const auto& published : commit.publishedRevisions) {
+                    for (auto& expected : job.expectedRevisions) {
+                        if (expected.key == published.key) {
+                            expected.revision = published.revision;
+                        }
+                    }
+                }
+            }
             switch (commit.status) {
                 case DocumentCommitStatus::Committed:
                     node.state = recomputeSucceeded
@@ -1062,7 +1091,11 @@ std::optional<DocumentRecomputeSnapshot> DocumentRecomputeCoordinator::statusLoc
              node.state,
              node.diagnostic,
              node.executed,
-             node.request.ownerThreadExecution});
+             node.request.ownerThreadExecution,
+             node.conflicts});
+        snapshot.conflicts.insert(snapshot.conflicts.end(),
+                                  node.conflicts.begin(),
+                                  node.conflicts.end());
         if (node.request.ownerThreadExecution) {
             ++snapshot.ownerThreadFeatures;
         }

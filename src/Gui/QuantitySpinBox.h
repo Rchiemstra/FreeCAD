@@ -80,6 +80,9 @@ public:
     /// quantity or returns false if the input is a unparsable string or has a wrong unit.
     bool hasValidInput() const;
 
+    /// Validate and commit pending text before an enclosing editor closes.
+    void validateInput() override;
+
     /** Sets the Unit this widget is working with.
      *  After setting the Unit the widget will only accept
      *  user input with this unit type. Or if the user input
@@ -204,7 +207,6 @@ private:
         ReformatEditor
     };
 
-    void validateInput() override;
     void commitQuantity(Base::Quantity quantity, TextPolicy textPolicy, bool notify);
     void updateText(const Base::Quantity&);
     void updateEdit(const QString& text);

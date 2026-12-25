@@ -22,8 +22,6 @@
  *                                                                         *
  ***************************************************************************/
 
-#include <limits>
-
 #include "Decimation.h"
 #include "MeshKernel.h"
 #include "Simplify.h"
@@ -66,7 +64,9 @@ void MeshSimplify::simplify(float tolerance, float reduction)
     int target_count = static_cast<int>(static_cast<float>(facets.size()) * (1.0F - reduction));
 
     // Simplification starts
-    alg.simplify_mesh(target_count, tolerance);
+    // Quadric errors are measured in squared-distance units. Widen before squaring.
+    const double limit = tolerance > 0.0F ? static_cast<double>(tolerance) * tolerance : 0.0;
+    alg.simplify_mesh(target_count, limit);
 
     // Simplification done
     MeshPointArray new_points;
@@ -125,7 +125,7 @@ void MeshSimplify::simplify(int targetSize)
     }
 
     // Simplification starts
-    alg.simplify_mesh(targetSize, std::numeric_limits<float>::max());
+    alg.simplify_mesh(targetSize, 0.0);
 
     // Simplification done
     MeshPointArray new_points;

@@ -5,10 +5,12 @@
 #include <App/Application.h>
 #include <App/CollaborativeOperation.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/FeatureTest.h>
 #include <App/GenericIsolatedRecompute.h>
+#include <App/Link.h>
 #include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
@@ -16,6 +18,7 @@
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/DocumentP.h>
 #include <App/private/RecomputeBacklinkTarget.h>
+#include <App/private/RecomputeWaitBackoff.h>
 #include <fastsignals/connection.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
@@ -61,6 +64,21 @@ namespace
 {
 
 using namespace std::chrono_literals;
+
+TEST(RecomputeWaitBackoffTest, SleepsOnlyOnIdlePollsAndResetsAfterProgress)
+{
+    App::Internal::RecomputeWaitBackoff backoff;
+    std::vector<std::pair<std::size_t, std::chrono::microseconds>> sleeps;
+    const std::vector<bool> polls {true, true, false, false, false, false, false, false,
+                                   true, true, false, false};
+    for (std::size_t i = 0; i < polls.size(); ++i) {
+        backoff.afterPoll(polls[i], [&](auto delay) { sleeps.emplace_back(i, delay); });
+    }
+    const std::vector<std::pair<std::size_t, std::chrono::microseconds>> expected {
+        {2, 125us}, {3, 250us}, {4, 500us}, {5, 1000us}, {6, 2000us},
+        {7, 2000us}, {10, 125us}, {11, 250us}};
+    EXPECT_EQ(sleeps, expected);
+}
 
 constexpr std::string_view BlockingRecomputeOperationType =
     "FreeCAD.Tests.BlockingRecomputeHandle";
@@ -489,6 +507,64 @@ TEST_F(RecomputeHandleTest, zeroTimeoutObservesNonterminalWorkAndCancellationTer
     EXPECT_FALSE(handle->cancel("already terminal"));
 }
 
+TEST_F(RecomputeHandleTest, concurrentLongWaitDoesNotExtendShorterWaitTimeout)
+{
+    auto handle = blockingHandle();
+    ASSERT_TRUE(_blocking->waitUntilStarted());
+
+    std::jthread longWaiter([&] {
+        static_cast<void>(handle->wait(tests::scaledTimeout(5s)));
+    });
+    // Let the long waiter occupy the owner with a wait round.
+    std::this_thread::sleep_for(tests::scaledTimeout(100ms));
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool shortReturned {false};
+    App::DocumentRecomputeSnapshot shortSnapshot;
+    std::jthread shortWaiter([&] {
+        const auto snapshot = handle->wait(tests::scaledTimeout(50ms));
+        {
+            std::lock_guard lock(mutex);
+            shortSnapshot = snapshot;
+            shortReturned = true;
+        }
+        changed.notify_all();
+    });
+    bool returnedWithinBudget = false;
+    {
+        std::unique_lock lock(mutex);
+        returnedWithinBudget = changed.wait_for(
+            lock, tests::scaledTimeout(400ms), [&] { return shortReturned; });
+    }
+
+    _blocking->release();
+    longWaiter.join();
+    shortWaiter.join();
+
+    EXPECT_TRUE(returnedWithinBudget)
+        << "the short wait was held behind the long waiter's timeout";
+    EXPECT_FALSE(shortSnapshot.terminal());
+}
+
+TEST_F(RecomputeHandleTest, waitReportsClosedSnapshotAfterCoordinatorEvictsPlan)
+{
+    const auto id = _document->recomputeCoordinator().submit({});
+    App::RecomputeHandle handle(*_document, id);
+    for (int attempt = 0;
+         attempt < 256 && _document->recomputeCoordinator().status(id).has_value();
+         ++attempt) {
+        static_cast<void>(_document->recomputeCoordinator().submit({}));
+    }
+    ASSERT_FALSE(_document->recomputeCoordinator().status(id).has_value());
+
+    const auto snapshot = handle.wait(0ms);
+    EXPECT_EQ(snapshot.id, id);
+    EXPECT_TRUE(snapshot.terminal());
+    EXPECT_EQ(snapshot.state, App::DocumentRecomputeState::Cancelled);
+    EXPECT_EQ(snapshot.diagnostic, "recompute document is no longer live");
+}
+
 TEST_F(RecomputeHandleTest, canonicalSaveRefusesActiveRecomputeWithoutReplacingTheFile)
 {
     auto* feature = _document->addObject<App::FeatureTestColumn>("PendingSaveFeature");
@@ -596,6 +672,81 @@ TEST_F(RecomputeHandleTest, activeRecomputeInUnrelatedDocumentDoesNotBlockTarget
 
     ASSERT_TRUE(handle->cancel("unrelated save regression complete"));
     EXPECT_EQ(handle->wait(tests::scaledTimeout(3s)).state, App::DocumentRecomputeState::Cancelled);
+}
+
+TEST_F(RecomputeHandleTest, saveAdmitsPersistentDependenciesBeforeInspectingThem)
+{
+    auto* source = _document->addObject<App::FeatureTest>("ExternalSource");
+    ASSERT_NE(source, nullptr);
+    _dependencyPath = std::filesystem::temp_directory_path()
+        / (_documentName + "-admission-source.FCStd");
+    ASSERT_EQ(_document->saveAsWithOutcome(_dependencyPath.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+
+    const std::string targetName =
+        App::GetApplication().getUniqueDocumentName("admissionSaveTarget");
+    auto* target = App::GetApplication().newDocument(targetName.c_str(), "Admission target");
+    ASSERT_NE(target, nullptr);
+    struct CloseTarget
+    {
+        const std::string& name;
+        App::Document* document;
+        ~CloseTarget()
+        {
+            if (App::GetApplication().getDocument(name.c_str()) == document) {
+                App::GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } closeTarget {targetName, target};
+    auto* consumer = target->addObject<App::FeatureTest>("Consumer");
+    ASSERT_NE(consumer, nullptr);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        consumer->addDynamicProperty("App::PropertyXLink", "ExternalSource"));
+    ASSERT_NE(link, nullptr);
+    _savePath = std::filesystem::temp_directory_path() / (targetName + ".FCStd");
+
+    struct ScopedSeal
+    {
+        std::shared_ptr<App::Internal::CollaborationServiceLifetimeGate> gate;
+        bool wasSealed;
+        explicit ScopedSeal(std::shared_ptr<App::Internal::CollaborationServiceLifetimeGate> value)
+            : gate(std::move(value))
+        {
+            std::lock_guard lock(gate->mutex);
+            wasSealed = gate->sealed;
+            gate->sealed = true;
+        }
+        ~ScopedSeal()
+        {
+            std::lock_guard lock(gate->mutex);
+            gate->sealed = wasSealed;
+            gate->changed.notify_all();
+        }
+    };
+    const auto gate = App::propertyLinkLifetimeGate(_document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    {
+        const ScopedSeal seal(gate);
+        const auto unrelated = target->saveAsWithOutcome(_savePath.string().c_str());
+        EXPECT_EQ(unrelated.disposition, App::DocumentSaveDisposition::Written)
+            << unrelated.message;
+    }
+    ASSERT_NO_THROW(link->setValue(source));
+    const auto canonicalBytes = readFileBytes(_savePath);
+    ASSERT_FALSE(canonicalBytes.empty());
+    {
+        const ScopedSeal seal(gate);
+        const auto refused = target->saveWithOutcome();
+        EXPECT_EQ(refused.disposition, App::DocumentSaveDisposition::Failed);
+        EXPECT_EQ(refused.errorCode, "DEPENDENCY_UNAVAILABLE");
+        EXPECT_FALSE(refused.fileWritten);
+        EXPECT_FALSE(refused.lastCanonicalSaveFailed);
+        EXPECT_EQ(readFileBytes(_savePath), canonicalBytes);
+    }
+    const auto retried = target->saveWithOutcome();
+    EXPECT_EQ(retried.disposition, App::DocumentSaveDisposition::Written) << retried.message;
+    EXPECT_TRUE(retried.fileWritten);
+    EXPECT_TRUE(App::GetApplication().closeDocument(targetName.c_str()));
 }
 
 TEST_F(RecomputeHandleTest,
@@ -1272,6 +1423,28 @@ App::PropertyLink* addLink(App::DocumentObject* host, const char* name)
 
 }  // namespace
 
+TEST_F(RecomputeHandleTest, RootObjectsCountForeignBacklinksAndSerializeWriters)
+{
+    auto* target = _document->addObject<App::DocumentObject>("RootTarget");
+    ASSERT_NE(target, nullptr);
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("rootForeign");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "Foreign");
+    ASSERT_NE(foreign, nullptr);
+    auto* foreignOwner = foreign->addObject<App::DocumentObject>("ForeignOwner");
+    ASSERT_NE(foreignOwner, nullptr);
+    target->_addBackLink(foreignOwner);
+    std::vector<App::DocumentObject*> roots;
+    const auto observation = pauseDuringAdjacencyRead(
+        [&] { roots = _document->getRootObjects(); }, false, foreignOwner, false);
+    EXPECT_TRUE(observation.entered);
+    EXPECT_TRUE(observation.excluded);
+    EXPECT_EQ(std::ranges::find(roots, target), roots.end());
+    target->_removeBackLink(foreignOwner);
+    roots = _document->getRootObjects();
+    EXPECT_NE(std::ranges::find(roots, target), roots.end());
+    App::GetApplication().closeDocument(foreignName.c_str());
+}
+
 TEST_F(RecomputeHandleTest, LocalBacklinkSnapshotExcludesForeignOwnersAndSerializesWriters)
 {
     auto* target = _document->addObject<App::DocumentObject>("LocalSnapshotTarget");
@@ -1588,4 +1761,112 @@ TEST_F(RecomputeHandleTest, RecursiveTraversalSkipsDetachedAndExpiredBacklinks)
 
     source->_removeBackLink(first);
     source->_removeBackLinkProp("From", first, "To");
+}
+
+TEST_F(RecomputeHandleTest, RootsIgnoreOnlyLinkParentsAcrossDocumentsAndUndo)
+{
+    auto* target = _document->addObject<App::FeatureTest>("RootTarget");
+    ASSERT_NE(target, nullptr);
+    const auto foreignName = App::GetApplication().getUniqueDocumentName("rootForeign");
+    auto* foreign = App::GetApplication().newDocument(foreignName.c_str(), "Foreign");
+    ASSERT_NE(foreign, nullptr);
+    struct CloseForeign {
+        std::string name;
+        ~CloseForeign()
+        {
+            if (App::GetApplication().getDocument(name.c_str())) {
+                App::GetApplication().closeDocument(name.c_str());
+            }
+        }
+    } closeForeign {foreignName};
+
+    _document->FileName.setValue(App::Application::getTempFileName("root-target.FCStd"));
+    foreign->FileName.setValue(App::Application::getTempFileName("root-foreign.FCStd"));
+    auto isRoot = [&] {
+        const auto roots = _document->getRootObjectsIgnoreLinks();
+        return std::ranges::find(roots, target) != roots.end();
+    };
+    auto isOrdinaryRoot = [&] {
+        const auto roots = _document->getRootObjects();
+        return std::ranges::find(roots, target) != roots.end();
+    };
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+
+    auto* appLink = foreign->addObject<App::Link>("LinkParent");
+    ASSERT_NE(appLink, nullptr);
+    auto* firstLink = dynamic_cast<App::PropertyLinkGlobal*>(
+        appLink->addDynamicProperty("App::PropertyLinkGlobal", "FirstReference"));
+    ASSERT_NE(firstLink, nullptr);
+    firstLink->setAllowExternal(true);
+    firstLink->setValue(target);
+    auto* secondLink = dynamic_cast<App::PropertyLinkGlobal*>(
+        appLink->addDynamicProperty("App::PropertyLinkGlobal", "SecondReference"));
+    ASSERT_NE(secondLink, nullptr);
+    secondLink->setAllowExternal(true);
+    secondLink->setValue(target);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+    firstLink->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot()); // the second edge remains
+    firstLink->setValue(target);
+
+    const std::string appLinkName = appLink->getNameInDocument();
+    foreign->openTransaction("remove linked parent");
+    foreign->removeObject(appLinkName.c_str());
+    EXPECT_EQ(foreign->getObject(appLinkName.c_str()), nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+    foreign->abortTransaction();
+    ASSERT_EQ(foreign->getObject(appLinkName.c_str()), appLink);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+
+    firstLink->setValue(nullptr);
+    secondLink->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+    appLink->LinkedObject.setValue(target);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+    appLink->LinkedObject.setValue(nullptr);
+    EXPECT_TRUE(isOrdinaryRoot());
+
+    auto* parent = foreign->addObject<App::FeatureTest>("PlainParent");
+    ASSERT_NE(parent, nullptr);
+    auto* property = dynamic_cast<App::PropertyLinkGlobal*>(
+        parent->addDynamicProperty("App::PropertyLinkGlobal", "ExternalReference"));
+    ASSERT_NE(property, nullptr);
+    property->setAllowExternal(true);
+    property->setValue(target);
+    EXPECT_FALSE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+
+    foreign->openTransaction("clear external reference");
+    property->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    foreign->abortTransaction();
+    EXPECT_EQ(property->getValue(), target);
+    EXPECT_FALSE(isRoot());
+    property->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    EXPECT_TRUE(isOrdinaryRoot());
+
+    auto* localLink = _document->addObject<App::Link>("LocalLinkParent");
+    ASSERT_NE(localLink, nullptr);
+    localLink->LinkedObject.setValue(target);
+    EXPECT_TRUE(isRoot());
+    EXPECT_FALSE(isOrdinaryRoot());
+    auto* localParent = _document->addObject<App::FeatureTest>("LocalPlainParent");
+    ASSERT_NE(localParent, nullptr);
+    auto* localReference = dynamic_cast<App::PropertyLink*>(
+        localParent->addDynamicProperty("App::PropertyLink", "LocalReference"));
+    ASSERT_NE(localReference, nullptr);
+    localReference->setValue(target);
+    EXPECT_FALSE(isRoot());
+    localReference->setValue(nullptr);
+    EXPECT_TRUE(isRoot());
+    localLink->LinkedObject.setValue(nullptr);
+    EXPECT_TRUE(isOrdinaryRoot());
 }

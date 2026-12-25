@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import os
 from pathlib import Path
 import re
 import sys
@@ -268,11 +269,13 @@ _BASELINE_HEADER = """\
 # program's name goes before it. The memcheck step prints entries that are new
 # or have grown and does not fail on them: find out why, fix what is a leak, and
 # add only what is explained. To regenerate from the reports of one or more runs:
-#   check-valgrind-results.py possibly-lost --reports DIR... --output FILE
+#   check-valgrind-results.py possibly-lost --build-dir DIR --reports DIR... --output FILE
+# Supply the original build directory path recorded in the reports.
 """
 
 
-def write_baseline(reports: list[Path], output: Path) -> int:
+def write_baseline(reports: list[Path], output: Path, build_dir: Path) -> int:
+    build_dir = Path(os.path.abspath(build_dir))
     programs: dict[str, dict[str, tuple[int, ET.Element]]] = {}
     for directory in reports:
         for path in _valgrind_reports(directory):
@@ -281,6 +284,8 @@ def write_baseline(reports: list[Path], output: Path) -> int:
                 continue
             try:
                 root = parse_report(path)
+                if not recorded_build_executable(root, path, build_dir):
+                    continue
             except ReportError as exc:
                 print(f"skipped: {exc}", file=sys.stderr)
                 continue
@@ -335,9 +340,18 @@ def report_possibly_lost(
         print(f"possibly lost: {len(suspects)} new or increased entries need a look")
 
 
+def checked_build_dir(build_dir: Path | None) -> Path:
+    if build_dir is None or not build_dir.is_dir():
+        raise ReportError("Memcheck requires an existing --build-dir")
+    return build_dir.resolve(strict=True)
+
+
 def check_inventory(
-    tool: str, reports: Path, expected: list[str], baseline: dict[str, dict[str, int]] | None = None
+    tool: str, reports: Path, expected: list[str], baseline: dict[str, dict[str, int]] | None = None,
+    build_dir: Path | None = None,
 ) -> int:
+    if tool == "memcheck":
+        build_dir = checked_build_dir(build_dir)
     failures = 0
     reachable_lines = []
     possible: dict[str, dict[str, tuple[int, ET.Element]]] = {}
@@ -351,9 +365,16 @@ def check_inventory(
         reachable: list[str] = []
         supps: list[str] = []
         broken = False
+        in_scope = 0
         for path in paths:
             try:
                 root = parse_report(path)
+                if tool == "memcheck":
+                    exe = report_executable(root, path)
+                    if not exe.is_relative_to(build_dir):
+                        print(f"{name}: system helper {exe} (report {path.name})")
+                        continue
+                    in_scope += 1
             except ReportError as exc:
                 print(f"FATAL: {exc}", file=sys.stderr)
                 broken = True
@@ -366,20 +387,24 @@ def check_inventory(
                 merge_possibly_lost(possible.setdefault(name, {}), possibly_lost(root))
             else:
                 kinds.extend(evaluate_helgrind(root))
+        if tool == "memcheck" and not in_scope:
+            print(f"FATAL: {name}: no report for an executable under {build_dir}", file=sys.stderr)
+            broken = True
+        report_count = in_scope if tool == "memcheck" else len(paths)
         if tool == "memcheck":
-            reachable_lines.append(f"{name}: reachable={len(reachable)} reports={len(paths)}")
+            reachable_lines.append(f"{name}: reachable={len(reachable)} reports={report_count}")
         if broken:
             failures += 1
             continue
         if kinds:
             print(
                 f"FATAL: {name}: {len(kinds)} unsuppressed {tool} error(s) "
-                f"across {len(paths)} report(s): {sorted(set(kinds))}",
+                f"across {report_count} report(s): {sorted(set(kinds))}",
                 file=sys.stderr,
             )
             failures += 1
         else:
-            print(f"{name}: {tool} errors=0 reports={len(paths)} suppressions={len(supps)}")
+            print(f"{name}: {tool} errors=0 reports={report_count} suppressions={len(supps)}")
             for line in supps:
                 print(f"  suppression {line}")
     if tool == "memcheck":
@@ -395,6 +420,37 @@ def check_inventory(
     return 0
 
 
+def recorded_executable(root: ET.Element, report: Path) -> Path:
+    """Read the uniquely identified executable path from the report."""
+    args = root.findall("./args")
+    argv = args[0].findall("./argv") if len(args) == 1 else []
+    exes = argv[0].findall("./exe") if len(argv) == 1 else []
+    text = exes[0].text.strip() if len(exes) == 1 and exes[0].text else ""
+    exe = Path(text)
+    if not text or not exe.is_absolute() or len(exes[0]) != 0:
+        raise ReportError(f"{report}: missing or ambiguous executable provenance")
+    return exe
+
+
+def recorded_build_executable(root: ET.Element, report: Path, build_dir: Path) -> bool:
+    # Archived reports outlive the fetched build. Compare path components
+    # without resolving links or requiring the original filesystem.
+    exe = Path(os.path.normpath(recorded_executable(root, report)))
+    return exe.is_relative_to(build_dir)
+
+
+def report_executable(root: ET.Element, report: Path) -> Path:
+    """Resolve the uniquely identified executable for the live inventory."""
+    exe = recorded_executable(root, report)
+    try:
+        exe = exe.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ReportError(f"{report}: cannot resolve executable {exe}: {exc}") from exc
+    if not exe.is_file():
+        raise ReportError(f"{report}: executable is not a file: {exe}")
+    return exe
+
+
 def _frame_line(frame: ET.Element) -> str:
     function = _text(frame, "fn") or "??"
     filename = _text(frame, "file")
@@ -405,13 +461,14 @@ def _frame_line(frame: ET.Element) -> str:
     return f"{function} {obj}".strip()
 
 
-def summarize_reports(reports: Path, name: str | None, limit: int) -> int:
+def summarize_reports(reports: Path, name: str | None, limit: int, build_dir: Path) -> int:
     """Print a short stack for each error that fails, so a failed step keeps evidence.
 
     The worker log is redirected, and --xml=yes omits the text report. The
     process then exits before the inventory checker runs, and the report
     directory is removed. This summary is what remains in the CI log.
     """
+    build_dir = Path(os.path.abspath(build_dir))
     if name:
         paths = _valgrind_reports(reports, name)
     else:
@@ -423,6 +480,8 @@ def summarize_reports(reports: Path, name: str | None, limit: int) -> int:
     for path in paths:
         try:
             root = parse_report(path)
+            if _text(root, "tool") == "memcheck" and not recorded_build_executable(root, path, build_dir):
+                continue
         except ReportError as exc:
             print(f"VALGRIND-FRAME {path.name}: {exc}", file=sys.stderr)
             continue
@@ -474,8 +533,10 @@ def main(argv: list[str] | None = None) -> int:
     inventory.add_argument("--reports", type=Path, required=True)
     inventory.add_argument("--expect", type=Path, required=True)
     inventory.add_argument("--possibly-lost-baseline", type=Path)
+    inventory.add_argument("--build-dir", type=Path)
 
     possible = sub.add_parser("possibly-lost")
+    possible.add_argument("--build-dir", type=Path, required=True)
     possible.add_argument("--reports", type=Path, nargs="+", required=True)
     possible.add_argument("--output", type=Path, required=True)
 
@@ -488,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     targets.add_argument("--manifest", type=Path, required=True)
 
     summary = sub.add_parser("summarize")
+    summary.add_argument("--build-dir", type=Path, required=True)
     summary.add_argument("--reports", type=Path, required=True)
     summary.add_argument("--name")
     summary.add_argument("--limit", type=int, default=8)
@@ -498,12 +560,13 @@ def main(argv: list[str] | None = None) -> int:
             expected = load_expected(args.expect)
             baseline = args.possibly_lost_baseline
             return check_inventory(
-                args.tool, args.reports, expected, None if baseline is None else load_baseline(baseline)
+                args.tool, args.reports, expected, None if baseline is None else load_baseline(baseline),
+                args.build_dir,
             )
         if args.command == "possibly-lost":
-            return write_baseline(args.reports, args.output)
+            return write_baseline(args.reports, args.output, args.build_dir)
         if args.command == "summarize":
-            return summarize_reports(args.reports, args.name, args.limit)
+            return summarize_reports(args.reports, args.name, args.limit, args.build_dir)
         if args.command == "helgrind-targets":
             rows = load_helgrind_targets(args.manifest)
             for binary, filt, reason in rows:

@@ -173,6 +173,13 @@ struct CollaborationDeferredExternalRecompute
     std::weak_ptr<Internal::CollaborationServiceLifetimeGate> sourceLifetimeGate;
 };
 
+struct DocumentWriterGate
+{
+    std::mutex mutex;
+    std::thread::id exclusiveOwner {};
+    std::size_t activeWriterSpans {0};
+};
+
 // Pimpl class
 struct DocumentP
 {
@@ -239,6 +246,18 @@ struct DocumentP
     // FileName is intentionally transient and can be changed by legacy callers;
     // a different path must therefore never reuse the old clean savepoint.
     std::string canonicalSavePath;
+    // SHA-256 of the canonical file bytes at the last restore or durable save.
+    // A canonical save refuses to replace different bytes written by another
+    // program instead of silently clobbering them.
+    std::string canonicalFileSha256;
+    // Cached metadata for the canonical bytes described by canonicalFileSha256,
+    // so periodic external-change polling can skip hashing unchanged files.
+    // Synchronizes canonical file identity and metadata with GUI polling.
+    mutable std::mutex canonicalFileMetadataMutex;
+    // Defers external-change polls until save bookkeeping has finished.
+    unsigned int fileSavesInProgress {0};
+    std::int64_t canonicalFileSize {-1};
+    std::int64_t canonicalFileModifiedMs {-1};
     std::optional<TransactionFileChangeState> activeTransactionFileChanges;
     std::unordered_map<int, TransactionFileChangeState> transactionFileChanges;
     std::uint64_t nextFileChangeToken {1};
@@ -291,6 +310,7 @@ struct DocumentP
     // owning Document die first (the guard then never dereferences Document).
     std::shared_ptr<std::atomic<std::size_t>> propertyMutationFrameDepth =
         std::make_shared<std::atomic<std::size_t>>(0);
+    std::shared_ptr<DocumentWriterGate> writerGate;
     std::recursive_mutex collaborationCommitMutex;
     // Serializes commit-barrier graph/dependency mutations (exclusive lock)
     // against concurrent getMutationReadiness() -> mustExecute() readers (shared lock)
@@ -310,7 +330,9 @@ struct DocumentP
     std::bitset<32> StatusBits;
     unsigned int UndoMemSize {0};
     unsigned int UndoMaxStackSize {20};
-    unsigned int TransactionLock {0};
+    // Close admission reads this from the GUI thread while the owner thread
+    // acquires and releases it.
+    std::atomic<unsigned int> TransactionLock {0};
     // Close admission reads this from the GUI thread while the owner thread
     // acquires and releases it. It is independent of TransactionLock.
     std::atomic<unsigned int> closeExclusionDepth {0};

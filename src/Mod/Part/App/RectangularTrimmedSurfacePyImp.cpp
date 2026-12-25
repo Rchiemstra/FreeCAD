@@ -25,7 +25,7 @@
 #include <Geom_RectangularTrimmedSurface.hxx>
 
 
-#include "OCCError.h"
+#include "OCCConstructorError.h"
 
 // inclusion of the generated files (generated out of RectangularTrimmedSurfacePy.xml)
 #include "GeometryCurvePy.h"
@@ -49,6 +49,7 @@ PyObject* RectangularTrimmedSurfacePy::PyMake(struct _typeobject*, PyObject*, Py
 
 // constructor method
 int RectangularTrimmedSurfacePy::PyInit(PyObject* args, PyObject* /*kwd*/)
+try
 {
     PyObject* surf;
     double u1, u2, v1, v2;
@@ -112,6 +113,10 @@ int RectangularTrimmedSurfacePy::PyInit(PyObject* args, PyObject* /*kwd*/)
 
     PyErr_SetString(PartExceptionOCCError, "A surface and the trim parameters must be given");
     return -1;
+}
+catch (...)
+{
+    return translateConstructorException();
 }
 
 PyObject* RectangularTrimmedSurfacePy::setTrim(PyObject* args)

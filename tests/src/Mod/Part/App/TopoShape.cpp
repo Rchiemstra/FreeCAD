@@ -1,8 +1,20 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRep_Builder.hxx>
+#include <TopoDS_Compound.hxx>
+#include <BRepPrimAPI_MakeBox.hxx>
+#include <TopExp.hxx>
+#include <TopExp_Explorer.hxx>
+#include <TopTools_IndexedMapOfShape.hxx>
+#include <gp_Pln.hxx>
+#include <Base/Console.h>
+#include <BRepBuilderAPI_NurbsConvert.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include "PartTestHelpers.h"
 #include <Mod/Part/App/TopoShape.h>
+#include <Mod/Part/App/TopoShapeOpCode.h>
 #include "src/App/InitApplication.h"
 
 
@@ -34,6 +46,90 @@ private:
     Data::ElementIDRefs _sid;
     App::StringHasherRef _hasher;
 };
+
+TEST_F(TopoShapeTest, shellSewingReportsOnlyActualSewing)
+{
+    struct Log final: Base::ILogger
+    {
+        int sewingMessages = 0;
+        void sendLog(const std::string&, const std::string& message, Base::LogStyle level,
+                     Base::IntendedRecipient, Base::ContentType) override
+        {
+            if (level == Base::LogStyle::Log
+                && message.find("Part: sewing an invalid shell") != std::string::npos) {
+                ++sewingMessages;
+            }
+        }
+        const char* name() override { return "ShellSewingTest"; }
+    } log;
+    Base::Console().attachObserver(&log);
+    struct Detach
+    {
+        Base::ILogger* log;
+        ~Detach() { Base::Console().detachObserver(log); }
+    } detach {&log};
+
+    const gp_Pln plane(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1));
+    const std::vector<Part::TopoShape> faces {
+        Part::TopoShape(BRepBuilderAPI_MakeFace(plane, 0, 10, 0, 10).Face()),
+        Part::TopoShape(BRepBuilderAPI_MakeFace(plane, 10, 20, 0, 10).Face()),
+    };
+    Part::TopoShape sewn;
+    sewn.makeElementShellFromFaces(faces);
+    EXPECT_EQ(sewn.countSubShapes(TopAbs_EDGE), 7U);
+    EXPECT_EQ(log.sewingMessages, 1);
+    Part::TopoShape unsewn;
+    unsewn.makeElementShellFromFaces(faces, nullptr, Part::ElementMapPolicy::Propagate, false);
+    EXPECT_EQ(unsewn.countSubShapes(TopAbs_EDGE), 8U);
+    EXPECT_EQ(log.sewingMessages, 1);
+
+    BRep_Builder builder;
+    TopoDS_Compound compound;
+    builder.MakeCompound(compound);
+    for (const auto& face : faces) {
+        builder.Add(compound, face.getShape());
+    }
+    Part::TopoShape source(compound);
+    Part::TopoShape legacy(source.makeShell(compound));
+    EXPECT_EQ(legacy.countSubShapes(TopAbs_EDGE), 7U);
+    EXPECT_EQ(log.sewingMessages, 2);
+    Part::TopoShape mapped(compound);
+    mapped.makeElementShell();
+    EXPECT_EQ(mapped.countSubShapes(TopAbs_EDGE), 7U);
+    EXPECT_EQ(log.sewingMessages, 3);
+    Part::TopoShape opcode;
+    opcode.makeElementBoolean(Part::OpCodes::Shell, faces);
+    EXPECT_EQ(opcode.countSubShapes(TopAbs_EDGE), 7U);
+    EXPECT_EQ(log.sewingMessages, 4);
+    Part::TopoShape dropped;
+    dropped.makeElementBoolean(
+        Part::OpCodes::Shell, faces, nullptr, -1.0, Part::ElementMapPolicy::Drop);
+    EXPECT_EQ(dropped.countSubShapes(TopAbs_EDGE), 7U);
+    EXPECT_EQ(log.sewingMessages, 5);
+
+    const auto box = BRepPrimAPI_MakeBox(10, 10, 10).Shape();
+    std::vector<TopoDS_Shape> boxFaces;
+    for (TopExp_Explorer it(box, TopAbs_FACE); it.More(); it.Next()) {
+        boxFaces.push_back(it.Current());
+    }
+    ASSERT_GE(boxFaces.size(), 2U);
+    TopTools_IndexedMapOfShape firstEdges;
+    TopExp::MapShapes(boxFaces.front(), TopAbs_EDGE, firstEdges);
+    const TopoDS_Shape* adjacent = nullptr;
+    for (std::size_t i = 1; i < boxFaces.size() && !adjacent; ++i) {
+        for (TopExp_Explorer it(boxFaces[i], TopAbs_EDGE); it.More(); it.Next()) {
+            if (firstEdges.Contains(it.Current())) {
+                adjacent = &boxFaces[i];
+                break;
+            }
+        }
+    }
+    ASSERT_NE(adjacent, nullptr);
+    Part::TopoShape shared;
+    shared.makeElementShellFromFaces({Part::TopoShape(boxFaces.front()), Part::TopoShape(*adjacent)});
+    EXPECT_EQ(shared.countSubShapes(TopAbs_EDGE), 7U);
+    EXPECT_EQ(log.sewingMessages, 5);
+}
 
 // clang-format off
 TEST_F(TopoShapeTest, TestElementTypeFace1)
@@ -175,3 +271,16 @@ TEST_F(TopoShapeTest, distToShapeReportsDistanceAndEverySolution)
 }
 
 // clang-format on
+
+
+TEST_F(TopoShapeTest, RationalCylinderCenterOfGravity)
+{
+    const TopoDS_Shape cylinder = BRepPrimAPI_MakeCylinder(10.0, 20.0).Shape();
+    const Part::TopoShape analytic(cylinder);
+    const Part::TopoShape nurbs(BRepBuilderAPI_NurbsConvert(cylinder).Shape());
+    Base::Vector3d center;
+    Base::Vector3d nurbsCenter;
+    ASSERT_TRUE(analytic.getCenterOfGravity(center));
+    ASSERT_TRUE(nurbs.getCenterOfGravity(nurbsCenter));
+    EXPECT_LT((center - nurbsCenter).Length(), 1e-6);
+}

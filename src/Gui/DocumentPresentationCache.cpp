@@ -172,15 +172,17 @@ PresentationCommitResult DocumentPresentationCache::tryCommitWithCoinRoot(
 
 std::optional<PresentationDelta> DocumentPresentationCache::current() const
 {
-    std::shared_ptr<const PresentationDelta> snapshot;
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        snapshot = _committed;
-    }
-    if (!snapshot) {
+    const auto packet = snapshot();
+    if (!packet) {
         return std::nullopt;
     }
-    return *snapshot;
+    return *packet;
+}
+
+std::shared_ptr<const PresentationDelta> DocumentPresentationCache::snapshot() const
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _committed;
 }
 
 SoSeparator* DocumentPresentationCache::committedCoinRoot() const noexcept

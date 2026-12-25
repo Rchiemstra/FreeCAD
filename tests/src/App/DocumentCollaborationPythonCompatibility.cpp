@@ -14,6 +14,7 @@
 #include "App/DocumentObserverPython.h"
 #include "App/DocumentPy.h"
 #include "App/DocumentRevisionIndex.h"
+#include "App/DocumentWouldBlock.h"
 #include "App/FeatureTest.h"
 #include "App/MainThreadSignal.h"
 #include "App/MergeDocuments.h"
@@ -1923,6 +1924,57 @@ protected:
     App::FeatureTest* _target {nullptr};
     std::string _documentName;
 };
+
+TEST_F(DocumentCollaborationPythonCompatibilityTest,
+       pythonStructuralIngressRejectsForeignGuiWorkerBeforeArgumentAccess)
+{
+    Base::PyGILStateLocker gil;
+    PyObjectRef document(_document->getPyObject());
+    ASSERT_NE(document.get(), nullptr);
+    const auto count = _document->countObjects();
+
+    const auto callWithMissingArgument = [&](bool refused) {
+        Base::PyGILStateLocker workerGil;
+        bool correct = true;
+        for (const char* method : {"addObject", "removeObject"}) {
+            PyObjectRef result(PyObject_CallMethod(document.get(), method, nullptr));
+            correct = correct && !result.get();
+            correct = correct && PyErr_ExceptionMatches(refused ? PyExc_RuntimeError : PyExc_TypeError);
+            if (refused && PyErr_Occurred()) {
+                PyObject* type = nullptr;
+                PyObject* value = nullptr;
+                PyObject* traceback = nullptr;
+                PyErr_Fetch(&type, &value, &traceback);
+                PyObjectRef typeRef(type), valueRef(value), tracebackRef(traceback);
+                PyObjectRef message(value ? PyObject_Str(value) : nullptr);
+                const char* text = message.get() ? PyUnicode_AsUTF8(message.get()) : nullptr;
+                correct = correct && text && std::string(text).find("foreign thread") != std::string::npos;
+            }
+            PyErr_Clear();
+        }
+        return correct;
+    };
+
+    // Headless callers and the simulated GUI thread reach normal argument validation.
+    EXPECT_TRUE(callWithMissingArgument(false));
+    BlockingDocumentDispatcher dispatcher;
+    EXPECT_TRUE(callWithMissingArgument(false));
+
+    // No add/remove is performed on either path, including on an unpatched build.
+    {
+        Base::PyGILStateRelease release;
+        auto foreign = std::async(std::launch::async, [&] { return callWithMissingArgument(true); });
+        auto owner = _document->executionLane()->postToOwner([&] {
+            return callWithMissingArgument(false);
+        });
+        ASSERT_EQ(foreign.wait_for(10s), std::future_status::ready);
+        EXPECT_TRUE(foreign.get());
+        ASSERT_EQ(owner.wait_for(10s), std::future_status::ready);
+        EXPECT_TRUE(owner.get());
+    }
+    EXPECT_EQ(_document->countObjects(), count);
+    EXPECT_EQ(_document->getObject("Target"), _target);
+}
 
 TEST_F(DocumentCollaborationPythonCompatibilityTest,
        indexedLinkListRejectsInvalidLaterValueBeforeEffects)
@@ -4097,6 +4149,56 @@ TEST_F(DocumentCollaborationPythonCompatibilityTest,
     EXPECT_STREQ(PyUnicode_AsUTF8(PyDict_GetItemString(result.get(), "status")), "Committed");
     EXPECT_EQ(probe.calls, 1);
     EXPECT_EQ(_target->Label.getStrValue(), "Compatibility callback");
+}
+
+TEST_F(DocumentCollaborationPythonCompatibilityTest,
+       asyncCompatibilityWaitRefusesAmbientSetterWithoutConsumingReadyResult)
+{
+    const auto name = App::GetApplication().getUniqueDocumentName("asyncSetterWait");
+    ScopedDocumentClose closeForeign(name);
+    auto* foreign = App::GetApplication().newDocument(name.c_str());
+    auto* target = foreign->addObject<App::FeatureTest>("ForeignTarget");
+    CallbackProbe probe;
+    probe.target = target;
+    bool refused = false;
+    bool retryBusy = false;
+    auto work = _document->executionLane()->postToOwner([&] {
+        Base::PyGILStateLocker gil;
+        PyObjectRef document(foreign->getPyObject());
+        probe.document = document.get();
+        PyObjectRef callback(makeCompatibilityCallback(probe));
+        return _document->collaborationService().serializeCompatibilityCallback([&] {
+            if (!document.get() || !callback.get()) {
+                PyErr_Clear();
+                return;
+            }
+            // A foreign dispatch from this serialized callback returns a settled
+            // Busy result, so the baseline wait is safe and cannot block.
+            PyObjectRef handle(PyObject_CallMethod(
+                document.get(), "commitCompatibilityMutationAsync", "O", callback.get()));
+            PyObject* wait = handle.get() && PyDict_Check(handle.get())
+                ? PyDict_GetItemString(handle.get(), "wait") : nullptr;
+            {
+                App::CollaborationPropertyMutationScope setter(*_document);
+                PyObjectRef result(wait ? PyObject_CallFunction(wait, "d", 5.0) : nullptr);
+                refused = !result.get()
+                    && PyErr_ExceptionMatches(App::DocumentWouldBlock().getPyExceptionType());
+                PyErr_Clear();
+            }
+            PyObjectRef result(wait ? PyObject_CallFunction(wait, "d", 5.0) : nullptr);
+            if (result.get()) {
+                auto* status = PyDict_GetItemString(result.get(), "status");
+                const char* statusText = status ? PyUnicode_AsUTF8(status) : nullptr;
+                retryBusy = statusText && std::string(statusText) == "Busy";
+            }
+            PyErr_Clear();
+        });
+    });
+    const auto outer = work.get();
+    EXPECT_TRUE(outer.committed());
+    EXPECT_TRUE(refused);
+    EXPECT_TRUE(retryBusy);
+    EXPECT_EQ(probe.calls, 0);
 }
 
 TEST_F(DocumentCollaborationPythonCompatibilityTest,

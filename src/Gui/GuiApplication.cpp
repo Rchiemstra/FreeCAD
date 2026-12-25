@@ -52,10 +52,13 @@
 #include <Base/Exception.h>
 
 #include "GuiApplication.h"
+#include "private/SingleInstanceLine.h"
 #include "Application.h"
 #include "OpenGLViewportResize.h"
 #include "MainWindow.h"
 #include "SpaceballEvent.h"
+#include "DockWidget.h"
+#include "WslgMenu.h"
 
 
 using namespace Gui;
@@ -63,6 +66,9 @@ using namespace Gui;
 GUIApplication::GUIApplication(int& argc, char** argv)
     : GUIApplicationNativeEventAware(argc, argv)
 {
+#if defined(Q_OS_LINUX) && QT_CONFIG(xcb)
+    WslgMenuEventFilter::install(this, usesWslgX11());
+#endif
     connect(
         this,
         &GUIApplication::commitDataRequest,
@@ -335,11 +341,9 @@ void GUISingleApplication::readFromSocket()
 {
     auto socket = qobject_cast<QLocalSocket*>(sender());
     if (socket) {
-        QTextStream in(socket);
-        in.setEncoding(QStringConverter::Utf8);
         while (socket->canReadLine()) {
             d_ptr->timer->stop();
-            QString message = in.readLine();
+            QString message = Internal::readCompleteLine(*socket);
             Base::Console().log("Received message: {}\n", message.toStdString());
             d_ptr->messages.push_back(message);
             d_ptr->timer->start(1000);

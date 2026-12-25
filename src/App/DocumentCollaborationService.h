@@ -24,6 +24,7 @@
 namespace Gui
 {
 class Document;
+class DocumentObserverPython;
 class RecoveryWriteExecutor;
 namespace Test
 {
@@ -45,6 +46,7 @@ struct RecoverySnapshotSaveOptions;
 namespace Internal
 {
 class DocumentCollaborationServiceTestAccess;
+class DocumentLifetimeAdmission;
 class GenericIsolatedRecomputeAccess;
 class PreparedLabelReferenceUpdates;
 
@@ -226,6 +228,12 @@ public:
         std::string operationId,
         const CollaborativeOperationIntent& intent,
         std::string provenance);
+    [[nodiscard]] PreparedEditExecutionId prepareEditAsync(
+        const std::string& sessionId,
+        std::string operationId,
+        const CollaborativeOperationIntent& intent,
+        std::string provenance,
+        std::vector<DocumentRevisionObservation> expectedRevisions);
     [[nodiscard]] std::optional<PreparedEditExecutionSnapshot> preparedEditStatus(
         PreparedEditExecutionId executionId) const;
     [[nodiscard]] bool cancelPreparedEdit(PreparedEditExecutionId executionId);
@@ -268,17 +276,20 @@ private:
 
     friend class DocumentRecomputeCoordinator;
     friend class Gui::Document;
+    friend class Gui::DocumentObserverPython;
     friend class Gui::RecoveryWriteExecutor;
     friend class Application;
     friend class Internal::PreparedLabelReferenceUpdates;
     friend class Document;
     friend class DocInfo;
     friend class DocumentPy;
+    friend class ObjectIdentifier;
     // The lane's Edit command opens and closes its undo transaction here, so
     // the private native controls stay behind the coordinator.
     friend class DocumentExecutionLane;
     friend class RecomputeHandle;
     friend class Internal::DocumentCollaborationServiceTestAccess;
+    friend class Internal::DocumentLifetimeAdmission;
     friend class Internal::GenericIsolatedRecomputeAccess;
     friend std::weak_ptr<Internal::CollaborationServiceLifetimeGate>
     propertyLinkLifetimeGate(const DocumentCollaborationService&);
@@ -356,7 +367,8 @@ private:
         const std::string& sessionId,
         std::string operationId,
         const CollaborativeOperationIntent& intent,
-        std::string provenance);
+        std::string provenance,
+        const std::vector<DocumentRevisionObservation>* expectedRevisionFence = nullptr);
     [[nodiscard]] std::optional<CollaborationPreparedEditResult>
     takePreparedEditOnDocumentThread(const std::string& sessionId,
                                      PreparedEditExecutionId executionId,

@@ -40,7 +40,6 @@
 #include <BRepAlgoAPI_Defeaturing.hxx>
 #include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
-#include <BRepCheck_Analyzer.hxx>
 #include <BRepFill.hxx>
 #include <BRepFill_Generator.hxx>
 #include <BRepTools.hxx>
@@ -79,7 +78,6 @@
 #include <ShapeAnalysis_FreeBounds.hxx>
 #include <ShapeBuild_ReShape.hxx>
 #include <ShapeConstruct_Curve.hxx>
-#include <ShapeUpgrade_ShellSewing.hxx>
 #include <TopTools_HSequenceOfShape.hxx>
 #include <ShapeFix_Shape.hxx>
 #include <ShapeFix_ShapeTolerance.hxx>
@@ -156,16 +154,13 @@ void TopoShape::initCache(int reset) const
 Data::ElementMapPtr TopoShape::resetElementMap(Data::ElementMapPtr elementMap)
 {
     if (_cache && elementMap != this->elementMap(false)) {
-        for (auto& info : _cache->shapeAncestryCache) {
-            info.clear();
-        }
+        _cache->clearSubShapes();
     }
     else {
         initCache();
     }
     if (elementMap) {
-        _cache->cachedElementMap = elementMap;
-        _cache->subLocation.Identity();
+        _cache->setElementMap(elementMap);
         _subLocation.Identity();
         _parentCache.reset();
     }
@@ -184,8 +179,8 @@ void TopoShape::flushElementMap() const
 {
     initCache();
     if (!elementMap(false) && this->_cache) {
-        if (this->_cache->cachedElementMap) {
-            const_cast<TopoShape*>(this)->resetElementMap(this->_cache->cachedElementMap);
+        if (auto cached = this->_cache->getElementMap()) {
+            const_cast<TopoShape*>(this)->resetElementMap(cached);
         }
         else if (this->_parentCache) {
             TopoShape parent(this->Tag, this->Hasher, this->_parentCache->shape);
@@ -194,7 +189,7 @@ void TopoShape::flushElementMap() const
             TopoShape self(
                 this->Tag,
                 this->Hasher,
-                this->_Shape.Located(this->_subLocation * this->_cache->subLocation)
+                this->_Shape.Located(this->_subLocation * this->_cache->getSubLocation())
             );
             self._cache = _cache;
             self.mapSubElement(parent);
@@ -741,7 +736,7 @@ std::vector<TopoDS_Shape> TopoShape::findAncestorsShapes(
 bool TopoShape::hasPendingElementMap() const
 {
     return !elementMap(false) && this->_cache
-        && (this->_parentCache || this->_cache->cachedElementMap);
+        && (this->_parentCache || this->_cache->hasElementMap());
 }
 
 bool TopoShape::canMapElement(const TopoShape& other) const
@@ -754,7 +749,7 @@ bool TopoShape::canMapElement(const TopoShape& other) const
     }
     initCache();
     other.initCache();
-    _cache->relations.clear();
+    _cache->clearRelations();
     return true;
 }
 
@@ -5908,13 +5903,8 @@ TopoShape& TopoShape::makeElementShell(bool silent, const char* op, ElementMapPo
             elementMap = tmp.elementMap();
         }
 
-        shape = shell;
-        BRepCheck_Analyzer check(shell);
-        if (!check.IsValid()) {
-            ShapeUpgrade_ShellSewing sewShell;
-            shape = sewShell.ApplySewing(shell);
-            // TODO confirm the above won't change OCCT topological naming
-        }
+        // TODO confirm sewing won't change OCCT topological naming.
+        shape = sewShellIfInvalid(shell);
 
         if (shape.IsNull()) {
             if (silent) {
@@ -6079,6 +6069,44 @@ TopoShape& TopoShape::makeElementBoolean(
 }
 
 
+TopoShape& TopoShape::makeElementShellFromFaces(
+    const std::vector<TopoShape>& shapes, const char* op,
+    ElementMapPolicy elementMapPolicy, bool sew)
+{
+    if (shapes.empty()) {
+        FC_THROWM(NullShapeException, "Null shape");
+    }
+    if (Base::Sequencer().wasCanceled()) {
+        FC_THROWM(Base::CADKernelError, "User aborted");
+    }
+    if (!op) {
+        op = Part::OpCodes::Shell;
+    }
+    BRep_Builder builder;
+    TopoDS_Shell shell;
+    builder.MakeShell(shell);
+    for (const auto& shape : shapes) {
+        builder.Add(shell, shape.getShape());
+    }
+    setShape(shell);
+    if (elementMapPolicy == ElementMapPolicy::Drop) {
+        dropElementNaming();
+    }
+    else {
+        mapSubElement(shapes, op);
+    }
+    bool didSew = false;
+    const auto result = sewShellIfInvalid(shell, sew, &didSew);
+    if (didSew) {
+        setShape(result, false);
+        // TODO: confirm sewing won't change OCCT topological naming.
+        if (elementMapPolicy == ElementMapPolicy::Drop) {
+            dropElementNaming();
+        }
+    }
+    return *this;
+}
+
 // TODO: Refactor this so that each OpCode type is a separate method to reduce size
 TopoShape& TopoShape::makeElementBoolean(
     const char* maker,
@@ -6090,6 +6118,10 @@ TopoShape& TopoShape::makeElementBoolean(
 {
     if (!maker) {
         FC_THROWM(Base::CADKernelError, "no maker");
+    }
+
+    if (strcmp(maker, Part::OpCodes::Shell) == 0) {
+        return makeElementShellFromFaces(shapes, op, elementMapPolicy);
     }
 
     if (shapes.empty()) {
@@ -6162,32 +6194,6 @@ TopoShape& TopoShape::makeElementBoolean(
         }
         BRepOffsetAPI_MakePipe mkPipe(TopoDS::Wire(shapes[0].getShape()), shapes[1].getShape());
         return makeElementShape(mkPipe, shapes, op, elementMapPolicy);
-    }
-
-    if (strcmp(maker, Part::OpCodes::Shell) == 0) {
-        BRep_Builder builder;
-        TopoDS_Shell shell;
-        builder.MakeShell(shell);
-        for (auto& s : shapes) {
-            builder.Add(shell, s.getShape());
-        }
-        setShape(shell);
-        if (elementMapPolicy == ElementMapPolicy::Drop) {
-            dropElementNaming();
-        }
-        else {
-            mapSubElement(shapes, op);
-        }
-        BRepCheck_Analyzer check(shell);
-        if (!check.IsValid()) {
-            ShapeUpgrade_ShellSewing sewShell;
-            setShape(sewShell.ApplySewing(shell), false);
-            // TODO: confirm the above won't change OCCT topological naming
-            if (elementMapPolicy == ElementMapPolicy::Drop) {
-                dropElementNaming();
-            }
-        }
-        return *this;
     }
 
     if (strcmp(maker, Part::OpCodes::Xor) == 0) {
@@ -6405,12 +6411,7 @@ bool TopoShape::getRelatedElementsCached(
     if (!_cache) {
         return false;
     }
-    auto it = _cache->relations.find(ShapeRelationKey(name, sameType));
-    if (it == _cache->relations.end()) {
-        return false;
-    }
-    names = it->second;
-    return true;
+    return _cache->getRelation(ShapeRelationKey(name, sameType), names);
 }
 
 Data::MappedElement TopoShape::chooseMatchingSubShapeByPlaneOrLine(

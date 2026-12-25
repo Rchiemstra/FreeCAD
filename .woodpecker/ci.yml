@@ -315,6 +315,15 @@ steps:
       - cat .ci-images/identity.txt
       - sh ci/woodpecker/freecad-sanitizer-probes.sh
 
+  # Runs flex and bison on the expression and quantity grammars and compares the
+  # output with the committed files. Both tools are pinned to one version.
+  - name: freecad-generated-parsers
+    image: *freecad_ci_deps_image
+    pull: true
+    depends_on: [freecad-lint, ci-images-ready]
+    commands:
+      - sh ci/woodpecker/freecad-generated-parsers.sh
+
   # build/debug persists on the build slot. build_cache.py keeps it when the
   # image and configure inputs match, so Ninja recompiles only changed files.
   - name: freecad-configure-debug
@@ -382,6 +391,15 @@ steps:
       FREECAD_INTEGRATION_JOBS: "3"
     commands:
       - cat .ci-images/identity.txt
+      - ctest --test-dir build/debug --output-on-failure --no-tests=error -R '^FreeCADCmd_pivy_target_dependency$'
+      - ctest --test-dir build/debug --output-on-failure --no-tests=error -R '^FreeCADGui_material_resource_dependency$'
+      - ctest --test-dir build/debug --output-on-failure --no-tests=error -R '^FreeCADCmd_bundled_pivy_startup$'
+      - |
+        if [ -f tests/multiconfig/test_cmd_imports.py ]; then
+          sh tests/multiconfig/run_paths.sh "$(mktemp -d)"
+          python3 tests/bundled_pivy_staging/test_staging.py
+          python3 tests/bundled_pivy_staging/test_target_order.py
+        fi
       - sh ci/woodpecker/freecad-integration-tests.sh
 
   - name: freecad-e2e

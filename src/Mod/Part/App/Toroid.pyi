@@ -21,7 +21,9 @@ from typing import Final
 )
 class Toroid(GeometrySurface):
     """
-    Describes a toroid in 3D space
+    Describes a toroidal surface in 3D space. Its minor radius must be less
+    than its positive major radius. For a larger minor radius, use
+    Part.makeTorus(major, minor) or construct a surface of revolution.
     """
 
     MajorRadius: float = ...

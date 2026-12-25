@@ -43,8 +43,11 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
 {
     TopoShape ts;
 
-    if (int(topoShapes.size()) >= index) {
-        ts = topoShapes[index - 1];
+    {
+        std::lock_guard lock(owner->cacheMutex);
+        if (int(topoShapes.size()) >= index) {
+            ts = topoShapes[index - 1];
+        }
     }
 
     if (ts.isNull()) {
@@ -65,8 +68,8 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
         res.setShape(TopoShape::moved(res._Shape, parent.getShape().Location()), false);
     }
 
-    if (ts._cache->cachedElementMap) {
-        res.resetElementMap(ts._cache->cachedElementMap);
+    if (auto elementMap = ts._cache->getElementMap()) {
+        res.resetElementMap(elementMap);
     }
     else if (parent._parentCache) {
         // If no cachedElementMap exists, we use _parentCache for
@@ -83,7 +86,7 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
         // in the direct parent shape, while TopoShape::_subLocation is
         // used to accumulate locations in higher ancestors. We
         // separate these two to avoid invalidating cache.
-        res._subLocation = parent._subLocation * parent._cache->subLocation;
+        res._subLocation = parent._subLocation * parent._cache->getSubLocation();
         res._parentCache = parent._parentCache;
     }
     else {
@@ -92,7 +95,7 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
 
     // the subelement doesn't have an element map, lets find it by mapping the parent shape onto the
     // subelement.
-    if (res.elementMap(false) == 0 && res._parentCache->cachedElementMap) {
+    if (res.elementMap(false) == 0 && res._parentCache->hasElementMap()) {
         res.flushElementMap();
     }
 
@@ -111,7 +114,10 @@ TopoShape TopoShapeCache::Ancestry::getTopoShape(const TopoShape& parent, int in
     if (index <= 0 || index > shapes.Extent()) {
         return res;
     }
-    topoShapes.resize(shapes.Extent());
+    {
+        std::lock_guard lock(owner->cacheMutex);
+        topoShapes.resize(shapes.Extent());
+    }
     return _getTopoShape(parent, index);
 }
 
@@ -120,7 +126,10 @@ std::vector<TopoShape> TopoShapeCache::Ancestry::getTopoShapes(const TopoShape& 
     int count = shapes.Extent();
     std::vector<TopoShape> res;
     res.reserve(count);
-    topoShapes.resize(count);
+    {
+        std::lock_guard lock(owner->cacheMutex);
+        topoShapes.resize(count);
+    }
     for (int i = 1; i <= count; ++i) {
         res.push_back(_getTopoShape(parent, i));
     }
@@ -141,6 +150,7 @@ int TopoShapeCache::Ancestry::find(const TopoDS_Shape& parent, const TopoDS_Shap
     if (parent.Location().IsIdentity()) {
         return shapes.FindIndex(subShape);
     }
+    std::lock_guard lock(owner->cacheMutex);
     return shapes.FindIndex(stripLocation(parent, subShape));
 }
 
@@ -171,6 +181,7 @@ TopoShapeCache::TopoShapeCache(const TopoDS_Shape& tds)
 
 void TopoShapeCache::insertRelation(const ShapeRelationKey& key, const QVector<Data::MappedElement>& value)
 {
+    std::lock_guard lock(cacheMutex);
     auto [insertedItr, newKeyInserted] = relations.insert({key, value});
     if (newKeyInserted) {
         insertedItr->first.name.compact();
@@ -180,14 +191,70 @@ void TopoShapeCache::insertRelation(const ShapeRelationKey& key, const QVector<D
     }
 }
 
+bool TopoShapeCache::getRelation(const ShapeRelationKey& key, QVector<Data::MappedElement>& value) const
+{
+    std::lock_guard lock(cacheMutex);
+    auto it = relations.find(key);
+    if (it == relations.end()) {
+        return false;
+    }
+    value = it->second;
+    return true;
+}
+
+void TopoShapeCache::clearRelations()
+{
+    std::lock_guard lock(cacheMutex);
+    relations.clear();
+}
+
 bool TopoShapeCache::isTouched(const TopoDS_Shape& tds) const
 {
     return !this->shape.IsPartner(tds) || this->shape.Orientation() != tds.Orientation();
 }
 
+Data::ElementMapPtr TopoShapeCache::getElementMap() const
+{
+    std::lock_guard lock(cacheMutex);
+    return cachedElementMap;
+}
+
+bool TopoShapeCache::hasElementMap() const
+{
+    std::lock_guard lock(cacheMutex);
+    return cachedElementMap != nullptr;
+}
+
+void TopoShapeCache::setElementMap(const Data::ElementMapPtr& elementMap)
+{
+    auto previous = elementMap;  // released after the lock
+    std::lock_guard lock(cacheMutex);
+    if (cachedElementMap != elementMap) {
+        cachedElementMap.swap(previous);
+        for (auto& info : shapeAncestryCache) {
+            info.clear();
+        }
+    }
+    subLocation.Identity();
+}
+
+TopLoc_Location TopoShapeCache::getSubLocation() const
+{
+    std::lock_guard lock(cacheMutex);
+    return subLocation;
+}
+
+void TopoShapeCache::clearSubShapes()
+{
+    std::lock_guard lock(cacheMutex);
+    for (auto& info : shapeAncestryCache) {
+        info.clear();
+    }
+}
+
 TopoShapeCache::Ancestry& TopoShapeCache::getAncestry(TopAbs_ShapeEnum type)
 {
-    std::lock_guard lock(initializationMutex);
+    std::lock_guard lock(cacheMutex);
     auto& ancestry = shapeAncestryCache.at(type);
     if (!ancestry.owner) {
         if (!shape.IsNull()) {
@@ -243,7 +310,7 @@ TopoDS_Shape TopoShapeCache::findAncestor(
 
     auto& info = getAncestry(type);
 
-    std::lock_guard lock(initializationMutex);
+    std::lock_guard lock(cacheMutex);
     auto& ancestorInfo = info.ancestors.at(subShape.ShapeType());
     if (!ancestorInfo.initialized) {
         // ancestorInfo.shapes is the output variable here, storing (and caching) the actual map

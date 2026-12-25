@@ -9,16 +9,16 @@ uint64_t signal_impl::add(packed_function fn)
 {
 	std::lock_guard lock(m_mutex);
 
-	m_functions.emplace_back(std::move(fn));
-
+	// Allocate the ID before transferring the callable. If this throws, fn is
+	// destroyed after the lock guard, so its captures may safely re-enter.
+	m_ids.emplace_back(m_nextId);
 	try
 	{
-		m_ids.emplace_back(m_nextId);
+		m_functions.emplace_back(std::move(fn));
 	}
-	catch (const std::bad_alloc& /*e*/)
+	catch (...)
 	{
-		// Remove function since we failed to add its id
-		m_functions.pop_back();
+		m_ids.pop_back();
 		throw;
 	}
 
@@ -27,6 +27,8 @@ uint64_t signal_impl::add(packed_function fn)
 
 void signal_impl::remove(uint64_t id) noexcept
 {
+	// Release the removed callable after the lock is destroyed.
+	packed_function removed;
 	std::lock_guard lock(m_mutex);
 
 	// We use binary search because ids array is always sorted.
@@ -34,6 +36,7 @@ void signal_impl::remove(uint64_t id) noexcept
 	if (it != m_ids.end() && *it == id)
 	{
 		size_t i = std::distance(m_ids.begin(), it);
+		removed = std::move(m_functions[i]);
 		m_ids.erase(m_ids.begin() + i);
 		m_functions.erase(m_functions.begin() + i);
 	}
@@ -41,8 +44,10 @@ void signal_impl::remove(uint64_t id) noexcept
 
 void signal_impl::remove_all() noexcept
 {
+	// Release callables after unlocking, as their destructors may re-enter.
+	std::vector<packed_function> removed;
 	std::lock_guard lock(m_mutex);
-	m_functions.clear();
+	removed.swap(m_functions);
 	m_ids.clear();
 }
 
@@ -51,6 +56,8 @@ bool signal_impl::get_next_slot(packed_function& slot, size_t& expectedIndex, ui
 	// Slots always arranged by ID, so we can use a simple algorithm which avoids races:
 	//  - on each step find first slot with ID >= slotId
 	//  - after each call increment slotId
+
+	slot.reset();
 
 	std::lock_guard lock(m_mutex);
 
@@ -67,7 +74,6 @@ bool signal_impl::get_next_slot(packed_function& slot, size_t& expectedIndex, ui
 		expectedIndex = std::distance(m_ids.cbegin(), it);
 	}
 
-	slot.reset();
 	slot = m_functions[expectedIndex];
 	nextId = (expectedIndex + 1 < m_ids.size()) ? m_ids[expectedIndex + 1] : m_ids[expectedIndex] + 1;
 	++expectedIndex;

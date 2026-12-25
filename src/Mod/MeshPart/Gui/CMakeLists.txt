@@ -58,6 +58,7 @@ SET(MeshPartGui_SRCS
 
 set(MeshPartGui_Scripts
     ../InitGui.py
+    ../MeshPartTestsGui.py
 )
 
 set(FLATMESH_PY_SRCS

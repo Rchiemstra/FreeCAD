@@ -438,9 +438,14 @@ def close_document(document, timeout_seconds: float = 120.0) -> None:
     handle = _retry_while_lane_busy(submit_close_async, timeout_seconds)
     if handle is not None:
         _pump_gui_until(lambda: handle.done(), timeout_seconds)
+        _check_completed(handle, "close")
 
     # GUI ingress admits Close asynchronously; wait until the document is gone.
-    _pump_gui_until(lambda: name not in FreeCAD.listDocuments(), timeout_seconds)
+    _pump_gui_until(
+        lambda: name not in FreeCAD.listDocuments(),
+        timeout_seconds,
+        lambda: {"document": name, "close": handle.status() if handle is not None else None},
+    )
 
 
 def close_document_by_name(name: str, timeout_seconds: float = 120.0) -> None:

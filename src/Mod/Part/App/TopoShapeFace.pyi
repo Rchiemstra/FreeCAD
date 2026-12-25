@@ -24,7 +24,10 @@ from typing import Final, Tuple, Dict, Optional, List, Sequence, overload
 )
 class TopoShapeFace(TopoShape):
     """
-    TopoShapeFace is the OpenCasCade topological face wrapper
+    TopoShapeFace is the OpenCasCade topological face wrapper.
+
+    Face(surface, wire) may reverse the wire direction. ShapeFix.Face can
+    preserve that direction, but the resulting face may be invalid.
 
     Author: Juergen Riegel (Juergen.Riegel@web.de)
     Licence: LGPL

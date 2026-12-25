@@ -53,6 +53,8 @@
 #include <boost/bimap.hpp>
 #include <boost/graph/strong_components.hpp>
 #include <boost/graph/topological_sort.hpp>
+#include <boost/property_tree/ptree.hpp>
+#include <boost/property_tree/xml_parser.hpp>
 #include <boost/scope_exit.hpp>
 
 #include <boost/regex.hpp>
@@ -62,6 +64,9 @@
 
 #include <QCryptographicHash>
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QFile>
+#include <QFileInfo>
 #include <QEventLoop>
 #include <QString>
 
@@ -75,6 +80,7 @@
 #include <Base/TimeInfo.h>
 #include <Base/Reader.h>
 #include <Base/Writer.h>
+#include <Base/Persistence.h>
 #include <Base/Profiler.h>
 #include <Base/Tools.h>
 #include <Base/XMLTools.h>
@@ -94,6 +100,7 @@
 #include "DocumentWouldBlock.h"
 #include "private/CollaborationStructuralMutationRecorder.h"
 #include "private/DocumentP.h"
+#include "private/LinkSearchReads.h"
 #include "private/RecomputeBacklinkTarget.h"
 #include "private/PropertyLinkSetterScope.h"
 #include "Application.h"
@@ -253,6 +260,42 @@ bool sameFileChanges(const DocumentFileChanges left, const DocumentFileChanges r
 {
     return left.toUnderlyingType() == right.toUnderlyingType();
 }
+
+std::string sha256FileForSaveGuard(const std::string& path)
+{
+    QFile file(QString::fromUtf8(path.c_str()));
+    static_cast<void>(file.open(QIODevice::ReadOnly));
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    static_cast<void>(hash.addData(&file));
+    return hash.result().toHex().toStdString();
+}
+
+void rememberCanonicalFileMetadata(DocumentP& document)
+{
+    const QFileInfo info(QString::fromUtf8(document.canonicalSavePath.c_str()));
+    document.canonicalFileSize = info.size();
+    document.canonicalFileModifiedMs = info.lastModified().toMSecsSinceEpoch();
+}
+
+class ScopedExternalChangeSave
+{
+public:
+    explicit ScopedExternalChangeSave(DocumentP& document) : document(document)
+    {
+        const std::lock_guard lock(document.canonicalFileMetadataMutex);
+        ++document.fileSavesInProgress;
+    }
+    ~ScopedExternalChangeSave()
+    {
+        const std::lock_guard lock(document.canonicalFileMetadataMutex);
+        --document.fileSavesInProgress;
+    }
+    ScopedExternalChangeSave(const ScopedExternalChangeSave&) = delete;
+    ScopedExternalChangeSave& operator=(const ScopedExternalChangeSave&) = delete;
+
+private:
+    DocumentP& document;
+};
 
 bool isSerializedPropertyStatusDelta(const Property& property, const unsigned long oldStatus)
 {
@@ -581,6 +624,261 @@ void publishCanonicalSaveMetadataSafely(Document& document,
     }
 }
 
+class PreservedGuiFile final: public Base::Persistence
+{
+public:
+    explicit PreservedGuiFile(std::string data)
+        : data(std::move(data))
+    {}
+
+    unsigned int getMemSize() const override
+    {
+        return static_cast<unsigned int>(data.size());
+    }
+    void Save(Base::Writer&) const override
+    {}
+    void Restore(Base::XMLReader&) override
+    {}
+    void SaveDocFile(Base::Writer& writer) const override
+    {
+        writer.Stream().write(data.data(), static_cast<std::streamsize>(data.size()));
+    }
+
+private:
+    std::string data;
+};
+
+bool readArchiveEntry(zipios::ZipFile& archive,
+                      const zipios::ConstEntryPointer& entry,
+                      std::string& data)
+{
+    std::unique_ptr<std::istream> stream(archive.getInputStream(entry));
+    if (!stream) {
+        return false;
+    }
+    data.assign(std::istreambuf_iterator<char>(*stream), std::istreambuf_iterator<char>());
+    return !stream->bad();
+}
+
+void collectGuiFileReferences(const boost::property_tree::ptree& node,
+                              std::set<std::string>& files)
+{
+    for (const auto& [key, child] : node) {
+        if (key == "<xmlattr>") {
+            for (const auto& [attribute, value] : child) {
+                if (attribute == "file") {
+                    const std::string file = value.get_value<std::string>();
+                    if (!file.empty()) {
+                        files.insert(file);
+                    }
+                }
+            }
+        }
+        else {
+            collectGuiFileReferences(child, files);
+        }
+    }
+}
+
+void collectGuiFileReferences(const std::string& xml, std::set<std::string>& files)
+{
+    boost::property_tree::ptree tree;
+    std::istringstream stream(xml);
+    boost::property_tree::read_xml(stream, tree);
+    collectGuiFileReferences(tree, files);
+}
+
+bool filterGuiDocumentForExistingObjects(const std::string& xml,
+                                         const App::Document& document,
+                                         std::string& filteredXml,
+                                         std::string& error)
+{
+    const std::string dataTag = "<ViewProviderData";
+    const std::string closeTag = "</ViewProvider>";
+    const auto dataPos = xml.find(dataTag);
+    if (dataPos == std::string::npos) {
+        filteredXml = xml;
+        return true;
+    }
+    const auto dataTagEnd = xml.find('>', dataPos);
+    if (dataTagEnd == std::string::npos) {
+        error = "GuiDocument.xml is malformed: unterminated ViewProviderData start tag";
+        return false;
+    }
+    const auto dataEnd = xml.find("</ViewProviderData>", dataTagEnd);
+    if (dataEnd == std::string::npos) {
+        error = "GuiDocument.xml is malformed: missing ViewProviderData end tag";
+        return false;
+    }
+
+    std::vector<std::pair<std::string::size_type, std::string::size_type>> removals;
+    auto vpPos = xml.find("<ViewProvider ", dataTagEnd + 1);
+    int kept = 0;
+    while (vpPos != std::string::npos && vpPos < dataEnd) {
+        const auto tagEnd = xml.find('>', vpPos);
+        const auto nameAttr = xml.find("name=\"", vpPos);
+        const auto nameStart = nameAttr == std::string::npos ? nameAttr : nameAttr + 6;
+        const auto nameEnd = nameStart == std::string::npos ? nameStart : xml.find('"', nameStart);
+        if (tagEnd >= dataEnd || nameStart == std::string::npos || nameEnd == std::string::npos
+            || nameStart > tagEnd || nameEnd > tagEnd) {
+            error = "GuiDocument.xml is malformed: invalid ViewProvider start tag";
+            return false;
+        }
+        const auto closePos = xml.find(closeTag, tagEnd);
+        if (closePos == std::string::npos || closePos >= dataEnd) {
+            error = "GuiDocument.xml is malformed: unterminated ViewProvider element";
+            return false;
+        }
+        const auto blockEnd = closePos + closeTag.size();
+        const std::string name = xml.substr(nameStart, nameEnd - nameStart);
+        if (document.getObject(name.c_str())) {
+            ++kept;
+        }
+        else {
+            removals.emplace_back(vpPos, blockEnd);
+        }
+        vpPos = xml.find("<ViewProvider ", blockEnd);
+    }
+
+    if (removals.empty()) {
+        filteredXml = xml;
+        return true;
+    }
+
+    const auto countAttr = xml.find("Count=\"", dataPos);
+    if (countAttr == std::string::npos || countAttr > dataTagEnd) {
+        error = "GuiDocument.xml is malformed: ViewProviderData has no Count attribute";
+        return false;
+    }
+    const auto countStart = countAttr + 7;
+    const auto countEnd = xml.find('"', countStart);
+    if (countEnd == std::string::npos || countEnd > dataTagEnd) {
+        error = "GuiDocument.xml is malformed: unterminated ViewProviderData Count attribute";
+        return false;
+    }
+
+    std::string result;
+    result.reserve(xml.size());
+    std::string::size_type cursor = 0;
+    for (const auto& [removeStart, removeEnd] : removals) {
+        result.append(xml, cursor, removeStart - cursor);
+        cursor = removeEnd;
+    }
+    result.append(xml, cursor, xml.size() - cursor);
+    result.replace(countStart, countEnd - countStart, std::to_string(kept));
+    filteredXml = std::move(result);
+    return true;
+}
+
+void appendGuiPreservationWarning(const App::Document& document,
+                                  const std::string& reason,
+                                  std::vector<std::string>& warnings)
+{
+    std::string message = "Cannot preserve GUI display data (GuiDocument.xml) of document '"
+        + std::string(document.Label.getStrValue()) + "': " + reason
+        + ". Colors, transparency and visibility will be lost in the saved file.";
+    Base::Console().warning("{}\n", message);
+    warnings.push_back(std::move(message));
+}
+
+void preserveGuiDocumentData(const App::Document& document,
+                             Base::Writer& writer,
+                             const std::string& sourcePath,
+                             std::vector<std::unique_ptr<PreservedGuiFile>>& storage,
+                             std::vector<std::string>& warnings)
+{
+    if (writer.hasFile("GuiDocument.xml") || sourcePath.empty()) {
+        return;
+    }
+
+    const auto fail = [&](const std::string& reason) {
+        appendGuiPreservationWarning(document, reason, warnings);
+    };
+
+    Base::FileInfo sourceInfo(sourcePath.c_str());
+    if (!sourceInfo.exists()) {
+        fail("source file '" + sourcePath + "' is not available");
+        return;
+    }
+
+    try {
+        zipios::ZipFile archive(sourcePath);
+        zipios::ConstEntryPointer guiEntry = archive.getEntry("GuiDocument.xml");
+        if (!guiEntry || !guiEntry->isValid()) {
+            return;
+        }
+        std::string guiXml;
+        if (!readArchiveEntry(archive, guiEntry, guiXml)) {
+            fail("GuiDocument.xml could not be read from the source archive");
+            return;
+        }
+
+        std::string filteredXml;
+        std::string filterError;
+        if (!filterGuiDocumentForExistingObjects(guiXml, document, filteredXml, filterError)) {
+            fail(filterError);
+            return;
+        }
+
+        std::map<std::string, std::string> files;
+        files.emplace("GuiDocument.xml", filteredXml);
+
+        std::set<std::string> referenced;
+        try {
+            collectGuiFileReferences(filteredXml, referenced);
+        }
+        catch (const std::exception& exception) {
+            fail(std::string("GuiDocument.xml is not valid XML: ") + exception.what());
+            return;
+        }
+
+        for (const auto& name : referenced) {
+            if (name == "Document.xml" || name == "GuiDocument.xml") {
+                fail("GuiDocument.xml references the reserved archive entry '" + name + "'");
+                return;
+            }
+            zipios::ConstEntryPointer entry = archive.getEntry(name);
+            if (!entry || !entry->isValid()) {
+                fail("referenced file '" + name + "' is missing from the source archive");
+                return;
+            }
+            std::string data;
+            if (!readArchiveEntry(archive, entry, data)) {
+                fail("referenced file '" + name + "' could not be read from the source archive");
+                return;
+            }
+            files.emplace(name, std::move(data));
+        }
+
+        zipios::ConstEntryPointer thumbnail = archive.getEntry("thumbnails/Thumbnail.png");
+        if (thumbnail && thumbnail->isValid()) {
+            std::string data;
+            if (!readArchiveEntry(archive, thumbnail, data)) {
+                fail("thumbnail 'thumbnails/Thumbnail.png' could not be read from the source archive");
+                return;
+            }
+            files.emplace("thumbnails/Thumbnail.png", std::move(data));
+        }
+
+        for (const auto& [name, data] : files) {
+            if (writer.hasFile(name)) {
+                fail("archive entry '" + name + "' is already being written by the document");
+                return;
+            }
+        }
+
+        for (auto& [name, data] : files) {
+            auto raw = std::make_unique<PreservedGuiFile>(std::move(data));
+            writer.addFile(name.c_str(), raw.get());
+            storage.push_back(std::move(raw));
+        }
+    }
+    catch (const std::exception& exception) {
+        fail(std::string("source archive '") + sourcePath + "' could not be read: "
+             + exception.what());
+    }
+}
+
 }  // namespace
 
 namespace App
@@ -604,6 +902,7 @@ static bool globalIsRestoring;
 static bool globalIsRelabeling;
 
 DocumentP::DocumentP()
+    : writerGate(std::make_shared<DocumentWriterGate>())
 {
     static std::random_device rd;
     static std::mt19937 rgen(rd());
@@ -1122,6 +1421,21 @@ bool Document::collaborationLifecycleMutationBlocked() const noexcept
     return d->collaborationLifecycleMutationBlockDepth.load(std::memory_order_acquire) != 0;
 }
 
+Document::ModelReadScope::ModelReadScope(Document& document, const char* busyMessage)
+    : document(document)
+    , commitLock(document.collaborationCommitMutex(), std::try_to_lock)
+{
+    if (!commitLock.owns_lock()) {
+        throw Base::RuntimeError(busyMessage);
+    }
+    document.beginCollaborationStableReadCapture();
+}
+
+Document::ModelReadScope::~ModelReadScope()
+{
+    document.finishCollaborationStableReadCapture();
+}
+
 void Document::beginCollaborationStableReadCapture()
 {
     const auto previous =
@@ -1447,6 +1761,59 @@ Document::PropertyMutationFrameGuard::PropertyMutationFrameGuard(Document& docum
     : PropertyMutationFrameGuard(&document)
 {}
 
+Document::WriterExclusionScope::WriterExclusionScope(Document& document)
+{
+    _gate = document.d->writerGate;
+    std::lock_guard lock(_gate->mutex);
+    if (_gate->exclusiveOwner == std::thread::id {} && _gate->activeWriterSpans == 0) {
+        _gate->exclusiveOwner = std::this_thread::get_id();
+        _acquired = true;
+    }
+}
+
+Document::WriterExclusionScope::~WriterExclusionScope() noexcept
+{
+    if (!_acquired) {
+        return;
+    }
+    std::lock_guard lock(_gate->mutex);
+    _gate->exclusiveOwner = std::thread::id {};
+}
+
+void Document::WriterExclusionScope::transferToCurrentThread() noexcept
+{
+    std::lock_guard lock(_gate->mutex);
+    _gate->exclusiveOwner = std::this_thread::get_id();
+}
+
+Document::WriterSpanScope::WriterSpanScope(Document* document)
+{
+    if (!document) {
+        return;
+    }
+    _gate = document->d->writerGate;
+    std::lock_guard lock(_gate->mutex);
+    const auto caller = std::this_thread::get_id();
+    if (_gate->exclusiveOwner != std::thread::id {} && _gate->exclusiveOwner != caller) {
+        throw Base::RuntimeError(
+            "document mutation is unavailable while an admitted command is executing");
+    }
+    ++_gate->activeWriterSpans;
+}
+
+Document::WriterSpanScope::WriterSpanScope(Document& document)
+    : WriterSpanScope(&document)
+{}
+
+Document::WriterSpanScope::~WriterSpanScope() noexcept
+{
+    if (!_gate) {
+        return;
+    }
+    std::lock_guard lock(_gate->mutex);
+    --_gate->activeWriterSpans;
+}
+
 Document::PropertyMutationFrameGuard::~PropertyMutationFrameGuard() noexcept
 {
     if (!_depth) {
@@ -1504,14 +1871,11 @@ void Document::emitCollaborationBecameStable() const
         d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
         throw Base::RuntimeError("collaboration stable notification depth overflow");
     }
-    try {
-        signalBecameStable(*this);
-    }
-    catch (...) {
+    BOOST_SCOPE_EXIT_ALL(&) {
         d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
-        throw;
-    }
-    d->collaborationStableNotificationDepth.fetch_sub(1, std::memory_order_release);
+        notifyDocumentExecutionLaneCloseAdmissionReleased(*this);
+    };
+    signalBecameStable(*this);
 }
 
 Document::CollaborationStructuralMutationGrant
@@ -2400,7 +2764,37 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
     // Selection, view-provider teardown, or later deletion observers. Keep
     // ordinary signal delivery unchanged and marshal the entire resilient
     // delivery synchronously before releasing retirement ownership.
-    const auto emitDeletion = [&](auto& signal, auto&&... args) {
+    struct ScopedDeletedName
+    {
+        DocumentObject& object;
+        const std::string* previousName {nullptr};
+        const std::string* previousBacklinkName {nullptr};
+
+        ScopedDeletedName(DocumentObject& obj, const std::string& name)
+            : object(obj)
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            previousName = object.pcNameInDocument;
+            previousBacklinkName = object._recomputeBacklinkTarget->nameInDocument;
+            if (!previousName && !name.empty()) {
+                object.pcNameInDocument = &name;
+                object._recomputeBacklinkTarget->nameInDocument = &name;
+            }
+        }
+
+        ~ScopedDeletedName()
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            object.pcNameInDocument = previousName;
+            object._recomputeBacklinkTarget->nameInDocument = previousBacklinkName;
+        }
+    };
+    const auto emitDeletion = [&](const CollaborationDeferredNotification& notification,
+                                  auto& signal, auto&&... args) {
+        auto& object = *notification.object;
+        // Keep the retired object's name available through the synchronous
+        // signal, including when a receiver runs on the main thread.
+        ScopedDeletedName deletedName(object, notification.text);
         auto deliver = [&] {
             signal.underlying().emit_resilient(
                 [&](std::exception_ptr failure) {
@@ -2414,7 +2808,7 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
                         reportNotificationFailure("deletion observer", nullptr);
                     }
                 },
-                args...);
+                object, args...);
         };
         if (MainThreadSignalConfig::isMainThread()) {
             deliver();
@@ -2571,40 +2965,15 @@ void Document::finishCollaborationCommitNotificationBarrier(bool committed) noex
             case CollaborationDeferredNotificationKind::NewObject:
                 signalNewObject(*notification.object);
                 break;
-            case CollaborationDeferredNotificationKind::DeletedObject: {
-                const auto* previousName = notification.object->pcNameInDocument;
-                if (!previousName && !notification.text.empty()) {
-                    notification.object->pcNameInDocument = &notification.text;
-                }
-                try {
-                    emitDeletion(signalDeletedObject, *notification.object);
-                }
-                catch (...) {
-                    notification.object->pcNameInDocument = previousName;
-                    throw;
-                }
-                notification.object->pcNameInDocument = previousName;
+            case CollaborationDeferredNotificationKind::DeletedObject:
+                emitDeletion(notification, signalDeletedObject);
                 break;
-            }
             case CollaborationDeferredNotificationKind::TransactionAppendObject:
                 signalTransactionAppend(*notification.object, notification.transaction);
                 break;
-            case CollaborationDeferredNotificationKind::TransactionRemoveObject: {
-                const auto* previousName = notification.object->pcNameInDocument;
-                if (!previousName && !notification.text.empty()) {
-                    notification.object->pcNameInDocument = &notification.text;
-                }
-                try {
-                    emitDeletion(signalTransactionRemove, *notification.object,
-                                 notification.transaction);
-                }
-                catch (...) {
-                    notification.object->pcNameInDocument = previousName;
-                    throw;
-                }
-                notification.object->pcNameInDocument = previousName;
+            case CollaborationDeferredNotificationKind::TransactionRemoveObject:
+                emitDeletion(notification, signalTransactionRemove, notification.transaction);
                 break;
-            }
             case CollaborationDeferredNotificationKind::ActivatedObject:
                 signalActivatedObject(*notification.object);
                 break;
@@ -2924,13 +3293,14 @@ void Document::emitCollaborationChangePropertyEditor(const Property& property)
     signalChangePropertyEditor(*this, property);
 }
 
-bool Document::discardCollaborationTransientObjectNotifications(DocumentObject& object)
+bool Document::discardCollaborationTransientObjectNotifications(
+    const DocumentObject* object, const PropertyContainer* container)
 {
     const bool wasAdded = std::ranges::any_of(
         d->collaborationDeferredNotifications,
-        [&object](const CollaborationDeferredNotification& notification) {
+        [object](const CollaborationDeferredNotification& notification) {
             return notification.kind == CollaborationDeferredNotificationKind::NewObject
-                && notification.object == &object;
+                && notification.object == object;
         });
     if (!wasAdded) {
         return false;
@@ -2939,17 +3309,17 @@ bool Document::discardCollaborationTransientObjectNotifications(DocumentObject& 
     auto& notifications = d->collaborationDeferredNotifications;
     for (auto& notification : notifications) {
         auto& objects = notification.objects;
-        objects.erase(std::remove(objects.begin(), objects.end(), &object), objects.end());
+        objects.erase(std::remove(objects.begin(), objects.end(), object), objects.end());
     }
     notifications.erase(
         std::remove_if(
             notifications.begin(),
             notifications.end(),
-            [&object](const CollaborationDeferredNotification& notification) {
-                if (notification.object == &object) {
+            [object, container](const CollaborationDeferredNotification& notification) {
+                if (notification.object == object) {
                     return true;
                 }
-                return notification.propertyContainer == &object;
+                return notification.propertyContainer == container;
             }),
         notifications.end());
     return true;
@@ -3432,6 +3802,15 @@ std::vector<std::string> Document::getAvailableRedoNames() const
 
 int Document::openTransaction(TransactionName name, int tid) // NOLINT
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner(
+            [this, name = std::move(name), tid]() mutable {
+                return openTransaction(std::move(name), tid);
+            });
+    }
     return collaborationService().openCompatibilityTransaction(std::move(name), tid);
 }
 
@@ -3610,7 +3989,7 @@ void Document::lockTransaction()
 
 void Document::lockTransactionInternal()
 {
-    d->TransactionLock++;
+    d->TransactionLock.fetch_add(1, std::memory_order_acq_rel);
 }
 void Document::unlockTransaction()
 {
@@ -3623,8 +4002,8 @@ void Document::unlockTransaction()
 
 void Document::unlockTransactionInternal()
 {
-    if (d->TransactionLock > 0) {
-        d->TransactionLock--;
+    if (d->TransactionLock.load(std::memory_order_acquire) > 0) {
+        d->TransactionLock.fetch_sub(1, std::memory_order_acq_rel);
     }
 }
 
@@ -3657,7 +4036,7 @@ Document::CloseExclusionScope::~CloseExclusionScope()
 
 bool Document::isTransactionLocked() const
 {
-    return d->TransactionLock > 0;
+    return d->TransactionLock.load(std::memory_order_acquire) > 0;
 }
 bool Document::transacting() const
 {
@@ -3736,6 +4115,12 @@ void Document::_clearRedos()
 
 void Document::commitTransaction() // NOLINT
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner([this] { commitTransaction(); });
+    }
     collaborationService().commitCompatibilityTransaction();
 }
 
@@ -3969,6 +4354,12 @@ bool Document::_commitTransaction(const bool notify, const bool retainUndoHistor
 
 void Document::abortTransaction() const
 {
+    if (MainThreadSignalConfig::hasHooks() && !isCollaborationOwnerThread()) {
+        if (!d->executionLane || !DocumentWouldBlock::isGuiThread()) {
+            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+        }
+        return d->executionLane->dispatchToOwner([this] { abortTransaction(); });
+    }
     const_cast<Document*>(this)->collaborationService().abortCompatibilityTransaction();
 }
 
@@ -6054,6 +6445,7 @@ DocumentSaveOutcome Document::saveCopyWithOutcomeImpl(const std::string& path,
                                                       const bool captureErrors)
 {
     ensureCollaborationSaveAllowed();
+    const ScopedExternalChangeSave externalChangeSave(*d);
     DocumentSaveOutcome outcome;
     outcome.intent = DocumentSaveIntent::Copy;
     outcome.canonicalPath = FileName.getStrValue();
@@ -6220,10 +6612,16 @@ DocumentMutationReadiness Document::getMutationReadiness() const
     const bool blockedFromGraphInspection = readiness.recomputing || readiness.commitBarrier
         || readiness.notificationReplay || performingTransaction;
     readiness.mustExecute = blockedFromGraphInspection ? false : mustExecute();
+    bool writerBlocked = false;
+    {
+        std::lock_guard lock(d->writerGate->mutex);
+        const auto owner = d->writerGate->exclusiveOwner;
+        writerBlocked = owner != std::thread::id {} && owner != std::this_thread::get_id();
+    }
     readiness.ready = !readiness.pendingTransaction && readiness.bookedTransaction == 0
         && !performingTransaction && !readiness.transactionLocked && !readiness.recomputing
         && !readiness.commitBarrier && !readiness.notificationReplay && !readiness.poisoned
-        && !readiness.mustExecute && !readiness.pendingRemoval;
+        && !readiness.mustExecute && !readiness.pendingRemoval && !writerBlocked;
 
     if (readiness.poisoned) {
         readiness.diagnostic = d->collaborationCommitPoisonDiagnostic.data();
@@ -6249,9 +6647,15 @@ DocumentMutationReadiness Document::getMutationReadiness() const
     else if (readiness.pendingRemoval) {
         readiness.diagnostic = "The document has pending object removal work";
     }
+    else if (writerBlocked) {
+        readiness.diagnostic = "An admitted document command is executing";
+    }
     else {
         readiness.diagnostic = "Ready for mutation";
     }
+    // Exclusion is also a commit barrier for observers of the existing
+    // readiness contract. Keep the more specific diagnostic selected above.
+    readiness.commitBarrier = readiness.commitBarrier || writerBlocked;
     return readiness;
 }
 // Save the document under the name it has been opened
@@ -6311,6 +6715,7 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
                                                   std::string expectedDestinationSha256)
 {
     ensureCollaborationSaveAllowed();
+    const ScopedExternalChangeSave externalChangeSave(*d);
     DocumentSaveOutcome outcome;
     outcome.intent = intent;
     outcome.canonicalPath = FileName.getStrValue();
@@ -6342,31 +6747,53 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
     // documents. Refuse the save while any document in that exact persistent
     // dependency closure still has active or unresolved executable recompute
     // work; unrelated open documents are deliberately outside this guard.
-    for (auto* dependency : getDependentDocuments(false)) {
-        if (!dependency) {
-            continue;
+    const auto dependencyFailure = [&]() -> std::optional<std::pair<std::string, std::string>> {
+        // The dependency graph contains pointer identities. Admit published documents
+        // before capturing it, and never dereference an identity that was not admitted.
+        std::map<Document*, std::unique_ptr<DocumentCollaborationService::LifecyclePin>> admissions;
+        for (const auto& gate : GetApplication().activeCollaborationServiceLifetimeGates()) {
+            auto pin = std::make_unique<DocumentCollaborationService::LifecyclePin>(gate);
+            if (auto* document = pin->document(); document && document != this) {
+                admissions.emplace(document, std::move(pin));
+            }
         }
-        // Only work still in flight can leave a half-written model behind. A
-        // recompute that finished and *failed* is a terminal, resolved answer:
-        // the model legitimately holds an error, which is the most ordinary
-        // state a FreeCAD document is ever in -- a broken constraint, an empty
-        // tip shape, a feature mid-edit. Those documents have always been
-        // saveable, and they must stay saveable: the coordinator keeps a failed
-        // feature in its unresolved set until some later job commits it, so
-        // refusing on that set made a document with an errored feature
-        // impossible to save at all, and DocumentPy::saveAs() drops the result,
-        // so it failed silently.
-        const bool activeRecompute =
-            dependency->recomputeCoordinator().hasPendingWork();
-        if (activeRecompute) {
-            return fail(
-                "RECOMPUTE_PENDING",
-                "Canonical save of document '" + std::string(getName())
-                    + "' refused while dependency document '"
-                    + std::string(dependency->getName())
-                    + "' has pending recompute work",
-                false);
+        const auto dependencies = getDependentDocuments(false);
+        std::erase_if(admissions, [&](const auto& admission) {
+            return std::ranges::find(dependencies, admission.first) == dependencies.end();
+        });
+        for (auto* dependency : dependencies) {
+            if (!dependency) {
+                continue;
+            }
+            if (dependency != this && !admissions.contains(dependency)) {
+                return std::pair{std::string("DEPENDENCY_UNAVAILABLE"),
+                                 std::string("Canonical save refused because a dependency document is unavailable; retry")};
+            }
+            // Only work still in flight can leave a half-written model behind. A
+            // recompute that finished and *failed* is a terminal, resolved answer:
+            // the model legitimately holds an error, which is the most ordinary
+            // state a FreeCAD document is ever in -- a broken constraint, an empty
+            // tip shape, a feature mid-edit. Those documents have always been
+            // saveable, and they must stay saveable: the coordinator keeps a failed
+            // feature in its unresolved set until some later job commits it, so
+            // refusing on that set made a document with an errored feature
+            // impossible to save at all, and DocumentPy::saveAs() drops the result,
+            // so it failed silently.
+            const bool activeRecompute =
+                dependency->recomputeCoordinator().hasPendingWork();
+            if (activeRecompute) {
+                return std::pair{
+                    std::string("RECOMPUTE_PENDING"),
+                    "Canonical save of document '" + std::string(getName())
+                        + "' refused while dependency document '"
+                        + std::string(dependency->getName())
+                        + "' has pending recompute work"};
+            }
         }
+        return std::nullopt;
+    }();
+    if (dependencyFailure) {
+        return fail(dependencyFailure->first, dependencyFailure->second, false);
     }
 
     try {
@@ -6429,6 +6856,13 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
     }
 
     const Base::FileInfo currentFile(path.c_str());
+    std::string expectedDestinationSha256ForWrite = expectedDestinationSha256;
+    bool protectCanonicalFile = false;
+    if (intent == DocumentSaveIntent::Canonical && path == d->canonicalSavePath
+        && currentFile.exists()) {
+        expectedDestinationSha256ForWrite = d->canonicalFileSha256;
+        protectCanonicalFile = true;
+    }
     if (!forceWrite && path == d->canonicalSavePath && !bool(getPendingFileChanges())
         && currentFile.exists()) {
         const auto previousState = getFileChangeState();
@@ -6614,7 +7048,7 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
                                            &serializedTokens,
                                            intent,
                                            overwriteDestination,
-                                           expectedDestinationSha256,
+                                           expectedDestinationSha256ForWrite,
                                            {});
     }
     catch (const Base::Exception& exception) {
@@ -6649,6 +7083,14 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
     outcome.durabilityVerified = replacement.durabilityVerified;
     outcome.warnings = std::move(replacement.warnings);
     if (!replacement.succeeded()) {
+        if (!replacement.installedSha256.empty()) {
+            // The bytes were installed and verified before a later failure.
+            // Track them so the retry compares against the real disk content
+            // instead of misreporting FreeCAD's own write as an external edit.
+            const std::lock_guard lock(d->canonicalFileMetadataMutex);
+            d->canonicalFileSha256 = replacement.installedSha256;
+            rememberCanonicalFileMetadata(*d);
+        }
         if (replacement.fileWritten) {
             runPostDurableSaveMaintenance(
                 outcome.warnings, "failed replacement outcome promotion", [&] {
@@ -6671,6 +7113,12 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
         else {
             outcome.message.swap(replacement.message);
         }
+        if (protectCanonicalFile && outcome.errorCode == "DESTINATION_CHANGED") {
+            outcome.message = "The file '" + path
+                + "' changed on disk since it was opened or last saved. "
+                  "Saving was cancelled to avoid overwriting the newer file. "
+                  "Use Save As to preserve both versions or Force Save to overwrite it.";
+        }
         if (!captureErrors) {
             auto failure = failAfterBookkeepingRestore(
                 std::move(outcome.errorCode), std::move(outcome.message));
@@ -6689,8 +7137,10 @@ DocumentSaveOutcome Document::saveWithOutcomeImpl(const DocumentSaveIntent inten
 #endif
         d->programVersion.swap(committedProgramVersion);
     });
-    establishCanonicalSavepoint(
-        serializedTokens, true, std::move(committedCanonicalPath));
+    establishCanonicalSavepoint(serializedTokens,
+                                true,
+                                std::move(committedCanonicalPath),
+                                std::move(replacement.installedSha256));
     tipNameChanged = TipName.getStrValue() != oldTipName;
     modifiedDateChanged = LastModifiedDate.getStrValue() != oldModifiedDate;
     modifiedByChanged = LastModifiedBy.getStrValue() != oldModifiedBy;
@@ -6771,6 +7221,8 @@ Internal::DocumentFileReplacementResult Document::saveToFileWithPolicy(
     request.allowReadOnlyDestination = intent == DocumentSaveIntent::Force;
 
     Internal::DocumentFileWriter fileWriter(std::move(request));
+    std::vector<std::unique_ptr<PreservedGuiFile>> preservedGuiFiles;
+    std::vector<std::string> guiPreservationWarnings;
 
     // ZipWriter must finish while the retained native serialization handle is
     // still in serialization mode. DocumentFileWriter seals and verifies that
@@ -6798,6 +7250,13 @@ Internal::DocumentFileReplacementResult Document::saveToFileWithPolicy(
 
         // Special handling for Gui document.
         signalSaveDocument(writer);
+        // Without a GUI document subscriber (FreeCADCmd), carry the existing
+        // GUI document and the files it references over unchanged.
+        preserveGuiDocumentData(*this,
+                                writer,
+                                d->canonicalSavePath,
+                                preservedGuiFiles,
+                                guiPreservationWarnings);
 
         // write additional files
         writer.writeFiles();
@@ -6814,6 +7273,11 @@ Internal::DocumentFileReplacementResult Document::saveToFileWithPolicy(
     }
 
     auto replacement = fileWriter.commit();
+    runPostDurableSaveMaintenance(replacement.warnings, "GUI preservation warning", [&] {
+        replacement.warnings.insert(replacement.warnings.end(),
+                                    guiPreservationWarnings.begin(),
+                                    guiPreservationWarnings.end());
+    });
     if (!replacement.succeeded()) {
         if (replacement.displacedFileLease) {
             // Transfer cleanup ownership before any diagnostic allocation. A
@@ -6948,6 +7412,39 @@ std::string Document::makeUniqueLabel(std::string_view modelLabel)
         return {};
     }
 
+    // A trailing number can be a part number rather than a generated suffix.
+    // Keep the existing numbering convention when the unnumbered label exists
+    // or when this label is the internal name of its object.
+    if (modelLabel.back() >= '0' && modelLabel.back() <= '9') {
+        const auto digits = modelLabel.find_last_not_of("0123456789");
+        const auto prefix = modelLabel.substr(
+            0, digits == std::string_view::npos ? 0 : digits + 1
+        );
+        const std::string label(modelLabel);
+        const auto* object = getObject(label.c_str());
+        const bool defaultLabel = object && object->Label.getStrValue() == label;
+        if (!containsLabel(prefix) && !defaultLabel) {
+            // Recognize a previously generated _NNN suffix when its original
+            // label is still present, so copies continue the same sequence.
+            auto base = modelLabel;
+            if (!prefix.empty() && prefix.back() == '_'
+                && containsLabel(prefix.substr(0, prefix.size() - 1))) {
+                base = prefix.substr(0, prefix.size() - 1);
+            }
+            for (std::size_t counter = 1;; ++counter) {
+                const auto digitsText = std::to_string(counter);
+                std::string candidate(base);
+                candidate += '_';
+                if (digitsText.size() < 3) {
+                    candidate.append(3 - digitsText.size(), '0');
+                }
+                candidate += digitsText;
+                if (!containsLabel(candidate)) {
+                    return candidate;
+                }
+            }
+        }
+    }
     return d->objectLabelManager.makeUniqueName(modelLabel, 3);
 }
 
@@ -6997,6 +7494,36 @@ bool Document::hasPendingFileChanges() const
 bool Document::lastCanonicalSaveFailed() const
 {
     return d->lastCanonicalSaveFailed;
+}
+
+std::optional<std::pair<std::string, std::string>> Document::externalFileChange(const std::string& guiPath) const
+{
+    const std::lock_guard lock(d->canonicalFileMetadataMutex);
+    if (d->fileSavesInProgress != 0) {
+        return std::nullopt;
+    }
+    if (d->canonicalSavePath.empty() || d->canonicalFileSha256.empty()
+        || (!guiPath.empty() && guiPath != d->canonicalSavePath)) {
+        return std::pair<std::string, std::string> {};
+    }
+    const QFileInfo info(QString::fromUtf8(d->canonicalSavePath.c_str()));
+    if (!info.exists() || !info.isFile()) {
+        return std::pair<std::string, std::string> {d->canonicalSavePath, "<missing>"};
+    }
+    const qint64 size = info.size();
+    const qint64 modifiedMs = info.lastModified().toMSecsSinceEpoch();
+    if (size == d->canonicalFileSize && modifiedMs == d->canonicalFileModifiedMs) {
+        return std::pair<std::string, std::string> {};
+    }
+    const std::string current = sha256FileForSaveGuard(d->canonicalSavePath);
+    if (current.empty() || current == d->canonicalFileSha256) {
+        // Metadata-only change (for example a touch): refresh the cache so
+        // later polls stay cheap.
+        d->canonicalFileSize = size;
+        d->canonicalFileModifiedMs = modifiedMs;
+        return std::pair<std::string, std::string> {};
+    }
+    return std::pair<std::string, std::string> {d->canonicalSavePath, current};
 }
 
 DocumentSaveIntent Document::getActiveSaveIntent() const noexcept
@@ -7210,13 +7737,19 @@ void Document::discardTransactionFileState(const int transactionId)
 
 void Document::establishCanonicalSavepoint(const std::array<std::uint64_t, 6> tokens,
                                             const bool clearFailure,
-                                            std::string canonicalPath) noexcept
+                                            std::string canonicalPath,
+                                            std::string canonicalFileSha256) noexcept
 {
     const auto previousState = getFileChangeState();
     const auto previousChanges = getPendingFileChanges();
     const bool previousFailure = d->lastCanonicalSaveFailed;
     d->canonicalSaveTokens = fileChangeTokensFromArray(tokens);
-    d->canonicalSavePath.swap(canonicalPath);
+    {
+        const std::lock_guard lock(d->canonicalFileMetadataMutex);
+        d->canonicalSavePath.swap(canonicalPath);
+        d->canonicalFileSha256.swap(canonicalFileSha256);
+        rememberCanonicalFileMetadata(*d);
+    }
     if (clearFailure) {
         d->lastCanonicalSaveFailed = false;
     }
@@ -7350,10 +7883,13 @@ bool Document::afterRestore(const bool checkPartial)
         return false;
     }
     const std::string restoredCanonicalPath = FileName.getStrValue();
+    const std::string restoredFileSha256 = sha256FileForSaveGuard(restoredCanonicalPath);
     GetApplication().signalFinishRestoreDocument(*this);
     setStatus(Document::Restoring, false);
-    establishCanonicalSavepoint(
-        allFileChangeTokens(d->fileChangeTokens), true, restoredCanonicalPath);
+    establishCanonicalSavepoint(allFileChangeTokens(d->fileChangeTokens),
+                                true,
+                                restoredCanonicalPath,
+                                restoredFileSha256);
     if (FileName.getStrValue() != restoredCanonicalPath) {
         // A finish-restore observer may deliberately redirect FileName.  The
         // restored archive remains the canonical baseline, so publish the
@@ -7928,10 +8464,83 @@ void Document::getLinksTo(std::set<DocumentObject*>& links,
                           const int maxCount,
                           const std::vector<DocumentObject*>& objs) const
 {
-    std::map<const DocumentObject*, std::vector<DocumentObject*>> linkMap;
+    collectLinksTo(links, obj, options, maxCount, objs.empty() ? d->objectArray : objs, {});
+}
 
-    for (auto o : !objs.empty() ? objs : d->objectArray) {
-        if (o == obj) {
+void Document::LinkSearchReads::capture(
+    const DocumentObject* object, const Internal::RecomputeObjectAttachment& attachment)
+{
+    captured.try_emplace(object, attachment);
+}
+
+bool Document::LinkSearchReads::admit(const DocumentObject* object)
+{
+    if (admitted.contains(object)) {
+        return true;
+    }
+    const auto snapshot = captured.find(object);
+    auto read = snapshot == captured.end()
+        ? Document::readAttachedObject(object)
+        : Document::readAttachedObject(snapshot->second, object);
+    if (!read) {
+        return false;
+    }
+    admitted.emplace(object, std::move(read));
+    return true;
+}
+
+void Document::LinkSearchReads::retainResults(
+    const DocumentObject* queried, const std::set<DocumentObject*>& results)
+{
+    std::erase_if(admitted, [&](const auto& entry) {
+        return entry.first != queried && !results.contains(entry.second->object());
+    });
+}
+
+void Document::visitLinksTo(
+    const DocumentObject* object, int options, int maxCount,
+    const std::function<void(const std::set<DocumentObject*>&)>& visitor) const
+{
+    std::set<DocumentObject*> links;
+    auto& document = *const_cast<Document*>(this);
+    auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(document.collaborationService()).lock());
+    if (!pin) {
+        throw Base::RuntimeError("Link search document is closing");
+    }
+    LinkSearchReads reads;
+    const auto admit = [&](const DocumentObject* candidate) { return reads.admit(candidate); };
+    if (object && !admit(object)) {
+        visitor(links);
+        return;
+    }
+    {
+        ModelReadScope read(document, "Link search document is busy. Retry when its edit finishes.");
+        std::vector<DocumentObject*> candidates;
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            candidates.reserve(d->objectArray.size());
+            for (auto* candidate : d->objectArray) {
+                const auto& token = candidate->_recomputeBacklinkTarget;
+                if (!token->attached || token->ownerDocument != this) {
+                    continue;
+                }
+                candidates.push_back(candidate);
+                reads.capture(candidate, {token, token->lifetimeGate, this, token->attachmentId});
+            }
+        }
+        collectLinksTo(links, object, options, maxCount, candidates, admit);
+    }
+    visitor(links);
+}
+
+void Document::collectLinksTo(
+    std::set<DocumentObject*>& links, const DocumentObject* obj, const int options,
+    const int maxCount, const std::vector<DocumentObject*>& candidates,
+    const std::function<bool(const DocumentObject*)>& admit) const
+{
+    std::map<const DocumentObject*, std::vector<DocumentObject*>> linkMap;
+    for (auto o : candidates) {
+        if (o == obj || (admit && !admit(o))) {
             continue;
         }
         auto linked = o;
@@ -7941,10 +8550,11 @@ void Document::getLinksTo(std::set<DocumentObject*>& links,
         else {
             const auto ext = o->getExtensionByType<LinkBaseExtension>(true);
             linked =
-                ext ? ext->getTrueLinkedObject(false, nullptr, 0, true) : o->getLinkedObject(false);
+                ext ? ext->getTrueLinkedObject(false, nullptr, 0, true, admit)
+                    : o->getLinkedObject(false);
         }
 
-        if (linked && linked != o) {
+        if (linked && linked != o && (!admit || admit(linked))) {
             if ((options & GetLinkRecursive) != 0) {
                 linkMap[linked].push_back(o);
             }
@@ -7970,10 +8580,8 @@ void Document::getLinksTo(std::set<DocumentObject*>& links,
     }
 
     std::vector<const DocumentObject*> current(1, obj);
-    for (int depth = 0; !current.empty(); ++depth) {
-        if (GetApplication().checkLinkDepth(depth, MessageOption::Error) == 0) {
-            break;
-        }
+    // Only newly discovered links enter the next pass, even in a cycle.
+    while (!current.empty()) {
         std::vector<const DocumentObject*> next;
         for (const DocumentObject* o : current) {
             auto iter = linkMap.find(o);
@@ -8406,11 +9014,17 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
     const bool force,
     const int options,
     const RecomputeVenue venue,
-    const DocumentRecomputeId admissionId)
+    const DocumentRecomputeId admissionId,
+    std::vector<DocumentRevisionObservation> expectedRevisions)
 {
     if (d->executionLane && !isCollaborationOwnerThread()) {
         return d->executionLane->dispatchToOwner([&] {
-            return recomputeAsync(objs, force, options, venue, admissionId);
+            return recomputeAsync(objs,
+                                  force,
+                                  options,
+                                  venue,
+                                  admissionId,
+                                  std::move(expectedRevisions));
         });
     }
 
@@ -8557,6 +9171,7 @@ std::unique_ptr<RecomputeHandle> Document::recomputeAsync(
             node.intent.arguments.emplace("derived_coordinator_recompute", "1");
         }
     }
+    request.expectedRevisions = std::move(expectedRevisions);
     request.coalescingKey += force ? "force;" : "normal;";
     request.coalescingKey += "options=" + std::to_string(options) + ";";
     const auto id = recomputeCoordinator().submit(std::move(request), admissionId);
@@ -8672,6 +9287,7 @@ void Document::finalizeCollaborationRecomputeTeardown()
         for (std::size_t index = 0; index < protectedDocumentCount; ++index) {
             teardownDocuments[index]->d->collaborationStableNotificationDepth.fetch_sub(
                 1, std::memory_order_release);
+            notifyDocumentExecutionLaneCloseAdmissionReleased(*teardownDocuments[index]);
         }
         throw;
     }
@@ -8679,6 +9295,7 @@ void Document::finalizeCollaborationRecomputeTeardown()
         for (auto* teardownDocument : teardownDocuments) {
             teardownDocument->d->collaborationStableNotificationDepth.fetch_sub(
                 1, std::memory_order_release);
+            notifyDocumentExecutionLaneCloseAdmissionReleased(*teardownDocument);
         }
     };
 
@@ -9156,6 +9773,7 @@ bool Document::recomputeFeature(DocumentObject* feature, bool recursive)
     // run it on the document owner instead and wait without the Qt event loop
     // (synchronous compatibility, see DocumentExecutionLane::dispatchToOwner()).
     if (d->executionLane && !isCollaborationOwnerThread() && DocumentWouldBlock::isGuiThread()) {
+        Internal::SetterOwnerDispatchScope setterOwnerDispatch(*this);
         return d->executionLane->dispatchToOwner(
             [this, feature, recursive] { return recomputeFeature(feature, recursive); });
     }
@@ -9234,6 +9852,7 @@ bool Document::recomputeFeature(DocumentObject* feature, bool recursive)
         const auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::minutes(6);
         std::optional<DocumentRecomputeSnapshot> snapshot;
         while ((snapshot = coordinator.status(recomputeId)) && !snapshot->terminal()) {
+            Internal::SetterOwnerDispatchScope setterOwnerDispatch(*this);
             static_cast<void>(coordinator.poll(recomputeId));
             if (QCoreApplication::instance()) {
                 QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 5);
@@ -9488,7 +10107,11 @@ bool Document::_addObject(DocumentObject* pcObject, const char* pObjectName, Add
         d->objectNameManager.addExactName(ObjectName);
         // Cache the pointer to the name string in the Object (for performance of
         // DocumentObject::getNameInDocument()).
-        pcObject->pcNameInDocument = &(d->objectMap.find(ObjectName)->first);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            pcObject->pcNameInDocument = &(d->objectMap.find(ObjectName)->first);
+            pcObject->_recomputeBacklinkTarget->nameInDocument = pcObject->pcNameInDocument;
+        }
         registerLabel(pcObject->Label.getStrValue());
 
         if (pcObject->_Id == 0) {
@@ -9840,6 +10463,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
         const bool replayRetainsCreation =
             creationRecordedByTransaction && d->undoing;
 
+        // Capture the container address while the object is still alive.
+        const PropertyContainer* const objectContainer = pcObject;
+
         // do no transactions if we do a rollback!
         if (!d->rollback && d->activeUndoTransaction) {
             if (creationRecordedByTransaction) {
@@ -9878,7 +10504,9 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
 
         // In case the object gets deleted the pointer must be nullified
         if (tobedestroyed || creationPending) {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
             pcObject->pcNameInDocument = nullptr;
+            pcObject->_recomputeBacklinkTarget->nameInDocument = nullptr;
         }
 
         if (creationPending && tobedestroyed) {
@@ -9894,10 +10522,14 @@ void Document::_removeObject(DocumentObject* pcObject, RemoveObjectOptions optio
 
         // Erase last to avoid invalidating pcObject->pcNameInDocument
         // when it is still needed in Transaction::addObjectNew
-        d->objectMap.erase(pos);
+        {
+            std::lock_guard lock(Internal::recomputeBacklinkMutex());
+            retiring->nameInDocument = nullptr;
+            d->objectMap.erase(pos);
+        }
         d->collaborationImportNewObjects.erase(pcObject);
         if (transientObject) {
-            static_cast<void>(discardCollaborationTransientObjectNotifications(*pcObject));
+            static_cast<void>(discardCollaborationTransientObjectNotifications(pcObject, objectContainer));
         }
     }
     catch (...) {
@@ -10074,6 +10706,33 @@ std::unique_ptr<Document::XLinkObjectRead> Document::admitXLinkObjectLocked(
         throw Base::RuntimeError("Linked object is being removed");
     }
     return std::make_unique<XLinkObjectRead>(*this, pin, std::move(target));
+}
+
+std::unique_ptr<Document::XLinkObjectRead>
+Document::readAttachedObject(const DocumentObject* object)
+{
+    const auto attachment = Internal::recomputeObjectAttachment(object);
+    return attachment ? readAttachedObject(*attachment, object) : nullptr;
+}
+
+std::unique_ptr<Document::XLinkObjectRead>
+Document::readAttachedObject(const Internal::RecomputeObjectAttachment& attachment,
+                             const DocumentObject* expected)
+{
+    auto pin = std::make_shared<DocumentCollaborationService::LifecyclePin>(
+        attachment.lifetimeGate.lock());
+    auto* document = pin->document();
+    if (!document || document != attachment.ownerDocument) {
+        return {};
+    }
+    std::lock_guard lock(Internal::recomputeBacklinkMutex());
+    auto target = Internal::lockRecomputeBindingLocked(attachment.target, attachment.incarnation);
+    if (!Internal::isReadableXLinkAttachmentLocked(target.get())
+        || target->ownerDocument != document || (expected && target->object != expected)
+        || document->d->clearingXLinkObjects) {
+        return {};
+    }
+    return std::make_unique<XLinkObjectRead>(*document, std::move(pin), std::move(target));
 }
 
 std::vector<DocumentObject*>
@@ -10466,6 +11125,31 @@ std::vector<DocumentObject*> Document::getRootObjectsIgnoreLinks() const
     return ret;
 }
 
+void Document::visitRootObjects(
+    bool ignoreLinks, const std::function<void(const std::vector<DocumentObject*>&)>& visitor) const
+{
+    auto& document = *const_cast<Document*>(this);
+    auto pin = propertyLinkPinLifetimeGate(propertyLinkLifetimeGate(document.collaborationService()).lock());
+    if (!pin) {
+        throw Base::RuntimeError("Root search document is closing");
+    }
+    std::vector<DocumentObject*> roots;
+    std::vector<std::unique_ptr<XLinkObjectRead>> admitted;
+    {
+        ModelReadScope read(document, "Root search document is busy. Retry when its edit finishes.");
+        const auto candidates = ignoreLinks ? getRootObjectsIgnoreLinks() : getRootObjects();
+        roots.reserve(candidates.size());
+        admitted.reserve(candidates.size());
+        for (auto* object : candidates) {
+            if (auto objectRead = readAttachedObject(object)) {
+                roots.push_back(object);
+                admitted.push_back(std::move(objectRead));
+            }
+        }
+    }
+    visitor(roots);
+}
+
 void DocumentP::findAllPathsAt(const std::vector<Node>& all_nodes,
                                const size_t id,
                                std::vector<Path>& all_paths,
@@ -10730,16 +11414,37 @@ void PreparedLabelReferenceUpdates::admit(Document& source, Property& property)
                              [&](const auto& entry) { return &entry->document == dependent; });
     if (found == state.participants.end()) {
         auto entry = std::make_unique<State::Participant>(*dependent);
-        if (!entry->pin || !entry->lock.owns_lock()
-            || dependent->collaborationIdentity().state != DocumentLifecycleState::Live
-            || dependent->collaborationCommitPoisoned()
-            || dependent->collaborationStableReadBlocked()
-            || dependent->collaborationLifecycleMutationBlocked()
-            || dependent->recomputeCoordinator().hasPendingWork()
-            || dependent->testStatus(Document::Restoring)) {
+        // Preserve the original short-circuit order: each predicate may inspect
+        // mutable state and must only be evaluated if earlier admission succeeded.
+        const char* reason = nullptr;
+        if (!entry->pin) {
+            reason = "lifetime pin unavailable";
+        }
+        else if (!entry->lock.owns_lock()) {
+            reason = "commit admission unavailable";
+        }
+        else if (dependent->collaborationIdentity().state != DocumentLifecycleState::Live) {
+            reason = "document lifecycle is not live";
+        }
+        else if (dependent->collaborationCommitPoisoned()) {
+            reason = "commit is poisoned";
+        }
+        else if (dependent->collaborationStableReadBlocked()) {
+            reason = "stable read blocked or mustExecute";
+        }
+        else if (dependent->collaborationLifecycleMutationBlocked()) {
+            reason = "lifecycle mutation blocked";
+        }
+        else if (dependent->recomputeCoordinator().hasPendingWork()) {
+            reason = "pending recompute work";
+        }
+        else if (dependent->testStatus(Document::Restoring)) {
+            reason = "document is restoring";
+        }
+        if (reason) {
             throw Base::RuntimeError("cannot update label references: dependent document '"
                                      + std::string(dependent->getName())
-                                     + "' has active work; retry after it ends");
+                                     + "' has active work; retry after it ends (" + reason + ")");
         }
         state.participants.push_back(std::move(entry));
     }

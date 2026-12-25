@@ -506,7 +506,8 @@ public:
         add_keyword_method(
             "makeShell",
             &Module::makeShell,
-            "makeShell(list) -- Create a shell out of a list of faces."
+            "makeShell(shapes, op=None, sew=True) -- Create a shell from faces; "
+            "set sew=False to keep the original edges."
         );
         add_keyword_method(
             "makeFace",
@@ -1104,12 +1105,15 @@ private:
     {
         PyObject* obj;
         const char* op = nullptr;
-        const std::array<const char*, 3> kwd_list = {"shapes", "op", nullptr};
-        if (!Base::Wrapped_ParseTupleAndKeywords(args.ptr(), kwds.ptr(), "O|s", kwd_list, &obj, &op)) {
+        PyObject* sew = Py_True;
+        const std::array<const char*, 4> kwd_list = {"shapes", "op", "sew", nullptr};
+        if (!Base::Wrapped_ParseTupleAndKeywords(
+                args.ptr(), kwds.ptr(), "O|sO!", kwd_list, &obj, &op, &PyBool_Type, &sew)) {
             throw Py::Exception();
         }
         return shape2pyshape(
-            Part::TopoShape().makeElementBoolean(Part::OpCodes::Shell, getPyShapes(obj), op)
+            Part::TopoShape().makeElementShellFromFaces(
+                getPyShapes(obj), op, ElementMapPolicy::Propagate, Base::asBoolean(sew))
         );
     }
     Py::Object makeFace(const Py::Tuple& args, const Py::Dict& kwds)

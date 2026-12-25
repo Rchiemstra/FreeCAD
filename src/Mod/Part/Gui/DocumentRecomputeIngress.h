@@ -68,16 +68,7 @@ inline App::DocumentCommandSubmitOutcome trySubmitDocumentRecompute(
     const bool force = false,
     const int options = 0)
 {
-    Gui::DocumentRecomputeSubmitRequest request;
-    request.force = force;
-    request.options = options;
-    request.featureIds.reserve(objects.size());
-    for (auto* object : objects) {
-        if (object && object->isAttachedToDocument() && object->getDocument() == &document) {
-            request.featureIds.emplace_back(object->getNameInDocument());
-        }
-    }
-    return Gui::submitDocumentRecompute(document, request);
+    return Gui::submitDocumentRecomputeObjects(document, objects, force, options);
 }
 
 inline App::DocumentCommandSubmitOutcome trySubmitDocumentRecompute(

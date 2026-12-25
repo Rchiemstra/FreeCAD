@@ -4,8 +4,10 @@
 #include "DocumentPresentationState.h"
 #include "PresentationRevision.h"
 
+#include <Base/Placement.h>
 #include <FCGlobal.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -75,6 +77,14 @@ struct GuiExport PresentationRenderSubelementMapping
     std::uint32_t triangleCount {0};
 };
 
+enum class PresentationDrawMode
+{
+    Shaded = 0, // Default for renderers without edge or point data.
+    FlatLines,
+    Wireframe,
+    Points
+};
+
 /**
  * Immutable CPU-side render payload uploaded incrementally by the GUI.
  *
@@ -91,6 +101,18 @@ struct GuiExport PresentationRenderBuffer
     std::vector<std::uint32_t> topology;
     PresentationRenderMaterial material;
     std::vector<PresentationRenderSubelementMapping> subelementMappings;
+    // Tessellation is in object coordinates. The document owner supplies the
+    // placement at the boundary, including the enclosing coordinate systems.
+    Base::Placement placement;
+    // Part polylines use -1 separators. Topological vertices occupy the tail
+    // of the coordinate array, after the face and free-edge vertices.
+    std::vector<std::int32_t> edgeIndices;
+    int pointStartIndex {-1};
+    PresentationDrawMode drawMode {};
+    std::array<float, 3> lineColor {};
+    std::array<float, 3> pointColor {};
+    float lineWidth {1.0F};
+    float pointSize {1.0F};
 };
 
 /**

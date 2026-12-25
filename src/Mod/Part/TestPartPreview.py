@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import sys
+import threading
 import unittest
+from unittest.mock import patch
 
 import FreeCAD
 import Part
@@ -134,6 +137,11 @@ class PreviewViewProvider:
             vobj.addExtension("PartGui::ViewProviderPreviewExtensionPython")
 
 
+class PreviewExtensionCaptureViewProvider(PreviewViewProvider):
+    def attachPreview(self, vext):
+        self.previewExtension = vext
+
+
 class TestPreviewNodeAccess(unittest.TestCase):
     def setUp(self):
         self.document = FreeCAD.newDocument("PreviewNodeTest")
@@ -144,6 +152,31 @@ class TestPreviewNodeAccess(unittest.TestCase):
 
     def tearDown(self):
         FreeCAD.closeDocument(self.document.Name)
+
+    def testAccessWithoutPriorPivyImport(self):
+        root = self.object.ViewObject.PreviewRootNode
+        shape = self.object.ViewObject.PreviewShapeNode
+
+        from pivy import coin
+
+        self.assertTrue(root.isOfType(coin.SoSeparator.getClassTypeId()))
+        self.assertTrue(shape.isOfType(coin.SoType.fromName("SoPreviewShape")))
+        self.assertEqual(root.getNumChildren(), 1)
+        self.assertEqual(root.getChild(0), shape)
+
+        captureObject = self.document.addObject("Part::FeaturePython", "Capture")
+        PreviewFeature(captureObject)
+        viewProvider = PreviewExtensionCaptureViewProvider(captureObject.ViewObject)
+        self.document.recompute()
+        vext = viewProvider.previewExtension
+        try:
+            with patch.dict(sys.modules, {"pivy.coin": None}):
+                for attribute in ("PreviewRootNode", "PreviewShapeNode"):
+                    with self.assertRaises(ImportError) as raised:
+                        getattr(vext, attribute)
+                    self.assertIn("pivy.coin", str(raised.exception))
+        finally:
+            del viewProvider.previewExtension
 
     def testPreviewRootNodeIsASeparator(self):
         from pivy import coin
@@ -400,6 +433,55 @@ class TestPreviewProxyHooks(unittest.TestCase):
 
         recomputes = feature.recomputePreviewCalls - callsBefore
         self.assertEqual(recomputes, 1)
+
+    def testSchedulerDefersPreviewUntilExecutionLaneIsFree(self):
+        from PySide import QtCore
+        from Test.GuiRecompute import _pump_gui_until, _settle_presentation
+
+        obj, feature = _makePreviewObject(self.document, TwoNodeViewProvider)
+        obj.ViewObject.showPreview(True)
+        callsBefore = feature.recomputePreviewCalls
+        document = self.document
+
+        # The property change schedules a queued flush. Submit a recompute
+        # before that flush runs, and run the queued flush while the lane
+        # blocks the main thread in the before-recompute notification.
+        obj.Size = 11.0
+        done = threading.Event()
+        state = {}
+
+        class BeforeRecompute:
+            def __init__(self, target_document):
+                self.target_document = target_document
+
+            def slotBeforeRecomputeDocument(self, doc):
+                if doc != self.target_document:
+                    return
+                QtCore.QCoreApplication.processEvents(QtCore.QEventLoop.AllEvents, 50)
+                state["calls"] = feature.recomputePreviewCalls
+                state["x"] = obj.PreviewShape.BoundBox.XLength
+                done.set()
+
+        observer = BeforeRecompute(document)
+        FreeCAD.addDocumentObserver(observer)
+        handle = None
+        try:
+            handle = document.recomputeAsync()
+            _pump_gui_until(done.is_set, 5)
+            self.assertEqual(state["calls"], callsBefore)
+            self.assertAlmostEqual(state["x"], 10.0, places=5)
+            self.assertTrue(handle.wait(5.0)["terminal"])
+        finally:
+            FreeCAD.removeDocumentObserver(observer)
+            _settle_presentation(document, 5)
+
+        _pump_gui_until(
+            lambda: obj.PreviewShape.BoundBox.XLength > 10.5,
+            5,
+            lambda: (feature.recomputePreviewCalls, obj.PreviewShape.BoundBox.XLength),
+        )
+        self.assertEqual(feature.recomputePreviewCalls, callsBefore + 1)
+        self.assertAlmostEqual(obj.PreviewShape.BoundBox.XLength, 11.0, places=5)
 
 
 class TestExtensionRegisteredNameUnchanged(unittest.TestCase):

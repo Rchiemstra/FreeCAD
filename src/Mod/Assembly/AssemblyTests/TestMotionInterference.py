@@ -18,6 +18,7 @@ import FreeCAD as App
 import Part
 import Assembly
 import AssemblyApp
+from Test.GuiRecompute import scaled_timeout
 
 
 class TestMotionInterference(unittest.TestCase):
@@ -85,6 +86,30 @@ print('HEADLESS_WITHOUT_PYSIDE_OK')
         self.doc.recompute()
         self.assembly.InterferenceClearanceSheet = sheet
         return sheet
+
+    def test_motion_frame_times_preserves_argument_errors(self):
+        with self.assertRaises(TypeError):
+            AssemblyApp._motionSimulationFrameTimes(None)
+        with self.assertRaises(ValueError):
+            AssemblyApp._motionSimulationFrameTimes(self.first)
+        self.assertEqual(AssemblyApp._motionSimulationFrameTimes(self.assembly), [0.0])
+
+    def test_motion_binding_preserves_callback_exception(self):
+        error = ValueError("motion callback failure")
+
+        def fail():
+            raise error
+
+        with self.assertRaises(ValueError) as raised:
+            AssemblyApp._withMotionSweepState(self.assembly, fail)
+        self.assertIs(raised.exception, error)
+
+        def mutate():
+            return AssemblyApp._withMotionSweepMutation(self.assembly, fail)
+
+        with self.assertRaises(ValueError) as raised:
+            AssemblyApp._withMotionSweepState(self.assembly, mutate)
+        self.assertIs(raised.exception, error)
 
     def test_prepared_worker_geometry_has_no_document_topology(self):
         prepared = AssemblyApp._prepareSelectedPairScan(
@@ -570,7 +595,7 @@ class TestMotionSweep(unittest.TestCase):
             timer.join()
         elapsed = time.monotonic() - started
         self.assertEqual(result["completeness"], "cancelled", result["reason"])
-        self.assertLess(elapsed, 3, f"Cancellation took {elapsed:.3f}s")
+        self.assertLess(elapsed, scaled_timeout(3), f"Cancellation took {elapsed:.3f}s")
         self.assert_restored(before)
 
     def test_cancel_before_and_during_sweep(self):

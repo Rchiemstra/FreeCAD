@@ -24,6 +24,7 @@
 
 #include <cassert>
 #include <array>
+#include <optional>
 #include <tuple>
 
 #include <atomic>
@@ -184,7 +185,10 @@ Property::Property()
     : _id(++_PropID)
 {}
 
-Property::~Property() = default;
+Property::~Property()
+{
+    Internal::endAllPropertyValueMutationAdmissions(this);
+}
 
 const char* Property::getName() const
 {
@@ -371,13 +375,15 @@ struct PropertyCleaner
             removedProperties.push_back(prop);
         }
     }
-    static void add(Property* prop)
-    {
-        removedProperties.push_back(prop);
-    }
+    static void add(Property* prop);
 
     Property* prop;
 };
+
+void PropertyCleaner::add(Property* prop)
+{
+    removedProperties.push_back(prop);
+}
 }  // namespace App
 
 void Property::destroy(Property* p)
@@ -415,12 +421,14 @@ void Property::touch()
     Document::PropertyMutationFrameGuard frameGuard(
         father ? father->propertyMutationGuardDocument() : nullptr
     );
-    PropertyCleaner guard(this);
-    if (father) {
-        if (Document* doc = documentFromPropertyContainer(father)) {
-            enforceAtomicPresentationMutationTarget(doc);
-        }
+    std::optional<Document::WriterSpanScope> writerScope;
+    if (auto* document = documentFromPropertyContainer(father)) {
+        writerScope.emplace(document);
     }
+    CollaborationPropertyMutationScope mutationScope(
+        documentFromPropertyContainer(father)
+    );
+    PropertyCleaner guard(this);
     StatusBits.set(Touched);
     publishPropertyMutation(*this, PropertyPublication::Touch);
     if (father && isNotifyEnabled()) {
@@ -434,11 +442,13 @@ void Property::purgeTouched()
     if (!isTouched()) {
         return;
     }
-    if (father) {
-        if (Document* doc = documentFromPropertyContainer(father)) {
-            enforceAtomicPresentationMutationTarget(doc);
-        }
+    std::optional<Document::WriterSpanScope> writerScope;
+    if (auto* document = documentFromPropertyContainer(father)) {
+        writerScope.emplace(document);
     }
+    CollaborationPropertyMutationScope mutationScope(
+        documentFromPropertyContainer(father)
+    );
     StatusBits.reset(Touched);
     publishPropertyMutation(*this, PropertyPublication::Value);
 }
@@ -453,6 +463,9 @@ void Property::hasSetValue()
     Document::PropertyMutationFrameGuard frameGuard(
         father ? father->propertyMutationGuardDocument() : nullptr
     );
+    Base::ScopeGuard releaseMutationAdmission([this]() noexcept {
+        Internal::endPropertyValueMutationAdmission(this);
+    });
     PropertyCleaner guard(this);
     publishPropertyMutation(*this, PropertyPublication::Value);
     if (father) {
@@ -478,10 +491,15 @@ void Property::aboutToSetValue()
         father ? father->propertyMutationGuardDocument() : nullptr
     );
     if (father) {
-        if (Document* doc = documentFromPropertyContainer(father)) {
-            enforceAtomicPresentationMutationTarget(doc);
+        auto* document = documentFromPropertyContainer(father);
+        Internal::beginPropertyValueMutationAdmission(document, this, ValueChangeGuard::owns(*this));
+        try {
+            father->onBeforeChange(this);
         }
-        father->onBeforeChange(this);
+        catch (...) {
+            Internal::endPropertyValueMutationAdmission(this);
+            throw;
+        }
     }
 }
 
@@ -532,10 +550,13 @@ void Property::setStatusValue(unsigned long status)
     Document::PropertyMutationFrameGuard frameGuard(
         father ? father->propertyMutationGuardDocument() : nullptr
     );
+    std::optional<CollaborationPropertyMutationScope> mutationScope;
+    std::optional<Document::WriterSpanScope> writerScope;
     const bool onlyRuntimeLockerBits = ((status ^ oldStatus) & ~runtimeLockerMask) == 0;
     if (status != oldStatus && father && !onlyRuntimeLockerBits) {
         if (auto* document = documentFromPropertyContainer(father)) {
-            enforceAtomicPresentationMutationTarget(document);
+            writerScope.emplace(document);
+            mutationScope.emplace(document);
             // User3/Touched and other non-schema flags are temporary lockers
             // (e.g. GeoFeatureGroupExtension::extensionOnChanged). Persistence
             // schema still goes through DynamicProperty / setPropertyStatus;

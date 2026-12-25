@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "App/Application.h"
@@ -21,12 +22,17 @@
 #include "App/MergeDocuments.h"
 #include "App/StringHasher.h"
 #include "App/Transactions.h"
+#include "App/private/DocumentP.h"
 #include "Base/Writer.h"
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
 
 using ::testing::Eq;
 using ::testing::Ne;
+
+static_assert(
+    std::is_same_v<decltype(App::DocumentP::TransactionLock), std::atomic<unsigned int>>,
+    "TransactionLock is read by close admission on another thread and must be atomic");
 
 // NOLINTBEGIN(readability-magic-numbers)
 
@@ -777,6 +783,130 @@ TEST_F(DocumentTest, getMutationReadinessNotReadyWhilePerformingTransaction)
     EXPECT_FALSE(readinessDuringAbort.ready);
     EXPECT_FALSE(readinessDuringAbort.mustExecute);
     EXPECT_EQ(readinessDuringAbort.diagnostic, "A document transaction is active");
+}
+
+TEST_F(DocumentTest, abortObserverCanCloseAnotherParticipantBeforeItsTurn)
+{
+    auto& app = App::GetApplication();
+    const auto firstName = app.getUniqueDocumentName("abortObserverA");
+    const auto secondName = app.getUniqueDocumentName("abortObserverZ");
+    struct CloseDocuments
+    {
+        App::Application& app;
+        std::string first;
+        std::string second;
+        ~CloseDocuments()
+        {
+            app.closeDocument(first.c_str());
+            app.closeDocument(second.c_str());
+        }
+    } cleanup {app, firstName, secondName};
+    auto* first = app.newDocument(firstName.c_str());
+    auto* second = app.newDocument(secondName.c_str());
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    auto* firstObject = first->addObject<App::FeatureTest>("First");
+    auto* secondObject = second->addObject<App::FeatureTest>("Second");
+    ASSERT_NE(firstObject, nullptr);
+    ASSERT_NE(secondObject, nullptr);
+    const int id = first->openTransaction("shared abort");
+    ASSERT_NE(id, App::NullTransaction);
+    ASSERT_EQ(second->openTransaction("shared abort", id), id);
+    firstObject->Integer.setValue(1);
+    secondObject->Integer.setValue(1);
+    bool called = false;
+    bool closed = false;
+    fastsignals::scoped_connection connection = first->signalAbortTransaction.connect(
+        [&](const App::Document&) {
+            called = true;
+            closed = app.closeDocument(secondName.c_str());
+        });
+    EXPECT_TRUE(app.abortTransaction(id));
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(app.getDocument(secondName.c_str()), nullptr);
+}
+
+TEST_F(DocumentTest, applicationAbortSignalCanCloseParticipant)
+{
+    auto& app = App::GetApplication();
+    const auto name = app.getUniqueDocumentName("abortSignalParticipant");
+    struct CloseDocument
+    {
+        App::Application& app;
+        std::string name;
+        ~CloseDocument() { app.closeDocument(name.c_str()); }
+    } cleanup {app, name};
+    auto* participant = app.newDocument(name.c_str());
+    ASSERT_NE(participant, nullptr);
+    auto* object = participant->addObject<App::FeatureTest>("Object");
+    ASSERT_NE(object, nullptr);
+    const int id = participant->openTransaction("abort signal");
+    ASSERT_NE(id, App::NullTransaction);
+    object->Integer.setValue(1);
+    bool called = false;
+    bool closed = false;
+    fastsignals::scoped_connection connection = app.signalCloseTransaction.connect(
+        [&](bool abort) {
+            if (abort && !called) {
+                called = true;
+                closed = app.closeDocument(name.c_str());
+            }
+        });
+    EXPECT_TRUE(app.abortTransaction(id));
+    EXPECT_TRUE(called);
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(app.getDocument(name.c_str()), nullptr);
+}
+
+TEST_F(DocumentTest, transactionLockDepthSynchronizesWithConcurrentReads)
+{
+    auto* document = doc();
+    EXPECT_FALSE(document->isTransactionLocked());
+
+    // Unlocking an unlocked document must not wrap the unsigned depth.
+    document->unlockTransaction();
+    EXPECT_FALSE(document->isTransactionLocked());
+
+    document->lockTransaction();
+    document->lockTransaction();
+    EXPECT_TRUE(document->isTransactionLocked());
+    EXPECT_FALSE(App::GetApplication().closeDocument(document->getName()));
+    EXPECT_EQ(App::GetApplication().getDocument(document->getName()), document);
+    document->unlockTransaction();
+    EXPECT_TRUE(document->isTransactionLocked());
+    document->unlockTransaction();
+    EXPECT_FALSE(document->isTransactionLocked());
+
+    // The owner thread updates the lock depth while another thread reads it
+    // the way native close admission does.
+    std::atomic<bool> stop {false};
+    std::atomic<bool> ready {false};
+    std::atomic<bool> sawUnlocked {false};
+    std::atomic<unsigned int> reads {0};
+    std::thread reader([&] {
+        ready.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_acquire)) {
+            if (!document->isTransactionLocked()) {
+                sawUnlocked.store(true, std::memory_order_release);
+            }
+            reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    while (!ready.load(std::memory_order_acquire)
+           || reads.load(std::memory_order_relaxed) == 0) {
+        std::this_thread::yield();
+    }
+    for (int i = 0; i < 2000; ++i) {
+        document->lockTransaction();
+        document->unlockTransaction();
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+
+    EXPECT_TRUE(sawUnlocked.load(std::memory_order_acquire));
+    EXPECT_GT(reads.load(std::memory_order_relaxed), 0u);
+    EXPECT_FALSE(document->isTransactionLocked());
 }
 
 // NOLINTEND(readability-magic-numbers)

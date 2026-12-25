@@ -10,7 +10,7 @@ import FreeCAD as App
 import FreeCADGui as Gui
 import Part
 import Sketcher
-from PySide import QtGui
+from PySide import QtCore, QtGui, QtWidgets
 
 from SketcherTests.GuiTestCase import SketcherGuiTestCase
 from Test.GuiRecompute import (
@@ -64,6 +64,43 @@ class TestSketchEditCleanGui(SketcherGuiTestCase):
         self.observer = _RecomputeObserver(self.doc)
         App.addDocumentObserver(self.observer)
         self.addCleanup(App.removeDocumentObserver, self.observer)
+
+    def test_cleanup_waits_for_other_edited_document_before_close(self):
+        from Test import GuiRecompute
+
+        target = App.newDocument("OtherCleanupTarget")
+        target_name = target.Name
+        self.addCleanup(GuiRecompute.close_document_by_name, target_name)
+        App.setActiveDocument(self.doc.Name)
+        self.assertTrue(Gui.getDocument(self.doc.Name).setEdit(self.sketch.Name))
+        self.assertIsNotNone(Gui.activeDocument().getInEdit())
+        self.sketch.Geometry = self.sketch.Geometry
+        self.observer.events.clear()
+        events = []
+        recompute = GuiRecompute.recompute_document
+        close = GuiRecompute.close_document
+
+        def await_other(document, *args, **kwargs):
+            self.assertEqual(document, self.doc)
+            events.append("reset")
+            loop = QtCore.QEventLoop()
+            QtCore.QTimer.singleShot(0, loop.quit)
+            loop.exec_()
+            events.append("event")
+            recompute(document, *args, **kwargs)
+            self.assertIn("after", self.observer.events)
+            events.append("recompute complete")
+
+        def close_after_recompute(document, *args, **kwargs):
+            self.assertEqual(events, ["reset", "event", "recompute complete"])
+            events.append("close")
+            return close(document, *args, **kwargs)
+
+        with patch.object(GuiRecompute, "recompute_document", side_effect=await_other), \
+             patch.object(GuiRecompute, "close_document", side_effect=close_after_recompute):
+            self.cleanup_gui_document(target, timeout_ms=0)
+        self.assertEqual(events, ["reset", "event", "recompute complete", "close"])
+        self.assertNotIn(target_name, App.listDocuments())
 
     def edit_and_close(self, command, change=False, pending_recompute=False):
         self.assertTrue(Gui.activeDocument().setEdit(self.sketch.Name))
@@ -407,3 +444,82 @@ class TestSketchEditCleanGui(SketcherGuiTestCase):
         self.assertEqual(self.doc.Label, "Unsaved document label")
         self.assertEqual(self.doc.UndoCount, self.undo_count)
         self.assertEqual(self.observer.events, [])
+
+
+class TestEditDatumWithVisibleFeature(SketcherGuiTestCase):
+    def test_edit_dimension_with_visible_grouped_feature(self):
+        previous_doc = App.ActiveDocument.Name if App.ActiveDocument else None
+        previous_workbench = Gui.activeWorkbench().name()
+
+        def restore_active_context():
+            Gui.activateWorkbench(previous_workbench)
+            if previous_doc and previous_doc in App.listDocuments():
+                App.setActiveDocument(previous_doc)
+
+        self.addCleanup(restore_active_context)
+        preferences = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Sketcher/dimensioning")
+        if any(name == "AutoScaleMode" for _, name, _ in preferences.GetContents() or []):
+            self.addCleanup(preferences.SetInt, "AutoScaleMode", preferences.GetInt("AutoScaleMode"))
+        else:
+            self.addCleanup(preferences.RemInt, "AutoScaleMode")
+        preferences.SetInt("AutoScaleMode", 2)
+
+        self.doc = App.newDocument("DatumVisible")
+        group = self.doc.addObject("App::DocumentObjectGroup", "Group")
+        box = self.doc.addObject("Part::Box", "Box")
+        group.addObject(box)
+        sketch = self.doc.addObject("Sketcher::SketchObject", "Sketch")
+        sketch.addGeometry(Part.LineSegment(App.Vector(), App.Vector(10, 0, 0)), False)
+        sketch.addConstraint(Sketcher.Constraint("Distance", 0, 10.0))
+        self.recompute_gui_document()
+        Gui.activateWorkbench("SketcherWorkbench")
+        Gui.activeDocument().activeView().viewAxonometric()
+        Gui.activeDocument().activeView().fitAll()
+        self.flush_gui()
+        self.assertTrue(box.ViewObject.Visibility)
+        self.assertAlmostEqual(sketch.getDatum(0).Value, 10.0)
+        self.assertTrue(Gui.activeDocument().setEdit(sketch.Name))
+        self.flush_gui()
+        Gui.Selection.clearSelection()
+        self.addCleanup(Gui.Selection.clearSelection)
+        Gui.Selection.addSelection(sketch, "Constraint1")
+
+        values = []
+        errors = []
+        elapsed = QtCore.QElapsedTimer()
+        elapsed.start()
+        timer = QtCore.QTimer()
+
+        def edit_dialog():
+            dialog = QtWidgets.QApplication.activeModalWidget()
+            if dialog is None:
+                return
+            spin = dialog.findChild(QtWidgets.QAbstractSpinBox, "labelEdit")
+            if spin is None:
+                errors.append("Unexpected modal dialog: " + dialog.objectName())
+                dialog.reject()
+                return
+            if elapsed.elapsed() > 5000:
+                errors.append("Timed out waiting to edit the datum")
+                dialog.reject()
+                return
+            try:
+                values.append(App.Units.parseQuantity(spin.lineEdit().text()).Value)
+                spin.lineEdit().setText("15 mm")
+                spin.interpretText()
+                dialog.accept()
+            except Exception as exc:
+                errors.append(str(exc))
+                dialog.reject()
+
+        timer.timeout.connect(edit_dialog)
+        timer.start(50)
+        try:
+            Gui.runCommand("Sketcher_ChangeDimensionConstraint")
+        finally:
+            timer.stop()
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(values), 1, "Edit Value dialog did not open")
+        self.assertAlmostEqual(values[0], 10.0)
+        self.assertAlmostEqual(sketch.getDatum(0).Value, 15.0)
+        self.assertTrue(box.ViewObject.Visibility)

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -744,6 +745,142 @@ private:
     {}
 };
 
+// Marshals blocking invoke() calls onto the test thread so the lane Close
+// command executes Application::closeDocument() on the GUI fast path.
+class TestGuiDispatcher
+{
+public:
+    TestGuiDispatcher()
+        : _state(std::make_shared<State>())
+    {
+        {
+            std::lock_guard lock(ActiveMutex);
+            Active = _state;
+        }
+        MainThreadSignalConfig::setHooks(&isMain, &invoke);
+    }
+
+    ~TestGuiDispatcher()
+    {
+        MainThreadSignalConfig::setHooks(nullptr, nullptr);
+        {
+            std::lock_guard lock(ActiveMutex);
+            if (Active == _state) {
+                Active.reset();
+            }
+        }
+        std::deque<std::shared_ptr<Task>> pending;
+        {
+            std::lock_guard lock(_state->mutex);
+            _state->stopped = true;
+            pending.swap(_state->tasks);
+        }
+        _state->changed.notify_all();
+        for (const auto& task : pending) {
+            task->finish();
+        }
+    }
+
+    TestGuiDispatcher(const TestGuiDispatcher&) = delete;
+    TestGuiDispatcher& operator=(const TestGuiDispatcher&) = delete;
+
+    bool runOne(std::chrono::milliseconds timeout)
+    {
+        std::shared_ptr<Task> task;
+        {
+            std::unique_lock lock(_state->mutex);
+            if (!_state->changed
+                     .wait_for(lock, timeout, [&] {
+                         return _state->stopped || !_state->tasks.empty();
+                     })
+                || _state->stopped) {
+                return false;
+            }
+            task = std::move(_state->tasks.front());
+            _state->tasks.pop_front();
+        }
+        struct Completion
+        {
+            std::shared_ptr<Task> task;
+            ~Completion()
+            {
+                task->finish();
+            }
+        } completion {task};
+        task->callback();
+        return true;
+    }
+
+private:
+    struct Task
+    {
+        std::function<void()> callback;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool done {false};
+        bool blocking {false};
+
+        void finish()
+        {
+            {
+                std::lock_guard lock(mutex);
+                done = true;
+            }
+            changed.notify_all();
+        }
+    };
+
+    struct State
+    {
+        const std::thread::id main {std::this_thread::get_id()};
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<std::shared_ptr<Task>> tasks;
+        bool stopped {false};
+    };
+
+    static std::shared_ptr<State> activeState()
+    {
+        std::lock_guard lock(ActiveMutex);
+        return Active;
+    }
+
+    static bool isMain()
+    {
+        const auto state = activeState();
+        return state && std::this_thread::get_id() == state->main;
+    }
+
+    static void invoke(std::function<void()>&& callback, const bool blocking)
+    {
+        const auto state = activeState();
+        if (!state || std::this_thread::get_id() == state->main) {
+            callback();
+            return;
+        }
+        auto task = std::make_shared<Task>();
+        task->callback = std::move(callback);
+        task->blocking = blocking;
+        {
+            std::lock_guard lock(state->mutex);
+            if (state->stopped) {
+                return;
+            }
+            state->tasks.push_back(task);
+        }
+        state->changed.notify_one();
+        if (!blocking) {
+            return;
+        }
+        std::unique_lock lock(task->mutex);
+        task->changed.wait(lock, [&] { return task->done; });
+    }
+
+    static inline std::mutex ActiveMutex;
+    static inline std::shared_ptr<State> Active;
+    const std::shared_ptr<State> _state;
+};
+
 struct TeardownPauseState
 {
     const Document* target {nullptr};
@@ -1103,7 +1240,17 @@ TEST_F(LaneTerminalFinalize, boundRecomputeReportsPresentationFailure)
     const auto snapshot = recompute.wait(kTimeout);
     EXPECT_EQ(snapshot.state, DocumentRecomputeState::PartialFailure);
     EXPECT_NE(snapshot.diagnostic.find("test presentation finalization failure"), std::string::npos);
-    EXPECT_EQ(command.status().state, DocumentCommandState::Failed);
+    const auto commandSnapshot = command.status();
+    EXPECT_EQ(commandSnapshot.state, DocumentCommandState::Failed);
+    ASSERT_TRUE(commandSnapshot.recompute);
+    EXPECT_EQ(commandSnapshot.recompute->state,
+              DocumentCommandRecomputeState::PartialFailure);
+    EXPECT_EQ(commandSnapshot.recompute->diagnostic, commandSnapshot.diagnostic);
+    RecomputeHandle direct(
+        *document, static_cast<DocumentRecomputeId>(commandSnapshot.recompute->id));
+    const auto directSnapshot = direct.status();
+    EXPECT_EQ(directSnapshot.state, DocumentRecomputeState::PartialFailure);
+    EXPECT_EQ(directSnapshot.diagnostic, commandSnapshot.diagnostic);
     EXPECT_TRUE(recompute.poll());
     static_cast<void>(drain);
 }
@@ -1131,7 +1278,16 @@ TEST_F(LaneTerminalFinalize, boundRecomputeCancelsBeforeCoordinatorSubmission)
         EXPECT_EQ(snapshot.state, DocumentRecomputeState::Cancelled);
         EXPECT_EQ(snapshot.diagnostic, *reason ? reason : "command cancelled");
         EXPECT_TRUE(recompute.poll());
-        EXPECT_EQ(command.status().state, DocumentCommandState::Cancelled);
+        const auto commandSnapshot = command.status();
+        EXPECT_EQ(commandSnapshot.state, DocumentCommandState::Cancelled);
+        ASSERT_TRUE(commandSnapshot.recompute);
+        EXPECT_EQ(commandSnapshot.recompute->state, DocumentCommandRecomputeState::Cancelled);
+        EXPECT_EQ(commandSnapshot.recompute->diagnostic, commandSnapshot.diagnostic);
+        RecomputeHandle direct(
+            *document, static_cast<DocumentRecomputeId>(commandSnapshot.recompute->id));
+        const auto directSnapshot = direct.status();
+        EXPECT_EQ(directSnapshot.state, DocumentRecomputeState::Cancelled);
+        EXPECT_EQ(directSnapshot.diagnostic, commandSnapshot.diagnostic);
         static_cast<void>(drain);
     }
 }
@@ -1314,5 +1470,215 @@ TEST_F(LaneTerminalFinalize, recomputeTeardownPinsForeignDocumentUntilItFinishes
     stableConnection.disconnect();
     EXPECT_TRUE(GetApplication().closeDocument(foreignName.c_str()));
     EXPECT_EQ(GetApplication().getDocument(foreignName.c_str()), nullptr);
+}
+
+TEST_F(LaneTerminalFinalize, closeWaitsForForeignRecomputeTeardownEnd)
+{
+    const auto closingName =
+        GetApplication().getUniqueDocumentName("DeferredCloseTeardown");
+    auto* closing = GetApplication().newDocument(closingName.c_str(), "closing");
+    ASSERT_NE(closing, nullptr);
+    ScopedDocumentCloser closingCloser(closingName);
+
+    ScopedTeardownCapturePause pause(*document);
+    std::promise<void> teardownDone;
+    auto teardownFinished = teardownDone.get_future();
+    std::thread teardown([&] {
+        Internal::DocumentRecomputeTeardownTestAccess::finalizeTeardown(*document);
+        teardownDone.set_value();
+    });
+    struct TeardownJoin
+    {
+        ScopedTeardownCapturePause& pause;
+        std::thread& teardown;
+
+        ~TeardownJoin()
+        {
+            pause.release();
+            if (teardown.joinable()) {
+                teardown.join();
+            }
+        }
+    } join {pause, teardown};
+
+    ASSERT_TRUE(pause.waitForCapture(kTimeout)) << "teardown did not reach list capture";
+    ASSERT_TRUE(closing->collaborationService().closeAdmissionActive());
+
+    bool stableProbeRan = false;
+    auto stableProbe = document->signalBecameStable.connect(
+        [&](const Document&) {
+            if (stableProbeRan) {
+                return;
+            }
+            stableProbeRan = true;
+            EXPECT_FALSE(GetApplication().closeDocument(closingName.c_str()));
+            EXPECT_EQ(GetApplication().getDocument(closingName.c_str()), closing);
+        });
+
+    TestGuiDispatcher dispatcher;
+    auto handle = closing->executionHandle();
+    DocumentCommand command;
+    command.kind = DocumentCommandKind::Close;
+    command.document = handle.identity();
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    DocumentCommandHandle closeHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(kTimeout));
+
+    EXPECT_FALSE(closeHandle.status().terminal())
+        << closeHandle.status().diagnostic;
+    EXPECT_EQ(GetApplication().getDocument(closingName.c_str()), closing);
+
+    pause.release();
+    while (teardownFinished.wait_for(std::chrono::milliseconds::zero())
+           != std::future_status::ready) {
+        static_cast<void>(dispatcher.runOne(std::chrono::milliseconds(20)));
+    }
+    join.teardown.join();
+    stableProbe.disconnect();
+    EXPECT_TRUE(stableProbeRan);
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!closeHandle.status().terminal()
+           && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(dispatcher.runOne(std::chrono::milliseconds(50)));
+    }
+    const auto snapshot = closeHandle.status();
+    EXPECT_EQ(snapshot.state, DocumentCommandState::Completed) << snapshot.diagnostic;
+    EXPECT_EQ(GetApplication().getDocument(closingName.c_str()), nullptr);
+}
+
+TEST_F(LaneTerminalFinalize, closeWaitsForAtomicPresentationCallbackEnd)
+{
+    const auto closingName =
+        GetApplication().getUniqueDocumentName("DeferredCloseAtomic");
+    auto* closing = GetApplication().newDocument(closingName.c_str(), "closing");
+    ASSERT_NE(closing, nullptr);
+    ScopedDocumentCloser closingCloser(closingName);
+
+    struct AtomicHolder
+    {
+        Document& target;
+        std::promise<void> entered;
+        std::promise<void> release;
+        std::future<void> releaseFuture {release.get_future()};
+        std::future<void> enteredFuture {entered.get_future()};
+        std::thread worker;
+        bool released {false};
+
+        explicit AtomicHolder(Document& target)
+            : target(target)
+        {
+            worker = std::thread([this] {
+                beginAtomicPresentationMutationTarget(this->target);
+                struct End
+                {
+                    Document& target;
+                    ~End()
+                    {
+                        endAtomicPresentationMutationTarget(target);
+                    }
+                } end {this->target};
+                entered.set_value();
+                releaseFuture.wait();
+            });
+        }
+
+        void releaseAndJoin()
+        {
+            if (!released) {
+                released = true;
+                release.set_value();
+            }
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+
+        ~AtomicHolder()
+        {
+            releaseAndJoin();
+        }
+    } holder(*document);
+    ASSERT_EQ(holder.enteredFuture.wait_for(kTimeout), std::future_status::ready);
+
+    TestGuiDispatcher dispatcher;
+    auto handle = closing->executionHandle();
+    DocumentCommand command;
+    command.kind = DocumentCommandKind::Close;
+    command.document = handle.identity();
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    DocumentCommandHandle closeHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(kTimeout));
+
+    EXPECT_FALSE(closeHandle.status().terminal())
+        << closeHandle.status().diagnostic;
+    EXPECT_EQ(GetApplication().getDocument(closingName.c_str()), closing);
+
+    holder.releaseAndJoin();
+    const auto deadline = std::chrono::steady_clock::now() + kTimeout;
+    while (!closeHandle.status().terminal()
+           && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(dispatcher.runOne(std::chrono::milliseconds(50)));
+    }
+    const auto snapshot = closeHandle.status();
+    EXPECT_EQ(snapshot.state, DocumentCommandState::Completed) << snapshot.diagnostic;
+    EXPECT_EQ(GetApplication().getDocument(closingName.c_str()), nullptr);
+}
+
+TEST_F(LaneTerminalFinalize, deferredCloseCanBeCancelledWhileWaiting)
+{
+    const auto closingName =
+        GetApplication().getUniqueDocumentName("DeferredCloseCancelled");
+    auto* closing = GetApplication().newDocument(closingName.c_str(), "closing");
+    ASSERT_NE(closing, nullptr);
+    ScopedDocumentCloser closingCloser(closingName);
+
+    ScopedTeardownCapturePause pause(*document);
+    std::promise<void> teardownDone;
+    auto teardownFinished = teardownDone.get_future();
+    std::thread teardown([&] {
+        Internal::DocumentRecomputeTeardownTestAccess::finalizeTeardown(*document);
+        teardownDone.set_value();
+    });
+    struct TeardownJoin
+    {
+        ScopedTeardownCapturePause& pause;
+        std::thread& teardown;
+
+        ~TeardownJoin()
+        {
+            pause.release();
+            if (teardown.joinable()) {
+                teardown.join();
+            }
+        }
+    } join {pause, teardown};
+
+    ASSERT_TRUE(pause.waitForCapture(kTimeout)) << "teardown did not reach list capture";
+
+    TestGuiDispatcher dispatcher;
+    auto handle = closing->executionHandle();
+    DocumentCommand command;
+    command.kind = DocumentCommandKind::Close;
+    command.document = handle.identity();
+    const auto outcome = handle.trySubmit(std::move(command));
+    ASSERT_TRUE(outcome.accepted()) << outcome.diagnostic;
+    DocumentCommandHandle closeHandle(outcome.commandId, handle.identity());
+    ASSERT_TRUE(dispatcher.runOne(kTimeout));
+    EXPECT_FALSE(closeHandle.status().terminal());
+    EXPECT_TRUE(closeHandle.cancel("cancel deferred close"));
+    const auto snapshot = waitForLaneCommand(closeHandle);
+    EXPECT_EQ(snapshot.state, DocumentCommandState::Cancelled) << snapshot.diagnostic;
+    EXPECT_EQ(GetApplication().getDocument(closingName.c_str()), closing);
+
+    pause.release();
+    while (teardownFinished.wait_for(std::chrono::milliseconds::zero())
+           != std::future_status::ready) {
+        static_cast<void>(dispatcher.runOne(std::chrono::milliseconds(20)));
+    }
+    join.teardown.join();
+    EXPECT_TRUE(GetApplication().closeDocument(closingName.c_str()));
+    EXPECT_EQ(GetApplication().getDocument(closingName.c_str()), nullptr);
 }
 #endif

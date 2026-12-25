@@ -65,6 +65,7 @@ endfunction()
 set(TestExecutables
     App_tests_run
     Base_tests_run
+    FastSignals_tests_run
     Zipios_tests_run
 )
 
@@ -83,6 +84,12 @@ endif(BUILD_ASSEMBLY)
 if(BUILD_CAM)
     list (APPEND TestExecutables CAM_tests_run)
 endif(BUILD_CAM)
+if(BUILD_FEM)
+    list (APPEND TestExecutables Fem_tests_run)
+endif()
+if(BUILD_INSPECTION)
+    list (APPEND TestExecutables Inspection_tests_run)
+endif()
 if(BUILD_MATERIAL)
     list (APPEND TestExecutables Material_tests_run)
 endif(BUILD_MATERIAL)
@@ -91,6 +98,9 @@ if(BUILD_MEASURE)
 endif(BUILD_MEASURE)
 if(BUILD_MESH)
     list (APPEND TestExecutables Mesh_tests_run)
+    if(BUILD_GUI)
+        list (APPEND TestExecutables MeshGui_tests_run)
+    endif()
 endif(BUILD_MESH)
 if(BUILD_MESH_PART)
     list (APPEND TestExecutables MeshPart_tests_run)
@@ -104,6 +114,9 @@ endif(BUILD_PART_DESIGN)
 if(BUILD_POINTS)
     list (APPEND TestExecutables Points_tests_run)
 endif(BUILD_POINTS)
+if(BUILD_ROBOT AND EIGEN3_FOUND)
+    list (APPEND TestExecutables Robot_tests_run)
+endif()
 if(BUILD_SKETCHER)
     list (APPEND TestExecutables Sketcher_tests_run)
 endif(BUILD_SKETCHER)
@@ -175,6 +188,34 @@ foreach (exe ${TestExecutables})
             ENVIRONMENT_MODIFICATION "${_test_env_mod}")
     else()
         set_target_properties(${exe} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
-        gtest_discover_tests(${exe})
+        # Every ctest call lists the tests of all executables first. The default limit of five
+        # seconds is too short for the first start of a debug program on a busy CI host.
+        gtest_discover_tests(${exe} DISCOVERY_TIMEOUT 60)
     endif()
 endforeach()
+
+# Named GUI builds must include the Material resource copy targets.
+if(BUILD_GUI AND BUILD_MATERIAL)
+    get_target_property(gui_dependencies FreeCADGui MANUALLY_ADDED_DEPENDENCIES)
+    add_test(NAME FreeCADGui_material_resource_dependency
+        COMMAND ${CMAKE_COMMAND} "-DGUI_DEPENDENCIES=${gui_dependencies}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/GuiMaterialResourceDependency.cmake")
+endif()
+
+# Verify the named command-line target in both bundled and external builds.
+add_test(NAME FreeCADCmd_pivy_target_dependency
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_cmd_pivy_target_dependency.py
+        ${CMAKE_SOURCE_DIR} ${CMAKE_COMMAND})
+
+# Check the normal command-line initialization, including the bundled Python binding.
+if(TARGET pivy)
+    add_test(NAME Pivy_header_generator_configure
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_pivy_generator_failure.py
+            ${CMAKE_SOURCE_DIR}/src/3rdParty/pivy/CMakeLists.txt ${CMAKE_COMMAND})
+    add_test(NAME FreeCADCmd_bundled_pivy_startup
+        COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_cmd_bundled_pivy_startup.py
+            $<TARGET_FILE:FreeCADMainCmd> ${CMAKE_BINARY_DIR}/Mod/pivy)
+endif()

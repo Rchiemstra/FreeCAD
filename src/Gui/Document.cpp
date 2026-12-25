@@ -45,6 +45,7 @@
 #include <QCoreApplication>
 #include <QBuffer>
 #include <QCheckBox>
+#include <QDir>
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QOpenGLWidget>
@@ -71,6 +72,7 @@
 #include <App/Document.h>
 #include <App/DocumentHandle.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/DocumentWouldBlock.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
@@ -181,6 +183,9 @@ struct DocumentP
     // Gui::Application's legacy relabel path.
     std::string appliedIdentityFileName;
     std::string appliedIdentityLabel;
+    // External-change signature the user declined to reload, so polling does
+    // not keep prompting for the same bytes on disk.
+    std::string acknowledgedExternalFileChange;
     Base::Matrix4D _editingTransform;
     View3DInventorViewer* _editingViewer;
     std::set<const App::DocumentObject*> _editObjs;
@@ -1830,6 +1835,21 @@ bool Document::isModified() const
     return d->_pcDocument->hasPendingFileChanges()
         || d->_pcDocument->lastCanonicalSaveFailed();
 }
+
+const std::string& Document::externalFileChangePath() const
+{
+    return d->appliedIdentityFileName;
+}
+
+const std::string& Document::acknowledgedExternalFileChangeSignature() const
+{
+    return d->acknowledgedExternalFileChange;
+}
+
+void Document::acknowledgeExternalFileChange(std::string signature)
+{
+    d->acknowledgedExternalFileChange.swap(signature);
+}
 void Document::setWorkbench(const std::string& name)
 {
     d->_workbenchName = name;
@@ -2109,8 +2129,7 @@ bool Document::prefersCommittedPresentation() const noexcept
 void Document::syncCommittedPresentationInViewers()
 {
     SoSeparator* committedRoot = presentationCache().committedCoinRoot();
-    const bool hasCommittedPresentation = presentationCache().current().has_value();
-    const bool preferCommitted = committedRoot != nullptr && hasCommittedPresentation
+    const bool preferCommitted = committedRoot != nullptr
         && (d->_preferCommittedPresentation
             || documentExecutionLaneBusy(*d->_pcDocument));
     bool committedInstalled = false;
@@ -3089,9 +3108,27 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
 {
     std::map<QString, std::vector<App::Document*>> paths;
     bool warn = false;
-    for (auto doc : App::GetApplication().getDocuments()) {
-        QFileInfo info(QString::fromUtf8(doc->FileName.getValue()));
-        auto& d = paths[info.canonicalFilePath()];
+    std::vector<std::unique_ptr<App::Internal::DocumentLifetimeAdmission>> admissions;
+    for (const auto& handle : App::Internal::DocumentLifetimeHandle::snapshot(App::GetApplication())) {
+        auto access = handle.admit();
+        if (!access) {
+            FC_ERR("Cannot check document paths because a document is unavailable");
+            return false;
+        }
+        admissions.push_back(std::move(access));
+    }
+    for (const auto& access : admissions) {
+        auto* doc = access->document();
+        const QString fileName = QString::fromUtf8(doc->FileName.getValue());
+        if (fileName.isEmpty()) {
+            continue;
+        }
+        const QFileInfo info(fileName);
+        QString path = info.canonicalFilePath();
+        if (path.isEmpty()) {
+            path = QDir::cleanPath(info.absoluteFilePath());
+        }
+        auto& d = paths[path];
         d.push_back(doc);
         if (!warn && d.size() > 1) {
             if (docs.contains(d.front()) || docs.contains(d.back())) {
@@ -3153,6 +3190,10 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
             }
         }
     }
+    // The warning may run a nested event loop.  It owns only the formatted
+    // text, so release document admissions before showing it.
+    paths.clear();
+    admissions.clear();
     int ret = QMessageBox::warning(
         getMainWindow(),
         QObject::tr("Identical physical path"),
@@ -3162,6 +3203,20 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
     );
     return ret == QMessageBox::Yes;
 }
+
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace Gui::Test
+{
+GuiExport bool canonicalPathCheckForTesting(App::Document* document)
+{
+    std::map<App::Document*, bool> docs;
+    if (document) {
+        docs.emplace(document, false);
+    }
+    return checkCanonicalPath(docs);
+}
+}  // namespace Gui::Test
+#endif
 
 bool Document::askIfSavingFailed(const QString& error)
 {
@@ -3192,7 +3247,7 @@ bool Document::askIfSavingFailed(const QString& error)
     return false;
 }
 
-bool Document::warnIfOlderVersion()
+bool Document::warnIfOlderVersion(bool& saveAsHandled)
 {
     // Skip warning if no GUI (headless/scripted mode)
     if (!getMainWindow()) {
@@ -3269,8 +3324,8 @@ bool Document::warnIfOlderVersion()
             }
         }
         else if (msgBox.clickedButton() == saveAsButton) {
-            saveAs();
-            return false;
+            saveAsHandled = true;
+            return saveAs();
         }
 
         if (ret == QMessageBox::Cancel) {
@@ -3285,8 +3340,10 @@ bool Document::save()
 {
     if (d->_pcDocument->isSaved()) {
         // Warn if this document was created with an older FreeCAD version
-        if (!warnIfOlderVersion()) {
-            return false;
+        bool saveAsHandled = false;
+        const bool saveResult = warnIfOlderVersion(saveAsHandled);
+        if (!saveResult || saveAsHandled) {
+            return saveResult;
         }
 
         try {
@@ -5026,6 +5083,13 @@ void Document::onExecutionLaneRedoCompleted()
 void Document::setPendingLaneCloseAfterSave(const PendingLaneCloseKind kind) noexcept
 {
     d->_pendingLaneClose = kind;
+}
+
+void Document::cancelPendingLaneClose(const PendingLaneCloseKind kind) noexcept
+{
+    if (d->_pendingLaneClose == kind) {
+        d->_pendingLaneClose = PendingLaneCloseKind::None;
+    }
 }
 
 bool Document::isPendingLaneClose() const noexcept

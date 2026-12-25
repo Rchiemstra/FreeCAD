@@ -7,6 +7,7 @@
 #
 # VALGRIND_REPORTS is the report directory of the gate and VALGRIND_LAUNCH the
 # directory with the bin/FreeCADCmd and bin/FreeCAD launchers.
+# VALGRIND_BUILD_DIR identifies the build whose executable reports are counted.
 set -eu
 
 name=$1
@@ -55,11 +56,12 @@ esac
 
 printf '%s\n' "$name" > "$VALGRIND_REPORTS/$name.expect"
 python3 "$script_dir/check-valgrind-results.py" inventory --tool memcheck \
-  --reports "$VALGRIND_REPORTS" --expect "$VALGRIND_REPORTS/$name.expect" || rc=1
+  --build-dir "$VALGRIND_BUILD_DIR" --reports "$VALGRIND_REPORTS" \
+  --expect "$VALGRIND_REPORTS/$name.expect" || rc=1
 if [ "$rc" -ne 0 ]; then
   tail -n 40 "$log" >&2 || true
   python3 "$script_dir/check-valgrind-results.py" summarize \
-    --reports "$VALGRIND_REPORTS" --name "$name" --limit 6 || true
+    --build-dir "$VALGRIND_BUILD_DIR" --reports "$VALGRIND_REPORTS" --name "$name" --limit 6 || true
 fi
 echo "scenario $name: exit=$rc seconds=$(( $(date +%s) - started ))"
 rm -rf "$FREECAD_ISOLATION_ROOT"

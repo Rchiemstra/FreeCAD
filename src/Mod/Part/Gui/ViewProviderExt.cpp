@@ -74,6 +74,7 @@
 #include <Mod/Part/App/Tools.h>
 
 #include "ViewProviderExt.h"
+#include "ViewProviderPreviewExtension.h"
 #include "ShapeGeometry.h"
 #include "DocumentPresentationCapture.h"
 #include "ViewProviderPresentationAdapter.h"
@@ -1066,10 +1067,9 @@ void clearCoinGeometry(
     nodeset->startIndex.setValue(0);
 }
 
-}  // namespace
-
 // Only GUI callers copy the tessellated arrays into Coin fields.
-void ViewProviderPartExt::setupCoinGeometry(
+void setupGeometry(
+    const App::DocumentObject* object,
     TopoDS_Shape shape,
     SoCoordinate3* coords,
     SoBrepFaceSet* faceset,
@@ -1082,7 +1082,9 @@ void ViewProviderPartExt::setupCoinGeometry(
 {
     try {
         ShapeGeometry geometry;
-        if (!tessellateShape(shape, geometry, deviation, angularDeflection, normalsFromUV)) {
+        const bool cached = object && cachedPresentationGeometry(
+            *object, shape, deviation, angularDeflection, normalsFromUV, geometry);
+        if (!cached && !tessellateShape(shape, geometry, deviation, angularDeflection, normalsFromUV)) {
             clearCoinGeometry(coords, faceset, norm, lineset, nodeset);
             return;
         }
@@ -1123,6 +1125,23 @@ void ViewProviderPartExt::setupCoinGeometry(
     }
 }
 
+}  // namespace
+
+void ViewProviderPartExt::setupCoinGeometry(
+    TopoDS_Shape shape,
+    SoCoordinate3* coords,
+    SoBrepFaceSet* faceset,
+    SoNormal* norm,
+    SoBrepEdgeSet* lineset,
+    SoBrepPointSet* nodeset,
+    double deviation,
+    double angularDeflection,
+    bool normalsFromUV)
+{
+    setupGeometry(nullptr, shape, coords, faceset, norm, lineset, nodeset,
+                  deviation, angularDeflection, normalsFromUV);
+}
+
 void ViewProviderPartExt::setupCoinGeometry(
     TopoDS_Shape shape,
     SoFCShape* node,
@@ -1142,6 +1161,9 @@ void ViewProviderPartExt::setupCoinGeometry(
         angularDeflection,
         normalsFromUV
     );
+    if (auto* preview = dynamic_cast<SoPreviewShape*>(node)) {
+        preview->updateLineMaterialIndices();
+    }
 }
 
 void ViewProviderPartExt::updateVisual()
@@ -1194,7 +1216,8 @@ void ViewProviderPartExt::updateVisual()
     haction.apply(this->nodeset);
 
     try {
-        setupCoinGeometry(
+        setupGeometry(
+            pcObject,
             shape,
             coords,
             faceset,
@@ -1206,6 +1229,11 @@ void ViewProviderPartExt::updateVisual()
             NormalsFromUV
         );
 
+        if (pcObject) {
+            setPresentationTessellation(
+                *pcObject, Deviation.getValue(), AngularDeflection.getValue(), NormalsFromUV
+            );
+        }
         lastRenderedShape = shape;
 
         VisualTouched = false;

@@ -15,6 +15,7 @@
 #include <Inventor/nodes/SoTransform.h>
 
 #include <QApplication>
+#include <QMetaObject>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -141,6 +142,36 @@ protected:
 };
 
 }  // namespace
+
+TEST_F(CollaborationCompatibilityIntegrationTest, foreignTransactionControlIsRefused)
+{
+    _document->clearUndos();
+    _document->openTransaction("GUI transaction");
+    _object->Label.setValue("pending change");
+    const auto history = _document->getAvailableUndoNames();
+
+    const auto refused = Gui::Test::invokeOnOwnerWorkerWhilePumpingGui([&] {
+        const auto refuses = [](auto&& operation) {
+            try {
+                operation();
+            }
+            catch (const App::DocumentWouldBlock& error) {
+                return std::string(error.what()).find("foreign thread") != std::string::npos;
+            }
+            return false;
+        };
+        return std::array {
+            refuses([&] { _document->openTransaction("foreign"); }),
+            refuses([&] { _document->commitTransaction(); }),
+            refuses([&] { _document->abortTransaction(); })
+        };
+    });
+    EXPECT_EQ(refused, (std::array {true, true, true}));
+    EXPECT_EQ(_document->getAvailableUndoNames(), history);
+    EXPECT_STREQ(_object->Label.getValue(), "pending change");
+    _document->abortTransaction();
+    EXPECT_STREQ(_object->Label.getValue(), "before");
+}
 
 TEST(CollaborationCompatibilityAdapterTest, everyPersonalActionBypassesCommitAndCallback)
 {
@@ -1380,27 +1411,31 @@ int countOccurrences(const std::string& haystack, const std::string& needle)
 namespace
 {
 
-// The GUI pump must enter the reservation before the owner attempts admission.
-// Release only after the typed deferral is observed, rather than relying on a
-// timer delay to overlap two threads. Both handshake waits have watchdogs.
+// The owner arms the reservation at its admission boundary, after preceding
+// owner work that may need GUI services. The callback runs on the GUI-owned
+// context; release only after the typed deferral is observed. Both handshake
+// waits have watchdogs.
 class CoordinatedGuiRefresh final
 {
 public:
-    CoordinatedGuiRefresh()
+    void postGuiReservationAndWait()
     {
-        QTimer::singleShot(0, &_context, [this] {
-            App::LivePresentationRefreshScope refresh;
-            std::unique_lock lock(_mutex);
-            _entered = true;
-            _acquired = refresh.acquired();
-            _changed.notify_all();
-            _timedOut = !_changed.wait_for(lock, std::chrono::seconds(5),
-                                          [this] { return _released; });
-        });
-    }
+        const bool posted = QMetaObject::invokeMethod(
+            &_context,
+            [this] {
+                App::LivePresentationRefreshScope refresh;
+                std::unique_lock lock(_mutex);
+                _entered = true;
+                _acquired = refresh.acquired();
+                _changed.notify_all();
+                _timedOut = !_changed.wait_for(lock, std::chrono::seconds(5),
+                                              [this] { return _released; });
+            },
+            Qt::QueuedConnection);
+        if (!posted) {
+            throw std::runtime_error("failed to post GUI refresh reservation");
+        }
 
-    void waitUntilEntered()
-    {
         std::unique_lock lock(_mutex);
         if (!_changed.wait_for(lock, std::chrono::seconds(5),
                                [this] { return _entered; }) || !_acquired) {
@@ -1606,14 +1641,14 @@ TEST_F(CrossDocumentExpressionGuiTest, viewAppearanceDuringOwnerAdmissionIsNotLo
     }
     unsigned int deferrals = 0;
     Gui::Test::runOnDocumentOwnerWhilePumpingGui(*_driven, [&] {
-        if (refresh) {
-            refresh->waitUntilEntered();
-        }
         const auto releaseRefresh = qScopeGuard([&] {
             if (refresh) {
                 refresh->release();
             }
         });
+        if (refresh) {
+            refresh->postGuiReservationAndWait();
+        }
         Gui::Test::beginAtomicPresentationMutationTargetWithRetry(
             *_driven, std::chrono::steady_clock::now() + std::chrono::seconds(5), [&] {
                 ++deferrals;
@@ -1644,13 +1679,27 @@ TEST_F(CrossDocumentExpressionGuiTest, viewAppearanceDuringOwnerAdmissionIsNotLo
     EXPECT_EQ(view->ShapeAppearance[0].diffuseColor, material.diffuseColor);
 }
 
+// Blocking GUI work before the admission boundary must complete on the GUI
+// thread before the owner arms the refresh reservation.
 TEST_F(CrossDocumentExpressionGuiTest, ownerAdmissionHelperRetriesLiveRefresh)
 {
     CoordinatedGuiRefresh refresh;
+    const auto guiThreadId = std::this_thread::get_id();
+    bool guiOperationRan = false;
+    bool guiOperationRanOnGuiThread = false;
     unsigned int deferrals = 0;
     EXPECT_NO_THROW(Gui::Test::runOnDocumentOwnerWhilePumpingGui(*_driven, [&] {
-        refresh.waitUntilEntered();
+        App::MainThreadSignalConfig::invoke(
+            [&] {
+                guiOperationRan = true;
+                guiOperationRanOnGuiThread = std::this_thread::get_id() == guiThreadId;
+            },
+            true);
+        EXPECT_TRUE(guiOperationRan);
+        EXPECT_TRUE(guiOperationRanOnGuiThread)
+            << "blocking MainThreadSignal callback must run on the GUI thread";
         const auto release = qScopeGuard([&] { refresh.release(); });
+        refresh.postGuiReservationAndWait();
         Gui::Test::beginAtomicPresentationMutationTargetWithRetry(
             *_driven, std::chrono::steady_clock::now() + std::chrono::seconds(5), [&] {
                 ++deferrals;
@@ -1730,11 +1779,11 @@ TEST_F(CrossDocumentExpressionGuiTest, ownerAdmissionHelperChecksDeadlineAfterRe
     CoordinatedGuiRefresh refresh;
     unsigned int deferrals = 0;
     Gui::Test::runOnDocumentOwnerWhilePumpingGui(*_driven, [&] {
-        refresh.waitUntilEntered();
         const auto cleanup = qScopeGuard([&] {
             refresh.release();
             App::endAtomicPresentationMutationTarget(*_driven);
         });
+        refresh.postGuiReservationAndWait();
         auto now = std::chrono::steady_clock::time_point {};
         const auto deadline = now + std::chrono::seconds(1);
         EXPECT_THROW(Gui::Test::beginAtomicPresentationMutationTargetWithRetry(

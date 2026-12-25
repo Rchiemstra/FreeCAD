@@ -81,12 +81,15 @@ namespace
 {
 constexpr const int lowPrec = 2;
 constexpr const int highPrec = 16;
+thread_local std::uint64_t propertyReadRefusalCount = 0;
 }  // namespace
 
 
 PropertyReadGuard::PropertyReadGuard(const PropertyItem* item)
+    : refusalsAtEntry(propertyReadRefusalCount)
 {
     if (!reservation.acquired()) {
+        ++propertyReadRefusalCount;
         return;
     }
     QSet<App::Document*> documents;
@@ -98,6 +101,7 @@ PropertyReadGuard::PropertyReadGuard(const PropertyItem* item)
             if (document && !documents.contains(document)) {
                 documents.insert(document);
                 if (Gui::documentExecutionLaneBusy(*document)) {
+                    ++propertyReadRefusalCount;
                     return;
                 }
             }
@@ -107,11 +111,20 @@ PropertyReadGuard::PropertyReadGuard(const PropertyItem* item)
 }
 
 PropertyReadGuard::PropertyReadGuard(const App::DocumentObjectT& object)
+    : refusalsAtEntry(propertyReadRefusalCount)
 {
     if (reservation.acquired()) {
         auto* document = object.getDocument();
         ownersReadable = !document || !Gui::documentExecutionLaneBusy(*document);
     }
+    if (!ownersReadable) {
+        ++propertyReadRefusalCount;
+    }
+}
+
+bool PropertyReadGuard::nestedReadRefused() const noexcept
+{
+    return propertyReadRefusalCount != refusalsAtEntry;
 }
 
 void Gui::PropertyEditor::deferPropertyRead(
@@ -1375,6 +1388,9 @@ QWidget* PropertyUnitItem::createEditor(
 ) const
 {
     auto infield = new Gui::QuantitySpinBox(parent);
+    // Each valueChanged submits an edit and can start a recompute. A valid
+    // prefix (e.g. 2 while typing 20 mm) is not a finished dimension.
+    infield->setKeyboardTracking(false);
     infield->setFrame(static_cast<bool>(frameOption));
     infield->setMinimumHeight(0);
 
@@ -4870,7 +4886,7 @@ void LinkLabel::updatePropertyLink()
                 return false;
             }
             updatePropertyLink();
-            return true;
+            return !read.nestedReadRefused();
         });
         return;
     }

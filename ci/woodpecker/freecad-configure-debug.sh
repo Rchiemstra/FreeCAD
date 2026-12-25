@@ -3,6 +3,7 @@ set -e
 
 python3 tests/cmake/test_compiler_launchers.py -v
 python3 tests/cmake/test_e57_compiler_launchers.py -v
+python3 tests/cmake/test_conda_cxx_runtime_link.py -v
 
 # shellcheck disable=SC1091
 . ci/woodpecker/build-cache.sh

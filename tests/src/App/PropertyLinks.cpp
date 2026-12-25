@@ -30,6 +30,7 @@
 #include <Base/ConsoleObserver.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
+#include <Base/Reader.h>
 #include <Base/Tools.h>
 #include "App/DocumentObserverPython.h"
 
@@ -51,12 +52,12 @@
 #include "src/App/InitApplication.h"
 #include "App/private/PropertyLinkSetterScope.h"
 
-namespace PropertyLinksReferenceRegistry
+namespace App::PropertyLinksReferenceRegistry
 {
 
 class GeoFeature: public App::GeoFeature
 {
-    TYPESYSTEM_HEADER_WITH_OVERRIDE();
+    PROPERTY_HEADER_WITH_OVERRIDE(App::PropertyLinksReferenceRegistry::GeoFeature);
 
 public:
     App::ElementNamePair getElementName(const char* name, App::GeoFeature::ElementNameType type) const override
@@ -69,9 +70,9 @@ public:
     }
 };
 
-}  // namespace PropertyLinksReferenceRegistry
+}  // namespace App::PropertyLinksReferenceRegistry
 
-TYPESYSTEM_SOURCE(PropertyLinksReferenceRegistry::GeoFeature, App::GeoFeature)
+PROPERTY_SOURCE(App::PropertyLinksReferenceRegistry::GeoFeature, App::GeoFeature)
 
 namespace PropertyLinksReferenceRegistry
 {
@@ -625,6 +626,7 @@ protected:
     static void SetUpTestSuite()
     {
         tests::initApplication();
+        App::PropertyLinksReferenceRegistry::GeoFeature::init();
     }
 
     void SetUp() override
@@ -637,8 +639,9 @@ protected:
         ASSERT_NE(_group, nullptr);
         _group->Label.setValue("Parent");
 
-        _child = _doc->addObject<PropertyLinksReferenceRegistry::GeoFeature>("Child");
+        _child = _doc->addObject<App::PropertyLinksReferenceRegistry::GeoFeature>("Child");
         ASSERT_NE(_child, nullptr);
+        ASSERT_EQ(_child->getTypeId(), App::PropertyLinksReferenceRegistry::GeoFeature::getClassTypeId());
         _child->Label.setValue("Child");
         _group->addObject(_child);
 
@@ -674,6 +677,31 @@ protected:
     App::FeatureTest* _ownerB {nullptr};
     App::FeatureTest* _ownerC {nullptr};
 };
+
+TEST_F(PropertyLinksReferenceRegistryTest, IsSameComparesDistinctLinks)
+{
+    auto& first = _ownerA->Link;
+    auto& second = _ownerB->Link;
+    first.setValue(_group);
+    second.setValue(_group);
+
+    EXPECT_TRUE(first.isSame(first));
+    EXPECT_TRUE(first.isSame(second));
+    EXPECT_TRUE(second.isSame(first));
+
+    second.setValue(_child);
+    EXPECT_FALSE(first.isSame(second));
+
+    second.setValue(_group);
+    second.setScope(App::LinkScope::Global);
+    EXPECT_FALSE(first.isSame(second));
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, IsSameRejectsNonLinkProperty)
+{
+    _ownerA->Link.setValue(_group);
+    EXPECT_FALSE(_ownerA->Link.isSame(_ownerA->Integer));
+}
 
 TEST_F(PropertyLinksReferenceRegistryTest, ValidatesAttachmentMetadata)
 {
@@ -738,6 +766,8 @@ TEST_F(PropertyLinksReferenceRegistryTest, GetElementReferencesReturnsSnapshotAc
 
 TEST_F(PropertyLinksReferenceRegistryTest, UpdateLabelReferencesCopiesEveryRegisteredProperty)
 {
+    ASSERT_EQ(_ownerA->LinkSub.getSubValues(), (std::vector<std::string> {"$Child.;Face1"}));
+    ASSERT_EQ(_ownerB->LinkSub.getSubValues(), (std::vector<std::string> {"$Child.;Face1"}));
     auto updates = App::PropertyLinkBase::updateLabelReferences(_child, "Renamed");
     ASSERT_EQ(updates.size(), 2U);
     for (const auto& entry : updates) {
@@ -745,7 +775,7 @@ TEST_F(PropertyLinksReferenceRegistryTest, UpdateLabelReferencesCopiesEveryRegis
         auto* copy = dynamic_cast<App::PropertyLinkSub*>(entry.second.get());
         ASSERT_NE(copy, nullptr);
         ASSERT_EQ(copy->getSubValues().size(), 1U);
-        EXPECT_EQ(copy->getSubValues().front(), "$Renamed.Face1");
+        EXPECT_EQ(copy->getSubValues().front(), "$Renamed.;Face1");
     }
 
     EXPECT_TRUE(App::PropertyLinkBase::updateLabelReferences(_group, "Renamed").empty());
@@ -3323,4 +3353,24 @@ TEST_F(PropertyLinksReferenceRegistryTest, RemovingXLinkContainerPropertyRetires
     EXPECT_EQ(_doc->getObject("OwnerA"), nullptr);
     EXPECT_TRUE(target->getInList().empty());
     EXPECT_TRUE(target->getInListProp().empty());
+}
+
+TEST_F(PropertyLinksReferenceRegistryTest, RestoreMappedSubListAfterMissingObjectKeepsMappingIndex)
+{
+    auto* target = _doc->addObject("App::GeoFeature", "RestoreMappedTarget");
+    ASSERT_NE(target, nullptr);
+    std::stringstream data;
+    data << "<Property name='LinkSubList' type='App::PropertyLinkSubList'>"
+            "<LinkSubList count='2'>"
+            "<Link obj='Missing' sub='Edge0'/>"
+            "<Link obj='RestoreMappedTarget' sub='Edge1' mapped='1'/>"
+            "</LinkSubList>"
+            "</Property>";
+    Base::XMLReader reader("Document.xml", data);
+    _ownerA->LinkSubList.Restore(reader);
+
+    ASSERT_EQ(_ownerA->LinkSubList.getSize(), 1);
+    ASSERT_TRUE(_ownerA->LinkSubList.referenceChanged());
+    _ownerA->LinkSubList.updateElementReference(target, true);
+    EXPECT_TRUE(_ownerA->LinkSubList.referenceChanged());
 }

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include "DocumentExecutionIngress.h"
+#include "DocumentSaveFailureMessage.h"
 
 #include "Application.h"
 #include "AutoSaver.h"
 #include "RecoveryWriteExecutor.h"
 #include "Document.h"
 #include "MainWindow.h"
+#include "ProgressBar.h"
 #include "Utilities.h"
 
 #include <App/Application.h>
@@ -25,7 +27,12 @@
 
 #include <QAbstractButton>
 #include <QApplication>
+#include <QHBoxLayout>
+#include <QLabel>
 #include <QMessageBox>
+#include <QPointer>
+#include <QProgressBar>
+#include <QStatusBar>
 #include <QTimer>
 #include <QScopeGuard>
 
@@ -46,6 +53,7 @@ namespace
 {
 
 DocumentRecomputeSubmitRequest makeRecomputeRequestFromObjects(
+    const App::Document& document,
     const std::vector<App::DocumentObject*>& objects,
     const bool force,
     const int options)
@@ -55,7 +63,7 @@ DocumentRecomputeSubmitRequest makeRecomputeRequestFromObjects(
     request.options = options;
     request.featureIds.reserve(objects.size());
     for (auto* object : objects) {
-        if (object && object->isAttachedToDocument()) {
+        if (object && object->isAttachedToDocument() && object->getDocument() == &document) {
             request.featureIds.emplace_back(object->getNameInDocument());
         }
     }
@@ -78,23 +86,111 @@ std::string buildRecomputeCoalescingKey(const DocumentRecomputeSubmitRequest& re
     return key;
 }
 
-void scheduleDocumentCommandStatusRefresh(
-    App::DocumentRevisionIdentityBinding documentIdentity,
-    App::DocumentCommandId commandId)
+// The normal Sequencer takes control of input. A document command runs on
+// its owner thread, so its status indicator must leave the GUI interactive.
+class DocumentCommandProgress final: public QWidget
 {
-    auto commandHandle = std::make_shared<App::DocumentCommandHandle>(commandId, documentIdentity);
-    scheduleGuiSingleShot(50, [documentIdentity, commandId, commandHandle = std::move(commandHandle)] {
-        const auto snapshot = commandHandle->status();
-        if (!snapshot.terminal()) {
-            scheduleDocumentCommandStatusRefresh(documentIdentity, commandId);
+public:
+    explicit DocumentCommandProgress(QStatusBar* status)
+        : QWidget(status)
+        , layout(this)
+        , label(QCoreApplication::translate("Gui::DocumentExecutionIngress", "Updating model…"), this)
+        , bar(this)
+    {
+        layout.setContentsMargins(0, 0, 0, 0);
+        layout.addWidget(&label);
+        bar.setObjectName(QStringLiteral("documentCommandProgress"));
+        bar.setAccessibleName(label.text());
+        bar.setFixedWidth(120);
+        bar.setRange(0, 0);
+        layout.addWidget(&bar);
+        status->addPermanentWidget(this);
+    }
+
+    void updateProgress(const App::DocumentCommandSnapshot& snapshot)
+    {
+        // Edits can include an inline recompute with no feature count. Pulse
+        // until there is an actual fraction to report, including finalization.
+        if (snapshot.recompute && snapshot.recompute->totalFeatures
+            && !snapshot.recompute->terminal()) {
+            const int percent = qRound(100.0 * snapshot.progress);
+            if (bar.maximum() != 100 || bar.value() != percent) {
+                // Leave painting to the next event turn during viewport resize.
+                bar.setUpdatesEnabled(false);
+                bar.setRange(0, 100);
+                bar.setValue(percent);
+                bar.setUpdatesEnabled(true);
+            }
+        }
+        else if (bar.maximum() != 0) {
+            bar.setRange(0, 0);
+        }
+    }
+
+private:
+    QHBoxLayout layout;
+    QLabel label;
+    QProgressBar bar;
+};
+
+QStatusBar* commandStatusBar(const App::DocumentCommandHandle& command)
+{
+    auto* window = MainWindow::getInstance();
+    auto* active = App::GetApplication().getActiveDocument();
+    if (!window || !active || active->executionHandle().identity() != command.document()) {
+        return nullptr;
+    }
+    auto* status = window->statusBar();
+    // Respect the user's progress preference and give the blocking sequencer priority.
+    auto* sequencer = status->findChild<ProgressBar*>();
+    if (sequencer && (!sequencer->isUserEnabled() || !sequencer->isHidden())) {
+        return nullptr;
+    }
+    return status;
+}
+
+void scheduleDocumentCommandStatusRefresh(
+    App::DocumentCommandHandle command,
+    QPointer<DocumentCommandProgress> progress = {},
+    int delay = 100)
+{
+    // Do not flash the indicator for fast edits. Share the existing completion
+    // check and observe copied state only, without advancing the command.
+    scheduleGuiSingleShot(delay, [command, progress]() mutable {
+        const auto snapshot = command.status();
+        if (snapshot.terminal()) {
+            if (progress) {
+                progress->hide();
+                progress->deleteLater();
+            }
+            if (snapshot.state == App::DocumentCommandState::Failed) {
+                Base::Console().error(
+                    "Document {} {}: {}\n",
+                    App::documentCommandKindName(snapshot.kind),
+                    App::documentCommandStateName(snapshot.state),
+                    snapshot.diagnostic.empty() ? "no diagnostic was provided"
+                                                : snapshot.diagnostic.c_str());
+            }
             return;
         }
-        if (snapshot.state == App::DocumentCommandState::Failed) {
-            FC_ERR("Document recompute "
-                   << App::documentCommandStateName(snapshot.state) << ": "
-                   << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
-                                                   : snapshot.diagnostic));
+
+        if (auto* status = commandStatusBar(command)) {
+            // Identical recompute requests may share the same running command.
+            if (!progress && !status->findChild<QProgressBar*>(
+                    QStringLiteral("documentCommandProgress"))) {
+                progress = new DocumentCommandProgress(status);
+            }
+            if (progress) {
+                progress->updateProgress(snapshot);
+                progress->show();
+            }
         }
+        else if (progress) {
+            progress->hide();
+            progress->deleteLater();
+            progress = nullptr;
+        }
+        scheduleDocumentCommandStatusRefresh(command, progress, 50);
     });
 }
 
@@ -271,31 +367,6 @@ std::optional<std::string> copyPropertyValueFromPythonRhs(
     return stream.str();
 }
 
-namespace
-{
-
-void schedulePropertyEditCommandCompletion(
-    App::DocumentRevisionIdentityBinding documentIdentity,
-    App::DocumentCommandId commandId)
-{
-    auto commandHandle = std::make_shared<App::DocumentCommandHandle>(commandId, documentIdentity);
-    scheduleGuiSingleShot(50, [documentIdentity, commandId, commandHandle = std::move(commandHandle)] {
-        const auto snapshot = commandHandle->status();
-        if (!snapshot.terminal()) {
-            schedulePropertyEditCommandCompletion(documentIdentity, commandId);
-            return;
-        }
-        if (snapshot.state == App::DocumentCommandState::Failed) {
-            FC_ERR("Document Edit "
-                   << App::documentCommandStateName(snapshot.state) << ": "
-                   << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
-                                                   : snapshot.diagnostic));
-        }
-    });
-}
-
-}  // namespace
-
 App::DocumentCommandSubmitOutcome submitDocumentPropertyEdit(
     App::Document& document,
     std::vector<App::DocumentCommandPropertyValue> propertyValues,
@@ -314,9 +385,8 @@ App::DocumentCommandSubmitOutcome submitDocumentPropertyEdit(
     command.edit->recomputeAfterEdit = recomputeAfterEdit;
     const auto outcome = document.executionHandle().trySubmit(std::move(command));
     if (outcome.accepted() && outcome.commandId != 0) {
-        schedulePropertyEditCommandCompletion(
-            document.executionHandle().identity(),
-            outcome.commandId);
+        scheduleDocumentCommandStatusRefresh(
+            App::DocumentCommandHandle(outcome.commandId, document.executionHandle().identity()));
     }
     return outcome;
 }
@@ -416,11 +486,44 @@ void resumePendingClose(Gui::Document* guiDocument,
         guiDocument->markSkipSaveOnClose();
     }
     if (auto* window = getMainWindow()) {
-        window->close();
+        if (kind == Gui::Document::PendingLaneCloseKind::AllDocuments) {
+            window->closeAllDocuments(true);
+        }
+        else {
+            window->close();
+        }
     }
 }
 
 }  // namespace
+
+QString documentSaveFailureMessage(
+    const QString& documentName,
+    const App::DocumentSaveOutcome* outcome,
+    bool pendingClose
+)
+{
+    const bool changedOnDisk = outcome && outcome->errorCode == "DESTINATION_CHANGED";
+    if (changedOnDisk) {
+        const auto message
+            = QCoreApplication::translate(
+                  "Gui::DocumentExecutionIngress",
+                  "Save of document '%1' was cancelled because the file changed on disk. "
+                  "Use Save As to preserve both versions."
+            )
+                  .arg(documentName);
+        return pendingClose ? message + QLatin1Char(' ')
+                + QCoreApplication::translate("Gui::DocumentExecutionIngress", "Close without saving?")
+                            : message;
+    }
+    const auto message = pendingClose
+        ? QCoreApplication::translate(
+              "Gui::DocumentExecutionIngress",
+              "Failed to save document '%1'. Close without saving?"
+          )
+        : QCoreApplication::translate("Gui::DocumentExecutionIngress", "Save of document '%1' failed.");
+    return message.arg(documentName);
+}
 
 void scheduleSaveCommandCompletion(
     const char* appDocumentName,
@@ -433,10 +536,10 @@ void scheduleSaveCommandCompletion(
         50,
         [documentName, documentIdentity, commandId, commandHandle = std::move(commandHandle)]() mutable {
             const auto snapshot = commandHandle->status();
-            // Stalled is not terminal, but leaving the pending flag set keeps
-            // closeAllDocuments stuck forever (N2). Treat it as a failed close.
-            if (!snapshot.terminal()
-                && snapshot.state != App::DocumentCommandState::Stalled) {
+            // A watchdog Stalled observation is not terminal. Keep waiting and
+            // retain the pending close intent until the terminal outcome arrives.
+            const auto action = saveCommandCompletionAction(snapshot);
+            if (action == SaveCommandCompletionAction::Wait) {
                 scheduleSaveCommandCompletion(
                     documentName.c_str(), documentIdentity, commandId);
                 return;
@@ -444,30 +547,30 @@ void scheduleSaveCommandCompletion(
             auto* guiDocument = findGuiDocumentByName(documentName.c_str());
             const auto pendingKind = guiDocument ? guiDocument->consumePendingLaneClose()
                                                  : Gui::Document::PendingLaneCloseKind::None;
-            if (snapshot.state == App::DocumentCommandState::Failed
-                || snapshot.state == App::DocumentCommandState::Cancelled
-                || snapshot.state == App::DocumentCommandState::Stalled) {
+            if (action == SaveCommandCompletionAction::Failed) {
+                const auto saveOutcome = commandHandle->saveOutcome();
                 FC_ERR("Document Save "
                        << App::documentCommandStateName(snapshot.state) << ": "
                        << (snapshot.diagnostic.empty() ? "no diagnostic was provided"
                                                        : snapshot.diagnostic));
                 if (auto* window = getMainWindow()) {
                     window->showMessage(
-                        QCoreApplication::translate(
-                            "Gui::DocumentExecutionIngress",
-                            "Save of document '%1' failed.")
-                            .arg(QString::fromStdString(documentName)),
-                        5000);
+                        documentSaveFailureMessage(
+                            QString::fromStdString(documentName),
+                            saveOutcome.get(),
+                            false
+                        ),
+                        5000
+                    );
                 }
                 // Pending close was already cleared. Offer discard of this document
                 // only, or of the application close, matching what was requested.
                 if (pendingKind != Gui::Document::PendingLaneCloseKind::None) {
-                    const QString docName =
-                        QString::fromStdString(documentName);
-                    const QString text = QCoreApplication::translate(
-                        "Gui::DocumentExecutionIngress",
-                        "Failed to save document '%1'. Close without saving?")
-                        .arg(docName);
+                    const QString text = documentSaveFailureMessage(
+                        QString::fromStdString(documentName),
+                        saveOutcome.get(),
+                        true
+                    );
                     QMessageBox box(
                         QMessageBox::Warning,
                         QCoreApplication::translate(
@@ -576,22 +679,45 @@ void reportDocumentSaveAdmitted(App::Document& document)
     Base::Console().message("{}\n", message.toUtf8().constData());
 }
 
+bool offerSkipStalledDocument(Gui::Document& guiDocument)
+{
+    const auto choice = QMessageBox::question(
+        getMainWindow(),
+        QCoreApplication::translate("Gui::DocumentExecutionIngress", "Document execution stalled"),
+        QCoreApplication::translate(
+            "Gui::DocumentExecutionIngress",
+            "%1\n\n"
+            "Unsaved work in this stalled document may be lost if you "
+            "skip it now. Every other open document will still receive "
+            "a normal save prompt.\n\n"
+            "Skip this document and close everything else normally?")
+            .arg(QString::fromUtf8(App::DocumentExecutionClosePolicy::unresponsiveLaneGuidance())),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No);
+    if (choice != QMessageBox::Yes) {
+        return false;
+    }
+    guiDocument.markSkipSaveOnClose();
+    guiDocument.consumePendingLaneClose();
+    return true;
+}
+
 bool submitDocumentClose(App::Document& document, const bool allowApplicationClose)
 {
-    // Close exclusion and an active property frame both refuse close before
-    // recovery cancellation or native close. Cancellation drops a queued write
+    // Close exclusion and an active property frame refuse close before recovery
+    // cancellation or native close. Cancellation drops a queued write
     // and its completion callback; a running mutation may have just accepted it.
     if (document.isCloseExcluded() || document.propertyMutationFrameActive()) {
         return false;
     }
     if (App::DocumentWouldBlock::isGuiThread()) {
+        if (document.executionLane() && !document.isClosable()) {
+            return false;
+        }
         AutoSaver::instance()->cancelRecoveryWrite(document);
     }
     if (!App::DocumentWouldBlock::isGuiThread() || !document.executionLane()) {
         return App::GetApplication().closeDocument(&document);
-    }
-    if (!document.isClosable()) {
-        return false;
     }
     const auto outcome =
         submitDocumentKindCommand(document, App::DocumentCommandKind::Close);
@@ -613,29 +739,9 @@ bool submitDocumentClose(App::Document& document, const bool allowApplicationClo
                     document.getName());
                 return false;
             }
-            if (auto* window = getMainWindow()) {
-                const auto choice = QMessageBox::question(
-                    window,
-                    QCoreApplication::translate(
-                        "Gui::DocumentExecutionIngress",
-                        "Document execution stalled"),
-                    QCoreApplication::translate(
-                        "Gui::DocumentExecutionIngress",
-                        "%1\n\n"
-                        "Unsaved work in this stalled document may be lost if you "
-                        "skip it now. Every other open document will still receive "
-                        "a normal save prompt.\n\n"
-                        "Skip this document and close everything else normally?")
-                        .arg(QString::fromUtf8(
-                            App::DocumentExecutionClosePolicy::unresponsiveLaneGuidance())),
-                    QMessageBox::Yes | QMessageBox::No,
-                    QMessageBox::No);
-                if (choice == QMessageBox::Yes) {
-                    if (auto* guiDocument = Application::Instance
-                            ? Application::Instance->getDocument(&document)
-                            : nullptr) {
-                        guiDocument->markSkipSaveOnClose();
-                    }
+            auto* guiDocument = Application::Instance->getDocument(&document);
+            if (guiDocument && offerSkipStalledDocument(*guiDocument)) {
+                if (auto* window = getMainWindow()) {
                     window->close();
                 }
             }
@@ -670,7 +776,7 @@ bool shouldReadCommittedPresentation(const App::Document& document)
     if (!guiDocument) {
         return false;
     }
-    if (!guiDocument->presentationCache().current().has_value()) {
+    if (guiDocument->presentationCache().committedSequence() == 0) {
         return false;
     }
     return documentExecutionLaneBusy(document)
@@ -692,7 +798,7 @@ std::optional<std::string> committedPresentationPropertyDisplayValue(
     if (!guiDocument) {
         return std::nullopt;
     }
-    const auto presentation = guiDocument->presentationCache().current();
+    const auto presentation = guiDocument->presentationCache().snapshot();
     if (!presentation) {
         return std::nullopt;
     }
@@ -742,10 +848,25 @@ App::DocumentCommandSubmitOutcome submitDocumentRecompute(
     const auto outcome = document.executionHandle().trySubmit(std::move(command));
     if (outcome.accepted() && outcome.commandId != 0) {
         scheduleDocumentCommandStatusRefresh(
-            document.executionHandle().identity(),
-            outcome.commandId);
+            App::DocumentCommandHandle(outcome.commandId, document.executionHandle().identity()));
     }
     return outcome;
+}
+
+App::DocumentCommandSubmitOutcome submitDocumentRecomputeObjects(
+    App::Document& document,
+    const std::vector<App::DocumentObject*>& objects,
+    const bool force,
+    const int options)
+{
+    const auto request = makeRecomputeRequestFromObjects(document, objects, force, options);
+    if (!objects.empty() && request.featureIds.empty()) {
+        App::DocumentCommandSubmitOutcome outcome;
+        outcome.result = App::DocumentCommandSubmitResult::Unsupported;
+        outcome.diagnostic = "Recompute selection contains no objects from this document";
+        return outcome;
+    }
+    return submitDocumentRecompute(document, request);
 }
 
 bool requestDocumentRecompute(
@@ -756,7 +877,7 @@ bool requestDocumentRecompute(
     const bool quiet)
 {
     const auto outcome =
-        submitDocumentRecompute(document, makeRecomputeRequestFromObjects(objects, force, options));
+        submitDocumentRecomputeObjects(document, objects, force, options);
     if (outcome.accepted()) {
         return true;
     }

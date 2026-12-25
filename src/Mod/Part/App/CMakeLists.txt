@@ -615,6 +615,7 @@ SET(Part_SRCS
     Services.h
     SignalException.cpp
     SignalException.h
+    VolumeProperties.h
     TopoShape.cpp
     TopoShape.h
     TopoShapeCache.cpp
@@ -635,6 +636,7 @@ SET(Part_SRCS
     Tools.cpp
     Tools.h
     encodeFilename.h
+    OCCConstructorError.h
     OCCError.h
     FT2FC.cpp
     FT2FC.h

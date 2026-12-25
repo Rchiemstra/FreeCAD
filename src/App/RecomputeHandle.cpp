@@ -8,6 +8,8 @@
 #include "DocumentExecutionLane.h"
 #include "DocumentObserver.h"
 #include "DocumentWouldBlock.h"
+#include "MutationClassification.h"
+#include "private/RecomputeWaitBackoff.h"
 
 #include <Base/Interpreter.h>
 
@@ -179,6 +181,10 @@ bool RecomputeHandle::cancel(std::string reason)
 DocumentRecomputeSnapshot RecomputeHandle::waitForCommand(
     const std::chrono::milliseconds timeout)
 {
+    if (timeout > 0ms && Internal::callerHasAmbientPropertySetter()) {
+        throw DocumentWouldBlock(
+            "recompute wait would block while a property setter is active");
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::max(timeout, 0ms);
     auto snapshot = status();
     if (snapshot.terminal() || timeout <= 0ms) {
@@ -237,7 +243,8 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         DocumentWouldBlock::throwIfGuiThread("RecomputeHandle::wait()", "RecomputeHandle::poll()");
     }
 
-    const auto waitOnOwner = [&]() -> DocumentRecomputeSnapshot {
+    Internal::RecomputeWaitBackoff backoff;
+    const auto waitStepOnOwner = [&]() -> DocumentRecomputeSnapshot {
         // Register executing-thread admission on the lane owner thread so
         // synchronous callbacks during poll/finalization (e.g. headless
         // signalRecomputed -> closeDocument) are refused instead of deadlocking
@@ -247,40 +254,49 @@ DocumentRecomputeSnapshot RecomputeHandle::wait(const std::chrono::milliseconds 
         if (!pinnedOwner) {
             return closedDocumentSnapshot();
         }
-        while (true) {
-            // Pump coordinator work on the owner thread only inside wait().
-            static_cast<void>(pinnedOwner->recomputeCoordinator().poll(_id));
-            auto coordinatorSnapshot = pinnedOwner->recomputeCoordinator().status(_id);
-            if (!coordinatorSnapshot) {
-                return closedDocumentSnapshot();
-            }
-            finalizeIfTerminal(*pinnedOwner, *coordinatorSnapshot);
-            const auto snapshot = status();
-            if (snapshot.terminal() || std::chrono::steady_clock::now() >= deadline) {
-                return snapshot;
-            }
-            if (QCoreApplication::instance()) {
-                QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 5);
-            }
-            std::this_thread::sleep_for(2ms);
-        }
-    };
-    if (lane && !owner->isCollaborationOwnerThread()) {
-        try {
-            return lane->dispatchToOwner(waitOnOwner, true, true);
-        }
-        catch (const std::future_error&) {
+        // Pump one coordinator round on the owner thread only inside wait().
+        const bool progressed = pinnedOwner->recomputeCoordinator().poll(_id);
+        auto coordinatorSnapshot = pinnedOwner->recomputeCoordinator().status(_id);
+        if (!coordinatorSnapshot) {
             return closedDocumentSnapshot();
         }
-        catch (const DocumentWouldBlock&) {
-            if (lane->isClosingOrShuttingDown()
-                || !DocumentCollaborationService::LifecyclePin(_lifetimeGate)) {
+        finalizeIfTerminal(*pinnedOwner, *coordinatorSnapshot);
+        const auto snapshot = status();
+        if (snapshot.terminal() || std::chrono::steady_clock::now() >= deadline) {
+            return snapshot;
+        }
+        if (QCoreApplication::instance()) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 5);
+        }
+        // A commit can immediately make another feature ready. Only back off
+        // when there was no progress, retaining the old limit for slow work.
+        backoff.afterPoll(progressed, [](auto delay) { std::this_thread::sleep_for(delay); });
+        return snapshot;
+    };
+    const bool dispatchViaLane = lane && !owner->isCollaborationOwnerThread();
+    DocumentRecomputeSnapshot snapshot;
+    do {
+        if (dispatchViaLane) {
+            try {
+                Internal::SetterOwnerDispatchScope setterOwnerDispatch(*owner);
+                snapshot = lane->dispatchToOwner(waitStepOnOwner, true, true);
+            }
+            catch (const std::future_error&) {
                 return closedDocumentSnapshot();
             }
-            throw;
+            catch (const DocumentWouldBlock&) {
+                if (lane->isClosingOrShuttingDown()
+                    || !DocumentCollaborationService::LifecyclePin(_lifetimeGate)) {
+                    return closedDocumentSnapshot();
+                }
+                throw;
+            }
         }
-    }
-    return waitOnOwner();
+        else {
+            snapshot = waitStepOnOwner();
+        }
+    } while (!snapshot.terminal() && std::chrono::steady_clock::now() < deadline);
+    return snapshot;
 }
 
 }  // namespace App

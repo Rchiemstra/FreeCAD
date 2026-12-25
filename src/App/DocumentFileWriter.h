@@ -201,6 +201,9 @@ struct APP_DOCUMENTFILEWRITER_EXPORT DocumentFileReplacementResult
     // even if a later verification or durability check failed. Moving only an
     // expected CAS predecessor to a recovery guard does not set this flag.
     bool fileWritten {false};
+    /// SHA-256 of the verified installed bytes, when verification observed them.
+    /// Empty when replacement never reached a verified content boundary.
+    std::string installedSha256;
     std::string destination;
     // Verified pre-replacement contents for BackupPolicy or an exact moved
     // compare-and-swap guard retained as recovery evidence. Warnings disclose

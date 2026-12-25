@@ -39,6 +39,7 @@
 #include <App/CollaborationRegistry.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentFileWriter.h>
 #include <App/DocumentObject.h>
@@ -53,7 +54,10 @@
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
 #include <App/RecoverySnapshot.h>
+#include <App/ScopedDocumentMutation.h>
 #include <App/Transactions.h>
+#include <Base/Console.h>
+#include <Base/ConsoleObserver.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
 #include <Base/Parameter.h>
@@ -61,6 +65,18 @@
 #include <src/App/InitApplication.h>
 #include <src/Gui/MainThreadHooks.h>
 #include <src/TimeScale.h>
+
+namespace App::Internal
+{
+class DocumentCollaborationConcurrencyTestAccess
+{
+public:
+    static std::recursive_mutex& commitMutex(Document& document) noexcept
+    {
+        return document.collaborationCommitMutex();
+    }
+};
+}
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 namespace App::Internal
@@ -317,6 +333,8 @@ struct ExpectedMutatorInventory
 // These are wrappers, rejected setters, attachment helpers, or metadata-only configuration.
 // Storage writers are intentionally absent: they must bracket, publish, or reject themselves.
 constexpr std::array reviewedDelegations {
+    // Retirement queues an already removed property; schema removal owns the receipt.
+    ReviewedDelegation {"Property.cpp:PropertyCleaner::add", "removedProperties.push_back(prop)", 1},
     ReviewedDelegation {"Property.cpp:Property::setContainer", "this->father = father", 1},
     ReviewedDelegation {"Property.cpp:Property::setPathValue", "path.setValue", 1},
     ReviewedDelegation {"Property.cpp:Property::setReadOnly", "setStatus(", 1},
@@ -459,7 +477,6 @@ constexpr std::array reviewedDelegations {
         1
     },
     ReviewedDelegation {"PropertyStandard.cpp:PropertyMaterialList::setValue", "setValue(", 1},
-    ReviewedDelegation {"PropertyUnits.cpp:PropertyQuantity::setPathValue", "setValue(", 1},
     ReviewedDelegation {
         "PropertyUnits.cpp:PropertyQuantityConstraint::setConstraints",
         "_ConstStruct =",
@@ -563,6 +580,7 @@ constexpr std::array reviewedHeaderDelegations {
 };
 
 constexpr std::array expectedSourceMutators {
+    ExpectedMutatorInventory {"Property.cpp", "collection", 1},
     ExpectedMutatorInventory {"Property.cpp", "setter", 5},
     ExpectedMutatorInventory {"Property.cpp", "purge", 1},
     ExpectedMutatorInventory {"Property.cpp", "touch", 1},
@@ -1327,6 +1345,141 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_EQ(otherDocument.document->getAvailableUndos(), 0);
     EXPECT_STREQ(first->Label.getValue(), "Before first");
     EXPECT_STREQ(second->Label.getValue(), "Before second");
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCanCloseUnrelatedDocument)
+{
+    ScopedApplicationDocument otherDocument("transactionObserverOther");
+    ASSERT_NE(otherDocument.document, nullptr);
+    auto* target = document()->addObject<App::FeatureTest>("TransactionTarget");
+    ASSERT_NE(target, nullptr);
+
+    auto& application = App::GetApplication();
+    const auto id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary", .temporary = true}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document()->getBookedTransactionID(), id);
+    ASSERT_NE(otherDocument.document->getBookedTransactionID(), id);
+    application.setTransactionName(id, App::TransactionName {.name = "renamed", .temporary = false});
+
+    bool observerCalled = false;
+    bool closeSucceeded = false;
+    const fastsignals::scoped_connection observer = document()->signalCommitTransaction.connect(
+        [&](const App::Document&) {
+            observerCalled = true;
+            closeSucceeded = application.closeDocument(otherDocument.name.c_str());
+        }
+    );
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_TRUE(observerCalled);
+    ASSERT_TRUE(closeSucceeded);
+    otherDocument.document = nullptr;
+    EXPECT_EQ(application.getDocument(otherDocument.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionRenamesPendingDocumentHistory)
+{
+    auto* target = document()->addObject<App::FeatureTest>("DescriptionTarget");
+    ASSERT_NE(target, nullptr);
+    document()->clearUndos();
+    auto& application = App::GetApplication();
+    const auto id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary description", .temporary = true}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document()->getBookedTransactionID(), id);
+    ASSERT_TRUE(application.transactionTmpName(id));
+
+    application.setTransactionDescription(
+        id,
+        App::TransactionDescription {
+            .initiator = document(),
+            .name = {.name = "final description", .temporary = false}
+        }
+    );
+    EXPECT_EQ(application.getTransactionName(id), "final description");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_EQ(document()->getAvailableUndoNames(), std::vector<std::string> {"final description"});
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    ASSERT_TRUE(document()->undo());
+    EXPECT_STRNE(target->Label.getValue(), "changed");
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionLookupRenameAndClose)
+{
+    auto& application = App::GetApplication();
+    const int id = App::Transaction::getNewID();
+    const int missing = App::Transaction::getNewID();
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto logPath = directory.filePath(QStringLiteral("transactions.log")).toStdString();
+    Base::ConsoleObserverFile log(logPath.c_str());
+    auto& console = Base::Console();
+    auto& level = *console.getLogLevel("App");
+    const auto previousLevel = level;
+    console.attachObserver(&log);
+    const auto restoreLogging = qScopeGuard([&] {
+        console.detachObserver(&log);
+        level = previousLevel;
+    });
+    level = FC_LOGLEVEL_LOG;
+    const App::TransactionDescription temporary {
+        .initiator = document(), .name = {.name = "draft", .temporary = true}
+    };
+    const App::TransactionDescription final {
+        .initiator = document(), .name = {.name = "final", .temporary = false}
+    };
+    application.setTransactionDescription(App::NullTransaction, temporary);
+    application.setTransactionName(App::NullTransaction, final.name);
+    EXPECT_FALSE(application.transactionDescription(App::NullTransaction));
+    EXPECT_FALSE(application.transactionDescription(missing));
+    application.setTransactionName(missing, final.name);
+    EXPECT_FALSE(application.transactionIsActive(missing));
+
+    application.setTransactionDescription(id, temporary);
+    ASSERT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(application.transactionInitiator(id), document());
+    EXPECT_EQ(application.getTransactionName(id), "draft");
+    EXPECT_TRUE(application.transactionTmpName(id));
+    {
+        App::ScopedDocumentMutation blocked(*document());
+        EXPECT_THROW(application.setTransactionDescription(id, final), Base::RuntimeError);
+    }
+    EXPECT_EQ(application.getTransactionName(id), "draft");
+    application.setTransactionName(id, final.name);
+    EXPECT_EQ(application.getTransactionName(id), "final");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    application.setTransactionName(id, temporary.name);
+    application.setTransactionDescription(id, temporary);
+    EXPECT_EQ(application.getTransactionName(id), "final");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.abortTransaction(id));
+    EXPECT_FALSE(application.transactionIsActive(id));
+    EXPECT_EQ(application.getTransactionName(id), "");
+    EXPECT_EQ(application.transactionInitiator(id), nullptr);
+    EXPECT_FALSE(application.transactionTmpName(id));
+    application.setTransactionDescription(missing, {
+        .initiator = document(), .name = {.name = "committed", .temporary = false}
+    });
+    EXPECT_TRUE(application.commitTransaction(missing));
+    EXPECT_FALSE(application.transactionIsActive(missing));
+    level = FC_LOGLEVEL_ERR;
+    application.setTransactionDescription(missing, temporary);
+    application.setTransactionName(missing, final.name);
+    EXPECT_TRUE(application.abortTransaction(missing));
+    EXPECT_TRUE(application.abortTransaction(missing));
+    EXPECT_FALSE(application.transactionIsActive(missing));
+    std::ifstream messages(logPath);
+    const std::string contents((std::istreambuf_iterator<char>(messages)), {});
+    EXPECT_NE(contents.find("transaction rename to 'draft'"), std::string::npos);
+    EXPECT_NE(contents.find("transaction rename to 'final'"), std::string::npos);
+    EXPECT_NE(contents.find("close transaction 'final' 1"), std::string::npos);
+    EXPECT_NE(contents.find("close transaction 'committed' 0"), std::string::npos);
 }
 
 TEST(DocumentCollaborationBoundaryInventory, mixedPythonRouteControlsRejectMissingSafeguards)
@@ -3479,6 +3632,168 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_EQ(document()->FileName.getStrValue(), originalIdentity);
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, canonicalSaveRejectsExternallyChangedFile)
+{
+    auto* object = document()->addObject("App::FeatureTest", "ExternalChange");
+    ASSERT_NE(object, nullptr);
+    object->Label.setValue("Original content");
+    ScopedTemporaryDirectory temporary("fc_external_change_save_");
+    const auto path = temporary.path / "changed.FCStd";
+    ASSERT_EQ(document()->saveAsWithOutcome(path.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    const auto originalBytes = readTextFile(path);
+    {
+        std::ofstream external(path, std::ios::binary | std::ios::trunc);
+        external << "newer content written by another program";
+    }
+    const auto newerBytes = readTextFile(path);
+    ASSERT_NE(newerBytes, originalBytes);
+
+    object->Label.setValue("Pending user edit");
+    ASSERT_TRUE(document()->hasPendingFileChanges());
+
+    const auto outcome = document()->saveWithOutcome();
+
+    EXPECT_EQ(outcome.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_FALSE(outcome.fileWritten);
+    EXPECT_FALSE(outcome.durabilityVerified);
+    EXPECT_EQ(outcome.errorCode, "DESTINATION_CHANGED");
+    EXPECT_NE(outcome.message.find("changed on disk"), std::string::npos)
+        << outcome.message;
+    EXPECT_EQ(readTextFile(path), newerBytes);
+    EXPECT_EQ(document()->FileName.getStrValue(), path.string());
+    EXPECT_TRUE(document()->hasPendingFileChanges());
+    EXPECT_TRUE(document()->lastCanonicalSaveFailed());
+
+    // Force Save is the explicit override and updates the guard to the bytes it wrote.
+    const auto forced = document()->forceSave();
+    EXPECT_EQ(forced.disposition, App::DocumentSaveDisposition::Written);
+    EXPECT_TRUE(forced.fileWritten);
+    EXPECT_NE(readTextFile(path), newerBytes);
+    EXPECT_FALSE(document()->hasPendingFileChanges());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, reopenedDocumentRejectsExternalReplacement)
+{
+    ScopedTemporaryDirectory temporary("fc_reopened_external_change_");
+    const auto path = temporary.path / "opened.FCStd";
+    const auto newerPath = temporary.path / "newer.FCStd";
+    {
+        ScopedApplicationDocument original("fc_external_original");
+        auto* box = original.document->addObject("App::FeatureTest", "Box");
+        ASSERT_NE(box, nullptr);
+        static_cast<App::FeatureTest*>(box)->Integer.setValue(10);
+        ASSERT_EQ(original.document->saveAsWithOutcome(path.string().c_str()).disposition,
+                  App::DocumentSaveDisposition::Written);
+        ASSERT_TRUE(App::GetApplication().closeDocument(original.name.c_str()));
+        original.document = nullptr;
+    }
+    {
+        ScopedApplicationDocument newer("fc_external_newer");
+        auto* box = newer.document->addObject("App::FeatureTest", "Box");
+        ASSERT_NE(box, nullptr);
+        static_cast<App::FeatureTest*>(box)->Integer.setValue(99);
+        ASSERT_EQ(newer.document->saveAsWithOutcome(newerPath.string().c_str()).disposition,
+                  App::DocumentSaveDisposition::Written);
+        ASSERT_TRUE(App::GetApplication().closeDocument(newer.name.c_str()));
+        newer.document = nullptr;
+    }
+
+    auto* reopened = App::GetApplication().openDocument(path.string().c_str());
+    ASSERT_NE(reopened, nullptr);
+    const auto closeReopened = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(reopened->getName())) {
+            App::GetApplication().closeDocument(reopened->getName());
+        }
+    });
+    auto* box = reopened->getObject("Box");
+    ASSERT_NE(box, nullptr);
+    auto* feature = dynamic_cast<App::FeatureTest*>(box);
+    ASSERT_NE(feature, nullptr);
+    ASSERT_EQ(feature->Integer.getValue(), 10);
+
+    std::filesystem::copy_file(newerPath,
+                               path,
+                               std::filesystem::copy_options::overwrite_existing);
+    const auto newerBytes = readTextFile(path);
+    feature->Integer.setValue(11);
+    ASSERT_TRUE(reopened->hasPendingFileChanges());
+
+    const auto outcome = reopened->saveWithOutcome();
+
+    EXPECT_EQ(outcome.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_FALSE(outcome.fileWritten);
+    EXPECT_EQ(outcome.errorCode, "DESTINATION_CHANGED");
+    EXPECT_NE(outcome.message.find("changed on disk"), std::string::npos)
+        << outcome.message;
+    EXPECT_EQ(readTextFile(path), newerBytes);
+    EXPECT_TRUE(reopened->hasPendingFileChanges());
+    EXPECT_TRUE(reopened->lastCanonicalSaveFailed());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       canonicalSaveFailsClosedWhenGuardPrimitiveUnavailable)
+{
+    auto* object = document()->addObject("App::FeatureTest", "GuardUnavailable");
+    ASSERT_NE(object, nullptr);
+    ScopedTemporaryDirectory temporary("fc_guard_unavailable_");
+    const auto path = temporary.path / "guard.FCStd";
+    ASSERT_EQ(document()->saveAsWithOutcome(path.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    const auto bytesBefore = readTextFile(path);
+    object->Label.setValue("Pending edit that must not overwrite");
+
+    auto decorator = App::Internal::setDocumentFileWriterRequestDecoratorForTesting(
+        [](App::Internal::DocumentFileReplacementRequest& request) {
+            request.testFault =
+                App::Internal::DocumentFileWriterTestFault::CompareAndSwapAuthorityUnavailable;
+        });
+    ASSERT_TRUE(decorator);
+
+    const auto outcome = document()->saveWithOutcome();
+
+    EXPECT_EQ(outcome.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_FALSE(outcome.fileWritten);
+    EXPECT_EQ(outcome.errorCode, "COMPARE_AND_SWAP_AUTHORITY_UNAVAILABLE");
+    EXPECT_EQ(readTextFile(path), bytesBefore);
+    EXPECT_TRUE(document()->hasPendingFileChanges());
+    EXPECT_TRUE(document()->lastCanonicalSaveFailed());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       canonicalSaveFailureAfterVerifiedWriteTracksInstalledBytes)
+{
+    auto* object = document()->addObject("App::FeatureTest", "VerifiedWriteFailure");
+    ASSERT_NE(object, nullptr);
+    ScopedTemporaryDirectory temporary("fc_save_failure_tracking_");
+    const auto path = temporary.path / "tracking.FCStd";
+    ASSERT_EQ(document()->saveAsWithOutcome(path.string().c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    object->Label.setValue("First pending edit");
+
+    auto decorator = App::Internal::setDocumentFileWriterRequestDecoratorForTesting(
+        [](App::Internal::DocumentFileReplacementRequest& request) {
+            request.testFault = App::Internal::DocumentFileWriterTestFault::BeforeDurabilityFlush;
+        });
+    ASSERT_TRUE(decorator);
+
+    const auto failed = document()->saveWithOutcome();
+    decorator.reset();
+
+    EXPECT_EQ(failed.disposition, App::DocumentSaveDisposition::Failed);
+    EXPECT_TRUE(failed.fileWritten);
+    EXPECT_FALSE(failed.durabilityVerified);
+    EXPECT_EQ(failed.errorCode, "TEST_INJECTED_DURABILITY_FAILURE");
+    EXPECT_TRUE(document()->hasPendingFileChanges());
+
+    object->Label.setValue("Second pending edit");
+    const auto retried = document()->saveWithOutcome();
+
+    EXPECT_EQ(retried.disposition, App::DocumentSaveDisposition::Written);
+    EXPECT_TRUE(retried.fileWritten);
+    EXPECT_FALSE(document()->hasPendingFileChanges());
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, saveAsCompareAndSwapAcceptsMatchingSha256)
 {
     auto* object = document()->addObject("App::FeatureTest", "MatchingCas");
@@ -5491,6 +5806,204 @@ TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusalPreservesBothDocumentLa
     EXPECT_TRUE(App::GetApplication().closeAllDocuments());
     EXPECT_EQ(App::GetApplication().getDocument(firstName.c_str()), nullptr);
     EXPECT_EQ(App::GetApplication().getDocument(later.name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, lifetimeHandleReacquiresOnlyExactLiveIdentity)
+{
+    auto& application = App::GetApplication();
+    const auto handles = App::Internal::DocumentLifetimeHandle::snapshot(application);
+    const auto handle = std::find_if(handles.begin(), handles.end(), [&](const auto& candidate) {
+        return candidate.name() == document()->getName();
+    });
+    ASSERT_NE(handle, handles.end());
+    auto access = handle->admit();
+    ASSERT_TRUE(access);
+    EXPECT_EQ(access->document(), document());
+    const auto identity = access->identity();
+    access.reset();
+    auto same = handle->admit(identity);
+    ASSERT_TRUE(same);
+    EXPECT_EQ(same->document(), document());
+    same.reset();
+    auto wrong = identity;
+    ++wrong.lifecycleEpoch;
+    EXPECT_FALSE(handle->admit(wrong));
+
+    auto gate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    auto unavailable = handle->admit(identity);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    EXPECT_FALSE(unavailable);
+    EXPECT_TRUE(handle->admit(identity));
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllPinsEveryDocumentDuringPreflightCallbacks)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllPinned");
+    ASSERT_NE(later.document, nullptr);
+    auto firstGate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    auto laterGate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(firstGate);
+    ASSERT_TRUE(laterGate);
+    // Force a safe refusal on both base and head after the callbacks.
+    auto blocker = App::propertyLinkPinLifetimeGate(laterGate);
+    ASSERT_TRUE(blocker);
+    bool callbackCalled = false;
+    bool allPinned = true;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document&) {
+                    callbackCalled = true;
+                    std::scoped_lock lock(firstGate->mutex, laterGate->mutex);
+                    allPinned = allPinned && firstGate->activeAccesses > 0
+                        && laterGate->activeAccesses > 1;
+                });
+        EXPECT_FALSE(application.closeAllDocuments());
+    }
+    EXPECT_TRUE(callbackCalled);
+    EXPECT_TRUE(allPinned);
+    blocker.reset();
+    EXPECT_TRUE(application.closeAllDocuments());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesUnavailableLifetimeGate)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllUnavailable");
+    ASSERT_NE(later.document, nullptr);
+    auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    // Keep an existing admission so the unmodified batch path also refuses
+    // without deleting any document when run against this regression test.
+    auto held = App::propertyLinkPinLifetimeGate(gate);
+    ASSERT_TRUE(held);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    bool callbackCalled = false;
+    bool closed = false;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document&) { callbackCalled = true; });
+        closed = application.closeAllDocuments();
+    }
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    held.reset();
+    EXPECT_FALSE(closed);
+    EXPECT_FALSE(callbackCalled);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_TRUE(application.closeAllDocuments());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesGateSealedDuringPreflightCallbacks)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllSealedDuringCallback");
+    ASSERT_NE(later.document, nullptr);
+    auto gate = App::propertyLinkLifetimeGate(later.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    bool callbackCalled = false;
+    bool closed = false;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document&) {
+                    callbackCalled = true;
+                    std::lock_guard lock(gate->mutex);
+                    gate->sealed = true;
+                });
+        closed = application.closeAllDocuments();
+    }
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    EXPECT_TRUE(callbackCalled);
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_TRUE(application.closeAllDocuments());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, closeAllRefusesBusySerializationAfterPreflight)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument later("zzCloseAllBusySerialization");
+    ASSERT_NE(later.document, nullptr);
+    std::promise<void> acquired;
+    std::promise<void> release;
+    auto ready = acquired.get_future();
+    auto releaseSignal = release.get_future();
+    std::thread owner;
+    bool callbackCalled = false;
+    bool closed = false;
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return true; }, [](std::function<void()>&& fn, bool) { fn(); });
+        fastsignals::scoped_connection connection =
+            application.signalBeforeCloseDocumentLifecycleAdmission.connect(
+                [&](App::Document& observed) {
+                    if (&observed != later.document || callbackCalled) {
+                        return;
+                    }
+                    callbackCalled = true;
+                    owner = std::thread([&] {
+                        std::lock_guard lock(
+                            App::Internal::DocumentCollaborationConcurrencyTestAccess::commitMutex(
+                                *later.document));
+                        acquired.set_value();
+                        releaseSignal.wait();
+                    });
+                    ready.wait();
+                });
+        closed = application.closeAllDocuments();
+    }
+    release.set_value();
+    if (owner.joinable()) {
+        owner.join();
+    }
+    EXPECT_TRUE(callbackCalled);
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(application.getDocument(later.name.c_str()), later.document);
+    EXPECT_TRUE(application.closeAllDocuments());
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllGuiAdmissionRefusesOtherThreadAccessAndRollsBack)

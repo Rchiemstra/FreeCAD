@@ -15,6 +15,10 @@ from GeometrySurface import GeometrySurface
 )
 class OffsetSurface(GeometrySurface):
     """
+    OffsetSurface(surface, distance) requires a C1-continuous surface. For a
+    B-spline with a C0 corner, make two copies and use segment(u1, u2, v1, v2)
+    on each to split the parameter range at the corner. Offset each smooth piece.
+
     Author: Werner Mayer (wmayer@users.sourceforge.net)
     Licence: LGPL
     """
