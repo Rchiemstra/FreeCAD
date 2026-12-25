@@ -30,14 +30,17 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <sstream>
 #include <format>
 #include <type_traits>
+#include <vector>
 #include <FCGlobal.h>
 
 // Python stuff
@@ -418,12 +421,12 @@ public:
     {
         return nullptr;
     }
-    bool bErr {true};
-    bool bMsg {true};
-    bool bLog {true};
-    bool bWrn {true};
-    bool bCritical {true};
-    bool bNotification {false};
+    std::atomic<bool> bErr {true};
+    std::atomic<bool> bMsg {true};
+    std::atomic<bool> bLog {true};
+    std::atomic<bool> bWrn {true};
+    std::atomic<bool> bCritical {true};
+    std::atomic<bool> bNotification {false};
 };
 
 
@@ -659,6 +662,16 @@ public:
         const std::string& msg
     );
 
+    // Notify one named observer while pinning it against concurrent detach.
+    void notifyObserver(
+        const char* sObs,
+        LogStyle category,
+        IntendedRecipient recipient,
+        ContentType content,
+        const std::string& notifiername,
+        const std::string& msg
+    ) const;
+
     /// Attaches an Observer to FCConsole
     void attachObserver(ILogger* pcObserver);
     /// Detaches an Observer from FCConsole
@@ -779,6 +792,9 @@ public:
     ConsoleSingleton& operator=(ConsoleSingleton&&) = delete;
 
 private:
+    struct ObserverEntry;
+    class ActiveObserverCallGuard;
+
     void postEvent(
         FreeCAD_ConsoleMsgType type,
         IntendedRecipient recipient,
@@ -793,13 +809,19 @@ private:
         const std::string& notifiername,
         const std::string& msg
     ) const;
+    std::shared_ptr<ObserverEntry> findObserverEntryLocked(const char* Name) const;
+    ILogger* findObserverLocked(const char* Name) const;
+    void finishObserverCall(const std::shared_ptr<ObserverEntry>& entry) const;
 
     // singleton
     static void Destruct();
     static ConsoleSingleton* _pcSingleton;  // NOLINT
 
     // observer list
-    std::set<ILogger*> _aclObservers;
+    mutable std::mutex _observerMutex;
+    mutable std::condition_variable _observerCv;
+    std::map<ILogger*, std::shared_ptr<ObserverEntry>> _aclObservers;
+    mutable std::vector<std::shared_ptr<ObserverEntry>> _detachingObservers;
 
     std::map<std::string, int> _logLevels;
     int _defaultLogLevel;
