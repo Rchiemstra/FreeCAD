@@ -1544,6 +1544,134 @@ TEST_F(DocumentCollaborationServiceTest, pathCacheDiscardsSnapshotInvalidatedByS
 }
 #endif
 
+TEST_F(DocumentCollaborationServiceTest, failedSaveAsInvalidatesPathCacheAndCloseLeavesNoDanglingEntry)
+{
+    tests::TempDirectory files {"fc_failed_saveas_path_cache"};
+    const auto oldPath = Base::FileInfo::pathToString(files.path() / "Old.FCStd");
+    const auto blockerPath = Base::FileInfo::pathToString(files.path() / "blocker.FCStd");
+    const auto newPath = Base::FileInfo::pathToString(files.path() / "blocker.FCStd" / "New.FCStd");
+    const auto otherPath = Base::FileInfo::pathToString(files.path() / "Other.FCStd");
+    ASSERT_TRUE(_document->saveAs(oldPath.c_str()));
+
+    auto& app = GetApplication();
+    using Mode = Application::PathMatchMode;
+    const auto otherName = app.getUniqueDocumentName("PathCacheOther");
+    auto* other = app.newDocument(otherName.c_str());
+    ASSERT_NE(other, nullptr);
+    const Base::ScopeGuard closeOther([&] { app.closeDocument(otherName.c_str()); });
+    ASSERT_TRUE(other->saveAs(blockerPath.c_str()));
+    ASSERT_TRUE(other->saveAs(otherPath.c_str()));
+
+    bool observerCalled = false;
+    Document* observerLookup = nullptr;
+    const fastsignals::scoped_connection startSave = app.signalStartSaveDocument.connect(
+        [&](const Document& doc, const std::string&) {
+            if (&doc == _document) {
+                observerCalled = true;
+                observerLookup = app.getDocumentByPath(newPath.c_str(), Mode::MatchAbsolute);
+            }
+        });
+
+    EXPECT_THROW(static_cast<void>(_document->saveAs(newPath.c_str())), std::exception);
+    ASSERT_TRUE(observerCalled);
+    EXPECT_EQ(observerLookup, _document);
+    EXPECT_EQ(_document->FileName.getStrValue(), oldPath);
+    EXPECT_EQ(app.getDocumentByPath(newPath.c_str(), Mode::MatchAbsolute), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(oldPath.c_str(), Mode::MatchAbsolute), _document);
+    EXPECT_EQ(app.getDocumentByPath(otherPath.c_str(), Mode::MatchAbsolute), other);
+
+    ASSERT_TRUE(app.closeDocument(_documentName.c_str()));
+    EXPECT_EQ(app.getDocumentByPath(newPath.c_str(), Mode::MatchAbsolute), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(oldPath.c_str(), Mode::MatchAbsolute), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(otherPath.c_str(), Mode::MatchAbsolute), other);
+}
+
+TEST_F(DocumentCollaborationServiceTest, failedSaveAsWithOutcomeFromUnsavedDocumentInvalidatesPathCache)
+{
+    tests::TempDirectory files {"fc_failed_saveas_outcome_cache"};
+    const auto existingPath = Base::FileInfo::pathToString(files.path() / "Existing.FCStd");
+    const auto otherPath = Base::FileInfo::pathToString(files.path() / "Other.FCStd");
+
+    auto& app = GetApplication();
+    using Mode = Application::PathMatchMode;
+    const auto otherName = app.getUniqueDocumentName("PathCacheExisting");
+    auto* other = app.newDocument(otherName.c_str());
+    ASSERT_NE(other, nullptr);
+    const Base::ScopeGuard closeOther([&] { app.closeDocument(otherName.c_str()); });
+    ASSERT_TRUE(other->saveAs(existingPath.c_str()));
+    ASSERT_TRUE(other->saveAs(otherPath.c_str()));
+
+    ASSERT_TRUE(_document->FileName.getStrValue().empty());
+    bool observerCalled = false;
+    Document* observerLookup = nullptr;
+    const fastsignals::scoped_connection startSave = app.signalStartSaveDocument.connect(
+        [&](const Document& doc, const std::string&) {
+            if (&doc == _document) {
+                observerCalled = true;
+                observerLookup = app.getDocumentByPath(existingPath.c_str(), Mode::MatchAbsolute);
+            }
+        });
+
+    const auto outcome = _document->saveAsWithOutcome(existingPath.c_str(), false);
+    ASSERT_TRUE(observerCalled);
+    EXPECT_EQ(observerLookup, _document);
+    EXPECT_FALSE(outcome.succeeded());
+    EXPECT_EQ(outcome.errorCode, "DESTINATION_EXISTS");
+    EXPECT_TRUE(_document->FileName.getStrValue().empty());
+    EXPECT_EQ(app.getDocumentByPath(existingPath.c_str(), Mode::MatchAbsolute), nullptr);
+
+    ASSERT_TRUE(app.closeDocument(_documentName.c_str()));
+    EXPECT_EQ(app.getDocumentByPath(existingPath.c_str(), Mode::MatchAbsolute), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(otherPath.c_str(), Mode::MatchAbsolute), other);
+}
+
+TEST_F(DocumentCollaborationServiceTest, directFileNameChangeAndCloseKeepPathCacheConsistent)
+{
+    tests::TempDirectory files {"fc_direct_filename_cache"};
+    const auto pathA = Base::FileInfo::pathToString(files.path() / "PathA.FCStd");
+    const auto pathB = Base::FileInfo::pathToString(files.path() / "PathB.FCStd");
+    const auto sharedPath = Base::FileInfo::pathToString(files.path() / "Shared.FCStd");
+    const auto otherPath = Base::FileInfo::pathToString(files.path() / "Other.FCStd");
+    ASSERT_TRUE(_document->saveAs(pathA.c_str()));
+
+    auto& app = GetApplication();
+    using Mode = Application::PathMatchMode;
+    ASSERT_EQ(app.getDocumentByPath(pathA.c_str(), Mode::MatchAbsolute), _document);
+
+    _document->FileName.setValue(pathB);
+    EXPECT_EQ(app.getDocumentByPath(pathA.c_str(), Mode::MatchAbsolute), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(pathB.c_str(), Mode::MatchAbsolute), _document);
+
+    const auto nameA = app.getUniqueDocumentName("PathCacheCloseA");
+    const auto nameB = app.getUniqueDocumentName("PathCacheCloseB");
+    const auto nameC = app.getUniqueDocumentName("PathCacheCloseC");
+    ASSERT_LT(nameA, nameB);
+    auto* docA = app.newDocument(nameA.c_str());
+    auto* docB = app.newDocument(nameB.c_str());
+    auto* docC = app.newDocument(nameC.c_str());
+    ASSERT_NE(docA, nullptr);
+    ASSERT_NE(docB, nullptr);
+    ASSERT_NE(docC, nullptr);
+    const Base::ScopeGuard closeDocs([&] {
+        app.closeDocument(nameA.c_str());
+        app.closeDocument(nameB.c_str());
+        app.closeDocument(nameC.c_str());
+    });
+
+    docA->FileName.setValue(sharedPath);
+    docB->FileName.setValue(sharedPath);
+    docC->FileName.setValue(otherPath);
+    ASSERT_EQ(app.getDocumentByPath(sharedPath.c_str(), Mode::MatchAbsolute), docB);
+
+    ASSERT_TRUE(app.closeDocument(nameA.c_str()));
+    EXPECT_EQ(app.getDocumentByPath(sharedPath.c_str(), Mode::MatchAbsolute), docB);
+    EXPECT_EQ(app.getDocumentByPath(otherPath.c_str(), Mode::MatchAbsolute), docC);
+
+    ASSERT_TRUE(app.closeDocument(nameB.c_str()));
+    EXPECT_EQ(app.getDocumentByPath(sharedPath.c_str(), Mode::MatchAbsolute), nullptr);
+    EXPECT_EQ(app.getDocumentByPath(otherPath.c_str(), Mode::MatchAbsolute), docC);
+}
+
 TEST_F(DocumentCollaborationServiceTest, canonicalDocumentLookupRequiresLifecycleAdmission)
 {
     tests::TempDirectory files {"fc_canonical_lookup"};

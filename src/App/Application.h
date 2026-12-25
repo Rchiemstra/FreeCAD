@@ -1030,9 +1030,9 @@ private:
     void finalizePreparedDocumentClose(
         const std::string& documentName,
         Document& document,
-        const std::string& documentFileMapPath,
         const CollaborationRegistry::PreparedDocumentClose& preparedClose,
         const DocumentCollaborationService* collaborationService);
+    void invalidateDocumentPathCache() const noexcept;
 
     void setActiveDocumentNoSignal(App::Document* pDoc);
     void beginCollaborationTransactionSignalSuppression();
