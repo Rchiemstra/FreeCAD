@@ -29,6 +29,7 @@
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QKeyEvent>
+#include <QLineEdit>
 
 #include <Base/Tools.h>
 #include <Gui/ExpressionDiagnosticsPresentation.h>
@@ -263,9 +264,25 @@ bool PropertyItemDelegate::eventFilter(QObject* o, QEvent* ev)
         if (auto* quantity = qobject_cast<Gui::QuantitySpinBox*>(o);
             quantity && !quantity->keyboardTracking()) {
             quantity->validateInput();
-            if (!guardedObject) {
-                return true;
+        }
+        else if (auto* spinBox = qobject_cast<QAbstractSpinBox*>(o);
+                 spinBox && (qobject_cast<QSpinBox*>(o) || qobject_cast<QDoubleSpinBox*>(o))) {
+            auto* lineEdit = spinBox->findChild<QLineEdit*>();
+            if (lineEdit && lineEdit->isModified()) {
+                spinBox->interpretText();
             }
+            else {
+                // Qt's default handler may interpret unchanged text again on close.
+                const bool wasBlocked = spinBox->blockSignals(true);
+                const bool filtered = QItemDelegate::eventFilter(o, ev);
+                if (guardedObject) {
+                    guardedObject->blockSignals(wasBlocked);
+                }
+                return filtered || !guardedObject;
+            }
+        }
+        if (!guardedObject) {
+            return true;
         }
     }
     const bool filtered = QItemDelegate::eventFilter(o, ev);
