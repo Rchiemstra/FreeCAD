@@ -692,6 +692,7 @@ class NinjaEdge:
     variables: dict[str, str]
     # Inputs after a single "|": CMake lists the libraries of a program there.
     implicit: list[str] = field(default_factory=list)
+    order_only: list[str] = field(default_factory=list)
 
 
 def _logical_lines(text: str) -> list[str]:
@@ -767,9 +768,10 @@ def parse_ninja(text: str) -> tuple[dict[str, str], dict[str, NinjaEdge]]:
             outputs, _, rest = header.partition(":")
             rest = rest.strip()
             rule, _, inputs = rest.partition(" ")
-            explicit, _, implicit = inputs.partition("||")[0].partition("|")
+            dependencies, _, order_only = inputs.partition("||")
+            explicit, _, implicit = dependencies.partition("|")
             output = outputs.split()[0]
-            current_edge = NinjaEdge(output, rule, explicit.split(), {}, implicit.split())
+            current_edge = NinjaEdge(output, rule, explicit.split(), {}, implicit.split(), order_only.split())
             edges[output] = current_edge
             continue
         if line.startswith(" ") and current_rule and "=" in line:
@@ -1332,7 +1334,7 @@ def _test_binaries(build_dir: Path, linked_outputs: list[str]) -> list[Path]:
             names.add(f"tests/{module}_tests_run")
         elif base.endswith(".so"):
             names.add(f"tests/{Path(base).stem}_tests_run")
-        elif "tests/" in output or output.startswith("tests/"):
+        elif output.startswith("tests/") and base.endswith(("_tests_run", "_Tests_run")):
             names.add(output)
     binaries = []
     for name in sorted(names):
@@ -1348,8 +1350,29 @@ def binaries_to_run(build_dir: Path, lib_dir: Path, linked_outputs: list[str]) -
         return originals
     return [
         binary for binary in sorted(lib_dir.iterdir())
-        if binary.is_file() and binary.suffix != ".so" and os.access(binary, os.X_OK)
+        if binary.is_file() and binary.name.endswith(("_tests_run", "_Tests_run")) and os.access(binary, os.X_OK)
     ]
+
+
+def helper_consumers(edges: dict[str, NinjaEdge], linked_outputs: list[str]) -> dict[str, list[NinjaEdge]]:
+    helpers = [output for output in linked_outputs if output.startswith("tests/")
+               and Path(output).suffix != ".so"
+               and not Path(output).name.endswith(("_tests_run", "_Tests_run"))]
+    consumers = {}
+    for helper in helpers:
+        consumers[helper] = [edge for edge in edges.values()
+            if edge.output.startswith("tests/") and edge.rule != "phony"
+            and Path(edge.output).name.endswith(("_tests_run", "_Tests_run"))
+            and helper in edge.explicit + edge.implicit + edge.order_only]
+        if not consumers[helper]:
+            raise RuntimeError(f"no test runner consumes helper {helper}")
+    return consumers
+
+
+def rewrite_worker_macro(args: list[str], helper: str, tree: Path) -> list[str]:
+    prefix = '-DGEOMETRY_PROCESS_TEST_WORKER_PATH='
+    return [prefix + '"' + str(tree / helper) + '"' if arg.startswith(prefix) else arg
+            for arg in args]
 
 
 def relevant_test_binaries(
@@ -1365,10 +1388,18 @@ def relevant_test_binaries(
     so coverage is not taken from a single path.
     """
     chosen = _test_binaries(build_dir, linked_outputs)
+    for helper, consumers in helper_consumers(edges, linked_outputs).items():
+        for edge in consumers:
+            path = build_dir / edge.output
+            if not path.is_file():
+                raise RuntimeError(f"test runner {edge.output} for helper {helper} is unavailable")
+            if path not in chosen:
+                chosen.append(path)
     seen = {path.resolve() for path in chosen}
     linked_names = {Path(item).name for item in linked_outputs}
     for edge in edges.values():
-        if not Path(edge.output).name.endswith(("_tests_run", "_Tests_run")):
+        if (not edge.output.startswith("tests/") or edge.rule == "phony" or
+                not Path(edge.output).name.endswith(("_tests_run", "_Tests_run"))):
             continue
         inputs = edge.explicit + edge.implicit
         if not (set(inputs) & objects or any(Path(item).name in linked_names for item in inputs)):
@@ -1912,11 +1943,39 @@ def run_cpp_coverage(
         return {}
     private = Path(tempfile.mkdtemp(prefix="fc-diffcov-"))
 
+    # App's test binary embeds an absolute path to this worker. Recompile
+    # only source files that use that definition, and relink their runners,
+    # so the process backend executes the private instrumented copy.
+    initial_links = _link_edges_for_objects(edges, rules, set(compile_edges))
+    consumers = helper_consumers(edges, [edge.output for edge in initial_links])
+    worker_rewrites: dict[str, str] = {}
+    for helper, runners in consumers.items():
+        for runner in runners:
+            if not (build_dir / runner.output).is_file():
+                raise RuntimeError(f"test runner {runner.output} for helper {helper} is unavailable")
+        if Path(helper).name != "GeometryProcessTestWorker":
+            continue
+        for runner in runners:
+            for obj in runner.explicit:
+                edge = edges.get(obj)
+                if edge is None or not edge.explicit:
+                    continue
+                source = build_dir / edge.explicit[0]
+                if (source.is_file() and "GEOMETRY_PROCESS_TEST_WORKER_PATH" in
+                        source.read_text(encoding="utf-8", errors="replace") and
+                        "-DGEOMETRY_PROCESS_TEST_WORKER_PATH=" in edge.variables.get("DEFINES", "")):
+                    compile_edges[obj] = edge
+                    worker_rewrites[obj] = helper
+        if helper not in worker_rewrites.values():
+            raise RuntimeError(f"cannot redirect embedded worker path for {helper}")
+
     def compile_one(edge: NinjaEdge) -> tuple[str, str]:
         command = coverage_link_command(edge, rules, {}, edge.output)
         output = private / "obj" / edge.output
         output.parent.mkdir(parents=True, exist_ok=True)
         argv = compile_with_coverage(command, output)
+        if edge.output in worker_rewrites:
+            argv = rewrite_worker_macro(argv, worker_rewrites[edge.output], private / "tree")
         try:
             _run(argv, cwd=build_dir)
         except RuntimeError:
