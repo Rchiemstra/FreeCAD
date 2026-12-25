@@ -112,6 +112,8 @@ ViewCAMSimulator::ViewCAMSimulator(Gui::Document* pcDocument, QWidget* parent, Q
 #endif
 }
 
+ViewCAMSimulator::~ViewCAMSimulator() = default;
+
 bool ViewCAMSimulator::onMsg(const char* pMsg)
 {
     // TODO: this is a near 1-to-1 code duplication from View3DInventor.cpp

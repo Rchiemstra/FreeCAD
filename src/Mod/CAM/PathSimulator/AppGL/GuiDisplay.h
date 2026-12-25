@@ -27,11 +27,13 @@
 #include <QColor>
 #include <QWidget>
 
+#include <Mod/CAM/PathGlobal.h>
+
 namespace CAMSimulator
 {
 class Ui_GuiDisplay;
 
-class GuiDisplay: public QWidget
+class CAMSimulatorExport GuiDisplay: public QWidget
 {
     Q_OBJECT
 
