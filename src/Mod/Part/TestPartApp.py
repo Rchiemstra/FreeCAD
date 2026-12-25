@@ -1920,6 +1920,11 @@ print('SHAPEFIX_REPORT=' + json.dumps({{
                 self.assertAlmostEqual(float(warning.group(1)), bad["max_tolerance"], delta=1e-5)
                 self.assertAlmostEqual(float(warning.group(2)), bad["limit"])
 
+    def test_empty_wire_tool_perform_returns_false(self):
+        fix = Part.ShapeFix.Wire()
+        self.assertFalse(fix.isLoaded())
+        self.assertFalse(fix.perform())
+
     def test_seam_replacement_documents_shared_edge_count(self):
         surface = Part.Cylinder()
         surface.Radius = 10

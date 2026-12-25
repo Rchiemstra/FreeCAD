@@ -276,7 +276,9 @@ PyObject* ShapeFix_WirePy::perform(PyObject* args)
 
     auto* tool = getShapeFix_WirePtr();
     Standard_Boolean ok = tool->Perform();
-    warnShapeFixTolerance("Wire", tool->Wire(), tool->MaxTolerance());
+    if (tool->IsLoaded()) {
+        warnShapeFixTolerance("Wire", tool->Wire(), tool->MaxTolerance());
+    }
     return Py::new_reference_to(Py::Boolean(ok));
 }
 
