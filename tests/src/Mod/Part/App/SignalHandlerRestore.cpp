@@ -10,6 +10,7 @@
 # include <csignal>
 # include <cstdint>
 # include <cstdlib>
+# include <cstring>
 # include <fcntl.h>
 # include <setjmp.h>
 # include <string_view>
@@ -411,6 +412,42 @@ bool mallocUsesProgramBreak()
     corruptUnsortedBinAndMalloc();
 }
 
+[[noreturn]] void crashInLibcMemcpyWithOccErrorHandler()
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    Standard_ErrorHandler occtErrorHandler;
+    if (setjmp(occtErrorHandler.Label()) == 0) {
+        void* destination = mmap(
+            nullptr,
+            4096,
+            PROT_READ,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
+        if (destination == MAP_FAILED) {
+            _exit(3);
+        }
+        char source[4096] {};
+        using CopyBytes = void* (*)(void*, const void*, std::size_t);
+        CopyBytes volatile copyBytes = &::memcpy;
+        // Force a call into libc's memcpy: a bad memcpy must fail the OCCT feature, not abort.
+        copyBytes(destination, source, sizeof(source));
+        _exit(2);
+    }
+    if (!occtErrorHandler.Catches(STANDARD_TYPE(OSD_SIGSEGV))) {
+        _exit(3);
+    }
+    if (fcSaveNativeTestCoverage) {
+        fcSaveNativeTestCoverage();
+    }
+    _exit(0);
+}
+
 [[noreturn]] void crashInFreeWithBadPointer()
 {
     const rlimit noCoreDumps {};
@@ -530,6 +567,15 @@ TEST(PartSignalExceptionDeathTest, segvHandlerAbortsOnFreeBadPointerInsideOccTry
     EXPECT_EXIT(
         crashInFreeWithBadPointer(),
         ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerRecoversFromLibcMemcpyFaultInsideOccTryBlock)
+{
+    EXPECT_EXIT(
+        crashInLibcMemcpyWithOccErrorHandler(),
+        ::testing::ExitedWithCode(0),
         "SIGSEGV 'segmentation violation' detected[.]"
     );
 }

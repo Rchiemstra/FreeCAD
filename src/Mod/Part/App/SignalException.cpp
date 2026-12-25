@@ -69,9 +69,11 @@ static std::uintptr_t heapStart = 0;
 static std::uintptr_t allocatorStart = 0;
 static std::uintptr_t allocatorEnd = 0;
 
-// glibc keeps malloc/free and their internal helpers between these two exported functions.
+// glibc keeps malloc/free and their internal helpers after __default_morecore and before
+// obstack. __libc_freeres is not a safe upper bound: in glibc 2.37 and older it is placed
+// after all libc code, which would treat faults such as a bad memcpy as allocator faults.
 extern "C" void* __default_morecore(std::ptrdiff_t) __attribute__((weak));
-extern "C" void __libc_freeres() __attribute__((weak));
+extern "C" void _obstack_begin() __attribute__((weak));
 
 # if defined(__x86_64__)
 #  define PART_SIGNAL_FAULT_PC(context) ((context)->uc_mcontext.gregs[REG_RIP])
@@ -342,7 +344,7 @@ SignalException::SignalException()
         if (heapStart == 0) {
             heapStart = findHeapStart();
             allocatorStart = reinterpret_cast<std::uintptr_t>(&__default_morecore);
-            allocatorEnd = reinterpret_cast<std::uintptr_t>(&__libc_freeres);
+            allocatorEnd = reinterpret_cast<std::uintptr_t>(&_obstack_begin);
         }
         setSignal(OSD_SignalMode_Set);
     }
