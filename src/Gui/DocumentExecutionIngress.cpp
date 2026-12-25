@@ -13,7 +13,6 @@
 
 #include <App/Application.h>
 #include <App/DocumentCommandHandle.h>
-#include <App/AutoTransaction.h>
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentWouldBlock.h>
@@ -829,7 +828,6 @@ bool prepareDocumentForImmediateSave(App::Document& document, const bool skipRec
     }
 
     if (!skipRecomputeIfAlreadyFlagged && document.mustExecute()) {
-        App::AutoTransaction trans(&document, "Recompute");
         const auto outcome = submitDocumentRecompute(document);
         if (outcome.result == App::DocumentCommandSubmitResult::Busy) {
             reportDocumentCommandSubmitBlocked(document, outcome);

@@ -173,6 +173,119 @@ TEST_F(CollaborationCompatibilityIntegrationTest, foreignTransactionControlIsRef
     EXPECT_STREQ(_object->Label.getValue(), "before");
 }
 
+TEST_F(CollaborationCompatibilityIntegrationTest,
+       foreignApplicationSetActiveTransactionIsRefused)
+{
+    _document->clearUndos();
+    App::GetApplication().setActiveDocument(_document);
+    const auto id = App::GetApplication().setActiveTransaction(
+        App::TransactionName {.name = "GUI transaction", .temporary = false});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] {
+        if (_document->getBookedTransactionID() != App::NullTransaction) {
+            App::GetApplication().abortTransaction(_document->getBookedTransactionID());
+        }
+    });
+
+    const auto refused = Gui::Test::invokeOnOwnerWorkerWhilePumpingGui([&] {
+        try {
+            App::GetApplication().setActiveTransaction(
+                App::TransactionName {.name = "foreign", .temporary = false});
+        }
+        catch (const App::DocumentWouldBlock& error) {
+            return std::string(error.what()).find("foreign thread") != std::string::npos;
+        }
+        return false;
+    });
+    EXPECT_TRUE(refused);
+    EXPECT_EQ(_document->getBookedTransactionID(), id);
+    EXPECT_EQ(App::GetApplication().getTransactionName(id), "GUI transaction");
+    EXPECT_TRUE(App::GetApplication().abortTransaction(id));
+    EXPECT_EQ(_document->getBookedTransactionID(), App::NullTransaction);
+}
+
+TEST_F(CollaborationCompatibilityIntegrationTest,
+       foreignApplicationCloseActiveTransactionIsRefused)
+{
+    _document->clearUndos();
+    App::GetApplication().setActiveDocument(_document);
+    const auto id = App::GetApplication().setActiveTransaction(
+        App::TransactionName {.name = "GUI transaction", .temporary = false});
+    ASSERT_NE(id, App::NullTransaction);
+    _object->Label.setValue("pending change");
+    const auto history = _document->getAvailableUndoNames();
+
+    const auto refused = Gui::Test::invokeOnOwnerWorkerWhilePumpingGui([&] {
+        const auto refuses = [](auto&& operation) {
+            try {
+                operation();
+            }
+            catch (const App::DocumentWouldBlock& error) {
+                return std::string(error.what()).find("foreign thread") != std::string::npos;
+            }
+            return false;
+        };
+        return std::array {
+            refuses([&] {
+                App::GetApplication().closeActiveTransaction(App::TransactionCloseMode::Abort);
+            }),
+            refuses([&] {
+                App::GetApplication().closeActiveTransaction(App::TransactionCloseMode::Commit, id);
+            }),
+        };
+    });
+    EXPECT_EQ(refused, (std::array {true, true}));
+    EXPECT_TRUE(App::GetApplication().transactionIsActive(id));
+    EXPECT_EQ(_document->getBookedTransactionID(), id);
+    EXPECT_EQ(App::GetApplication().getTransactionName(id), "GUI transaction");
+    EXPECT_EQ(_document->getAvailableUndoNames(), history);
+    EXPECT_STREQ(_object->Label.getValue(), "pending change");
+    ASSERT_TRUE(App::GetApplication().abortTransaction(id));
+    EXPECT_STREQ(_object->Label.getValue(), "before");
+}
+
+TEST_F(CollaborationCompatibilityIntegrationTest,
+       foreignGlobalApplicationTransactionIsRefused)
+{
+    auto& application = App::GetApplication();
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    const auto restoreActive = qScopeGuard([&] { application.setActiveDocument(_document); });
+    ASSERT_EQ(application.getActiveDocument(), nullptr);
+
+    const auto setRefused = Gui::Test::invokeOnOwnerWorkerWhilePumpingGui([&] {
+        try {
+            application.setActiveTransaction(
+                App::TransactionName {.name = "foreign", .temporary = false});
+        }
+        catch (const App::DocumentWouldBlock& error) {
+            return std::string(error.what()).find("foreign thread") != std::string::npos;
+        }
+        return false;
+    });
+    EXPECT_TRUE(setRefused);
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+    EXPECT_FALSE(application.getActiveDocument());
+
+    const auto id = application.setActiveTransaction(
+        App::TransactionName {.name = "global", .temporary = false});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto closeRefused = Gui::Test::invokeOnOwnerWorkerWhilePumpingGui([&] {
+        try {
+            application.closeActiveTransaction(App::TransactionCloseMode::Abort, id);
+        }
+        catch (const App::DocumentWouldBlock& error) {
+            return std::string(error.what()).find("foreign thread") != std::string::npos;
+        }
+        return false;
+    });
+    EXPECT_TRUE(closeRefused);
+    EXPECT_EQ(application.getGlobalTransaction(), id);
+    EXPECT_EQ(application.getTransactionName(id), "global");
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_TRUE(application.closeActiveTransaction(App::TransactionCloseMode::Abort, id));
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+}
+
 TEST(CollaborationCompatibilityAdapterTest, everyPersonalActionBypassesCommitAndCallback)
 {
     constexpr std::array personalKinds {
