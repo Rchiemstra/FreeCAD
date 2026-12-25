@@ -26,6 +26,7 @@
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <Geom2dAPI_Interpolate.hxx>
 #include <Geom2dAPI_ProjectPointOnCurve.hxx>
+#include <Geom2d_BoundedCurve.hxx>
 #include <Geom2dConvert.hxx>
 #include <Geom2dConvert_CompCurveToBSplineCurve.hxx>
 #include <Standard_Version.hxx>
@@ -294,14 +295,33 @@ bool Geom2dCurve::normal(double u, gp_Dir2d& dir) const
     return false;
 }
 
+double Part::closestParameterOnCurve(const Handle(Geom2d_Curve) & curve, const Base::Vector2d& point)
+{
+    const gp_Pnt2d pnt(point.x, point.y);
+    Geom2dAPI_ProjectPointOnCurve ppc(pnt, curve);
+    if (!Handle(Geom2d_BoundedCurve)::DownCast(curve).IsNull()) {
+        double parameter = curve->FirstParameter();
+        double distance = pnt.SquareDistance(curve->Value(parameter));
+        const double last = curve->LastParameter();
+        const double lastDistance = pnt.SquareDistance(curve->Value(last));
+        if (lastDistance < distance) {
+            parameter = last;
+            distance = lastDistance;
+        }
+        if (ppc.NbPoints() > 0 && ppc.LowerDistance() * ppc.LowerDistance() < distance) {
+            parameter = ppc.LowerDistanceParameter();
+        }
+        return parameter;
+    }
+    return ppc.LowerDistanceParameter();
+}
+
 bool Geom2dCurve::closestParameter(const Base::Vector2d& point, double& u) const
 {
     Handle(Geom2d_Curve) c = Handle(Geom2d_Curve)::DownCast(handle());
     try {
         if (!c.IsNull()) {
-            gp_Pnt2d pnt(point.x, point.y);
-            Geom2dAPI_ProjectPointOnCurve ppc(pnt, c);
-            u = ppc.LowerDistanceParameter();
+            u = closestParameterOnCurve(c, point);
             return true;
         }
     }
