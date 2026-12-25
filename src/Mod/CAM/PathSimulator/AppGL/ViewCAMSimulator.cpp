@@ -66,6 +66,10 @@ ViewCAMSimulator::ViewCAMSimulator(Gui::Document* pcDocument, QWidget* parent, Q
 
     viewCAMSimulator = this;
 
+    // A snapped window can leave less space than MDIView's 400 x 300 size hint.
+    // Keep the simulator viewport aligned with the visible part of the MDI area.
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+
     mDlg = new DlgCAMSimulator;
     mDlg->setAttribute(Qt::WA_TransparentForMouseEvents);
 
@@ -107,6 +111,8 @@ ViewCAMSimulator::ViewCAMSimulator(Gui::Document* pcDocument, QWidget* parent, Q
 
 #endif
 }
+
+ViewCAMSimulator::~ViewCAMSimulator() = default;
 
 bool ViewCAMSimulator::onMsg(const char* pMsg)
 {
