@@ -39,6 +39,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace App::Internal
 {
@@ -51,6 +52,25 @@ public:
     {
         document.beginCollaborationStableReadCapture();
         Base::ScopeGuard finish([&] { document.finishCollaborationStableReadCapture(); });
+        action();
+    }
+};
+
+class DocumentExecutionLaneTestAccess
+{
+public:
+    static bool tryAcquireWriterExclusion(Document& document)
+    {
+        Document::WriterExclusionScope scope(document);
+        return scope.acquired();
+    }
+
+    static void withWriterExclusion(Document& document, const std::function<void()>& action)
+    {
+        Document::WriterExclusionScope scope(document);
+        if (!scope.acquired()) {
+            throw Base::RuntimeError("writer exclusion was not acquired");
+        }
         action();
     }
 };
@@ -163,6 +183,32 @@ public:
 
     std::filesystem::path path;
 };
+
+bool tryWriterExclusionOnOtherThread(App::Document& document)
+{
+    bool acquired = false;
+    std::thread probe([&] {
+        acquired = App::Internal::DocumentExecutionLaneTestAccess::tryAcquireWriterExclusion(document);
+    });
+    probe.join();
+    return acquired;
+}
+
+thread_local const App::DocumentObject* writerProbeSheet = nullptr;
+thread_local App::Document* writerProbeDocument = nullptr;
+thread_local unsigned writerProbeCalls = 0;
+thread_local bool writerProbeLeaked = false;
+
+void probeWriterExclusionOnGetDocument(const App::DocumentObject* object)
+{
+    if (object != writerProbeSheet) {
+        return;
+    }
+    const unsigned call = writerProbeCalls++;
+    if (call > 0 && writerProbeDocument && tryWriterExclusionOnOtherThread(*writerProbeDocument)) {
+        writerProbeLeaked = true;
+    }
+}
 
 class SpreadsheetCollaborationCompatibilityTest: public ::testing::Test
 {
@@ -640,6 +686,108 @@ protected:
             EXPECT_FALSE(object->isError());
         }
         EXPECT_FALSE(_document->mustExecute());
+    }
+
+    std::string cellText(const char* address)
+    {
+        auto* cell = _sheet->getCell(App::CellAddress(address));
+        std::string text;
+        if (cell) {
+            cell->getStringContent(text);
+        }
+        return text;
+    }
+
+    std::string cellAlias(const char* address)
+    {
+        auto* cell = _sheet->getCell(App::CellAddress(address));
+        std::string alias;
+        if (cell) {
+            cell->getAlias(alias);
+        }
+        return alias;
+    }
+
+    void seedSheet()
+    {
+        _sheet->setCell("A1", "7");
+        _sheet->setAlias(App::CellAddress("A1"), "Amount");
+        _sheet->setColumnWidth(0, 120);
+        _sheet->setRowHeight(0, 44);
+    }
+
+    void expectWriterSpanBeforeNestedSetters(const std::function<void()>& operation)
+    {
+        writerProbeSheet = _sheet;
+        writerProbeDocument = _document;
+        writerProbeCalls = 0;
+        writerProbeLeaked = false;
+        auto& hook = App::Internal::documentObjectGetDocumentTestHook();
+        auto* previous = hook.exchange(&probeWriterExclusionOnGetDocument, std::memory_order_acq_rel);
+        {
+            Base::ScopeGuard reset([&, previous] {
+                hook.store(previous, std::memory_order_release);
+                writerProbeSheet = nullptr;
+                writerProbeDocument = nullptr;
+            });
+            operation();
+        }
+        ASSERT_GT(writerProbeCalls, 1U);
+        EXPECT_FALSE(writerProbeLeaked);
+        EXPECT_TRUE(tryWriterExclusionOnOtherThread(*_document));
+    }
+
+    void expectWriterSpanAtSecondDynamicPropertyRemoval(
+        const char* firstPropertyName,
+        const char* secondPropertyName,
+        const std::function<void()>& operation
+    )
+    {
+        bool probed = false;
+        bool firstGone = false;
+        bool acquiredDuring = true;
+        fastsignals::scoped_connection connection
+            = App::GetApplication().signalRemoveDynamicProperty.connect(
+                [&](const App::Property& property) {
+                    if (property.getContainer() != _sheet || property.getName() == nullptr
+                        || std::strcmp(property.getName(), secondPropertyName) != 0 || probed) {
+                        return;
+                    }
+                    probed = true;
+                    firstGone = _sheet->getDynamicPropertyByName(firstPropertyName) == nullptr;
+                    acquiredDuring = tryWriterExclusionOnOtherThread(*_document);
+                }
+            );
+        operation();
+        connection.disconnect();
+        ASSERT_TRUE(probed);
+        EXPECT_TRUE(firstGone);
+        EXPECT_FALSE(acquiredDuring);
+        EXPECT_TRUE(tryWriterExclusionOnOtherThread(*_document));
+    }
+
+    void expectWriterExclusionRefused(const std::function<void()>& operation)
+    {
+        seedSheet();
+        auto* aliasProperty = _sheet->addDynamicProperty("App::PropertyString", "Amount");
+        ASSERT_NE(aliasProperty, nullptr);
+        App::Internal::DocumentExecutionLaneTestAccess::withWriterExclusion(*_document, [&] {
+            bool threw = false;
+            std::thread([&] {
+                try {
+                    operation();
+                }
+                catch (...) {
+                    threw = true;
+                }
+            }).join();
+            EXPECT_TRUE(threw);
+            EXPECT_EQ(cellText("A1"), "7");
+            EXPECT_EQ(cellAlias("A1"), "Amount");
+            EXPECT_EQ(_sheet->getPropertyByName("Amount"), aliasProperty);
+            EXPECT_EQ(_sheet->getColumnWidth(0), 120);
+            EXPECT_EQ(_sheet->getRowHeight(0), 44);
+        });
     }
 
     std::string _documentName;
@@ -1893,4 +2041,94 @@ TEST_F(SpreadsheetCollaborationCompatibilityTest,
     PyObjectRef aliasResult(PyObject_CallMethod(sheet.get(), "set", "ss", "AliasTarget", "9"));
     ASSERT_NE(aliasResult.get(), nullptr);
     EXPECT_NE(_sheet->getCell(App::CellAddress("C1")), nullptr);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterSpansCoverInsertColumns)
+{
+    seedSheet();
+    expectWriterSpanBeforeNestedSetters([&] { _sheet->insertColumns(0, 1); });
+    EXPECT_EQ(cellText("A1"), "");
+    EXPECT_EQ(cellText("B1"), "7");
+    EXPECT_EQ(cellAlias("B1"), "Amount");
+    EXPECT_EQ(_sheet->getColumnWidth(1), 120);
+    EXPECT_EQ(_sheet->getRowHeight(0), 44);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterSpansCoverRemoveColumns)
+{
+    _sheet->setCell("A1", "7");
+    _sheet->setCell("A2", "8");
+    _sheet->setAlias(App::CellAddress("A1"), "FirstAlias");
+    _sheet->setAlias(App::CellAddress("A2"), "SecondAlias");
+    ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "FirstAlias"), nullptr);
+    ASSERT_NE(_sheet->addDynamicProperty("App::PropertyString", "SecondAlias"), nullptr);
+    _sheet->setColumnWidth(0, 120);
+    _sheet->setRowHeight(0, 44);
+    expectWriterSpanAtSecondDynamicPropertyRemoval("FirstAlias", "SecondAlias", [&] {
+        _sheet->removeColumns(0, 1);
+    });
+    EXPECT_EQ(_sheet->getPropertyByName("FirstAlias"), nullptr);
+    EXPECT_EQ(_sheet->getPropertyByName("SecondAlias"), nullptr);
+    EXPECT_EQ(cellText("A1"), "");
+    EXPECT_EQ(cellText("A2"), "");
+    EXPECT_EQ(cellAlias("A1"), "");
+    EXPECT_EQ(cellAlias("A2"), "");
+    EXPECT_TRUE(_sheet->getColumnWidths().empty());
+    EXPECT_EQ(_sheet->getRowHeight(0), 44);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterSpansCoverInsertRows)
+{
+    seedSheet();
+    expectWriterSpanBeforeNestedSetters([&] { _sheet->insertRows(0, 1); });
+    EXPECT_EQ(cellText("A1"), "");
+    EXPECT_EQ(cellText("A2"), "7");
+    EXPECT_EQ(cellAlias("A2"), "Amount");
+    EXPECT_EQ(_sheet->getColumnWidth(0), 120);
+    EXPECT_EQ(_sheet->getRowHeight(1), 44);
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterSpansCoverRemoveRows)
+{
+    seedSheet();
+    expectWriterSpanBeforeNestedSetters([&] { _sheet->removeRows(0, 1); });
+    EXPECT_EQ(cellText("A1"), "");
+    EXPECT_EQ(cellAlias("A1"), "");
+    EXPECT_EQ(_sheet->getColumnWidth(0), 120);
+    EXPECT_TRUE(_sheet->getRowHeights().empty());
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterSpansReenterWithinCommand)
+{
+    seedSheet();
+    App::Internal::DocumentExecutionLaneTestAccess::withWriterExclusion(*_document, [&] {
+        EXPECT_NO_THROW(_sheet->insertColumns(0, 1));
+        EXPECT_NO_THROW(_sheet->insertRows(0, 1));
+        EXPECT_NO_THROW(_sheet->removeRows(0, 1));
+        EXPECT_NO_THROW(_sheet->removeColumns(0, 1));
+        EXPECT_EQ(cellText("A1"), "7");
+        EXPECT_EQ(cellAlias("A1"), "Amount");
+        EXPECT_EQ(_sheet->getColumnWidth(0), 120);
+        EXPECT_EQ(_sheet->getRowHeight(0), 44);
+    });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesInsertColumns)
+{
+    expectWriterExclusionRefused([&] { _sheet->insertColumns(0, 1); });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesRemoveColumns)
+{
+    expectWriterExclusionRefused([&] { _sheet->removeColumns(0, 1); });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesInsertRows)
+{
+    expectWriterExclusionRefused([&] { _sheet->insertRows(0, 1); });
+}
+
+TEST_F(SpreadsheetCollaborationCompatibilityTest, WriterCommandExclusionRefusesRemoveRows)
+{
+    expectWriterExclusionRefused([&] { _sheet->removeRows(0, 1); });
 }
