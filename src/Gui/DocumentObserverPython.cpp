@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <memory>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -111,12 +112,12 @@ std::string escapeJsonString(std::string_view value)
     return escaped;
 }
 
-std::string jsonStringField(const std::string& payloadJson, const char* key)
+std::optional<std::string> findJsonStringField(const std::string& payloadJson, const char* key)
 {
     const std::string needle = std::string(R"(")") + key + R"(":")";
     const auto start = payloadJson.find(needle);
     if (start == std::string::npos) {
-        return {};
+        return std::nullopt;
     }
     std::size_t position = start + needle.size();
     std::string value;
@@ -134,6 +135,120 @@ std::string jsonStringField(const std::string& payloadJson, const char* key)
     return value;
 }
 
+std::string jsonStringField(const std::string& payloadJson, const char* key)
+{
+    return findJsonStringField(payloadJson, key).value_or(std::string {});
+}
+
+struct DeferredAttributeOverridePy
+{
+    PyObject_HEAD
+    PyObject* target;
+    PyObject* attrName;
+    PyObject* attrValue;
+};
+
+PyTypeObject& deferredAttributeOverrideType();
+
+void deferredOverrideDealloc(PyObject* object)
+{
+    auto* self = reinterpret_cast<DeferredAttributeOverridePy*>(object);
+    Py_XDECREF(self->target);
+    Py_XDECREF(self->attrName);
+    Py_XDECREF(self->attrValue);
+    Py_TYPE(object)->tp_free(object);
+}
+
+PyObject* deferredOverrideGetattro(PyObject* object, PyObject* name)
+{
+    auto* self = reinterpret_cast<DeferredAttributeOverridePy*>(object);
+    if (PyUnicode_Compare(name, self->attrName) == 0) {
+        return Py_NewRef(self->attrValue);
+    }
+    return PyObject_GetAttr(self->target, name);
+}
+
+int deferredOverrideSetattro(PyObject* object, PyObject* name, PyObject* value)
+{
+    auto* self = reinterpret_cast<DeferredAttributeOverridePy*>(object);
+    return PyObject_SetAttr(self->target, name, value);
+}
+
+PyObject* deferredOverrideRepr(PyObject* object)
+{
+    auto* self = reinterpret_cast<DeferredAttributeOverridePy*>(object);
+    return PyObject_Repr(self->target);
+}
+
+Py_hash_t deferredOverrideHash(PyObject* object)
+{
+    auto* self = reinterpret_cast<DeferredAttributeOverridePy*>(object);
+    return PyObject_Hash(self->target);
+}
+
+PyObject* deferredOverrideRichCompare(PyObject* object, PyObject* other, int op)
+{
+    auto* self = reinterpret_cast<DeferredAttributeOverridePy*>(object);
+    PyObject* rhs = Py_IS_TYPE(other, &deferredAttributeOverrideType())
+        ? reinterpret_cast<DeferredAttributeOverridePy*>(other)->target
+        : other;
+    return PyObject_RichCompare(self->target, rhs, op);
+}
+
+PyTypeObject makeDeferredAttributeOverrideType()
+{
+    PyTypeObject type {};
+    Py_SET_REFCNT(&type, 1);
+    Py_SET_TYPE(&type, &PyType_Type);
+    Py_SET_SIZE(&type, 0);
+    type.tp_name = "Gui.DocumentObserverSnapshot";
+    type.tp_basicsize = sizeof(DeferredAttributeOverridePy);
+    type.tp_dealloc = &deferredOverrideDealloc;
+    type.tp_repr = &deferredOverrideRepr;
+    type.tp_hash = &deferredOverrideHash;
+    type.tp_getattro = &deferredOverrideGetattro;
+    type.tp_setattro = &deferredOverrideSetattro;
+    type.tp_flags = Py_TPFLAGS_DEFAULT;
+    type.tp_richcompare = &deferredOverrideRichCompare;
+    return type;
+}
+
+PyTypeObject& deferredAttributeOverrideType()
+{
+    static PyTypeObject type = makeDeferredAttributeOverrideType();
+    return type;
+}
+
+Py::Object makeDeferredAttributeOverride(
+    const Py::Object& target,
+    const char* attrName,
+    const Py::Object& attrValue)
+{
+    PyTypeObject& type = deferredAttributeOverrideType();
+    if (PyType_Ready(&type) < 0) {
+        throw Py::Exception();
+    }
+    const Py::String name(attrName);
+    Py::Object result = Py::asObject(PyType_GenericAlloc(&type, 0));
+    auto* raw = reinterpret_cast<DeferredAttributeOverridePy*>(result.ptr());
+    raw->target = Py::new_reference_to(target);
+    raw->attrName = Py::new_reference_to(name);
+    raw->attrValue = Py::new_reference_to(attrValue);
+    return result;
+}
+
+Py::Object makeRelabelDocumentSnapshot(
+    Gui::Document& guiDocument,
+    App::Document& appDocument,
+    const std::string& label)
+{
+    const Py::Object appTarget = Py::asObject(appDocument.getPyObject());
+    const Py::Object guiTarget = Py::asObject(guiDocument.getPyObject());
+    const Py::Object appSnapshot =
+        makeDeferredAttributeOverride(appTarget, "Label", Py::String(label));
+    return makeDeferredAttributeOverride(guiTarget, "Document", appSnapshot);
+}
+
 struct ObserverValuePayload
 {
     std::string json;
@@ -143,14 +258,17 @@ struct ObserverValuePayload
 ObserverValuePayload makeDocumentPayloadJson(const Gui::Document& doc)
 {
     std::string documentName;
+    std::string documentLabel;
     App::DocumentRevisionIdentityBinding documentIdentity;
     if (const auto* appDocument = doc.getDocument()) {
         documentName = appDocument->getName();
+        documentLabel = appDocument->Label.getStrValue();
         documentIdentity = appDocument->collaborationRevisions().documentIdentity().value_or(
             App::DocumentRevisionIdentityBinding {});
     }
     return {
-        std::string(R"({"document":")") + escapeJsonString(documentName) + R"("})",
+        std::string(R"({"document":")") + escapeJsonString(documentName) + R"(","label":")"
+            + escapeJsonString(documentLabel) + R"("})",
         documentIdentity};
 }
 
@@ -804,7 +922,14 @@ void DocumentObserverPython::deliverValueEvent(const GuiPythonObserverValueEvent
             || event.eventKind == "RelabelDocument" || event.eventKind == "RenameDocument"
             || event.eventKind == "ActivateDocument") {
             Py::Tuple args(1);
-            args.setItem(0, Py::asObject(guiDocument->getPyObject()));
+            const auto capturedLabel = event.eventKind == "RelabelDocument"
+                ? findJsonStringField(event.payloadJson, "label")
+                : std::nullopt;
+            args.setItem(
+                0,
+                capturedLabel
+                    ? makeRelabelDocumentSnapshot(*guiDocument, *appDocument, *capturedLabel)
+                    : Py::asObject(guiDocument->getPyObject()));
             invokeSlot(args);
             return;
         }
