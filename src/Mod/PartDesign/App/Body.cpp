@@ -360,6 +360,15 @@ std::vector<App::DocumentObject*> Body::removeObject(App::DocumentObject* featur
     App::DocumentObject* nextSolidFeature = getNextSolidFeature(feature);
     App::DocumentObject* prevSolidFeature = getPrevSolidFeature(feature);
 
+    std::vector<App::DocumentObject*> model = Group.getValues();
+    const auto it = std::ranges::find(model, feature);
+
+    // Erase feature from Group
+    if (it != model.end()) {
+        model.erase(it);
+        Group.setValues(model);
+    }
+
     // It's ok to remove the first solid feature, that just mean the next feature become the base one
 
     if (nextSolidFeature && nextSolidFeature->isDerivedFrom(PartDesign::Feature::getClassTypeId())) {
@@ -375,9 +384,6 @@ std::vector<App::DocumentObject*> Body::removeObject(App::DocumentObject* featur
         }
     }
 
-    std::vector<App::DocumentObject*> model = Group.getValues();
-    const auto it = std::ranges::find(model, feature);
-
     // Adjust Tip feature if it is pointing to the deleted object
     if (Tip.getValue() == feature) {
         if (prevSolidFeature) {
@@ -388,11 +394,6 @@ std::vector<App::DocumentObject*> Body::removeObject(App::DocumentObject* featur
         }
     }
 
-    // Erase feature from Group
-    if (it != model.end()) {
-        model.erase(it);
-        Group.setValues(model);
-    }
     std::vector<App::DocumentObject*> result = {feature};
     return result;
 }
