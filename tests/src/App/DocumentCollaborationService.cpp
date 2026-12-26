@@ -313,6 +313,11 @@ void setPostMarkClosingHookForTesting(void (*hook)())
     DocumentCollaborationServiceTestAccess::setPostMarkClosingHook(hook);
 }
 
+void setPostLifecycleAdmissionHookForTesting(void (*hook)())
+{
+    DocumentCollaborationServiceTestAccess::setPostLifecycleAdmissionHook(hook);
+}
+
 class DocumentStructuralCompatibilityTestAccess
 {
 public:

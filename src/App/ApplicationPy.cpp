@@ -40,6 +40,7 @@
 #include "ApplicationPy.h"
 #include "Document.h"
 #include "DocumentHandle.h"
+#include "DocumentLifetimeSnapshot.h"
 #include "DocumentCommand.h"
 #include "DocumentCommandHandle.h"
 #include "DocumentWouldBlock.h"
@@ -230,10 +231,13 @@ PyObject* ApplicationPy::sSetActiveDocument(PyObject* /*self*/, PyObject* args)
 
 PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
 {
-    auto admitCloseAsync = [](Document* doc) -> PyObject* {
+    auto admitCloseAsync = [](Document* doc, std::string name) -> PyObject* {
         if (!doc) {
             PyErr_Format(PyExc_RuntimeError, "Invalid document");
             return nullptr;
+        }
+        if (name.empty()) {
+            name = doc->getName();
         }
         // A blocking observer is running for a lane that cannot finish until
         // this callback returns. Synchronous close must never wait on it.
@@ -258,7 +262,7 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
                 PyExc_RuntimeError,
                 "FreeCAD.closeDocument() cannot close document '%s' while a property "
                 "mutation or notification is active; close after the mutation returns",
-                doc->getName());
+                name.c_str());
             return nullptr;
         }
         // Refuse lifecycle changes before entering the asynchronous close path.
@@ -277,7 +281,7 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
             PyErr_Format(
                 PyExc_RuntimeError,
                 "The document '%s' is not closable for the moment",
-                doc->getName());
+                name.c_str());
             return nullptr;
         }
         // On the GUI thread close through the document lane and wait until it
@@ -292,7 +296,6 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
             // Cancel recovery before waiting: undispatched jobs need the Qt
             // executor timer, which this marshalled-task-only wait never runs.
             GetApplication().signalBeforeCloseDocumentAdmission(*doc);
-            const std::string name = doc->getName();
             // A handle, not doc: another close may finish while this one waits.
             auto executionHandle = doc->executionHandle();
             const auto identity = executionHandle.identity();
@@ -343,9 +346,9 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
             Py_Return;
         }
         try {
-            if (!GetApplication().closeDocument(doc)) {
+            if (!GetApplication().closeDocument(name.c_str())) {
                 PyErr_Format(
-                    PyExc_RuntimeError, "Closing the document '%s' failed", doc->getName());
+                    PyExc_RuntimeError, "Closing the document '%s' failed", name.c_str());
                 return nullptr;
             }
         }
@@ -358,18 +361,19 @@ PyObject* ApplicationPy::sCloseDocument(PyObject* /*self*/, PyObject* args)
 
     char* pstr = nullptr;
     if (PyArg_ParseTuple(args, "s", &pstr)) {
-        Document* doc = GetApplication().getDocument(pstr);
+        const std::string name(pstr);
+        Document* doc = GetApplication().getDocument(name.c_str());
         if (!doc) {
-            PyErr_Format(PyExc_NameError, "Unknown document '%s'", pstr);
+            PyErr_Format(PyExc_NameError, "Unknown document '%s'", name.c_str());
             return nullptr;
         }
-        return admitCloseAsync(doc);
+        return admitCloseAsync(doc, name);
     }
 
     PyErr_Clear();
     PyObject* docpy {};
     if (PyArg_ParseTuple(args, "O!", &App::DocumentPy::Type, &docpy)) {
-        return admitCloseAsync(static_cast<App::DocumentPy*>(docpy)->getDocumentPtr());
+        return admitCloseAsync(static_cast<App::DocumentPy*>(docpy)->getDocumentPtr(), {});
     }
 
     PyErr_SetString(PyExc_TypeError, "Expect str or Document");
@@ -515,9 +519,10 @@ PyObject* ApplicationPy::sActiveDocument(PyObject* /*self*/, PyObject* args)
         return nullptr;
     }
 
-    Document* doc = GetApplication().getActiveDocument();
-    if (doc) {
-        return doc->getPyObject();
+    if (auto handle = Internal::DocumentLifetimeHandle::active(GetApplication())) {
+        if (auto admission = handle->admit()) {
+            return admission->document()->getPyObject();
+        }
     }
 
     Py_INCREF(Py_None);
@@ -531,13 +536,15 @@ PyObject* ApplicationPy::sGetDocument(PyObject* /*self*/, PyObject* args)
         return nullptr;
     }
 
-    Document* doc = GetApplication().getDocument(pstr);
-    if (!doc) {
-        PyErr_Format(PyExc_NameError, "Unknown document '%s'", pstr);
-        return nullptr;
+    const std::string name(pstr);
+    if (auto handle = Internal::DocumentLifetimeHandle::lookup(GetApplication(), name)) {
+        if (auto admission = handle->admit()) {
+            return admission->document()->getPyObject();
+        }
     }
 
-    return doc->getPyObject();
+    PyErr_Format(PyExc_NameError, "Unknown document '%s'", name.c_str());
+    return nullptr;
 }
 
 PyObject* ApplicationPy::sParamGet(PyObject* /*self*/, PyObject* args)
@@ -959,25 +966,46 @@ PyObject* ApplicationPy::sListDocuments(PyObject* /*self*/, PyObject* args)
     }
     PY_TRY
     {
-        PyObject* pDict = PyDict_New();
-        PyObject* pKey {};
-        Base::PyObjectBase* pValue {};
-
-        std::vector<Document*> docs = GetApplication().getDocuments();
-        ;
+        auto& application = GetApplication();
+        auto handles = Internal::DocumentLifetimeHandle::snapshot(application);
+        std::vector<Internal::DocumentLifetimeHandle> orderedHandles;
         if (Base::asBoolean(sort)) {
-            docs = Document::getDependentDocuments(docs, true);
+            // Resolve dependencies under a short admitted snapshot, then
+            // re-admit each handle for wrapper creation.
+            std::map<Document*, std::size_t> handleByDocument;
+            std::vector<Document*> docs;
+            {
+                std::vector<std::unique_ptr<Internal::DocumentLifetimeAdmission>> admissions;
+                for (std::size_t index = 0; index < handles.size(); ++index) {
+                    if (auto admission = handles[index].admit()) {
+                        docs.push_back(admission->document());
+                        handleByDocument.emplace(admission->document(), index);
+                        admissions.push_back(std::move(admission));
+                    }
+                }
+                for (Document* doc : Document::getDependentDocuments(docs, true)) {
+                    auto found = handleByDocument.find(doc);
+                    if (found != handleByDocument.end()) {
+                        orderedHandles.push_back(handles[found->second]);
+                    }
+                }
+            }
+        }
+        else {
+            orderedHandles = std::move(handles);
         }
 
-        for (auto doc : docs) {
-            pKey = PyUnicode_FromString(doc->getName());
-            // GetPyObject() increments
-            pValue = static_cast<Base::PyObjectBase*>(doc->getPyObject());
-            PyDict_SetItem(pDict, pKey, pValue);
-            // now we can decrement again as PyDict_SetItem also has incremented
-            pValue->DecRef();
+        PyObject* pDict = PyDict_New();
+        for (const auto& handle : orderedHandles) {
+            if (auto admission = handle.admit()) {
+                auto* doc = admission->document();
+                PyObject* pKey = PyUnicode_FromString(doc->getName());
+                PyObject* pValue = doc->getPyObject();
+                PyDict_SetItem(pDict, pKey, pValue);
+                Py_DECREF(pKey);
+                Py_DECREF(pValue);
+            }
         }
-
         return pDict;
     }
     PY_CATCH;

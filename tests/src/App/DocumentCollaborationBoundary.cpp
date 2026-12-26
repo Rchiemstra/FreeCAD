@@ -16,6 +16,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <initializer_list>
@@ -25,6 +26,7 @@
 #include <new>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -84,6 +86,8 @@ public:
         return document.collaborationCommitMutex();
     }
 };
+
+void setPostLifecycleAdmissionHookForTesting(void (*hook)());
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
@@ -1166,6 +1170,180 @@ std::optional<std::string> pythonActiveDocumentName()
     }
     return Py::String(active.getAttr("Name")).as_std_string();
 }
+
+struct PythonLookupResult
+{
+    bool ok {false};
+    bool isNone {false};
+    std::string value;
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    std::string errorType;
+};
+
+std::string pythonString(PyObject* object)
+{
+    if (!object) {
+        return {};
+    }
+    PyObject* text = PyObject_Str(object);
+    if (!text) {
+        PyErr_Clear();
+        return {};
+    }
+    const char* utf8 = PyUnicode_AsUTF8(text);
+    std::string result = utf8 ? utf8 : std::string();
+    if (!utf8) {
+        PyErr_Clear();
+    }
+    Py_DECREF(text);
+    return result;
+}
+
+void capturePythonException(PythonLookupResult& result)
+{
+    PyObject* type = nullptr;
+    PyObject* value = nullptr;
+    PyObject* traceback = nullptr;
+    PyErr_Fetch(&type, &value, &traceback);
+    PyErr_NormalizeException(&type, &value, &traceback);
+    if (type) {
+        PyObject* name = PyObject_GetAttrString(type, "__name__");
+        if (name) {
+            result.errorType = pythonString(name);
+            Py_DECREF(name);
+        }
+        else {
+            PyErr_Clear();
+        }
+    }
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(traceback);
+    PyErr_Clear();
+}
+
+PythonLookupResult callPythonLookup(const char* functionName, const std::string* argument = nullptr)
+{
+    PythonLookupResult result;
+    Base::PyGILStateLocker lock;
+    PyObject* module = PyImport_ImportModule("FreeCAD");
+    PyObject* function = module ? PyObject_GetAttrString(module, functionName) : nullptr;
+    Py_XDECREF(module);
+    if (!function) {
+        capturePythonException(result);
+        return result;
+    }
+    PyObject* callArgument =
+        argument ? PyUnicode_FromStringAndSize(argument->data(), argument->size()) : nullptr;
+    PyObject* value = argument ? PyObject_CallOneArg(function, callArgument)
+                               : PyObject_CallNoArgs(function);
+    Py_XDECREF(callArgument);
+    Py_DECREF(function);
+    if (!value) {
+        capturePythonException(result);
+        return result;
+    }
+    result.ok = true;
+    if (value == Py_None) {
+        result.isNone = true;
+    }
+    else {
+        PyObject* name = PyObject_GetAttrString(value, "Name");
+        if (name) {
+            result.value = pythonString(name);
+            Py_DECREF(name);
+        }
+        else {
+            PyErr_Clear();
+            result.ok = false;
+        }
+    }
+    Py_DECREF(value);
+    return result;
+}
+
+PythonLookupResult pythonActiveDocumentLookup()
+{
+    return callPythonLookup("activeDocument");
+}
+
+PythonLookupResult pythonNamedLookup(const char* function, std::string_view name)
+{
+    const std::string owned(name);
+    return callPythonLookup(function, &owned);
+}
+
+PythonLookupResult pythonListDocumentsLookup(bool sort)
+{
+    PythonLookupResult result;
+    Base::PyGILStateLocker lock;
+    PyObject* module = PyImport_ImportModule("FreeCAD");
+    PyObject* function = module ? PyObject_GetAttrString(module, "listDocuments") : nullptr;
+    Py_XDECREF(module);
+    if (!function) {
+        capturePythonException(result);
+        return result;
+    }
+    PyObject* argument = PyBool_FromLong(sort ? 1 : 0);
+    PyObject* value = PyObject_CallOneArg(function, argument);
+    Py_DECREF(argument);
+    Py_DECREF(function);
+    if (!value) {
+        capturePythonException(result);
+        return result;
+    }
+    result.ok = true;
+    Py_ssize_t position = 0;
+    PyObject* key = nullptr;
+    PyObject* item = nullptr;
+    while (PyDict_Next(value, &position, &key, &item)) {
+        result.keys.emplace_back(PyUnicode_AsUTF8(key));
+        PyObject* name = PyObject_GetAttrString(item, "Name");
+        result.values.push_back(name ? pythonString(name) : std::string());
+        Py_XDECREF(name);
+        if (!name) {
+            PyErr_Clear();
+        }
+    }
+    Py_DECREF(value);
+    EXPECT_EQ(result.keys, result.values);
+    return result;
+}
+
+class AdmissionHook
+{
+public:
+    explicit AdmissionHook(std::function<void()> action)
+        : _action(std::move(action))
+    {
+        Active = this;
+        App::Internal::setPostLifecycleAdmissionHookForTesting(&invoke);
+    }
+
+    ~AdmissionHook()
+    {
+        App::Internal::setPostLifecycleAdmissionHookForTesting(nullptr);
+        if (Active == this) {
+            Active = nullptr;
+        }
+    }
+
+private:
+    static void invoke()
+    {
+        auto* self = Active;
+        if (!self || !self->_action) {
+            return;
+        }
+        auto action = std::move(self->_action);
+        self->_action = {};
+        action();
+    }
+
+    inline static AdmissionHook* Active {nullptr};
+    std::function<void()> _action;
+};
 
 class ManualOwnerDispatcher
 {
@@ -6234,6 +6412,227 @@ TEST_F(DocumentCollaborationBoundaryTest, lifetimeLookupOwnsNameAcrossCloseAndRe
         EXPECT_EQ(gate->activeAccesses, 0u);
         EXPECT_TRUE(gate->sealed);
     }
+}
+
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonLookupsRequireLiveAdmissions)
+{
+    auto& application = App::GetApplication();
+    const std::string fixtureName = document()->getName();
+
+    application.setActiveDocument(document());
+    auto active = pythonActiveDocumentLookup();
+    ASSERT_TRUE(active.ok);
+    EXPECT_FALSE(active.isNone);
+    EXPECT_EQ(active.value, fixtureName);
+
+    auto named = pythonNamedLookup("getDocument", fixtureName);
+    ASSERT_TRUE(named.ok);
+    EXPECT_EQ(named.value, fixtureName);
+
+    auto missing = pythonNamedLookup("getDocument", "pythonLookupMissing1043");
+    EXPECT_FALSE(missing.ok);
+    EXPECT_EQ(missing.errorType, "NameError");
+
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    auto noActive = pythonActiveDocumentLookup();
+    ASSERT_TRUE(noActive.ok);
+    EXPECT_TRUE(noActive.isNone);
+
+    ScopedApplicationDocument sealed("aaPythonLookupSealed1043");
+    ASSERT_NE(sealed.document, nullptr);
+    application.setActiveDocument(sealed.document);
+    ASSERT_EQ(application.getActiveDocument(), sealed.document);
+    auto gate = App::propertyLinkLifetimeGate(sealed.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    auto unseal = qScopeGuard([&] {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    });
+    auto sealedActive = pythonActiveDocumentLookup();
+    ASSERT_TRUE(sealedActive.ok);
+    EXPECT_TRUE(sealedActive.isNone);
+    auto sealedNamed = pythonNamedLookup("getDocument", sealed.name);
+    EXPECT_FALSE(sealedNamed.ok);
+    EXPECT_EQ(sealedNamed.errorType, "NameError");
+    for (bool sort : {false, true}) {
+        auto result = pythonListDocumentsLookup(sort);
+        ASSERT_TRUE(result.ok);
+        EXPECT_EQ(result.keys, std::vector<std::string> {fixtureName});
+    }
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonListDocumentsPreservesBothOrders)
+{
+    ScopedTemporaryDirectory temporary("pythonListOrder1043");
+    ScopedApplicationDocument owner("pythonListAlpha1043");
+    ScopedApplicationDocument target("pythonListZulu1043");
+    ASSERT_NE(owner.document, nullptr);
+    ASSERT_NE(target.document, nullptr);
+    auto* ownerObject = owner.document->addObject("App::FeatureTest", "Owner1043");
+    auto* targetObject = target.document->addObject("App::FeatureTest", "Target1043");
+    ASSERT_NE(ownerObject, nullptr);
+    ASSERT_NE(targetObject, nullptr);
+    const std::string ownerPath = (temporary.path / "owner.FCStd").string();
+    const std::string targetPath = (temporary.path / "target.FCStd").string();
+    ASSERT_EQ(owner.document->saveAsWithOutcome(ownerPath.c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    ASSERT_EQ(target.document->saveAsWithOutcome(targetPath.c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        ownerObject->addDynamicProperty("App::PropertyXLink", "ExternalTarget1043"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(targetObject);
+    ASSERT_EQ(link->getValue(), targetObject);
+
+    auto defaultList = pythonListDocumentsLookup(false);
+    ASSERT_TRUE(defaultList.ok);
+    std::vector<std::string> expectedDefault {
+        document()->getName(),
+        owner.name,
+        target.name,
+    };
+    std::sort(expectedDefault.begin(), expectedDefault.end());
+    EXPECT_EQ(defaultList.keys, expectedDefault);
+
+    auto sortedList = pythonListDocumentsLookup(true);
+    ASSERT_TRUE(sortedList.ok);
+    ASSERT_EQ(sortedList.keys.size(), 3u);
+    EXPECT_EQ(std::set<std::string>(sortedList.keys.begin(), sortedList.keys.end()),
+              std::set<std::string>(expectedDefault.begin(), expectedDefault.end()));
+    auto ownerPosition = std::find(sortedList.keys.begin(), sortedList.keys.end(), owner.name);
+    auto targetPosition = std::find(sortedList.keys.begin(), sortedList.keys.end(), target.name);
+    ASSERT_NE(ownerPosition, sortedList.keys.end());
+    ASSERT_NE(targetPosition, sortedList.keys.end());
+    EXPECT_LT(
+        std::distance(sortedList.keys.begin(), targetPosition),
+        std::distance(sortedList.keys.begin(), ownerPosition));
+    EXPECT_NE(sortedList.keys, defaultList.keys);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonLookupsRefuseCloseWhileAdmittedForWrapperCreation)
+{
+    auto& application = App::GetApplication();
+    const std::string fixtureName = document()->getName();
+
+    {
+        ScopedApplicationDocument target("aaPythonActiveAdmission1043");
+        ASSERT_NE(target.document, nullptr);
+        application.setActiveDocument(target.document);
+        bool fired = false;
+        bool closeResult = true;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook([&] {
+                fired = true;
+                closeResult = application.closeDocument(target.name.c_str());
+            });
+            result = pythonActiveDocumentLookup();
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_FALSE(closeResult);
+        ASSERT_TRUE(result.ok);
+        EXPECT_FALSE(result.isNone);
+        EXPECT_EQ(result.value, target.name);
+        EXPECT_EQ(application.getDocument(target.name.c_str()), target.document);
+    }
+
+    {
+        ScopedApplicationDocument target("aaPythonNamedAdmission1043");
+        ASSERT_NE(target.document, nullptr);
+        bool fired = false;
+        bool closeResult = true;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook([&] {
+                fired = true;
+                closeResult = application.closeDocument(target.name.c_str());
+            });
+            result = pythonNamedLookup("getDocument", target.name);
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_FALSE(closeResult);
+        ASSERT_TRUE(result.ok);
+        EXPECT_EQ(result.value, target.name);
+        EXPECT_EQ(application.getDocument(target.name.c_str()), target.document);
+    }
+
+    {
+        ScopedApplicationDocument target("aaPythonListAdmission1043");
+        ASSERT_NE(target.document, nullptr);
+        bool fired = false;
+        bool closeResult = true;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook([&] {
+                fired = true;
+                closeResult = application.closeDocument(target.name.c_str());
+            });
+            result = pythonListDocumentsLookup(false);
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_FALSE(closeResult);
+        ASSERT_TRUE(result.ok);
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), target.name),
+                  result.keys.end());
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), fixtureName),
+                  result.keys.end());
+    }
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonListDocumentsSkipsDocumentsReplacedAfterEnumeration)
+{
+    auto& application = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const std::string fixtureName = document()->getName();
+    for (bool sort : {false, true}) {
+        const std::string name = application.getUniqueDocumentName(
+            sort ? "zzPythonListRemovedSorted1043" : "zzPythonListRemovedUnsorted1043");
+        ASSERT_NE(application.newDocument(name.c_str(), "old", flags), nullptr);
+        bool fired = false;
+        bool closedOld = false;
+        App::Document* replacement = nullptr;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook([&] {
+                fired = true;
+                closedOld = application.closeDocument(name.c_str());
+                replacement = application.newDocument(name.c_str(), "new", flags);
+            });
+            result = pythonListDocumentsLookup(sort);
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_TRUE(closedOld);
+        ASSERT_NE(replacement, nullptr);
+        ASSERT_TRUE(result.ok);
+        EXPECT_EQ(std::find(result.keys.begin(), result.keys.end(), name),
+                  result.keys.end());
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), fixtureName),
+                  result.keys.end());
+        EXPECT_EQ(application.getDocument(name.c_str()), replacement);
+        if (application.getDocument(name.c_str())) {
+            application.closeDocument(name.c_str());
+        }
+    }
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonCloseDocumentUsesOwnedName)
+{
+    auto& application = App::GetApplication();
+    const std::string name = application.getUniqueDocumentName("pythonCloseOwnedName1043");
+    ASSERT_NE(application.newDocument(name.c_str(), "owned name"), nullptr);
+    auto missing = pythonNamedLookup("closeDocument", "pythonCloseMissingDocument1043");
+    EXPECT_FALSE(missing.ok);
+    EXPECT_EQ(missing.errorType, "NameError");
+    auto closed = pythonNamedLookup("closeDocument", name);
+    ASSERT_TRUE(closed.ok);
+    EXPECT_EQ(application.getDocument(name.c_str()), nullptr);
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, activeSelectionDeliveryRechecksGenerationOnOwner)
