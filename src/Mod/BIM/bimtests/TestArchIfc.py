@@ -46,6 +46,18 @@ class _SiteProxy:
     Type = "Site"
 
 
+class _LegacyFloorProxy:
+    """Minimal proxy reporting Draft type 'Floor' without ArchFloor properties."""
+
+    Type = "Floor"
+
+
+class _LegacyBuildingProxy:
+    """Minimal proxy reporting Draft type 'Building' without ArchBuilding properties."""
+
+    Type = "Building"
+
+
 class TestArchIfc(TestArchBase.TestArchBase):
 
     def setUp(self):
@@ -267,3 +279,257 @@ class TestArchIfc(TestArchBase.TestArchBase):
         self.assertIsNotNone(addr_street)
         self.assertEqual(addr_street.AddressLines, ("1 Rue de Rivoli",))
         self.assertIsNone(addr_street.Town)
+
+    @staticmethod
+    def _aggregates_for(ifc_file, relating_obj):
+        rels = [
+            rel
+            for rel in ifc_file.by_type("IfcRelAggregates")
+            if rel.RelatingObject == relating_obj
+        ]
+        related = [obj for rel in rels for obj in rel.RelatedObjects]
+        return rels, related
+
+    @staticmethod
+    def _contained_in(ifc_file, relating_structure):
+        return [
+            elem
+            for rel in ifc_file.by_type("IfcRelContainedInSpatialStructure")
+            if rel.RelatingStructure == relating_structure
+            for elem in rel.RelatedElements
+        ]
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_two_buildings_each_with_storey(self):
+        """Each exported IfcBuilding aggregates only its own IfcBuildingStorey."""
+        box_a = self.document.addObject("Part::Box", "BoxA")
+        space_box_a = self.document.addObject("Part::Box", "SpaceBoxA")
+        space_a = Arch.makeSpace([space_box_a], name="SpaceA")
+        floor_a = Arch.makeFloor([box_a, space_a], name="FloorA")
+
+        direct_box_a = self.document.addObject("Part::Box", "DirectBoxA")
+        direct_space_box_a = self.document.addObject("Part::Box", "DirectSpaceBoxA")
+        direct_space_a = Arch.makeSpace([direct_space_box_a], name="DirectSpaceA")
+        building_a = Arch.makeBuilding([floor_a, direct_box_a, direct_space_a], name="BuildingA")
+
+        box_b = self.document.addObject("Part::Box", "BoxB")
+        floor_b = Arch.makeFloor([box_b], name="FloorB")
+        building_b = Arch.makeBuilding([floor_b], name="BuildingB")
+        self.document.recompute()
+
+        ifc_path = self._temp_ifc_path("two_buildings.ifc")
+        exportIFC.export([building_a, building_b], ifc_path)
+
+        ifc_file = ifcopenshell.open(ifc_path)
+        buildings = {b.Name: b for b in ifc_file.by_type("IfcBuilding")}
+        storeys = {s.Name: s for s in ifc_file.by_type("IfcBuildingStorey")}
+        self.assertEqual(set(buildings), {"BuildingA", "BuildingB"})
+        self.assertEqual(set(storeys), {"FloorA", "FloorB"})
+
+        rels_a, children_a = self._aggregates_for(ifc_file, buildings["BuildingA"])
+        self.assertEqual(len(rels_a), 1)
+        self.assertEqual({c.Name for c in children_a}, {"FloorA", "DirectSpaceA"})
+        self.assertEqual(
+            [c.Name for c in children_a if c.is_a("IfcBuildingStorey")], ["FloorA"]
+        )
+
+        rels_b, children_b = self._aggregates_for(ifc_file, buildings["BuildingB"])
+        self.assertEqual(len(rels_b), 1)
+        self.assertEqual({c.Name for c in children_b}, {"FloorB"})
+        self.assertEqual(
+            [c.Name for c in children_b if c.is_a("IfcBuildingStorey")], ["FloorB"]
+        )
+
+        self.assertEqual(len(storeys["FloorA"].Decomposes), 1)
+        self.assertEqual(storeys["FloorA"].Decomposes[0].RelatingObject, buildings["BuildingA"])
+        self.assertEqual(len(storeys["FloorB"].Decomposes), 1)
+        self.assertEqual(storeys["FloorB"].Decomposes[0].RelatingObject, buildings["BuildingB"])
+
+        self.assertEqual({e.Name for e in self._contained_in(ifc_file, storeys["FloorA"])}, {"BoxA"})
+        self.assertEqual({e.Name for e in self._contained_in(ifc_file, storeys["FloorB"])}, {"BoxB"})
+        self.assertEqual(
+            {e.Name for e in self._contained_in(ifc_file, buildings["BuildingA"])}, {"DirectBoxA"}
+        )
+        _, floor_a_spaces = self._aggregates_for(ifc_file, storeys["FloorA"])
+        self.assertEqual({s.Name for s in floor_a_spaces}, {"SpaceA"})
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_legacy_floors_and_grouped_storeys(self):
+        """Legacy Building/Floor objects and storeys inside std groups stay under their building."""
+        legacy_floor = self.document.addObject("App::DocumentObjectGroupPython", "LegacyFloor")
+        legacy_floor.Proxy = _LegacyFloorProxy()
+        legacy_floor.addProperty("App::PropertyString", "IfcType", "IFC", "IFC type")
+        legacy_floor.IfcType = "Building Storey"
+        legacy_floor.addProperty("App::PropertyPlacement", "Placement", "Base", "Placement")
+        grouped_floor = Arch.makeFloor(name="GroupedFloor")
+        std_group = self.document.addObject("App::DocumentObjectGroup", "StoreyGroup")
+        std_group.addObject(grouped_floor)
+        legacy_building = self.document.addObject("App::DocumentObjectGroupPython", "LegacyBldg")
+        legacy_building.Proxy = _LegacyBuildingProxy()
+        legacy_building.addProperty("App::PropertyString", "IfcType", "IFC", "IFC type")
+        legacy_building.IfcType = "Building"
+        legacy_building.Group = [legacy_floor, std_group]
+
+        modern_floor = Arch.makeFloor(name="ModernFloor")
+        modern_building = Arch.makeBuilding([modern_floor], name="ModernBldg")
+
+        # Non-group InList reference to modern_floor must not confuse parent resolution.
+        ref_obj = self.document.addObject("App::FeaturePython", "FloorRef")
+        ref_obj.addProperty("App::PropertyLink", "Target", "Ref", "Referenced floor")
+        ref_obj.Target = modern_floor
+        self.document.recompute()
+
+        ifc_path = self._temp_ifc_path("legacy_and_grouped_storeys.ifc")
+        exportIFC.export([legacy_building, modern_building], ifc_path)
+
+        ifc_file = ifcopenshell.open(ifc_path)
+        buildings = {b.Name: b for b in ifc_file.by_type("IfcBuilding")}
+        self.assertEqual(set(buildings), {"LegacyBldg", "ModernBldg"})
+
+        rels_legacy, children_legacy = self._aggregates_for(ifc_file, buildings["LegacyBldg"])
+        self.assertEqual(len(rels_legacy), 1)
+        self.assertEqual({c.Name for c in children_legacy}, {"LegacyFloor", "GroupedFloor"})
+
+        rels_modern, children_modern = self._aggregates_for(ifc_file, buildings["ModernBldg"])
+        self.assertEqual(len(rels_modern), 1)
+        self.assertEqual({c.Name for c in children_modern}, {"ModernFloor"})
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_unparented_floor_falls_back_to_first_building(self):
+        """Floors without a parent building fall back to buildings[0] while parented ones stay put."""
+        single_building = Arch.makeBuilding(name="SingleBldg")
+        standalone_floor = Arch.makeFloor(name="StandaloneFloor")
+        self.document.recompute()
+
+        single_path = self._temp_ifc_path("single_building_unparented_floor.ifc")
+        exportIFC.export([single_building, standalone_floor], single_path)
+        single_ifc = ifcopenshell.open(single_path)
+        single_bldg = single_ifc.by_type("IfcBuilding")[0]
+        rels_single, children_single = self._aggregates_for(single_ifc, single_bldg)
+        self.assertEqual(len(rels_single), 1)
+        self.assertEqual({c.Name for c in children_single}, {"StandaloneFloor"})
+
+        floor_one = Arch.makeFloor(name="FloorOne")
+        bldg_one = Arch.makeBuilding([floor_one], name="BldgOne")
+        floor_two = Arch.makeFloor(name="FloorTwo")
+        bldg_two = Arch.makeBuilding([floor_two], name="BldgTwo")
+        orphan_floor = Arch.makeFloor(name="OrphanFloor")
+        self.document.recompute()
+
+        mixed_path = self._temp_ifc_path("two_buildings_with_orphan_floor.ifc")
+        exportIFC.export([bldg_one, bldg_two, orphan_floor], mixed_path)
+
+        mixed_ifc = ifcopenshell.open(mixed_path)
+        buildings = {b.Name: b for b in mixed_ifc.by_type("IfcBuilding")}
+        rels_one, children_one = self._aggregates_for(mixed_ifc, buildings["BldgOne"])
+        self.assertEqual(len(rels_one), 1)
+        self.assertEqual({c.Name for c in children_one}, {"FloorOne", "OrphanFloor"})
+
+        rels_two, children_two = self._aggregates_for(mixed_ifc, buildings["BldgTwo"])
+        self.assertEqual(len(rels_two), 1)
+        self.assertEqual({c.Name for c in children_two}, {"FloorTwo"})
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_buildings_aggregated_under_parent_sites(self):
+        """Buildings are aggregated under their containing IfcSite, with orphan fallback to sites[0]."""
+        floor_a = Arch.makeFloor(name="SiteAFloor")
+        bldg_a = Arch.makeBuilding([floor_a], name="SiteABldg")
+        site_a = Arch.makeBuildingPart([bldg_a], name="SiteA")
+        site_a.IfcType = "Site"
+
+        floor_b = Arch.makeFloor(name="SiteBFloor")
+        bldg_b = Arch.makeBuilding([floor_b], name="SiteBBldg")
+        site_b = Arch.makeBuildingPart([bldg_b], name="SiteB")
+        site_b.IfcType = "Site"
+
+        bldg_orphan = Arch.makeBuilding(name="OrphanBldg")
+        self.document.recompute()
+
+        multi_site_path = self._temp_ifc_path("two_sites_buildings.ifc")
+        exportIFC.export([site_a, site_b, bldg_orphan], multi_site_path)
+
+        ifc_file = ifcopenshell.open(multi_site_path)
+        project = ifc_file.by_type("IfcProject")[0]
+        sites = {s.Name: s for s in ifc_file.by_type("IfcSite")}
+        buildings = {b.Name: b for b in ifc_file.by_type("IfcBuilding")}
+        self.assertEqual(set(sites), {"SiteA", "SiteB"})
+        self.assertEqual(set(buildings), {"SiteABldg", "SiteBBldg", "OrphanBldg"})
+
+        _, project_children = self._aggregates_for(ifc_file, project)
+        self.assertEqual({c.Name for c in project_children}, {"SiteA", "SiteB"})
+
+        rels_site_a, children_site_a = self._aggregates_for(ifc_file, sites["SiteA"])
+        self.assertEqual(len(rels_site_a), 1)
+        self.assertEqual({c.Name for c in children_site_a}, {"SiteABldg", "OrphanBldg"})
+
+        rels_site_b, children_site_b = self._aggregates_for(ifc_file, sites["SiteB"])
+        self.assertEqual(len(rels_site_b), 1)
+        self.assertEqual({c.Name for c in children_site_b}, {"SiteBBldg"})
+
+        rels_bldg_a, children_bldg_a = self._aggregates_for(ifc_file, buildings["SiteABldg"])
+        self.assertEqual(len(rels_bldg_a), 1)
+        self.assertEqual({c.Name for c in children_bldg_a}, {"SiteAFloor"})
+
+        rels_bldg_b, children_bldg_b = self._aggregates_for(ifc_file, buildings["SiteBBldg"])
+        self.assertEqual(len(rels_bldg_b), 1)
+        self.assertEqual({c.Name for c in children_bldg_b}, {"SiteBFloor"})
+
+        rels_orphan, _ = self._aggregates_for(ifc_file, buildings["OrphanBldg"])
+        self.assertEqual(rels_orphan, [])
+
+        # Also verify a standard ArchSite containing two buildings with their own storeys.
+        arch_floor_1 = Arch.makeFloor(name="ArchFloor1")
+        arch_bldg_1 = Arch.makeBuilding([arch_floor_1], name="ArchBldg1")
+        arch_floor_2 = Arch.makeFloor(name="ArchFloor2")
+        arch_bldg_2 = Arch.makeBuilding([arch_floor_2], name="ArchBldg2")
+        arch_site = Arch.makeSite([arch_bldg_1, arch_bldg_2], name="MainSite")
+        self.document.recompute()
+
+        single_site_path = self._temp_ifc_path("single_arch_site_two_buildings.ifc")
+        exportIFC.export([arch_site], single_site_path)
+        site_ifc = ifcopenshell.open(single_site_path)
+        main_site = site_ifc.by_type("IfcSite")[0]
+        rels_main, main_buildings = self._aggregates_for(site_ifc, main_site)
+        self.assertEqual(len(rels_main), 1)
+        self.assertEqual({b.Name for b in main_buildings}, {"ArchBldg1", "ArchBldg2"})
+        arch_buildings = {b.Name: b for b in site_ifc.by_type("IfcBuilding")}
+        _, f1 = self._aggregates_for(site_ifc, arch_buildings["ArchBldg1"])
+        _, f2 = self._aggregates_for(site_ifc, arch_buildings["ArchBldg2"])
+        self.assertEqual({f.Name for f in f1}, {"ArchFloor1"})
+        self.assertEqual({f.Name for f in f2}, {"ArchFloor2"})
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_empty_first_building_does_not_steal_second_building_storey(self):
+        """An empty first building emits no IfcRelAggregates and does not steal another building's storey."""
+        empty_bldg = Arch.makeBuilding(name="EmptyBldg")
+        tower_floor = Arch.makeFloor(name="TowerFloor")
+        tower_bldg = Arch.makeBuilding([tower_floor], name="TowerBldg")
+        self.document.recompute()
+
+        prefs = exportIFC.getPreferences()
+        prefs["ADD_DEFAULT_SITE"] = False
+        prefs["ADD_DEFAULT_STOREY"] = False
+
+        ifc_path = self._temp_ifc_path("empty_first_building.ifc")
+        exportIFC.export([empty_bldg, tower_bldg], ifc_path, preferences=prefs)
+
+        ifc_file = ifcopenshell.open(ifc_path)
+        self.assertEqual(ifc_file.by_type("IfcSite"), [])
+        buildings = {b.Name: b for b in ifc_file.by_type("IfcBuilding")}
+        self.assertEqual(set(buildings), {"EmptyBldg", "TowerBldg"})
+
+        rels_empty, _ = self._aggregates_for(ifc_file, buildings["EmptyBldg"])
+        self.assertEqual(rels_empty, [])
+
+        rels_tower, children_tower = self._aggregates_for(ifc_file, buildings["TowerBldg"])
+        self.assertEqual(len(rels_tower), 1)
+        self.assertEqual({c.Name for c in children_tower}, {"TowerFloor"})
+
+        # Exporting an empty building with a loose object and ADD_DEFAULT_STOREY=False uses the building as host.
+        loose_box = self.document.addObject("Part::Box", "LooseBox")
+        self.document.recompute()
+        loose_path = self._temp_ifc_path("building_default_host.ifc")
+        exportIFC.export([empty_bldg, loose_box], loose_path, preferences=prefs)
+        loose_ifc = ifcopenshell.open(loose_path)
+        host_bldg = loose_ifc.by_type("IfcBuilding")[0]
+        self.assertEqual({e.Name for e in self._contained_in(loose_ifc, host_bldg)}, {"LooseBox"})
