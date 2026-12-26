@@ -116,22 +116,36 @@ int Application::setActiveTransaction(TransactionName name)
         name.name = "Command";
     }
 
-    if (_pActiveDoc != nullptr) {
-        const auto access = transactionOwnerAccess(*_pActiveDoc);
-        if (!access) {
-            throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
-        }
-        if (*access == TransactionOwnerAccess::Dispatch) {
-            Document* document = _pActiveDoc;
-            return document->executionLane()->dispatchToOwner(
-                [document, name = std::move(name)]() mutable {
-                    return document->setActiveTransaction(std::move(name));
-                });
-        }
-        return _pActiveDoc->setActiveTransaction(name);
+    auto activeHandle = Internal::DocumentLifetimeHandle::active(*this);
+    if (!activeHandle) {
+        requireGlobalTransactionOwner();
+        return openGlobalTransaction(name);
     }
-    requireGlobalTransactionOwner();
-    return openGlobalTransaction(name);
+    auto admission = activeHandle->admit();
+    if (!admission) {
+        return NullTransaction;
+    }
+    auto* document = admission->document();
+    const auto access = transactionOwnerAccess(*document);
+    if (!access) {
+        throw DocumentWouldBlock("transaction control from a foreign thread is unavailable in the GUI");
+    }
+    if (*access == TransactionOwnerAccess::Direct) {
+        return document->setActiveTransaction(name);
+    }
+    const auto identity = admission->identity();
+    auto lane = document->executionLane()->shared_from_this();
+    // Release before waiting; owner dispatch re-admits the exact identity so a
+    // closed or replaced selection fails closed instead of booking globally.
+    admission.reset();
+    return lane->dispatchToOwner(
+        [handle = *activeHandle, identity, name = std::move(name)]() mutable {
+            auto ownerAdmission = handle.admit(identity);
+            if (!ownerAdmission) {
+                return NullTransaction;
+            }
+            return ownerAdmission->document()->setActiveTransaction(std::move(name));
+        });
 }
 
 int Application::openGlobalTransaction(TransactionName name)
@@ -286,8 +300,14 @@ bool Application::closeActiveTransaction(TransactionCloseMode mode, int id)
 {
     bool abort = (mode == TransactionCloseMode::Abort);
 
-    if (id == NullTransaction && _pActiveDoc != nullptr) {
-        id = _pActiveDoc->getBookedTransactionID();
+    if (id == NullTransaction) {
+        if (auto activeHandle = Internal::DocumentLifetimeHandle::active(*this)) {
+            auto admission = activeHandle->admit();
+            if (!admission) {
+                return false;
+            }
+            id = admission->document()->getBookedTransactionID();
+        }
     }
     {
         std::lock_guard<std::mutex> lock(_transactionStateMutex);
