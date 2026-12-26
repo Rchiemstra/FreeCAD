@@ -420,16 +420,19 @@ def export(exportList, filename, colors=None, preferences=None):
         project = contextCreator.project
         objectslist = [obj for obj in objectslist if obj != contextCreator.project_object]
 
-        if Draft.getObjectsOfType(
-            objectslist, "Site"
-        ):  # we assume one site and one representation context only
-            decl = Draft.getObjectsOfType(objectslist, "Site")[0].Declination.getValueAs(
-                FreeCAD.Units.Radian
-            )
-            contextCreator.model_context.TrueNorth.DirectionRatios = (
-                math.cos(decl + math.pi / 2),
-                math.sin(decl + math.pi / 2),
-            )
+        site_objs = Draft.getObjectsOfType(objectslist, "Site")
+        if site_objs:  # we assume one site and one representation context only
+            decl_prop = getattr(site_objs[0], "Declination", None)
+            if decl_prop is not None:
+                decl = (
+                    decl_prop.getValueAs(FreeCAD.Units.Radian)
+                    if hasattr(decl_prop, "getValueAs")
+                    else math.radians(decl_prop)
+                )
+                contextCreator.model_context.TrueNorth.DirectionRatios = (
+                    math.cos(decl + math.pi / 2),
+                    math.sin(decl + math.pi / 2),
+                )
 
     # reusable entity system
 
@@ -1232,7 +1235,11 @@ def export(exportList, filename, colors=None, preferences=None):
         treated.append(site.Name)
 
         # objs will include the site itself, we avoid duplicate processing with the treated list.
-        objs = Draft.get_group_contents(site, walls=True, addgroups=True)
+        objs = (
+            Draft.get_group_contents(site, walls=True, addgroups=True)
+            if hasattr(site, "Group")
+            else []
+        )
         objs = Arch.pruneIncluded(objs)
         children = []
         childbuildings = []
@@ -1824,14 +1831,14 @@ def exportIfcAttributes(obj, kwargs, scale=0.001):
 
 def buildAddress(obj, ifcfile):
 
-    a = obj.Address or None
-    p = obj.PostalCode or None
-    t = obj.City or None
-    r = obj.Region or None
-    c = obj.Country or None
+    a = getattr(obj, "Address", None) or None
+    p = getattr(obj, "PostalCode", None) or None
+    t = getattr(obj, "City", None) or None
+    r = getattr(obj, "Region", None) or None
+    c = getattr(obj, "Country", None) or None
     if a or p or t or r or c:
         addr = ifcfile.createIfcPostalAddress(
-            "SITE", "Site Address", "", None, [a], None, t, r, p, c
+            "SITE", "Site Address", "", None, [a] if a else None, None, t, r, p, c
         )
     else:
         addr = None
@@ -2566,15 +2573,20 @@ def createProduct(
         "Representation": representation,
     }
     if ifctype == "IfcSite":
-        kwargs.update(
-            {
-                "RefLatitude": dd2dms(obj.Latitude),
-                "RefLongitude": dd2dms(obj.Longitude),
-                "RefElevation": obj.Elevation.Value * preferences["SCALE_FACTOR"],
-                "SiteAddress": buildAddress(obj, ifcfile),
-                "CompositionType": "ELEMENT",
-            }
-        )
+        kwargs["CompositionType"] = "ELEMENT"
+        lat = getattr(obj, "Latitude", None)
+        if lat is not None:
+            kwargs["RefLatitude"] = dd2dms(lat)
+        lon = getattr(obj, "Longitude", None)
+        if lon is not None:
+            kwargs["RefLongitude"] = dd2dms(lon)
+        elev = getattr(obj, "Elevation", None)
+        if elev is not None:
+            elev_val = elev.Value if hasattr(elev, "Value") else elev
+            kwargs["RefElevation"] = float(elev_val) * preferences["SCALE_FACTOR"]
+        addr = buildAddress(obj, ifcfile)
+        if addr is not None:
+            kwargs["SiteAddress"] = addr
     if preferences["SCHEMA"] == "IFC2X3":
         kwargs = exportIFC2X3Attributes(obj, kwargs, preferences["SCALE_FACTOR"])
     else:

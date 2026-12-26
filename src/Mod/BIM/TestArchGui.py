@@ -25,6 +25,7 @@
 """Import all Arch module unit tests in GUI mode."""
 
 from bimtests.TestArchImportersGui import TestArchImportersGui
+from bimtests.TestArchIfc import TestArchIfc
 from bimtests.TestArchAxisGui import TestArchAxisGui
 from bimtests.TestArchBuildingPartGui import TestArchBuildingPartGui
 from bimtests.TestBimTrimexGui import TestBimTrimexGui
