@@ -92,12 +92,23 @@ DocumentCrossDocumentReservationOutcome tryReserveDocumentsForCrossDocumentComma
         acquired;
     acquired.reserve(documents.size());
 
+    struct RollbackGuard
+    {
+        const decltype(acquired)& slots;
+        bool committed {false};
+        ~RollbackGuard()
+        {
+            if (committed) {
+                return;
+            }
+            for (const auto& entry : slots) {
+                entry.first->holderToken = 0;
+            }
+        }
+    } rollback {acquired};
+
     for (const auto& identity : documents) {
         if (identity.documentInstanceId == 0) {
-            for (auto& entry : acquired) {
-                entry.first->holderToken = 0;
-                entry.second.unlock();
-            }
             outcome.result = DocumentCrossDocumentReservationResult::Conflict;
             outcome.diagnostic = "cross-document reservation requires a bound document identity";
             return outcome;
@@ -106,20 +117,17 @@ DocumentCrossDocumentReservationOutcome tryReserveDocumentsForCrossDocumentComma
         auto slot = reservationSlotFor(identity.documentInstanceId);
         std::unique_lock lock(slot->mutex, std::try_to_lock);
         if (!lock.owns_lock() || slot->holderToken != 0) {
-            for (auto& entry : acquired) {
-                entry.first->holderToken = 0;
-                entry.second.unlock();
-            }
             outcome.result = DocumentCrossDocumentReservationResult::Busy;
             outcome.diagnostic =
                 "another cross-document command holds a required document reservation";
             return outcome;
         }
-        slot->holderToken = holderToken;
         acquired.emplace_back(slot, std::move(lock));
+        slot->holderToken = holderToken;
         outcome.reservedInOrder.push_back(identity);
     }
 
+    rollback.committed = true;
     outcome.result = DocumentCrossDocumentReservationResult::Reserved;
     return outcome;
 }
