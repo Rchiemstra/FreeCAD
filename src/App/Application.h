@@ -1040,7 +1040,18 @@ private:
         const DocumentCollaborationService* collaborationService);
     void invalidateDocumentPathCache() const noexcept;
 
-    void setActiveDocumentNoSignal(App::Document* pDoc);
+    struct ActiveDocumentSelection
+    {
+        std::uint64_t generation {0};
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+        std::optional<DocumentIdentity> identity;
+        bool notify {false};
+    };
+
+    void selectActiveDocument(App::Document* pDoc, bool notify);
+    void publishActiveDocumentSelection(ActiveDocumentSelection selection);
+    void deliverActiveDocumentSelection(ActiveDocumentSelection selection);
+    bool clearActiveDocumentSelectionIf(const Document& document);
     void beginCollaborationTransactionSignalSuppression();
     void endCollaborationTransactionSignalSuppression();
     PreparedEditExecutor& preparedEditExecutor() noexcept;
@@ -1116,6 +1127,8 @@ private:
                        std::shared_ptr<Internal::CollaborationServiceLifetimeGate>>
         _activeCollaborationServiceLifetimeGates;
     App::Document* _pActiveDoc{nullptr};
+    std::uint64_t _activeDocumentSelectionGeneration {0};
+    std::recursive_mutex _activeDocumentDeliveryMutex;
 
     std::deque<std::string> _pendingDocs;
     std::deque<std::string> _pendingDocsReopen;
