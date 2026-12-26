@@ -6,11 +6,27 @@
 
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
 # include <array>
+# include <charconv>
 # include <csignal>
+# include <cstdint>
+# include <cstdlib>
+# include <cstring>
+# include <fcntl.h>
+# include <setjmp.h>
+# include <string_view>
+# include <sys/mman.h>
+# include <sys/resource.h>
+# include <unistd.h>
+# include <utility>
 # include <BRepPrimAPI_MakeBox.hxx>
+# include <OSD_SIGSEGV.hxx>
+# include <Standard_ErrorHandler.hxx>
 # include <gp_Pnt.hxx>
 # include "Mod/Part/App/FCBRepAlgoAPI_Cut.h"
 # include "Mod/Part/App/SignalException.h"
+
+// The native coverage runner supplies this hook only in instrumented runs.
+extern "C" [[gnu::weak]] void fcSaveNativeTestCoverage();
 #endif
 
 #include <src/App/InitApplication.h>
@@ -194,6 +210,376 @@ TEST_F(SignalHandlerRestoreTest, nestedGuardRestoresOnlyAfterOutermost)
 
     expectRestored(installed);
 }
+
+namespace
+{
+
+sigjmp_buf segvAbortReturn;
+
+void returnFromControlledSegvAbort(int)
+{
+    siglongjmp(segvAbortReturn, 1);
+}
+
+[[noreturn]] void exerciseSegvDiagnostic()
+{
+    // This child raises SIGSEGV deliberately while Part::SignalException is active.
+    // Only the signal-safe diagnostic and abort path run between the saved context
+    // and the jump.
+    if (sigsetjmp(segvAbortReturn, 1) == 0) {
+        alarm(10);
+        const Part::SignalException guard;
+        std::signal(SIGABRT, returnFromControlledSegvAbort);
+        std::raise(SIGSEGV);
+        _exit(2);
+    }
+    // Flush outside the signal handler. The separate death tests verify real termination.
+    if (fcSaveNativeTestCoverage) {
+        fcSaveNativeTestCoverage();
+    }
+    _exit(0);
+}
+
+[[noreturn]] void recoverFromSegvInsideOccTryBlock()
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    Standard_ErrorHandler occtErrorHandler;
+    if (setjmp(occtErrorHandler.Label()) == 0) {
+        std::raise(SIGSEGV);
+        _exit(2);
+    }
+    // The handler must longjmp into the active OCCT handler instead of aborting.
+    if (!occtErrorHandler.Catches(STANDARD_TYPE(OSD_SIGSEGV))) {
+        _exit(3);
+    }
+    if (fcSaveNativeTestCoverage) {
+        fcSaveNativeTestCoverage();
+    }
+    _exit(0);
+}
+
+# if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+// Address range of the program break, which holds the main arena of malloc.
+// Read directly via POSIX open/read so it allocates nothing and stays fork-safe.
+std::pair<std::uintptr_t, std::uintptr_t> programBreakRange()
+{
+    const int fd = open("/proc/self/maps", O_RDONLY);
+    if (fd < 0) {
+        return {0, 0};
+    }
+    char chunk[4096];
+    char line[512];
+    std::size_t lineLen = 0;
+    bool lineOverflow = false;
+
+    for (;;) {
+        const ssize_t bytesRead = read(fd, chunk, sizeof(chunk));
+        if (bytesRead <= 0) {
+            break;
+        }
+        for (ssize_t i = 0; i < bytesRead; ++i) {
+            if (chunk[i] == '\n') {
+                if (!lineOverflow) {
+                    const std::string_view sv(line, lineLen);
+                    if (sv.find("[heap]") != std::string_view::npos) {
+                        const std::size_t dash = sv.find('-');
+                        const std::size_t space = sv.find(' ');
+                        if (dash != std::string_view::npos && space != std::string_view::npos
+                            && dash < space) {
+                            std::uintptr_t first = 0;
+                            std::uintptr_t last = 0;
+                            const auto firstRes
+                                = std::from_chars(sv.data(), sv.data() + dash, first, 16);
+                            const auto lastRes = std::from_chars(
+                                sv.data() + dash + 1,
+                                sv.data() + space,
+                                last,
+                                16
+                            );
+                            if (firstRes.ec == std::errc {} && lastRes.ec == std::errc {}) {
+                                close(fd);
+                                return {first, last};
+                            }
+                        }
+                    }
+                }
+                lineLen = 0;
+                lineOverflow = false;
+            }
+            else if (lineLen < sizeof(line)) {
+                line[lineLen++] = chunk[i];
+            }
+            else {
+                lineOverflow = true;
+            }
+        }
+    }
+    close(fd);
+    return {0, 0};
+}
+
+bool mallocUsesProgramBreak()
+{
+    void* block = std::malloc(64);  // NOLINT
+    const auto address = reinterpret_cast<std::uintptr_t>(block);  // NOLINT
+    std::free(block);  // NOLINT
+    const auto [first, last] = programBreakRange();
+    return first <= address && address < last;
+}
+
+[[noreturn]] void crashInsideMallocWithPartSignalGuard(bool withOccErrorHandler)
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);  // Bound a failure if the handler deadlocks or loops.
+    std::signal(SIGABRT, SIG_DFL);
+    const auto [first, last] = programBreakRange();
+    const Part::SignalException guard;
+    if (first == 0) {
+        _exit(3);
+    }
+    if (withOccErrorHandler) {
+        Standard_ErrorHandler occtErrorHandler;
+        static_cast<void>(occtErrorHandler);
+        if (mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) {  // NOLINT
+            _exit(3);
+        }
+        void* volatile block = std::malloc(64);  // NOLINT
+        static_cast<void>(block);
+        _exit(2);
+    }
+    if (mprotect(reinterpret_cast<void*>(first), last - first, PROT_NONE) != 0) {  // NOLINT
+        _exit(3);
+    }
+    void* volatile block = std::malloc(64);  // NOLINT
+    static_cast<void>(block);
+    _exit(2);
+}
+
+[[noreturn]] void corruptUnsortedBinAndMalloc()
+{
+    // Drain any pre-existing unsorted chunks so the freed block is the only
+    // unsorted chunk and is visited by the next malloc while the arena lock is held.
+    void* volatile drain = std::malloc(64 * 1024 * 1024);  // NOLINT
+    static_cast<void>(drain);
+    void* block = std::malloc(0x500);  // NOLINT
+    void* neighbor = std::malloc(0x40);  // NOLINT
+    if (block == nullptr || neighbor == nullptr) {
+        _exit(3);
+    }
+    const auto blockAddress = reinterpret_cast<std::uintptr_t>(block);
+    std::free(block);  // NOLINT
+    void* unmapped = mmap(
+        nullptr,
+        4096,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0
+    );
+    if (unmapped == MAP_FAILED) {
+        _exit(3);
+    }
+    static_cast<void>(munmap(unmapped, 4096));
+    const auto badAddress = reinterpret_cast<std::uintptr_t>(unmapped) + 0x100;
+    // block is in the unsorted bin: corrupt its bk pointer so the following malloc
+    // faults on an address outside the main heap while holding the arena lock.
+    reinterpret_cast<std::uintptr_t*>(blockAddress)[1] = badAddress;
+    void* volatile result = std::malloc(0x500);  // NOLINT
+    static_cast<void>(result);
+    _exit(2);
+}
+
+[[noreturn]] void crashInMallocWithBadPointer(bool withOccErrorHandler)
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    if (withOccErrorHandler) {
+        Standard_ErrorHandler occtErrorHandler;
+        if (setjmp(occtErrorHandler.Label()) == 0) {
+            corruptUnsortedBinAndMalloc();
+        }
+        // Recovering here would mean the handler allocated with the arena lock held.
+        _exit(4);
+    }
+    corruptUnsortedBinAndMalloc();
+}
+
+[[noreturn]] void crashInLibcMemcpyWithOccErrorHandler()
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    Standard_ErrorHandler occtErrorHandler;
+    if (setjmp(occtErrorHandler.Label()) == 0) {
+        void* destination = mmap(
+            nullptr,
+            4096,
+            PROT_READ,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
+        if (destination == MAP_FAILED) {
+            _exit(3);
+        }
+        char source[4096] {};
+        using CopyBytes = void* (*)(void*, const void*, std::size_t);
+        CopyBytes volatile copyBytes = &::memcpy;
+        // Force a call into libc's memcpy: a bad memcpy must fail the OCCT feature, not abort.
+        copyBytes(destination, source, sizeof(source));
+        _exit(2);
+    }
+    if (!occtErrorHandler.Catches(STANDARD_TYPE(OSD_SIGSEGV))) {
+        _exit(3);
+    }
+    if (fcSaveNativeTestCoverage) {
+        fcSaveNativeTestCoverage();
+    }
+    _exit(0);
+}
+
+[[noreturn]] void crashInFreeWithBadPointer()
+{
+    const rlimit noCoreDumps {};
+    setrlimit(RLIMIT_CORE, &noCoreDumps);
+    alarm(10);
+    std::signal(SIGABRT, SIG_DFL);
+    const Part::SignalException guard;
+    Standard_ErrorHandler occtErrorHandler;
+    if (setjmp(occtErrorHandler.Label()) == 0) {
+        void* unmapped = mmap(
+            nullptr,
+            4096,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0
+        );
+        if (unmapped == MAP_FAILED) {
+            _exit(3);
+        }
+        const auto badPointer
+            = reinterpret_cast<std::uintptr_t>(unmapped) + 0x100;
+        static_cast<void>(munmap(unmapped, 4096));
+        // Reading the chunk header of the unmapped pointer faults inside free() at an
+        // address outside the main heap.
+        std::free(reinterpret_cast<void*>(badPointer));  // NOLINT
+        _exit(2);
+    }
+    // Recovering here would mean the handler treated the allocator crash as an OCCT error.
+    _exit(4);
+}
+# endif
+
+}  // namespace
+
+TEST(PartSignalExceptionDeathTest, segvHandlerDiagnosticPrecedesAbort)
+{
+    EXPECT_EXIT(
+        exerciseSegvDiagnostic(),
+        ::testing::ExitedWithCode(0),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerRecoversInsideOccTryBlock)
+{
+    EXPECT_EXIT(
+        recoverFromSegvInsideOccTryBlock(),
+        ::testing::ExitedWithCode(0),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerReportsAndTerminates)
+{
+    EXPECT_EXIT(
+        {
+            const rlimit noCoreDumps {};
+            setrlimit(RLIMIT_CORE, &noCoreDumps);
+            alarm(10);
+            std::signal(SIGABRT, SIG_DFL);
+            const Part::SignalException guard;
+            std::raise(SIGSEGV);
+            _exit(2);
+        },
+        ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+# if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+// The heap is unusable when a crash occurs inside malloc() or free(). A handler that
+// allocates (for example via std::cerr, boost::stacktrace, or OCCT exception allocation)
+// faults again while handling SIGSEGV and is killed by SIGSEGV instead of reporting and
+// terminating cleanly.
+TEST(PartSignalExceptionDeathTest, segvHandlerWorksWithoutHeap)
+{
+    if (!mallocUsesProgramBreak()) {
+        GTEST_SKIP() << "Another allocator is active, for example under Memcheck";
+    }
+    EXPECT_EXIT(
+        crashInsideMallocWithPartSignalGuard(false),
+        ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerWorksWithoutHeapInsideOccTryBlock)
+{
+    if (!mallocUsesProgramBreak()) {
+        GTEST_SKIP() << "Another allocator is active, for example under Memcheck";
+    }
+    EXPECT_EXIT(
+        crashInsideMallocWithPartSignalGuard(true),
+        ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerAbortsOnMallocBadPointerInsideOccTryBlock)
+{
+    if (!mallocUsesProgramBreak()) {
+        GTEST_SKIP() << "Another allocator is active, for example under Memcheck";
+    }
+    EXPECT_EXIT(
+        crashInMallocWithBadPointer(true),
+        ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerAbortsOnFreeBadPointerInsideOccTryBlock)
+{
+    if (!mallocUsesProgramBreak()) {
+        GTEST_SKIP() << "Another allocator is active, for example under Memcheck";
+    }
+    EXPECT_EXIT(
+        crashInFreeWithBadPointer(),
+        ::testing::KilledBySignal(SIGABRT),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+
+TEST(PartSignalExceptionDeathTest, segvHandlerRecoversFromLibcMemcpyFaultInsideOccTryBlock)
+{
+    EXPECT_EXIT(
+        crashInLibcMemcpyWithOccErrorHandler(),
+        ::testing::ExitedWithCode(0),
+        "SIGSEGV 'segmentation violation' detected[.]"
+    );
+}
+# endif
 #else
 TEST(SignalHandlerRestoreTest, booleanRestoresInstalledHandlers)
 {
