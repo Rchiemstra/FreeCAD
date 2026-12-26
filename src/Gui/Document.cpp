@@ -3293,6 +3293,13 @@ GuiExport bool canonicalPathCheckForTesting(App::Document* document)
 
 bool Document::askIfSavingFailed(const QString& error)
 {
+    const std::string targetName = getDocument()->getName();
+    std::vector<SaveEntry> targetEntries;
+    if (!prepareSaveEntries({targetName}, targetEntries)) {
+        return false;
+    }
+    const SaveEntry target = std::move(targetEntries.front());
+
     int ret = QMessageBox::question(
         getMainWindow(),
         QObject::tr("Could not save document"),
@@ -3314,6 +3321,10 @@ bool Document::askIfSavingFailed(const QString& error)
         return false;
     }
     else if (ret == QMessageBox::Yes) {
+        if (!target.handle.admit(target.identity)) {
+            reportSaveDocumentUnavailable("Cannot save document", target.name);
+            return false;
+        }
         return saveAs();
     }
 
@@ -3398,7 +3409,7 @@ bool Document::warnIfOlderVersion(bool& saveAsHandled)
         }
         else if (msgBox.clickedButton() == saveAsButton) {
             saveAsHandled = true;
-            return saveAs();
+            return true;
         }
 
         if (ret == QMessageBox::Cancel) {
@@ -3412,27 +3423,40 @@ bool Document::warnIfOlderVersion(bool& saveAsHandled)
 bool Document::save()
 {
     if (d->_pcDocument->isSaved()) {
-        // Warn if this document was created with an older FreeCAD version
-        bool saveAsHandled = false;
-        const bool saveResult = warnIfOlderVersion(saveAsHandled);
-        if (!saveResult || saveAsHandled) {
-            return saveResult;
-        }
-
         const std::string initiatorName = getDocument()->getName();
         std::vector<SaveEntry> initiatorEntries;
         if (!prepareSaveEntries({initiatorName}, initiatorEntries)) {
             return false;
         }
-        const SaveEntry initiator = initiatorEntries.front();
+        const SaveEntry initiator = std::move(initiatorEntries.front());
+
+        // Warn if this document was created with an older FreeCAD version
+        bool saveAsHandled = false;
+        const bool saveResult = warnIfOlderVersion(saveAsHandled);
+        if (!saveResult) {
+            return false;
+        }
+        if (saveAsHandled) {
+            if (!initiator.handle.admit(initiator.identity)) {
+                reportSaveDocumentUnavailable("Cannot save document", initiator.name);
+                return false;
+            }
+            return saveAs();
+        }
 
         try {
+            auto initiatorAccess = initiator.handle.admit(initiator.identity);
+            if (!initiatorAccess) {
+                reportSaveDocumentUnavailable("Cannot save document", initiator.name);
+                return false;
+            }
+            auto* initiatorDoc = initiatorAccess->document();
             std::vector<App::Document*> docs;
             try {
-                docs = getDocument()->getDependentDocuments();
+                docs = initiatorDoc->getDependentDocuments();
                 for (auto it = docs.begin(); it != docs.end();) {
                     App::Document* doc = *it;
-                    if (doc == getDocument()) {
+                    if (doc == initiatorDoc) {
                         ++it;
                         continue;
                     }
@@ -3447,10 +3471,24 @@ bool Document::save()
             }
             catch (const Base::RuntimeError& e) {
                 FC_ERR(e.what());
-                docs = {getDocument()};
+                docs = {initiatorDoc};
             }
 
-            if (docs.size() > 1) {
+            std::vector<std::string> saveNames;
+            saveNames.reserve(docs.size());
+            for (auto* doc : docs) {
+                saveNames.emplace_back(doc->getName());
+            }
+            docs.clear();
+            initiatorAccess.reset();
+
+            std::vector<SaveEntry> entries;
+            if (!prepareSaveEntries(saveNames, entries)) {
+                return false;
+            }
+
+            bool saveCompleted = true;
+            if (entries.size() > 1) {
                 int ret = QMessageBox::question(
                     getMainWindow(),
                     QObject::tr("Save dependent files"),
@@ -3463,23 +3501,32 @@ bool Document::save()
                 );
 
                 if (ret != QMessageBox::Yes) {
-                    docs = {getDocument()};
+                    entries = {initiator};
                 }
+
+                if (!initiator.handle.admit(initiator.identity)) {
+                    reportSaveDocumentUnavailable("Cannot save document", initiator.name);
+                    return false;
+                }
+
+                std::vector<SaveEntry> activeEntries;
+                activeEntries.reserve(entries.size());
+                for (auto& entry : entries) {
+                    auto access = entry.handle.admit(entry.identity);
+                    if (!access) {
+                        reportSaveDocumentUnavailable("Cannot save document", entry.name);
+                        saveCompleted = false;
+                        continue;
+                    }
+                    entry.mustExecute = access->document()->mustExecute();
+                    activeEntries.push_back(std::move(entry));
+                }
+                entries = std::move(activeEntries);
             }
 
-            std::vector<std::string> saveNames;
-            saveNames.reserve(docs.size());
-            for (auto* doc : docs) {
-                saveNames.emplace_back(doc->getName());
-            }
-            docs.clear();
-
-            std::vector<SaveEntry> entries;
-            if (!prepareSaveEntries(saveNames, entries) || !checkCanonicalPath(entries)) {
+            if (!checkCanonicalPath(entries)) {
                 return false;
             }
-
-            bool saveCompleted = true;
             // save all documents
             for (const auto& entry : entries) {
                 auto access = entry.handle.admit(entry.identity);
