@@ -84,6 +84,10 @@ struct CollaborationServiceLifetimeGate
     std::condition_variable changed;
     std::size_t activeAccesses {0};
     std::unordered_map<std::thread::id, std::size_t> accessOwners;
+    // Held while a new document delivers its initial selection and creation
+    // notifications. Close refuses during this window; the delivery thread
+    // still takes the lifetime admission only when it delivers the selection.
+    std::size_t creationReservations {0};
     bool sealed {false};
     // Only dereference after acquiring an unsealed lifecycle admission.
     Document* document {nullptr};

@@ -10,6 +10,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -5722,6 +5725,28 @@ namespace
 {
 constexpr auto closeAllChildTestVariable = "FREECAD_CLOSE_ALL_TEST_CHILD";
 
+struct CreationPublicationGate
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool reached = false;
+    bool release = false;
+};
+
+CreationPublicationGate* creationPublicationGate = nullptr;
+
+void pauseBeforeDocumentPublication(int stage)
+{
+    auto* gate = creationPublicationGate;
+    if (!gate || stage != 3) {
+        return;
+    }
+    std::unique_lock lock(gate->mutex);
+    gate->reached = true;
+    gate->changed.notify_all();
+    gate->changed.wait(lock, [&] { return gate->release; });
+}
+
 QString closeAllTestName()
 {
     const auto* test = testing::UnitTest::GetInstance()->current_test_info();
@@ -6538,6 +6563,262 @@ TEST_F(DocumentCollaborationBoundaryTest, activeSelectionDeliveryReleasesGilWhil
         std::_Exit(0);
     }, ::testing::ExitedWithCode(0), "");
     GTEST_FLAG_SET(death_test_style, oldStyle);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentSignalsKeepNewThenRestoredActiveOrder)
+{
+    auto& application = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    std::vector<std::string> events;
+    fastsignals::scoped_connection newConnection = application.signalNewDocument.connect(
+        [&](const App::Document& created, bool) {
+            events.push_back(std::string("new:") + created.getName());
+        });
+    fastsignals::scoped_connection activeConnection = application.signalActiveDocument.connect(
+        [&](const App::Document& activated) {
+            events.push_back(std::string("active:") + activated.getName());
+        });
+    application.setActiveDocument(document());
+    events.clear();
+
+    App::DocumentInitFlags temporaryFlags = flags;
+    temporaryFlags.temporary = true;
+    const std::string temporaryName =
+        application.getUniqueDocumentName("newDocumentSignalOrderTemporary", true);
+    auto* temporary =
+        application.newDocument(temporaryName.c_str(), "Signal order temporary", temporaryFlags);
+    ASSERT_NE(temporary, nullptr);
+    EXPECT_EQ(events, (std::vector<std::string> {
+                          std::string("new:") + temporaryName,
+                          std::string("active:") + document()->getName(),
+                      }));
+    EXPECT_EQ(application.getActiveDocument(), document());
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {document()->getName()});
+    ASSERT_TRUE(application.closeDocument(temporaryName.c_str()));
+    events.clear();
+
+    const std::string permanentName =
+        application.getUniqueDocumentName("newDocumentSignalOrderPermanent");
+    auto* permanent =
+        application.newDocument(permanentName.c_str(), "Signal order permanent", flags);
+    ASSERT_NE(permanent, nullptr);
+    EXPECT_EQ(events, std::vector<std::string> {std::string("new:") + permanentName});
+    EXPECT_EQ(application.getActiveDocument(), permanent);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {permanentName});
+    ASSERT_TRUE(application.closeDocument(permanentName.c_str()));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+    events.clear();
+
+    const std::string noPriorName =
+        application.getUniqueDocumentName("newDocumentSignalOrderNoPrior", true);
+    auto* noPrior =
+        application.newDocument(noPriorName.c_str(), "Signal order no prior", temporaryFlags);
+    ASSERT_NE(noPrior, nullptr);
+    EXPECT_EQ(events, std::vector<std::string> {std::string("new:") + noPriorName});
+    EXPECT_EQ(application.getActiveDocument(), noPrior);
+    ASSERT_TRUE(application.closeDocument(noPriorName.c_str()));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentTemporaryKeepsObserverSelection)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument third("newDocumentObserverThird");
+    ASSERT_NE(third.document, nullptr);
+    application.setActiveDocument(document());
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    flags.temporary = true;
+    const std::string temporaryName =
+        application.getUniqueDocumentName("newDocumentObserverSelected", true);
+    bool observerSelectedThird = false;
+    fastsignals::scoped_connection connection = application.signalNewDocument.connect(
+        [&](const App::Document& created, bool) {
+            if (created.getName() != temporaryName) {
+                return;
+            }
+            application.setActiveDocument(third.document);
+            observerSelectedThird = true;
+        });
+    auto* created =
+        application.newDocument(temporaryName.c_str(), "Observer selection", flags);
+    connection.disconnect();
+    ASSERT_NE(created, nullptr);
+    EXPECT_TRUE(observerSelectedThird);
+    EXPECT_EQ(application.getDocument(temporaryName.c_str()), created);
+    EXPECT_EQ(application.getActiveDocument(), third.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {third.name});
+    EXPECT_TRUE(application.closeDocument(temporaryName.c_str()));
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentTemporarySkipsClosedPreviousActive)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    App::Document* prior = document();
+    const std::string priorName = prior->getName();
+    ASSERT_EQ(application.getActiveDocument(), prior);
+    bool priorClosed = false;
+    bool preDeleteSawDocument = false;
+    fastsignals::scoped_connection deleted = application.signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (&closing != prior) {
+                return;
+            }
+            preDeleteSawDocument = application.getDocument(priorName.c_str()) == prior;
+        });
+    const std::string temporaryName =
+        application.getUniqueDocumentName("newDocumentClosedPrevious", true);
+    fastsignals::scoped_connection createdConnection = application.signalNewDocument.connect(
+        [&](const App::Document& created, bool) {
+            if (created.getName() != temporaryName) {
+                return;
+            }
+#if defined(__GLIBC__)
+            ASSERT_NE(mallopt(M_PERTURB, 165), 0);
+#endif
+            priorClosed = application.closeDocument(priorName.c_str());
+        });
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    flags.temporary = true;
+    auto* created =
+        application.newDocument(temporaryName.c_str(), "Closed previous", flags);
+    createdConnection.disconnect();
+    deleted.disconnect();
+    ASSERT_NE(created, nullptr);
+    EXPECT_TRUE(priorClosed);
+    EXPECT_TRUE(preDeleteSawDocument);
+    EXPECT_EQ(application.getDocument(priorName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(temporaryName.c_str()), created);
+    EXPECT_EQ(application.getActiveDocument(), created);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {temporaryName});
+    ASSERT_TRUE(application.closeDocument(temporaryName.c_str()));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentCloseDuringCreationIsRefusedUntilDelivery)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const std::string name = application.getUniqueDocumentName("newDocumentQueuedClose");
+    ManualOwnerDispatcher dispatcher;
+    bool sawNewDocument = false;
+    bool activeDuringNewDocument = false;
+    std::string pythonDuringNewDocument;
+    CreationPublicationGate gate;
+    creationPublicationGate = &gate;
+    App::Internal::setDocumentRegistrationTestHook(&pauseBeforeDocumentPublication);
+    App::Document* created = nullptr;
+    std::thread worker;
+    bool joined = false;
+    auto keepWorkerReleasable = qScopeGuard([&] {
+        creationPublicationGate = nullptr;
+        App::Internal::setDocumentRegistrationTestHook(nullptr);
+        {
+            std::lock_guard lock(gate.mutex);
+            gate.release = true;
+        }
+        gate.changed.notify_all();
+        dispatcher.runAll();
+        if (!joined && worker.joinable()) {
+            worker.join();
+        }
+    });
+    worker = std::thread([&] {
+        created = application.newDocument(name.c_str(), "Queued creation", flags);
+    });
+    {
+        std::unique_lock lock(gate.mutex);
+        ASSERT_TRUE(gate.changed.wait_for(
+            lock,
+            tests::scaledTimeout(std::chrono::seconds(5)),
+            [&] { return gate.reached; }));
+    }
+    {
+        tests::ScopedMainThreadHooks hooks(
+            &ManualOwnerDispatcher::isMain, &ManualOwnerDispatcher::invoke);
+        fastsignals::scoped_connection newConnection = application.signalNewDocument.connect(
+            [&](const App::Document& createdDocument, bool) {
+                if (createdDocument.getName() != name) {
+                    return;
+                }
+                sawNewDocument = true;
+                activeDuringNewDocument = application.getActiveDocument() == &createdDocument;
+                pythonDuringNewDocument =
+                    pythonActiveDocumentName().value_or(std::string {});
+            });
+        {
+            std::lock_guard lock(gate.mutex);
+            gate.release = true;
+        }
+        gate.changed.notify_all();
+        ASSERT_TRUE(dispatcher.waitForPending());
+        const bool closed = application.closeDocument(name.c_str());
+        EXPECT_FALSE(closed);
+        if (closed) {
+            std::_Exit(2);
+        }
+        EXPECT_NE(application.getDocument(name.c_str()), nullptr);
+        ASSERT_TRUE(dispatcher.runOne());
+        ASSERT_TRUE(dispatcher.waitForPending());
+        ASSERT_TRUE(dispatcher.runOne());
+        worker.join();
+        joined = true;
+    }
+    keepWorkerReleasable.dismiss();
+    creationPublicationGate = nullptr;
+    App::Internal::setDocumentRegistrationTestHook(nullptr);
+    ASSERT_NE(created, nullptr);
+    EXPECT_EQ(application.getDocument(name.c_str()), created);
+    EXPECT_EQ(application.getActiveDocument(), created);
+    EXPECT_TRUE(sawNewDocument);
+    EXPECT_TRUE(activeDuringNewDocument);
+    EXPECT_EQ(pythonDuringNewDocument, name);
+    bool preDeleteSawDocument = false;
+    fastsignals::scoped_connection deleted = application.signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (closing.getName() != name) {
+                return;
+            }
+            preDeleteSawDocument = application.getDocument(name.c_str()) == &closing;
+        });
+    ASSERT_TRUE(application.closeDocument(name.c_str()));
+    deleted.disconnect();
+    EXPECT_TRUE(preDeleteSawDocument);
+    EXPECT_EQ(application.getDocument(name.c_str()), nullptr);
+
+    bool observerRan = false;
+    bool observerCloseAccepted = false;
+    bool observerSawMapEntry = false;
+    const std::string observedName =
+        application.getUniqueDocumentName("newDocumentObserverClose");
+    fastsignals::scoped_connection observer = application.signalNewDocument.connect(
+        [&](const App::Document& observed, bool) {
+            if (observed.getName() != observedName) {
+                return;
+            }
+            observerRan = true;
+            observerCloseAccepted = application.closeDocument(observedName.c_str());
+            observerSawMapEntry = application.getDocument(observedName.c_str()) == &observed;
+        });
+    auto* watched = application.newDocument(observedName.c_str(), "Observer close", flags);
+    observer.disconnect();
+    ASSERT_NE(watched, nullptr);
+    EXPECT_TRUE(observerRan);
+    EXPECT_FALSE(observerCloseAccepted);
+    EXPECT_TRUE(observerSawMapEntry);
+    EXPECT_EQ(application.getDocument(observedName.c_str()), watched);
+    EXPECT_TRUE(application.closeDocument(observedName.c_str()));
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllPinsEveryDocumentDuringPreflightCallbacks)
