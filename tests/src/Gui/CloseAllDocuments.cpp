@@ -4506,4 +4506,32 @@ TEST_F(CloseAllDocumentsTest, aggregateFailedSaveCancelKeepsDocuments)
     Gui::Application::Instance->getDocument(document)->setModified(false);
 }
 
+TEST_F(CloseAllDocumentsTest, nestedCloseAllInsideSavePromptIsRefusedBeforeAnyEffect)
+{
+    auto* first = createSynchronousDocument("NestedAdmissionFirst");
+    ASSERT_NE(first, nullptr);
+    auto* second = createSynchronousDocument("NestedAdmissionSecond");
+    ASSERT_NE(second, nullptr);
+    window->setActiveWindow(Gui::Application::Instance->getDocument(first)->getActiveView());
+
+    int promptsAfterNested = -1;
+    SavePromptHandler* promptHandler = nullptr;
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        if (index == 1) {
+            // The standard command is invoked from inside the first prompt.
+            runCloseAll();
+            promptsAfterNested = promptHandler->prompts;
+        }
+        clickPromptButton(box, QMessageBox::Discard);
+    });
+    promptHandler = &prompt;
+
+    runCloseAll();
+
+    // The nested call neither prompted nor saved, and the outer call finished.
+    EXPECT_EQ(promptsAfterNested, 1);
+    EXPECT_EQ(prompt.prompts, 2);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
 }  // namespace

@@ -338,6 +338,8 @@ struct StatusBarItem
 struct MainWindowP
 {
     bool nonInteractiveSessionClose {false};
+    // Set while closeAllDocuments() owns a Close All request.
+    bool closeAllAdmitted {false};
     DimensionWidget* sizeLabel;
     StatusBarLabel* actionLabel;
     InputHintWidget* hintLabel;
@@ -1303,6 +1305,13 @@ bool MainWindow::closeAllDocuments(bool close)
 
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
 {
+    // Admit one Close All request before any prompt or save. A nested call from
+    // inside a prompt or save callback is refused without side effects.
+    if (d->closeAllAdmitted) {
+        return false;
+    }
+    d->closeAllAdmitted = true;
+    auto releaseAdmission = qScopeGuard([this] { d->closeAllAdmitted = false; });
     const auto laneCloseKind = Document::closeAllPendingLaneCloseKind(close);
     auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
         cancelPendingLaneCloses(authorization, laneCloseKind);
