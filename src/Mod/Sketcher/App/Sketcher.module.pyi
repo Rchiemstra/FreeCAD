@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-FileNotice: Part of the FreeCAD project.
 
 """Typed public signatures for the ``Sketcher`` module-level helpers.
 
@@ -12,7 +13,6 @@ from Sketcher.App.SketchObject import SketchObject
 
 def open(name: str, /) -> None:
     """Open one sketch import file through the Sketcher module entry point."""
-    ...
 
 def insert(name: str, doc_name: str, /) -> None:
     """Insert one `.skf` sketch flat file into the named document."""

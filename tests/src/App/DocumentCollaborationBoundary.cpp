@@ -513,6 +513,16 @@ constexpr std::array reviewedDelegations {
         "addValue(obj, std::vector<std::string>(subs), reset)",
         1
     },
+    // Only retire derived dependency edges and their attached, visible backlinks.
+    ReviewedDelegation {
+        "PropertyLinks.cpp:PropertyXLinkContainer::removePropDeps",
+        "std::erase_if(_PropDeps, [name = getName(), obj, owner](auto const& kv) {"
+        "auto const& [pair, hidden] = kv; DocumentObject* dep = pair.second;"
+        "if (obj && dep != obj) { return false; }"
+        "if (owner && !hidden && dep && dep->isAttachedToDocument()) {"
+        "dep->_removeBackLinkProp(name, owner, pair.first.c_str()); } return true; });",
+        1
+    },
     ReviewedDelegation {
         "PropertyLinks.cpp:PropertyXLinkContainer::clearDeps",
         "_Deps.clear()",
@@ -590,7 +600,7 @@ constexpr std::array expectedSourceMutators {
     ExpectedMutatorInventory {"PropertyExpressionEngine.cpp", "setter", 3},
     ExpectedMutatorInventory {"PropertyFile.cpp", "setter", 5},
     ExpectedMutatorInventory {"PropertyGeo.cpp", "setter", 14},
-    ExpectedMutatorInventory {"PropertyLinks.cpp", "collection", 12},
+    ExpectedMutatorInventory {"PropertyLinks.cpp", "collection", 13},
     ExpectedMutatorInventory {"PropertyLinks.cpp", "setter", 48},
     ExpectedMutatorInventory {"PropertyPythonObject.cpp", "conversion", 1},
     ExpectedMutatorInventory {"PropertyPythonObject.cpp", "setter", 2},

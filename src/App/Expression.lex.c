@@ -8486,29 +8486,26 @@ static const flex_int16_t yy_chk[30414] =
 #line 1 "Expression.l"
 #line 2 "Expression.l"
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
+/* SPDX-FileCopyrightText: 2010 Jürgen Riegel */
+/* SPDX-FileCopyrightText: 2015 Eivind Kvedalen */
+/* SPDX-FileNotice: Part of the FreeCAD project. */
 
-/***************************************************************************
- *   Copyright (c) 2010 Jürgen Riegel <FreeCAD@juergen-riegel.net>         *
- *   Copyright (c) 2015 Eivind Kvedalen <eivind@kvedalen.name>             *
- *                                                                         *
- *   This file is part of the FreeCAD CAx development system.              *
- *                                                                         *
- *   This library is free software; you can redistribute it and/or         *
- *   modify it under the terms of the GNU Library General Public           *
- *   License as published by the Free Software Foundation; either          *
- *   version 2 of the License, or (at your option) any later version.      *
- *                                                                         *
- *   This library  is distributed in the hope that it will be useful,      *
- *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
- *   GNU Library General Public License for more details.                  *
- *                                                                         *
- *   You should have received a copy of the GNU Library General Public     *
- *   License along with this library; see the file COPYING.LIB. If not,    *
- *   write to the Free Software Foundation, Inc., 59 Temple Place,         *
- *   Suite 330, Boston, MA  02111-1307, USA                                *
- *                                                                         *
- ***************************************************************************/
+/******************************************************************************
+ *                                                                            *
+ *   FreeCAD is free software: you can redistribute it and/or modify          *
+ *   it under the terms of the GNU Lesser General Public License as           *
+ *   published by the Free Software Foundation, either version 2.1            *
+ *   of the License, or (at your option) any later version.                   *
+ *                                                                            *
+ *   FreeCAD is distributed in the hope that it will be useful,               *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty              *
+ *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.                  *
+ *   See the GNU Lesser General Public License for more details.              *
+ *                                                                            *
+ *   You should have received a copy of the GNU Lesser General Public         *
+ *   License along with FreeCAD. If not, see https://www.gnu.org/licenses     *
+ *                                                                            *
+ ******************************************************************************/
 
 /* Lexer for the FreeCAD Expression language */
 
@@ -8525,7 +8522,7 @@ static const flex_int16_t yy_chk[30414] =
 
 #define COUNTCHARS do { last_column = column; column += yyleng; } while (0)
 
-#line 8526 "Expression.lex.c"
+#line 8523 "Expression.lex.c"
 /*** Flex Declarations and Options ***/
 /* change the name of the scanner class. */
 /* keep the scanner state in an object instead of global variables */
@@ -8533,7 +8530,7 @@ static const flex_int16_t yy_chk[30414] =
 /* no support for include files is planned */
 /* UTF-8 unicode regular expressions. */
 /* http://www.unicode.org/reports/tr44/#General_Category_Values */
-#line 8534 "Expression.lex.c"
+#line 8531 "Expression.lex.c"
 
 #define INITIAL 0
 
@@ -8791,10 +8788,10 @@ YY_DECL
 		}
 
 	{
-#line 167 "Expression.l"
+#line 164 "Expression.l"
 
 
-#line 8795 "Expression.lex.c"
+#line 8792 "Expression.lex.c"
 
 	while ( /*CONSTCOND*/1 )		/* loops until end-of-file is reached */
 		{
@@ -8849,744 +8846,744 @@ do_action:	/* This label is used only to access EOF actions. */
 
 case 1:
 YY_RULE_SETUP
-#line 169 "Expression.l"
+#line 166 "Expression.l"
 COUNTCHARS;
 	YY_BREAK
 case 2:
 /* rule 2 can match eol */
 YY_RULE_SETUP
-#line 170 "Expression.l"
+#line 167 "Expression.l"
 column = 0;
 	YY_BREAK
 case 3:
 /* rule 3 can match eol */
 YY_RULE_SETUP
-#line 172 "Expression.l"
+#line 169 "Expression.l"
 COUNTCHARS; yylval.string = unquote(yytext); return STRING;
 	YY_BREAK
 case 4:
 YY_RULE_SETUP
-#line 174 "Expression.l"
+#line 171 "Expression.l"
 COUNTCHARS; return *yytext;
 	YY_BREAK
 case 5:
 YY_RULE_SETUP
-#line 176 "Expression.l"
+#line 173 "Expression.l"
 COUNTCHARS; return EQ;
 	YY_BREAK
 case 6:
 YY_RULE_SETUP
-#line 177 "Expression.l"
+#line 174 "Expression.l"
 COUNTCHARS; return NEQ;
 	YY_BREAK
 case 7:
 YY_RULE_SETUP
-#line 178 "Expression.l"
+#line 175 "Expression.l"
 COUNTCHARS; return GT;
 	YY_BREAK
 case 8:
 YY_RULE_SETUP
-#line 179 "Expression.l"
+#line 176 "Expression.l"
 COUNTCHARS; return LT;
 	YY_BREAK
 case 9:
 YY_RULE_SETUP
-#line 180 "Expression.l"
+#line 177 "Expression.l"
 COUNTCHARS; return GTE;
 	YY_BREAK
 case 10:
 YY_RULE_SETUP
-#line 181 "Expression.l"
+#line 178 "Expression.l"
 COUNTCHARS; return LTE;
 	YY_BREAK
 case 11:
 YY_RULE_SETUP
-#line 183 "Expression.l"
+#line 180 "Expression.l"
 COUNTCHARS; return MINUSSIGN;
 	YY_BREAK
 case 12:
 YY_RULE_SETUP
-#line 184 "Expression.l"
+#line 181 "Expression.l"
 COUNTCHARS; return MINUSSIGN;
 	YY_BREAK
 case 13:
 YY_RULE_SETUP
-#line 186 "Expression.l"
+#line 183 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NanoMetre;           yylval.quantity.unitStr = yytext; return UNIT; // nano meter
 	YY_BREAK
 case 14:
 YY_RULE_SETUP
-#line 187 "Expression.l"
+#line 184 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroMetre;          yylval.quantity.unitStr = yytext; return UNIT; // micro meter
 	YY_BREAK
 case 15:
 YY_RULE_SETUP
-#line 188 "Expression.l"
+#line 185 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroMetre;          yylval.quantity.unitStr = yytext; return UNIT; // micro meter    (greek micro in UTF8)
 	YY_BREAK
 case 16:
 YY_RULE_SETUP
-#line 189 "Expression.l"
+#line 186 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliMetre;          yylval.quantity.unitStr = yytext; return UNIT; // milli meter    (internal standard length)
 	YY_BREAK
 case 17:
 YY_RULE_SETUP
-#line 190 "Expression.l"
+#line 187 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::CentiMetre;          yylval.quantity.unitStr = yytext; return UNIT; // centi meter
 	YY_BREAK
 case 18:
 YY_RULE_SETUP
-#line 191 "Expression.l"
+#line 188 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::DeciMetre;           yylval.quantity.unitStr = yytext; return UNIT; // deci meter
 	YY_BREAK
 case 19:
 YY_RULE_SETUP
-#line 192 "Expression.l"
+#line 189 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Metre;               yylval.quantity.unitStr = yytext; return UNIT; // Metre
 	YY_BREAK
 case 20:
 YY_RULE_SETUP
-#line 193 "Expression.l"
+#line 190 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloMetre;           yylval.quantity.unitStr = yytext; return UNIT; // kilo meter
 	YY_BREAK
 case 21:
 YY_RULE_SETUP
-#line 195 "Expression.l"
+#line 192 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Liter;               yylval.quantity.unitStr = yytext; return UNIT; // Liter      dm^3
 	YY_BREAK
 case 22:
 YY_RULE_SETUP
-#line 196 "Expression.l"
+#line 193 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliLiter;          yylval.quantity.unitStr = yytext; return UNIT; // milli Liter
 	YY_BREAK
 case 23:
 YY_RULE_SETUP
-#line 198 "Expression.l"
+#line 195 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Hertz;               yylval.quantity.unitStr = yytext; return UNIT; // Hertz
 	YY_BREAK
 case 24:
 YY_RULE_SETUP
-#line 199 "Expression.l"
+#line 196 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloHertz;           yylval.quantity.unitStr = yytext; return UNIT; // kilo Hertz
 	YY_BREAK
 case 25:
 YY_RULE_SETUP
-#line 200 "Expression.l"
+#line 197 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MegaHertz;           yylval.quantity.unitStr = yytext; return UNIT; // mega Hertz
 	YY_BREAK
 case 26:
 YY_RULE_SETUP
-#line 201 "Expression.l"
+#line 198 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::GigaHertz;           yylval.quantity.unitStr = yytext; return UNIT; // giga Hertz
 	YY_BREAK
 case 27:
 YY_RULE_SETUP
-#line 202 "Expression.l"
+#line 199 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::TeraHertz;           yylval.quantity.unitStr = yytext; return UNIT; // tera Hertz
 	YY_BREAK
 case 28:
 YY_RULE_SETUP
-#line 204 "Expression.l"
+#line 201 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroGram;           yylval.quantity.unitStr = yytext; return UNIT; // micro gram
 	YY_BREAK
 case 29:
 YY_RULE_SETUP
-#line 205 "Expression.l"
+#line 202 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroGram;           yylval.quantity.unitStr = yytext; return UNIT; // micro gram
 	YY_BREAK
 case 30:
 YY_RULE_SETUP
-#line 206 "Expression.l"
+#line 203 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliGram;           yylval.quantity.unitStr = yytext; return UNIT; // milli gram
 	YY_BREAK
 case 31:
 YY_RULE_SETUP
-#line 207 "Expression.l"
+#line 204 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Gram;                yylval.quantity.unitStr = yytext; return UNIT; // gram
 	YY_BREAK
 case 32:
 YY_RULE_SETUP
-#line 208 "Expression.l"
+#line 205 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloGram;            yylval.quantity.unitStr = yytext; return UNIT; // kilo gram      (internal standard for mass)
 	YY_BREAK
 case 33:
 YY_RULE_SETUP
-#line 209 "Expression.l"
+#line 206 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Ton;                 yylval.quantity.unitStr = yytext; return UNIT; // Metric Tonne
 	YY_BREAK
 case 34:
 YY_RULE_SETUP
-#line 211 "Expression.l"
+#line 208 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Second;              yylval.quantity.unitStr = yytext; return UNIT; // second         (internal standard time)
 	YY_BREAK
 case 35:
 YY_RULE_SETUP
-#line 212 "Expression.l"
+#line 209 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Minute;              yylval.quantity.unitStr = yytext; return UNIT; // minute
 	YY_BREAK
 case 36:
 YY_RULE_SETUP
-#line 213 "Expression.l"
+#line 210 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Hour;                yylval.quantity.unitStr = yytext; return UNIT; // hour
 	YY_BREAK
 case 37:
 YY_RULE_SETUP
-#line 215 "Expression.l"
+#line 212 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Ampere;              yylval.quantity.unitStr = yytext; return UNIT; // Ampere         (internal standard electric current)
 	YY_BREAK
 case 38:
 YY_RULE_SETUP
-#line 216 "Expression.l"
+#line 213 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NanoAmpere;          yylval.quantity.unitStr = yytext; return UNIT; // nano Ampere
 	YY_BREAK
 case 39:
 YY_RULE_SETUP
-#line 217 "Expression.l"
+#line 214 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroAmpere;         yylval.quantity.unitStr = yytext; return UNIT; // micro Ampere
 	YY_BREAK
 case 40:
 YY_RULE_SETUP
-#line 218 "Expression.l"
+#line 215 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroAmpere;         yylval.quantity.unitStr = yytext; return UNIT; // micro Ampere
 	YY_BREAK
 case 41:
 YY_RULE_SETUP
-#line 219 "Expression.l"
+#line 216 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliAmpere;         yylval.quantity.unitStr = yytext; return UNIT; // milli Ampere
 	YY_BREAK
 case 42:
 YY_RULE_SETUP
-#line 220 "Expression.l"
+#line 217 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloAmpere;          yylval.quantity.unitStr = yytext; return UNIT; // kilo Ampere
 	YY_BREAK
 case 43:
 YY_RULE_SETUP
-#line 221 "Expression.l"
+#line 218 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MegaAmpere;          yylval.quantity.unitStr = yytext; return UNIT; // mega Ampere
 	YY_BREAK
 case 44:
 YY_RULE_SETUP
-#line 223 "Expression.l"
+#line 220 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Kelvin;              yylval.quantity.unitStr = yytext; return UNIT; // Kelvin         (internal standard thermodynamic temperature)
 	YY_BREAK
 case 45:
 YY_RULE_SETUP
-#line 224 "Expression.l"
+#line 221 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliKelvin;         yylval.quantity.unitStr = yytext; return UNIT; // milli Kelvin
 	YY_BREAK
 case 46:
 YY_RULE_SETUP
-#line 225 "Expression.l"
+#line 222 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroKelvin;         yylval.quantity.unitStr = yytext; return UNIT; // micro Kelvin
 	YY_BREAK
 case 47:
 YY_RULE_SETUP
-#line 226 "Expression.l"
+#line 223 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroKelvin;         yylval.quantity.unitStr = yytext; return UNIT; // micro Kelvin
 	YY_BREAK
 case 48:
 YY_RULE_SETUP
-#line 228 "Expression.l"
+#line 225 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Mole;                yylval.quantity.unitStr = yytext; return UNIT; // Mole           (internal standard amount of substance)
 	YY_BREAK
 case 49:
 YY_RULE_SETUP
-#line 229 "Expression.l"
+#line 226 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NanoMole;            yylval.quantity.unitStr = yytext; return UNIT; // nano Mole
 	YY_BREAK
 case 50:
 YY_RULE_SETUP
-#line 230 "Expression.l"
+#line 227 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroMole;           yylval.quantity.unitStr = yytext; return UNIT; // micro Mole
 	YY_BREAK
 case 51:
 YY_RULE_SETUP
-#line 231 "Expression.l"
+#line 228 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroMole;           yylval.quantity.unitStr = yytext; return UNIT; // micro Mole
 	YY_BREAK
 case 52:
 YY_RULE_SETUP
-#line 232 "Expression.l"
+#line 229 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliMole;           yylval.quantity.unitStr = yytext; return UNIT; // milli Mole
 	YY_BREAK
 case 53:
 YY_RULE_SETUP
-#line 234 "Expression.l"
+#line 231 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Candela;             yylval.quantity.unitStr = yytext; return UNIT; // Candela        (internal standard luminous intensity)
 	YY_BREAK
 case 54:
 YY_RULE_SETUP
-#line 236 "Expression.l"
+#line 233 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Inch;                yylval.quantity.unitStr = yytext; return UNIT; // inch
 	YY_BREAK
 case 55:
 YY_RULE_SETUP
-#line 237 "Expression.l"
+#line 234 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Inch;                yylval.quantity.unitStr = yytext; return USUNIT; // inch
 	YY_BREAK
 case 56:
 YY_RULE_SETUP
-#line 238 "Expression.l"
+#line 235 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Foot;                yylval.quantity.unitStr = yytext; return UNIT; // foot
 	YY_BREAK
 case 57:
 YY_RULE_SETUP
-#line 239 "Expression.l"
+#line 236 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Foot;                yylval.quantity.unitStr = yytext; return USUNIT; // foot
 	YY_BREAK
 case 58:
 YY_RULE_SETUP
-#line 240 "Expression.l"
+#line 237 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Thou;                yylval.quantity.unitStr = yytext; return UNIT; // thou (in/1000)
 	YY_BREAK
 case 59:
 YY_RULE_SETUP
-#line 241 "Expression.l"
+#line 238 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Thou;                yylval.quantity.unitStr = yytext; return UNIT; // mil  (the thou in US)
 	YY_BREAK
 case 60:
 YY_RULE_SETUP
-#line 242 "Expression.l"
+#line 239 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Yard;                yylval.quantity.unitStr = yytext; return UNIT; // yard
 	YY_BREAK
 case 61:
 YY_RULE_SETUP
-#line 243 "Expression.l"
+#line 240 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Mile;                yylval.quantity.unitStr = yytext; return UNIT; // mile
 	YY_BREAK
 case 62:
 YY_RULE_SETUP
-#line 245 "Expression.l"
+#line 242 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilePerHour;         yylval.quantity.unitStr = yytext; return UNIT; // mile per hour
 	YY_BREAK
 case 63:
 YY_RULE_SETUP
-#line 246 "Expression.l"
+#line 243 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::SquareFoot;          yylval.quantity.unitStr = yytext; return UNIT; // square foot
 	YY_BREAK
 case 64:
 YY_RULE_SETUP
-#line 247 "Expression.l"
+#line 244 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::CubicFoot;           yylval.quantity.unitStr = yytext; return UNIT; // cubic foot
 	YY_BREAK
 case 65:
 YY_RULE_SETUP
-#line 249 "Expression.l"
+#line 246 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Pound;               yylval.quantity.unitStr = yytext; return UNIT; // pound
 	YY_BREAK
 case 66:
 YY_RULE_SETUP
-#line 250 "Expression.l"
+#line 247 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Pound;               yylval.quantity.unitStr = yytext; return UNIT; // pound
 	YY_BREAK
 case 67:
 YY_RULE_SETUP
-#line 251 "Expression.l"
+#line 248 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Ounce;               yylval.quantity.unitStr = yytext; return UNIT; // ounce
 	YY_BREAK
 case 68:
 YY_RULE_SETUP
-#line 252 "Expression.l"
+#line 249 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Stone;               yylval.quantity.unitStr = yytext; return UNIT; // Stone
 	YY_BREAK
 case 69:
 YY_RULE_SETUP
-#line 253 "Expression.l"
+#line 250 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Hundredweights;      yylval.quantity.unitStr = yytext; return UNIT; // hundredweights
 	YY_BREAK
 case 70:
 YY_RULE_SETUP
-#line 255 "Expression.l"
+#line 252 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::PoundForce;          yylval.quantity.unitStr = yytext; return UNIT; // pound
 	YY_BREAK
 case 71:
 YY_RULE_SETUP
-#line 257 "Expression.l"
+#line 254 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Newton;              yylval.quantity.unitStr = yytext; return UNIT; // Newton (kg*m/s^2)a-za-za-z
 	YY_BREAK
 case 72:
 YY_RULE_SETUP
-#line 258 "Expression.l"
+#line 255 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliNewton;         yylval.quantity.unitStr = yytext; return UNIT; // milli Newton
 	YY_BREAK
 case 73:
 YY_RULE_SETUP
-#line 259 "Expression.l"
+#line 256 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloNewton;          yylval.quantity.unitStr = yytext; return UNIT; // kilo Newton
 	YY_BREAK
 case 74:
 YY_RULE_SETUP
-#line 260 "Expression.l"
+#line 257 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MegaNewton;          yylval.quantity.unitStr = yytext; return UNIT; // mega Newton
 	YY_BREAK
 case 75:
 YY_RULE_SETUP
-#line 262 "Expression.l"
+#line 259 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Pascal;              yylval.quantity.unitStr = yytext; return UNIT; // Pascal (kg/m*s^2 or N/m^2)
 	YY_BREAK
 case 76:
 YY_RULE_SETUP
-#line 263 "Expression.l"
+#line 260 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloPascal;          yylval.quantity.unitStr = yytext; return UNIT; // kilo Pascal
 	YY_BREAK
 case 77:
 YY_RULE_SETUP
-#line 264 "Expression.l"
+#line 261 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MegaPascal;          yylval.quantity.unitStr = yytext; return UNIT; // mega Pascal
 	YY_BREAK
 case 78:
 YY_RULE_SETUP
-#line 265 "Expression.l"
+#line 262 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::GigaPascal;          yylval.quantity.unitStr = yytext; return UNIT; // giga Pascal
 	YY_BREAK
 case 79:
 YY_RULE_SETUP
-#line 267 "Expression.l"
+#line 264 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Bar;                 yylval.quantity.unitStr = yytext; return UNIT; // Bar
 	YY_BREAK
 case 80:
 YY_RULE_SETUP
-#line 268 "Expression.l"
+#line 265 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliBar;            yylval.quantity.unitStr = yytext; return UNIT; // milli Bar
 	YY_BREAK
 case 81:
 YY_RULE_SETUP
-#line 270 "Expression.l"
+#line 267 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Torr;                yylval.quantity.unitStr = yytext; return UNIT; // portion of Pascal ( 101325/760 )
 	YY_BREAK
 case 82:
 YY_RULE_SETUP
-#line 271 "Expression.l"
+#line 268 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::mTorr;               yylval.quantity.unitStr = yytext; return UNIT; //
 	YY_BREAK
 case 83:
 YY_RULE_SETUP
-#line 272 "Expression.l"
+#line 269 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::yTorr;               yylval.quantity.unitStr = yytext; return UNIT; //
 	YY_BREAK
 case 84:
 YY_RULE_SETUP
-#line 273 "Expression.l"
+#line 270 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::yTorr;               yylval.quantity.unitStr = yytext; return UNIT; //
 	YY_BREAK
 case 85:
 YY_RULE_SETUP
-#line 275 "Expression.l"
+#line 272 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::PSI;                 yylval.quantity.unitStr = yytext; return UNIT; // pounds/in^2
 	YY_BREAK
 case 86:
 YY_RULE_SETUP
-#line 276 "Expression.l"
+#line 273 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KSI;                 yylval.quantity.unitStr = yytext; return UNIT; // 1000 x pounds/in^2
 	YY_BREAK
 case 87:
 YY_RULE_SETUP
-#line 277 "Expression.l"
+#line 274 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MPSI;                yylval.quantity.unitStr = yytext; return UNIT; // 1000 ksi
 	YY_BREAK
 case 88:
 YY_RULE_SETUP
-#line 279 "Expression.l"
+#line 276 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Watt;                yylval.quantity.unitStr = yytext; return UNIT; // Watt (kg*m^2/s^3)
 	YY_BREAK
 case 89:
 YY_RULE_SETUP
-#line 280 "Expression.l"
+#line 277 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NanoWatt;            yylval.quantity.unitStr = yytext; return UNIT; // nano Watt
 	YY_BREAK
 case 90:
 YY_RULE_SETUP
-#line 281 "Expression.l"
+#line 278 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroWatt;           yylval.quantity.unitStr = yytext; return UNIT; // micro Watt
 	YY_BREAK
 case 91:
 YY_RULE_SETUP
-#line 282 "Expression.l"
+#line 279 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroWatt;           yylval.quantity.unitStr = yytext; return UNIT; // micro Watt
 	YY_BREAK
 case 92:
 YY_RULE_SETUP
-#line 283 "Expression.l"
+#line 280 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliWatt;           yylval.quantity.unitStr = yytext; return UNIT; // milli Watt
 	YY_BREAK
 case 93:
 YY_RULE_SETUP
-#line 284 "Expression.l"
+#line 281 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloWatt;            yylval.quantity.unitStr = yytext; return UNIT; // kilo Watt
 	YY_BREAK
 case 94:
 YY_RULE_SETUP
-#line 285 "Expression.l"
+#line 282 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::VoltAmpere;          yylval.quantity.unitStr = yytext; return UNIT; // VoltAmpere (kg*m^2/s^3)
 	YY_BREAK
 case 95:
 YY_RULE_SETUP
-#line 287 "Expression.l"
+#line 284 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Volt;                yylval.quantity.unitStr = yytext; return UNIT; // Volt (kg*m^2/A/s^3)
 	YY_BREAK
 case 96:
 YY_RULE_SETUP
-#line 288 "Expression.l"
+#line 285 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloVolt;            yylval.quantity.unitStr = yytext; return UNIT; // kilo Volt
 	YY_BREAK
 case 97:
 YY_RULE_SETUP
-#line 289 "Expression.l"
+#line 286 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliVolt;           yylval.quantity.unitStr = yytext; return UNIT; // milli Volt
 	YY_BREAK
 case 98:
 YY_RULE_SETUP
-#line 291 "Expression.l"
+#line 288 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MegaSiemens;         yylval.quantity.unitStr = yytext; return UNIT; // mega Siemens
 	YY_BREAK
 case 99:
 YY_RULE_SETUP
-#line 292 "Expression.l"
+#line 289 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloSiemens;         yylval.quantity.unitStr = yytext; return UNIT; // kilo Siemens
 	YY_BREAK
 case 100:
 YY_RULE_SETUP
-#line 293 "Expression.l"
+#line 290 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Siemens;             yylval.quantity.unitStr = yytext; return UNIT; // Siemens (A^2*s^3/kg/m^2)
 	YY_BREAK
 case 101:
 YY_RULE_SETUP
-#line 294 "Expression.l"
+#line 291 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliSiemens;        yylval.quantity.unitStr = yytext; return UNIT; // milli Siemens
 	YY_BREAK
 case 102:
 YY_RULE_SETUP
-#line 295 "Expression.l"
+#line 292 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroSiemens;        yylval.quantity.unitStr = yytext; return UNIT; // micro Siemens
 	YY_BREAK
 case 103:
 YY_RULE_SETUP
-#line 296 "Expression.l"
+#line 293 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroSiemens;        yylval.quantity.unitStr = yytext; return UNIT; // micro Siemens
 	YY_BREAK
 case 104:
 YY_RULE_SETUP
-#line 298 "Expression.l"
+#line 295 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Ohm;                 yylval.quantity.unitStr = yytext; return UNIT; // Ohm (kg*m^2/A^2/s^3)
 	YY_BREAK
 case 105:
 YY_RULE_SETUP
-#line 299 "Expression.l"
+#line 296 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloOhm;             yylval.quantity.unitStr = yytext; return UNIT; // kilo Ohm
 	YY_BREAK
 case 106:
 YY_RULE_SETUP
-#line 300 "Expression.l"
+#line 297 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MegaOhm;             yylval.quantity.unitStr = yytext; return UNIT; // mega Ohm
 	YY_BREAK
 case 107:
 YY_RULE_SETUP
-#line 302 "Expression.l"
+#line 299 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Coulomb;             yylval.quantity.unitStr = yytext; return UNIT; // Coulomb (A*s)
 	YY_BREAK
 case 108:
 YY_RULE_SETUP
-#line 304 "Expression.l"
+#line 301 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Tesla;               yylval.quantity.unitStr = yytext; return UNIT; // Tesla (kg/s^2/A)
 	YY_BREAK
 case 109:
 YY_RULE_SETUP
-#line 305 "Expression.l"
+#line 302 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliTesla;          yylval.quantity.unitStr = yytext; return UNIT; // milli Tesla
 	YY_BREAK
 case 110:
 YY_RULE_SETUP
-#line 306 "Expression.l"
+#line 303 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Gauss;               yylval.quantity.unitStr = yytext; return UNIT; // Gauss (1 G = 1e-4 T)
 	YY_BREAK
 case 111:
 YY_RULE_SETUP
-#line 308 "Expression.l"
+#line 305 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Weber;               yylval.quantity.unitStr = yytext; return UNIT; // Weber (kg*m^2/s^2/A)
 	YY_BREAK
 case 112:
 YY_RULE_SETUP
-#line 310 "Expression.l"
+#line 307 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Farad;               yylval.quantity.unitStr = yytext; return UNIT; // Farad (s^4*A^2/m^2/kg)
 	YY_BREAK
 case 113:
 YY_RULE_SETUP
-#line 311 "Expression.l"
+#line 308 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliFarad;          yylval.quantity.unitStr = yytext; return UNIT; // milli Farad
 	YY_BREAK
 case 114:
 YY_RULE_SETUP
-#line 312 "Expression.l"
+#line 309 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroFarad;          yylval.quantity.unitStr = yytext; return UNIT; // micro Farad
 	YY_BREAK
 case 115:
 YY_RULE_SETUP
-#line 313 "Expression.l"
+#line 310 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroFarad;          yylval.quantity.unitStr = yytext; return UNIT; // micro Farad
 	YY_BREAK
 case 116:
 YY_RULE_SETUP
-#line 314 "Expression.l"
+#line 311 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NanoFarad;           yylval.quantity.unitStr = yytext; return UNIT; // nano Farad
 	YY_BREAK
 case 117:
 YY_RULE_SETUP
-#line 315 "Expression.l"
+#line 312 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::PicoFarad;           yylval.quantity.unitStr = yytext; return UNIT; // pico Farad
 	YY_BREAK
 case 118:
 YY_RULE_SETUP
-#line 317 "Expression.l"
+#line 314 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Henry;               yylval.quantity.unitStr = yytext; return UNIT; // Henry (kg*m^2/s^2/A^2)
 	YY_BREAK
 case 119:
 YY_RULE_SETUP
-#line 318 "Expression.l"
+#line 315 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliHenry;          yylval.quantity.unitStr = yytext; return UNIT; // milli Henry
 	YY_BREAK
 case 120:
 YY_RULE_SETUP
-#line 319 "Expression.l"
+#line 316 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroHenry;          yylval.quantity.unitStr = yytext; return UNIT; // micro Henry
 	YY_BREAK
 case 121:
 YY_RULE_SETUP
-#line 320 "Expression.l"
+#line 317 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MicroHenry;          yylval.quantity.unitStr = yytext; return UNIT; // micro Henry)
 	YY_BREAK
 case 122:
 YY_RULE_SETUP
-#line 321 "Expression.l"
+#line 318 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NanoHenry;           yylval.quantity.unitStr = yytext; return UNIT; // nano Henry
 	YY_BREAK
 case 123:
 YY_RULE_SETUP
-#line 323 "Expression.l"
+#line 320 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Joule;               yylval.quantity.unitStr = yytext; return UNIT; // Joule (kg*m^2/s^2)
 	YY_BREAK
 case 124:
 YY_RULE_SETUP
-#line 324 "Expression.l"
+#line 321 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MilliJoule;          yylval.quantity.unitStr = yytext; return UNIT; // milli Joule
 	YY_BREAK
 case 125:
 YY_RULE_SETUP
-#line 325 "Expression.l"
+#line 322 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloJoule;           yylval.quantity.unitStr = yytext; return UNIT; // kilo Joule
 	YY_BREAK
 case 126:
 YY_RULE_SETUP
-#line 326 "Expression.l"
+#line 323 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NewtonMeter;         yylval.quantity.unitStr = yytext; return UNIT; // N*m = Joule
 	YY_BREAK
 case 127:
 YY_RULE_SETUP
-#line 327 "Expression.l"
+#line 324 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::NewtonMilliMeter;    yylval.quantity.unitStr = yytext; return UNIT; // N*mm = milli Joule
 	YY_BREAK
 case 128:
 YY_RULE_SETUP
-#line 328 "Expression.l"
+#line 325 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::VoltAmpereSecond;    yylval.quantity.unitStr = yytext; return UNIT; // V*A*s = Joule
 	YY_BREAK
 case 129:
 YY_RULE_SETUP
-#line 329 "Expression.l"
+#line 326 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::WattSecond;          yylval.quantity.unitStr = yytext; return UNIT; //
 	YY_BREAK
 case 130:
 YY_RULE_SETUP
-#line 330 "Expression.l"
+#line 327 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::WattSecond;          yylval.quantity.unitStr = yytext; return UNIT; // W*s = Joule
 	YY_BREAK
 case 131:
 YY_RULE_SETUP
-#line 331 "Expression.l"
+#line 328 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloWattHour;        yylval.quantity.unitStr = yytext; return UNIT; // 1 kWh = 3.6e6 J
 	YY_BREAK
 case 132:
 YY_RULE_SETUP
-#line 332 "Expression.l"
+#line 329 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::ElectronVolt;        yylval.quantity.unitStr = yytext; return UNIT; // 1 eV = 1.602176634e-19 J
 	YY_BREAK
 case 133:
 YY_RULE_SETUP
-#line 333 "Expression.l"
+#line 330 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloElectronVolt;    yylval.quantity.unitStr = yytext; return UNIT;
 	YY_BREAK
 case 134:
 YY_RULE_SETUP
-#line 334 "Expression.l"
+#line 331 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::MegaElectronVolt;    yylval.quantity.unitStr = yytext; return UNIT;
 	YY_BREAK
 case 135:
 YY_RULE_SETUP
-#line 335 "Expression.l"
+#line 332 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Calorie;             yylval.quantity.unitStr = yytext; return UNIT; // 1 cal = 4.1868 J
 	YY_BREAK
 case 136:
 YY_RULE_SETUP
-#line 336 "Expression.l"
+#line 333 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::KiloCalorie;         yylval.quantity.unitStr = yytext; return UNIT;
 	YY_BREAK
 case 137:
 YY_RULE_SETUP
-#line 338 "Expression.l"
+#line 335 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Degree;              yylval.quantity.unitStr = yytext; return UNIT; // degree         (internal standard angle)
 	YY_BREAK
 case 138:
 YY_RULE_SETUP
-#line 339 "Expression.l"
+#line 336 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Degree;              yylval.quantity.unitStr = yytext; return UNIT; // degree         (internal standard angle)
 	YY_BREAK
 case 139:
 YY_RULE_SETUP
-#line 340 "Expression.l"
+#line 337 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Radian;              yylval.quantity.unitStr = yytext; return UNIT; // radian
 	YY_BREAK
 case 140:
 YY_RULE_SETUP
-#line 341 "Expression.l"
+#line 338 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::Gon;                 yylval.quantity.unitStr = yytext; return UNIT; // gon
 	YY_BREAK
 case 141:
 YY_RULE_SETUP
-#line 342 "Expression.l"
+#line 339 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::AngMinute;           yylval.quantity.unitStr = yytext; return UNIT; // angminute
 	YY_BREAK
 case 142:
 YY_RULE_SETUP
-#line 343 "Expression.l"
+#line 340 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::AngMinute;           yylval.quantity.unitStr = yytext; return UNIT; // angminute U+2032	&prime; &#8242; ′
 	YY_BREAK
 case 143:
 YY_RULE_SETUP
-#line 344 "Expression.l"
+#line 341 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::AngSecond;           yylval.quantity.unitStr = yytext; return UNIT; // angsecond
 	YY_BREAK
 case 144:
 YY_RULE_SETUP
-#line 345 "Expression.l"
+#line 342 "Expression.l"
 COUNTCHARS; yylval.quantity.scaler  = Quantity::AngSecond;           yylval.quantity.unitStr = yytext; return UNIT; // angsecond U+2033	&Prime; &#8243; ″
 	YY_BREAK
 case 145:
 YY_RULE_SETUP
-#line 347 "Expression.l"
+#line 344 "Expression.l"
 COUNTCHARS; yylval.fvalue = num_change(yytext,'.',',');       return yylval.fvalue == 1 ? ONE : NUM;
 	YY_BREAK
 case 146:
 YY_RULE_SETUP
-#line 348 "Expression.l"
+#line 345 "Expression.l"
 COUNTCHARS; yylval.fvalue = num_change(yytext,',','.');       return yylval.fvalue == 1 ? ONE : NUM;
 	YY_BREAK
 case 147:
 YY_RULE_SETUP
-#line 349 "Expression.l"
+#line 346 "Expression.l"
 COUNTCHARS; yylval.fvalue = num_change(yytext,',','.');       return yylval.fvalue == 1 ? ONE : NUM;
 	YY_BREAK
 case 148:
 YY_RULE_SETUP
-#line 350 "Expression.l"
+#line 347 "Expression.l"
 { COUNTCHARS;
                                yylval.ivalue = strtoll( yytext, NULL, 10 );
                                if (yylval.ivalue == std::numeric_limits<long long>::min())
@@ -9598,57 +9595,57 @@ YY_RULE_SETUP
 	YY_BREAK
 case 149:
 YY_RULE_SETUP
-#line 359 "Expression.l"
+#line 356 "Expression.l"
 COUNTCHARS; yylval.constant.fvalue = std::numbers::pi; yylval.constant.name = "pi"; return CONSTANT; // constant pi
 	YY_BREAK
 case 150:
 YY_RULE_SETUP
-#line 360 "Expression.l"
+#line 357 "Expression.l"
 COUNTCHARS; yylval.constant.fvalue = std::numbers::e; yylval.constant.name = "e"; return CONSTANT; // constant e
 	YY_BREAK
 case 151:
 YY_RULE_SETUP
-#line 362 "Expression.l"
+#line 359 "Expression.l"
 COUNTCHARS; yylval.constant.fvalue = 0; yylval.constant.name = "None"; return CONSTANT;
 	YY_BREAK
 case 152:
 YY_RULE_SETUP
-#line 363 "Expression.l"
+#line 360 "Expression.l"
 COUNTCHARS; yylval.constant.fvalue = 1; yylval.constant.name = "True"; return CONSTANT;
 	YY_BREAK
 case 153:
 YY_RULE_SETUP
-#line 364 "Expression.l"
+#line 361 "Expression.l"
 COUNTCHARS; yylval.constant.fvalue = 1; yylval.constant.name = "True"; return CONSTANT;
 	YY_BREAK
 case 154:
 YY_RULE_SETUP
-#line 365 "Expression.l"
+#line 362 "Expression.l"
 COUNTCHARS; yylval.constant.fvalue = 0; yylval.constant.name = "False"; return CONSTANT;
 	YY_BREAK
 case 155:
 YY_RULE_SETUP
-#line 366 "Expression.l"
+#line 363 "Expression.l"
 COUNTCHARS; yylval.constant.fvalue = 0; yylval.constant.name = "False"; return CONSTANT;
 	YY_BREAK
 case 156:
 YY_RULE_SETUP
-#line 368 "Expression.l"
+#line 365 "Expression.l"
 COUNTCHARS; yylval.string = yytext; return CELLADDRESS;
 	YY_BREAK
 case 157:
 YY_RULE_SETUP
-#line 369 "Expression.l"
+#line 366 "Expression.l"
 COUNTCHARS; yylval.string = yytext; return CELLADDRESS;
 	YY_BREAK
 case 158:
 YY_RULE_SETUP
-#line 370 "Expression.l"
+#line 367 "Expression.l"
 COUNTCHARS; yylval.string = yytext; return CELLADDRESS;
 	YY_BREAK
 case 159:
 YY_RULE_SETUP
-#line 372 "Expression.l"
+#line 369 "Expression.l"
 {
                             COUNTCHARS;
                             std::string s = yytext;
@@ -9666,15 +9663,15 @@ YY_RULE_SETUP
 	YY_BREAK
 case 160:
 YY_RULE_SETUP
-#line 387 "Expression.l"
+#line 384 "Expression.l"
 COUNTCHARS; yylval.string = yytext; return IDENTIFIER;
 	YY_BREAK
 case 161:
 YY_RULE_SETUP
-#line 388 "Expression.l"
+#line 385 "Expression.l"
 ECHO;
 	YY_BREAK
-#line 9675 "Expression.lex.c"
+#line 9672 "Expression.lex.c"
 case YY_STATE_EOF(INITIAL):
 	yyterminate();
 
@@ -10806,4 +10803,4 @@ void yyfree (void * ptr , yyscan_t yyscanner)
 
 #define YYTABLES_NAME "yytables"
 
-#line 388 "Expression.l"
+#line 385 "Expression.l"

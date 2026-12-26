@@ -42,8 +42,8 @@ _HEAVY_ORDER = {
     "TestSketcherApp": 5,
     "TestPartApp": 6,
     "TestTechDrawApp": 7,
-    "TestSpreadsheet": 8,
-    "TestAssemblyWorkbench": 9,
+    "TestSpreadsheetApp": 8,
+    "TestAssemblyApp": 9,
     "MeshTestsApp": 10,
 }
 

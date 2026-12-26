@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-
-from __future__ import annotations
+# SPDX-FileNotice: Part of the FreeCAD project.
 
 from typing import Any, List, Tuple, TypeAlias
 
@@ -23,11 +22,9 @@ class ViewProviderAssembly(ViewProvider):
         """
         Return true if the assembly object is currently in edit mode.
         """
-        ...
 
     def getDragger(self) -> SoTransformDragger:
         """Return the assembly dragger coin object."""
-        ...
 
     def isolateComponents(
         self,
@@ -51,14 +48,12 @@ class ViewProviderAssembly(ViewProvider):
                 changing persisted visibility. Joint isolation and transactions cannot clear it;
                 call clearIsolate(True) to exit. Defaults to legacy joint isolation.
         """
-        ...
 
     def clearIsolate(self, selection: bool = False, /) -> None:
         """
         Restores component state. Pass True to also clear user isolation.
         The default clears only legacy joint isolation, preserving user isolation.
         """
-        ...
     EnableMovement: bool
     """Enable moving the parts by clicking and dragging."""
 

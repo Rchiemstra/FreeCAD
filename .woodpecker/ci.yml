@@ -42,7 +42,7 @@
 # the same registry's host-published loopback endpoint, 127.0.0.1:5001. Docker
 # treats 127.0.0.0/8 as an insecure-local registry, avoiding per-daemon LAN-IP
 # insecure-registry config while still keeping pulls auth-free):
-#   127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
+#   127.0.0.1:5001/freecad-ci-deps:24.04-934fce5f1b02
 #       Ubuntu 24.04 + `package/ubuntu/install-apt-packages.sh` apt deps
 #       (Qt6/OCCT/Python3.12-dev/Boost/VTK/PCL/...) + ccache + Ninja + xvfb
 #       + clang + clang-format + python3-pip + git. Dockerfile: package/ubuntu/Dockerfile
@@ -50,8 +50,8 @@
 #       FreeCAD-track BUILD/test step (configure, debug-build, unit, integration,
 #       e2e, release-linux) and as the base for the MCP image. The early lint and
 #       Pixi lock checks use small public images instead.
-#   127.0.0.1:5001/freecad-ci-mcp:24.04-03c0058aadb7
-#       FROM registry-freecad:5000/freecad-ci-deps:24.04-80e76dad4e51 during kaniko builds + COPY (pyproject.toml
+#   127.0.0.1:5001/freecad-ci-mcp:24.04-a6fe5411f73b
+#       FROM registry-freecad:5000/freecad-ci-deps:24.04-934fce5f1b02 during kaniko builds + COPY (pyproject.toml
 #       README.md src addon tests) + `pip install -e ".[dev]"`. Same apt
 #       Qt6/OCCT/libpython3.12 as the deps image -> ABI-compatible with the
 #       build/debug FreeCAD tree, and FreeCADCmd's embedded python3.12 is the SAME
@@ -76,7 +76,7 @@
 #   registry endpoint in insecure-registries, and change image pull references.
 #   :24.04 is repaired even on no-op builds for older PR configurations.
 #   conda-forge image is RETIRED -- core/e2e run against THIS branch's
-#   build/debug FreeCAD (ABI-correct) inside 127.0.0.1:5001/freecad-ci-mcp:24.04-03c0058aadb7.
+#   build/debug FreeCAD (ABI-correct) inside 127.0.0.1:5001/freecad-ci-mcp:24.04-a6fe5411f73b.
 #
 # ---------------------------------------------------------------------------
 # ccache: persistent Docker named volume (no secrets).
@@ -144,7 +144,7 @@
 #     green lie under exit-code-only gating).
 #   * ccache is persistent: release reuses debug's cache in the same run, and
 #     later runs reuse the Docker named volume if Trusted Volumes is enabled.
-#   * 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51 & 127.0.0.1:5001/freecad-ci-mcp:24.04-03c0058aadb7
+#   * 127.0.0.1:5001/freecad-ci-deps:24.04-934fce5f1b02 & 127.0.0.1:5001/freecad-ci-mcp:24.04-a6fe5411f73b
 #     are present in 127.0.0.1:5001 (the .woodpecker/build-images.yml workflow
 #     populates them on push/tag/manual/cron; see the CI-images section above)
 #     and pullable by the agent (the agent daemon can reach
@@ -308,7 +308,7 @@ steps:
   # Standalone ASan + UBSan + LSan probes (tests/standalone): requires only g++
   # from the deps image (no FreeCAD build), so it runs alongside configure.
   - name: freecad-sanitizer-probes
-    image: &freecad_ci_deps_image 127.0.0.1:5001/freecad-ci-deps:24.04-80e76dad4e51
+    image: &freecad_ci_deps_image 127.0.0.1:5001/freecad-ci-deps:24.04-934fce5f1b02
     pull: true
     depends_on: [freecad-lint, ci-images-ready]
     commands:
@@ -520,7 +520,7 @@ steps:
       - sh ci/woodpecker/freecad-mcp-sidecar-integration.sh
 
   # Cross-track: needs THIS branch's build/debug FreeCAD AND the MCP package
-  # installed into the image's site-packages. freecad-ci-mcp:24.04-03c0058aadb7 has NO built
+  # installed into the image's site-packages. freecad-ci-mcp:24.04-a6fe5411f73b has NO built
   # FreeCAD, so FreeCADCmd is invoked by ABSOLUTE path from the workspace build
   # tree ($CI_WORKSPACE/build/debug/bin/FreeCADCmd) -- a relative path would
   # resolve under tools/mcp/freecad-mcp/ after the `cd`. Verifies the
@@ -528,7 +528,7 @@ steps:
   # FreeCADCmd) by grepping the PREFLIGHT_OK sentinel -- FreeCADCmd's exit
   # code is not trusted to flag an import failure.
   - name: freecad-mcp-load-preflight
-    image: &freecad_ci_mcp_image 127.0.0.1:5001/freecad-ci-mcp:24.04-03c0058aadb7
+    image: &freecad_ci_mcp_image 127.0.0.1:5001/freecad-ci-mcp:24.04-a6fe5411f73b
     pull: true
     depends_on: [freecad-debug-build, freecad-mcp-unit-tests]
     commands:

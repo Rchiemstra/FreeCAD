@@ -8,6 +8,7 @@ add_executable(Part_tests_run
         CollaborativeBooleanOperation.cpp
         CollaborativeBooleanPreparation.cpp
         CollaborativeSweepFilletOperations.cpp
+        BSplineCurveBiArcs.cpp
         FaceMakerBullseye.cpp
         FaceMakerUnified.cpp
         FeatureChamfer.cpp
@@ -30,9 +31,12 @@ add_executable(Part_tests_run
         PartFeatures.cpp
         PartTestHelpers.cpp
         PreviewExtension.cpp
+        PropertyLinkElementReferences.cpp
         PropertyTopoShape.cpp
         ShapeCacheIsolatedRecompute.cpp
         SignalHandlerRestore.cpp
+        SignalException.cpp
+        Tools.cpp
         TopoDS_Shape.cpp
         TopoShape.cpp
         TopoShapeCache.cpp
@@ -45,6 +49,7 @@ add_executable(Part_tests_run
 )
 
 set(PartTestData_Files
+        brepfiles/countersink_cone.brep
         brepfiles/cylinder1.brep
         brepfiles/helix1.brep
         brepfiles/interference25158-body.brep

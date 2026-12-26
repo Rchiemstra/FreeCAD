@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include <App/DocumentObjectExtension.h>
 #include <App/ExtensionPython.h>
 #include <App/PropertyLinks.h>
@@ -150,6 +152,7 @@ protected:
     void initBase(bool force);
 
     void handleLegacyTangentPlaneOrientation();
+    void warnIfMovedByLegacyLineDirection();
 
 public:
     void updateAttacherVals(bool base = false) const;
@@ -170,6 +173,7 @@ private:
     // to preserve Placement on open, even if that offset had never been applied.
     bool _offsetAppliedRestored = false;
     mutable int _active = -1;
+    std::optional<Base::Placement> _restoredPlacement;
 };
 
 

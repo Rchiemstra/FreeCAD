@@ -36,6 +36,8 @@
 #include <mutex>
 #include <utility>
 
+#include <QVector>
+
 #include <App/ElementMap.h>
 
 #include <Mod/Part/PartGlobal.h>
@@ -93,9 +95,6 @@ public:
         /// TopoDS_Shape
         TopTools_IndexedMapOfShape shapes;
 
-        /// One-to-one corresponding TopoShape to each child TopoDS_Shape
-        std::vector<TopoShape> topoShapes;
-
         /// Caches the OCCT ancestor shape maps, e.g.
         ///     Cache::shapeAncestryCache[TopAbs_FACE].ancestors[TopAbs_EDGE]
         /// stores an OCCT TopTools_IndexedDataMapOfShapeListOfShape that can return a list of
@@ -105,7 +104,6 @@ public:
         TopoShape _getTopoShape(const TopoShape& parent, int index);
 
     public:
-        void clear();
         TopoShape getTopoShape(const TopoShape& parent, int index);
         std::vector<TopoShape> getTopoShapes(const TopoShape& parent);
         /// The caller holds the cacheMutex of the owner.
@@ -130,9 +128,6 @@ public:
     bool hasElementMap() const;
     void setElementMap(const Data::ElementMapPtr& elementMap);
     TopLoc_Location getSubLocation() const;
-
-    /// Drop the sub shapes that belong to an older element map.
-    void clearSubShapes();
 
     Ancestry& getAncestry(TopAbs_ShapeEnum type);
     int countShape(TopAbs_ShapeEnum type);

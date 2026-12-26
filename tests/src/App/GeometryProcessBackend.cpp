@@ -103,7 +103,7 @@ class ApplicationGeometryBackendEnvironment: public ::testing::Environment
 public:
     void TearDown() override
     {
-        if (App::Application::GetARGC() != 0) {
+        if (App::Application::isInitialized()) {
             App::Internal::GeometryProcessBackendTestAccess::stop(
                 App::GetApplication().geometryJobManager()
             );

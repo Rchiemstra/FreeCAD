@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-FileNotice: Part of the FreeCAD project.
+
 from SketcherTests.TestConstraintPreselectionGui import SketcherGuiTestCases
 from SketcherTests.TestDistanceLabelExtensionGui import TestDistanceLabelExtensionGui
 from SketcherTests.TestConstraintCommandsGui import TestConstraintCommandsGui
@@ -14,6 +16,9 @@ from SketcherTests.TestViewSectionGui import TestViewSectionGui
 from SketcherTests.TestSketchReferenceRepairGui import TestSketchReferenceRepairGui
 from SketcherTests.TestSketchEditCleanGui import TestSketchEditCleanGui, TestEditDatumWithVisibleFeature
 from SketcherTests.TestSketchClipboardGui import TestSketchClipboardGui
+from SketcherTests.TestCarbonCopyModelTreeDragging import TestCarbonCopyModelTreeDragging
+from SketcherTests.TestConvertToNURBSGui import TestConvertToNURBSGui
+from SketcherTests.TestAttachmentSupport import TestSketchAttachmentSupport
 
 # Use the module so that code checkers don't complain (flake8)
 (
@@ -34,5 +39,8 @@ from SketcherTests.TestSketchClipboardGui import TestSketchClipboardGui
     and TestSketchEditCleanGui
     and TestEditDatumWithVisibleFeature
     and TestSketchClipboardGui
+    and TestCarbonCopyModelTreeDragging
+    and TestConvertToNURBSGui
+    and TestSketchAttachmentSupport
     else False
 )

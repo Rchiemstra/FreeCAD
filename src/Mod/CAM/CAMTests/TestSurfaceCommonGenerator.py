@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-# SPDX-FileCopyrightText: 2025 Dimitrios Pana <dimitriospana75@gmail.com>
+# SPDX-FileCopyrightText: 2025 Dimitrios Pana
 # SPDX-FileNotice: Part of the FreeCAD project.
 
 ################################################################################
@@ -88,6 +88,15 @@ class TestSurfaceCommon(PathTestUtils.PathTestBase):
         cutter = make_ocl_cutter("ballend", 10.0)
         self.assertIsNotNone(cutter)
         self.assertAlmostEqual(cutter.getDiameter(), 10.0)
+
+    def test01b_create_lollipop(self):
+        """A lollipop cuts with its ball, so OCL models it as a ball-nose cutter."""
+        from Path.Base.Generator.surface_common import make_ocl_cutter
+
+        cutter = make_ocl_cutter("Lollipop", 6.35, edge_height=5.92)
+        self.assertIsNotNone(cutter)
+        self.assertIn("BallCutter", type(cutter).__name__)
+        self.assertAlmostEqual(cutter.getDiameter(), 6.35)
 
     def test02_create_bullnose(self):
         """

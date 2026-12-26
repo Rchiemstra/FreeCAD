@@ -189,7 +189,7 @@ SYNC_API_SITES: dict[str, tuple[int, str]] = {
         "pre-existing sync call in FreeCAD-start code; not yet migrated to the async document API",
     ),
     "src/Mod/BIM/bimcommands/BimArchUtils.py||FreeCAD.ActiveDocument.recompute()": (
-        7,
+        6,
         "pre-existing sync call in FreeCAD-start code; not yet migrated to the async document API",
     ),
     "src/Mod/BIM/bimcommands/BimBox.py||self.doc.recompute()": (
@@ -557,7 +557,7 @@ SYNC_API_SITES: dict[str, tuple[int, str]] = {
         "pre-existing sync call in FreeCAD-start code; not yet migrated to the async document API",
     ),
     "src/Mod/CAM/Path/Op/Gui/Base.py||FreeCAD.ActiveDocument.recompute()": (
-        7,
+        4,
         "pre-existing sync call in FreeCAD-start code; not yet migrated to the async document API",
     ),
     "src/Mod/CAM/Path/Op/Gui/CircularHoleBase.py||FreeCAD.ActiveDocument.recompute()": (
@@ -600,7 +600,7 @@ SYNC_API_SITES: dict[str, tuple[int, str]] = {
         2,
         "pre-existing sync call in FreeCAD-start code; not yet migrated to the async document API",
     ),
-    "src/Mod/CAM/Path/Tool/shape/doc.py||FreeCAD.closeDocument(self._doc.Name)": (
+    "src/Mod/CAM/Path/Tool/shape/doc.py||FreeCAD.closeDocument(doc.Name)": (
         1,
         "FreeCAD.closeDocument() on a transient shape-doc helper; no completion callback path available",
     ),

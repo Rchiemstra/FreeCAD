@@ -32,7 +32,9 @@ class E57Launchers(unittest.TestCase):
         googletest = third / "libE57Format/test/extern/googletest"
         googletest.mkdir(parents=True, exist_ok=True)
         (googletest / "CMakeLists.txt").write_text(
-            "project(gtest LANGUAGES CXX)\nadd_library(gtest_main STATIC stub.cpp)\n")
+            "project(gtest LANGUAGES CXX)\n"
+            "add_library(gtest_main STATIC stub.cpp)\n"
+            "add_library(GTest::gtest ALIAS gtest_main)\n")
         (googletest / "stub.cpp").write_text("int gtest_stub() { return 0; }\n")
         (googletest / "include").mkdir(exist_ok=True)
         prefix, marker, _ = (ROOT / "CMakeLists.txt").read_text().partition("# include local modules")

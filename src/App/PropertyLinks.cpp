@@ -1,28 +1,26 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-FileCopyrightText: 2002 Jürgen Riegel
+// SPDX-FileNotice: Part of the FreeCAD project.
 
-/***************************************************************************
- *   Copyright (c) 2002 Jürgen Riegel <juergen.riegel@web.de>              *
- *                                                                         *
- *   This file is part of the FreeCAD CAx development system.              *
- *                                                                         *
- *   This library is free software; you can redistribute it and/or         *
- *   modify it under the terms of the GNU Library General Public           *
- *   License as published by the Free Software Foundation; either          *
- *   version 2 of the License, or (at your option) any later version.      *
- *                                                                         *
- *   This library  is distributed in the hope that it will be useful,      *
- *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
- *   GNU Library General Public License for more details.                  *
- *                                                                         *
- *   You should have received a copy of the GNU Library General Public     *
- *   License along with this library; see the file COPYING.LIB. If not,    *
- *   write to the Free Software Foundation, Inc., 59 Temple Place,         *
- *   Suite 330, Boston, MA  02111-1307, USA                                *
- *                                                                         *
- ***************************************************************************/
+/******************************************************************************
+ *                                                                            *
+ *   FreeCAD is free software: you can redistribute it and/or modify          *
+ *   it under the terms of the GNU Lesser General Public License as           *
+ *   published by the Free Software Foundation, either version 2.1            *
+ *   of the License, or (at your option) any later version.                   *
+ *                                                                            *
+ *   FreeCAD is distributed in the hope that it will be useful,               *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty              *
+ *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.                  *
+ *   See the GNU Lesser General Public License for more details.              *
+ *                                                                            *
+ *   You should have received a copy of the GNU Lesser General Public         *
+ *   License along with FreeCAD. If not, see https://www.gnu.org/licenses     *
+ *                                                                            *
+ ******************************************************************************/
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <iterator>
 #include <mutex>
@@ -37,6 +35,7 @@
 #include <Base/Console.h>
 #include <Base/Exception.h>
 #include <Base/Interpreter.h>
+#include <Base/FileInfo.h>
 #include <Base/Reader.h>
 #include <Base/Writer.h>
 #include <Base/Tools.h>
@@ -3978,6 +3977,7 @@ public:
     App::Document* pcDoc {nullptr};
     std::weak_ptr<Internal::CollaborationServiceLifetimeGate> documentGate;
     std::set<PropertyXLink*> links;
+    std::atomic<bool> remoteOpenRefused {false};
 
     static std::string getDocPath(const char* filename,
                                   App::Document* pDoc,
@@ -4089,7 +4089,7 @@ public:
         }
         if (inserted) {
             try {
-                info->init(objName, l, knownDocument);
+                info->init(pDoc, objName, l, knownDocument);
             }
             catch (...) {
                 info->deinit(true);
@@ -4102,11 +4102,7 @@ public:
         else if (!info->attachedDocument()) {
             const QString fullpath = info->getFullPath();
             if (!fullpath.isEmpty()
-                && App::GetApplication().addPendingDocument(
-                       fullpath.toUtf8().constData(),
-                       objName,
-                       l->testFlag(PropertyLinkBase::LinkAllowPartial))
-                    == 0) {
+                && info->addPendingDocument(pDoc, objName, l) == 0) {
                 if (const auto access = findOpenDocument(fullpath)) {
                     info->attach(access->document());
                 }
@@ -4225,7 +4221,7 @@ public:
         return pcDoc;
     }
 
-    void init(const char* objName, PropertyXLink* l, App::Document* knownDocument)
+    void init(const App::Document* owner, const char* objName, PropertyXLink* l, App::Document* knownDocument)
     {
         App::Application& app = App::GetApplication();
         // NOLINTBEGIN
@@ -4257,10 +4253,47 @@ public:
                 }
             }
             FC_LOG("document pending " << filePath());
-            app.addPendingDocument(fullpath.toUtf8().constData(),
-                                   objName,
-                                   l->testFlag(PropertyLinkBase::LinkAllowPartial));
+            addPendingDocument(owner, objName, l);
         }
+    }
+
+    /**
+     * @brief Queues the linked document for opening while the owner document is restored.
+     *
+     * A document on a network host other than the owner's is never opened automatically, because
+     * merely checking for its existence may send the user's credentials to that host.
+     *
+     * @return The result of App::Application::addPendingDocument(), or 0 if nothing was queued.
+     */
+    int addPendingDocument(const App::Document* owner, const char* objName, const PropertyXLink* l)
+    {
+        const QString fullpath(getFullPath());
+        if (!isOnPermittedHost(fullpath, owner)) {
+            if (App::GetApplication().isRestoring() && !remoteOpenRefused.exchange(true)) {
+                FC_WARN(
+                    "Not automatically opening linked document '"
+                    << fullpath.toUtf8().constData()
+                    << "' on a different network host; open it manually to restore its links"
+                );
+            }
+            return 0;
+        }
+        return App::GetApplication().addPendingDocument(
+            fullpath.toUtf8().constData(),
+            objName,
+            l->testFlag(PropertyLinkBase::LinkAllowPartial)
+        );
+    }
+
+    static bool isOnPermittedHost(const QString& fullpath, const App::Document* owner)
+    {
+        const Base::FileInfo target(fullpath.toUtf8().constData());
+        if (!target.isNetworkPath()) {
+            return true;
+        }
+        const std::string targetHost = target.networkHost();
+        return !targetHost.empty() && owner
+            && targetHost == Base::FileInfo(owner->getFileNameSnapshot()).networkHost();
     }
 
     void attach(Document* doc, bool requireExactDocument = false)
@@ -4287,10 +4320,11 @@ public:
                 link->restoreLink(target->object(), *doc);
             }
             else if (doc->testStatus(App::Document::PartialDoc)) {
-                App::GetApplication().addPendingDocument(doc->FileName.getValue(),
+                const auto filename = doc->getFileNameSnapshot();
+                App::GetApplication().addPendingDocument(filename.c_str(),
                                                          link->objectName.c_str(),
                                                          false);
-                FC_WARN("reloading partial document '" << doc->FileName.getValue()
+                FC_WARN("reloading partial document '" << filename
                                                        << "' due to object " << link->objectName);
             }
             else {
@@ -4344,7 +4378,7 @@ public:
 
     static void restoreDocument(const App::Document& doc)
     {
-        auto path = getFullPath(doc.FileName.getValue());
+        auto path = getFullPath(doc.getFileNameSnapshot().c_str());
         DocInfoPtr info;
         {
             std::lock_guard<std::recursive_mutex> guard(xlinkRegistryMutex);
@@ -6904,16 +6938,7 @@ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
             && obj->getDocument() != owner->getDocument()
             && obj->testStatus(ObjectStatus::Remove)
             && atomicPresentationMutationAdmissionHeldFor(*obj->getDocument())) {
-            for (auto prop = _PropDeps.begin(); prop != _PropDeps.end();) {
-                if (prop->first.second != obj) {
-                    ++prop;
-                    continue;
-                }
-                if (!prop->second) {
-                    obj->_removeBackLinkProp(getName(), owner, prop->first.first.c_str());
-                }
-                prop = _PropDeps.erase(prop);
-            }
+            removePropDeps(obj, owner);
             _XLinks.erase(obj->getFullName());
             _Deps.erase(it);
             owner->clearOutListCache();
@@ -6931,6 +6956,7 @@ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
             obj->_removeBackLinkProp(getName(), owner);
         }
         _Deps.erase(it);
+        removePropDeps(obj, owner);
         onRemoveDep(obj);
         hasSetValue();
         return;
@@ -6948,14 +6974,7 @@ void PropertyXLinkContainer::breakLink(App::DocumentObject* obj, bool clear)
             key->_removeBackLink(owner);
         }
     }
-    for (auto& [pair, hidden] : _PropDeps) {
-        auto& propName = pair.first;
-        auto* source = pair.second;
-        if (!hidden && source && source->isAttachedToDocument()) {
-            source->_removeBackLinkProp(getName(), owner, propName.c_str());
-        }
-    }
-    _PropDeps.clear();
+    removePropDeps(nullptr, owner);
     _XLinks.clear();
     _Deps.clear();
 }
@@ -7088,17 +7107,7 @@ void PropertyXLinkContainer::aboutToSetChildValue(App::Property& prop)
         // The next dependency walk would call into the freed object.
         if (obj) {
             auto* owner = freecad_cast<DocumentObject*>(getContainer());
-            for (auto it = _PropDeps.begin(); it != _PropDeps.end();) {
-                if (it->first.second != obj) {
-                    ++it;
-                    continue;
-                }
-                if (!it->second && owner && owner->isAttachedToDocument()
-                    && obj->isAttachedToDocument()) {
-                    obj->_removeBackLinkProp(getName(), owner, it->first.first.c_str());
-                }
-                it = _PropDeps.erase(it);
-            }
+            removePropDeps(obj, owner && owner->isAttachedToDocument() ? owner : nullptr);
         }
     }
 }
@@ -7294,19 +7303,27 @@ void PropertyXLinkContainer::clearDeps()
                 obj->_removeBackLinkProp(getName(), owner);
             }
         }
-        for (auto& [pair, hidden] : _PropDeps) {
-            auto& propName = pair.first;
-            auto* source = pair.second;
-            if (!hidden && source && source->isAttachedToDocument()) {
-                source->_removeBackLinkProp(getName(), owner, propName.c_str());
-            }
-        }
     }
 
+    removePropDeps(nullptr, owner->testStatus(ObjectStatus::Destroy) ? nullptr : owner);
     _Deps.clear();
-    _PropDeps.clear();
     _XLinks.clear();
     _LinkRestored = false;
+}
+
+void PropertyXLinkContainer::removePropDeps(DocumentObject* obj, DocumentObject* owner)
+{
+    std::erase_if(_PropDeps, [name = getName(), obj, owner](auto const& kv) {
+        auto const& [pair, hidden] = kv;
+        DocumentObject* dep = pair.second;
+        if (obj && dep != obj) {
+            return false;
+        }
+        if (owner && !hidden && dep && dep->isAttachedToDocument()) {
+            dep->_removeBackLinkProp(name, owner, pair.first.c_str());
+        }
+        return true;
+    });
 }
 
 void PropertyXLinkContainer::getLinks(std::vector<App::DocumentObject*>& objs,

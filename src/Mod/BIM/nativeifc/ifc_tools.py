@@ -73,13 +73,15 @@ PRESERVED_BUILDINGPART_PROPERTIES = {"Height", "LevelOffset"}
 
 
 def ifc_schema_name(ifcfile):
-    """Return the IFC schema name (e.g. 'IFC4') without accessing wrapped_data.
+    """Return the full IFC schema name (e.g. 'IFC4X3_ADD2') without accessing wrapped_data.
+
+    ``ifcfile.schema`` is not used: it drops the addendum and returns 'IFC4X3'.
 
     Falls back to ``wrapped_data.schema_name()`` for ifcopenshell < 0.9 so the
     current CI pin keeps working.  Do not call this with ``None``.
     """
     try:
-        return ifcfile.schema
+        return ifcfile.schema_identifier
     except AttributeError:
         return ifcfile.wrapped_data.schema_name()
 
@@ -223,8 +225,8 @@ def setup_project(proj, filename, shapemode, silent):
     if "Schema" not in proj.PropertiesList:
         proj.addProperty("App::PropertyEnumeration", "Schema", "Base", locked=True)
     # bug in FreeCAD - to avoid a crash, pre-populate the enum with one value
-    proj.Schema = [ifcfile.schema]
-    proj.Schema = ifcfile.schema
+    proj.Schema = [ifc_schema_name(ifcfile)]
+    proj.Schema = ifc_schema_name(ifcfile)
     proj.Schema = ifcopenshell.ifcopenshell_wrapper.schema_names()
     return ifcfile, project, full
 
@@ -393,7 +395,8 @@ def create_children(
         result.extend(create_child(obj, child))
     assign_groups(children)
     # TEST: mark new objects to recompute
-    QtCore.QTimer.singleShot(0, lambda: recompute([get_object(c) for c in children]))
+    objs = [get_object(c) for c in children]
+    QtCore.QTimer.singleShot(0, lambda: recompute(objs))
     return result
 
 
@@ -1007,7 +1010,7 @@ def get_ifc_classes(obj, baseclass):
     if not ifcfile:
         return [baseclass]
     classes = []
-    schema = ifcfile.schema
+    schema = ifc_schema_name(ifcfile)
     schema = ifcopenshell.ifcopenshell_wrapper.schema_by_name(schema)
     try:
         declaration = schema.declaration_by_name(baseclass)
@@ -1481,7 +1484,7 @@ def get_ifctype(obj):
     if hasattr(obj, "IfcType") and obj.IfcType != "Undefined":
         return "Ifc" + obj.IfcType.replace(" ", "")
     dtype = Draft.getType(obj)
-    if dtype in ["App::Part", "Part::Compound", "Array"]:
+    if dtype in ["App::Part", "Array"]:
         return "IfcElementAssembly"
     if dtype in ["App::DocumentObjectGroup"]:
         return "IfcGroup"
@@ -1850,7 +1853,10 @@ def recompute(children):
     doc = None
     for c in children:
         if c:
-            c.touch()
+            try:
+                c.touch()
+            except ReferenceError:
+                continue
             doc = c.Document
     if doc:
         doc.recompute()

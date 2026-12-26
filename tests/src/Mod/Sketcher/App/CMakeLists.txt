@@ -8,6 +8,7 @@ add_executable(Sketcher_tests_run
         SketcherTestHelpers.cpp
         SketchObject.cpp
         SketchObjectChanges.cpp
+        SketchObjectCoincidence.cpp
         SketchObjectSymmetric.cpp
 )
 

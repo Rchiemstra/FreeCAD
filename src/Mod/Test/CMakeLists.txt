@@ -5,32 +5,33 @@
 SET(Test_SRCS
     __init__.py
     Init.py
-    BaseTests.py
-    FreeCADInitTests.py
+    TestBase.py
+    TestFreeCADInit.py
     AutoSaverStress.py
     RunAutoSaverStress.py
+    TestDocument.py
+    TestGuiDocument.py
+    TestMetadata.py
+    TestStringHasher.py
+    TestMenu.py
+    TestRecompute.py
+    TestGuiRecompute.py
     TestExpressionDiagnostics.py
     TestExpressionDiagnosticsGui.py
     TestViewProxyPersistenceGui.py
     TestCoreGuiLinkSelection.py
     TestCoreGuiPropertyUses.py
-    Document.py
-    GuiDocument.py
     TestQuarterViewGui.py
-    Metadata.py
-    StringHasher.py
-    Menu.py
-    Recompute.py
-    GuiRecompute.py
     TestApp.py
     TestLinkArrayTransactions.py
     TestLinkSuppression.py
     TestIntPairList.py
     TestGui.py
+    TestGroupVisibilityRestoreGui.py
     TestPySideUic.py
-    UnicodeTests.py
-    UnitTests.py
-    Workbench.py
+    TestUnicode.py
+    TestUnits.py
+    TestWorkbench.py
     unittestgui.py
     testmakeWireString.py
     TestCrashReporter.py
@@ -45,6 +46,7 @@ SET(Test_SRCS
     TestSelectionVisual.py
     TestCornerAxisCrossVisual.py
     TestViewProviderLink.py
+    TestTaskDialogGate.py
 )
 
 SET(TestData_SRCS
@@ -81,6 +83,10 @@ ADD_CUSTOM_TARGET(Test ALL
     DEPENDS TestSources
     SOURCES ${Test_SRCS} ${TestData_SRCS}
 )
+
+# Keep imports from FreeCAD-start working under the renamed GUI helper.
+configure_file(TestGuiRecompute.py "${CMAKE_BINARY_DIR}/Mod/Test/GuiRecompute.py" COPYONLY)
+install(FILES TestGuiRecompute.py DESTINATION Mod/Test RENAME GuiRecompute.py)
 
 fc_copy_sources(Test "${CMAKE_BINARY_DIR}/Mod/Test" ${Test_SRCS} ${TestData_SRCS})
 

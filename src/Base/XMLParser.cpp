@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
 #include "XMLParser.h"
 
 #include <iostream>
@@ -31,6 +33,27 @@ using namespace XERCES_CPP_NAMESPACE;
 
 namespace
 {
+
+#if defined(FREECAD_PERSISTENCE_TEST_API)
+thread_local void (*writeCallbackForTest)(void*) = nullptr;
+thread_local void* writeContextForTest = nullptr;
+
+class FileFormatTarget final: public LocalFileFormatTarget
+{
+public:
+    using LocalFileFormatTarget::LocalFileFormatTarget;
+
+    void writeChars(const XMLByte* bytes, XMLSize_t count, XMLFormatter* formatter) override
+    {
+        if (writeCallbackForTest) {
+            writeCallbackForTest(writeContextForTest);
+        }
+        LocalFileFormatTarget::writeChars(bytes, count, formatter);
+    }
+};
+#else
+using FileFormatTarget = LocalFileFormatTarget;
+#endif
 
 /**
  * Custom error handler, stores errors and fatal errors,
@@ -111,11 +134,6 @@ private:
 };
 
 
-void InitXercesC()
-{
-    XMLPlatformUtils::Initialize();
-}
-
 std::unique_ptr<Base::XMLElement> toXMLElement(DOMNode* document)
 {
     auto element = std::make_unique<Base::XMLElement>();
@@ -157,7 +175,7 @@ void toDOMDocument(const Base::XMLElement& source, DOMElement* root)
         );
     }
     if (!source.content.empty()) {
-        root->setTextContent(XStr(source.content.c_str()).unicodeForm());
+        root->setTextContent(XUTF8Str(source.content.c_str()).unicodeForm());
     }
     for (const auto& child : source.children) {
         auto* childNode = root->getOwnerDocument()->createElement(
@@ -210,6 +228,17 @@ void saveDocumentToTarget(DOMDocument* doc, XMLFormatTarget* myFormTarget)
 
 namespace Base
 {
+#if defined(FREECAD_PERSISTENCE_TEST_API)
+namespace Internal
+{
+BaseExport void setXMLWriteCallbackForTest(void (*callback)(void*), void* context)
+{
+    writeCallbackForTest = callback;
+    writeContextForTest = context;
+}
+}  // namespace Internal
+#endif
+
 std::unique_ptr<XMLElement> XMLElement::clone() const
 {
     auto result = std::make_unique<XMLElement>();
@@ -230,7 +259,7 @@ std::unique_ptr<XMLElement> XMLElement::clone() const
 std::unique_ptr<XMLElement> ParseXMLFile(const fs::path& path)
 {
     try {
-        InitXercesC();
+        XMLTools::initialize();
 
 #if defined(FC_OS_WIN32)
         std::wstring name = path.wstring();
@@ -241,6 +270,7 @@ std::unique_ptr<XMLElement> ParseXMLFile(const fs::path& path)
 #endif
 
         XercesDOMParser parser;
+        XMLTools::disableEntities(parser);
         DOMTreeErrorReporter errReporter {};
         parser.setErrorHandler(&errReporter);
         parser.parse(inputSource);
@@ -281,7 +311,7 @@ std::unique_ptr<XMLElement> ParseXMLFile(const fs::path& path)
 void SaveXMLFile(const fs::path& path, const XMLElement& xmlTree)
 {
     try {
-        InitXercesC();
+        XMLTools::initialize();
 
         DOMImplementation* impl = DOMImplementationRegistry::getDOMImplementation(
             XUTF8StrLiteral("Core LS").unicodeForm()
@@ -295,9 +325,9 @@ void SaveXMLFile(const fs::path& path, const XMLElement& xmlTree)
 #if defined(FC_OS_WIN32)
         std::wstring name = path.wstring();
         // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        LocalFileFormatTarget myFormTarget {reinterpret_cast<const XMLCh*>(name.c_str())};
+        FileFormatTarget myFormTarget {reinterpret_cast<const XMLCh*>(name.c_str())};
 #else
-        LocalFileFormatTarget myFormTarget {LocalFileFormatTarget(path.string().c_str())};
+        FileFormatTarget myFormTarget {path.string().c_str()};
 #endif
 
         ::saveDocumentToTarget(doc, &myFormTarget);
@@ -317,7 +347,7 @@ std::optional<std::vector<std::string>> CheckXMLDocument(
 )
 {
     try {
-        InitXercesC();
+        XMLTools::initialize();
 
         DOMImplementation* impl = DOMImplementationRegistry::getDOMImplementation(
             XUTF8StrLiteral("Core LS").unicodeForm()

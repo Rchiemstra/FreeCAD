@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <utility>
 
 #include "ProgressBar.h"
 #include "MainWindow.h"
@@ -55,21 +56,22 @@ struct SequencerBarPrivate
     QString text;
     std::atomic<bool> guiThread;
     std::mutex stateMutex;
-    std::atomic<unsigned> startedSteps {0};
     int updateInterval {100};  // milliseconds
+    // Incremented when a step starts and when an operation ends
+    std::atomic<unsigned> run {0};
 
-    // Runs a change of a worker thread on the thread of the progress bar. It is
-    // dropped when another step was started since: the bar, the event filter and
-    // the status text then belong to that step.
-    template<typename Change>
-    void queueForCurrentStep(Change change)
+    // Queues an update of the running step for the GUI thread. An update that is
+    // delivered after another step was started or after the operation has ended is
+    // dropped: the bar, the event filter and the status text then belong to that
+    // step, or were reset by the end of the operation.
+    template<typename Func>
+    void postUpdate(Func&& update)
     {
-        const unsigned step = startedSteps;
         QMetaObject::invokeMethod(
             bar,
-            [this, step, change] {
-                if (startedSteps == step) {
-                    change();
+            [this, posted = run.load(), update = std::forward<Func>(update)]() {
+                if (posted == run.load()) {
+                    update();
                 }
             },
             Qt::QueuedConnection
@@ -166,12 +168,12 @@ void SequencerBar::startStep()
 {
     QThread* currentThread = QThread::currentThread();
     QThread* thr = d->bar->thread();  // this is the main thread
-    ++d->startedSteps;
+    ++d->run;
     if (thr != currentThread) {
         d->guiThread = false;
         d->progressTime.start();
         d->checkAbortTime.start();
-        d->queueForCurrentStep([this, steps = (int)nTotalSteps] {
+        d->postUpdate([this, steps = (int)nTotalSteps] {
             // the previous step may not have come to its clean-up
             d->bar->resetEx();
             d->bar->aboutToHide();
@@ -198,7 +200,7 @@ void SequencerBar::startStep()
 
 void SequencerBar::stopStep()
 {
-    d->queueForCurrentStep([this] { d->bar->aboutToHide(); });
+    d->postUpdate([this] { d->bar->aboutToHide(); });
 }
 
 void SequencerBar::checkAbort()
@@ -269,7 +271,7 @@ void SequencerBar::setProgress(size_t step)
     QThread* currentThread = QThread::currentThread();
     QThread* thr = d->bar->thread();  // this is the main thread
     if (thr != currentThread) {
-        d->queueForCurrentStep([this] { d->bar->show(); });
+        d->postUpdate([this] { d->bar->show(); });
     }
     else {
         d->bar->show();
@@ -283,6 +285,19 @@ void SequencerBar::setUpdateInterval(int ms)
     d->updateInterval = ms;
 }
 
+void SequencerBar::refresh()
+{
+    if (d->bar->thread() != QThread::currentThread()) {
+        return;
+    }
+    // same rate as the updates of the progress bar
+    if (d->progressTime.elapsed() > d->updateInterval) {
+        d->progressTime.restart();
+        d->bar->resetObserveEventFilter();
+        qApp->processEvents();
+    }
+}
+
 void SequencerBar::setValue(int step)
 {
     QThread* currentThread = QThread::currentThread();
@@ -293,7 +308,7 @@ void SequencerBar::setValue(int step)
         if (elapsed >= d->updateInterval) {
             d->progressTime.restart();
             if (thr != currentThread) {
-                d->queueForCurrentStep([this] { d->bar->setValueEx(d->bar->value() + 1); });
+                d->postUpdate([this] { d->bar->setValueEx(d->bar->value() + 1); });
             }
             else {
                 d->bar->setValueEx(d->bar->value() + 1);
@@ -306,7 +321,7 @@ void SequencerBar::setValue(int step)
         if (elapsed >= d->updateInterval) {
             d->progressTime.restart();
             if (thr != currentThread) {
-                d->queueForCurrentStep([this, step] {
+                d->postUpdate([this, step] {
                     d->bar->setValueEx(step);
                     if (d->bar->isVisible()) {
                         showRemainingTime();
@@ -340,7 +355,7 @@ void SequencerBar::showRemainingTime()
         txt = d->text;
     }
     // More than 5 percent complete or more than 5 secs have elapsed.
-    if (progress * 20 > totalSteps || elapsed > 5000) {
+    if (progress > 0 && (progress * 20 > totalSteps || elapsed > 5000)) {
         int rest = (int)((double)totalSteps / progress * elapsed) - elapsed;
 
         // more than 1 secs have elapsed and at least 100 ms are remaining
@@ -351,12 +366,7 @@ void SequencerBar::showRemainingTime()
             QString status = QStringLiteral("%1\t[%2]").arg(txt, remain);
 
             if (thr != currentThread) {
-                QMetaObject::invokeMethod(
-                    getMainWindow(),
-                    "showMessage",
-                    Qt::/*Blocking*/ QueuedConnection,
-                    Q_ARG(QString, status)
-                );
+                d->postUpdate([status]() { getMainWindow()->showMessage(status); });
             }
             else {
                 getMainWindow()->showMessage(status);
@@ -373,8 +383,10 @@ void SequencerBar::resetData()
     }
     QThread* currentThread = QThread::currentThread();
     QThread* thr = d->bar->thread();  // this is the main thread
+    // updates of this operation that are still queued must not be applied anymore
+    ++d->run;
     if (thr != currentThread) {
-        d->queueForCurrentStep([this, guiThread = d->guiThread.load()] {
+        d->postUpdate([this, guiThread = d->guiThread.load()] {
             d->bar->resetEx();
             d->bar->aboutToHide();
             d->bar->leaveControlEvents(guiThread);
@@ -711,7 +723,15 @@ bool ProgressBar::eventFilter(QObject* o, QEvent* e)
                 return true;
             } break;
 
+            // Claim the key so that it arrives as a key press and is handled above
+            // instead of triggering a shortcut.
+            case QEvent::ShortcutOverride: {
+                e->accept();
+                return true;
+            } break;
+
             // ignore all these events
+            case QEvent::Shortcut:
             case QEvent::KeyRelease:
             case QEvent::Enter:
             case QEvent::Leave:

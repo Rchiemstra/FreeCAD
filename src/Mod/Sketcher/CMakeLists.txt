@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-FileNotice: Part of the FreeCAD project.
 
 disable_occt8_deprecation_warnings()
 
@@ -59,6 +60,9 @@ if(BUILD_GUI)
           SketcherTests/TestSketchReferenceRepairGui.py
           SketcherTests/TestSketchEditCleanGui.py
           SketcherTests/TestSketchClipboardGui.py
+          SketcherTests/TestCarbonCopyModelTreeDragging.py
+          SketcherTests/TestConvertToNURBSGui.py
+          SketcherTests/TestAttachmentSupport.py
     )
 endif(BUILD_GUI)
 

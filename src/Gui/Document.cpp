@@ -3247,6 +3247,44 @@ bool Document::askIfSavingFailed(const QString& error)
     return false;
 }
 
+static bool isOlderVersion(const App::Document* doc)
+{
+    const char* docVersion = doc->getProgramVersion();
+    const bool hasVersionString = !Base::Tools::isNullOrEmpty(docVersion);
+
+    int docMajor = 0;
+    int docMinor = 0;
+    bool hasVersion = false;
+    if (hasVersionString) {
+        std::string versionStr(docVersion);
+        size_t dotPos = versionStr.find('.');
+        if (dotPos != std::string::npos) {
+            try {
+                docMajor = std::stoi(versionStr.substr(0, dotPos));
+                docMinor = std::stoi(versionStr.substr(dotPos + 1));
+                hasVersion = true;
+            }
+            catch (const std::exception&) {
+                hasVersion = false;
+            }
+        }
+    }
+
+    auto config = App::Application::Config();
+    int currentMajor = 0;
+    int currentMinor = 0;
+    if (config.contains("BuildVersionMajor") && config.contains("BuildVersionMinor")) {
+        currentMajor = std::stoi(config["BuildVersionMajor"]);
+        currentMinor = std::stoi(config["BuildVersionMinor"]);
+    }
+    else {
+        return false;
+    }
+
+    return !hasVersion || (docMajor < currentMajor)
+        || (docMajor == currentMajor && docMinor < currentMinor);
+}
+
 bool Document::warnIfOlderVersion(bool& saveAsHandled)
 {
     // Skip warning if no GUI (headless/scripted mode)
@@ -3261,32 +3299,14 @@ bool Document::warnIfOlderVersion(bool& saveAsHandled)
         return true;
     }
 
-    // Get document version info
-    const char* docVersion = d->_pcDocument->getProgramVersion();
-    const bool hasVersionString = !Base::Tools::isNullOrEmpty(docVersion);
+    if (isOlderVersion(d->_pcDocument)) {
+        const char* docVersion = d->_pcDocument->getProgramVersion();
+        const bool hasVersionString = !Base::Tools::isNullOrEmpty(docVersion);
 
-    // Parse document version string like "1.0R39319 (Git)" or "0.21R33694 (Git)"
-    // hasVersion is true only if the string is present AND parses as major.minor.
-    // Unrecognised strings like "pre-0.14" still display in the dialog but cannot
-    // be compared numerically, so they are treated as older versions.
-    int docMajor = 0, docMinor = 0;
-    const bool hasVersion = hasVersionString
-        && std::sscanf(docVersion, "%d.%d", &docMajor, &docMinor) == 2;
+        auto config = App::Application::Config();
+        int currentMajor = std::stoi(config["BuildVersionMajor"]);
+        int currentMinor = std::stoi(config["BuildVersionMinor"]);
 
-    // Get current FreeCAD version
-    auto config = App::Application::Config();
-    int currentMajor = 0, currentMinor = 0;
-    if (config.count("BuildVersionMajor") && config.count("BuildVersionMinor")) {
-        currentMajor = std::stoi(config["BuildVersionMajor"]);
-        currentMinor = std::stoi(config["BuildVersionMinor"]);
-    }
-    else {
-        return true;
-    }
-
-    // Warn if the document was created with an older version or has no version info
-    if (!hasVersion || (docMajor < currentMajor)
-        || (docMajor == currentMajor && docMinor < currentMinor)) {
         QMessageBox msgBox(getMainWindow());
         msgBox.setWindowTitle(QObject::tr("File Created with Older FreeCAD Version"));
         msgBox.setIcon(QMessageBox::Warning);
@@ -3336,6 +3356,7 @@ bool Document::warnIfOlderVersion(bool& saveAsHandled)
 }
 
 /// Save the document
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool Document::save()
 {
     if (d->_pcDocument->isSaved()) {
@@ -3392,6 +3413,11 @@ bool Document::save()
                     dmap.clear();
                     dmap[getDocument()] = getDocument()->mustExecute();
                 }
+            }
+
+            if (docs.size() == 1 && docs.front() == getDocument() && !isModified()
+                && !isOlderVersion(getDocument())) {
+                return true;
             }
 
             if (!checkCanonicalPath(dmap)) {
@@ -3592,6 +3618,12 @@ void Document::saveAll()
         if (!gdoc) {
             continue;
         }
+
+        // Simplified skip check based on PR review
+        if (!gdoc->isModified() && doc->isSaved() && !isOlderVersion(doc)) {
+            continue;
+        }
+
         if (!doc->isSaved()) {
             if (!gdoc->saveAs()) {
                 break;
@@ -3638,7 +3670,7 @@ void Document::saveAll()
                 getMainWindow(),
                 QObject::tr("Failed to save document")
                     + QStringLiteral(": %1").arg(QString::fromUtf8(doc->getName())),
-                QString::fromLatin1(e.what())
+                QString::fromUtf8(e.what())
             );
             break;
         }
@@ -4299,6 +4331,7 @@ MDIView* Document::createView(const Base::Type& typeId, CreateViewMode mode)
         // without having been docked before.
         if (mode != CreateViewMode::Clone) {
             getMainWindow()->addWindow(view3D);
+            getDocument()->setStatus(App::Document::HiddenDoc, false);
         }
 
         view3D->getViewer()->redraw();
