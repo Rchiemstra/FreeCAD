@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -4031,6 +4032,27 @@ TEST_F(CloseAllDocumentsTest, quitRefusalKeepsRecoverySchedulableAndLaterCloseSu
         const auto deadline = std::chrono::steady_clock::now()
             + tests::scaledTimeout(std::chrono::seconds(10));
         while (current->executionLane() && !current->executionLane()->isIdle()
+               && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        current = App::GetApplication().getDocument(firstName.c_str());
+        if (!current || !current->executionLane()) {
+            return;
+        }
+        auto lane = current->executionLane()->shared_from_this();
+        if (lane->isClosingOrShuttingDown()) {
+            return;
+        }
+        std::future<void> released;
+        try {
+            released = lane->postToOwner([] {});
+        }
+        catch (const App::DocumentWouldBlock&) {
+            return;
+        }
+        while (!lane->isClosingOrShuttingDown()
+               && released.wait_for(std::chrono::seconds(0)) != std::future_status::ready
                && std::chrono::steady_clock::now() < deadline) {
             QCoreApplication::processEvents(QEventLoop::AllEvents);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
