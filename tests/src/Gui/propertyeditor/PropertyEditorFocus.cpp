@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include <limits>
+
 #include <QAbstractItemDelegate>
 #include <QAbstractSpinBox>
 #include <QApplication>
@@ -974,6 +976,9 @@ private Q_SLOTS:
         spinBox.setLocale(QLocale::c());
         spinBox.setDecimals(16);
         QCOMPARE(spinBox.textFromValue(1.2345678901234567), QStringLiteral("1.234567890123457"));
+        spinBox.setDecimals(std::numeric_limits<double>::max_digits10);
+        QCOMPARE(spinBox.textFromValue(100000.0), QLocale().toString(100000.0, 'g', 16));
+        QCOMPARE(spinBox.textFromValue(0.0001), QLocale().toString(0.0001, 'g', 16));
     }
 };
 

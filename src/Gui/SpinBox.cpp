@@ -647,10 +647,12 @@ QString DoubleSpinBox::textFromValue(double value) const
 {
     // Qt's default formatting acts weird with floats (e.g. 6.7876564999999998)
     // Using 'g' + 16 sig digs to keeps it clean and readable
-    if (decimals() == std::numeric_limits<double>::max_digits10) {
-        return QLocale().toString(value, 'g', QLocale::FloatingPointShortest);
+    const QString text = QLocale().toString(value, 'g', 16);
+    if (decimals() != std::numeric_limits<double>::max_digits10
+        || QLocale().toDouble(text) == value) {
+        return text;
     }
-    return QLocale().toString(value, 'g', 16);
+    return QLocale().toString(value, 'g', std::numeric_limits<double>::max_digits10);
 }
 
 void DoubleSpinBox::resizeEvent(QResizeEvent* event)
