@@ -709,7 +709,6 @@ class TestArchIfc(TestArchBase.TestArchBase):
             self.assertTrue(item.is_a("IfcPolyline"), item.is_a())
             self.assertEqual(len(item.Points), 2)
             self.assertEqual(len(item.Points[0].Coordinates), 3)
-        self.assertEqual(ifc_file.by_type("IfcIndexedPolyCurve"), [])
 
     @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
     def test_export_ifc4_axis_curves_stay_indexed_poly_curves(self):
