@@ -118,6 +118,11 @@ if(TARGET MeasureGui)
     target_link_libraries(Gui_tests_run PRIVATE MeasureGui)
 endif()
 
+if(TARGET SpreadsheetGui)
+    target_sources(Gui_tests_run PRIVATE SpreadsheetPropertiesDialog.cpp)
+    target_link_libraries(Gui_tests_run PRIVATE Spreadsheet SpreadsheetGui)
+endif()
+
 if(TARGET CAMSimulator)
     target_compile_definitions(Gui_tests_run PRIVATE FREECAD_TEST_CAM_SIMULATOR)
     target_link_libraries(Gui_tests_run PRIVATE CAMSimulator)
