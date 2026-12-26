@@ -27,6 +27,7 @@ import tempfile
 import unittest
 
 import Arch
+import Draft
 import FreeCAD as App
 from bimtests import TestArchBase
 from draftutils import params
@@ -672,3 +673,71 @@ class TestArchIfc(TestArchBase.TestArchBase):
                 doc_grp.SetString("prefCompany", old_company)
             else:
                 doc_grp.RemString("prefCompany")
+
+    def _export_axis_curves(self, objs, name, schema):
+        """Export objs with the given schema and return (file, axis curve items)."""
+        prefs = exportIFC.getPreferences()
+        prefs["SCHEMA"] = schema
+        ifc_path = self._temp_ifc_path(name)
+        exportIFC.export(objs, ifc_path, preferences=prefs)
+        ifc_file = ifcopenshell.open(ifc_path)
+        items = []
+        for rep in ifc_file.by_type("IfcShapeRepresentation"):
+            if rep.RepresentationIdentifier == "Axis":
+                items.extend(rep.Items)
+        return ifc_file, items
+
+    def _make_axis_objects(self):
+        line = Draft.makeLine(App.Vector(0, 0, 0), App.Vector(2000, 0, 0))
+        wall = Arch.makeWall(line, width=200, height=3000)
+        beam = Arch.makeStructure(length=2000, width=200, height=300)
+        beam.Nodes = [App.Vector(0, 1000, 0), App.Vector(2000, 1000, 0)]
+        self.document.recompute()
+        return wall, beam
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_ifc2x3_axis_curves_are_polylines(self):
+        """IFC2X3 export of a wall on a line and a beam writes IfcPolyline axes only."""
+        wall, beam = self._make_axis_objects()
+
+        ifc_file, items = self._export_axis_curves([wall, beam], "axis_ifc2x3.ifc", "IFC2X3")
+
+        self.assertEqual(ifc_file.schema, "IFC2X3")
+        self.assertEqual(len(ifc_file.by_type("IfcWall")) + len(ifc_file.by_type("IfcBeam")), 2)
+        self.assertGreaterEqual(len(items), 2)
+        for item in items:
+            self.assertTrue(item.is_a("IfcPolyline"), item.is_a())
+            self.assertEqual(len(item.Points), 2)
+            self.assertEqual(len(item.Points[0].Coordinates), 3)
+        self.assertEqual(ifc_file.by_type("IfcIndexedPolyCurve"), [])
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_ifc4_axis_curves_stay_indexed_poly_curves(self):
+        """IFC4 export keeps writing IfcIndexedPolyCurve for axis curves."""
+        wall, beam = self._make_axis_objects()
+
+        ifc_file, items = self._export_axis_curves([wall, beam], "axis_ifc4.ifc", "IFC4")
+
+        self.assertEqual(ifc_file.schema, "IFC4")
+        self.assertGreaterEqual(len(items), 2)
+        for item in items:
+            self.assertTrue(item.is_a("IfcIndexedPolyCurve"), item.is_a())
+        self.assertEqual(ifc_file.by_type("IfcPolyline"), [])
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_create_curve_closed_wire_ifc2x3_repeats_first_point(self):
+        """A closed 2D wire becomes a closed IfcPolyline under IFC2X3."""
+        import Part
+
+        wire = Part.makePolygon(
+            [App.Vector(0, 0, 0), App.Vector(1, 0, 0), App.Vector(1, 1, 0), App.Vector(0, 0, 0)]
+        )
+        ifc2 = ifcopenshell.file(schema="IFC2X3")
+        curve2 = exportIFC.createCurve(ifc2, wire)
+        self.assertTrue(curve2.is_a("IfcPolyline"))
+        self.assertEqual(len(curve2.Points), 4)
+        self.assertEqual(curve2.Points[0].Coordinates, curve2.Points[-1].Coordinates)
+
+        ifc4 = ifcopenshell.file(schema="IFC4")
+        curve4 = exportIFC.createCurve(ifc4, wire)
+        self.assertTrue(curve4.is_a("IfcIndexedPolyCurve"))

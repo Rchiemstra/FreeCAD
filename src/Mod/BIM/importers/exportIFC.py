@@ -1880,7 +1880,7 @@ def buildAddress(obj, ifcfile):
 
 
 def createCurve(ifcfile, wire, scaling=1.0):
-    """creates an IfcIndexdPolyCurve from a wire
+    """creates an IfcIndexedPolyCurve (IfcPolyline for IFC2X3) from a wire
     if possible, or defects to createCurveWithArcs"""
 
     if wire.ShapeType != "Wire":
@@ -1891,6 +1891,12 @@ def createCurve(ifcfile, wire, scaling=1.0):
     verts = [v.Point for v in wire.Vertexes]
     if scaling != 1:
         verts = [v.multiply(scaling) for v in verts]
+    if ifcfile.schema == "IFC2X3":
+        # IfcIndexedPolyCurve and IfcCartesianPointList3D only exist from IFC4 on
+        if wire.isClosed() and verts:
+            verts = verts + [verts[0]]
+        pts = [ifcfile.createIfcCartesianPoint(tuple(v)) for v in verts]
+        return ifcfile.createIfcPolyline(pts)
     verts = tuple([tuple(v) for v in verts])
     pts = ifcfile.createIfcCartesianPointList3D(verts)
     idc = ifcfile.createIfcIndexedPolyCurve(pts, None, None)
