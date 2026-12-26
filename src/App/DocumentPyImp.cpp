@@ -2262,7 +2262,7 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                     if (!PyArg_ParseTuple(args, "|d:wait", &timeoutSecs)) {
                         return nullptr;
                     }
-                    if (!std::isfinite(timeoutSecs) || timeoutSecs > 86'400.0) {
+                    if (!std::isfinite(timeoutSecs) || timeoutSecs > 86400.0) {
                         PyErr_SetString(
                             PyExc_ValueError,
                             "timeout must be finite and at most 86400 seconds, or negative to wait "
