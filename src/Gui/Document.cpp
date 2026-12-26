@@ -4022,6 +4022,7 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
             if (!guiDocument) {
                 return;
             }
+            guiDocument->catchUpIdleLivePresentation();
             for (auto* mdiView : guiDocument->getMDIViews()) {
                 if (auto* view3D = freecad_cast<View3DInventor*>(mdiView)) {
                     view3D->viewAll();

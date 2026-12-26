@@ -1191,13 +1191,11 @@ class TestGuiDocument(unittest.TestCase):
                 self.assertFalse(restored_doc.HiddenCylinder.ViewObject.Visibility)
 
                 def cameraIsFitted():
-                    view.fitAll()
-                    FreeCADGui.updateGui()
                     position = view.getCameraNode().position.getValue().getValue()
                     return sum(abs(component) for component in position) > 10.0
 
                 self.assertTrue(
-                    self._processEventsUntil(cameraIsFitted, timeout=15.0),
+                    self._processEventsUntil(cameraIsFitted),
                     view.getCamera(),
                 )
             finally:
