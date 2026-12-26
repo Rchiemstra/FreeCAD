@@ -57,8 +57,6 @@ from importers import exportIFCHelper
 from importers import exportIFCStructuralTools
 from importers.importIFCHelper import dd2dms
 
-PARAMS = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/BIM")
-
 # Templates and other definitions ****
 # Specific FreeCAD <-> IFC slang translations
 translationtable = {
@@ -248,12 +246,7 @@ def getPreferences():
         print("Could not retrieve IfcOpenShell version. Version is set to {}".format(ifcos_version))
 
     # set schema
-    if hasattr(ifcopenshell, "schema_identifier"):
-        schema = ifcopenshell.schema_identifier
-    else:
-        # v0.6 onwards allows one to set our own schema
-        schema = PARAMS.GetString("DefaultIfcExportVersion", "IFC4")
-    preferences["SCHEMA"] = schema
+    preferences["SCHEMA"] = ArchIFCSchema.get_ifc_version()
 
     return preferences
 
@@ -718,7 +711,7 @@ def export(exportList, filename, colors=None, preferences=None):
             groups[obj.Name] = [o.Name for o in obj.Group]
             continue
 
-        if ifctype not in ArchIFCSchema.IfcProducts:
+        if ifctype not in ArchIFCSchema.get_ifc_products(ifcfile.schema):
             ifctype = "IfcBuildingElementProxy"
 
         # getting the representation
@@ -1887,7 +1880,7 @@ def buildAddress(obj, ifcfile):
 
 
 def createCurve(ifcfile, wire, scaling=1.0):
-    """creates an IfcIndexdPolyCurve from a wire
+    """creates an IfcIndexedPolyCurve (IfcPolyline for IFC2X3) from a wire
     if possible, or defects to createCurveWithArcs"""
 
     if wire.ShapeType != "Wire":
@@ -1898,6 +1891,12 @@ def createCurve(ifcfile, wire, scaling=1.0):
     verts = [v.Point for v in wire.Vertexes]
     if scaling != 1:
         verts = [v.multiply(scaling) for v in verts]
+    if ifcfile.schema == "IFC2X3":
+        # IfcIndexedPolyCurve and IfcCartesianPointList3D only exist from IFC4 on
+        if wire.isClosed() and verts:
+            verts = verts + [verts[0]]
+        pts = [ifcfile.createIfcCartesianPoint(tuple(v)) for v in verts]
+        return ifcfile.createIfcPolyline(pts)
     verts = tuple([tuple(v) for v in verts])
     pts = ifcfile.createIfcCartesianPointList3D(verts)
     idc = ifcfile.createIfcIndexedPolyCurve(pts, None, None)
@@ -2636,7 +2635,7 @@ def createProduct(
         kwargs["Elevation"] = obj.Placement.Base.z * preferences["SCALE_FACTOR"]
     # in some cases object have wrong ifctypes, thus set it
     # https://forum.freecad.org/viewtopic.php?f=39&t=50085
-    if ifctype not in ArchIFCSchema.IfcProducts:
+    if ifctype not in ArchIFCSchema.get_ifc_products(ifcfile.schema):
         # print("Wrong IfcType: IfcBuildingElementProxy is used. {}".format(ifctype))
         ifctype = "IfcBuildingElementProxy"
     # print("createProduct: {}".format(ifctype))

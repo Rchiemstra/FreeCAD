@@ -31,13 +31,35 @@ Provides the data as IfcContexts, IfcProducts and IfcTypes.
 
 import json
 import os
+from functools import lru_cache
 
 import FreeCAD
 
 from draftutils import params
 
 ifcVersions = ["IFC4", "IFC2X3"]
-IfcVersion = ifcVersions[params.get_param_arch("IfcVersion")]
+
+
+def get_ifc_version():
+    """Return the configured IFC schema version from Mod/Arch preferences."""
+    version_index = params.get_param_arch("IfcVersion")
+    if isinstance(version_index, int) and 0 <= version_index < len(ifcVersions):
+        return ifcVersions[version_index]
+    return ifcVersions[0]
+
+
+@lru_cache(maxsize=None)
+def get_ifc_products(schema):
+    """Return the IFC products table for the given schema version."""
+    with open(
+        os.path.join(
+            FreeCAD.getResourceDir(), "Mod", "BIM", "Presets", "ifc_products_" + schema + ".json"
+        )
+    ) as f:
+        return json.load(f)
+
+
+IfcVersion = get_ifc_version()
 
 with open(
     os.path.join(
@@ -46,12 +68,7 @@ with open(
 ) as f:
     IfcContexts = json.load(f)
 
-with open(
-    os.path.join(
-        FreeCAD.getResourceDir(), "Mod", "BIM", "Presets", "ifc_products_" + IfcVersion + ".json"
-    )
-) as f:
-    IfcProducts = json.load(f)
+IfcProducts = get_ifc_products(IfcVersion)
 
 with open(
     os.path.join(

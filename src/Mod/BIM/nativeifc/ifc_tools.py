@@ -28,6 +28,7 @@ from PySide import QtCore
 import FreeCAD
 import Arch
 import ArchBuildingPart
+import ArchIFCSchema
 import Draft
 from . import report_missing_ifcopenshell
 
@@ -232,8 +233,8 @@ def setup_project(proj, filename, shapemode, silent):
 def create_ifcfile():
     """Creates a new, empty IFC document"""
 
-    ifcfile = api_run("project.create_file")
-    project = api_run("root.create_entity", ifcfile, ifc_class="IfcProject")
+    schema = ArchIFCSchema.get_ifc_version()
+    ifcfile = api_run("project.create_file", version=schema)
     param = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Document")
     user = param.GetString("prefAuthor", "")
     user = user.split("<")[0].strip()
@@ -265,6 +266,17 @@ def create_ifcfile():
         application_identifier=application,
         version=version,
     )
+    if schema == "IFC2X3" and not (person and organisation):
+        person = person or api_run(
+            "owner.add_person", ifcfile, identification="", family_name="", given_name=""
+        )
+        api_run(
+            "owner.add_person_and_organisation",
+            ifcfile,
+            person=person,
+            organisation=organisation or freecadorg,
+        )
+    project = api_run("root.create_entity", ifcfile, ifc_class="IfcProject")
     # context
     model3d = api_run("context.add_context", ifcfile, context_type="Model")
     plan = api_run("context.add_context", ifcfile, context_type="Plan")
