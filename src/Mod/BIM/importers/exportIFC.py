@@ -711,7 +711,7 @@ def export(exportList, filename, colors=None, preferences=None):
             groups[obj.Name] = [o.Name for o in obj.Group]
             continue
 
-        if ifctype not in ArchIFCSchema.IfcProducts:
+        if ifctype not in ArchIFCSchema.get_ifc_products(ifcfile.schema):
             ifctype = "IfcBuildingElementProxy"
 
         # getting the representation
@@ -2635,7 +2635,7 @@ def createProduct(
         kwargs["Elevation"] = obj.Placement.Base.z * preferences["SCALE_FACTOR"]
     # in some cases object have wrong ifctypes, thus set it
     # https://forum.freecad.org/viewtopic.php?f=39&t=50085
-    if ifctype not in ArchIFCSchema.IfcProducts:
+    if ifctype not in ArchIFCSchema.get_ifc_products(ifcfile.schema):
         # print("Wrong IfcType: IfcBuildingElementProxy is used. {}".format(ifctype))
         ifctype = "IfcBuildingElementProxy"
     # print("createProduct: {}".format(ifctype))

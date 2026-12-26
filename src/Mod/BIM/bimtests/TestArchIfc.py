@@ -740,3 +740,43 @@ class TestArchIfc(TestArchBase.TestArchBase):
         ifc4 = ifcopenshell.file(schema="IFC4")
         curve4 = exportIFC.createCurve(ifc4, wire)
         self.assertTrue(curve4.is_a("IfcIndexedPolyCurve"))
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_export_pipe_switched_to_ifc2x3_uses_proxy(self):
+        """A pipe created for IFC4 exports as IfcBuildingElementProxy in IFC2X3."""
+        arch_grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Arch")
+        had_ifc_version = arch_grp.GetInt("IfcVersion", -999) != -999
+        old_ifc_version = params.get_param_arch("IfcVersion")
+
+        try:
+            params.set_param_arch("IfcVersion", 1)  # IFC2X3
+            pipe = Arch.makePipe(diameter=200, length=1000, name="IFC2X3Pipe")
+            # A pipe created while IFC4 was active has IfcType "Pipe Segment".
+            pipe.IfcType = "Pipe Segment"
+            self.document.recompute()
+
+            ifc_path = self._temp_ifc_path("pipe_ifc2x3.ifc")
+            exportIFC.export([pipe], ifc_path)
+            exported_file = ifcopenshell.open(ifc_path)
+            self.assertEqual(exported_file.schema, "IFC2X3")
+            proxies = exported_file.by_type("IfcBuildingElementProxy")
+            self.assertEqual([proxy.Name for proxy in proxies], [pipe.Label])
+
+            product = exportIFC.createProduct(
+                exported_file,
+                pipe,
+                "IfcPipeSegment",
+                ifcopenshell.guid.new(),
+                exported_file.by_type("IfcOwnerHistory")[0],
+                pipe.Label,
+                "",
+                None,
+                None,
+                exportIFC.getPreferences(),
+            )
+            self.assertTrue(product.is_a("IfcBuildingElementProxy"))
+        finally:
+            if had_ifc_version:
+                arch_grp.SetInt("IfcVersion", old_ifc_version)
+            else:
+                arch_grp.RemInt("IfcVersion")

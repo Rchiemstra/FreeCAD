@@ -31,6 +31,7 @@ Provides the data as IfcContexts, IfcProducts and IfcTypes.
 
 import json
 import os
+from functools import lru_cache
 
 import FreeCAD
 
@@ -47,6 +48,17 @@ def get_ifc_version():
     return ifcVersions[0]
 
 
+@lru_cache(maxsize=None)
+def get_ifc_products(schema):
+    """Return the IFC products table for the given schema version."""
+    with open(
+        os.path.join(
+            FreeCAD.getResourceDir(), "Mod", "BIM", "Presets", "ifc_products_" + schema + ".json"
+        )
+    ) as f:
+        return json.load(f)
+
+
 IfcVersion = get_ifc_version()
 
 with open(
@@ -56,12 +68,7 @@ with open(
 ) as f:
     IfcContexts = json.load(f)
 
-with open(
-    os.path.join(
-        FreeCAD.getResourceDir(), "Mod", "BIM", "Presets", "ifc_products_" + IfcVersion + ".json"
-    )
-) as f:
-    IfcProducts = json.load(f)
+IfcProducts = get_ifc_products(IfcVersion)
 
 with open(
     os.path.join(
