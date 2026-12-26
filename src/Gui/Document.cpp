@@ -3104,20 +3104,89 @@ bool Document::isActive() const
     return d->_isActive;
 }
 
-static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
+namespace
 {
-    std::map<QString, std::vector<App::Document*>> paths;
+struct SaveEntry
+{
+    App::Internal::DocumentLifetimeHandle handle;
+    App::DocumentIdentity identity;
+    std::string name;
+    bool mustExecute {false};
+};
+
+struct CanonicalPathDocument
+{
+    App::DocumentIdentity identity;
+    QString displayName;
+    QString fileName;
+};
+
+void reportCanonicalPathUnavailable()
+{
+    FC_ERR("Cannot check document paths because a document is unavailable");
+}
+
+void reportSaveDocumentUnavailable(const char* prefix, const std::string& name)
+{
+    FC_ERR(prefix << " '" << name << "' because it is no longer available");
+}
+
+QString formatCanonicalDocumentName(const App::Document& doc)
+{
+    if (doc.Label.getStrValue() == doc.getName()) {
+        return QString::fromUtf8(doc.getName());
+    }
+    return QStringLiteral("%1 (%2)").arg(
+        QString::fromUtf8(doc.Label.getValue()),
+        QString::fromUtf8(doc.getName())
+    );
+}
+
+bool prepareSaveEntries(const std::vector<std::string>& names, std::vector<SaveEntry>& entries)
+{
+    const auto handles = App::Internal::DocumentLifetimeHandle::snapshot(App::GetApplication());
+    entries.clear();
+    entries.reserve(names.size());
+    for (const auto& name : names) {
+        const auto found = std::find_if(
+            handles.begin(),
+            handles.end(),
+            [&name](const auto& handle) { return handle.name() == name; }
+        );
+        auto access = found != handles.end() ? found->admit() : nullptr;
+        if (!access) {
+            reportCanonicalPathUnavailable();
+            return false;
+        }
+        auto* document = access->document();
+        entries.push_back(SaveEntry {
+            *found,
+            access->identity(),
+            std::string(document->getName()),
+            document->mustExecute()});
+    }
+    return true;
+}
+
+bool checkCanonicalPath(const std::vector<SaveEntry>& selected)
+{
+    auto isSelected = [&selected](const App::DocumentIdentity& identity) {
+        for (const auto& entry : selected) {
+            if (entry.identity == identity) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::map<QString, std::vector<CanonicalPathDocument>> paths;
     bool warn = false;
-    std::vector<std::unique_ptr<App::Internal::DocumentLifetimeAdmission>> admissions;
     for (const auto& handle : App::Internal::DocumentLifetimeHandle::snapshot(App::GetApplication())) {
         auto access = handle.admit();
         if (!access) {
-            FC_ERR("Cannot check document paths because a document is unavailable");
+            reportCanonicalPathUnavailable();
             return false;
         }
-        admissions.push_back(std::move(access));
-    }
-    for (const auto& access : admissions) {
         auto* doc = access->document();
         const QString fileName = QString::fromUtf8(doc->FileName.getValue());
         if (fileName.isEmpty()) {
@@ -3128,72 +3197,71 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
         if (path.isEmpty()) {
             path = QDir::cleanPath(info.absoluteFilePath());
         }
-        auto& d = paths[path];
-        d.push_back(doc);
-        if (!warn && d.size() > 1) {
-            if (docs.contains(d.front()) || docs.contains(d.back())) {
-                warn = true;
+        auto& group = paths[path];
+        group.push_back(CanonicalPathDocument {
+            access->identity(),
+            formatCanonicalDocumentName(*doc),
+            fileName});
+        if (!warn && group.size() > 1) {
+            for (const auto& candidate : group) {
+                if (isSelected(candidate.identity)) {
+                    warn = true;
+                    break;
+                }
             }
         }
     }
     if (!warn) {
         return true;
     }
+
     QString msg;
     QTextStream ts(&msg);
     ts << QObject::tr("Identical physical path detected. It may cause unwanted overwrite of existing document!\n\n")
        << QObject::tr("Are you sure you want to continue?");
 
-    auto docName = [](App::Document* doc) -> QString {
-        if (doc->Label.getStrValue() == doc->getName()) {
-            return QString::fromUtf8(doc->getName());
-        }
-        return QStringLiteral("%1 (%2)").arg(
-            QString::fromUtf8(doc->Label.getValue()),
-            QString::fromUtf8(doc->getName())
-        );
-    };
     int count = 0;
-    for (auto& v : paths) {
-        if (v.second.size() <= 1) {
+    for (const auto& [physicalPath, group] : paths) {
+        if (group.size() <= 1) {
             continue;
         }
-        for (auto doc : v.second) {
-            if (docs.contains(doc)) {
-                FC_WARN("Physical path: " << v.first.toUtf8().constData());
-                for (auto d : v.second) {
-                    FC_WARN(
-                        "  Document: " << docName(d).toUtf8().constData() << ": "
-                                       << d->FileName.getValue()
-                    );
-                }
-                if (count == 3) {
-                    ts << "\n\n" << QObject::tr("Check report view for more…");
-                }
-                else if (count < 3) {
-                    ts << "\n\n"
-                       << QObject::tr("Physical path:") << ' ' << v.first << "\n"
-                       << QObject::tr("Document:") << ' ' << docName(doc) << "\n  "
-                       << QObject::tr("Path:") << ' ' << QString::fromUtf8(doc->FileName.getValue());
-                    for (auto d : v.second) {
-                        if (d == doc) {
-                            continue;
-                        }
-                        ts << "\n"
-                           << QObject::tr("Document:") << ' ' << docName(d) << "\n  "
-                           << QObject::tr("Path:") << ' '
-                           << QString::fromUtf8(d->FileName.getValue());
-                    }
-                }
-                ++count;
+        const CanonicalPathDocument* selectedDoc = nullptr;
+        for (const auto& doc : group) {
+            if (isSelected(doc.identity)) {
+                selectedDoc = &doc;
                 break;
             }
         }
+        if (!selectedDoc) {
+            continue;
+        }
+        FC_WARN("Physical path: " << physicalPath.toUtf8().constData());
+        for (const auto& doc : group) {
+            FC_WARN("  Document: " << doc.displayName.toUtf8().constData() << ": "
+                                   << doc.fileName.toUtf8().constData());
+        }
+        if (count == 3) {
+            ts << "\n\n" << QObject::tr("Check report view for more…");
+        }
+        else if (count < 3) {
+            ts << "\n\n"
+               << QObject::tr("Physical path:") << ' ' << physicalPath << "\n"
+               << QObject::tr("Document:") << ' ' << selectedDoc->displayName << "\n  "
+               << QObject::tr("Path:") << ' ' << selectedDoc->fileName;
+            for (const auto& doc : group) {
+                if (doc.identity == selectedDoc->identity) {
+                    continue;
+                }
+                ts << "\n"
+                   << QObject::tr("Document:") << ' ' << doc.displayName << "\n  "
+                   << QObject::tr("Path:") << ' ' << doc.fileName;
+            }
+        }
+        ++count;
     }
-    // The warning may run a nested event loop.  It owns only the formatted
-    // text, so release document admissions before showing it.
+    // The warning may run a nested event loop. All document admissions were
+    // released above and only formatted text crosses the dialog.
     paths.clear();
-    admissions.clear();
     int ret = QMessageBox::warning(
         getMainWindow(),
         QObject::tr("Identical physical path"),
@@ -3203,17 +3271,22 @@ static bool checkCanonicalPath(const std::map<App::Document*, bool>& docs)
     );
     return ret == QMessageBox::Yes;
 }
+}  // namespace
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 namespace Gui::Test
 {
 GuiExport bool canonicalPathCheckForTesting(App::Document* document)
 {
-    std::map<App::Document*, bool> docs;
+    std::vector<std::string> names;
     if (document) {
-        docs.emplace(document, false);
+        names.emplace_back(document->getName());
     }
-    return checkCanonicalPath(docs);
+    std::vector<SaveEntry> entries;
+    if (!prepareSaveEntries(names, entries)) {
+        return false;
+    }
+    return checkCanonicalPath(entries);
 }
 }  // namespace Gui::Test
 #endif
@@ -3346,15 +3419,20 @@ bool Document::save()
             return saveResult;
         }
 
+        const std::string initiatorName = getDocument()->getName();
+        std::vector<SaveEntry> initiatorEntries;
+        if (!prepareSaveEntries({initiatorName}, initiatorEntries)) {
+            return false;
+        }
+        const SaveEntry initiator = initiatorEntries.front();
+
         try {
             std::vector<App::Document*> docs;
-            std::map<App::Document*, bool> dmap;
             try {
                 docs = getDocument()->getDependentDocuments();
                 for (auto it = docs.begin(); it != docs.end();) {
                     App::Document* doc = *it;
                     if (doc == getDocument()) {
-                        dmap[doc] = doc->mustExecute();
                         ++it;
                         continue;
                     }
@@ -3364,15 +3442,12 @@ bool Document::save()
                         it = docs.erase(it);
                         continue;
                     }
-                    dmap[doc] = doc->mustExecute();
                     ++it;
                 }
             }
             catch (const Base::RuntimeError& e) {
                 FC_ERR(e.what());
                 docs = {getDocument()};
-                dmap.clear();
-                dmap[getDocument()] = getDocument()->mustExecute();
             }
 
             if (docs.size() > 1) {
@@ -3389,19 +3464,32 @@ bool Document::save()
 
                 if (ret != QMessageBox::Yes) {
                     docs = {getDocument()};
-                    dmap.clear();
-                    dmap[getDocument()] = getDocument()->mustExecute();
                 }
             }
 
-            if (!checkCanonicalPath(dmap)) {
+            std::vector<std::string> saveNames;
+            saveNames.reserve(docs.size());
+            for (auto* doc : docs) {
+                saveNames.emplace_back(doc->getName());
+            }
+            docs.clear();
+
+            std::vector<SaveEntry> entries;
+            if (!prepareSaveEntries(saveNames, entries) || !checkCanonicalPath(entries)) {
                 return false;
             }
 
             bool saveCompleted = true;
             // save all documents
-            for (auto doc : docs) {
-                if (!prepareDocumentForImmediateSave(*doc, dmap[doc])) {
+            for (const auto& entry : entries) {
+                auto access = entry.handle.admit(entry.identity);
+                if (!access) {
+                    reportSaveDocumentUnavailable("Cannot save document", entry.name);
+                    saveCompleted = false;
+                    continue;
+                }
+                auto* doc = access->document();
+                if (!prepareDocumentForImmediateSave(*doc, entry.mustExecute)) {
                     saveCompleted = false;
                     continue;
                 }
@@ -3421,6 +3509,10 @@ bool Document::save()
                     }
                     std::string saveFailureDiagnostic = outcome.diagnostic;
                     reportDocumentCommandSubmitBlocked(*doc, outcome);
+                    access.reset();
+                    if (!initiator.handle.admit(initiator.identity)) {
+                        return false;
+                    }
                     if (!saveFailureDiagnostic.empty()
                         && askIfSavingFailed(QString::fromStdString(saveFailureDiagnostic))) {
                         continue;
@@ -3440,6 +3532,9 @@ bool Document::save()
         }
         catch (const Base::FileException& e) {
             e.reportException();
+            if (!initiator.handle.admit(initiator.identity)) {
+                return false;
+            }
             return askIfSavingFailed(QString::fromStdString(e.getTranslatedMessage()));
         }
         catch (const Base::Exception& e) {
@@ -3571,34 +3666,44 @@ void Document::saveAll()
         docs = App::GetApplication().getDocuments();
     }
 
-    std::map<App::Document*, bool> dmap;
-    for (auto doc : docs) {
+    std::vector<std::string> saveNames;
+    saveNames.reserve(docs.size());
+    for (auto* doc : docs) {
         if (doc->testStatus(App::Document::PartialDoc) || doc->testStatus(App::Document::TempDoc)) {
             continue;
         }
-        dmap[doc] = doc->mustExecute();
+        saveNames.emplace_back(doc->getName());
     }
+    docs.clear();
 
-    if (!checkCanonicalPath(dmap)) {
+    std::vector<SaveEntry> entries;
+    if (!prepareSaveEntries(saveNames, entries) || !checkCanonicalPath(entries)) {
         return;
     }
 
     unsigned skippedSaves = 0;
-    for (auto doc : docs) {
-        if (doc->testStatus(App::Document::PartialDoc) || doc->testStatus(App::Document::TempDoc)) {
-            continue;
-        }
-        auto gdoc = Application::Instance->getDocument(doc);
-        if (!gdoc) {
-            continue;
-        }
-        if (!doc->isSaved()) {
-            if (!gdoc->saveAs()) {
-                break;
-            }
-        }
+    for (const auto& entry : entries) {
         try {
-            if (!prepareDocumentForImmediateSave(*doc, dmap[doc])) {
+            auto access = entry.handle.admit(entry.identity);
+            if (access && !access->document()->isSaved()) {
+                if (auto* gdoc = Application::Instance->getDocument(access->document())) {
+                    access.reset();
+                    if (!gdoc->saveAs()) {
+                        break;
+                    }
+                    access = entry.handle.admit(entry.identity);
+                }
+            }
+            if (!access) {
+                ++skippedSaves;
+                reportSaveDocumentUnavailable("Save All did not write document", entry.name);
+                continue;
+            }
+            auto* doc = access->document();
+            if (!Application::Instance->getDocument(doc)) {
+                continue;
+            }
+            if (!prepareDocumentForImmediateSave(*doc, entry.mustExecute)) {
                 ++skippedSaves;
                 FC_ERR("Save All did not write document '"
                        << doc->getName()
@@ -3637,7 +3742,7 @@ void Document::saveAll()
             QMessageBox::critical(
                 getMainWindow(),
                 QObject::tr("Failed to save document")
-                    + QStringLiteral(": %1").arg(QString::fromUtf8(doc->getName())),
+                    + QStringLiteral(": %1").arg(QString::fromStdString(entry.name)),
                 QString::fromLatin1(e.what())
             );
             break;
