@@ -2212,7 +2212,14 @@ void Application::publishActiveDocumentSelection(ActiveDocumentSelection selecti
 
 void Application::deliverActiveDocumentSelection(ActiveDocumentSelection selection)
 {
+    // A headless Python caller holds the GIL here; release it while waiting
+    // so a concurrent delivery holding the lock can take the GIL.
+    std::optional<Base::PyGILStateRelease> release;
+    if (Py_IsInitialized() & PyGILState_Check()) {
+        release.emplace();
+    }
     std::lock_guard deliveryLock(_activeDocumentDeliveryMutex);
+    release.reset();
     std::unique_ptr<Internal::DocumentLifetimeAdmission> admission;
     if (selection.gate) {
         auto impl = std::make_shared<Internal::DocumentLifetimeHandle::Impl>();

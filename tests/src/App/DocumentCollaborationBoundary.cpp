@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -6342,6 +6343,136 @@ TEST_F(DocumentCollaborationBoundaryTest, activeSelectionRejectsSealedTargetAndS
     EXPECT_TRUE(signaled.empty());
     EXPECT_EQ(application.getActiveDocument(), document());
     EXPECT_FALSE(pythonActiveDocumentName().has_value());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, activeSelectionDeliveryReleasesGilWhileWaitingForLock)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument other("activeSelectionHeadlessOther");
+    ASSERT_NE(other.document, nullptr);
+
+    const auto oldStyle = GTEST_FLAG_GET(death_test_style);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT({
+        using namespace std::chrono_literals;
+        if (!Py_IsInitialized() || App::MainThreadSignalConfig::hasHooks() || PyGILState_Check()) {
+            std::_Exit(92);
+        }
+
+        std::mutex watchdogMutex;
+        std::condition_variable watchdogChanged;
+        bool finished = false;
+        std::thread watchdog([&] {
+            std::unique_lock lock(watchdogMutex);
+            if (!watchdogChanged.wait_for(lock, tests::scaledTimeout(20s), [&] { return finished; })) {
+                std::_Exit(91);
+            }
+        });
+
+        application.setActiveDocument(static_cast<App::Document*>(nullptr));
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool observerEntered = false;
+        bool allowObserverGil = false;
+        bool observerAcquiredGil = false;
+        std::vector<std::string> events;
+        fastsignals::scoped_connection connection = application.signalActiveDocument.connect(
+            [&](const App::Document& activated) {
+                std::unique_lock lock(mutex);
+                if (&activated != document()) {
+                    events.push_back(activated.getName());
+                    return;
+                }
+                events.emplace_back("worker-start");
+                observerEntered = true;
+                changed.notify_all();
+                changed.wait(lock, [&] { return allowObserverGil; });
+                lock.unlock();
+                {
+                    Base::PyGILStateLocker gil;
+                    if (!PyGILState_Check()) {
+                        std::_Exit(93);
+                    }
+                }
+                {
+                    std::lock_guard doneLock(mutex);
+                    events.emplace_back("worker-end");
+                    observerAcquiredGil = true;
+                    changed.notify_all();
+                }
+            });
+
+        std::thread worker([&] { application.setActiveDocument(document()); });
+        {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return observerEntered; });
+        }
+
+        PyGILState_STATE gilState = PyGILState_Ensure();
+        if (!PyGILState_Check()) {
+            std::_Exit(94);
+        }
+        {
+            std::lock_guard lock(mutex);
+            allowObserverGil = true;
+            changed.notify_all();
+        }
+        PyObject* module = PyImport_ImportModule("FreeCAD");
+        if (!module) {
+            PyErr_Clear();
+            PyGILState_Release(gilState);
+            std::_Exit(95);
+        }
+        PyObject* result =
+            PyObject_CallMethod(module, "setActiveDocument", "s", other.name.c_str());
+        const bool callOk = result != nullptr;
+        if (!callOk) {
+            PyErr_Clear();
+        }
+        Py_XDECREF(result);
+        Py_DECREF(module);
+        PyGILState_Release(gilState);
+        if (!callOk) {
+            std::_Exit(96);
+        }
+
+        worker.join();
+        if (!observerAcquiredGil) {
+            std::_Exit(97);
+        }
+        if (application.getActiveDocument() != other.document) {
+            std::_Exit(98);
+        }
+        std::optional<std::string> activeName;
+        {
+            Base::PyGILStateLocker gil;
+            Py::Object active = Py::Module("FreeCAD").getAttr("ActiveDocument");
+            if (!active.isNone()) {
+                activeName = Py::String(active.getAttr("Name")).as_std_string();
+            }
+        }
+        if (!activeName || *activeName != other.name) {
+            std::_Exit(99);
+        }
+        {
+            std::vector<std::string> expected;
+            expected.emplace_back("worker-start");
+            expected.emplace_back("worker-end");
+            expected.emplace_back(other.name);
+            std::lock_guard lock(mutex);
+            if (events != expected) {
+                std::_Exit(100);
+            }
+        }
+        {
+            std::lock_guard lock(watchdogMutex);
+            finished = true;
+        }
+        watchdogChanged.notify_all();
+        watchdog.join();
+        std::_Exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+    GTEST_FLAG_SET(death_test_style, oldStyle);
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllPinsEveryDocumentDuringPreflightCallbacks)
