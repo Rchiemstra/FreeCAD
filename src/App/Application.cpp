@@ -746,7 +746,11 @@ Document* Application::newDocument(const char * proposedName, const char * propo
 
     // (temporarily) make this the active document for the upcoming notifications.
     // Signal NewDocument rather than ActiveDocument (which is what setActiveDocument would do)
-    auto oldActiveDoc = _pActiveDoc;
+    Document* oldActiveDoc = nullptr;
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        oldActiveDoc = _pActiveDoc;
+    }
     setActiveDocumentNoSignal(doc);
     // Gui observers create Qt documents/views; marshal onto the GUI thread the
     // same way notifyDocumentPreDelete does for teardown.
@@ -1054,13 +1058,19 @@ void Application::finalizePreparedDocumentClose(
     });
 
     // For exception-safety use a smart pointer
-    if (_pActiveDoc == &document) {
+    bool clearActive = false;
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        clearActive = _pActiveDoc == &document;
+    }
+    if (clearActive) {
         runIrrevocableCloseStep("active-document reset", [&] {
             setActiveDocumentNoSignal(static_cast<Document*>(nullptr));
         });
         // setActiveDocumentNoSignal updates this pointer before touching
         // Python, but retain an allocation-free fallback for interpreter
         // teardown failures.
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
         _pActiveDoc = nullptr;
     }
     std::unique_ptr<Document> delDoc(&document);
@@ -1201,6 +1211,36 @@ struct Internal::DocumentLifetimeHandle::Impl
 {
     std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
     std::string name;
+
+    static void resolveEntryLocked(
+        const Application& application,
+        const std::pair<const std::string, Document*>& entry,
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate,
+        std::string& name)
+    {
+        const auto found = std::ranges::find_if(
+            application._activeCollaborationServiceLifetimeGates,
+            [expected = entry.second](const auto& active) {
+                return active.second->document == expected;
+            }
+        );
+        if (found != application._activeCollaborationServiceLifetimeGates.end()) {
+            gate = found->second;
+            name = entry.first;
+        }
+    }
+
+    static std::optional<DocumentLifetimeHandle> makeHandle(
+        std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate, std::string name)
+    {
+        if (!gate) {
+            return std::nullopt;
+        }
+        auto value = std::make_shared<Impl>();
+        value->gate = std::move(gate);
+        value->name = std::move(name);
+        return DocumentLifetimeHandle(std::move(value));
+    }
 };
 
 struct Internal::DocumentLifetimeAdmission::Impl
@@ -1278,6 +1318,45 @@ Internal::DocumentLifetimeHandle::snapshot(Application& application)
     }
     std::ranges::sort(handles, {}, &DocumentLifetimeHandle::name);
     return handles;
+}
+
+std::optional<Internal::DocumentLifetimeHandle>
+Internal::DocumentLifetimeHandle::lookup(const Application& application, std::string_view name)
+{
+    if (name.empty()) {
+        return std::nullopt;
+    }
+    const std::string key(name);
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+    std::string copiedName;
+    {
+        std::lock_guard lock(application._collaborationServiceLifetimeMutex);
+        if (const auto document = application.DocMap.find(key);
+            document != application.DocMap.end()) {
+            Impl::resolveEntryLocked(application, *document, gate, copiedName);
+        }
+    }
+    return Impl::makeHandle(std::move(gate), std::move(copiedName));
+}
+
+std::optional<Internal::DocumentLifetimeHandle>
+Internal::DocumentLifetimeHandle::active(const Application& application)
+{
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+    std::string copiedName;
+    {
+        std::lock_guard lock(application._collaborationServiceLifetimeMutex);
+        if (Document* activeDocument = application._pActiveDoc) {
+            const auto document = std::ranges::find_if(
+                application.DocMap,
+                [activeDocument](const auto& entry) { return entry.second == activeDocument; }
+            );
+            if (document != application.DocMap.end()) {
+                Impl::resolveEntryLocked(application, *document, gate, copiedName);
+            }
+        }
+    }
+    return Impl::makeHandle(std::move(gate), std::move(copiedName));
 }
 
 bool Application::closeAllDocuments()
@@ -2061,6 +2140,7 @@ Document* Application::openDocumentPrivate(const char * FileName,
 
 Document* Application::getActiveDocument() const
 {
+    std::lock_guard lock(_collaborationServiceLifetimeMutex);
     return _pActiveDoc;
 }
 
@@ -2083,7 +2163,10 @@ void Application::setActiveDocument(Document* pDoc)
 
 void Application::setActiveDocumentNoSignal(Document* pDoc)
 {
-    _pActiveDoc = pDoc;
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        _pActiveDoc = pDoc;
+    }
 
     // make sure that the active document is set in case no GUI is up
     if (pDoc) {
@@ -2102,6 +2185,7 @@ void Application::setActiveDocument(const char* Name)
     enforceCollaborationLifecycleMutationAllowed();
     // If no active document is set, resort to a default.
     if (*Name == '\0') {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
         _pActiveDoc = nullptr;
         return;
     }

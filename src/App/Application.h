@@ -256,6 +256,9 @@ public:
                                          DocumentInitFlags initFlags = DocumentInitFlags {});
 
     /// Get the active document.
+    /// The returned pointer is borrowed: use it only on the thread that owns
+    /// the model, or while holding a lifetime admission. Workers use
+    /// Internal::DocumentLifetimeHandle::active() instead.
     App::Document* getActiveDocument() const;
 
     /**
@@ -263,6 +266,9 @@ public:
      *
      * @param Name: the name of the document.
      * @return Return the document with the given name, or `nullptr` if not found.
+     * The returned pointer is borrowed: use it only on the thread that owns
+     * the model, or while holding a lifetime admission. Workers use
+     * Internal::DocumentLifetimeHandle::lookup() instead.
      */
     App::Document* getDocument(const char *Name) const;
 
