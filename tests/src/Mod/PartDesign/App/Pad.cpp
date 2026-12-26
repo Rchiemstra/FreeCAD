@@ -11,6 +11,7 @@
 #include <Mod/Part/App/Geometry.h>
 #include <Mod/PartDesign/App/Body.h>
 #include <Mod/PartDesign/App/FeaturePad.h>
+#include <Mod/PartDesign/App/FeaturePocket.h>
 #include <Mod/Sketcher/App/SketchObject.h>
 
 // NOLINTBEGIN(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
@@ -136,6 +137,27 @@ TEST_F(PadTest, BaseFeatureMovesFeatureAfterBase)
     EXPECT_EQ(body->Group.getValues(), expected);
     EXPECT_EQ(body->Tip.getValue(), c);
     EXPECT_EQ(b->BaseFeature.getValue(), a);
+}
+
+TEST_F(PadTest, BaseFeaturePreservesInterveningSketch)
+{
+    auto* doc = getDocument();
+    auto* body = getBody();
+    auto* pad = doc->addObject<PartDesign::Pad>("Pad");
+    body->addObject(pad);
+
+    auto* sketch = doc->addObject<Sketcher::SketchObject>("Sketch001");
+    body->addObject(sketch);
+    auto* pocket = doc->addObject<PartDesign::Pocket>("Pocket");
+    pocket->Profile.setValue(sketch, {""});
+    body->addObject(pocket);
+
+    EXPECT_EQ(pocket->BaseFeature.getValue(), pad);
+    EXPECT_EQ(pocket->Profile.getValue(), sketch);
+    EXPECT_EQ(
+        body->Group.getValues(),
+        (std::vector<App::DocumentObject*> {getSketch(), pad, sketch, pocket})
+    );
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)

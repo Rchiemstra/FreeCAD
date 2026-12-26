@@ -290,7 +290,7 @@ void Feature::onChanged(const App::Property* prop)
                     auto featureIt = std::find(group.begin(), group.end(), this);
                     auto baseIt = std::find(group.begin(), group.end(), base);
                     if (base != this && featureIt != group.end() && baseIt != group.end()
-                        && std::next(baseIt) != featureIt) {
+                        && body->getPrevSolidFeature(this) != base) {
                         group.erase(featureIt);
                         baseIt = std::find(group.begin(), group.end(), base);
                         group.insert(std::next(baseIt), this);
