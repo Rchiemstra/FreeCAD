@@ -4014,7 +4014,7 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
         };
         fitViewsWithoutGuiDocument(*this);
         const std::string documentName = doc.getName();
-        Gui::schedulePassiveGuiRefresh([documentName]() {
+        const auto fitAfterLivePresentation = [documentName](const auto& self) {
             if (!Gui::Application::Instance) {
                 return;
             }
@@ -4022,13 +4022,20 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
             if (!guiDocument) {
                 return;
             }
-            guiDocument->catchUpIdleLivePresentation();
+            guiDocument->scheduleLivePresentationCatchUp();
+            if (!guiDocument->applyQueuedLivePresentation()) {
+                Gui::schedulePassiveGuiRefresh([self]() { self(self); });
+                return;
+            }
             for (auto* mdiView : guiDocument->getMDIViews()) {
                 if (auto* view3D = freecad_cast<View3DInventor*>(mdiView)) {
                     view3D->viewAll();
                     return;
                 }
             }
+        };
+        Gui::schedulePassiveGuiRefresh([fitAfterLivePresentation]() {
+            fitAfterLivePresentation(fitAfterLivePresentation);
         });
     }
 

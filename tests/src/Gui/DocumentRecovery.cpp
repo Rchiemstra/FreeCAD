@@ -8,10 +8,15 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QMetaObject>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QScopeGuard>
+
+#include <Inventor/SoRenderManager.h>
+#include <Inventor/nodes/SoCamera.h>
+#include <Inventor/sensors/SoNodeSensor.h>
 
 #include <App/Application.h>
 #include <App/Document.h>
@@ -33,15 +38,20 @@
 #include <Gui/DocumentRecovery.h>
 #include <Gui/DocumentRecoveryInternal.h>
 #include <Gui/MainWindow.h>
+#include <Gui/View3DInventor.h>
+#include <Gui/View3DInventorViewer.h>
 #include "CollaborationGuiTestHelpers.h"
 #include <src/TimeScale.h>
 #include "DocumentExecutionWaitTestHelpers.h"
 #include <src/App/InitApplication.h>
 
+#include <zipios++/zipfile.h>
 #include <zipios++/zipoutputstream.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -49,7 +59,9 @@
 #include <future>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -116,6 +128,31 @@ QString writeFcstdLikeZip(const QTemporaryDir& dir, const QString& name,
 {
     return writeFcstdLikeZipAt(dir.path(), name, extraBinaryEntries, includeGuiDocument,
                                documentXml, guiXml);
+}
+
+bool writeProjectWithoutGuiDocument(const QString& sourcePath, const QString& targetPath)
+{
+    zipios::ZipFile input(sourcePath.toStdString());
+    zipios::ZipOutputStream output(targetPath.toStdString());
+    bool keptDocument = false;
+    for (const auto& entry : input.entries()) {
+        const std::string entryName = entry->getName();
+        if (entryName == "GuiDocument.xml") {
+            continue;
+        }
+        if (entryName == "Document.xml") {
+            keptDocument = true;
+        }
+        std::unique_ptr<std::istream> stream(input.getInputStream(entry));
+        std::ostringstream buffer;
+        buffer << stream->rdbuf();
+        const std::string data = buffer.str();
+        output.putNextEntry(entryName);
+        output.write(data.data(), static_cast<std::streamsize>(data.size()));
+        output.closeEntry();
+    }
+    output.close();
+    return keptDocument;
 }
 
 void initializeRecoveryGui()
@@ -2422,4 +2459,184 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerShutdownDetachesStateAndWaitsBeforeCo
     QCoreApplication::processEvents();
     EXPECT_FALSE(firstCalled);
     EXPECT_FALSE(secondCalled);
+}
+
+TEST_F(RecoveryGuiTest, RestoreWithoutGuiDocumentRetriesRefusedViewFit)
+{
+    using namespace std::chrono_literals;
+    QTemporaryDir temporary;
+    ASSERT_TRUE(temporary.isValid());
+
+    App::DocumentInitFlags sourceFlags;
+    sourceFlags.createView = false;
+    const std::string sourceName =
+        App::GetApplication().getUniqueDocumentName("restoreFitSource");
+    auto* source = App::GetApplication().newDocument(
+        sourceName.c_str(), "restore fit source", sourceFlags);
+    ASSERT_NE(source, nullptr);
+    const auto closeSource = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(sourceName.c_str())) {
+            App::GetApplication().closeDocument(sourceName.c_str());
+            QApplication::processEvents();
+        }
+    });
+
+    Base::Interpreter().runString("import Part");
+    ASSERT_NE(source->addObject("Part::Box", "VisibleBox"), nullptr);
+    Base::Interpreter().runString(("import FreeCAD\n"
+                                   "box = FreeCAD.getDocument('"
+                                   + sourceName
+                                   + "').getObject('VisibleBox')\n"
+                                     "box.Length = 25\n"
+                                     "box.Width = 20\n"
+                                     "box.Height = 15\n"
+                                     "box.Placement.Base = FreeCAD.Vector(80, 35, 45)\n"
+                                     "box.Visibility = True\n"
+                                     "box.ViewObject.Visibility = True\n"
+                                     "del box\n")
+                                      .c_str());
+    Gui::Test::recomputeWithoutBlockingGui(*source);
+    const QString sourcePath = temporary.filePath(QStringLiteral("with_gui_document.FCStd"));
+    ASSERT_EQ(Gui::Test::saveAsWithOutcomeWithoutBlockingGui(
+                  *source, sourcePath.toUtf8().constData())
+                  .disposition,
+              App::DocumentSaveDisposition::Written);
+    const QString targetPath = temporary.filePath(QStringLiteral("without_gui_document.FCStd"));
+    ASSERT_TRUE(writeProjectWithoutGuiDocument(sourcePath, targetPath));
+    ASSERT_TRUE(App::GetApplication().closeDocument(sourceName.c_str()));
+    QApplication::processEvents();
+
+    App::DocumentInitFlags openFlags;
+    auto* restored = App::GetApplication().openDocument(
+        targetPath.toUtf8().constData(), openFlags);
+    ASSERT_NE(restored, nullptr);
+    const std::string restoredName = restored->getName();
+    const auto closeRestored = qScopeGuard([&] {
+        if (App::GetApplication().getDocument(restoredName.c_str())) {
+            App::GetApplication().closeDocument(restoredName.c_str());
+            QApplication::processEvents();
+        }
+    });
+    auto* guiDocument = Gui::Application::Instance->getDocument(restored);
+    ASSERT_NE(guiDocument, nullptr);
+    Gui::View3DInventor* view = nullptr;
+    for (auto* mdiView : guiDocument->getMDIViews()) {
+        if ((view = dynamic_cast<Gui::View3DInventor*>(mdiView))) {
+            break;
+        }
+    }
+    ASSERT_NE(view, nullptr);
+    auto* viewer = view->getViewer();
+    ASSERT_NE(viewer, nullptr);
+    auto* camera = viewer->getSoRenderManager()->getCamera();
+    ASSERT_NE(camera, nullptr);
+
+    auto* lane = restored->executionLane();
+    ASSERT_NE(lane, nullptr);
+    auto idle = lane->postToOwnerWhenIdle([] {});
+    ASSERT_EQ(idle.wait_for(tests::scaledTimeout(10s)), std::future_status::ready);
+    idle.get();
+
+    struct Gate
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered {false};
+        bool released {false};
+    } gate;
+    auto busyWork = lane->postToOwner([&] {
+        lane->beginRecoverySnapshotOwnerWork();
+        const auto endWork = qScopeGuard([&] { lane->endRecoverySnapshotOwnerWork(); });
+        std::unique_lock lock(gate.mutex);
+        gate.entered = true;
+        gate.changed.notify_all();
+        gate.changed.wait_for(lock, tests::scaledTimeout(10s), [&] {
+            return gate.released;
+        });
+    });
+    const auto cleanupBusy = qScopeGuard([&] {
+        {
+            std::lock_guard lock(gate.mutex);
+            gate.released = true;
+        }
+        gate.changed.notify_all();
+        busyWork.wait_for(tests::scaledTimeout(10s));
+    });
+
+    bool entered = false;
+    {
+        std::unique_lock lock(gate.mutex);
+        entered = gate.changed.wait_for(lock, tests::scaledTimeout(5s), [&] {
+            return gate.entered;
+        });
+    }
+    ASSERT_TRUE(entered) << "document lane did not become busy";
+
+    QEventLoop markerLoop;
+    QTimer markerDeadline;
+    markerDeadline.setSingleShot(true);
+    QObject::connect(&markerDeadline, &QTimer::timeout, &markerLoop, &QEventLoop::quit);
+    bool marked = false;
+    QTimer::singleShot(0, qApp, [&] {
+        marked = true;
+        markerLoop.quit();
+    });
+    markerDeadline.start(tests::scaledTimeout(5s));
+    markerLoop.exec();
+    markerDeadline.stop();
+    ASSERT_TRUE(marked) << "restore refresh callback did not run";
+
+    const SbVec3f busyPosition = camera->position.getValue();
+    EXPECT_LE(std::abs(busyPosition[0]) + std::abs(busyPosition[1])
+                  + std::abs(busyPosition[2]),
+              10.0F)
+        << "restore fit ran while live presentation was refused";
+
+    struct FitState
+    {
+        QEventLoop* loop {nullptr};
+        bool cameraFitted {false};
+    } fitState;
+    QEventLoop fitLoop;
+    fitState.loop = &fitLoop;
+    SoNodeSensor sensor(
+        [](void* data, SoSensor* sender) {
+            auto* state = static_cast<FitState*>(data);
+            auto* node = static_cast<SoNodeSensor*>(sender)->getAttachedNode();
+            auto* changedCamera = dynamic_cast<SoCamera*>(node);
+            if (!changedCamera) {
+                return;
+            }
+            const SbVec3f position = changedCamera->position.getValue();
+            if (std::abs(position[0]) + std::abs(position[1])
+                    + std::abs(position[2])
+                > 10.0F) {
+                state->cameraFitted = true;
+                if (state->loop && state->loop->isRunning()) {
+                    state->loop->quit();
+                }
+            }
+        },
+        &fitState);
+    sensor.setPriority(0);
+    sensor.attach(camera);
+
+    QTimer fitDeadline;
+    fitDeadline.setSingleShot(true);
+    QObject::connect(&fitDeadline, &QTimer::timeout, &fitLoop, &QEventLoop::quit);
+    fitDeadline.start(tests::scaledTimeout(5s));
+    {
+        std::lock_guard lock(gate.mutex);
+        gate.released = true;
+    }
+    gate.changed.notify_all();
+    if (!fitState.cameraFitted) {
+        fitLoop.exec();
+    }
+    fitDeadline.stop();
+    fitState.loop = nullptr;
+    sensor.detach();
+
+    ASSERT_EQ(busyWork.wait_for(tests::scaledTimeout(10s)), std::future_status::ready);
+    EXPECT_TRUE(fitState.cameraFitted) << view->getCamera();
 }
