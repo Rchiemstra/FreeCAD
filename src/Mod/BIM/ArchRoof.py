@@ -382,24 +382,16 @@ class _Roof(ArchComponent.Component):
             return
         if not 0.0 < profilCurr["angle"] < 90.0:
             return
-        profilNext2 = self.findProfil(i + 2)
-        profilBack2 = self.findProfil(i - 2)
         vecCurr = profilCurr["vec"]
-        vecNext2 = profilNext2["vec"]
-        vecBack2 = profilBack2["vec"]
         runs = []
-        if (
-            (not 0 <= profilNext2["idrel"] < numEdges)
-            and 0.0 < profilNext2["angle"] < 90.0
-            and math.isclose(vecCurr.getAngle(vecNext2), math.pi, abs_tol=1e-7)
-        ):
-            runs.append((self.helperCalcApex(profilCurr, profilNext2)))
-        if (
-            (not 0 <= profilBack2["idrel"] < numEdges)
-            and 0.0 < profilBack2["angle"] < 90.0
-            and math.isclose(vecCurr.getAngle(vecBack2), math.pi, abs_tol=1e-7)
-        ):
-            runs.append((self.helperCalcApex(profilCurr, profilBack2)))
+        for profilOther in self.profilsDico:
+            if (
+                profilOther is not profilCurr
+                and (not 0 <= profilOther["idrel"] < numEdges)
+                and 0.0 < profilOther["angle"] < 90.0
+                and math.isclose(vecCurr.getAngle(profilOther["vec"]), math.pi, abs_tol=1e-7)
+            ):
+                runs.append(self.helperCalcApex(profilCurr, profilOther))
         runs.sort()
         if len(runs) != 0 and runs[0] != profilCurr["run"]:
             profilCurr["run"] = runs[0]
