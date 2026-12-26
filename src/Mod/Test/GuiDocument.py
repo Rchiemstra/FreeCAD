@@ -49,6 +49,10 @@ from Test.GuiRecompute import (
 # ---------------------------------------------------------------------------
 
 
+class _WorkerFinishedSignal(QtCore.QObject):
+    finished = QtCore.Signal()
+
+
 class TestGuiDocument(unittest.TestCase):
     def setUp(self):
         # Create a new document
@@ -685,6 +689,35 @@ class TestGuiDocument(unittest.TestCase):
             self.assertIn("Document.xml", target.namelist())
             self.assertNotIn("GuiDocument.xml", target.namelist())
 
+    def _waitForCameraFit(self, view, timeout=3.0):
+        from pivy import coin
+
+        loop = QtCore.QEventLoop()
+        deadline = QtCore.QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        fitted = [False]
+
+        def cameraChanged(*_args):
+            position = view.getCameraNode().position.getValue().getValue()
+            if sum(abs(component) for component in position) > 10.0:
+                fitted[0] = True
+                if loop.isRunning():
+                    loop.quit()
+
+        sensor = coin.SoNodeSensor(cameraChanged, None)
+        sensor.setPriority(0)
+        sensor.attach(view.getCameraNode())
+        try:
+            cameraChanged()
+            if not fitted[0]:
+                deadline.start(int(scaled_timeout(timeout) * 1000))
+                loop.exec()
+        finally:
+            deadline.stop()
+            sensor.detach()
+        return fitted[0]
+
     def testGetTreeRootObject(self):
         # Create objects at the root level
         group1 = self.doc.addObject("App::DocumentObjectGroup", "Group1")
@@ -1288,16 +1321,135 @@ class TestGuiDocument(unittest.TestCase):
                 self.assertFalse(restored_doc.HiddenCylinder.Visibility)
                 self.assertFalse(restored_doc.HiddenCylinder.ViewObject.Visibility)
 
-                def cameraIsFitted():
-                    view.fitAll()
-                    FreeCADGui.updateGui()
-                    position = view.getCameraNode().position.getValue().getValue()
-                    return sum(abs(component) for component in position) > 10.0
-
                 self.assertTrue(
-                    self._processEventsUntil(cameraIsFitted, timeout=15.0),
+                    self._waitForCameraFit(view),
                     view.getCamera(),
                 )
+            finally:
+                if self.doc is not None and self.doc.Name in FreeCAD.listDocuments():
+                    close_document(self.doc)
+                self.doc = None
+
+    def testRestoreWithoutGuiDocumentRetriesRefusedViewFit(self):
+        try:
+            from pivy import coin  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"Coin bindings are unavailable: {exc}") from exc
+
+        try:
+            import Part  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"Part workbench objects are unavailable: {exc}") from exc
+
+        visible_box = self.doc.addObject("Part::Box", "VisibleBox")
+        visible_box.Length = 25
+        visible_box.Width = 20
+        visible_box.Height = 15
+        visible_box.Placement.Base = FreeCAD.Vector(80, 35, 45)
+        visible_box.Visibility = True
+        visible_box.ViewObject.Visibility = True
+        recompute_document(self.doc)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = os.path.join(temp_dir, "with_gui_document.FCStd")
+            target_path = os.path.join(temp_dir, "without_gui_document.FCStd")
+            save_document_as(self.doc, source_path)
+            self._writeArchiveWithoutGuiDocument(source_path, target_path)
+            close_document(self.doc)
+            self.doc = None
+
+            restored_doc = FreeCAD.openDocument(target_path)
+            self.doc = restored_doc
+            try:
+                FreeCAD.setActiveDocument(restored_doc.Name)
+                view = FreeCADGui.getDocument(restored_doc.Name).ActiveView
+                self.assertIsNotNone(view)
+
+                entered, release = threading.Event(), threading.Event()
+                errors = []
+                worker_signal = _WorkerFinishedSignal()
+                worker_done = [False]
+                wait_loop = [None]
+
+                def onWorkerDone():
+                    worker_done[0] = True
+                    if wait_loop[0] is not None and wait_loop[0].isRunning():
+                        wait_loop[0].quit()
+
+                worker_signal.finished.connect(
+                    onWorkerDone, QtCore.Qt.ConnectionType.QueuedConnection
+                )
+
+                def hold_lane():
+                    entered.set()
+                    if not release.wait(scaled_timeout(10)):
+                        raise RuntimeError("restore fit test did not release the lane")
+
+                def worker():
+                    try:
+                        restored_doc.commitCompatibilityMutation(
+                            hold_lane, structural=False, recompute=False
+                        )
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        worker_signal.finished.emit()
+
+                def waitForWorker():
+                    if worker_done[0]:
+                        return True
+                    loop = QtCore.QEventLoop()
+                    wait_loop[0] = loop
+                    deadline = QtCore.QTimer()
+                    deadline.setSingleShot(True)
+                    deadline.timeout.connect(loop.quit)
+                    deadline.start(int(scaled_timeout(10) * 1000))
+                    loop.exec()
+                    deadline.stop()
+                    wait_loop[0] = None
+                    return worker_done[0]
+
+                thread = threading.Thread(target=worker)
+                thread.start()
+                try:
+                    self.assertTrue(
+                        entered.wait(scaled_timeout(5)),
+                        "document lane did not become busy",
+                    )
+
+                    marker_loop = QtCore.QEventLoop()
+                    marker_deadline = QtCore.QTimer()
+                    marker_deadline.setSingleShot(True)
+                    marker_deadline.timeout.connect(marker_loop.quit)
+                    marked = [False]
+
+                    def mark():
+                        marked[0] = True
+                        marker_loop.quit()
+
+                    QtCore.QTimer.singleShot(0, mark)
+                    marker_deadline.start(int(scaled_timeout(5) * 1000))
+                    marker_loop.exec()
+                    marker_deadline.stop()
+                    self.assertTrue(marked[0], "restore refresh callback did not run")
+
+                    position = view.getCameraNode().position.getValue().getValue()
+                    self.assertLessEqual(
+                        sum(abs(component) for component in position),
+                        10.0,
+                        "restore fit ran while live presentation was refused",
+                    )
+
+                    release.set()
+                    fitted = self._waitForCameraFit(view)
+                    self.assertTrue(waitForWorker(), "restore worker did not finish")
+                    self.assertFalse(errors, errors)
+                    self.assertTrue(fitted, view.getCamera())
+                finally:
+                    release.set()
+                    waitForWorker()
+                    thread.join(timeout=scaled_timeout(10))
+                self.assertFalse(thread.is_alive())
             finally:
                 if self.doc is not None and self.doc.Name in FreeCAD.listDocuments():
                     close_document(self.doc)
