@@ -1320,8 +1320,8 @@ QWidget* PropertyFloatItem::createEditor(
     auto sb = new Gui::DoubleSpinBox(parent);
     sb->setKeyboardTracking(false);
     sb->setFrame(static_cast<bool>(frameOption));
-    sb->setDecimals(highPrec);  // let users type in the full number, not just 2 decimals. Dont
-                                // truncate what they type.
+    // let users type in the full number, not just 2 decimals. Dont truncate what they type.
+    sb->setDecimals(std::numeric_limits<double>::max_digits10);
     QObject::connect(sb, qOverload<double>(&Gui::DoubleSpinBox::valueChanged), method);
 
     if (isBound()) {
@@ -1496,8 +1496,8 @@ QWidget* PropertyFloatConstraintItem::createEditor(
 {
     auto sb = new Gui::DoubleSpinBox(parent);
     sb->setKeyboardTracking(false);
-    sb->setDecimals(highPrec);  // let users type in the full number, not just 2 decimals. Dont
-                                // truncate what they type.
+    // let users type in the full number, not just 2 decimals. Dont truncate what they type.
+    sb->setDecimals(std::numeric_limits<double>::max_digits10);
     sb->setFrame(static_cast<bool>(frameOption));
     QObject::connect(sb, qOverload<double>(&Gui::DoubleSpinBox::valueChanged), method);
 
