@@ -372,6 +372,8 @@ struct MainWindowP
     ParameterGrp::handle hGrp;
     bool _restoring = false;
     QTime _showNormal;
+    // Save decisions of a Close All request that waits for an asynchronous save.
+    CloseAllAuthorization retainedCloseAll;
     void restoreWindowState(const QByteArray&);
 };
 
@@ -1283,6 +1285,17 @@ void cancelPendingLaneCloses(const CloseAllAuthorization& authorization,
     }
 }
 
+// True while an asynchronous save of this request still holds its close intent.
+bool hasPendingLaneClose(const CloseAllAuthorization& authorization)
+{
+    return std::ranges::any_of(authorization.entries, [](const auto& entry) {
+        auto* guiDocument = closeAllDocumentIsLive(entry.document)
+            ? Application::Instance->getDocument(entry.document)
+            : nullptr;
+        return guiDocument && guiDocument->isPendingLaneClose();
+    });
+}
+
 }  // namespace
 
 void Gui::detail::moveActiveDocumentToFront(
@@ -1297,8 +1310,25 @@ void Gui::detail::moveActiveDocumentToFront(
 
 bool MainWindow::closeAllDocuments(bool close)
 {
+    // A new request supersedes the decisions of an earlier waiting request.
+    d->retainedCloseAll = {};
     CloseAllAuthorization authorization;
-    return closeAllDocuments(close, authorization);
+    const bool result = closeAllDocuments(close, authorization);
+    if (!result && hasPendingLaneClose(authorization)) {
+        d->retainedCloseAll = std::move(authorization);
+    }
+    return result;
+}
+
+bool MainWindow::resumeCloseAllDocuments()
+{
+    CloseAllAuthorization authorization = std::move(d->retainedCloseAll);
+    d->retainedCloseAll = {};
+    const bool result = closeAllDocuments(true, authorization);
+    if (!result && hasPendingLaneClose(authorization)) {
+        d->retainedCloseAll = std::move(authorization);
+    }
+    return result;
 }
 
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)

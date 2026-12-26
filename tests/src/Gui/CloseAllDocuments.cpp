@@ -4506,4 +4506,42 @@ TEST_F(CloseAllDocumentsTest, aggregateFailedSaveCancelKeepsDocuments)
     Gui::Application::Instance->getDocument(document)->setModified(false);
 }
 
+TEST_F(CloseAllDocumentsTest, asynchronousSaveKeepsEarlierDiscardDecision)
+{
+    auto* first = createSynchronousDocument("AsyncRetryDiscardFirst");
+    ASSERT_NE(first, nullptr);
+    auto* second = createDocument("AsyncRetryDiscardSecond");
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(second->executionLane(), nullptr);
+    saveBaseline(second);
+    modifyDocument(second);
+    second->purgeTouched();
+    window->setActiveWindow(Gui::Application::Instance->getDocument(first)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), first);
+
+    // Discard the first document, accept an asynchronous save of the second.
+    // Any further prompt (the first document asked again) is discarded so the
+    // test ends, and is counted.
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        clickPromptButton(box, index == 2 ? QMessageBox::Save : QMessageBox::Discard);
+    });
+
+    int closedDocuments = 0;
+    QEventLoop completion;
+    const fastsignals::scoped_connection closed =
+        App::GetApplication().signalDeletedDocument.connect([&] {
+            if (++closedDocuments == 2) {
+                completion.quit();
+            }
+        });
+    runCloseAll();
+    if (App::GetApplication().getDocuments().size() > 0 && closedDocuments < 2) {
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(prompt.prompts, 2);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
 }  // namespace

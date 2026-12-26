@@ -492,7 +492,7 @@ void resumePendingClose(Gui::Document* guiDocument,
     }
     if (auto* window = getMainWindow()) {
         if (kind == Gui::Document::PendingLaneCloseKind::AllDocuments) {
-            window->closeAllDocuments(true);
+            window->resumeCloseAllDocuments();
         }
         else {
             window->close();

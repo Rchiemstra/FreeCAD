@@ -317,6 +317,11 @@ public Q_SLOTS:
      * Closes all document window.
      */
     bool closeAllDocuments(bool close = true);
+    /**
+     * Continues a Close All request after its asynchronous save finished, with
+     * the save decisions the request already collected.
+     */
+    bool resumeCloseAllDocuments();
     /// Attempt a session close without showing document save dialogs.
     bool closeForNonInteractiveSession();
     /**
