@@ -2121,6 +2121,272 @@ TEST_F(DocumentCollaborationPythonCompatibilityTest,
 }
 
 TEST_F(DocumentCollaborationPythonCompatibilityTest,
+       pythonRestoreLoadImportLinksRejectForeignGuiWorkerBeforeSideEffects)
+{
+    Base::PyGILStateLocker gil;
+    ScopedTemporaryPath docArchive("pythonRestoreTarget");
+    ScopedTemporaryPath otherArchive("pythonLoadOther");
+    ScopedTemporaryPath sourceArchive("pythonImportLinksSource");
+
+    const auto sourceName = App::GetApplication().getUniqueDocumentName("pythonImportLinksSource");
+    ScopedDocumentClose closeSource(sourceName);
+    auto* sourceDocument =
+        App::GetApplication().newDocument(sourceName.c_str(), "Import links source");
+    ASSERT_NE(sourceDocument, nullptr);
+    auto* sourceObject = sourceDocument->addObject<App::FeatureTest>("LinkedSource");
+    ASSERT_NE(sourceObject, nullptr);
+    ASSERT_TRUE(sourceDocument->saveAs(sourceArchive.path.string().c_str()));
+
+    const auto otherName = App::GetApplication().getUniqueDocumentName("pythonLoadOther");
+    {
+        ScopedDocumentClose closeOther(otherName);
+        auto* otherDocument =
+            App::GetApplication().newDocument(otherName.c_str(), "Load other source");
+        ASSERT_NE(otherDocument, nullptr);
+        ASSERT_NE(otherDocument->addObject<App::FeatureTest>("LoadedOther"), nullptr);
+        ASSERT_TRUE(otherDocument->saveAs(otherArchive.path.string().c_str()));
+    }
+
+    ASSERT_TRUE(_document->saveAs(docArchive.path.string().c_str()));
+    auto* unsaved = _document->addObject<App::FeatureTest>("UnsavedBeforeRestore");
+    ASSERT_NE(unsaved, nullptr);
+    auto* externalLink = _document->addObject("App::Link", "ExternalLink");
+    ASSERT_NE(externalLink, nullptr);
+
+    PyObjectRef document(_document->getPyObject());
+    ASSERT_NE(document.get(), nullptr);
+    PyObjectRef sourceObjectPy(sourceObject->getPyObject());
+    ASSERT_NE(sourceObjectPy.get(), nullptr);
+    PyObjectRef externalLinkPy(externalLink->getPyObject());
+    ASSERT_NE(externalLinkPy.get(), nullptr);
+    ASSERT_EQ(PyObject_SetAttrString(externalLinkPy.get(), "LinkedObject", sourceObjectPy.get()),
+              0);
+
+    const std::string docPath = docArchive.path.string();
+    const std::string otherPath = otherArchive.path.string();
+    const std::string originalFileName = _document->FileName.getStrValue();
+    const auto originalCount = _document->countObjects();
+
+    const auto expectRefusal = [](bool refused) {
+        if (!refused) {
+            return true;
+        }
+        bool correct = PyErr_ExceptionMatches(PyExc_RuntimeError);
+        if (PyErr_Occurred()) {
+            PyObject* type = nullptr;
+            PyObject* value = nullptr;
+            PyObject* traceback = nullptr;
+            PyErr_Fetch(&type, &value, &traceback);
+            PyObjectRef typeRef(type), valueRef(value), tracebackRef(traceback);
+            PyObjectRef message(value ? PyObject_Str(value) : nullptr);
+            const char* text = message.get() ? PyUnicode_AsUTF8(message.get()) : nullptr;
+            correct = correct && text
+                && std::string(text).find("foreign thread") != std::string::npos;
+        }
+        return correct;
+    };
+
+    const auto callWithInvalidArguments = [&](bool refused) {
+        Base::PyGILStateLocker workerGil;
+        bool correct = true;
+        {
+            PyObjectRef result(PyObject_CallMethod(document.get(), "load", nullptr));
+            correct = correct && !result.get()
+                && PyErr_ExceptionMatches(refused ? PyExc_RuntimeError : PyExc_TypeError)
+                && expectRefusal(refused);
+            PyErr_Clear();
+        }
+        {
+            PyObjectRef result(PyObject_CallMethod(document.get(), "restore", "O", Py_None));
+            correct = correct && !result.get()
+                && PyErr_ExceptionMatches(refused ? PyExc_RuntimeError : PyExc_TypeError)
+                && expectRefusal(refused);
+            PyErr_Clear();
+        }
+        {
+            PyObjectRef result(
+                PyObject_CallMethod(document.get(), "importLinks", "OO", Py_None, Py_None));
+            correct = correct && !result.get()
+                && PyErr_ExceptionMatches(refused ? PyExc_RuntimeError : PyExc_TypeError)
+                && expectRefusal(refused);
+            PyErr_Clear();
+        }
+        return correct;
+    };
+
+    // Headless callers reach normal argument validation.
+    EXPECT_TRUE(callWithInvalidArguments(false));
+
+    {
+        BlockingDocumentDispatcher dispatcher;
+        // Simulated GUI thread reaches normal argument validation.
+        EXPECT_TRUE(callWithInvalidArguments(false));
+
+        // Foreign thread is refused before argument validation; owner thread is allowed.
+        {
+            Base::PyGILStateRelease release;
+            std::atomic<bool> foreignDone {false};
+            auto foreign = std::async(std::launch::async, [&] {
+                const bool ok = callWithInvalidArguments(true);
+                foreignDone.store(true);
+                return ok;
+            });
+            ASSERT_TRUE(dispatcher.pumpUntil([&] { return foreignDone.load(); }));
+            ASSERT_EQ(foreign.wait_for(10s), std::future_status::ready);
+            EXPECT_TRUE(foreign.get());
+
+            std::atomic<bool> ownerDone {false};
+            auto owner = _document->executionLane()->postToOwner([&] {
+                const bool ok = callWithInvalidArguments(false);
+                ownerDone.store(true);
+                return ok;
+            });
+            ASSERT_TRUE(dispatcher.pumpUntil([&] { return ownerDone.load(); }));
+            ASSERT_EQ(owner.wait_for(10s), std::future_status::ready);
+            EXPECT_TRUE(owner.get());
+        }
+
+        // Foreign thread calls with valid arguments are refused before setting FileName
+        // or adding/removing objects.
+        {
+            Base::PyGILStateRelease release;
+            std::atomic<bool> foreignDone {false};
+            auto foreign = std::async(std::launch::async, [&] {
+                Base::PyGILStateLocker workerGil;
+                bool ok = true;
+                {
+                    PyObjectRef result(
+                        PyObject_CallMethod(document.get(), "load", "s", otherPath.c_str()));
+                    ok = ok && !result.get() && expectRefusal(true);
+                    PyErr_Clear();
+                    ok = ok && (_document->FileName.getStrValue() == originalFileName);
+                }
+                {
+                    PyObjectRef result(PyObject_CallMethod(document.get(), "restore", nullptr));
+                    ok = ok && !result.get() && expectRefusal(true);
+                    PyErr_Clear();
+                }
+                {
+                    PyObjectRef result(PyObject_CallMethod(document.get(), "importLinks", nullptr));
+                    ok = ok && !result.get() && expectRefusal(true);
+                    PyErr_Clear();
+                }
+                {
+                    PyObjectRef result(
+                        PyObject_CallMethod(document.get(), "importLinks", "O", externalLinkPy.get()));
+                    ok = ok && !result.get() && expectRefusal(true);
+                    PyErr_Clear();
+                }
+                foreignDone.store(true);
+                return ok;
+            });
+            ASSERT_TRUE(dispatcher.pumpUntil([&] { return foreignDone.load(); }));
+            ASSERT_EQ(foreign.wait_for(10s), std::future_status::ready);
+            EXPECT_TRUE(foreign.get());
+        }
+
+        EXPECT_EQ(_document->FileName.getStrValue(), originalFileName);
+        EXPECT_EQ(_document->countObjects(), originalCount);
+        EXPECT_EQ(_document->getObject("Target"), _target);
+        EXPECT_EQ(_document->getObject("UnsavedBeforeRestore"), unsaved);
+        EXPECT_EQ(_document->getObject("ExternalLink"), externalLink);
+        EXPECT_EQ(_document->getObject("LinkedSource"), nullptr);
+        EXPECT_EQ(_document->getObject("LoadedOther"), nullptr);
+
+        // Simulated GUI thread still performs importLinks, restore, and load.
+        {
+            PyObjectRef imported(
+                PyObject_CallMethod(document.get(), "importLinks", "O", externalLinkPy.get()));
+            ASSERT_NE(imported.get(), nullptr);
+            EXPECT_EQ(PyTuple_Size(imported.get()), 1);
+            EXPECT_NE(_document->getObject("LinkedSource"), nullptr);
+        }
+        {
+            PyObjectRef restored(PyObject_CallMethod(document.get(), "restore", nullptr));
+            ASSERT_NE(restored.get(), nullptr);
+            EXPECT_NE(_document->getObject("Target"), nullptr);
+            EXPECT_EQ(_document->getObject("UnsavedBeforeRestore"), nullptr);
+            EXPECT_EQ(_document->getObject("ExternalLink"), nullptr);
+            EXPECT_EQ(_document->getObject("LinkedSource"), nullptr);
+        }
+        {
+            PyObjectRef loaded(
+                PyObject_CallMethod(document.get(), "load", "s", otherPath.c_str()));
+            ASSERT_NE(loaded.get(), nullptr);
+            EXPECT_EQ(_document->FileName.getStrValue(), otherPath);
+            EXPECT_NE(_document->getObject("LoadedOther"), nullptr);
+            EXPECT_EQ(_document->getObject("Target"), nullptr);
+        }
+
+        // Document owner thread still performs load, restore, and importLinks.
+        {
+            Base::PyGILStateRelease release;
+            std::atomic<bool> ownerDone {false};
+            auto owner = _document->executionLane()->postToOwner([&] {
+                Base::PyGILStateLocker workerGil;
+                bool ok = true;
+                {
+                    PyObjectRef loaded(
+                        PyObject_CallMethod(document.get(), "load", "s", docPath.c_str()));
+                    ok = ok && loaded.get() && _document->FileName.getStrValue() == docPath
+                        && _document->getObject("Target") != nullptr
+                        && _document->getObject("LoadedOther") == nullptr;
+                    PyErr_Clear();
+                }
+                auto* ownerLink = _document->addObject("App::Link", "OwnerExternalLink");
+                ok = ok && ownerLink != nullptr;
+                if (ownerLink) {
+                    PyObjectRef ownerLinkPy(ownerLink->getPyObject());
+                    ok = ok && ownerLinkPy.get()
+                        && PyObject_SetAttrString(
+                               ownerLinkPy.get(), "LinkedObject", sourceObjectPy.get())
+                            == 0;
+                    PyObjectRef imported(
+                        PyObject_CallMethod(document.get(), "importLinks", nullptr));
+                    ok = ok && imported.get() && PyTuple_Size(imported.get()) == 1
+                        && _document->getObject("LinkedSource") != nullptr;
+                    PyErr_Clear();
+                }
+                {
+                    PyObjectRef restored(PyObject_CallMethod(document.get(), "restore", nullptr));
+                    ok = ok && restored.get() && _document->getObject("Target") != nullptr
+                        && _document->getObject("OwnerExternalLink") == nullptr
+                        && _document->getObject("LinkedSource") == nullptr;
+                    PyErr_Clear();
+                }
+                ownerDone.store(true);
+                return ok;
+            });
+            ASSERT_TRUE(dispatcher.pumpUntil([&] { return ownerDone.load(); }));
+            ASSERT_EQ(owner.wait_for(10s), std::future_status::ready);
+            EXPECT_TRUE(owner.get());
+        }
+    }
+
+    // Headless session still performs load and restore.
+    {
+        PyObjectRef loaded(
+            PyObject_CallMethod(document.get(), "load", "s", otherPath.c_str()));
+        ASSERT_NE(loaded.get(), nullptr);
+        EXPECT_EQ(_document->FileName.getStrValue(), otherPath);
+        EXPECT_NE(_document->getObject("LoadedOther"), nullptr);
+    }
+    {
+        PyObjectRef loaded(
+            PyObject_CallMethod(document.get(), "load", "s", docPath.c_str()));
+        ASSERT_NE(loaded.get(), nullptr);
+        EXPECT_NE(_document->getObject("Target"), nullptr);
+    }
+    {
+        ASSERT_NE(_document->addObject<App::FeatureTest>("HeadlessUnsaved"), nullptr);
+        PyObjectRef restored(PyObject_CallMethod(document.get(), "restore", nullptr));
+        ASSERT_NE(restored.get(), nullptr);
+        EXPECT_EQ(_document->getObject("HeadlessUnsaved"), nullptr);
+        EXPECT_NE(_document->getObject("Target"), nullptr);
+    }
+}
+
+TEST_F(DocumentCollaborationPythonCompatibilityTest,
        indexedLinkListRejectsInvalidLaterValueBeforeEffects)
 {
     Base::PyGILStateLocker gil;

@@ -1145,6 +1145,10 @@ PyObject* DocumentPy::canWriteRecoverySnapshot(PyObject* args)
 
 PyObject* DocumentPy::load(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     char* filename = nullptr;
     if (!PyArg_ParseTuple(args, "s", &filename)) {
         return nullptr;
@@ -1172,6 +1176,10 @@ PyObject* DocumentPy::load(PyObject* args)
 
 PyObject* DocumentPy::restore(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     if (!PyArg_ParseTuple(args, "")) {
         return nullptr;
     }
@@ -1522,6 +1530,10 @@ PyObject* DocumentPy::copyObject(PyObject* args, PyObject* kwd)
 
 PyObject* DocumentPy::importLinks(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     PyObject* obj = Py_None;
     if (!PyArg_ParseTuple(args, "|O", &obj)) {
         return nullptr;

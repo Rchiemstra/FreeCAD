@@ -189,6 +189,104 @@ class TestGuiDocument(unittest.TestCase):
         finally:
             close_document(source)
 
+    def testForeignThreadImportLinksRestoreLoadAreRefusedBeforeSideEffects(self):
+        from Test.GuiRecompute import _pump_gui_until
+
+        target = self.doc.addObject("Part::Feature", "RestoreTarget")
+        source = FreeCAD.newDocument("ImportLinksSource")
+        other = FreeCAD.newDocument("LoadOtherSource")
+        try:
+            source_obj = source.addObject("Part::Feature", "LinkedSourceObject")
+            other.addObject("Part::Feature", "LoadedOtherObject")
+            with tempfile.TemporaryDirectory() as directory:
+                source_archive = os.path.join(directory, "ImportLinksSource.FCStd")
+                other_archive = os.path.join(directory, "LoadOtherSource.FCStd")
+                doc_archive = os.path.join(directory, "RestoreTarget.FCStd")
+                save_document_as(source, source_archive)
+                save_document_as(other, other_archive)
+                close_document(other)
+                other = None
+                save_document_as(self.doc, doc_archive)
+
+                unsaved = self.doc.addObject("Part::Feature", "UnsavedBeforeRestore")
+                link = self.doc.addObject("App::Link", "ExternalLink")
+                link.LinkedObject = source_obj
+                recompute_document(self.doc)
+                recompute_document(source)
+
+                filename_before = self.doc.FileName
+                objects_before = tuple(obj.Name for obj in self.doc.Objects)
+                source_before = tuple(obj.Name for obj in source.Objects)
+                results = []
+                finished = threading.Event()
+
+                def worker():
+                    try:
+                        for name, action in (
+                            ("import-links-default", self.doc.importLinks),
+                            ("import-links-explicit", lambda: self.doc.importLinks([link])),
+                            ("restore", self.doc.restore),
+                            ("load", lambda: self.doc.load(other_archive)),
+                        ):
+                            try:
+                                action()
+                            except Exception as error:
+                                results.append((name, error))
+                            else:
+                                results.append((name, None))
+                    finally:
+                        finished.set()
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                _pump_gui_until(finished.is_set, 10)
+                thread.join(timeout=scaled_timeout(10))
+                self.assertFalse(thread.is_alive(), "foreign calls did not return")
+                self.assertEqual(
+                    [name for name, _ in results],
+                    ["import-links-default", "import-links-explicit", "restore", "load"],
+                )
+                for name, error in results:
+                    with self.subTest(operation=name):
+                        self.assertIsInstance(error, RuntimeError)
+                        self.assertIn("foreign thread", str(error))
+
+                self.assertEqual(self.doc.FileName, filename_before)
+                self.assertEqual(
+                    tuple(obj.Name for obj in self.doc.Objects), objects_before
+                )
+                self.assertIs(self.doc.getObject("RestoreTarget"), target)
+                self.assertIs(self.doc.getObject("UnsavedBeforeRestore"), unsaved)
+                self.assertIs(link.LinkedObject, source_obj)
+                self.assertIsNone(self.doc.getObject("LinkedSourceObject"))
+                self.assertIsNone(self.doc.getObject("LoadedOtherObject"))
+                self.assertEqual(
+                    tuple(obj.Name for obj in source.Objects), source_before
+                )
+
+                # GUI-thread calls keep working.
+                imported = self.doc.importLinks([link])
+                self.assertEqual(len(imported), 1)
+                self.assertEqual(imported[0].Document, self.doc)
+                self.assertEqual(link.LinkedObject.Document, self.doc)
+
+                self.doc.restore()
+                self.assertIsNotNone(self.doc.getObject("RestoreTarget"))
+                self.assertIsNone(self.doc.getObject("UnsavedBeforeRestore"))
+                self.assertIsNone(self.doc.getObject("ExternalLink"))
+                self.assertIsNone(self.doc.getObject("LinkedSourceObject"))
+
+                self.doc.load(other_archive)
+                self.assertTrue(os.path.samefile(self.doc.FileName, other_archive))
+                self.assertIsNotNone(self.doc.getObject("LoadedOtherObject"))
+                self.assertIsNone(self.doc.getObject("RestoreTarget"))
+                recompute_document(self.doc)
+        finally:
+            if other is not None and other.Name in FreeCAD.listDocuments():
+                close_document(other)
+            if source.Name in FreeCAD.listDocuments():
+                close_document(source)
+
     def testGuiPythonAddRemoveAndUndoStillWork(self):
         self.doc.UndoMode = 1
         target = self.doc.addObject("Part::Feature", "GuiStructuralTarget")
