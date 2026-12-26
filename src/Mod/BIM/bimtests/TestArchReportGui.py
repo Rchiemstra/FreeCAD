@@ -222,13 +222,13 @@ class TestArchReportGui(TestArchBaseGui):
                 alignment_a2, "Cell alignment on A2 should be preserved after recompute."
             )
             self.assertIn("center", alignment_a2)
-            self.assertEqual(alignment_a2, {"center", "vcenter"})
+            self.assertEqual(alignment_a2, {"center", "vcenter", "vimplied"})
             self.assertEqual(sheet.getAlignment("B2"), {"right"})
             self.assertIsNone(sheet.getAlignment("A1"))
 
             # Also verify direct proxy execution on the GUI thread preserves alignments.
             report.Proxy.execute(report)
-            self.assertEqual(sheet.getAlignment("A2"), {"center", "vcenter"})
+            self.assertEqual(sheet.getAlignment("A2"), {"center", "vcenter", "vimplied"})
             self.assertEqual(sheet.getAlignment("B2"), {"right"})
             self.assertIsNone(sheet.getAlignment("A1"))
             self.assertEqual(sheet.getStatusString(), "Valid")

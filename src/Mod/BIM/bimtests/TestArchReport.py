@@ -2447,7 +2447,7 @@ class TestArchReport(TestArchBase.TestArchBase):
         self.assertEqual(sheet.getAlignment("A3"), {"left", "top"})
         self.assertIsNone(sheet.getAlignment("A1"))
         for cell in ("B1", "B2", "B3"):
-            self.assertEqual(sheet.getAlignment(cell), {"right", "vcenter"})
+            self.assertEqual(sheet.getAlignment(cell), {"right", "vcenter", "vimplied"})
         self.assertEqual(sheet.getAlignment("B4"), {"right"})
 
         # Updating alignment and recomputing via native report execution should preserve it.
@@ -2476,6 +2476,25 @@ class TestArchReport(TestArchBase.TestArchBase):
         sheet.setAlignment("A3", "right")
         self.doc.recompute()
 
-        self.assertEqual(sheet.getAlignment("A1"), {"center", "vcenter"})
+        self.assertEqual(sheet.getAlignment("A1"), {"center", "vcenter", "vimplied"})
         self.assertEqual(sheet.getAlignment("A3"), {"right"})
         self.assertIsNone(sheet.getAlignment("A2"))
+
+    def test_number_cell_alignment_preserved_with_top_and_keep(self):
+        """Align Top with keep on a number cell must keep its implied right side."""
+        report = Arch.makeReport()
+        report.Proxy.live_statements[0].query_string = (
+            f"SELECT Label, Height FROM document WHERE Name = '{self.wall_ext.Name}'"
+        )
+        report.Proxy.commit_statements()
+        self.doc.recompute()
+
+        sheet = report.Target
+        self.assertTrue(sheet.getContents("B2"), "Number cell B2 should be populated.")
+        self.assertIsNone(sheet.getAlignment("B2"))
+
+        sheet.setAlignment("B2", "top", "keep")
+        self.assertEqual(sheet.getAlignment("B2"), {"left", "top", "himplied"})
+        self.doc.recompute()
+
+        self.assertEqual(sheet.getAlignment("B2"), {"left", "top", "himplied"})
