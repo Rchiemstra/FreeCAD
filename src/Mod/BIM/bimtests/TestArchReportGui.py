@@ -195,3 +195,43 @@ class TestArchReportGui(TestArchBaseGui):
 
         clause_tooltip = editor._get_tooltip_for_word("SELECT")
         self.assertIn("SQL Clause", clause_tooltip)
+
+    def test_cell_alignment_preserved_across_recompute_gui(self):
+        """Cell alignments set in GUI mode should survive a report recompute."""
+        report = Arch.makeReport(name="AlignmentGuiReport")
+        try:
+            FreeCADGui.Control.closeDialog()
+            report.Proxy.live_statements[0].query_string = (
+                "SELECT Label, IfcType FROM document WHERE IfcType = 'Wall'"
+            )
+            report.Proxy.commit_statements()
+            recompute_document(self.doc)
+
+            sheet = report.Target
+            self.assertIsNotNone(sheet)
+            self.assertTrue(sheet.getContents("A2"))
+            self.assertIsNone(sheet.getAlignment("A1"))
+            self.assertIsNone(sheet.getAlignment("A2"))
+
+            sheet.setAlignment("A2", "center", "keep")
+            sheet.setAlignment("B2", "right")
+            recompute_document(self.doc)
+
+            alignment_a2 = sheet.getAlignment("A2")
+            self.assertIsNotNone(
+                alignment_a2, "Cell alignment on A2 should be preserved after recompute."
+            )
+            self.assertIn("center", alignment_a2)
+            self.assertEqual(alignment_a2, {"center", "vcenter"})
+            self.assertEqual(sheet.getAlignment("B2"), {"right"})
+            self.assertIsNone(sheet.getAlignment("A1"))
+
+            # Also verify direct proxy execution on the GUI thread preserves alignments.
+            report.Proxy.execute(report)
+            self.assertEqual(sheet.getAlignment("A2"), {"center", "vcenter"})
+            self.assertEqual(sheet.getAlignment("B2"), {"right"})
+            self.assertIsNone(sheet.getAlignment("A1"))
+            self.assertEqual(sheet.getStatusString(), "Valid")
+            self.assertNotIn("Touched", sheet.State)
+        finally:
+            FreeCADGui.Control.closeDialog()

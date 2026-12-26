@@ -2419,3 +2419,63 @@ class TestArchReport(TestArchBase.TestArchBase):
             custom_width,
             "Column width should be preserved after recompute.",
         )
+
+    def test_cell_alignment_preserved_across_recompute(self):
+        """Cell alignments set by the user should survive a report recompute."""
+        report = Arch.makeReport()
+        report.Proxy.live_statements[0].query_string = (
+            "SELECT Label, IfcType FROM document WHERE IfcType = 'Wall'"
+        )
+        report.Proxy.commit_statements()
+        self.doc.recompute()
+
+        sheet = report.Target
+        self.assertIsNotNone(sheet, "Report should have a target spreadsheet.")
+        self.assertTrue(sheet.getContents("A2"), "Spreadsheet data cell A2 should be populated.")
+        self.assertIsNone(sheet.getAlignment("A1"))
+        self.assertIsNone(sheet.getAlignment("A2"))
+
+        sheet.setAlignment("A2", "center")
+        sheet.setAlignment("A3", "left|top")
+        sheet.setAlignment("B1:B4", "right", "keep")
+        self.doc.recompute()
+
+        alignment_a2 = sheet.getAlignment("A2")
+        self.assertIsNotNone(alignment_a2, "Cell alignment on A2 should be preserved after recompute.")
+        self.assertIn("center", alignment_a2)
+        self.assertEqual(alignment_a2, {"center"})
+        self.assertEqual(sheet.getAlignment("A3"), {"left", "top"})
+        self.assertIsNone(sheet.getAlignment("A1"))
+        for cell in ("B1", "B2", "B3"):
+            self.assertEqual(sheet.getAlignment(cell), {"right", "vcenter"})
+        self.assertEqual(sheet.getAlignment("B4"), {"right"})
+
+        # Updating alignment and recomputing via native report execution should preserve it.
+        sheet.setAlignment("A2", "right")
+        report.touch()
+        self.doc.recompute()
+
+        self.assertEqual(sheet.getAlignment("A2"), {"right"})
+        self.assertEqual(sheet.getAlignment("A3"), {"left", "top"})
+        self.assertIsNone(sheet.getAlignment("A1"))
+        self.assertEqual(sheet.getStatusString(), "Valid")
+        self.assertNotIn("Touched", sheet.State)
+
+    def test_merged_header_alignment_preserved_across_recompute(self):
+        """Alignment on merged section headers should survive a report recompute."""
+        report = Arch.makeReport()
+        stmt = report.Proxy.live_statements[0]
+        stmt.description = "Walls"
+        stmt.use_description_as_header = True
+        stmt.query_string = "SELECT Label, IfcType FROM document WHERE IfcType = 'Wall'"
+        report.Proxy.commit_statements()
+        self.doc.recompute()
+
+        sheet = report.Target
+        sheet.setAlignment("A1", "center", "keep")
+        sheet.setAlignment("A3", "right")
+        self.doc.recompute()
+
+        self.assertEqual(sheet.getAlignment("A1"), {"center", "vcenter"})
+        self.assertEqual(sheet.getAlignment("A3"), {"right"})
+        self.assertIsNone(sheet.getAlignment("A2"))
