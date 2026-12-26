@@ -160,4 +160,33 @@ TEST_F(PadTest, BaseFeaturePreservesInterveningSketch)
     );
 }
 
+TEST_F(PadTest, BaseFeatureRemovalPreservesInterveningSketch)
+{
+    auto* doc = getDocument();
+    auto* body = getBody();
+    auto* a = doc->addObject<PartDesign::Pad>("A");
+    auto* b = doc->addObject<PartDesign::Pad>("B");
+    body->addObject(a);
+    body->addObject(b);
+    auto* sketch = doc->addObject<Sketcher::SketchObject>("Sketch001");
+    body->addObject(sketch);
+    auto* c = doc->addObject<PartDesign::Pocket>("C");
+    c->Profile.setValue(sketch, {""});
+    body->addObject(c);
+
+    ASSERT_EQ(c->BaseFeature.getValue(), b);
+    ASSERT_EQ(
+        body->Group.getValues(),
+        (std::vector<App::DocumentObject*> {getSketch(), a, b, sketch, c})
+    );
+    ASSERT_EQ(body->Tip.getValue(), c);
+
+    body->removeObject(b);
+
+    EXPECT_EQ(c->BaseFeature.getValue(), a);
+    EXPECT_EQ(c->Profile.getValue(), sketch);
+    EXPECT_EQ(body->Tip.getValue(), c);
+    EXPECT_EQ(body->Group.getValues(), (std::vector<App::DocumentObject*> {getSketch(), a, sketch, c}));
+}
+
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
