@@ -1059,6 +1059,21 @@ bool GeomCurve::intersect(
     return !points.empty();
 }
 
+namespace
+{
+bool hasFiniteEndpoints(const Handle(Geom_Curve) & curve)
+{
+    if (curve->IsKind(STANDARD_TYPE(Geom_BoundedCurve))) {
+        return true;
+    }
+    Handle(Geom_OffsetCurve) offset = Handle(Geom_OffsetCurve)::DownCast(curve);
+    if (!offset.IsNull()) {
+        return hasFiniteEndpoints(offset->BasisCurve());
+    }
+    return false;
+}
+}  // namespace
+
 bool GeomCurve::closestParameter(const Base::Vector3d& point, double& u) const
 {
     Handle(Geom_Curve) curve = Handle(Geom_Curve)::DownCast(handle());
@@ -1067,7 +1082,7 @@ bool GeomCurve::closestParameter(const Base::Vector3d& point, double& u) const
             gp_Pnt pnt(point.x, point.y, point.z);
             GeomAPI_ProjectPointOnCurve ppc(pnt, curve);
             u = ppc.LowerDistanceParameter();
-            if (curve->IsKind(STANDARD_TYPE(Geom_BoundedCurve))) {
+            if (hasFiniteEndpoints(curve)) {
                 // Orthogonal projections omit endpoints, which may be nearer.
                 double bestDistance = ppc.LowerDistance();
                 for (double parameter : {curve->FirstParameter(), curve->LastParameter()}) {
@@ -1082,7 +1097,7 @@ bool GeomCurve::closestParameter(const Base::Vector3d& point, double& u) const
         }
     }
     catch (StdFail_NotDone& exc) {
-        if (curve->IsKind(STANDARD_TYPE(Geom_BoundedCurve))) {
+        if (hasFiniteEndpoints(curve)) {
             Base::Vector3d firstpoint = this->pointAtParameter(curve->FirstParameter());
             Base::Vector3d lastpoint = this->pointAtParameter(curve->LastParameter());
 
