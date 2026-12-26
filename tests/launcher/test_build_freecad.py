@@ -375,6 +375,27 @@ class BuildWorkflowTests(unittest.TestCase):
                 self.assertTrue(any("--build" in command for command in commands))
                 self.assertFalse(any("--preset" in command for command in commands))
 
+    def test_two_fingerprint_writers_do_not_share_a_temporary_file(self):
+        # Writer "a" is held right before its replace; writer "b" then runs to
+        # the end. A shared temporary file would already be moved away by "b".
+        real_replace = builder.Path.replace
+        nested = []
+        def replace(path, target):
+            if not nested:
+                nested.append(True)
+                builder.write_configure_fingerprint(self.stamp, "b")
+            return real_replace(path, target)
+        with mock.patch.object(builder.Path, "replace", replace):
+            builder.write_configure_fingerprint(self.stamp, "a")
+        self.assertEqual(json.loads(self.stamp.read_text(encoding="utf-8")), {"fingerprint": "a"})
+        self.assertEqual(sorted(p.name for p in self.stamp.parent.glob(self.stamp.name + "*")), [self.stamp.name])
+
+    def test_failed_fingerprint_write_removes_its_temporary_file(self):
+        with mock.patch.object(builder.Path, "replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                builder.write_configure_fingerprint(self.stamp, "a")
+        self.assertEqual(list(self.stamp.parent.glob(self.stamp.name + "*")), [])
+
     def test_failed_configure_does_not_leave_a_success_stamp(self):
         builder.write_configure_fingerprint(self.stamp, "old")
         def fail_configure(command, **kwargs):
