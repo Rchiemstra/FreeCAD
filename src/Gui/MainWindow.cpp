@@ -1285,17 +1285,6 @@ void cancelPendingLaneCloses(const CloseAllAuthorization& authorization,
     }
 }
 
-// True while an asynchronous save of this request still holds its close intent.
-bool hasPendingLaneClose(const CloseAllAuthorization& authorization)
-{
-    return std::ranges::any_of(authorization.entries, [](const auto& entry) {
-        auto* guiDocument = closeAllDocumentIsLive(entry.document)
-            ? Application::Instance->getDocument(entry.document)
-            : nullptr;
-        return guiDocument && guiDocument->isPendingLaneClose();
-    });
-}
-
 }  // namespace
 
 void Gui::detail::moveActiveDocumentToFront(
@@ -1313,22 +1302,14 @@ bool MainWindow::closeAllDocuments(bool close)
     // A new request supersedes the decisions of an earlier waiting request.
     d->retainedCloseAll = {};
     CloseAllAuthorization authorization;
-    const bool result = closeAllDocuments(close, authorization);
-    if (!result && hasPendingLaneClose(authorization)) {
-        d->retainedCloseAll = std::move(authorization);
-    }
-    return result;
+    return closeAllDocuments(close, authorization);
 }
 
 bool MainWindow::resumeCloseAllDocuments()
 {
     CloseAllAuthorization authorization = std::move(d->retainedCloseAll);
     d->retainedCloseAll = {};
-    const bool result = closeAllDocuments(true, authorization);
-    if (!result && hasPendingLaneClose(authorization)) {
-        d->retainedCloseAll = std::move(authorization);
-    }
-    return result;
+    return closeAllDocuments(true, authorization);
 }
 
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
@@ -1337,6 +1318,13 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
     auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
         cancelPendingLaneCloses(authorization, laneCloseKind);
     });
+    // The request waits for an asynchronous save: its completion resumes with
+    // the decisions made so far, which stay valid until then.
+    const auto keepDecisionsForResume = [this, close, &authorization] {
+        if (close) {
+            d->retainedCloseAll = authorization;
+        }
+    };
     int failedSaves = 0;
     bool repeat = true;
 
@@ -1555,6 +1543,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         // Completion resumes the recorded close intent. No event-loop pump here.
         if (anyNewPendingSave) {
             cancelPendingOnRefusal.dismiss();
+            keepDecisionsForResume();
             return false;
         }
 
@@ -1571,6 +1560,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                         break;
                     }
                     cancelPendingOnRefusal.dismiss();
+                    keepDecisionsForResume();
                     return false;
                 }
             }

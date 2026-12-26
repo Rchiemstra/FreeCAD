@@ -4544,4 +4544,45 @@ TEST_F(CloseAllDocumentsTest, asynchronousSaveKeepsEarlierDiscardDecision)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, decisionsSurviveTwoAsynchronousSaves)
+{
+    auto* discarded = createSynchronousDocument("RetainDiscarded");
+    ASSERT_NE(discarded, nullptr);
+    auto* firstSaved = createDocument("RetainSavedFirst");
+    ASSERT_NE(firstSaved, nullptr);
+    auto* secondSaved = createDocument("RetainSavedSecond");
+    ASSERT_NE(secondSaved, nullptr);
+    for (auto* document : {firstSaved, secondSaved}) {
+        ASSERT_NE(document->executionLane(), nullptr);
+        saveBaseline(document);
+        modifyDocument(document);
+        document->purgeTouched();
+    }
+    window->setActiveWindow(Gui::Application::Instance->getDocument(discarded)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), discarded);
+
+    // The resume of the first finished save finds the other save still
+    // pending, so the decisions are kept again for the second resume.
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        clickPromptButton(box, index == 1 ? QMessageBox::Discard : QMessageBox::Save);
+    });
+
+    int closedDocuments = 0;
+    QEventLoop completion;
+    const fastsignals::scoped_connection closed =
+        App::GetApplication().signalDeletedDocument.connect([&] {
+            if (++closedDocuments == 3) {
+                completion.quit();
+            }
+        });
+    runCloseAll();
+    if (closedDocuments < 3) {
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(prompt.prompts, 3);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
 }  // namespace
