@@ -1429,3 +1429,139 @@ TEST_F(GuiDocumentObserverPythonTest, SynchronousAndDeferredNativeSignalLifecycl
         EXPECT_TRUE(hReleasedAfterPump);
     }
 }
+
+TEST_F(GuiDocumentObserverPythonTest, DeferredRelabelDeliversCapturedLabelsInOrder)
+{
+    {
+        Base::PyGILStateLocker gil;
+        _ns->setItem("expected_app_doc", Py::Object(_document->getPyObject(), true));
+        _ns->setItem("expected_gui_doc", Py::Object(_guiDocument->getPyObject(), true));
+        ASSERT_TRUE(runScript(
+            "import FreeCADGui as Gui\n"
+            "log = []\n"
+            "snapshots = []\n"
+            "activated = []\n"
+            "cleanup = []\n"
+            "contract_checks = []\n"
+            "\n"
+            "class RelabelObserver:\n"
+            "    def slotRelabelDocument(self, doc):\n"
+            "        log.append((doc.Document.Label, doc.Document.Name))\n"
+            "        snapshots.append(doc)\n"
+            "        contract_checks.append((\n"
+            "            doc == expected_gui_doc,\n"
+            "            expected_gui_doc == doc,\n"
+            "            doc != object(),\n"
+            "            doc.Document == expected_app_doc,\n"
+            "            expected_app_doc == doc.Document,\n"
+            "            doc.Document != object(),\n"
+            "            hash(doc) == hash(expected_gui_doc),\n"
+            "            hash(doc.Document) == hash(expected_app_doc),\n"
+            "            repr(doc) == repr(expected_gui_doc),\n"
+            "            repr(doc.Document) == repr(expected_app_doc),\n"
+            "            doc.getObject('FirstObj') is not None,\n"
+            "        ))\n"
+            "    def slotActivateDocument(self, doc):\n"
+            "        activated.append(doc)\n"
+            "\n"
+            "obs = RelabelObserver()\n"
+            "cleanup.append(obs)\n"
+            "Gui.addDocumentObserver(obs)\n"));
+    }
+
+    // 1. A single owner operation changes the label twice before deferred GUI
+    // callbacks pump. The first label also exercises JSON quote/backslash
+    // escaping. Both queued events must deliver their respective labels in order.
+    const std::string firstLabel = R"(First "Alpha" \Label)";
+    const std::string secondLabel = "Second Beta";
+    ASSERT_FALSE(PyGILState_Check());
+    ASSERT_NE(_document->executionLane(), nullptr);
+    _document->executionLane()->dispatchToOwner([&] {
+        _document->Label.setValue(firstLabel);
+        _document->Label.setValue(secondLabel);
+    });
+
+    EXPECT_EQ(_document->Label.getStrValue(), secondLabel);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_TRUE(readLogAndClear().empty());
+    }
+
+    EXPECT_EQ(pumpCount(2), 2U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(
+            readLogAndClear(),
+            (EventLog {{firstLabel, _docName}, {secondLabel, _docName}}));
+        ASSERT_TRUE(runScript(
+            "assert len(contract_checks) == 2, contract_checks\n"
+            "assert all(all(row) for row in contract_checks), contract_checks\n"
+            "assert len(snapshots) == 2\n"
+            "assert snapshots[0].Document.Label == 'First \"Alpha\" \\\\Label', snapshots[0].Document.Label\n"
+            "assert snapshots[1].Document.Label == 'Second Beta', snapshots[1].Document.Label\n"
+            "assert snapshots[0] == snapshots[1]\n"
+            "assert snapshots[0].Document == snapshots[1].Document\n"
+            "snapshots[0].Document.Comment = 'from-relabel-snapshot'\n"
+            "snapshots[0].Modified = False\n"
+            "assert expected_app_doc.Label == 'Second Beta'\n"));
+    }
+    EXPECT_EQ(_document->Comment.getStrValue(), "from-relabel-snapshot");
+
+    // 2. An empty label captured on the first event must not be confused with
+    // an absent label field and fall back to the later live label.
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        _document->Label.setValue("");
+        _document->Label.setValue("AfterEmpty");
+    }
+    EXPECT_EQ(pumpCount(2), 2U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(
+            readLogAndClear(),
+            (EventLog {{"", _docName}, {"AfterEmpty", _docName}}));
+    }
+
+    // 3. A legacy synthetic RelabelDocument payload without a label field falls
+    // back to the live document wrapper, and non-relabel document events still
+    // deliver the live Gui::Document directly.
+    {
+        const auto token = tokenFor("obs");
+        Gui::GuiPythonObserverValueEvent legacyEvent;
+        legacyEvent.document = _document->collaborationRevisions().documentIdentity().value_or(
+            App::DocumentRevisionIdentityBinding {});
+        legacyEvent.observerToken = token;
+        legacyEvent.eventKind = "RelabelDocument";
+        legacyEvent.payloadJson = std::string(R"({"document":")") + _docName + R"("})";
+        Gui::GuiPythonGate::enqueueObserverValueEvent(std::move(legacyEvent));
+    }
+    {
+        App::DocumentExecutionLaneGuiDispatchPumpScope pumpScope;
+        ASSERT_FALSE(Gui::GuiPythonGate::gilAvailableForNonBlockingAcquire());
+        Gui::Application::Instance->signalActiveDocument(*_guiDocument);
+    }
+    EXPECT_EQ(pumpCount(2), 2U);
+    {
+        Base::PyGILStateLocker gil;
+        EXPECT_EQ(readLogAndClear(), (EventLog {{"AfterEmpty", _docName}}));
+        ASSERT_TRUE(runScript(
+            "assert len(activated) == 1 and activated[0] is expected_gui_doc, activated\n"));
+    }
+
+    // 4. Retained relabel snapshots stay safe after document close: the captured
+    // label value remains readable while live attribute access raises ReferenceError.
+    ASSERT_TRUE(App::GetApplication().closeDocument(_docName.c_str()));
+    _document = nullptr;
+    _guiDocument = nullptr;
+    {
+        Base::PyGILStateLocker gil;
+        ASSERT_TRUE(runScript(
+            "assert snapshots[0].Document.Label == 'First \"Alpha\" \\\\Label'\n"
+            "try:\n"
+            "    _ = snapshots[0].Document.Name\n"
+            "    assert False, 'expected ReferenceError for deleted document'\n"
+            "except ReferenceError:\n"
+            "    pass\n"));
+    }
+}
