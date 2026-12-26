@@ -132,6 +132,26 @@ void* operator new[](std::size_t size)
     return ::operator new(size);
 }
 
+void operator delete(void* pointer) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer, std::size_t) noexcept
+{
+    std::free(pointer);
+}
+
 TEST_F(DocumentCrossDocumentSnapshotTest, AllocationFailureRollsBackReservations)
 {
     const auto identityA = *_docA->collaborationRevisions().documentIdentity();
