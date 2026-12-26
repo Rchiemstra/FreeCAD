@@ -205,29 +205,36 @@ it.
 | Created | `OPEN_ALWAYS` (Windows) / `O_RDWR\|O_CREAT` (POSIX), by `Base::FileLock` |
 | Holds | Nothing. It is always zero bytes and is never read or written |
 | Published | Never shown as a result path |
-| Cleanup | **Never** removed |
+| Cleanup | On POSIX, `Base::FileLock::unlock()` unlinks it while still locked when `removeOnUnlock` is set (as `DocumentFileLock` does). Windows retains it |
 
 This file is a *rendezvous name*, not an artifact. Ownership lives in a kernel byte-range lock
 taken on the open handle — `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)` on Windows,
 `fcntl(F_SETLK)` on POSIX — which the kernel releases when the handle closes or the owning
 process dies. The name itself carries no ownership whatsoever.
 
-> **R26.** The lock anchor MUST NOT be unlinked on release. Deleting it would race a process
-> that already holds it open: the winner would be left holding a lock on an unlinked inode
-> while a newcomer created a fresh file and took an unrelated lock on it, giving both writers
-> the destination at once.
+> **R26.** On POSIX the lock file MUST be unlinked while the lock is still held, before it is
+> released or closed, and MUST NOT be left beside a normally released document. Windows keeps
+> the file because its delete semantics differ. Unlinking while locked is safe only because a
+> waiter that already has the old inode open MUST detect that it no longer names the path and
+> retry on the file now at the path; otherwise the waiter would hold a lock on an unlinked
+> inode while a newcomer created a fresh file and took an unrelated lock on it, giving both
+> writers the destination at once.
 
-> **R27.** A surviving anchor pathname MUST NOT be treated as evidence of a held lock, a
-> crashed save, or a leaked artifact. Its persistence is the design. Generic leftover-artifact
-> checks — in tests, in cleanup code, and in user-facing reporting — MUST exclude it explicitly
-> rather than incidentally.
+> **R27.** A lock pathname MUST NOT be treated as evidence of a held lock, a crashed save, or a
+> leaked artifact. On Windows its persistence is the design; on POSIX a process killed while
+> holding the lock (`_Exit`, no unwinding, no `unlock()`) may leave the zero-byte name behind
+> even though the kernel has released its lock. Generic leftover-artifact checks — in tests, in
+> cleanup code, and in user-facing reporting — MUST exclude it explicitly rather than
+> incidentally.
 
 **Measured, not asserted.** `tests/filesystem/save_lock_anchor_gate.py` drives real
 `save_lock_probe` processes through an acknowledged line protocol and proves, on Linux:
-exclusion while held; acquisition only after release; that a third process later coordinates
-through the same pathname; that the pathname survives every cycle at zero bytes; and that a
-process killed while holding the lock (`_Exit`, no unwinding, no `unlock()`) still releases it,
-so the surviving name never implies stale ownership. 24 checks, all passing.
+exclusion while held; acquisition only after release; that a normal release removes the lock
+pathname; that a third process later coordinates through the same pathname; that a process
+killed while holding the lock (`_Exit`, no unwinding, no `unlock()`) still releases the kernel
+lock, leaving a zero-byte name behind but nothing that blocks the next process; and that a
+waiter already on the old file when the owner removes it ends up holding the lock on the file
+now at the path, not on the removed inode. 43 checks, all passing.
 
 ---
 
@@ -240,7 +247,7 @@ so the surviving name never implies stale ownership. 24 checks, all passing.
 | DisplacedCanonical | never | only via `discardDisplacedCanonicalExact()`, `numberOfFiles == 0` | handle rename / disposition | retain + report unconsumed |
 | BackupHistory | never | retention prune only | retention prune only | retain + report |
 | NamedRecoveryEvidence | never | never | never | retain + report |
-| LockAnchor | never | never | never | n/a — carries no ownership |
+| LockAnchor | never by writer cleanup; unlinked by `Base::FileLock::unlock()` while locked on release | never | never | n/a — carries no ownership |
 
 > **R10.** No code path may remove an entry whose class it has not established. "Owned by this
 > writer" is not sufficient authority to unlink.

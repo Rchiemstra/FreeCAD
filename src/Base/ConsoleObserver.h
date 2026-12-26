@@ -25,6 +25,8 @@
 
 #pragma once
 
+#include <mutex>
+
 #include <Base/Console.h>
 #include <Base/Stream.h>
 
@@ -62,7 +64,10 @@ public:
     ConsoleObserverFile& operator=(ConsoleObserverFile&&) = delete;
 
 private:
+    friend class ConsoleObserverFileTestAccess;
+
     Base::ofstream cFileStream;
+    std::mutex writeMutex;
 };
 
 /** The CmdConsoleObserver class

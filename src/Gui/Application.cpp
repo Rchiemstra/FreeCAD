@@ -423,8 +423,18 @@ PyObject* ApplicationPy::sSubgraphFromObject(PyObject* /*self*/, PyObject* args)
 
             type += " *";
             PyObject* proxy = nullptr;
-            proxy = Base::Interpreter()
-                        .createSWIGPointerObj("pivy.coin", type.c_str(), static_cast<void*>(node), 1);
+            try {
+                proxy = Base::Interpreter().createSWIGPointerObj(
+                    "pivy.coin",
+                    type.c_str(),
+                    static_cast<void*>(node),
+                    1
+                );
+            }
+            catch (const Py::Exception&) {
+                node->unref();
+                return nullptr;
+            }
             return Py::new_reference_to(Py::Object(proxy, true));
         }
     }
@@ -478,6 +488,9 @@ PyObject* ApplicationPy::sExportSubgraph(PyObject* /*self*/, PyObject* args)
     }
     catch (const Base::Exception& e) {
         PyErr_SetString(PyExc_RuntimeError, e.what());
+        return nullptr;
+    }
+    catch (const Py::Exception&) {
         return nullptr;
     }
 }

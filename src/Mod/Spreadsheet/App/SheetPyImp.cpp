@@ -177,6 +177,7 @@ PyObject* SheetPy::clear(PyObject* args)
     }
 
     try {
+        Sheet::WriterSpanScope writerScope(getSheetPtr());
         Range rangeIter(strAddress);
         do {
             this->getSheetPtr()->clear(*rangeIter, all);
@@ -372,6 +373,7 @@ PyObject* SheetPy::setStyle(PyObject* args)
         return nullptr;
     }
 
+    Sheet::WriterSpanScope writerScope(getSheetPtr());
     if (strcmp(options, "replace") == 0) {
         Range rangeIter(cell);
         getSheetPtr()->setStyle(rangeIter, style);
@@ -668,6 +670,7 @@ PyObject* SheetPy::setAlignment(PyObject* args)
         return nullptr;
     }
 
+    Sheet::WriterSpanScope writerScope(getSheetPtr());
     // Set alignment depending on 'options' variable
     if (strcmp(options, "replace") == 0) {
         Range rangeIter(cell);
@@ -822,6 +825,7 @@ PyObject* SheetPy::clearForeground(PyObject* args)
             return nullptr;
         }
 
+        Sheet::WriterSpanScope writerScope(getSheetPtr());
         Range rangeIter(range);
         do {
             getSheetPtr()->clearForeground(*rangeIter);
@@ -909,6 +913,7 @@ PyObject* SheetPy::clearBackground(PyObject* args)
             return nullptr;
         }
 
+        Sheet::WriterSpanScope writerScope(getSheetPtr());
         Range rangeIter(strAddress);
 
         do {

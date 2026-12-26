@@ -50,6 +50,11 @@
 namespace Part
 {
 
+PartExport double closestParameterOnCurve(
+    const Handle(Geom2d_Curve) & curve,
+    const Base::Vector2d& point
+);
+
 class PartExport Geometry2d: public Base::Persistence
 {
     TYPESYSTEM_HEADER_WITH_OVERRIDE();

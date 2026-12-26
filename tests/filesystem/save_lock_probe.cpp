@@ -27,17 +27,21 @@
  *
  * `DocumentFileLock` combines a process-local `std::timed_mutex` with a kernel
  * byte-range lock (`LockFileEx` on Windows, `fcntl(F_SETLK)` on POSIX) taken on
- * a persistent zero-byte `<document>.FreeCAD-save.lock` sibling. Only the kernel
- * half arbitrates between processes, and POSIX record locks are per-process by
- * definition: two locks taken in one process never conflict. A single-process
- * test therefore cannot observe the cross-process contract at all, which is why
- * this helper exists as a separate executable.
+ * a zero-byte `<document>.FreeCAD-save.lock` sibling. On POSIX the owner
+ * unlinks that file on release while still holding the lock, so a waiter that
+ * had opened the old inode notices it is no longer at the path and retries on
+ * the file now there. Windows keeps the file. Only the kernel half arbitrates
+ * between processes, and POSIX record locks are per-process by definition: two
+ * locks taken in one process never conflict. A single-process test therefore
+ * cannot observe the cross-process contract at all, which is why this helper
+ * exists as a separate executable.
  *
  * It speaks one command per line on stdin and answers one line on stdout,
  * flushed immediately. The driver blocks on those answers, so ownership
  * transitions are observed rather than waited out with sleeps.
  *
  *   LOCK      -> LOCKED | BLOCKED | ALREADY | ERROR <detail>
+ *   LOCKWAIT  -> LOCKED | TIMEDOUT | ALREADY | ERROR <detail>
  *   RELEASE   -> RELEASED | NOTHELD
  *   HELD      -> HELD yes | HELD no
  *   PID       -> PID <pid>
@@ -64,6 +68,8 @@
 
 namespace
 {
+
+constexpr int lockWaitTimeoutMs = 30000;
 
 void emit(const std::string& line)
 {
@@ -122,6 +128,33 @@ int main(int argc, char** argv)
             }
             catch (...) {
                 emit("ERROR unknown failure while acquiring the lock");
+            }
+        }
+        else if (command == "LOCKWAIT") {
+            if (held) {
+                emit("ALREADY");
+                continue;
+            }
+            try {
+                // Blocking variant used by the gate to put this process on the
+                // old lock file before the owner removes it.
+                auto candidate = std::make_unique<App::Internal::DocumentFileLock>(
+                    destination,
+                    lockWaitTimeoutMs
+                );
+                if (candidate->isLocked()) {
+                    held = std::move(candidate);
+                    emit("LOCKED");
+                }
+                else {
+                    emit("TIMEDOUT");
+                }
+            }
+            catch (const std::exception& error) {
+                emit(std::string("ERROR ") + error.what());
+            }
+            catch (...) {
+                emit("ERROR unknown failure while waiting for the lock");
             }
         }
         else if (command == "RELEASE") {

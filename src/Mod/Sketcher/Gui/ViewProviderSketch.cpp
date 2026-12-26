@@ -4903,7 +4903,6 @@ void ViewProviderSketch::unsetEdit(int ModNum)
             sketchEditState.restoreRecomputeState(*getSketchObject());
         }
         else {
-            App::AutoTransaction trans(getDocument()->getDocument(), "Sketch recompute");
             try {
                 Gui::Command::updateActive();
             }

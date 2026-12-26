@@ -27,3 +27,19 @@ else()
     set_target_properties(save_lock_probe PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
 endif()
+
+# The Python driver exercises the helper, so a gtest runner consumes it and the
+# diff-coverage gate can run the gate whenever save_lock_probe changes.
+add_executable(save_lock_probe_tests_run save_lock_probe_tests.cpp)
+add_dependencies(save_lock_probe_tests_run save_lock_probe)
+target_link_libraries(save_lock_probe_tests_run PRIVATE GTest::gtest_main)
+target_compile_definitions(save_lock_probe_tests_run PRIVATE
+    SAVE_LOCK_ANCHOR_GATE="${CMAKE_SOURCE_DIR}/tests/filesystem/save_lock_anchor_gate.py"
+    SAVE_LOCK_ANCHOR_PYTHON="${Python3_EXECUTABLE}")
+if(WIN32)
+    set_target_properties(save_lock_probe_tests_run PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+else()
+    set_target_properties(save_lock_probe_tests_run PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+endif()

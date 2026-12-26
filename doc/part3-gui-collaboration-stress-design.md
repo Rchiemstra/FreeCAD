@@ -16,7 +16,7 @@ otherwise valid model mutation. Genuinely overlapping model changes must still p
 
 Every layer below Part 3 is green: Windows `App_tests_run` 929 run / 920 passed / 9 skipped /
 0 failed, Linux 926 / 924 / 2 / 0, the explicit 9p save gate (21 checks), and the Linux
-cross-process lock-anchor gate (24 checks).
+cross-process lock-anchor gate (43 checks).
 
 Part 3 Stage A nonetheless failed — **on the harness, not the product**. The existing harness
 drives everything through `execute_code`: `openTransaction`/`commitTransaction`, `newDocument`,
@@ -478,9 +478,11 @@ Machine-readable verdict line on stdout: `PART3_RESULT: PASSED|FAILED`, matching
 `9P_GATE_RESULT:` and `LOCK_ANCHOR_GATE_RESULT:` convention. Exit codes: 0 pass, 1 fail,
 2 fatal preflight.
 
-`lock_anchors` is a **separate class** from `unexplained`. Per contract R27 a surviving
-`<destination>.FreeCAD-save.lock` is never evidence of a held lock, a crashed save or a leaked
-artifact, and generic leftover checks must exclude it **explicitly**, not incidentally.
+`lock_anchors` is a **separate class** from `unexplained`. Per contract R27 a
+`<destination>.FreeCAD-save.lock` pathname is never evidence of a held lock, a crashed save or
+a leaked artifact. POSIX normal releases remove it; Windows retains it, and a process killed
+while holding the lock may leave it behind. Generic leftover checks must exclude it
+**explicitly**, not incidentally.
 
 ---
 
@@ -697,8 +699,8 @@ touch 17 manifests and the generator, and is not required to make Part 3 honest.
   `target_compile_definitions(save_lock_probe PRIVATE FREECAD_DOCUMENTFILEWRITER_TEST_API)`.
 
 Then the same acknowledged A → B → C sequence runs on Windows and must prove: B cannot acquire
-while A holds; B acquires after A releases; C later coordinates through the same persistent
-pathname; abrupt process exit releases the kernel lock; the zero-byte pathname survives; and no
+while A holds; B acquires after A releases; C later coordinates through the same pathname;
+abrupt process exit releases the kernel lock; Windows retains the zero-byte pathname; and no
 two processes ever report ownership simultaneously.
 
 ### 11.9 Commit sequence
@@ -779,7 +781,7 @@ Required invariants:
 - the canonical `.FCStd` stays ordinarily readable;
 - files validate as ZIP archives containing `Document.xml`;
 - no unexplained temporary or displaced artifacts remain;
-- persistent lock anchors are classified separately per R27;
+- lock files that remain (Windows, or an abandoned POSIX lock) are classified separately per R27;
 - graceful shutdown completes without forced termination.
 
 No larger stage is attempted after an unexplained failure.
@@ -809,9 +811,9 @@ No larger stage is attempted after an unexplained failure.
 2. Nested `pytest -m unit` plus the architecture, contract and generator gates.
 3. `run_app_tests_isolated.sh` on Windows and in the Linux container; `Gui_tests_run`.
 4. `python tests/filesystem/save_lock_anchor_gate.py build/release/bin/save_lock_probe` on
-   Windows — 24 checks.
+   Windows — 43 checks.
 5. `bash tests/filesystem/run_9p_save_compat_gate.sh <FreeCADCmd> <dir under build/>` — 21 checks.
 6. `python tests/gui/part3/stress_coordinator.py --stage a`, then `--stage b`; each must end in
    `PART3_RESULT: PASSED` with an `evidence.json` whose `verdict` is `PASSED`, whose shutdown
    record shows process exit inside the deadline with `forced: false`, and whose artifact scan
-   shows nothing but the documents and their lock anchors.
+   shows nothing but the documents (plus any retained platform lock files).

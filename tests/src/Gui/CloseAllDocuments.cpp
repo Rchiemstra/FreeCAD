@@ -34,19 +34,26 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QMessageBox>
+#include <QMetaObject>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
 #include <QTimer>
 
 #include <App/Application.h>
+#include <App/AutoTransaction.h>
 #include <App/Document.h>
 #include <App/CollaborativeOperationRegistry.h>
 #include <App/DocumentCollaborationService.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentExecutionStall.h>
+#include <App/DocumentWouldBlock.h>
+#include <App/FeatureTest.h>
+#include <App/MainThreadSignal.h>
 #include <App/RecoverySnapshot.h>
+#include <App/ScopedDocumentMutation.h>
 #include <App/DocumentObject.h>
+#include <App/PropertyLinks.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
 #include <Gui/AutoSaver.h>
@@ -57,6 +64,7 @@
 #include <Gui/EditorView.h>
 #include <Gui/MainWindow.h>
 #include <Gui/MDIView.h>
+#include <Gui/Selection/Selection.h>
 #include <Gui/TextEdit.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <src/App/InitApplication.h>
@@ -146,6 +154,56 @@ public:
 
 private:
     std::function<void()> callback;
+};
+
+class HeldRecomputeFeature: public App::FeatureTest
+{
+public:
+    bool canRecomputeOnWorker() const override
+    {
+        const App::Document* document = getDocument();
+        if (!armed.load(std::memory_order_acquire) || !document
+            || !document->isCollaborationOwnerThread()) {
+            return false;
+        }
+        std::unique_lock lock(mutex);
+        started = true;
+        changed.notify_all();
+        changed.wait(lock, [this] { return released; });
+        return false;
+    }
+
+    void arm()
+    {
+        {
+            std::lock_guard lock(mutex);
+            started = false;
+            released = false;
+        }
+        armed.store(true, std::memory_order_release);
+    }
+
+    bool waitUntilStarted(std::chrono::milliseconds timeout)
+    {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, timeout, [this] { return started; });
+    }
+
+    void release()
+    {
+        {
+            std::lock_guard lock(mutex);
+            released = true;
+        }
+        changed.notify_all();
+    }
+
+private:
+    mutable std::mutex mutex;
+    mutable std::condition_variable changed;
+    mutable bool started {false};
+    mutable bool released {false};
+    std::atomic_bool armed {false};
 };
 
 class CloseAllDocumentsTest: public ::testing::Test
@@ -241,6 +299,20 @@ protected:
         auto* gui = Gui::Application::Instance->getDocument(doc);
         ASSERT_NE(gui, nullptr);
         ASSERT_TRUE(gui->isModified());
+    }
+
+    void addDependencyLink(App::Document* owner, App::Document* dependency)
+    {
+        ASSERT_NE(owner, nullptr);
+        ASSERT_NE(dependency, nullptr);
+        auto* object = owner->getObject("UnsavedFeature");
+        ASSERT_NE(object, nullptr);
+        auto* link = dynamic_cast<App::PropertyXLink*>(
+            object->addDynamicProperty("App::PropertyXLink", "DependencyLink"));
+        ASSERT_NE(link, nullptr);
+        auto* target = dependency->getObject("UnsavedFeature");
+        ASSERT_NE(target, nullptr);
+        link->setValue(target);
     }
 
     void runCloseAll()
@@ -382,6 +454,280 @@ protected:
             return;
         }
         target->click();
+    }
+
+    [[nodiscard]] static auto shortenGuiSyncAdmissionTimeout(const long timeoutMs = 20)
+    {
+        auto preferences = App::GetApplication().GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Document"
+        );
+        const long previous = preferences->GetInt("GuiSyncAdmissionTimeoutMs", 500);
+        preferences->SetInt("GuiSyncAdmissionTimeoutMs", timeoutMs);
+        return qScopeGuard([preferences, previous] {
+            preferences->SetInt("GuiSyncAdmissionTimeoutMs", previous);
+        });
+    }
+
+    static bool waitForLaneIdle(App::DocumentExecutionLane* lane)
+    {
+        if (!lane) {
+            ADD_FAILURE() << "document execution lane is missing";
+            return false;
+        }
+        struct IdleWait
+        {
+            QEventLoop loop;
+            std::atomic_bool reached {false};
+        };
+        auto wait = std::make_shared<IdleWait>();
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(10)), &wait->loop, &QEventLoop::quit);
+        try {
+            const auto idle = lane->postToOwnerWhenIdle([wait] {
+                QMetaObject::invokeMethod(
+                    &wait->loop,
+                    [wait] {
+                        wait->reached.store(true, std::memory_order_release);
+                        wait->loop.quit();
+                    },
+                    Qt::QueuedConnection
+                );
+            });
+            static_cast<void>(idle);
+            wait->loop.exec();
+        }
+        catch (const std::exception& error) {
+            ADD_FAILURE() << "could not wait for the document execution lane: " << error.what();
+            return false;
+        }
+        const bool laneIdle = wait->reached.load(std::memory_order_acquire);
+        if (!laneIdle) {
+            ADD_FAILURE() << "document execution lane did not become idle";
+        }
+        return laneIdle;
+    }
+
+    static bool waitForBlockerStarted(HeldRecomputeFeature* blocker)
+    {
+        struct BlockerWait
+        {
+            QEventLoop loop;
+            std::atomic_bool started {false};
+        };
+        auto wait = std::make_shared<BlockerWait>();
+        std::thread waiter([wait, blocker] {
+            const bool started = blocker->waitUntilStarted(
+                tests::scaledTimeout(std::chrono::seconds(5))
+            );
+            wait->started.store(started, std::memory_order_release);
+            QMetaObject::invokeMethod(&wait->loop, [wait] { wait->loop.quit(); }, Qt::QueuedConnection);
+        });
+        wait->loop.exec();
+        waiter.join();
+        return wait->started.load(std::memory_order_acquire);
+    }
+
+    void expectNoOpenTransaction(App::Document& document, const char* context)
+    {
+        auto& application = App::GetApplication();
+        EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction) << context;
+        EXPECT_EQ(document.getBookedTransactionID(), App::NullTransaction) << context;
+        EXPECT_FALSE(document.hasPendingTransaction()) << context;
+    }
+
+    void expectDocumentTransactionUsable(App::Document& document, App::DocumentObject* target)
+    {
+        ASSERT_NE(target, nullptr);
+        auto& application = App::GetApplication();
+        const int transactionId = document.openTransaction("After held recompute");
+        ASSERT_NE(transactionId, App::NullTransaction);
+        EXPECT_TRUE(application.transactionIsActive(transactionId));
+        target->Label.setValue("after held recompute");
+        ASSERT_TRUE(document.hasPendingTransaction());
+        document.commitTransaction();
+        EXPECT_FALSE(application.transactionIsActive(transactionId));
+        EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+        EXPECT_EQ(document.getBookedTransactionID(), App::NullTransaction);
+        EXPECT_FALSE(document.hasPendingTransaction());
+        EXPECT_STREQ(target->Label.getValue(), "after held recompute");
+    }
+
+    // A document with a feature whose recompute stays held until the blocker is released.
+    struct HeldDocument
+    {
+        HeldDocument() = default;
+        HeldDocument(const HeldDocument&) = delete;
+        HeldDocument& operator=(const HeldDocument&) = delete;
+
+        ~HeldDocument()
+        {
+            if (blocker && !released) {
+                blocker->release();
+            }
+            if (lane && !idle && App::GetApplication().getDocument(name.c_str())) {
+                waitForLaneIdle(lane);
+            }
+        }
+
+        // Let the held recompute finish and wait until the lane has run all queued work.
+        [[nodiscard]] bool releaseAndWaitIdle()
+        {
+            blocker->release();
+            released = true;
+            idle = waitForLaneIdle(lane);
+            return idle;
+        }
+
+        std::string name;
+        App::Document* document {nullptr};
+        App::DocumentObject* target {nullptr};
+        HeldRecomputeFeature* blocker {nullptr};
+        App::DocumentExecutionLane* lane {nullptr};
+        Gui::Command* command {nullptr};
+        std::shared_ptr<void> restoreTimeout;  // restores the admission timeout when destroyed
+        bool released {false};
+        bool idle {false};
+    };
+
+    // Counts the commit and abort signals of one document.
+    struct CloseCounters
+    {
+        explicit CloseCounters(App::Document& document)
+            : commitConnection(document.signalCommitTransaction.connect([this](const App::Document&) {
+                ++commits;
+            }))
+            , abortConnection(document.signalAbortTransaction.connect([this](const App::Document&) {
+                ++aborts;
+            }))
+        {}
+
+        std::atomic<int> commits {0};
+        std::atomic<int> aborts {0};
+        fastsignals::scoped_connection commitConnection;
+        fastsignals::scoped_connection abortConnection;
+    };
+
+    void startHeldDocument(HeldDocument& held, const char* prefix)
+    {
+        auto& application = App::GetApplication();
+        held.document = createDocument(prefix);
+        ASSERT_NE(held.document, nullptr);
+        held.name = held.document->getName();
+        if (const int existing = application.getGlobalTransaction();
+            existing != App::NullTransaction) {
+            ASSERT_TRUE(application.abortTransaction(existing));
+        }
+        held.target = held.document->addObject("App::FeatureTest", "TransactionTarget");
+        ASSERT_NE(held.target, nullptr);
+        held.target->Label.setValue("before");
+        auto* blocker = new HeldRecomputeFeature;
+        ASSERT_TRUE(held.document->addObject(blocker, "BlockingRecompute"));
+        blocker->arm();
+        held.blocker = blocker;
+        auto* guiDocument = Gui::Application::Instance->getDocument(held.document);
+        ASSERT_NE(guiDocument, nullptr);
+        Gui::Application::Instance->setActiveDocument(guiDocument);
+        ASSERT_EQ(Gui::Application::Instance->activeDocument(), guiDocument);
+        held.lane = held.document->executionLane();
+        ASSERT_NE(held.lane, nullptr);
+        held.document->clearUndos();
+        held.document->purgeTouched();
+        // Make the GUI call give up quickly, so the busy lane is reached.
+        auto guard = shortenGuiSyncAdmissionTimeout();
+        held.restoreTimeout = std::make_shared<decltype(guard)>(std::move(guard));
+        ASSERT_TRUE(waitForLaneIdle(held.lane));
+    }
+
+    // Open a command transaction, change the label and start the held recompute.
+    void openCommandAndHoldRecompute(HeldDocument& held, const char* transactionName, int& opened)
+    {
+        held.command = Gui::Application::Instance->commandManager().getCommandByName("Std_Refresh");
+        ASSERT_NE(held.command, nullptr);
+        opened = held.command->openCommand(transactionName);
+        ASSERT_NE(opened, App::NullTransaction);
+        ASSERT_EQ(held.command->transactionID(), opened);
+        held.target->Label.setValue("changed");
+        held.blocker->touch();
+        Gui::Command::updateActive();
+        ASSERT_TRUE(waitForBlockerStarted(held.blocker));
+    }
+
+    // The close of \p id is queued: nothing is closed yet, the name stays registered.
+    static void expectCloseQueued(HeldDocument& held, int id, const char* transactionName)
+    {
+        auto& application = App::GetApplication();
+        EXPECT_TRUE(application.transactionIsActive(id));
+        EXPECT_EQ(application.getTransactionName(id), transactionName);
+        EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+        EXPECT_EQ(held.document->getBookedTransactionID(), id);
+        EXPECT_TRUE(held.document->hasPendingTransaction());
+    }
+
+    static void expectTransactionClosed(HeldDocument& held, int id)
+    {
+        EXPECT_FALSE(App::GetApplication().transactionIsActive(id));
+        EXPECT_EQ(App::GetApplication().getGlobalTransaction(), App::NullTransaction);
+        EXPECT_EQ(held.document->getBookedTransactionID(), App::NullTransaction);
+        EXPECT_FALSE(held.document->hasPendingTransaction());
+    }
+
+    void runHeldRecomputeCommand(const char* prefix, const char* commandName, bool withSelection)
+    {
+        HeldDocument held;
+        startHeldDocument(held, prefix);
+        ASSERT_NE(held.blocker, nullptr);
+        auto& application = App::GetApplication();
+        auto documentPreferences = application.GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Document"
+        );
+        // The old preference must not bring the transaction back.
+        const bool previousTransactionOnRecompute
+            = documentPreferences->GetBool("TransactionOnRecompute", false);
+        documentPreferences->SetBool("TransactionOnRecompute", true);
+        const auto restoreTransactionOnRecompute = qScopeGuard([&] {
+            documentPreferences->SetBool("TransactionOnRecompute", previousTransactionOnRecompute);
+        });
+        Gui::Selection().clearSelection();
+        const auto clearSelection = qScopeGuard([] { Gui::Selection().clearSelection(); });
+        held.blocker->touch();
+        ASSERT_TRUE(held.document->mustExecute());
+        if (withSelection) {
+            ASSERT_TRUE(
+                Gui::Selection().addSelection(held.document->getName(), held.blocker->getNameInDocument())
+            );
+        }
+        expectNoOpenTransaction(*held.document, "before recompute command");
+        auto& commandManager = Gui::Application::Instance->commandManager();
+        if (std::string(commandName) == "Std_Refresh") {
+            if (auto* existing = commandManager.getCommandByName(commandName)) {
+                commandManager.removeCommand(existing);
+                Gui::CreateDocCommands();
+            }
+        }
+        auto* command = commandManager.getCommandByName(commandName);
+        ASSERT_NE(command, nullptr);
+        ASSERT_TRUE(command->isActive());
+        command->invoke(0);
+        ASSERT_TRUE(waitForBlockerStarted(held.blocker))
+            << "recompute did not reach the held feature";
+        expectNoOpenTransaction(*held.document, "after recompute command returned");
+        ASSERT_TRUE(held.releaseAndWaitIdle());
+        expectDocumentTransactionUsable(*held.document, held.target);
+    }
+
+    void runHeldRecomputeSave()
+    {
+        HeldDocument held;
+        startHeldDocument(held, "HeldRecomputeSave");
+        ASSERT_NE(held.blocker, nullptr);
+        held.blocker->touch();
+        ASSERT_TRUE(held.document->mustExecute());
+        expectNoOpenTransaction(*held.document, "before immediate save");
+        EXPECT_FALSE(Gui::prepareDocumentForImmediateSave(*held.document, false));
+        ASSERT_TRUE(waitForBlockerStarted(held.blocker))
+            << "save recompute did not reach the held feature";
+        expectNoOpenTransaction(*held.document, "after immediate save returned");
+        ASSERT_TRUE(held.releaseAndWaitIdle());
+        expectDocumentTransactionUsable(*held.document, held.target);
     }
 
     Gui::MainWindow* window {nullptr};
@@ -753,6 +1099,633 @@ TEST_F(CloseAllDocumentsTest, canonicalPathCheckDistinguishesUnsavedAndMissingFi
     EXPECT_FALSE(Gui::Test::canonicalPathCheckForTesting(first));
     EXPECT_EQ(warnings, 1);
     timer.stop();
+}
+
+namespace
+{
+SavePromptHandler makeCanonicalWarningPrompt(std::function<void(QMessageBox*)> onWarning)
+{
+    return SavePromptHandler({}, [onWarning = std::move(onWarning)](QDialog* dialog) {
+        auto* box = qobject_cast<QMessageBox*>(dialog);
+        if (!box || box->windowTitle() != QStringLiteral("Identical physical path")) {
+            ADD_FAILURE() << "Unexpected modal dialog";
+            dialog->reject();
+            return;
+        }
+        onWarning(box);
+    });
+}
+}  // namespace
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveSkipsUnavailableDocumentAfterWarning)
+{
+    auto* saved = createSynchronousDocument("CanonicalSaveTarget");
+    auto* alias = createSynchronousDocument("CanonicalSaveAlias");
+    auto* unique = createSynchronousDocument("CanonicalSaveUnique");
+    auto* otherA = createSynchronousDocument("CanonicalSaveOtherA");
+    auto* otherB = createSynchronousDocument("CanonicalSaveOtherB");
+    ASSERT_NE(createSynchronousDocument("CanonicalSaveUnsavedA"), nullptr);
+    ASSERT_NE(createSynchronousDocument("CanonicalSaveUnsavedB"), nullptr);
+    ASSERT_NE(saved, nullptr);
+    ASSERT_NE(alias, nullptr);
+    ASSERT_NE(unique, nullptr);
+    ASSERT_NE(otherA, nullptr);
+    ASSERT_NE(otherB, nullptr);
+
+    const std::string savedName = saved->getName();
+    const std::string aliasName = alias->getName();
+    const auto sharedPath = directory.filePath("canonical-save-shared.FCStd").toUtf8();
+    ASSERT_TRUE(saved->saveAsWithOutcome(sharedPath.constData(), false).succeeded());
+    alias->FileName.setValue(sharedPath.constData());
+    saveBaseline(unique);
+    const auto otherPath = directory.filePath("canonical-save-other.FCStd").toUtf8();
+    otherA->FileName.setValue(otherPath.constData());
+    otherB->FileName.setValue(otherPath.constData());
+
+    saved->Label.setValue("Canonical Save Label");
+    saved->getObject("UnsavedFeature")->Label.setValue("pending save edit");
+    auto* savedGui = Gui::Application::Instance->getDocument(saved);
+    ASSERT_NE(savedGui, nullptr);
+    auto savedGate = App::propertyLinkLifetimeGate(saved->collaborationService()).lock();
+    ASSERT_TRUE(savedGate);
+    const auto setSealed = [&](bool sealed) {
+        std::lock_guard lock(savedGate->mutex);
+        savedGate->sealed = sealed;
+        if (!sealed) {
+            savedGate->changed.notify_all();
+        }
+    };
+    const auto unseal = qScopeGuard([&] { setSealed(false); });
+
+    int warnings = 0;
+    auto prompt = makeCanonicalWarningPrompt([&](QMessageBox* box) {
+        ++warnings;
+        {
+            std::lock_guard lock(savedGate->mutex);
+            EXPECT_EQ(savedGate->activeAccesses, 0u);
+        }
+        if (warnings == 1) {
+            EXPECT_TRUE(box->text().contains(
+                QStringLiteral("Canonical Save Label (%1)").arg(QString::fromStdString(savedName))));
+            EXPECT_TRUE(box->text().contains(QString::fromStdString(aliasName)));
+            clickPromptButton(box, QMessageBox::No);
+            return;
+        }
+        if (warnings == 2) {
+            setSealed(true);
+        }
+        clickPromptButton(box, QMessageBox::Yes);
+    });
+
+    EXPECT_FALSE(savedGui->save());
+    EXPECT_TRUE(savedGui->isModified());
+    EXPECT_FALSE(savedGui->save());
+    EXPECT_TRUE(savedGui->isModified());
+    EXPECT_FALSE(savedGui->save());
+    EXPECT_FALSE(Gui::Test::canonicalPathCheckForTesting(saved));
+    setSealed(false);
+    EXPECT_TRUE(savedGui->save());
+    EXPECT_FALSE(savedGui->isModified());
+    EXPECT_EQ(prompt.prompts, 0);
+    EXPECT_EQ(warnings, 3);
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveAllSkipsUnavailableAndSavesSurvivorAfterWarning)
+{
+    auto* first = createSynchronousDocument("CanonicalAllFirst");
+    auto* duplicate = createSynchronousDocument("CanonicalAllDuplicate");
+    auto* survivor = createSynchronousDocument("CanonicalAllSurvivor");
+    auto* partial = createDocument("CanonicalAllPartial");
+    auto* temporary = createDocument("CanonicalAllTemp");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(duplicate, nullptr);
+    ASSERT_NE(survivor, nullptr);
+    ASSERT_NE(partial, nullptr);
+    ASSERT_NE(temporary, nullptr);
+
+    const auto sharedPath = directory.filePath("canonical-all-shared.FCStd").toUtf8();
+    ASSERT_TRUE(first->saveAsWithOutcome(sharedPath.constData(), false).succeeded());
+    duplicate->FileName.setValue(sharedPath.constData());
+    duplicate->setStatus(App::Document::PartialDoc, true);
+    saveBaseline(survivor);
+    partial->setStatus(App::Document::PartialDoc, true);
+    temporary->setStatus(App::Document::TempDoc, true);
+    for (int group = 0; group < 4; ++group) {
+        auto* primary = createSynchronousDocument(("CanonicalAllGroup" + std::to_string(group) + "A").c_str());
+        auto* peer = createSynchronousDocument(("CanonicalAllGroup" + std::to_string(group) + "B").c_str());
+        ASSERT_NE(primary, nullptr);
+        ASSERT_NE(peer, nullptr);
+        const auto path = directory.filePath(QStringLiteral("canonical-all-group-%1.FCStd").arg(group)).toUtf8();
+        ASSERT_TRUE(primary->saveAsWithOutcome(path.constData(), false).succeeded());
+        peer->FileName.setValue(path.constData());
+        peer->setStatus(App::Document::PartialDoc, true);
+    }
+
+    first->getObject("UnsavedFeature")->Label.setValue("blocked save all edit");
+    survivor->getObject("UnsavedFeature")->Label.setValue("surviving save all edit");
+    auto* firstGui = Gui::Application::Instance->getDocument(first);
+    auto* survivorGui = Gui::Application::Instance->getDocument(survivor);
+    ASSERT_NE(firstGui, nullptr);
+    ASSERT_NE(survivorGui, nullptr);
+    auto firstGate = App::propertyLinkLifetimeGate(first->collaborationService()).lock();
+    ASSERT_TRUE(firstGate);
+    const auto unseal = qScopeGuard([&] {
+        std::lock_guard lock(firstGate->mutex);
+        firstGate->sealed = false;
+        firstGate->changed.notify_all();
+    });
+
+    int warnings = 0;
+    auto prompt = makeCanonicalWarningPrompt([&](QMessageBox* box) {
+        ++warnings;
+        {
+            std::lock_guard lock(firstGate->mutex);
+            EXPECT_EQ(firstGate->activeAccesses, 0u);
+        }
+        if (warnings == 1) {
+            EXPECT_TRUE(box->text().contains(QStringLiteral("Check report view for more…")));
+            clickPromptButton(box, QMessageBox::No);
+            return;
+        }
+        {
+            std::lock_guard lock(firstGate->mutex);
+            firstGate->sealed = true;
+        }
+        clickPromptButton(box, QMessageBox::Yes);
+    });
+
+    Gui::Document::saveAll();
+    EXPECT_TRUE(firstGui->isModified());
+    EXPECT_TRUE(survivorGui->isModified());
+    Gui::Document::saveAll();
+    EXPECT_TRUE(firstGui->isModified());
+    EXPECT_FALSE(survivorGui->isModified());
+    Gui::Document::saveAll();
+    EXPECT_EQ(prompt.prompts, 0);
+    EXPECT_EQ(warnings, 2);
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathCloseAndReplacementDuringWarning)
+{
+    auto* unsavedA = createSynchronousDocument("CanonicalCloseUnsavedA");
+    auto* unsavedB = createSynchronousDocument("CanonicalCloseUnsavedB");
+    ASSERT_NE(unsavedA, nullptr);
+    ASSERT_NE(unsavedB, nullptr);
+    const std::string unsavedAName = unsavedA->getName();
+    const std::string unsavedBName = unsavedB->getName();
+    const auto savedUnsavedPath = directory.filePath("canonical-unsaved-a.FCStd");
+    int fileDialogs = 0;
+    {
+        SavePromptHandler unsavedPrompt({}, [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (++fileDialogs == 1) {
+                file->selectFile(savedUnsavedPath);
+                dialog->accept();
+                return;
+            }
+            dialog->reject();
+        });
+        Gui::Document::saveAll();
+    }
+    EXPECT_EQ(fileDialogs, 2);
+    EXPECT_TRUE(QFileInfo::exists(savedUnsavedPath));
+    ASSERT_TRUE(App::GetApplication().closeDocument(unsavedAName.c_str()));
+    ASSERT_TRUE(App::GetApplication().closeDocument(unsavedBName.c_str()));
+
+    auto* closing = createSynchronousDocument("CanonicalCloseTarget");
+    auto* peer = createSynchronousDocument("CanonicalClosePeer");
+    auto* survivor = createSynchronousDocument("CanonicalCloseSurvivor");
+    ASSERT_NE(closing, nullptr);
+    ASSERT_NE(peer, nullptr);
+    ASSERT_NE(survivor, nullptr);
+    const std::string closingName = closing->getName();
+    const std::string peerName = peer->getName();
+    const auto sharedPath = directory.filePath("canonical-close-shared.FCStd").toUtf8();
+    ASSERT_TRUE(closing->saveAsWithOutcome(sharedPath.constData(), false).succeeded());
+    peer->FileName.setValue(sharedPath.constData());
+    peer->setStatus(App::Document::PartialDoc, true);
+    saveBaseline(survivor);
+    closing->getObject("UnsavedFeature")->Label.setValue("closing edit");
+    survivor->getObject("UnsavedFeature")->Label.setValue("survivor edit");
+    auto* survivorGui = Gui::Application::Instance->getDocument(survivor);
+    ASSERT_NE(survivorGui, nullptr);
+    auto closingGate = App::propertyLinkLifetimeGate(closing->collaborationService()).lock();
+    ASSERT_TRUE(closingGate);
+
+    App::Document* replacement = nullptr;
+    int warnings = 0;
+    auto prompt = makeCanonicalWarningPrompt([&](QMessageBox* box) {
+        if (++warnings == 1) {
+            {
+                std::lock_guard lock(closingGate->mutex);
+                EXPECT_EQ(closingGate->activeAccesses, 0u);
+            }
+            EXPECT_TRUE(App::GetApplication().closeDocument(closingName.c_str()));
+            App::DocumentInitFlags flags;
+            flags.createView = false;
+            replacement = App::GetApplication().newDocument(closingName.c_str(), nullptr, flags);
+            if (replacement) {
+                replacement->shutdownExecutionLane();
+                modifyDocument(replacement);
+                replacement->purgeTouched();
+                const auto replPath = directory.filePath("canonical-close-replacement.FCStd").toUtf8();
+                EXPECT_TRUE(replacement->saveAsWithOutcome(replPath.constData(), false).succeeded());
+                replacement->getObject("UnsavedFeature")->Label.setValue("replacement edit");
+            }
+            clickPromptButton(box, QMessageBox::Yes);
+            return;
+        }
+        EXPECT_TRUE(App::GetApplication().closeDocument(peerName.c_str()));
+        clickPromptButton(box, QMessageBox::Yes);
+    });
+
+    Gui::Document::saveAll();
+    EXPECT_EQ(warnings, 1);
+    EXPECT_FALSE(survivorGui->isModified());
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(replacement)->isModified());
+
+    peer->setStatus(App::Document::PartialDoc, false);
+    auto* peerOther = createSynchronousDocument("CanonicalClosePeerOther");
+    ASSERT_NE(peerOther, nullptr);
+    peerOther->FileName.setValue(sharedPath.constData());
+    EXPECT_FALSE(Gui::Application::Instance->getDocument(peer)->save());
+    EXPECT_EQ(warnings, 2);
+    EXPECT_EQ(App::GetApplication().getDocument(peerName.c_str()), nullptr);
+    EXPECT_EQ(prompt.prompts, 0);
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveClosesInitiatorBeforeDependencySaveFailure)
+{
+    auto* initiator = createSynchronousDocument("CanonicalClosedInitiatorSync");
+    auto* dependency = createDocument("CanonicalClosedDependencySync");
+    auto* peer = createSynchronousDocument("CanonicalClosedPeerSync");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    dependency->shutdownExecutionLane();
+    ASSERT_EQ(dependency->executionLane(), nullptr);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+
+    const std::string initiatorName = initiator->getName();
+    const std::string dependencyName = dependency->getName();
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+
+    const std::string dependencyPath = dependency->FileName.getStrValue();
+    ASSERT_FALSE(dependencyPath.empty());
+    const QString dependencyFilePath = QString::fromStdString(dependencyPath);
+    const auto dependencyPermissions = QFile::permissions(dependencyFilePath);
+    const auto restoreDependencyPermissions = qScopeGuard([dependencyFilePath, dependencyPermissions] {
+        QFile::setPermissions(dependencyFilePath, dependencyPermissions);
+    });
+    ASSERT_TRUE(QFile::setPermissions(dependencyFilePath, QFileDevice::ReadOwner));
+    dependency->getObject("UnsavedFeature")->Label.setValue("failing dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const auto dependents = initiator->getDependentDocuments();
+    ASSERT_FALSE(dependents.empty());
+    ASSERT_EQ(dependents.front(), dependency);
+
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                EXPECT_TRUE(App::GetApplication().closeDocument(initiatorName.c_str()));
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                clickPromptButton(box, QMessageBox::No);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(initiatorName.c_str()), nullptr);
+    ASSERT_EQ(App::GetApplication().getDocument(dependencyName.c_str()), dependency);
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveClosesInitiatorBeforeDependencyLaneFailure)
+{
+    auto* initiator = createSynchronousDocument("CanonicalClosedInitiatorLane");
+    auto* dependency = createDocument("CanonicalClosedDependencyLane");
+    auto* peer = createSynchronousDocument("CanonicalClosedPeerLane");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+    dependency->getObject("UnsavedFeature")->Label.setValue("lane dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const std::string initiatorName = initiator->getName();
+    const std::string dependencyName = dependency->getName();
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+    auto dependencyLane =
+        App::DocumentExecutionLane::find(dependency->executionHandle().instanceId());
+    ASSERT_NE(dependencyLane, nullptr);
+    ASSERT_NE(dependency->executionLane(), nullptr);
+
+    const auto dependents = initiator->getDependentDocuments();
+    ASSERT_FALSE(dependents.empty());
+    ASSERT_EQ(dependents.front(), dependency);
+
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                EXPECT_TRUE(App::GetApplication().closeDocument(initiatorName.c_str()));
+                dependencyLane->requestShutdown("canonical dependency save failure");
+                dependencyLane->joinThread();
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                clickPromptButton(box, QMessageBox::No);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(initiatorName.c_str()), nullptr);
+    ASSERT_EQ(App::GetApplication().getDocument(dependencyName.c_str()), dependency);
+    ASSERT_NE(dependency->executionLane(), nullptr);
+    EXPECT_TRUE(dependency->executionLane()->shutdownRequested());
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveOffersSaveAsForDependencyLaneFailure)
+{
+    auto* initiator = createSynchronousDocument("CanonicalLiveInitiatorLane");
+    auto* dependency = createDocument("CanonicalLiveDependencyLane");
+    auto* peer = createSynchronousDocument("CanonicalLivePeerLane");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+    dependency->getObject("UnsavedFeature")->Label.setValue("live lane dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+    auto dependencyLane =
+        App::DocumentExecutionLane::find(dependency->executionHandle().instanceId());
+    ASSERT_NE(dependencyLane, nullptr);
+    dependencyLane->requestShutdown("canonical live lane failure");
+    dependencyLane->joinThread();
+    ASSERT_NE(dependency->executionLane(), nullptr);
+    ASSERT_TRUE(dependency->executionLane()->shutdownRequested());
+
+    auto initiatorGate =
+        App::propertyLinkLifetimeGate(initiator->collaborationService()).lock();
+    ASSERT_TRUE(initiatorGate);
+
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    const auto rescuedPath = directory.filePath("canonical-rescued.FCStd");
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    int fileDialogs = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            if (auto* file = qobject_cast<QFileDialog*>(dialog)) {
+                ++fileDialogs;
+                file->selectFile(rescuedPath);
+                dialog->accept();
+                return;
+            }
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                {
+                    std::lock_guard lock(initiatorGate->mutex);
+                    EXPECT_EQ(initiatorGate->activeAccesses, 0u);
+                }
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_TRUE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 1);
+    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_TRUE(QFileInfo::exists(rescuedPath));
+    EXPECT_EQ(
+        initiator->FileName.getStrValue(),
+        std::string(rescuedPath.toUtf8().constData())
+    );
+    EXPECT_FALSE(initiatorGui->isModified());
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveReportsDependencyFileFailureToLiveInitiator)
+{
+    auto* initiator = createSynchronousDocument("CanonicalLiveInitiatorSync");
+    auto* dependency = createDocument("CanonicalLiveDependencySync");
+    auto* peer = createSynchronousDocument("CanonicalLivePeerSync");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    dependency->shutdownExecutionLane();
+    ASSERT_EQ(dependency->executionLane(), nullptr);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+
+    const std::string initiatorName = initiator->getName();
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+    const std::string dependencyPath = dependency->FileName.getStrValue();
+    ASSERT_FALSE(dependencyPath.empty());
+    const QString dependencyFilePath = QString::fromStdString(dependencyPath);
+    const auto dependencyPermissions = QFile::permissions(dependencyFilePath);
+    const auto restoreDependencyPermissions = qScopeGuard([dependencyFilePath, dependencyPermissions] {
+        QFile::setPermissions(dependencyFilePath, dependencyPermissions);
+    });
+    ASSERT_TRUE(QFile::setPermissions(dependencyFilePath, QFileDevice::ReadOwner));
+    dependency->getObject("UnsavedFeature")->Label.setValue("live failing dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const auto dependents = initiator->getDependentDocuments();
+    ASSERT_FALSE(dependents.empty());
+    ASSERT_EQ(dependents.front(), dependency);
+
+    auto initiatorGate =
+        App::propertyLinkLifetimeGate(initiator->collaborationService()).lock();
+    ASSERT_TRUE(initiatorGate);
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                {
+                    std::lock_guard lock(initiatorGate->mutex);
+                    EXPECT_EQ(initiatorGate->activeAccesses, 0u);
+                }
+                clickPromptButton(box, QMessageBox::No);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 1);
+    ASSERT_NE(App::GetApplication().getDocument(initiatorName.c_str()), nullptr);
+    EXPECT_TRUE(initiatorGui->isModified());
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+
+    {
+        std::lock_guard lock(initiatorGate->mutex);
+        initiatorGate->sealed = true;
+    }
+    const int canonicalWarningsBeforeSeal = canonicalWarnings;
+    const int saveFailurePromptsBeforeSeal = saveFailurePrompts;
+    const int dependencyPromptsBeforeSeal = dependencyPrompts;
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(canonicalWarnings, canonicalWarningsBeforeSeal);
+    EXPECT_EQ(saveFailurePrompts, saveFailurePromptsBeforeSeal);
+    EXPECT_EQ(dependencyPrompts, dependencyPromptsBeforeSeal);
+    {
+        std::lock_guard lock(initiatorGate->mutex);
+        initiatorGate->sealed = false;
+        initiatorGate->changed.notify_all();
+    }
 }
 
 TEST_F(CloseAllDocumentsTest, stableSaveAllSavesAndClosesSynchronousDocuments)
@@ -1267,6 +2240,8 @@ constexpr std::string_view StalledLaneOperationType =
     "FreeCAD.Tests.DocumentExecutionLaneBlockingRecompute";
 constexpr const char* StalledLaneToken = "close-all-stalled-lane";
 std::atomic_bool StalledLaneStarted {false};
+std::mutex StalledLaneMutex;
+std::condition_variable StalledLaneCv;
 std::stop_source StalledLaneStop;
 
 class StalledLaneOperation final: public App::CollaborativeOperation
@@ -1295,7 +2270,11 @@ void registerStalledLaneAdapter()
             [](const App::Document&, const App::CollaborativeOperationIntent&) {
                 App::CollaborativeOperationPreparation::DetachedTask task =
                     [](const std::stop_token) {
-                        StalledLaneStarted = true;
+                        {
+                            std::lock_guard lock(StalledLaneMutex);
+                            StalledLaneStarted = true;
+                        }
+                        StalledLaneCv.notify_all();
                         static_cast<void>(App::DocumentExecutionStall::run(
                             StalledLaneStop.get_token(),
                             std::chrono::seconds(30)));
@@ -1573,6 +2552,433 @@ TEST_F(CloseAllDocumentsTest, stalledSubmitDocumentCloseClearsPendingSaveAndWait
     EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
     EXPECT_FALSE(observer.observed);
     EXPECT_TRUE(window->isVisible());
+}
+
+TEST_F(CloseAllDocumentsTest, busyLaneQueuesCloseOfGlobalTransaction)
+{
+    HeldDocument held;
+    startHeldDocument(held, "BusyTransactionClose");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "Busy global", .temporary = false}
+    );
+    ASSERT_NE(id, App::NullTransaction);
+    application.setActiveDocument(held.document);
+    held.target->Label.setValue("pending busy");
+    ASSERT_EQ(held.document->getBookedTransactionID(), id);
+    held.blocker->touch();
+    Gui::Command::updateActive();
+    ASSERT_TRUE(waitForBlockerStarted(held.blocker));
+
+    EXPECT_TRUE(application.closeActiveTransaction(App::TransactionCloseMode::Commit, id));
+    expectCloseQueued(held, id, "Busy global");
+    {
+        // Ending an AutoTransaction of the queued id must not close it again.
+        App::AutoTransaction transaction(id);
+    }
+    expectCloseQueued(held, id, "Busy global");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    expectTransactionClosed(held, id);
+    EXPECT_STREQ(held.target->Label.getValue(), "pending busy");
+    EXPECT_EQ(held.document->getAvailableUndos(), 1);
+    ASSERT_TRUE(held.document->undo());
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+}
+
+TEST_F(CloseAllDocumentsTest, closeFailureOnOwnerRestoresTransactionState)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("OwnerCloseFailure");
+    ASSERT_NE(document, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    ASSERT_TRUE(waitForLaneIdle(lane));
+    const int id = document->openTransaction("Close failure");
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document->getBookedTransactionID(), id);
+    ASSERT_TRUE(document->hasPendingTransaction());
+
+    {
+        App::ScopedDocumentMutation blocked(*document);
+        EXPECT_THROW(
+            application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
+            Base::RuntimeError
+        );
+    }
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(application.getTransactionName(id), "Close failure");
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+    EXPECT_EQ(document->getBookedTransactionID(), id);
+    EXPECT_TRUE(document->hasPendingTransaction());
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    EXPECT_TRUE(application.abortTransaction(id));
+    EXPECT_FALSE(application.transactionIsActive(id));
+    EXPECT_STREQ(target->Label.getValue(), "before");
+}
+
+TEST_F(CloseAllDocumentsTest, autoTransactionDestructorReportsCloseFailure)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("AutoCloseFailure");
+    ASSERT_NE(document, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    ASSERT_TRUE(waitForLaneIdle(lane));
+    const int id = document->openTransaction("Auto close failure");
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+
+    {
+        App::ScopedDocumentMutation blocked(*document);
+        EXPECT_NO_THROW({ App::AutoTransaction transaction(id); });
+    }
+    // The close failed, so the transaction is still open and can be closed normally.
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(document->getBookedTransactionID(), id);
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    {
+        App::AutoTransaction transaction(id);
+    }
+    EXPECT_FALSE(application.transactionIsActive(id));
+    EXPECT_EQ(document->getAvailableUndos(), 1);
+}
+
+TEST_F(CloseAllDocumentsTest, wouldBlockFromStartedCloseIsNotQueued)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("StartedCloseWouldBlock");
+    ASSERT_NE(document, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    auto* lane = document->executionLane();
+    ASSERT_NE(lane, nullptr);
+    ASSERT_TRUE(waitForLaneIdle(lane));
+    const int id = document->openTransaction("Started close");
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+
+    std::atomic<int> commits {0};
+    {
+        const fastsignals::scoped_connection connection = document->signalCommitTransaction.connect(
+            [&commits](const App::Document&) {
+                ++commits;
+                throw App::DocumentWouldBlock("test commit observer");
+            }
+        );
+        // The close already ran on the owner: report the failure, do not close a second time.
+        EXPECT_THROW(
+            application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
+            App::DocumentWouldBlock
+        );
+        ASSERT_TRUE(waitForLaneIdle(lane));
+    }
+    EXPECT_EQ(commits.load(), 1);
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    EXPECT_EQ(document->getAvailableUndos(), 1);
+    static_cast<void>(application.abortTransaction(id));
+    expectDocumentTransactionUsable(*document, target);
+}
+
+TEST_F(CloseAllDocumentsTest, closingLaneRestoresTransactionState)
+{
+    auto& application = App::GetApplication();
+    auto* document = createDocument("ClosingLaneTransaction");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    auto handle = document->executionHandle();
+    auto lanePin = App::DocumentExecutionLane::find(handle.instanceId());
+    ASSERT_NE(lanePin, nullptr);
+    auto* target = document->addObject("App::FeatureTest", "TransactionTarget");
+    ASSERT_NE(target, nullptr);
+    target->Label.setValue("before");
+    document->clearUndos();
+    const int id = document->openTransaction("Closing lane");
+    ASSERT_NE(id, App::NullTransaction);
+    target->Label.setValue("changed");
+    ASSERT_EQ(document->getBookedTransactionID(), id);
+    ASSERT_TRUE(document->hasPendingTransaction());
+    lanePin->requestShutdown("test closing lane");
+    lanePin->joinThread();
+
+    EXPECT_THROW(
+        application.closeActiveTransaction(App::TransactionCloseMode::Commit, id),
+        App::DocumentWouldBlock
+    );
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(application.getTransactionName(id), "Closing lane");
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+    EXPECT_EQ(document->getBookedTransactionID(), id);
+    EXPECT_TRUE(document->hasPendingTransaction());
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    ASSERT_TRUE(application.closeDocument(name.c_str()));
+}
+
+TEST_F(CloseAllDocumentsTest, commitCommandQueuesCloseWhileRecomputeHeld)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCommitCommand");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Queued commit", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+
+    EXPECT_NO_THROW(held.command->commitCommand());
+    EXPECT_EQ(held.command->transactionID(), App::NullTransaction);
+    expectCloseQueued(held, opened, "Queued commit");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.commits.load(), 1);
+    expectTransactionClosed(held, opened);
+    const auto undoNames = held.document->getAvailableUndoNames();
+    ASSERT_EQ(undoNames.size(), 1u);
+    EXPECT_EQ(undoNames.front(), "Queued commit");
+    ASSERT_TRUE(held.document->undo());
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+}
+
+TEST_F(CloseAllDocumentsTest, abortCommandQueuesCloseWhileRecomputeHeld)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedAbortCommand");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Queued abort", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+
+    EXPECT_NO_THROW(held.command->abortCommand());
+    EXPECT_EQ(held.command->transactionID(), App::NullTransaction);
+    expectCloseQueued(held, opened, "Queued abort");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.aborts.load(), 1);
+    expectTransactionClosed(held, opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+    EXPECT_EQ(held.document->getAvailableUndos(), 0);
+}
+
+TEST_F(CloseAllDocumentsTest, queuedCloseDoesNotCloseNextTransaction)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCloseNextTransaction");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Queued close next", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    EXPECT_NO_THROW(held.command->commitCommand());
+    ASSERT_TRUE(application.transactionIsActive(opened));
+
+    // The next command opens its transaction before the queued close runs.
+    auto* document = held.document;
+    auto* target = held.target;
+    auto nextId = std::make_shared<std::atomic<int>>(App::NullTransaction);
+    auto nextFuture = held.lane->postToOwner([document, target, nextId] {
+        nextId->store(
+            document->setActiveTransaction(
+                App::TransactionName {.name = "Next command", .temporary = false}
+            ),
+            std::memory_order_release
+        );
+        target->Label.setValue("next command");
+    });
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    ASSERT_EQ(
+        nextFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(10))),
+        std::future_status::ready
+    );
+    EXPECT_NO_THROW(nextFuture.get());
+    const int next = nextId->load(std::memory_order_acquire);
+    ASSERT_NE(next, App::NullTransaction);
+    ASSERT_NE(next, opened);
+    EXPECT_FALSE(application.transactionIsActive(opened));
+    EXPECT_TRUE(application.transactionIsActive(next));
+    EXPECT_EQ(application.getTransactionName(next), "Next command");
+    EXPECT_EQ(document->getBookedTransactionID(), next);
+    EXPECT_STREQ(target->Label.getValue(), "next command");
+    // The committed step and the still open "Next command" step.
+    EXPECT_EQ(document->getAvailableUndos(), 2);
+    ASSERT_TRUE(application.abortTransaction(next));
+    EXPECT_EQ(document->getBookedTransactionID(), App::NullTransaction);
+    EXPECT_STREQ(target->Label.getValue(), "changed");
+    EXPECT_EQ(document->getAvailableUndos(), 1);
+}
+
+TEST_F(CloseAllDocumentsTest, queuedCloseReportsBlockedDocument)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCloseBlocked");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Blocked queued close", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+    EXPECT_NO_THROW(held.command->commitCommand());
+    expectCloseQueued(held, opened, "Blocked queued close");
+
+    // Runs before the queued close, which then finds the document blocked.
+    const auto blocked = std::make_shared<std::unique_ptr<App::ScopedDocumentMutation>>();
+    auto blockedFuture = held.lane->postToOwner([blocked, document = held.document] {
+        *blocked = std::make_unique<App::ScopedDocumentMutation>(*document);
+    });
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_NO_THROW(blockedFuture.get());
+    ASSERT_NE(*blocked, nullptr);
+    blocked->reset();
+
+    // The failed close changed nothing in the document.
+    EXPECT_EQ(counters.commits.load(), 0);
+    EXPECT_EQ(held.document->getBookedTransactionID(), opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed");
+    held.document->commitTransaction();
+    expectTransactionClosed(held, opened);
+    expectDocumentTransactionUsable(*held.document, held.target);
+}
+
+TEST_F(CloseAllDocumentsTest, queuedCloseReportsObserverFailure)
+{
+    HeldDocument held;
+    startHeldDocument(held, "QueuedCloseObserver");
+    ASSERT_NE(held.blocker, nullptr);
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Failing observer", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    std::atomic<int> commits {0};
+    {
+        const fastsignals::scoped_connection connection
+            = held.document->signalCommitTransaction.connect([&commits](const App::Document&) {
+                  ++commits;
+                  throw std::runtime_error("test commit observer");
+              });
+        EXPECT_NO_THROW(held.command->commitCommand());
+        expectCloseQueued(held, opened, "Failing observer");
+        ASSERT_TRUE(held.releaseAndWaitIdle());
+    }
+    EXPECT_EQ(commits.load(), 1);
+    expectTransactionClosed(held, opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed");
+    expectDocumentTransactionUsable(*held.document, held.target);
+}
+
+TEST_F(CloseAllDocumentsTest, secondCloseOfQueuedTransactionReturnsFalse)
+{
+    HeldDocument held;
+    startHeldDocument(held, "SecondQueuedClose");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Single queued close", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+
+    EXPECT_NO_THROW(held.command->commitCommand());
+    EXPECT_FALSE(application.closeActiveTransaction(App::TransactionCloseMode::Commit, opened));
+    EXPECT_FALSE(application.closeActiveTransaction(App::TransactionCloseMode::Abort, opened));
+    expectCloseQueued(held, opened, "Single queued close");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.commits.load(), 1);
+    EXPECT_EQ(counters.aborts.load(), 0);
+    expectTransactionClosed(held, opened);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed");
+    const auto undoNames = held.document->getAvailableUndoNames();
+    ASSERT_EQ(undoNames.size(), 1u);
+    EXPECT_EQ(undoNames.front(), "Single queued close");
+}
+
+TEST_F(CloseAllDocumentsTest, abortClosesIdleParticipantAndQueuesBusyOne)
+{
+    HeldDocument held;
+    startHeldDocument(held, "AbortQueueBusy");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    auto* idleDocument = createDocument("AbortQueueIdle", false);
+    ASSERT_NE(idleDocument, nullptr);
+    auto* idleTarget = idleDocument->addObject("App::FeatureTest", "IdleTarget");
+    ASSERT_NE(idleTarget, nullptr);
+    idleTarget->Label.setValue("before idle");
+    idleDocument->clearUndos();
+    const int id = held.document->openTransaction("Shared abort");
+    ASSERT_NE(id, App::NullTransaction);
+    ASSERT_EQ(idleDocument->openTransaction("Shared abort", id), id);
+    held.target->Label.setValue("changed busy");
+    idleTarget->Label.setValue("changed idle");
+    held.blocker->touch();
+    Gui::Command::updateActive();
+    ASSERT_TRUE(waitForBlockerStarted(held.blocker));
+
+    EXPECT_TRUE(application.abortTransaction(id));
+    EXPECT_TRUE(application.transactionIsActive(id));
+    EXPECT_EQ(idleDocument->getBookedTransactionID(), App::NullTransaction);
+    EXPECT_STREQ(idleTarget->Label.getValue(), "before idle");
+    EXPECT_EQ(held.document->getBookedTransactionID(), id);
+    EXPECT_STREQ(held.target->Label.getValue(), "changed busy");
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    expectTransactionClosed(held, id);
+    EXPECT_STREQ(held.target->Label.getValue(), "before");
+    EXPECT_EQ(held.document->getAvailableUndos(), 0);
+}
+
+TEST_F(CloseAllDocumentsTest, laneCloseDropsQueuedClose)
+{
+    HeldDocument held;
+    startHeldDocument(held, "DroppedQueuedClose");
+    ASSERT_NE(held.blocker, nullptr);
+    auto& application = App::GetApplication();
+    int opened = App::NullTransaction;
+    openCommandAndHoldRecompute(held, "Dropped queued close", opened);
+    ASSERT_NE(opened, App::NullTransaction);
+    CloseCounters counters(*held.document);
+    EXPECT_NO_THROW(held.command->commitCommand());
+    ASSERT_TRUE(application.transactionIsActive(opened));
+
+    // Application::closeDocument() drops the queued tasks this way once it cannot be undone.
+    held.lane->commitApplicationClose();
+    held.lane->cancelApplicationClose();
+    EXPECT_FALSE(application.transactionIsActive(opened));
+
+    ASSERT_TRUE(held.releaseAndWaitIdle());
+    EXPECT_EQ(counters.commits.load(), 0);
+    // The dropped close never ran, so the transaction is still open in the document.
+    EXPECT_EQ(held.document->getBookedTransactionID(), opened);
+    EXPECT_FALSE(application.transactionIsActive(opened));
+}
+
+TEST_F(CloseAllDocumentsTest, refreshSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeCommand("HeldRecomputeRefresh", "Std_Refresh", false);
+}
+
+TEST_F(CloseAllDocumentsTest, recomputeSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeCommand("HeldRecomputeDocument", "Std_Recompute", false);
+}
+
+TEST_F(CloseAllDocumentsTest, recomputeSelectionSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeCommand("HeldRecomputeSelection", "Std_Recompute", true);
+}
+
+TEST_F(CloseAllDocumentsTest, prepareImmediateSaveSubmitsHeldRecomputeWithoutTransaction)
+{
+    runHeldRecomputeSave();
 }
 
 TEST_F(CloseAllDocumentsTest, cleanDocumentClosesWithoutActiveWindow)

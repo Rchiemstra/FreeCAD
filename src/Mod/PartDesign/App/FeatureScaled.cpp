@@ -23,10 +23,10 @@
  ******************************************************************************/
 
 
-#include <BRepGProp.hxx>
 #include <GProp_GProps.hxx>
 #include <Precision.hxx>
 
+#include <Mod/Part/App/VolumeProperties.h>
 
 #include "FeatureScaled.h"
 #include "FeatureAddSub.h"
@@ -75,7 +75,7 @@ const std::list<gp_Trsf> Scaled::getTransformations(const std::vector<App::Docum
             TopoDS_Shape original = feature->AddSubShape.getShape().getShape();
 
             GProp_GProps props;
-            BRepGProp::VolumeProperties(original, props);
+            Part::Internal::volumeProperties(original, props);
             cog = props.CentreOfMass();
         }
     }

@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include "CollaborativePartTestHelpers.h"
+
 #include <App/Application.h>
 #include <App/CollaborativeOperationRegistry.h>
 #include <App/Document.h>
@@ -10,7 +12,6 @@
 #include <Mod/Part/App/CollaborativeSweepFilletOperations.h>
 #include <Mod/Part/App/PartFeature.h>
 #include <src/App/InitApplication.h>
-#include <src/TimeScale.h>
 
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
@@ -18,20 +19,16 @@
 #include <gp_Pnt.hxx>
 
 #include <algorithm>
-#include <chrono>
 #include <memory>
 #include <ranges>
 #include <stdexcept>
 #include <stop_token>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace
 {
-
-using namespace std::chrono_literals;
 
 App::CollaborativeOperationIntent sweepIntent()
 {
@@ -187,30 +184,20 @@ protected:
     {
         const auto executionId = _document->collaborationService().prepareEditAsync(
             _session.sessionId(), operationId, intent, "native-part-test");
-        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
-        while (std::chrono::steady_clock::now() < deadline) {
-            const auto status =
-                _document->collaborationService().preparedEditStatus(executionId);
-            if (status
-                && (status->status == App::PreparedEditExecutionStatus::Completed
-                    || status->status == App::PreparedEditExecutionStatus::Cancelled
-                    || status->status == App::PreparedEditExecutionStatus::Failed)) {
-                auto terminal = _document->collaborationService().takePreparedEdit(
-                    _session.sessionId(), executionId);
-                if (terminal
-                    && terminal->status == App::PreparedEditExecutionStatus::Completed
-                    && terminal->preparedEdit) {
-                    return std::move(*terminal->preparedEdit);
-                }
-                throw std::runtime_error(
-                    terminal ? terminal->diagnostic
-                             : "isolated Part operation produced no terminal result");
-            }
-            std::this_thread::sleep_for(1ms);
+        static_cast<void>(CollaborativePartTestSupport::waitForPreparedEditTerminal(
+            _document->collaborationService(),
+            executionId,
+            "timed out waiting for isolated Part worker"));
+        auto terminal = _document->collaborationService().takePreparedEdit(
+            _session.sessionId(), executionId);
+        if (terminal
+            && terminal->status == App::PreparedEditExecutionStatus::Completed
+            && terminal->preparedEdit) {
+            return std::move(*terminal->preparedEdit);
         }
-        static_cast<void>(
-            _document->collaborationService().cancelPreparedEdit(executionId));
-        throw std::runtime_error("timed out waiting for isolated Part worker");
+        throw std::runtime_error(
+            terminal ? terminal->diagnostic
+                     : "isolated Part operation produced no terminal result");
     }
 
     std::string _documentName;

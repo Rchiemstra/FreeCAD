@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include "CollaborativePartTestHelpers.h"
+
 #include <App/Application.h>
 #include <App/CollaborativeOperationRegistry.h>
 #include <App/Document.h>
@@ -14,7 +16,6 @@
 #include <Mod/Part/App/FeaturePartBox.h>
 #include <Mod/Part/App/PartFeature.h>
 #include <src/App/InitApplication.h>
-#include <src/TimeScale.h>
 
 #include <BRepGProp.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
@@ -22,20 +23,16 @@
 #include <gp_Pnt.hxx>
 
 #include <algorithm>
-#include <chrono>
 #include <memory>
 #include <optional>
 #include <stop_token>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
 namespace
 {
-
-using namespace std::chrono_literals;
 
 double volume(const TopoDS_Shape& shape)
 {
@@ -115,22 +112,10 @@ protected:
 
     void waitUntilTerminal(App::PreparedEditExecutionId executionId)
     {
-        // A cold installed FreeCADCmd must load the Part module and OCC before
-        // publishing its first result.  Keep the poll responsive but allow a
-        // bounded startup window on slower native CI hosts.
-        const auto deadline = std::chrono::steady_clock::now() + tests::scaledTimeout(30s);
-        while (std::chrono::steady_clock::now() < deadline) {
-            const auto status =
-                _document->collaborationService().preparedEditStatus(executionId);
-            if (status
-                && (status->status == App::PreparedEditExecutionStatus::Completed
-                    || status->status == App::PreparedEditExecutionStatus::Cancelled
-                    || status->status == App::PreparedEditExecutionStatus::Failed)) {
-                return;
-            }
-            std::this_thread::sleep_for(1ms);
-        }
-        throw std::runtime_error("timed out waiting for detached Boolean preparation");
+        static_cast<void>(CollaborativePartTestSupport::waitForPreparedEditTerminal(
+            _document->collaborationService(),
+            executionId,
+            "timed out waiting for detached Boolean preparation"));
     }
 
     std::unique_ptr<const App::CollaborativeOperation>

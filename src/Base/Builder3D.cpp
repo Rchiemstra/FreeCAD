@@ -1014,16 +1014,14 @@ void Builder3D::clear()
  */
 void Builder3D::saveToLog()
 {
-    ILogger* obs = Base::Console().get("StatusBar");
-    if (obs) {
-        obs->sendLog(
-            "Builder3D",
-            result.str(),
-            Base::LogStyle::Log,
-            Base::IntendedRecipient::Developer,
-            Base::ContentType::Untranslatable
-        );
-    }
+    Base::Console().notifyObserver(
+        "StatusBar",
+        Base::LogStyle::Log,
+        Base::IntendedRecipient::Developer,
+        Base::ContentType::Untranslatable,
+        "Builder3D",
+        result.str()
+    );
 }
 
 /**

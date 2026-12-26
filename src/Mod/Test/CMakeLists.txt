@@ -47,6 +47,7 @@ SET(Test_SRCS
     TestCornerAxisCrossVisual.py
     TestViewProviderLink.py
     TestTaskDialogGate.py
+    TestSwigNodeGettersGui.py
 )
 
 SET(TestData_SRCS

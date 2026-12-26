@@ -25,11 +25,18 @@
 #include <FCConfig.h>
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
 # include <array>
+# include <cstddef>
+# include <cstdint>
+# include <cstdlib>
+# include <fstream>
 # include <mutex>
-# include <boost/stacktrace.hpp>
-# include <stdexcept>
+# include <sstream>
+# include <string>
 # include <iostream>
 # include <csignal>
+# include <sys/syscall.h>
+# include <ucontext.h>
+# include <unistd.h>
 # include <OSD.hxx>
 # include <OSD_WhoAmI.hxx>
 # include <OSD_SIGHUP.hxx>
@@ -58,21 +65,79 @@ using namespace Part;
 // NOLINTBEGIN(concurrency-mt-unsafe, cppcoreguidelines-pro-type-member-init)
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
 static OSD_SignalMode OSD_WasSetSignal = OSD_SignalMode_AsIs;  // NOLINT
+static std::uintptr_t heapStart = 0;
+static std::uintptr_t allocatorStart = 0;
+static std::uintptr_t allocatorEnd = 0;
 
-static void SegvHandler(const int theSignal, siginfo_t* theSigInfo, const Standard_Address /*theContext*/)
+// glibc keeps malloc/free and their internal helpers after __default_morecore and before
+// obstack. __libc_freeres is not a safe upper bound: in glibc 2.37 and older it is placed
+// after all libc code, which would treat faults such as a bad memcpy as allocator faults.
+extern "C" void* __default_morecore(std::ptrdiff_t) __attribute__((weak));
+extern "C" void _obstack_begin() __attribute__((weak));
+
+# if defined(__x86_64__)
+#  define PART_SIGNAL_FAULT_PC(context) ((context)->uc_mcontext.gregs[REG_RIP])
+# elif defined(__aarch64__)
+#  define PART_SIGNAL_FAULT_PC(context) ((context)->uc_mcontext.pc)
+# else
+#  define PART_SIGNAL_FAULT_PC(context) (static_cast<void>(context), 0)
+# endif
+
+static std::uintptr_t findHeapStart()
 {
-    std::cerr << "\nStacktrace:" << std::endl;
-    std::cerr << "SIGSEGV signal raised: " << theSignal << std::endl;
-    std::cerr << boost::stacktrace::stacktrace() << std::endl;
-    std::cerr << "\n" << std::endl;
-    if (theSigInfo != nullptr) {
-        sigset_t set;
-        sigemptyset(&set);
-        sigaddset(&set, SIGSEGV);
-        sigprocmask(SIG_UNBLOCK, &set, nullptr);
-        OSD_SIGNAL_THROW(OSD_SIGSEGV, "SIGSEGV 'segmentation violation' detected.");
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    std::uintptr_t start = static_cast<std::uintptr_t>(syscall(SYS_brk, 0));
+    while (std::getline(maps, line)) {
+        if (line.find("[heap]") == std::string::npos) {
+            continue;
+        }
+        std::istringstream range(line);
+        char dash = 0;
+        std::uintptr_t end = 0;
+        range >> std::hex >> start >> dash >> end;
+        static_cast<void>(end);
     }
-    exit(SIGSEGV);
+    return start;
+}
+
+static std::uintptr_t faultProgramCounter(const Standard_Address theContext)
+{
+    const auto* context = static_cast<const ucontext_t*>(theContext);
+    return static_cast<std::uintptr_t>(PART_SIGNAL_FAULT_PC(context));
+}
+
+static void SegvHandler(
+    const int /*theSignal*/,
+    siginfo_t* theSigInfo,
+    const Standard_Address theContext
+)
+{
+    // A SIGSEGV may fire inside malloc() or free() while the heap lock is held or the heap is
+    // damaged. Print a fixed diagnostic with write() before deciding whether recovery can allocate
+    // an OCCT exception object.
+    constexpr char message[] = "SIGSEGV 'segmentation violation' detected.\n";
+    [[maybe_unused]] const ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);
+
+    // Keep the recovery path only when the heap is usable, the fault did not occur inside the
+    // allocator (which may hold the heap lock even when the fault address is elsewhere), and an
+    // OCCT handler is active on this thread. Otherwise OSD_SIGNAL_THROW would allocate on an
+    // unusable heap or exit the process.
+    const auto faultAddress = reinterpret_cast<std::uintptr_t>(theSigInfo->si_addr);
+    const auto programCounter = faultProgramCounter(theContext);
+    const auto heapEnd = static_cast<std::uintptr_t>(syscall(SYS_brk, 0));
+    const bool heapUnsafe = faultAddress - heapStart < heapEnd - heapStart;
+    const bool allocatorUnsafe
+        = programCounter - allocatorStart < allocatorEnd - allocatorStart;
+    if (heapUnsafe || allocatorUnsafe || !Standard_ErrorHandler::IsInTryBlock()) {
+        abort();
+    }
+
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGSEGV);
+    sigprocmask(SIG_UNBLOCK, &set, nullptr);
+    OSD_SIGNAL_THROW(OSD_SIGSEGV, "SIGSEGV 'segmentation violation' detected.");
 }
 
 static void throw_exc(const int theSignal, siginfo_t* /*theSigInfo*/, const Standard_Address /*theContext*/)
@@ -276,6 +341,11 @@ SignalException::SignalException()
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
     const std::lock_guard<std::mutex> lock(signalMutex);
     if (nestCount == 0) {
+        if (heapStart == 0) {
+            heapStart = findHeapStart();
+            allocatorStart = reinterpret_cast<std::uintptr_t>(&__default_morecore);
+            allocatorEnd = reinterpret_cast<std::uintptr_t>(&_obstack_begin);
+        }
         setSignal(OSD_SignalMode_Set);
     }
     ++nestCount;

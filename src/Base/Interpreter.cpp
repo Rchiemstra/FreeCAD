@@ -1517,6 +1517,22 @@ std::string InterpreterSingleton::strToPython(const char* Str)
 }
 
 #if (defined(HAVE_SWIG) && (HAVE_SWIG == 1))
+namespace
+{
+void importSWIGModule(const char* Module)
+{
+    if (!Module || Module[0] == '\0') {
+        return;
+    }
+
+    PyObject* mod = PyImport_ImportModule(Module);
+    if (!mod) {
+        throw Py::Exception();
+    }
+    Py_DecRef(mod);
+}
+}  // namespace
+
 namespace Swig_python
 {
 extern int createSWIGPointerObj_T(const char* TypeName, void* obj, PyObject** ptr, int own);
@@ -1537,10 +1553,11 @@ PyObject* InterpreterSingleton::createSWIGPointerObj(
     PyObject* proxy = nullptr;
     ensureInterpreterInitialized();
     PyGILStateLocker locker;
-    (void)Module;
 #if (defined(HAVE_SWIG) && (HAVE_SWIG == 1))
+    importSWIGModule(Module);
     result = Swig_python::createSWIGPointerObj_T(TypeName, Pointer, &proxy, own);
 #else
+    (void)Module;
     (void)TypeName;
     (void)Pointer;
     (void)own;
@@ -1566,10 +1583,11 @@ bool InterpreterSingleton::convertSWIGPointerObj(
     int result = 0;
     ensureInterpreterInitialized();
     PyGILStateLocker locker;
-    (void)Module;
 #if (defined(HAVE_SWIG) && (HAVE_SWIG == 1))
+    importSWIGModule(Module);
     result = Swig_python::convertSWIGPointerObj_T(TypeName, obj, ptr, flags);
 #else
+    (void)Module;
     (void)TypeName;
     (void)obj;
     (void)ptr;
@@ -1602,10 +1620,11 @@ PyTypeObject* InterpreterSingleton::getSWIGPointerTypeObj(const char* Module, co
     PyTypeObject* proxy = nullptr;
     ensureInterpreterInitialized();
     PyGILStateLocker locker;
-    (void)Module;
 #if (defined(HAVE_SWIG) && (HAVE_SWIG == 1))
+    importSWIGModule(Module);
     result = Swig_python::getSWIGPointerTypeObj_T(TypeName, &proxy);
 #else
+    (void)Module;
     (void)TypeName;
     result = -1;  // indicates error
 #endif

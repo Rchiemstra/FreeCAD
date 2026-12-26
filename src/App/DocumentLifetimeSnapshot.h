@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace App
@@ -24,6 +25,10 @@ class AppExport DocumentLifetimeHandle
 {
 public:
     [[nodiscard]] static std::vector<DocumentLifetimeHandle> snapshot(Application& application);
+    [[nodiscard]] static std::optional<DocumentLifetimeHandle> lookup(
+        const Application& application, std::string_view name);
+    [[nodiscard]] static std::optional<DocumentLifetimeHandle> active(
+        const Application& application);
     [[nodiscard]] const std::string& name() const noexcept;
     [[nodiscard]] std::unique_ptr<DocumentLifetimeAdmission> admit(
         std::optional<DocumentIdentity> expected = std::nullopt) const;

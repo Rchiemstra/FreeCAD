@@ -32,6 +32,7 @@
 #include "Document.h"
 #include "DocumentObject.h"
 #include "Property.h"
+#include "PropertyExpressionEngine.h"
 
 
 FC_LOG_LEVEL_INIT("App", true, true)
@@ -50,6 +51,11 @@ Transaction::Transaction(int id)
         id = getNewID();
     }
     transID = id;
+}
+
+void Transaction::withdrawExpressionOwner(const TransactionalObject* object)
+{
+    PropertyExpressionContainer::withdrawOwner(object);
 }
 
 Transaction::~Transaction()
@@ -94,6 +100,7 @@ Transaction::~Transaction()
                     }
                 }
                 if (!retained) {
+                    withdrawExpressionOwner(It.first);
                     delete It.first;
                 }
             }
@@ -265,6 +272,7 @@ void Transaction::mergeInto(Transaction& parent, bool retainCancelledObjects)
                             const_cast<DocumentObject*>(static_cast<const DocumentObject*>(object))
                                 ->setStatus(ObjectStatus::Destroy, true);
                         }
+                        withdrawExpressionOwner(object);
                         delete object;
                     }
                 }
@@ -496,6 +504,7 @@ void Transaction::addObjectNew(TransactionalObject* Obj)
             auto first = pos->first;
             index.erase(pos);
             delete second;
+            withdrawExpressionOwner(first);
             delete first;
         }
         else {
@@ -861,6 +870,7 @@ void TransactionObject::setProperty(const Property* pcProp)
         data.property = data.snapshot.get();
         data.propertyType = pcProp->getTypeId();
         data.property->setStatusValue(pcProp->getStatus());
+        PropertyExpressionContainer::markTransactionSnapshot(data.property);
     }
 }
 
@@ -898,6 +908,7 @@ void TransactionObject::arrangeMoveProperty(const Property* pcProp,
     data.property = data.snapshot.get();
     data.propertyType = pcProp->getTypeId();
     data.property->setStatusValue(pcProp->getStatus());
+    PropertyExpressionContainer::markTransactionSnapshot(data.property);
     data.source = pcProp->getContainer();
 
     // the target information
@@ -936,6 +947,7 @@ void TransactionObject::addOrRemoveProperty(const Property* pcProp, bool add)
         data.property = data.snapshot.get();
         data.propertyType = pcProp->getTypeId();
         data.property->setStatusValue(pcProp->getStatus());
+        PropertyExpressionContainer::markTransactionSnapshot(data.property);
     }
 }
 

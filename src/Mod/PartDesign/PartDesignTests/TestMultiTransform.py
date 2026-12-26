@@ -25,6 +25,7 @@ import unittest
 import math
 
 import FreeCAD
+import Part
 import TestSketcherApp
 
 App = FreeCAD
@@ -150,6 +151,142 @@ class TestMultiTransform(unittest.TestCase):
         #  write a test here.  Maybe close to  testMultiTransform but with
         #  self.Mirrored.TransformMode="Transform body"  instead of
         #  self.Mirrored.TransformMode="Transform tools"
+
+    def _origin_feature(self, body, role):
+        for feature in body.Origin.OriginFeatures:
+            if feature.Role == role:
+                return feature
+        raise AssertionError(f"Origin role {role} not found")
+
+    def _add_base_pad(self, body):
+        sketch = self.Doc.addObject("Sketcher::SketchObject", "BaseSketch")
+        body.addObject(sketch)
+        sketch.AttachmentSupport = (self._origin_feature(body, "XY_Plane"), [""])
+        sketch.MapMode = "FlatFace"
+        TestSketcherApp.CreateRectangleSketch(sketch, (-40, -40), (180, 80))
+        pad = self.Doc.addObject("PartDesign::Pad", "BasePad")
+        body.addObject(pad)
+        pad.Profile = sketch
+        pad.Length = 20
+        return pad
+
+    def _add_cylinder_loft(self, body, z0, z1, subtractive, rational):
+        circle = Part.Circle(FreeCAD.Vector(3, -4, 0), FreeCAD.Vector(0, 0, 1), 10)
+        curve = circle.toShape().toNurbs().Edges[0].Curve if rational else circle
+        xy_plane = self._origin_feature(body, "XY_Plane")
+
+        sketches = []
+        for index, z in enumerate((z0, z1)):
+            sketch = self.Doc.addObject("Sketcher::SketchObject", f"Section{index}")
+            body.addObject(sketch)
+            sketch.AttachmentSupport = (xy_plane, [""])
+            sketch.MapMode = "FlatFace"
+            sketch.AttachmentOffset = FreeCAD.Placement(
+                FreeCAD.Vector(0, 0, z), FreeCAD.Rotation()
+            )
+            sketch.addGeometry(curve, False)
+            sketches.append(sketch)
+
+        feature_type = "PartDesign::SubtractiveLoft" if subtractive else "PartDesign::AdditiveLoft"
+        loft = self.Doc.addObject(feature_type, "CylinderLoft")
+        body.addObject(loft)
+        loft.Profile = sketches[0]
+        loft.Sections = [sketches[1]]
+        return loft
+
+    def _has_rational_bspline_face(self, shape):
+        return any(
+            isinstance(face.Surface, Part.BSplineSurface)
+            and (face.Surface.isURational() or face.Surface.isVRational())
+            for face in shape.Faces
+        )
+
+    def testScaledRationalBSplineMatchesAnalytic(self):
+        for subtractive, factor in ((False, 2.0), (True, 1.5)):
+            with self.subTest(subtractive=subtractive):
+                analytic_body = self.Doc.addObject("PartDesign::Body", "AnalyticBody")
+                rational_body = self.Doc.addObject("PartDesign::Body", "RationalBody")
+                if subtractive:
+                    self._add_base_pad(analytic_body)
+                    self._add_base_pad(rational_body)
+
+                analytic_loft = self._add_cylinder_loft(
+                    analytic_body, 0, 20, subtractive, False
+                )
+                rational_loft = self._add_cylinder_loft(
+                    rational_body, 0, 20, subtractive, True
+                )
+
+                analytic_scaled = self.Doc.addObject("PartDesign::Scaled", "AnalyticScaled")
+                analytic_body.addObject(analytic_scaled)
+                analytic_scaled.Originals = [analytic_loft]
+                analytic_scaled.Factor = factor
+                analytic_scaled.Occurrences = 2
+
+                rational_scaled = self.Doc.addObject("PartDesign::Scaled", "RationalScaled")
+                rational_body.addObject(rational_scaled)
+                rational_scaled.Originals = [rational_loft]
+                rational_scaled.Factor = factor
+                rational_scaled.Occurrences = 2
+
+                self.Doc.recompute()
+
+                self.assertFalse(self._has_rational_bspline_face(analytic_loft.AddSubShape))
+                self.assertTrue(self._has_rational_bspline_face(rational_loft.AddSubShape))
+                self.assertLess(
+                    rational_scaled.Shape.Solids[0].CenterOfMass.distanceToPoint(
+                        analytic_scaled.Shape.Solids[0].CenterOfMass
+                    ),
+                    1e-6,
+                )
+
+    def testMultiTransformScaledRationalBSplineMatchesAnalytic(self):
+        for subtractive, z_range, factor in (
+            (False, (20, 40), 2.0),
+            (True, (0, 20), 1.5),
+        ):
+            with self.subTest(subtractive=subtractive):
+                analytic_body = self.Doc.addObject("PartDesign::Body", "AnalyticBody")
+                rational_body = self.Doc.addObject("PartDesign::Body", "RationalBody")
+                self._add_base_pad(analytic_body)
+                self._add_base_pad(rational_body)
+
+                analytic_loft = self._add_cylinder_loft(
+                    analytic_body, z_range[0], z_range[1], subtractive, False
+                )
+                rational_loft = self._add_cylinder_loft(
+                    rational_body, z_range[0], z_range[1], subtractive, True
+                )
+
+                def add_mt(body, original):
+                    mt = self.Doc.addObject("PartDesign::MultiTransform", "MultiTransform")
+                    body.addObject(mt)
+                    mt.Originals = [original]
+                    pattern = self.Doc.addObject("PartDesign::LinearPattern", "LinearPattern")
+                    body.addObject(pattern)
+                    pattern.Direction = (self._origin_feature(body, "X_Axis"), [""])
+                    pattern.Length = 50
+                    pattern.Occurrences = 2
+                    scaled = self.Doc.addObject("PartDesign::Scaled", "Scaled")
+                    body.addObject(scaled)
+                    scaled.Factor = factor
+                    scaled.Occurrences = 2
+                    mt.Transformations = [pattern, scaled]
+                    return mt
+
+                analytic_mt = add_mt(analytic_body, analytic_loft)
+                rational_mt = add_mt(rational_body, rational_loft)
+
+                self.Doc.recompute()
+
+                self.assertFalse(self._has_rational_bspline_face(analytic_loft.AddSubShape))
+                self.assertTrue(self._has_rational_bspline_face(rational_loft.AddSubShape))
+                self.assertLess(
+                    rational_mt.Shape.Solids[0].CenterOfMass.distanceToPoint(
+                        analytic_mt.Shape.Solids[0].CenterOfMass
+                    ),
+                    1e-6,
+                )
 
     def tearDown(self):
         # closing doc

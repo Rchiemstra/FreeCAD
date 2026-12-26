@@ -8,6 +8,7 @@ add_executable(PartDesign_tests_run
         Pad.cpp
         Pipe.cpp
         Revolution.cpp
+        Scaled.cpp
         GeoFeatureGroupExtension.cpp
 )
 

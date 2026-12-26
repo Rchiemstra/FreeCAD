@@ -27,6 +27,7 @@
 #include <TopoDS.hxx>
 
 
+#include "ShapeFix/ShapeFixToleranceWarning.h"
 #include "ShapeFix/ShapeFix_ShellPy.h"
 #include "ShapeFix/ShapeFix_ShellPy.cpp"
 #include "ShapeFix/ShapeFix_FacePy.h"
@@ -99,7 +100,9 @@ PyObject* ShapeFix_ShellPy::perform(PyObject* args)
         return nullptr;
     }
 
-    Standard_Boolean ok = getShapeFix_ShellPtr()->Perform();
+    auto* tool = getShapeFix_ShellPtr();
+    Standard_Boolean ok = tool->Perform();
+    warnShapeFixTolerance("Shell", tool->Shape(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok ? true : false));
 }
 

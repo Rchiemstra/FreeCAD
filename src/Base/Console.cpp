@@ -42,6 +42,70 @@ using namespace Base;
 
 //=========================================================================
 
+struct ConsoleSingleton::ObserverEntry
+{
+    explicit ObserverEntry(ILogger* obs)
+        : observer(obs)
+    {}
+
+    ILogger* observer {nullptr};
+    bool detached {false};
+    std::size_t activeCalls {0};
+};
+
+namespace
+{
+struct ActiveNotificationFrame
+{
+    const void* entry {nullptr};
+    const ActiveNotificationFrame* previous {nullptr};
+};
+
+thread_local const ActiveNotificationFrame* tlsActiveNotificationFrame = nullptr;
+
+std::size_t currentThreadActiveCalls(const void* entry) noexcept
+{
+    std::size_t count = 0;
+    for (const auto* frame = tlsActiveNotificationFrame; frame != nullptr; frame = frame->previous) {
+        if (frame->entry == entry) {
+            ++count;
+        }
+    }
+    return count;
+}
+}  // namespace
+
+class ConsoleSingleton::ActiveObserverCallGuard
+{
+public:
+    ActiveObserverCallGuard(
+        const ConsoleSingleton& console,
+        std::shared_ptr<ObserverEntry> entry
+    ) noexcept
+        : _console(console)
+        , _entry(std::move(entry))
+        , _frame {_entry.get(), tlsActiveNotificationFrame}
+    {
+        tlsActiveNotificationFrame = &_frame;
+    }
+
+    ~ActiveObserverCallGuard()
+    {
+        tlsActiveNotificationFrame = _frame.previous;
+        _console.finishObserverCall(_entry);
+    }
+
+    ActiveObserverCallGuard(const ActiveObserverCallGuard&) = delete;
+    ActiveObserverCallGuard(ActiveObserverCallGuard&&) = delete;
+    ActiveObserverCallGuard& operator=(const ActiveObserverCallGuard&) = delete;
+    ActiveObserverCallGuard& operator=(ActiveObserverCallGuard&&) = delete;
+
+private:
+    const ConsoleSingleton& _console;
+    std::shared_ptr<ObserverEntry> _entry;
+    ActiveNotificationFrame _frame;
+};
+
 //**************************************************************************
 // Construction destruction
 
@@ -56,8 +120,9 @@ ConsoleSingleton::ConsoleSingleton()
 
 ConsoleSingleton::~ConsoleSingleton()
 {
-    for (ILogger* Iter : _aclObservers) {  // NOLINT
-        delete Iter;
+    auto observers = std::move(_aclObservers);
+    for (const auto& iter : observers) {  // NOLINT
+        delete iter.first;
     }
 }
 
@@ -89,7 +154,8 @@ ConsoleMsgFlags ConsoleSingleton::setEnabledMsgType(
     const bool on
 ) const
 {
-    if (ILogger* pObs = get(sObs)) {
+    std::lock_guard<std::mutex> lock(_observerMutex);
+    if (ILogger* pObs = findObserverLocked(sObs)) {
         ConsoleMsgFlags flags = 0;
 
         if (type & MsgType_Err) {
@@ -137,7 +203,8 @@ ConsoleMsgFlags ConsoleSingleton::setEnabledMsgType(
 
 bool ConsoleSingleton::isMsgTypeEnabled(const char* sObs, const FreeCAD_ConsoleMsgType type) const
 {
-    if (const ILogger* pObs = get(sObs)) {
+    std::lock_guard<std::mutex> lock(_observerMutex);
+    if (const ILogger* pObs = findObserverLocked(sObs)) {
         switch (type) {
             case MsgType_Txt:
                 return pObs->bMsg;
@@ -186,10 +253,15 @@ void ConsoleSingleton::notify(
  */
 void ConsoleSingleton::attachObserver(ILogger* pcObserver)
 {
+    if (!pcObserver) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(_observerMutex);
     // double insert !!
     assert(!_aclObservers.contains(pcObserver));
 
-    _aclObservers.insert(pcObserver);
+    _aclObservers.try_emplace(pcObserver, std::make_shared<ObserverEntry>(pcObserver));
 }
 
 /** Detaches an Observer from Console
@@ -199,7 +271,69 @@ void ConsoleSingleton::attachObserver(ILogger* pcObserver)
  */
 void ConsoleSingleton::detachObserver(ILogger* pcObserver)
 {
-    _aclObservers.erase(pcObserver);
+    std::unique_lock<std::mutex> lock(_observerMutex);
+    std::shared_ptr<ObserverEntry> detachedEntry;
+    if (auto it = _aclObservers.find(pcObserver); it != _aclObservers.end()) {
+        detachedEntry = std::move(it->second);
+        _aclObservers.erase(it);
+        detachedEntry->detached = true;
+        if (detachedEntry->activeCalls > 0) {
+            _detachingObservers.push_back(detachedEntry);
+        }
+    }
+
+    _observerCv.wait(lock, [&] {
+        for (const auto& entry : _detachingObservers) {
+            if (entry->observer != pcObserver) {
+                continue;
+            }
+            const std::size_t ownCalls = currentThreadActiveCalls(entry.get());
+            if (entry == detachedEntry) {
+                if (entry->activeCalls > ownCalls) {
+                    return false;
+                }
+            }
+            else if (ownCalls == 0) {
+                return false;
+            }
+        }
+        return true;
+    });
+}
+
+void ConsoleSingleton::finishObserverCall(const std::shared_ptr<ObserverEntry>& entry) const
+{
+    std::lock_guard<std::mutex> lock(_observerMutex);
+    --entry->activeCalls;
+    if (entry->detached) {
+        if (entry->activeCalls == 0) {
+            std::erase(_detachingObservers, entry);
+        }
+        _observerCv.notify_all();
+    }
+}
+
+void ConsoleSingleton::notifyObserver(
+    const char* sObs,
+    const LogStyle category,
+    const IntendedRecipient recipient,
+    const ContentType content,
+    const std::string& notifiername,
+    const std::string& msg
+) const
+{
+    std::shared_ptr<ObserverEntry> entry;
+    {
+        std::lock_guard<std::mutex> lock(_observerMutex);
+        entry = findObserverEntryLocked(sObs);
+        if (!entry) {
+            return;
+        }
+        ++entry->activeCalls;
+    }
+
+    ActiveObserverCallGuard guard(*this, entry);
+    entry->observer->sendLog(notifiername, msg, category, recipient, content);
 }
 
 void ConsoleSingleton::notifyPrivate(
@@ -210,16 +344,32 @@ void ConsoleSingleton::notifyPrivate(
     const std::string& msg
 ) const
 {
-    for (ILogger* Iter : _aclObservers) {
-        if (Iter->isActive(category)) {
-            Iter->sendLog(
-                notifiername,
-                msg,
-                category,
-                recipient,
-                content
-            );  // send string to the listener
+    std::vector<std::shared_ptr<ObserverEntry>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(_observerMutex);
+        snapshot.reserve(_aclObservers.size());
+        for (const auto& iter : _aclObservers) {
+            snapshot.push_back(iter.second);
         }
+    }
+
+    for (const auto& entry : snapshot) {
+        {
+            std::lock_guard<std::mutex> lock(_observerMutex);
+            if (entry->detached || !entry->observer->isActive(category)) {
+                continue;
+            }
+            ++entry->activeCalls;
+        }
+
+        ActiveObserverCallGuard guard(*this, entry);
+        entry->observer->sendLog(
+            notifiername,
+            msg,
+            category,
+            recipient,
+            content
+        );  // send string to the listener
     }
 }
 
@@ -274,16 +424,35 @@ void ConsoleSingleton::postEvent(
     notifyPrivate(category, recipient, content, notifiername, msg);
 }
 
-ILogger* ConsoleSingleton::get(const char* Name) const
+std::shared_ptr<ConsoleSingleton::ObserverEntry> ConsoleSingleton::findObserverEntryLocked(
+    const char* Name
+) const
 {
-    const char* OName {};
-    for (ILogger* Iter : _aclObservers) {
-        OName = Iter->name();  // get the name
+    if (!Name) {
+        return nullptr;
+    }
+
+    for (const auto& iter : _aclObservers) {
+        const char* OName = iter.first->name();  // get the name
         if (OName && strcmp(OName, Name) == 0) {
-            return Iter;
+            return iter.second;
         }
     }
     return nullptr;
+}
+
+ILogger* ConsoleSingleton::findObserverLocked(const char* Name) const
+{
+    if (auto entry = findObserverEntryLocked(Name)) {
+        return entry->observer;
+    }
+    return nullptr;
+}
+
+ILogger* ConsoleSingleton::get(const char* Name) const
+{
+    std::lock_guard<std::mutex> lock(_observerMutex);
+    return findObserverLocked(Name);
 }
 
 int* ConsoleSingleton::getLogLevel(const char* tag, const bool create)
@@ -616,7 +785,8 @@ PyObject* ConsoleSingleton::sGetStatus(PyObject* /*self*/, PyObject* args)
     PY_TRY
     {
         bool b = false;
-        const ILogger* pObs = instance().get(pstr1);
+        std::lock_guard<std::mutex> lock(instance()._observerMutex);
+        const ILogger* pObs = instance().findObserverLocked(pstr1);
         if (!pObs) {
             Py_Return;
         }
@@ -664,7 +834,8 @@ PyObject* ConsoleSingleton::sSetStatus(PyObject* /*self*/, PyObject* args)
     PY_TRY
     {
         const bool status = asBoolean(pyStatus);
-        if (ILogger* pObs = instance().get(pstr1)) {
+        std::lock_guard<std::mutex> lock(instance()._observerMutex);
+        if (ILogger* pObs = instance().findObserverLocked(pstr1)) {
             if (strcmp(pstr2, "Log") == 0) {
                 pObs->bLog = status;
             }
@@ -707,9 +878,19 @@ PyObject* ConsoleSingleton::sGetObservers(PyObject* /*self*/, PyObject* args)
 
     PY_TRY
     {
+        std::vector<std::string> names;
+        {
+            std::lock_guard<std::mutex> lock(instance()._observerMutex);
+            names.reserve(instance()._aclObservers.size());
+            for (const auto& iter : instance()._aclObservers) {
+                const char* obsName = iter.first->name();
+                names.emplace_back(obsName ? obsName : "");
+            }
+        }
+
         Py::List list;
-        for (const auto i : instance()._aclObservers) {
-            list.append(Py::String(i->name() ? i->name() : ""));
+        for (const auto& name : names) {
+            list.append(Py::String(name));
         }
 
         return new_reference_to(list);

@@ -126,6 +126,30 @@ namespace Part
 
 namespace
 {
+const char* pythonOccTopoDSModule()
+{
+    if (auto* module = PyImport_ImportModule("OCC.Core.TopoDS")) {
+        Py_DecRef(module);
+        return "OCC.Core.TopoDS";
+    }
+    if (PyErr_ExceptionMatches(PyExc_ModuleNotFoundError)) {
+        PyObject *type, *value, *traceback;
+        PyErr_Fetch(&type, &value, &traceback);
+        PyErr_NormalizeException(&type, &value, &traceback);
+        PyObject* name = PyObject_GetAttrString(value, "name");
+        const bool missing = name && PyUnicode_Check(name)
+            && (PyUnicode_CompareWithASCIIString(name, "OCC.Core") == 0
+                || PyUnicode_CompareWithASCIIString(name, "OCC.Core.TopoDS") == 0);
+        Py_XDECREF(name);
+        PyErr_Restore(type, value, traceback);
+        if (missing) {
+            PyErr_Clear();
+            return "OCC.TopoDS";
+        }
+    }
+    throw Py::Exception();
+}
+
 void warnDeprecatedImportMethod(const char* methodName, const char* replacement)
 {
     if (!Base::warnDeprecatedPythonApi(
@@ -2718,7 +2742,7 @@ private:
             (*shape) = static_cast<TopoShapePy*>(pcObj)->getTopoShapePtr()->getShape();
             PyObject* proxy = nullptr;
             proxy = Base::Interpreter().createSWIGPointerObj(
-                "OCC.TopoDS",
+                pythonOccTopoDSModule(),
                 "TopoDS_Shape *",
                 static_cast<void*>(shape),
                 1
@@ -2739,7 +2763,9 @@ private:
         void* ptr;
         try {
             TopoShape* shape = new TopoShape();
-            Base::Interpreter().convertSWIGPointerObj("OCC.TopoDS", "TopoDS_Shape *", proxy, &ptr, 0);
+            Base::Interpreter().convertSWIGPointerObj(
+                pythonOccTopoDSModule(), "TopoDS_Shape *", proxy, &ptr, 0
+            );
             if (!ptr) {
                 throw Py::RuntimeError("Conversion of OCC.TopoDS.TopoDS_Shape failed");
             }

@@ -1821,17 +1821,6 @@ StdCmdRefresh::StdCmdRefresh()
     sAccel = keySequenceToAccel(QKeySequence::Refresh);
     eType = AlterDoc | Alter3DView | AlterSelection | ForEdit;
     bCanLog = false;
-
-    // Make it optional to create a transaction for a recompute.
-    // The new default behaviour is quite cumbersome in some cases because when
-    // undoing the last transaction the manual recompute will clear the redo stack.
-    ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
-        "User parameter:BaseApp/Preferences/Document"
-    );
-    bool create = hGrp->GetBool("TransactionOnRecompute", false);
-    if (!create) {
-        eType = eType | NoTransaction;
-    }
 }
 
 namespace
@@ -1850,7 +1839,6 @@ void StdCmdRefresh::activated([[maybe_unused]] int iMsg)
         return;
     }
 
-    App::AutoTransaction trans((eType & NoTransaction) ? 0 : openActiveDocumentCommand("Recompute"));
     auto doc = getActiveGuiDocument()->getDocument();
 
     submitDocumentRecompute(*doc, App::Document::DepNoCycle);

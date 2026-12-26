@@ -77,6 +77,9 @@ public:
     virtual void setExpressions(std::map<App::ObjectIdentifier, App::ExpressionPtr>&& exprs) = 0;
 
 protected:
+    /// Leave the registry before derived state is destroyed. Idempotent.
+    void withdrawExpressionContainer();
+
     /**
      * @brief Handle document relabeling.
      *
@@ -99,6 +102,13 @@ protected:
                                        const App::DocumentObject& targetObj) = 0;
 
 private:
+    friend class Document;
+    friend class Transaction;
+    friend class TransactionObject;
+    /// Leave the registry before a removed owner's derived state is destroyed.
+    static void withdrawOwner(const PropertyContainer* owner);
+    /// Mark a transaction-owned copy: nobody else reads its owner.
+    static void markTransactionSnapshot(Property* copy);
     static void slotRelabelDocument(const App::Document& doc);
     static void slotRenameDynamicProperty(const App::Property& prop, const char* oldName);
     static void slotMoveDynamicProperty(const App::Property& prop,

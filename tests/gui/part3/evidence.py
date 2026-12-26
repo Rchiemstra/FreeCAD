@@ -856,7 +856,12 @@ def record_check(
 
 
 def classify_artifact(path: Path) -> str:
-    """Classify one run artifact; R26/R27 lock anchors are their own class."""
+    """Classify one run artifact; R26/R27 lock files are their own class.
+
+    POSIX normal releases remove ``<document>.FreeCAD-save.lock``; an entry
+    observed in a scan can come from Windows, which retains it, or from a
+    process killed while holding the lock.
+    """
 
     name = Path(path).name.lower()
     if name.endswith(LOCK_ANCHOR_SUFFIX):
@@ -886,7 +891,7 @@ def archive_has_document_xml(path: Path) -> bool:
 
 
 def scan_artifacts(directories: list[Path]) -> dict[str, Any]:
-    """Post-stage artifact scan: documents, R26/R27 lock anchors, unexplained."""
+    """Post-stage artifact scan: documents, R26/R27 lock files, unexplained."""
 
     scan: dict[str, Any] = {"documents": [], "lock_anchors": [], "unexplained": []}
     for directory in directories:

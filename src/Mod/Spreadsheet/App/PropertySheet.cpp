@@ -311,6 +311,8 @@ PropertySheet::PropertySheet(const PropertySheet& other)
 
 PropertySheet::~PropertySheet()
 {
+    // Withdraw before the derived cell state is destroyed.
+    withdrawExpressionContainer();
     // Unregister before the derived cell/expression state is destroyed.
     unregisterLabelReferences();
     unregisterElementReference();
@@ -514,6 +516,8 @@ void PropertySheet::pasteCells(XMLReader& reader, Range dstRange)
     if (rangeCount <= 0) {
         return;
     }
+
+    Sheet::WriterSpanScope writerScope(owner);
 
     int dstRows = dstRange.rowCount();
     int dstCols = dstRange.colCount();

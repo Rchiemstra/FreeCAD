@@ -253,6 +253,57 @@ TEST_F(TopoShapeTest, TestGetSubshape)
     EXPECT_THROW(cube1.getSubShape("WOOHOO", false), Base::ValueError);  // Invalid
 }
 
+TEST_F(TopoShapeTest, pythonOccConversionsResolveTopoDS)
+{
+    EXPECT_NO_THROW(Base::Interpreter().runString(R"PY(
+def checkPythonOccImports():
+    import sys
+    from types import ModuleType
+    from unittest.mock import patch
+    import Part
+
+    # Stand-ins exercise imports without requiring PythonOCC. SWIG can only
+    # report an unregistered type after the correct module has been imported.
+    conversions = ((Part.__toPythonOCC__, Part.Shape()),
+                   (Part.__fromPythonOCC__, object()))
+    package = ModuleType("OCC")
+    package.__path__ = []
+    core = ModuleType("OCC.Core")
+    core.__path__ = []
+    for name, parent in (("OCC.Core.TopoDS", core), ("OCC.TopoDS", core), ("OCC.TopoDS", None)):
+        modules = {"OCC": package, "OCC.Core": parent, "OCC.Core.TopoDS": None, "OCC.TopoDS": None}
+        modules[name] = ModuleType(name)
+        with patch.dict(sys.modules, modules):
+            for convert, arg in conversions:
+                try:
+                    convert(arg)
+                except Part.OCCError as error:
+                    assert "SWIG" in str(error) or "type information" in str(error), error
+                else:
+                    raise AssertionError("Expected an unregistered SWIG type")
+
+    class BrokenDependency:
+        def find_spec(self, fullname, path, target=None):
+            if fullname == "OCC.Core.TopoDS":
+                raise failure
+
+    with patch.dict(sys.modules, {"OCC": package, "OCC.Core": core,
+                                  "OCC.TopoDS": ModuleType("OCC.TopoDS")}):
+        sys.modules.pop("OCC.Core.TopoDS", None)
+        with patch.object(sys, "meta_path", [BrokenDependency(), *sys.meta_path]):
+            for failure in (ModuleNotFoundError("missing dependency", name="dependency"),
+                            ModuleNotFoundError("missing dependency"), ImportError("bad module")):
+                for convert, arg in conversions:
+                    try:
+                        convert(arg)
+                    except ImportError as error:
+                        assert error is failure, error
+                    else:
+                        raise AssertionError("Import error was masked")
+checkPythonOccImports()
+)PY"));
+}
+
 TEST_F(TopoShapeTest, distToShapeReportsDistanceAndEverySolution)
 {
     // Two unit cubes that are three apart along x: the facing faces are parallel,

@@ -24,6 +24,7 @@
 
 #include <Mod/Part/PartGlobal.h>
 
+#include "ShapeFix/ShapeFixToleranceWarning.h"
 #include "ShapeFix/ShapeFix_ShapePy.h"
 #include "ShapeFix/ShapeFix_ShapePy.cpp"
 #include "ShapeFix/ShapeFix_EdgePy.h"
@@ -84,7 +85,9 @@ PyObject* ShapeFix_ShapePy::perform(PyObject* args)
         return nullptr;
     }
 
-    Standard_Boolean ok = getShapeFix_ShapePtr()->Perform();
+    auto* tool = getShapeFix_ShapePtr();
+    Standard_Boolean ok = tool->Perform();
+    warnShapeFixTolerance("Shape", tool->Shape(), tool->MaxTolerance());
     return Py::new_reference_to(Py::Boolean(ok ? true : false));
 }
 

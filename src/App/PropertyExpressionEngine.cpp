@@ -20,11 +20,18 @@
  ******************************************************************************/
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <thread>
+#include <vector>
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 #include <atomic>
 #endif
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <boost/graph/topological_sort.hpp>
 #include <boost/unordered/unordered_map.hpp>
 #include <boost_graph_adjacency_list.hpp>
@@ -33,6 +40,8 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObserver.h>
+#include <App/private/RecomputeBacklinkTarget.h>
+#include <Base/Interpreter.h>
 #include <Base/Reader.h>
 #include <Base/Tools.h>
 #include <Base/Writer.h>
@@ -51,7 +60,229 @@ namespace sp = std::placeholders;
 
 TYPESYSTEM_SOURCE_ABSTRACT(App::PropertyExpressionContainer, App::PropertyXLinkContainer)
 
-static std::set<PropertyExpressionContainer*> _ExprContainers;
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+static std::atomic<void (*)()> _withdrawWaitHook {nullptr};
+#endif
+
+namespace
+{
+// Tracks every living PropertyExpressionContainer, including undo/redo
+// snapshots. The mutex protects the registry only and is never held while a
+// callback runs. A visit works on a snapshot and skips entries that were
+// withdrawn in the meantime. An attached owner is held by a document read
+// while its callback runs, so it cannot be removed or closed meanwhile.
+class ExpressionContainerRegistry
+{
+    struct Visitor
+    {
+        std::thread::id thread;
+        bool hasRead = false;
+        bool operator==(const Visitor&) const = default;
+    };
+
+    struct Record
+    {
+        std::uint64_t serial = 0;
+        bool detached = false;
+        std::vector<Visitor> visitors;
+    };
+
+public:
+    void insert(PropertyExpressionContainer* container)
+    {
+        std::lock_guard lock(mutex);
+        auto record = std::make_shared<Record>();
+        record->serial = ++lastSerial;
+        records[container] = std::move(record);
+    }
+
+    // A detached copy is only touched by its own callbacks. Its withdrawal
+    // waits for any visit on another thread.
+    void markDetached(PropertyExpressionContainer* container)
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = records.find(container); found != records.end()) {
+            found->second->detached = true;
+        }
+    }
+
+    // Idempotent: the derived destructors withdraw before their state goes.
+    void withdraw(PropertyExpressionContainer* container)
+    {
+        std::optional<Base::PyGILStateRelease> releaseGil;
+        std::unique_lock lock(mutex);
+        const auto found = records.find(container);
+        if (found == records.end()) {
+            return;
+        }
+        const auto record = found->second;
+        records.erase(found);
+        const auto self = std::this_thread::get_id();
+        const auto mayLeave = [&] {
+            return std::ranges::all_of(record->visitors, [&](const Visitor& visitor) {
+                return visitor.thread == self || (!record->detached && visitor.hasRead);
+            });
+        };
+        if (!mayLeave()) {
+            waitForVisitors(lock, releaseGil, mayLeave);
+        }
+    }
+
+    // A removed owner is not held by a document read, so withdraw every
+    // container it owns before its destructor starts and wait for other visitors.
+    void withdrawOwner(const PropertyContainer* owner)
+    {
+        std::vector<PropertyExpressionContainer*> owned;
+        owner->visitProperties([&](Property* property) {
+            if (auto* container = dynamic_cast<PropertyExpressionContainer*>(property)) {
+                owned.push_back(container);
+            }
+        });
+        std::optional<Base::PyGILStateRelease> releaseGil;
+        std::unique_lock lock(mutex);
+        std::vector<std::shared_ptr<Record>> withdrawn;
+        withdrawn.reserve(owned.size());
+        for (auto* container : owned) {
+            if (const auto found = records.find(container); found != records.end()) {
+                withdrawn.push_back(found->second);
+                records.erase(found);
+            }
+        }
+        const auto self = std::this_thread::get_id();
+        const auto mayLeave = [&] {
+            return std::ranges::all_of(withdrawn, [&](const auto& record) {
+                return std::ranges::all_of(record->visitors, [&](const Visitor& visitor) {
+                    return visitor.thread == self;
+                });
+            });
+        };
+        if (!mayLeave()) {
+            waitForVisitors(lock, releaseGil, mayLeave);
+        }
+    }
+
+    // The single path for all callbacks. Containers created during the visit
+    // are not visited; withdrawn ones are skipped, also after an address is reused.
+    template<typename Callback>
+    void visit(const Callback& callback)
+    {
+        std::vector<std::pair<PropertyExpressionContainer*, std::uint64_t>> entries;
+        {
+            std::lock_guard lock(mutex);
+            entries.reserve(records.size());
+            for (const auto& [container, record] : records) {
+                entries.emplace_back(container, record->serial);
+            }
+        }
+        for (const auto& [container, serial] : entries) {
+            // The owner address is only a key: the owner may be in destruction.
+            const DocumentObject* key = nullptr;
+            {
+                std::lock_guard lock(mutex);
+                const auto found = records.find(container);
+                if (found == records.end() || found->second->serial != serial) {
+                    continue;
+                }
+                if (!found->second->detached) {
+                    key = static_cast<const DocumentObject*>(container->getContainer());
+                }
+            }
+            // Outside the registry mutex: the read takes the document locks.
+            std::shared_ptr<DocumentObject> read;
+            if (const auto attachment = key ? Internal::recomputeObjectAttachment(key)
+                                            : std::nullopt) {
+                const std::weak_ptr<Internal::CollaborationServiceLifetimeGate> never;
+                if (attachment->lifetimeGate.owner_before(never)
+                    || never.owner_before(attachment->lifetimeGate)) {
+                    read = DocumentObject::retainAttachedObject(key);
+                    if (!read) {
+                        continue;  // Removal has begun, or the document is gone.
+                    }
+                }
+            }
+            const Visitor entry {std::this_thread::get_id(), static_cast<bool>(read)};
+            std::shared_ptr<Record> lease;
+            {
+                std::lock_guard lock(mutex);
+                const auto found = records.find(container);
+                if (found == records.end() || found->second->serial != serial) {
+                    continue;
+                }
+                // The address may have been given to a new object meanwhile.
+                if (read
+                    && static_cast<const PropertyContainer*>(read.get())
+                        != container->getContainer()) {
+                    continue;
+                }
+                // Always recorded: a copy may be marked detached during the visit,
+                // and unpinned visits must always be waited for on withdrawal.
+                lease = found->second;
+                lease->visitors.push_back(entry);
+            }
+            // Declared after the read: the lease ends first, the read last.
+            Base::ScopeGuard release([&] { releaseVisit(*lease, entry); });
+            callback(*container);
+        }
+    }
+
+private:
+    void releaseVisit(Record& lease, const Visitor& entry)
+    {
+        std::lock_guard lock(mutex);
+        // Remove exactly one entry: visits of one thread may nest.
+        const auto self = std::ranges::find(lease.visitors, entry);
+        lease.visitors.erase(self);
+        released.notify_all();
+    }
+
+    void waitForVisitors(std::unique_lock<std::mutex>& lock,
+                         std::optional<Base::PyGILStateRelease>& releaseGil,
+                         const std::function<bool()>& mayLeave)
+    {
+        // A caller such as Document::clearUndos() may hold the GIL, while
+        // a visiting rename needs it for expression dependency lookups.
+        if (Py_IsInitialized() && PyGILState_Check()) {
+            releaseGil.emplace();
+        }
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+        // Runs under the registry mutex: it must only notify.
+        if (const auto hook = _withdrawWaitHook.load(std::memory_order_acquire)) {
+            hook();
+        }
+#endif
+        // A visitor may be blocked on a notification marshalled to the GUI
+        // thread. That thread must keep serving those tasks while it waits, or
+        // both sides wait for each other. Without a service hook (headless),
+        // wait for the release event itself.
+        constexpr auto serviceSlice = std::chrono::milliseconds(2);
+        const bool onMainThread = MainThreadSignalConfig::isMainThread();
+        while (!mayLeave()) {
+            if (!onMainThread) {
+                released.wait(lock, mayLeave);
+                continue;
+            }
+            lock.unlock();
+            const bool serviced = MainThreadSignalConfig::serviceMarshalledTasks(serviceSlice);
+            lock.lock();
+            if (!serviced) {
+                released.wait(lock, mayLeave);
+            }
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable released;
+    std::map<PropertyExpressionContainer*, std::shared_ptr<Record>> records;
+    std::uint64_t lastSerial = 0;
+};
+
+ExpressionContainerRegistry& expressionContainers()
+{
+    // Containers can be destroyed during process teardown.
+    static auto* registry = new ExpressionContainerRegistry;
+    return *registry;
+}
+}  // namespace
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
 static std::atomic<void (*)()> _beforeUndoSignalConnectHook {nullptr};
@@ -61,6 +292,17 @@ namespace App
 AppExport void registerExpressionContainerUndoConnectTestHook(void (*hook)()) noexcept
 {
     _beforeUndoSignalConnectHook.store(hook, std::memory_order_release);
+}
+
+AppExport void registerExpressionContainerWithdrawWaitHook(void (*hook)()) noexcept
+{
+    _withdrawWaitHook.store(hook, std::memory_order_release);
+}
+
+// Stands in for the copy a Transaction makes, which cannot be reached here.
+AppExport void markExpressionContainerSnapshotForTest(PropertyExpressionContainer& container)
+{
+    expressionContainers().markDetached(&container);
 }
 }  // namespace App
 #endif
@@ -80,14 +322,15 @@ PropertyExpressionContainer::PropertyExpressionContainer()
             // Engines rebuild their property-specific and hidden edges below.
             // Other expression containers (notably Spreadsheet Cells) need
             // the same restoration, with their own runtime dependency hooks.
-            for (auto* container : _ExprContainers) {
+            expressionContainers().visit([&](PropertyExpressionContainer& entry) {
+                auto* container = &entry;
                 if (dynamic_cast<PropertyExpressionEngine*>(container)) {
-                    continue;
+                    return;
                 }
                 auto* owner = dynamic_cast<DocumentObject*>(container->getContainer());
                 if (!owner || !owner->isAttachedToDocument()
                     || owner->getDocument() == &source) {
-                    continue;
+                    return;
                 }
                 const auto expressions = container->getExpressions();
                 bool affected = false;
@@ -112,7 +355,7 @@ PropertyExpressionContainer::PropertyExpressionContainer()
                     owner->clearOutListCache();
                     container->StatusBits.set(Property::Touched);
                 }
-            }
+            });
         };
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
         if (const auto hook = _beforeUndoSignalConnectHook.load(std::memory_order_acquire)) {
@@ -126,7 +369,7 @@ PropertyExpressionContainer::PropertyExpressionContainer()
         move.release();
         undo.release();
     });
-    _ExprContainers.insert(this);
+    expressionContainers().insert(this);
 }
 
 PropertyExpressionContainer::~PropertyExpressionContainer()
@@ -134,19 +377,36 @@ PropertyExpressionContainer::~PropertyExpressionContainer()
     // Unregister before the derived expression/link state is destroyed.
     unregisterLabelReferences();
     unregisterElementReference();
-    _ExprContainers.erase(this);
+    withdrawExpressionContainer();
+}
+
+void PropertyExpressionContainer::withdrawExpressionContainer()
+{
+    expressionContainers().withdraw(this);
+}
+
+void PropertyExpressionContainer::withdrawOwner(const PropertyContainer* owner)
+{
+    expressionContainers().withdrawOwner(owner);
+}
+
+void PropertyExpressionContainer::markTransactionSnapshot(Property* copy)
+{
+    if (auto* container = dynamic_cast<PropertyExpressionContainer*>(copy)) {
+        expressionContainers().markDetached(container);
+    }
 }
 
 void PropertyExpressionContainer::slotRelabelDocument(const App::Document& doc)
 {
-    // For use a private _ExprContainers to track all living
+    // For use a private registry to track all living
     // PropertyExpressionContainer including those inside undo/redo stack,
     // because document relabel is not undoable/redoable.
 
     if (doc.getOldLabel() != doc.Label.getValue()) {
-        for (auto prop : _ExprContainers) {
-            prop->onRelabeledDocument(doc);
-        }
+        expressionContainers().visit([&](PropertyExpressionContainer& prop) {
+            prop.onRelabeledDocument(doc);
+        });
     }
 }
 
@@ -158,17 +418,17 @@ void PropertyExpressionContainer::slotRenameDynamicProperty(const App::Property&
     if (!dynamic_cast<const App::DocumentObject*>(prop.getContainer())) {
         return;
     }
-    for (auto container : _ExprContainers) {
-        container->onRenameDynamicProperty(prop, oldName);
-    }
+    expressionContainers().visit([&](PropertyExpressionContainer& container) {
+        container.onRenameDynamicProperty(prop, oldName);
+    });
 }
 
 void PropertyExpressionContainer::slotMoveDynamicProperty(const App::Property& prop,
                                                           const App::DocumentObject& targetObj)
 {
-    for (auto container : _ExprContainers) {
-        container->onMoveDynamicProperty(prop, targetObj);
-    }
+    expressionContainers().visit([&](PropertyExpressionContainer& container) {
+        container.onMoveDynamicProperty(prop, targetObj);
+    });
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -394,13 +654,13 @@ PropertyExpressionEngine::PropertyExpressionEngine()
             // runtime graph. Undo reattaches the source before this signal. The
             // replay admission keeps these owners pinned and locked; rebuild
             // only runtime state, without foreign property mutation callbacks.
-            for (auto* container : _ExprContainers) {
-                auto* engine = dynamic_cast<PropertyExpressionEngine*>(container);
+            expressionContainers().visit([&](PropertyExpressionContainer& container) {
+                auto* engine = dynamic_cast<PropertyExpressionEngine*>(&container);
                 auto* owner = engine
                     ? dynamic_cast<DocumentObject*>(engine->getContainer()) : nullptr;
                 if (!owner || !owner->isAttachedToDocument()
                     || owner->getDocument() == &source) {
-                    continue;
+                    return;
                 }
                 bool affected = false;
                 for (const auto& binding : engine->expressions) {
@@ -418,12 +678,14 @@ PropertyExpressionEngine::PropertyExpressionEngine()
                     owner->clearOutListCache();
                     engine->StatusBits.set(Property::Touched);
                 }
-            }
+            });
         });
 }
 
 PropertyExpressionEngine::~PropertyExpressionEngine()
 {
+    // Withdraw before the derived state is destroyed.
+    withdrawExpressionContainer();
     // Unregister before the derived expressions container is destroyed.
     unregisterLabelReferences();
     unregisterElementReference();

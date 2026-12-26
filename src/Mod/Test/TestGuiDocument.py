@@ -113,6 +113,82 @@ class TestGuiDocument(unittest.TestCase):
         self.assertEqual(tuple(obj.Name for obj in self.doc.Objects), before)
         self.assertIs(self.doc.getObject("StructuralTarget"), target)
 
+    def testForeignThreadStructuralHelpersAreRefusedBeforeSideEffects(self):
+        target = self.doc.addObject("Part::Feature", "StructuralHelperTarget")
+        group = self.doc.addObject("App::DocumentObjectGroup", "StructuralHelperGroup")
+        child = self.doc.addObject("Part::Feature", "StructuralHelperChild")
+        group.addObject(child)
+        source = FreeCAD.newDocument("StructuralHelperSource")
+        try:
+            move_source = source.addObject("Part::Feature", "StructuralHelperMoveSource")
+            with tempfile.TemporaryDirectory() as directory:
+                archive = os.path.join(directory, "StructuralHelperSource.FCStd")
+                save_document_as(source, archive)
+                objects_before = tuple(obj.Name for obj in self.doc.Objects)
+                group_before = tuple(obj.Name for obj in group.Group)
+                source_before = tuple(obj.Name for obj in source.Objects)
+                results = []
+                finished = threading.Event()
+
+                def worker():
+                    try:
+                        for name, action in (
+                            ("merge-project", lambda: self.doc.mergeProject(archive)),
+                            ("copy-object", lambda: self.doc.copyObject(target)),
+                            ("move-object", lambda: self.doc.moveObject(move_source)),
+                            ("group-new-object", lambda: group.newObject(
+                                "Part::Feature", "StructuralHelperCreated")),
+                            ("group-remove-objects-from-document",
+                             group.removeObjectsFromDocument),
+                            ("clear-document", self.doc.clearDocument),
+                        ):
+                            try:
+                                action()
+                            except Exception as error:
+                                results.append((name, error))
+                            else:
+                                results.append((name, None))
+                    finally:
+                        finished.set()
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                self.assertTrue(
+                    finished.wait(scaled_timeout(10)),
+                    "structural helper calls did not return",
+                )
+                thread.join(timeout=scaled_timeout(10))
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(
+                    [name for name, _ in results],
+                    [
+                        "merge-project",
+                        "copy-object",
+                        "move-object",
+                        "group-new-object",
+                        "group-remove-objects-from-document",
+                        "clear-document",
+                    ],
+                )
+                for name, error in results:
+                    with self.subTest(operation=name):
+                        self.assertIsInstance(error, RuntimeError)
+                        self.assertIn("foreign thread", str(error))
+                self.assertEqual(
+                    tuple(obj.Name for obj in self.doc.Objects), objects_before
+                )
+                self.assertEqual(tuple(obj.Name for obj in group.Group), group_before)
+                self.assertIs(self.doc.getObject("StructuralHelperTarget"), target)
+                self.assertEqual(
+                    tuple(obj.Name for obj in source.Objects), source_before
+                )
+                self.assertIs(
+                    source.getObject("StructuralHelperMoveSource"), move_source
+                )
+                self.assertIsNone(self.doc.getObject("StructuralHelperMoveSource"))
+        finally:
+            close_document(source)
+
     def testGuiPythonAddRemoveAndUndoStillWork(self):
         self.doc.UndoMode = 1
         target = self.doc.addObject("Part::Feature", "GuiStructuralTarget")
@@ -175,6 +251,99 @@ class TestGuiDocument(unittest.TestCase):
         self.doc.abortTransaction()
         self.assertEqual(target.Label, "changed in GUI transaction")
         self.assertEqual(self.doc.UndoNames, ["GUI transaction"])
+
+    def testForeignThreadSetActiveTransactionIsRefused(self):
+        from Test.GuiRecompute import _pump_gui_until
+
+        self.doc.UndoMode = 1
+        target = self.doc.addObject("Part::Feature", "TransactionTarget")
+        initial_label = target.Label
+        self.doc.clearUndos()
+        FreeCAD.setActiveDocument(self.doc.Name)
+        transaction_id = FreeCAD.setActiveTransaction("GUI transaction")
+        self.assertIsNotNone(transaction_id)
+        before = FreeCAD.getActiveTransaction()
+        self.assertEqual(before, ("GUI transaction", transaction_id))
+        results = []
+        finished = threading.Event()
+
+        def worker():
+            try:
+                results.append(FreeCAD.setActiveTransaction("foreign"))
+            except Exception as error:
+                results.append(error)
+            finally:
+                finished.set()
+
+        try:
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            _pump_gui_until(finished.is_set, 10)
+            thread.join(timeout=scaled_timeout(10))
+            self.assertFalse(thread.is_alive(), "setActiveTransaction did not return")
+            self.assertEqual(len(results), 1)
+            error = results[0]
+            self.assertIsInstance(error, RuntimeError)
+            self.assertIn("foreign thread", str(error))
+            self.assertEqual(FreeCAD.getActiveTransaction(), before)
+            self.assertEqual(self.doc.getBookedTransactionID(), transaction_id)
+            self.assertEqual(target.Label, initial_label)
+            self.assertEqual(self.doc.UndoCount, 0)
+        finally:
+            if FreeCAD.getActiveTransaction():
+                FreeCAD.closeActiveTransaction(True)
+
+    def testForeignThreadCloseActiveTransactionIsRefused(self):
+        from Test.GuiRecompute import _pump_gui_until
+
+        self.doc.UndoMode = 1
+        target = self.doc.addObject("Part::Feature", "TransactionTarget")
+        initial_label = target.Label
+        self.doc.clearUndos()
+        FreeCAD.setActiveDocument(self.doc.Name)
+        transaction_id = FreeCAD.setActiveTransaction("GUI transaction")
+        self.assertIsNotNone(transaction_id)
+        target.Label = "changed in GUI transaction"
+        before = FreeCAD.getActiveTransaction()
+        history_before = (self.doc.UndoCount, self.doc.UndoNames, self.doc.RedoNames)
+        results = []
+        finished = threading.Event()
+
+        def worker():
+            try:
+                for name, action in (
+                    ("abort", lambda: FreeCAD.closeActiveTransaction(True)),
+                    ("commit", lambda: FreeCAD.closeActiveTransaction(False, transaction_id)),
+                ):
+                    try:
+                        action()
+                    except Exception as error:
+                        results.append((name, error))
+                    else:
+                        results.append((name, None))
+            finally:
+                finished.set()
+
+        try:
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            _pump_gui_until(finished.is_set, 10)
+            thread.join(timeout=scaled_timeout(10))
+            self.assertFalse(thread.is_alive(), "closeActiveTransaction did not return")
+            self.assertEqual([name for name, _ in results], ["abort", "commit"])
+            for name, error in results:
+                with self.subTest(operation=name):
+                    self.assertIsInstance(error, RuntimeError)
+                    self.assertIn("foreign thread", str(error))
+            self.assertEqual(FreeCAD.getActiveTransaction(), before)
+            self.assertEqual(self.doc.getBookedTransactionID(), transaction_id)
+            self.assertEqual(target.Label, "changed in GUI transaction")
+            self.assertEqual(
+                (self.doc.UndoCount, self.doc.UndoNames, self.doc.RedoNames), history_before)
+        finally:
+            if FreeCAD.getActiveTransaction():
+                FreeCAD.closeActiveTransaction(True)
+        self.assertEqual(target.Label, initial_label)
 
     def testForeignThreadTransactionLoopDuringGuiUpdates(self):
         self.doc.UndoMode = 1

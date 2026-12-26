@@ -1362,6 +1362,244 @@ class PartTestShapeFix(unittest.TestCase):
         fix.fixGap2d(1, False)
         fix.fixTails()
 
+    def _run_shape_fix_wire_child(self, directory, name, body):
+        import json
+        import os
+        import re
+        import subprocess
+        import sys
+
+        script = (
+            "import json, math, Part\n"
+            "try:\n"
+            + "\n".join("    " + line for line in body.splitlines())
+            + "\nexcept BaseException as exc:\n"
+            "    payload = {'ok': False, 'exc_type': type(exc).__name__, 'exc_msg': str(exc)}\n"
+            "else:\n"
+            "    payload = {'ok': True, 'value': result}\n"
+            "print('SHAPEFIX_WIRE_RESULT=' + json.dumps(payload, default=repr))\n"
+        )
+        executable_name = "FreeCADCmd.exe" if sys.platform.startswith("win") else "FreeCADCmd"
+        candidates = [
+            os.path.join(FreeCAD.getHomePath(), "bin", executable_name),
+            os.path.join(os.path.dirname(sys.executable), executable_name),
+            os.path.join(FreeCAD.getHomePath(), "bin", executable_name.lower()),
+        ]
+        executable = next((path for path in candidates if os.path.isfile(path)), candidates[0])
+        script_path = os.path.join(directory, f"{name}.py")
+        with open(script_path, "w", encoding="utf-8") as handle:
+            handle.write(script)
+        home = os.path.join(directory, f"home_{name}")
+        os.makedirs(home, exist_ok=True)
+        env = dict(os.environ, FREECAD_USER_HOME=home)
+        proc = subprocess.run(
+            [executable, script_path],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Child exited with code {proc.returncode}:\n{proc.stdout}{proc.stderr}",
+        )
+        match = re.search(r"SHAPEFIX_WIRE_RESULT=(\{[^\n]*\})", proc.stdout)
+        self.assertIsNotNone(match, proc.stdout + proc.stderr)
+        return json.loads(match.group(1))
+
+    def testShapeFix_WireEmptyToolMethods(self):
+        import os
+        import tempfile
+
+        expect_no_wire = ("error", "ValueError", "no wire is loaded")
+        cases = (
+            ("wire", "fix = Part.ShapeFix.Wire()\nresult = fix.wire()", expect_no_wire),
+            (
+                "wireAPIMake",
+                "fix = Part.ShapeFix.Wire()\nresult = fix.wireAPIMake()",
+                expect_no_wire,
+            ),
+            ("fixGap3d_false", "result = Part.ShapeFix.Wire().fixGap3d(1, False)", ("ok", False)),
+            ("fixGap3d_true", "result = Part.ShapeFix.Wire().fixGap3d(1, True)", ("ok", False)),
+            ("perform", "result = Part.ShapeFix.Wire().perform()", ("ok", False)),
+            ("isLoaded", "result = Part.ShapeFix.Wire().isLoaded()", ("ok", False)),
+            ("isReady", "result = Part.ShapeFix.Wire().isReady()", ("ok", False)),
+            ("numberOfEdges", "result = Part.ShapeFix.Wire().numberOfEdges()", ("ok", 0)),
+            ("face", "result = Part.ShapeFix.Wire().face().isNull()", ("ok", True)),
+            (
+                "fixEdgeTool",
+                "result = isinstance(Part.ShapeFix.Wire().fixEdgeTool(), Part.ShapeFix.Edge)",
+                ("ok", True),
+            ),
+            ("clearModes", "result = Part.ShapeFix.Wire().clearModes() is None", ("ok", True)),
+            (
+                "clearStatuses",
+                "result = Part.ShapeFix.Wire().clearStatuses() is None",
+                ("ok", True),
+            ),
+            (
+                "setMaxTailAngle",
+                "result = Part.ShapeFix.Wire().setMaxTailAngle(math.pi) is None",
+                ("ok", True),
+            ),
+            (
+                "setMaxTailWidth",
+                "result = Part.ShapeFix.Wire().setMaxTailWidth(1.0) is None",
+                ("ok", True),
+            ),
+            (
+                "setFace",
+                "face = Part.Plane().toShape(-1, 1, -1, 1)\n"
+                "fix = Part.ShapeFix.Wire()\n"
+                "fix.setFace(face)\n"
+                "result = [fix.isLoaded(), fix.isReady()]",
+                ("ok", [False, False]),
+            ),
+            (
+                "setSurface",
+                "fix = Part.ShapeFix.Wire()\n"
+                "fix.setSurface(Part.Plane())\n"
+                "result = [fix.isLoaded(), fix.isReady()]",
+                ("ok", [False, False]),
+            ),
+            (
+                "load_empty",
+                "fix = Part.ShapeFix.Wire()\n"
+                "fix.load(Part.Wire())\n"
+                "result = [fix.isLoaded(), fix.numberOfEdges()]",
+                ("ok", [False, 0]),
+            ),
+            (
+                "init_empty",
+                "face = Part.Plane().toShape(-1, 1, -1, 1)\n"
+                "fix = Part.ShapeFix.Wire()\n"
+                "fix.init(Part.Wire(), face, 1e-7)\n"
+                "result = [fix.isLoaded(), fix.numberOfEdges()]",
+                ("ok", [False, 0]),
+            ),
+            ("fixReorder", "result = Part.ShapeFix.Wire().fixReorder()", ("ok", False)),
+            ("fixSmall_all", "result = Part.ShapeFix.Wire().fixSmall(True)", ("ok", 0)),
+            (
+                "fixSmall_index",
+                "result = Part.ShapeFix.Wire().fixSmall(1, True, 1e-7)",
+                ("ok", False),
+            ),
+            ("fixConnected_all", "result = Part.ShapeFix.Wire().fixConnected()", ("ok", False)),
+            (
+                "fixConnected_index",
+                "result = Part.ShapeFix.Wire().fixConnected(1, 1e-7)",
+                ("ok", False),
+            ),
+            ("fixEdgeCurves", "result = Part.ShapeFix.Wire().fixEdgeCurves()", ("ok", False)),
+            ("fixDegenerated_all", "result = Part.ShapeFix.Wire().fixDegenerated()", ("ok", False)),
+            (
+                "fixDegenerated_index",
+                "result = Part.ShapeFix.Wire().fixDegenerated(1)",
+                ("ok", False),
+            ),
+            (
+                "fixSelfIntersection",
+                "result = Part.ShapeFix.Wire().fixSelfIntersection()",
+                ("ok", False),
+            ),
+            ("fixLacking_all", "result = Part.ShapeFix.Wire().fixLacking()", ("ok", False)),
+            (
+                "fixLacking_index",
+                "result = Part.ShapeFix.Wire().fixLacking(1, False)",
+                ("ok", False),
+            ),
+            ("fixClosed", "result = Part.ShapeFix.Wire().fixClosed()", ("ok", False)),
+            ("fixGaps3d", "result = Part.ShapeFix.Wire().fixGaps3d()", ("ok", False)),
+            ("fixGaps2d", "result = Part.ShapeFix.Wire().fixGaps2d()", ("ok", False)),
+            ("fixGap2d", "result = Part.ShapeFix.Wire().fixGap2d(1, False)", ("ok", False)),
+            ("fixSeam", "result = Part.ShapeFix.Wire().fixSeam(1)", ("ok", False)),
+            ("fixShifted", "result = Part.ShapeFix.Wire().fixShifted()", ("ok", False)),
+            ("fixNotchedEdges", "result = Part.ShapeFix.Wire().fixNotchedEdges()", ("ok", False)),
+            ("fixTails", "result = Part.ShapeFix.Wire().fixTails()", ("ok", False)),
+            (
+                "limitTolerance",
+                "result = isinstance(Part.ShapeFix.Wire().limitTolerance(0.25), float)",
+                ("ok", True),
+            ),
+        )
+        with tempfile.TemporaryDirectory(dir=os.environ.get("FREECAD_USER_HOME")) as directory:
+            for name, body, expected in cases:
+                with self.subTest(method=name):
+                    payload = self._run_shape_fix_wire_child(directory, name, body)
+                    if expected[0] == "error":
+                        self.assertFalse(payload["ok"], payload)
+                        self.assertEqual(payload["exc_type"], expected[1], payload)
+                        self.assertIn(expected[2], payload["exc_msg"].lower(), payload)
+                    else:
+                        self.assertTrue(payload["ok"], payload)
+                        self.assertEqual(payload["value"], expected[1], payload)
+
+    def testShapeFix_WireUnloadedPathsAndRecovery(self):
+        import os
+        import tempfile
+
+        states = (
+            ("shape_fixWireTool", "fix = Part.ShapeFix.Shape().fixWireTool()"),
+            ("face_fixWireTool", "fix = Part.ShapeFix.Face().fixWireTool()"),
+            (
+                "setFace_only",
+                "fix = Part.ShapeFix.Wire()\nfix.setFace(Part.Plane().toShape(-1, 1, -1, 1))",
+            ),
+            ("setSurface_only", "fix = Part.ShapeFix.Wire()\nfix.setSurface(Part.Plane())"),
+            ("load_empty_wire", "fix = Part.ShapeFix.Wire()\nfix.load(Part.Wire())"),
+        )
+        checks = (
+            ("wire", "result = fix.wire()", ("error", "ValueError", "no wire is loaded")),
+            (
+                "wireAPIMake",
+                "result = fix.wireAPIMake()",
+                ("error", "ValueError", "no wire is loaded"),
+            ),
+            ("fixGap3d", "result = fix.fixGap3d(1, False)", ("ok", False)),
+        )
+        with tempfile.TemporaryDirectory(dir=os.environ.get("FREECAD_USER_HOME")) as directory:
+            for state_name, setup in states:
+                for method_name, call, expected in checks:
+                    case_name = f"{state_name}_{method_name}"
+                    with self.subTest(state=state_name, method=method_name):
+                        payload = self._run_shape_fix_wire_child(
+                            directory, case_name, setup + "\n" + call
+                        )
+                        if expected[0] == "error":
+                            self.assertFalse(payload["ok"], payload)
+                            self.assertEqual(payload["exc_type"], expected[1], payload)
+                            self.assertIn(expected[2], payload["exc_msg"].lower(), payload)
+                        else:
+                            self.assertTrue(payload["ok"], payload)
+                            self.assertEqual(payload["value"], expected[1], payload)
+
+            with self.subTest(state="recovery"):
+                body = (
+                    "fix = Part.ShapeFix.Wire()\n"
+                    "errors = []\n"
+                    "for accessor in ('wire', 'wireAPIMake'):\n"
+                    "    try:\n"
+                    "        getattr(fix, accessor)()\n"
+                    "    except ValueError as err:\n"
+                    "        errors.append(str(err).lower())\n"
+                    "gap_empty = fix.fixGap3d(1, False)\n"
+                    "wire = Part.Plane().toShape(-1, 1, -1, 1).OuterWire\n"
+                    "fix.load(wire)\n"
+                    "result = [\n"
+                    "    len(errors) == 2 and all('no wire is loaded' in msg for msg in errors),\n"
+                    "    gap_empty,\n"
+                    "    fix.isLoaded(),\n"
+                    "    fix.wire().isValid(),\n"
+                    "    fix.wireAPIMake().isValid(),\n"
+                    "    isinstance(fix.fixGap3d(1, False), bool),\n"
+                    "]"
+                )
+                payload = self._run_shape_fix_wire_child(directory, "recovery", body)
+                self.assertTrue(payload["ok"], payload)
+                self.assertEqual(payload["value"], [True, False, True, True, True, True], payload)
+
 
 class PartBOPTestContainer(unittest.TestCase):
     def setUp(self):
@@ -1860,7 +2098,7 @@ class RationalVolumePropertiesTests(unittest.TestCase):
 
 
 class ShapeFixFaceToleranceWarningTests(unittest.TestCase):
-    def run_warning_case(self, radius):
+    def run_warning_case(self, radius, kind="Face"):
         # ConsoleObserverStd writes warnings at the C file-descriptor level;
         # isolate capture in a child rather than redirecting the suite's stderr.
         import json
@@ -1878,16 +2116,34 @@ surface.Radius = 10
 boundary = Part.Cylinder()
 boundary.Radius = {radius!r}
 wire = boundary.toShape(0, math.pi, 0, 5).OuterWire
-fix = Part.ShapeFix.Face(surface, 1e-7, True)
+face_fix = Part.ShapeFix.Face(surface, 1e-7, True)
+face_fix.add(wire)
+face = face_fix.face()
+kind = {kind!r}
+if kind == 'Face':
+    fix = face_fix
+elif kind == 'Wire':
+    fix = Part.ShapeFix.Wire(wire, face, 1e-7)
+elif kind == 'Shape':
+    fix = Part.ShapeFix.Shape(face)
+else:
+    shell = Part.Shell()
+    shell.add(face)
+    if kind == 'Shell':
+        fix = Part.ShapeFix.Shell(shell)
+    else:
+        solid = Part.ShapeFix.Solid().solidFromShell(shell)
+        fix = Part.ShapeFix.Solid(solid)
 fix.MaxTolerance = 0.0001
-fix.add(wire)
 status = fix.perform()
-face = fix.face()
+result = getattr(fix, {{'Face': 'face', 'Wire': 'wire', 'Shape': 'shape',
+                       'Shell': 'shape', 'Solid': 'shape'}}[kind])()
 print('SHAPEFIX_REPORT=' + json.dumps({{
-    'status': status, 'valid': face.isValid(),
-    'max_tolerance': max(edge.Tolerance for edge in face.Edges),
+    'status': status, 'valid': result.isValid(),
+    'max_tolerance': max(edge.Tolerance for edge in result.Edges),
+    'limit': fix.MaxTolerance,
 }}))
-""".format(radius=radius)
+""".format(radius=radius, kind=kind)
         executable_name = "FreeCADCmd.exe" if sys.platform.startswith("win") else "FreeCADCmd"
         candidates = [
             os.path.join(FreeCAD.getHomePath(), "bin", executable_name),
@@ -1930,6 +2186,32 @@ print('SHAPEFIX_REPORT=' + json.dumps({{
         self.assertIsNotNone(warning, bad_stderr)
         self.assertAlmostEqual(float(warning.group(1)), bad["max_tolerance"], delta=1e-5)
         self.assertAlmostEqual(float(warning.group(2)), 0.0001)
+
+    def test_other_shape_fix_tolerance_warnings(self):
+        import re
+
+        for kind in ("Shape", "Shell", "Solid", "Wire"):
+            with self.subTest(kind=kind):
+                good, good_stderr = self.run_warning_case(10.0, kind)
+                self.assertIsInstance(good["status"], bool)
+                self.assertLessEqual(good["max_tolerance"], good["limit"])
+                self.assertNotIn(f"ShapeFix.{kind}: largest edge tolerance", good_stderr)
+
+                bad, bad_stderr = self.run_warning_case(10.5, kind)
+                self.assertIsInstance(bad["status"], bool)
+                self.assertGreater(bad["max_tolerance"], bad["limit"])
+                warning = re.search(
+                    rf"ShapeFix\.{kind}: largest edge tolerance ([0-9.eE+-]+) exceeds MaxTolerance ([0-9.eE+-]+)",
+                    bad_stderr,
+                )
+                self.assertIsNotNone(warning, bad_stderr)
+                self.assertAlmostEqual(float(warning.group(1)), bad["max_tolerance"], delta=1e-5)
+                self.assertAlmostEqual(float(warning.group(2)), bad["limit"])
+
+    def test_empty_wire_tool_perform_returns_false(self):
+        fix = Part.ShapeFix.Wire()
+        self.assertFalse(fix.isLoaded())
+        self.assertFalse(fix.perform())
 
     def test_seam_replacement_documents_shared_edge_count(self):
         surface = Part.Cylinder()
