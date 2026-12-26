@@ -27,8 +27,6 @@ import tempfile
 import unittest
 
 import Arch
-import ArchBuilding
-import ArchFloor
 import FreeCAD as App
 from bimtests import TestArchBase
 
@@ -46,6 +44,18 @@ class _SiteProxy:
     """Minimal proxy reporting Draft type 'Site' without ArchSite properties."""
 
     Type = "Site"
+
+
+class _LegacyFloorProxy:
+    """Minimal proxy reporting Draft type 'Floor' without ArchFloor properties."""
+
+    Type = "Floor"
+
+
+class _LegacyBuildingProxy:
+    """Minimal proxy reporting Draft type 'Building' without ArchBuilding properties."""
+
+    Type = "Building"
 
 
 class TestArchIfc(TestArchBase.TestArchBase):
@@ -346,11 +356,19 @@ class TestArchIfc(TestArchBase.TestArchBase):
     @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
     def test_export_legacy_floors_and_grouped_storeys(self):
         """Legacy Building/Floor objects and storeys inside std groups stay under their building."""
-        legacy_floor = ArchFloor.makeFloor(name="LegacyFloor")
+        legacy_floor = self.document.addObject("App::DocumentObjectGroupPython", "LegacyFloor")
+        legacy_floor.Proxy = _LegacyFloorProxy()
+        legacy_floor.addProperty("App::PropertyString", "IfcType", "IFC", "IFC type")
+        legacy_floor.IfcType = "Building Storey"
+        legacy_floor.addProperty("App::PropertyPlacement", "Placement", "Base", "Placement")
         grouped_floor = Arch.makeFloor(name="GroupedFloor")
         std_group = self.document.addObject("App::DocumentObjectGroup", "StoreyGroup")
         std_group.addObject(grouped_floor)
-        legacy_building = ArchBuilding.makeBuilding([legacy_floor, std_group], name="LegacyBldg")
+        legacy_building = self.document.addObject("App::DocumentObjectGroupPython", "LegacyBldg")
+        legacy_building.Proxy = _LegacyBuildingProxy()
+        legacy_building.addProperty("App::PropertyString", "IfcType", "IFC", "IFC type")
+        legacy_building.IfcType = "Building"
+        legacy_building.Group = [legacy_floor, std_group]
 
         modern_floor = Arch.makeFloor(name="ModernFloor")
         modern_building = Arch.makeBuilding([modern_floor], name="ModernBldg")
