@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <gtest/gtest.h>
+#include <gtest/gtest-spi.h>
 
 #include <QApplication>
 #include <QCoreApplication>
@@ -255,22 +256,68 @@ protected:
         cleanupDocument();
     }
 
+    static bool waitForLaneCloseAdmission(
+        const std::shared_ptr<App::DocumentExecutionLane>& lane)
+    {
+        if (!lane) {
+            return true;
+        }
+        if (!processEventsUntil([&] {
+                return lane->isIdle() || lane->isClosingOrShuttingDown();
+            })) {
+            return false;
+        }
+        if (lane->isClosingOrShuttingDown()) {
+            return true;
+        }
+        // The lane reports idle while a cancelled recovery write or other owner
+        // dispatch is still queued or unwinding, and GUI close is refused until
+        // prior dispatches release. This FIFO barrier completes only afterwards.
+        std::future<void> released;
+        try {
+            released = lane->postToOwner([] {});
+        }
+        catch (const App::DocumentWouldBlock&) {
+            return lane->isClosingOrShuttingDown();
+        }
+        if (!processEventsUntil([&] {
+                return lane->isClosingOrShuttingDown()
+                    || released.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+            })) {
+            return false;
+        }
+        return processEventsUntil([&] {
+            return lane->isClosingOrShuttingDown()
+                || (lane->isIdle() && lane->permitsApplicationClose());
+        });
+    }
+
+    static void closeRecoveryBlockerDocument(const std::string& name)
+    {
+        auto* live = App::GetApplication().getDocument(name.c_str());
+        if (!live) {
+            return;
+        }
+        if (auto* rawLane = live->executionLane()) {
+            EXPECT_TRUE(waitForLaneCloseAdmission(rawLane->shared_from_this())) << name;
+        }
+        if (App::GetApplication().getDocument(name.c_str())) {
+            EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str())) << name;
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+        }
+    }
+
     void cleanupDocument()
     {
         if (auto* current = App::GetApplication().getDocument(documentName.c_str())) {
             // A fatal assertion may leave an unpolled completion capturing
             // test-body locals. Drop it before pumping events in teardown or
             // in the next suite, then retire the writer before closing.
-            auto lane = current->executionLane()->shared_from_this();
             Gui::AutoSaver::instance()->cancelRecoveryWrite(*current);
-            EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
-            // The lane reports idle while the writer's dispatch is still unwinding,
-            // and a GUI close is refused until that dispatch is released. This later
-            // dispatch completes only after the lane has released both of them.
-            const auto released = lane->postToOwner([] {});
-            EXPECT_TRUE(processEventsUntil([&] {
-                return released.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
-            }));
+            if (auto* rawLane = current->executionLane()) {
+                EXPECT_TRUE(waitForLaneCloseAdmission(rawLane->shared_from_this()))
+                    << documentName;
+            }
         }
         document = App::GetApplication().getDocument(documentName.c_str());
         if (document) {
@@ -1335,7 +1382,7 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerHonoursGlobalDispatchCap)
         if (!releasedOnce) release.set_value();
         blocker.wait();
         EXPECT_TRUE(processEventsUntil([&] { return firstDone && secondDone; }));
-        App::GetApplication().closeDocument("recoveryCapSecond");
+        closeRecoveryBlockerDocument("recoveryCapSecond");
     });
     ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
     ASSERT_TRUE(owner.schedule(*document, {}, [&](bool, std::exception_ptr) { firstDone = true; }));
@@ -1373,10 +1420,14 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerFinishedWriteFreesItsSlotBeforeComple
     bool firstWritten = false, secondWritten = false;
     std::exception_ptr firstFailure, secondFailure;
     const auto cleanup = qScopeGuard([&] {
-        owner.cancelDocument(*document);
-        owner.cancelDocument(*second);
-        EXPECT_TRUE(processEventsUntil([&] { return firstLane->isIdle() && secondLane->isIdle(); }));
-        EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+        if (auto* liveFirst = App::GetApplication().getDocument(documentName.c_str())) {
+            owner.cancelDocument(*liveFirst);
+        }
+        if (auto* liveSecond = App::GetApplication().getDocument(name.c_str())) {
+            owner.cancelDocument(*liveSecond);
+        }
+        EXPECT_TRUE(waitForLaneCloseAdmission(firstLane));
+        closeRecoveryBlockerDocument(name);
     });
     // Service only marshalled work: without Qt timers nothing polls the owner.
     // The FIFO lane barrier retires after the scheduled write task has published
@@ -1446,8 +1497,8 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerShutdownWhileAdmissionBlockedRetainsD
     const auto cleanup = qScopeGuard([&] {
         if (admitted) App::endCollaborationReadOnlyMutationTarget(*foreign);
         owner.shutdown();
-        EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
-        App::GetApplication().closeDocument("recoveryShutdownForeign");
+        EXPECT_TRUE(waitForLaneCloseAdmission(lane));
+        closeRecoveryBlockerDocument("recoveryShutdownForeign");
     });
     App::beginCollaborationReadOnlyMutationTarget(*foreign); admitted = true;
     ASSERT_TRUE(owner.schedule(*document, {}, [&](bool, std::exception_ptr) { called = true; }));
@@ -1522,6 +1573,7 @@ TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
     App::DocumentInitFlags flags;
     flags.createView = false;
     std::vector<App::Document*> blockers;
+    std::vector<std::string> blockerNames;
     std::vector<std::future<void>> tasks;
     std::promise<void> release;
     auto released = release.get_future().share();
@@ -1538,8 +1590,10 @@ TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
         if (auto* target = App::GetApplication().getDocument(documentName.c_str())) {
             owner.cancelDocument(*target);
         }
-        for (auto* doc : blockers) {
-            owner.cancelDocument(*doc);
+        for (const auto& name : blockerNames) {
+            if (auto* doc = App::GetApplication().getDocument(name.c_str())) {
+                owner.cancelDocument(*doc);
+            }
         }
         releaseBlockers();
         for (auto& task : tasks) {
@@ -1550,17 +1604,17 @@ TEST_F(AutoSaverRecoveryTest, GuardedGuiCloseLeavesQueuedRecoveryWriteRunnable)
                 std::abort();
             }
         }
-        for (auto* doc : blockers) {
-            auto lane = doc->executionLane()->shared_from_this();
-            EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
-            App::GetApplication().closeDocument(doc->getName());
+        for (const auto& name : blockerNames) {
+            closeRecoveryBlockerDocument(name);
         }
     });
     for (int i = 0; i < 2; ++i) {
         const auto name = App::GetApplication().getUniqueDocumentName("recoveryCloseCap");
         auto* doc = App::GetApplication().newDocument(name.c_str(), "cap blocker", flags);
+        ASSERT_NE(doc, nullptr);
+        blockerNames.push_back(doc->getName());
         blockers.push_back(doc);
-        doc->addObject("App::FeatureTest", "Target");
+        ASSERT_NE(doc->addObject("App::FeatureTest", "Target"), nullptr);
         Gui::Test::recomputeWithoutBlockingGui(*doc);
     }
     for (auto* doc : blockers) {
@@ -1734,24 +1788,43 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseCancelsUndispatchedThirdWr
     auto& owner = Gui::AutoSaver::instance()->recoveryWrites();
     App::DocumentInitFlags flags; flags.createView = false;
     std::vector<App::Document*> blockers;
+    std::vector<std::string> blockerNames;
     std::vector<std::future<void>> tasks;
     std::promise<void> release;
     auto released = release.get_future().share();
+    bool releasedOnce = false;
+    const auto releaseBlockers = [&] {
+        if (!releasedOnce) {
+            release.set_value();
+            releasedOnce = true;
+        }
+    };
     const auto cleanup = qScopeGuard([&] {
-        for (auto* doc : blockers) owner.cancelDocument(*doc);
-        release.set_value();
-        for (auto& task : tasks) task.wait();
-        for (auto* doc : blockers) {
-            auto lane = doc->executionLane()->shared_from_this();
-            EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
-            App::GetApplication().closeDocument(doc->getName());
+        if (auto* target = App::GetApplication().getDocument(documentName.c_str())) {
+            owner.cancelDocument(*target);
+        }
+        for (const auto& name : blockerNames) {
+            if (auto* doc = App::GetApplication().getDocument(name.c_str())) {
+                owner.cancelDocument(*doc);
+            }
+        }
+        releaseBlockers();
+        for (auto& task : tasks) {
+            if (task.valid()) {
+                task.wait();
+            }
+        }
+        for (const auto& name : blockerNames) {
+            closeRecoveryBlockerDocument(name);
         }
     });
     for (int i = 0; i < 2; ++i) {
         const auto name = App::GetApplication().getUniqueDocumentName("recoveryCloseCap");
         auto* doc = App::GetApplication().newDocument(name.c_str(), "cap blocker", flags);
+        ASSERT_NE(doc, nullptr);
+        blockerNames.push_back(doc->getName());
         blockers.push_back(doc);
-        doc->addObject("App::FeatureTest", "Target");
+        ASSERT_NE(doc->addObject("App::FeatureTest", "Target"), nullptr);
         Gui::Test::recomputeWithoutBlockingGui(*doc);
     }
     for (auto* doc : blockers) {
@@ -1852,6 +1925,130 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerPythonCloseFailureReportsAndRunsNextT
     EXPECT_TRUE(output.contains(QByteArray("[       OK ] ") + nextTest.toUtf8()))
         << output.constData();
     EXPECT_TRUE(output.contains("[  PASSED  ] 1 test.")) << output.constData();
+}
+
+TEST_F(AutoSaverRecoveryTest, BlockerCleanupDrainsActiveOwnerDispatchAfterCancellation)
+{
+    using namespace std::chrono_literals;
+    Gui::RecoveryWriteExecutor owner;
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto blockerName =
+        App::GetApplication().getUniqueDocumentName("recoveryCleanupActiveDispatch");
+    auto* blocker = App::GetApplication().newDocument(blockerName.c_str(), "blocker", flags);
+    ASSERT_NE(blocker, nullptr);
+    ASSERT_NE(blocker->addObject("App::FeatureTest", "Target"), nullptr);
+    Gui::Test::recomputeWithoutBlockingGui(*blocker);
+
+    auto blockerLane = blocker->executionLane()->shared_from_this();
+    auto entered = std::make_shared<std::promise<void>>();
+    auto enteredFuture = entered->get_future();
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    bool releasedOnce = false;
+    const auto releaseDispatch = [&] {
+        if (!releasedOnce) {
+            release.set_value();
+            releasedOnce = true;
+        }
+    };
+    auto activeDispatch = blockerLane->postToOwner([entered, released] {
+        entered->set_value();
+        released.wait();
+    });
+    const auto safetyCleanup = qScopeGuard([&] {
+        owner.shutdown(0ms);
+        releaseDispatch();
+        if (activeDispatch.valid()) {
+            activeDispatch.wait();
+        }
+        if (auto* leaked = App::GetApplication().getDocument(blockerName.c_str())) {
+            if (auto* lane = leaked->executionLane()) {
+                const auto barrier = lane->postToOwner([] {});
+                processEventsUntil([&] {
+                    return barrier.wait_for(0s) == std::future_status::ready;
+                });
+            }
+            App::GetApplication().closeDocument(blockerName.c_str());
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+        }
+    });
+    QObject timerScope;
+
+    ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(owner.schedule(*blocker, {}, [](bool, std::exception_ptr) {}));
+    ASSERT_FALSE(blockerLane->isIdle());
+
+    // Cancelling clears the recovery owner-work flag while the active owner
+    // dispatch (and the queued cancelled recovery dispatch behind it) remain in
+    // flight. isIdle() now reports true even though close is still refused.
+    ASSERT_TRUE(owner.cancelDocument(*blocker));
+    ASSERT_TRUE(blockerLane->isIdle());
+    ASSERT_FALSE(blockerLane->permitsApplicationClose());
+
+    // Release the active owner dispatch only after cleanup pumps events past
+    // the initial isIdle() check.
+    auto armRelease = std::make_shared<std::function<void(int)>>();
+    *armRelease = [armRelease, &timerScope, &releaseDispatch](int remainingPumps) {
+        if (remainingPumps <= 0) {
+            QTimer::singleShot(25, &timerScope, [&releaseDispatch] {
+                releaseDispatch();
+            });
+            return;
+        }
+        QTimer::singleShot(0, &timerScope, [armRelease, remainingPumps] {
+            (*armRelease)(remainingPumps - 1);
+        });
+    };
+    (*armRelease)(2);
+
+    closeRecoveryBlockerDocument(blockerName);
+
+    const auto openDocs = App::GetApplication().getDocuments();
+    const bool blockerStillOpen = std::any_of(
+        openDocs.begin(), openDocs.end(),
+        [&](const App::Document* doc) { return doc && blockerName == doc->getName(); });
+    EXPECT_FALSE(blockerStillOpen)
+        << "blocker document remained in App.getDocuments() after cleanup";
+    EXPECT_EQ(App::GetApplication().getDocument(blockerName.c_str()), nullptr);
+    EXPECT_EQ(activeDispatch.wait_for(0s), std::future_status::ready);
+}
+
+TEST_F(AutoSaverRecoveryTest, BlockerCleanupReportsRefusedBlockerClose)
+{
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const auto blockerName =
+        App::GetApplication().getUniqueDocumentName("recoveryCleanupRefusedClose");
+    auto* blocker = App::GetApplication().newDocument(blockerName.c_str(), "blocker", flags);
+    ASSERT_NE(blocker, nullptr);
+
+    auto gate = App::propertyLinkLifetimeGate(blocker->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    std::shared_ptr<void> pin = App::propertyLinkPinLifetimeGate(gate);
+    ASSERT_TRUE(pin);
+    const auto safetyCleanup = qScopeGuard([&] {
+        pin.reset();
+        if (App::GetApplication().getDocument(blockerName.c_str())) {
+            App::GetApplication().closeDocument(blockerName.c_str());
+            QCoreApplication::processEvents(QEventLoop::AllEvents);
+        }
+    });
+
+    ::testing::TestPartResultArray failures;
+    {
+        ::testing::ScopedFakeTestPartResultReporter reporter(
+            ::testing::ScopedFakeTestPartResultReporter::INTERCEPT_ONLY_CURRENT_THREAD,
+            &failures);
+        closeRecoveryBlockerDocument(blockerName);
+    }
+    EXPECT_GT(failures.size(), 0)
+        << "refused closeDocument on a live blocker must fail cleanup instead of being ignored";
+    EXPECT_EQ(App::GetApplication().getDocument(blockerName.c_str()), blocker);
+
+    pin.reset();
+    closeRecoveryBlockerDocument(blockerName);
+    EXPECT_EQ(App::GetApplication().getDocument(blockerName.c_str()), nullptr);
 }
 
 TEST_F(AutoSaverRecoveryTest, RejectedCloseDuringRecoveryKeepsAutosaveSchedulable)
@@ -1975,11 +2172,13 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerCancelUndispatchedDetachesBeforeCompl
             releasedOnce = true;
         }
         blockerTask.wait();
-        EXPECT_TRUE(processEventsUntil([&] { return blockerLane->isIdle(); }));
-        EXPECT_TRUE(processEventsUntil([&] { return siblingDoc->executionLane()->isIdle(); }));
-        EXPECT_TRUE(processEventsUntil([&] { return document->executionLane()->isIdle(); }));
-        App::GetApplication().closeDocument(siblingName.c_str());
-        App::GetApplication().closeDocument(blockerName.c_str());
+        if (auto* target = App::GetApplication().getDocument(documentName.c_str())) {
+            if (auto* targetLane = target->executionLane()) {
+                EXPECT_TRUE(waitForLaneCloseAdmission(targetLane->shared_from_this()));
+            }
+        }
+        closeRecoveryBlockerDocument(siblingName);
+        closeRecoveryBlockerDocument(blockerName);
     });
 
     ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
@@ -2092,9 +2291,8 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerCancelRunningDetachesPinAndPreservesR
             releasedOnce = true;
         }
         blocker.wait();
-        EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
-        EXPECT_TRUE(processEventsUntil([&] { return secondDoc->executionLane()->isIdle(); }));
-        App::GetApplication().closeDocument(secondName.c_str());
+        EXPECT_TRUE(waitForLaneCloseAdmission(lane));
+        closeRecoveryBlockerDocument(secondName);
     });
 
     ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
@@ -2180,7 +2378,7 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerCancelReentrantShutdownAndDestroyIsSa
                 releasedOnce = true;
             }
             blocker.wait();
-            EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
+            EXPECT_TRUE(waitForLaneCloseAdmission(lane));
         });
         ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
 
@@ -2292,8 +2490,7 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerCancelReentrantShutdownAndDestroyIsSa
                 releasedOnce = true;
             }
             blockerTask.wait();
-            EXPECT_TRUE(processEventsUntil([&] { return blockerLane->isIdle(); }));
-            App::GetApplication().closeDocument(blockerName.c_str());
+            closeRecoveryBlockerDocument(blockerName);
         });
         ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
         ASSERT_TRUE(owner->schedule(*blockerDoc, {}, [](bool, std::exception_ptr) {}));
@@ -2359,9 +2556,8 @@ TEST_F(AutoSaverRecoveryTest, RecoveryOwnerShutdownDetachesStateAndWaitsBeforeCo
             releasedOnce = true;
         }
         blocker.wait();
-        EXPECT_TRUE(processEventsUntil([&] { return lane->isIdle(); }));
-        EXPECT_TRUE(processEventsUntil([&] { return secondDoc->executionLane()->isIdle(); }));
-        App::GetApplication().closeDocument(secondName.c_str());
+        EXPECT_TRUE(waitForLaneCloseAdmission(lane));
+        closeRecoveryBlockerDocument(secondName);
     });
 
     ASSERT_EQ(enteredFuture.wait_for(5s), std::future_status::ready);
