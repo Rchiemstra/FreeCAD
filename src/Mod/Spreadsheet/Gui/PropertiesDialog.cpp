@@ -23,6 +23,8 @@
  ***************************************************************************/
 
 
+#include <optional>
+
 #include <App/Document.h>
 #include <App/ExpressionParser.h>
 #include <App/Range.h>
@@ -384,7 +386,15 @@ PropertiesDialog::~PropertiesDialog()
 void PropertiesDialog::apply()
 {
     if (!ranges.empty()) {
-        sheet->getDocument()->openTransaction(QT_TRANSLATE_NOOP("Command", "Set cell properties"));
+        App::Document* document = sheet->getDocument();
+        std::optional<Spreadsheet::Sheet::WriterSpanScope> writerScope(std::in_place, sheet);
+        document->openTransaction(QT_TRANSLATE_NOOP("Command", "Set cell properties"));
+        bool committed = false;
+        Base::ScopeGuard abortOnExit([&] {
+            if (!committed) {
+                document->abortTransaction();
+            }
+        });
         std::vector<Range>::const_iterator i = ranges.begin();
         bool changes = false;
 
@@ -460,11 +470,10 @@ void PropertiesDialog::apply()
             }
         }
         if (changes) {
-            sheet->getDocument()->commitTransaction();
+            document->commitTransaction();
+            committed = true;
+            writerScope.reset();
             Gui::Command::doCommand(Gui::Command::Doc, "App.ActiveDocument.recompute()");
-        }
-        else {
-            sheet->getDocument()->abortTransaction();
         }
     }
 }
