@@ -244,6 +244,11 @@ PyObject* ShapeFix_WirePy::wire(PyObject* args)
         return nullptr;
     }
 
+    if (!getShapeFix_WirePtr()->IsLoaded()) {
+        PyErr_SetString(PyExc_ValueError, "No wire is loaded");
+        return nullptr;
+    }
+
     TopoShape wire = getShapeFix_WirePtr()->Wire();
     return wire.getPyObject();
 }
@@ -251,6 +256,11 @@ PyObject* ShapeFix_WirePy::wire(PyObject* args)
 PyObject* ShapeFix_WirePy::wireAPIMake(PyObject* args)
 {
     if (!PyArg_ParseTuple(args, "")) {
+        return nullptr;
+    }
+
+    if (!getShapeFix_WirePtr()->IsLoaded()) {
+        PyErr_SetString(PyExc_ValueError, "No wire is loaded");
         return nullptr;
     }
 
@@ -477,6 +487,10 @@ PyObject* ShapeFix_WirePy::fixGap3d(PyObject* args)
     PyObject* convert;
     if (!PyArg_ParseTuple(args, "iO!", &num, &PyBool_Type, &convert)) {
         return nullptr;
+    }
+
+    if (!getShapeFix_WirePtr()->IsLoaded()) {
+        Py_RETURN_FALSE;
     }
 
     try {
