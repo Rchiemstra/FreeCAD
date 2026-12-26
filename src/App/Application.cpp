@@ -751,7 +751,7 @@ Document* Application::newDocument(const char * proposedName, const char * propo
         std::lock_guard lock(_collaborationServiceLifetimeMutex);
         oldActiveDoc = _pActiveDoc;
     }
-    setActiveDocumentNoSignal(doc);
+    selectActiveDocument(doc, false);
     // Gui observers create Qt documents/views; marshal onto the GUI thread the
     // same way notifyDocumentPreDelete does for teardown.
     if (MainThreadSignalConfig::hasHooks() && !MainThreadSignalConfig::isMainThread()) {
@@ -1057,22 +1057,10 @@ void Application::finalizePreparedDocumentClose(
         notifyDocumentPreDelete(document);
     });
 
+    runIrrevocableCloseStep("active-document reset", [&] {
+        clearActiveDocumentSelectionIf(document);
+    });
     // For exception-safety use a smart pointer
-    bool clearActive = false;
-    {
-        std::lock_guard lock(_collaborationServiceLifetimeMutex);
-        clearActive = _pActiveDoc == &document;
-    }
-    if (clearActive) {
-        runIrrevocableCloseStep("active-document reset", [&] {
-            setActiveDocumentNoSignal(static_cast<Document*>(nullptr));
-        });
-        // setActiveDocumentNoSignal updates this pointer before touching
-        // Python, but retain an allocation-free fallback for interpreter
-        // teardown failures.
-        std::lock_guard lock(_collaborationServiceLifetimeMutex);
-        _pActiveDoc = nullptr;
-    }
     std::unique_ptr<Document> delDoc(&document);
     {
         std::lock_guard lock(_collaborationServiceLifetimeMutex);
@@ -2144,60 +2132,171 @@ Document* Application::getActiveDocument() const
     return _pActiveDoc;
 }
 
+bool Application::clearActiveDocumentSelectionIf(const Document& document)
+{
+    ActiveDocumentSelection selection;
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        if (_pActiveDoc != &document) {
+            return false;
+        }
+        _pActiveDoc = nullptr;
+        selection.generation = ++_activeDocumentSelectionGeneration;
+    }
+    publishActiveDocumentSelection(std::move(selection));
+    return true;
+}
+
+void Application::selectActiveDocument(Document* pDoc, bool notify)
+{
+    ActiveDocumentSelection selection;
+    selection.notify = notify;
+
+    if (!pDoc) {
+        {
+            std::lock_guard lock(_collaborationServiceLifetimeMutex);
+            _pActiveDoc = nullptr;
+            selection.generation = ++_activeDocumentSelectionGeneration;
+        }
+        publishActiveDocumentSelection(std::move(selection));
+        return;
+    }
+
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        const auto active = _activeCollaborationServiceLifetimeGates.find(
+            pDoc->d->collaborationService.get());
+        if (active == _activeCollaborationServiceLifetimeGates.end()) {
+            return;
+        }
+        gate = active->second;
+    }
+
+    DocumentIdentity identity;
+    {
+        auto impl = std::make_shared<Internal::DocumentLifetimeHandle::Impl>();
+        impl->gate = gate;
+        impl->name = gate->fileNameState->documentName;
+        Internal::DocumentLifetimeHandle handle(std::move(impl));
+        auto admission = handle.admit();
+        if (!admission || admission->document() != pDoc) {
+            return;
+        }
+        identity = admission->identity();
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        if (_collaborationRegistry->identity(*pDoc)
+            != std::optional<DocumentIdentity> {identity}) {
+            return;
+        }
+        _pActiveDoc = pDoc;
+        selection.generation = ++_activeDocumentSelectionGeneration;
+        selection.gate = gate;
+        selection.identity = identity;
+    }
+    publishActiveDocumentSelection(std::move(selection));
+}
+
+void Application::publishActiveDocumentSelection(ActiveDocumentSelection selection)
+{
+    if (MainThreadSignalConfig::hasHooks() && !MainThreadSignalConfig::isMainThread()) {
+        MainThreadSignalConfig::invoke(
+            [this, selection = std::move(selection)]() mutable {
+                deliverActiveDocumentSelection(std::move(selection));
+            },
+            true);
+        return;
+    }
+    deliverActiveDocumentSelection(std::move(selection));
+}
+
+void Application::deliverActiveDocumentSelection(ActiveDocumentSelection selection)
+{
+    std::lock_guard deliveryLock(_activeDocumentDeliveryMutex);
+    std::unique_ptr<Internal::DocumentLifetimeAdmission> admission;
+    if (selection.gate) {
+        auto impl = std::make_shared<Internal::DocumentLifetimeHandle::Impl>();
+        impl->gate = selection.gate;
+        impl->name = selection.gate->fileNameState->documentName;
+        Internal::DocumentLifetimeHandle handle(std::move(impl));
+        admission = handle.admit(selection.identity);
+        if (!admission) {
+            return;
+        }
+    }
+
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        if (selection.generation != _activeDocumentSelectionGeneration) {
+            return;
+        }
+        if (admission
+            && _collaborationRegistry->identity(*admission->document())
+                != selection.identity) {
+            return;
+        }
+    }
+
+    {
+        Base::PyGILStateLocker lock;
+        if (admission) {
+            const Py::Object active(admission->document()->getPyObject(), true);
+            Py::Module("FreeCAD").setAttr(std::string("ActiveDocument"), active);
+        }
+        else {
+            Py::Module("FreeCAD").setAttr(std::string("ActiveDocument"), Py::None());
+        }
+    }
+
+    if (!selection.notify || !admission) {
+        return;
+    }
+    signalActiveDocument(*admission->document());
+}
+
 void Application::setActiveDocument(Document* pDoc)
 {
     enforceCollaborationLifecycleMutationAllowed();
-    setActiveDocumentNoSignal(pDoc);
-
-    if (!pDoc) {
-        return;
-    }
-    // GUI observers (tree, views) must run on the GUI thread, also when a
-    // document is opened or restored from a worker.
-    if (MainThreadSignalConfig::hasHooks() && !MainThreadSignalConfig::isMainThread()) {
-        MainThreadSignalConfig::invoke([this, pDoc]() { signalActiveDocument(*pDoc); }, true);
-        return;
-    }
-    signalActiveDocument(*pDoc);
-}
-
-void Application::setActiveDocumentNoSignal(Document* pDoc)
-{
-    {
-        std::lock_guard lock(_collaborationServiceLifetimeMutex);
-        _pActiveDoc = pDoc;
-    }
-
-    // make sure that the active document is set in case no GUI is up
-    if (pDoc) {
-        Base::PyGILStateLocker lock;
-        const Py::Object active(pDoc->getPyObject(), true);
-        Py::Module("FreeCAD").setAttr(std::string("ActiveDocument"), active);
-    }
-    else {
-        Base::PyGILStateLocker lock;
-        Py::Module("FreeCAD").setAttr(std::string("ActiveDocument"), Py::None());
-    }
+    selectActiveDocument(pDoc, true);
 }
 
 void Application::setActiveDocument(const char* Name)
 {
     enforceCollaborationLifecycleMutationAllowed();
-    // If no active document is set, resort to a default.
     if (*Name == '\0') {
-        std::lock_guard lock(_collaborationServiceLifetimeMutex);
-        _pActiveDoc = nullptr;
+        selectActiveDocument(nullptr, false);
         return;
     }
 
-    if (auto* document = getDocument(Name)) {
-        setActiveDocument(document);
-    }
-    else {
+    const auto invalidName = [&] {
         std::stringstream s;
         s << "Try to activate unknown document '" << Name << "'";
-        throw Base::RuntimeError(s.str());
+        return Base::RuntimeError(s.str());
+    };
+    auto handle = Internal::DocumentLifetimeHandle::lookup(*this, Name);
+    if (!handle) {
+        throw invalidName();
     }
+    ActiveDocumentSelection selection;
+    selection.notify = true;
+    {
+        auto admission = handle->admit();
+        if (!admission) {
+            throw invalidName();
+        }
+        Document* const document = admission->document();
+        const DocumentIdentity identity = admission->identity();
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        if (_collaborationRegistry->identity(*document)
+            != std::optional<DocumentIdentity> {identity}) {
+            throw invalidName();
+        }
+        _pActiveDoc = document;
+        selection.generation = ++_activeDocumentSelectionGeneration;
+        selection.gate = handle->impl->gate;
+        selection.identity = identity;
+    }
+    publishActiveDocumentSelection(std::move(selection));
 }
 
 static std::atomic<int> _TransSignalCount {0};
