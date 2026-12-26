@@ -23,6 +23,15 @@ case "$name" in
     # Property rename/save tests need a native filesystem rather than a 9p mount.
     (cd /tmp && "$@")
     ;;
+  Zipios_tests_run)
+    # The fixture writes empty.zip into the working directory, which is a
+    # read-only source tree when the tests are replayed from a clean checkout.
+    work=$(mktemp -d)
+    status=0
+    (cd "$work" && "$@") || status=$?
+    rm -rf "$work"
+    exit "$status"
+    ;;
   *)
     "$@"
     ;;

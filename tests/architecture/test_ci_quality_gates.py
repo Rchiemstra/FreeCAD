@@ -441,6 +441,37 @@ class WorkflowQualityGateTests(unittest.TestCase):
         self.assertIn("Gui_tests_run|GuiShutdown_tests_run|*Gui*_tests_run)", runner)
         self.assertIn('env QT_QPA_PLATFORM=xcb /usr/bin/xvfb-run', runner)
 
+    def test_run_gtest_runs_zipios_in_a_private_writable_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            python = path / "python3"
+            python.write_text('#!/bin/sh\npwd -P\nexit "${FAKE_STATUS:-0}"\n', encoding="utf-8")
+            python.chmod(0o755)
+            binary = path / "Zipios_tests_run"
+            binary.touch()
+            source = path / "source"
+            source.mkdir()
+            source.chmod(0o555)
+            env = dict(os.environ, PATH=f"{path}{os.pathsep}{os.environ['PATH']}")
+            try:
+                for status in ("0", "7"):
+                    with self.subTest(status=status):
+                        result = subprocess.run(
+                            ["sh", str(CI_SCRIPTS / "run-gtest.sh"), str(binary), "*", str(path / "result")],
+                            cwd=source,
+                            env=dict(env, FAKE_STATUS=status),
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(result.returncode, int(status), result.stderr)
+                        work = Path(result.stdout.strip())
+                        self.assertNotEqual(work, source.resolve())
+                        self.assertFalse(work.exists(), "private directory is removed")
+                        self.assertEqual(list(source.iterdir()), [])
+            finally:
+                source.chmod(0o755)
+
     def test_docking_fixtures_force_offscreen_before_application_creation(self):
         for name in ("ViewDropDocking.cpp", "OpenGLViewportResize.cpp"):
             with self.subTest(fixture=name):
