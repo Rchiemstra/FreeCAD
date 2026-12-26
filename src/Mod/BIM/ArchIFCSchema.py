@@ -37,7 +37,17 @@ import FreeCAD
 from draftutils import params
 
 ifcVersions = ["IFC4", "IFC2X3"]
-IfcVersion = ifcVersions[params.get_param_arch("IfcVersion")]
+
+
+def get_ifc_version():
+    """Return the configured IFC schema version from Mod/Arch preferences."""
+    version_index = params.get_param_arch("IfcVersion")
+    if isinstance(version_index, int) and 0 <= version_index < len(ifcVersions):
+        return ifcVersions[version_index]
+    return ifcVersions[0]
+
+
+IfcVersion = get_ifc_version()
 
 with open(
     os.path.join(

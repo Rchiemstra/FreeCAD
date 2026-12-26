@@ -57,8 +57,6 @@ from importers import exportIFCHelper
 from importers import exportIFCStructuralTools
 from importers.importIFCHelper import dd2dms
 
-PARAMS = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/BIM")
-
 # Templates and other definitions ****
 # Specific FreeCAD <-> IFC slang translations
 translationtable = {
@@ -248,12 +246,7 @@ def getPreferences():
         print("Could not retrieve IfcOpenShell version. Version is set to {}".format(ifcos_version))
 
     # set schema
-    if hasattr(ifcopenshell, "schema_identifier"):
-        schema = ifcopenshell.schema_identifier
-    else:
-        # v0.6 onwards allows one to set our own schema
-        schema = PARAMS.GetString("DefaultIfcExportVersion", "IFC4")
-    preferences["SCHEMA"] = schema
+    preferences["SCHEMA"] = ArchIFCSchema.get_ifc_version()
 
     return preferences
 

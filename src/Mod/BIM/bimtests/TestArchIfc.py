@@ -29,11 +29,13 @@ import unittest
 import Arch
 import FreeCAD as App
 from bimtests import TestArchBase
+from draftutils import params
 
 # The IFC exporter needs ifcopenshell, which is an optional dependency
 try:
     import ifcopenshell
     from importers import exportIFC
+    from nativeifc import ifc_tools
 
     _HAS_IFCOPENSHELL = True
 except ImportError:
@@ -533,3 +535,140 @@ class TestArchIfc(TestArchBase.TestArchBase):
         loose_ifc = ifcopenshell.open(loose_path)
         host_bldg = loose_ifc.by_type("IfcBuilding")[0]
         self.assertEqual({e.Name for e in self._contained_in(loose_ifc, host_bldg)}, {"LooseBox"})
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_ifc_version_preference_export_and_native_create(self):
+        """Mod/Arch IfcVersion preference controls exportIFC schema and create_ifcfile schema."""
+        arch_grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Arch")
+        bim_grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/BIM")
+        had_ifc_version = arch_grp.GetInt("IfcVersion", -999) != -999
+        old_ifc_version = params.get_param_arch("IfcVersion")
+        had_default_export = (
+            bim_grp.GetString("DefaultIfcExportVersion", "__ABSENT__") != "__ABSENT__"
+        )
+        old_default_export = bim_grp.GetString("DefaultIfcExportVersion", "")
+        had_schema_ident = hasattr(ifcopenshell, "schema_identifier")
+        old_schema_ident = getattr(ifcopenshell, "schema_identifier", None)
+
+        try:
+            # Obsolete DefaultIfcExportVersion under Mod/BIM must not override Mod/Arch IfcVersion.
+            bim_grp.SetString("DefaultIfcExportVersion", "IFC4")
+            params.set_param_arch("IfcVersion", 1)  # IFC2X3
+
+            self.assertEqual(exportIFC.getPreferences()["SCHEMA"], "IFC2X3")
+
+            # A schema_identifier attribute on ifcopenshell must not override the user preference.
+            ifcopenshell.schema_identifier = "IFC4"
+            self.assertEqual(exportIFC.getPreferences()["SCHEMA"], "IFC2X3")
+            if not had_schema_ident:
+                delattr(ifcopenshell, "schema_identifier")
+            else:
+                ifcopenshell.schema_identifier = old_schema_ident
+
+            wall = Arch.makeWall(None, length=1000, width=200, height=3000)
+            self.document.recompute()
+            ifc_path = self._temp_ifc_path("pref_ifc2x3_export.ifc")
+            exportIFC.export([wall], ifc_path)
+            exported_file = ifcopenshell.open(ifc_path)
+            self.assertEqual(exported_file.schema, "IFC2X3")
+
+            native_file = ifc_tools.create_ifcfile()
+            self.assertEqual(ifc_tools.ifc_schema_name(native_file), "IFC2X3")
+            projects = native_file.by_type("IfcProject")
+            self.assertEqual(len(projects), 1)
+            self.assertIsNotNone(projects[0].OwnerHistory)
+
+            # Switching back to 0 (IFC4) and out-of-range fallback must both yield IFC4.
+            params.set_param_arch("IfcVersion", 0)
+            self.assertEqual(exportIFC.getPreferences()["SCHEMA"], "IFC4")
+            ifc4_file = ifc_tools.create_ifcfile()
+            self.assertEqual(ifc_tools.ifc_schema_name(ifc4_file), "IFC4")
+
+            params.set_param_arch("IfcVersion", 99)
+            self.assertEqual(exportIFC.getPreferences()["SCHEMA"], "IFC4")
+            fallback_file = ifc_tools.create_ifcfile()
+            self.assertEqual(ifc_tools.ifc_schema_name(fallback_file), "IFC4")
+        finally:
+            if had_schema_ident:
+                ifcopenshell.schema_identifier = old_schema_ident
+            elif hasattr(ifcopenshell, "schema_identifier"):
+                delattr(ifcopenshell, "schema_identifier")
+            if had_ifc_version:
+                arch_grp.SetInt("IfcVersion", old_ifc_version)
+            else:
+                arch_grp.RemInt("IfcVersion")
+            if had_default_export:
+                bim_grp.SetString("DefaultIfcExportVersion", old_default_export)
+            else:
+                bim_grp.RemString("DefaultIfcExportVersion")
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_ifc_version_preference_native_project_and_save(self):
+        """NativeIFC project creation, locked conversion, and save honor Mod/Arch IfcVersion."""
+        arch_grp = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Arch")
+        doc_grp = App.ParamGet("User parameter:BaseApp/Preferences/Document")
+        had_ifc_version = arch_grp.GetInt("IfcVersion", -999) != -999
+        old_ifc_version = params.get_param_arch("IfcVersion")
+        had_author = doc_grp.GetString("prefAuthor", "__ABSENT__") != "__ABSENT__"
+        old_author = doc_grp.GetString("prefAuthor", "")
+        had_company = doc_grp.GetString("prefCompany", "__ABSENT__") != "__ABSENT__"
+        old_company = doc_grp.GetString("prefCompany", "")
+        locked_doc = None
+
+        try:
+            params.set_param_arch("IfcVersion", 1)  # IFC2X3
+
+            # All author/company combinations must produce a valid IFC2X3 file with owner history.
+            for author, company in (
+                ("", ""),
+                ("Alice <alice@example.com>", ""),
+                ("", "Acme Corp"),
+                ("Alice", "Acme Corp"),
+            ):
+                doc_grp.SetString("prefAuthor", author)
+                doc_grp.SetString("prefCompany", company)
+                ifc_file = ifc_tools.create_ifcfile()
+                self.assertEqual(ifc_tools.ifc_schema_name(ifc_file), "IFC2X3")
+                projects = ifc_file.by_type("IfcProject")
+                self.assertEqual(len(projects), 1)
+                self.assertIsNotNone(projects[0].OwnerHistory)
+
+            # Unlocked NativeIFC project object and save_ifc()
+            doc_grp.SetString("prefAuthor", "")
+            doc_grp.SetString("prefCompany", "")
+            project = ifc_tools.create_document_object(self.document, silent=True)
+            self.assertEqual(project.Schema, "IFC2X3")
+            self.assertEqual(ifc_tools.ifc_schema_name(project.Proxy.ifcfile), "IFC2X3")
+
+            saved_path = self._temp_ifc_path("native_project_ifc2x3.ifc")
+            ifc_tools.save_ifc(project, saved_path)
+            reopened = ifcopenshell.open(saved_path)
+            self.assertEqual(reopened.schema, "IFC2X3")
+
+            # save_ifc() fallback when no ifcfile is attached yet
+            dummy = self.document.addObject("App::FeaturePython", "EmptyIfcSave")
+            fallback_path = self._temp_ifc_path("native_fallback_ifc2x3.ifc")
+            ifc_tools.save_ifc(dummy, fallback_path)
+            reopened_fallback = ifcopenshell.open(fallback_path)
+            self.assertEqual(reopened_fallback.schema, "IFC2X3")
+
+            # Locked NativeIFC document conversion
+            locked_doc = App.newDocument("TestArchIfcLockedIFC2X3")
+            ifc_tools.convert_document(locked_doc, silent=True)
+            self.assertEqual(locked_doc.Schema, "IFC2X3")
+            self.assertEqual(ifc_tools.ifc_schema_name(locked_doc.Proxy.ifcfile), "IFC2X3")
+        finally:
+            if locked_doc is not None:
+                App.closeDocument(locked_doc.Name)
+            if had_ifc_version:
+                arch_grp.SetInt("IfcVersion", old_ifc_version)
+            else:
+                arch_grp.RemInt("IfcVersion")
+            if had_author:
+                doc_grp.SetString("prefAuthor", old_author)
+            else:
+                doc_grp.RemString("prefAuthor")
+            if had_company:
+                doc_grp.SetString("prefCompany", old_company)
+            else:
+                doc_grp.RemString("prefCompany")
