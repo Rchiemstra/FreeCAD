@@ -5,6 +5,7 @@
 #include "App/Application.h"
 #include "App/CollaborationRegistry.h"
 #include "App/Document.h"
+#include "App/DocumentCollaborationService.h"
 #include "App/MainThreadSignal.h"
 #include "Base/Exception.h"
 #include <src/App/InitApplication.h>
@@ -345,6 +346,24 @@ struct RegistrationHookReset
         publishedDuringRegistration = nullptr;
     }
 };
+
+void captureCreationGate(Document& document, int stage, const char*, void* context)
+{
+    if (stage == 1) {
+        *static_cast<std::shared_ptr<Internal::CollaborationServiceLifetimeGate>*>(context) =
+            Internal::documentConstructionGateForTesting(document);
+    }
+}
+
+template<typename Gate>
+void expectCreationReservationReleased(const std::shared_ptr<Gate>& gate)
+{
+    std::lock_guard lock(gate->mutex);
+    if constexpr (requires { gate->creationReservations; }) {
+        EXPECT_EQ(gate->creationReservations, 0u);
+    }
+    EXPECT_TRUE(gate->sealed);
+}
 }
 
 TEST_F(CollaborationRegistryTest, registrationFailureRollsBackBothIndexesAndCanRetry)
@@ -386,6 +405,26 @@ TEST_F(CollaborationRegistryTest, failedStartupDoesNotPublishDocumentAndCanRetry
         EXPECT_EQ(Internal::documentConstructionLifetimeCountForTesting(), registeredBefore);
         EXPECT_EQ(Internal::documentConstructionActiveLifetimeCountForTesting(), activeBefore);
     }
+}
+
+TEST_F(CollaborationRegistryTest, failedPublicationReleasesCreationReservation)
+{
+    RegistrationHookReset reset;
+    auto& app = GetApplication();
+    const auto name = app.getUniqueDocumentName("registrationReservationRelease");
+    std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
+    Internal::setDocumentConstructionTestHook(&captureCreationGate, &gate);
+    registrationFailureStage = 3;
+    Internal::setDocumentRegistrationTestHook(&failRegistrationStage);
+    EXPECT_THROW((void)app.newDocument(name.c_str(), name.c_str()), std::bad_alloc);
+    Internal::setDocumentRegistrationTestHook(nullptr);
+    Internal::setDocumentConstructionTestHook(nullptr, nullptr);
+    ASSERT_TRUE(gate);
+    expectCreationReservationReleased(gate);
+    auto* retry = app.newDocument(name.c_str(), name.c_str());
+    ASSERT_NE(retry, nullptr);
+    EXPECT_EQ(app.getDocument(name.c_str()), retry);
+    EXPECT_TRUE(app.closeDocument(name.c_str()));
 }
 
 TEST_F(CollaborationRegistryTest, publicationRejectsNameClaimedDuringConstruction)
