@@ -338,6 +338,10 @@ struct StatusBarItem
 struct MainWindowP
 {
     bool nonInteractiveSessionClose {false};
+    // Set while closeAllDocuments() owns a Close All request.
+    bool closeAllAdmitted {false};
+    // An asynchronous save finished while the request was waiting in a prompt.
+    bool closeResumeDeferred {false};
     DimensionWidget* sizeLabel;
     StatusBarLabel* actionLabel;
     InputHintWidget* hintLabel;
@@ -1303,6 +1307,16 @@ bool MainWindow::closeAllDocuments(bool close)
 
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
 {
+    // Admit one Close All request before any prompt or save. A nested call from
+    // inside a prompt or save callback is refused without side effects.
+    if (d->closeAllAdmitted) {
+        return false;
+    }
+    d->closeAllAdmitted = true;
+    auto releaseAdmission = qScopeGuard([this] {
+        d->closeAllAdmitted = false;
+        d->closeResumeDeferred = false;
+    });
     const auto laneCloseKind = Document::closeAllPendingLaneCloseKind(close);
     auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
         cancelPendingLaneCloses(authorization, laneCloseKind);
@@ -1524,6 +1538,14 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         // H4: if any async lane save was submitted this pass, defer the close.
         // Completion resumes the recorded close intent. No event-loop pump here.
         if (anyNewPendingSave) {
+            if (d->closeResumeDeferred) {
+                // The save finished while a later prompt was open, and its
+                // resume was handed back to this pass. Pending saves are
+                // skipped, decisions already made stay valid.
+                d->closeResumeDeferred = false;
+                repeat = true;
+                continue;
+            }
             cancelPendingOnRefusal.dismiss();
             return false;
         }
@@ -1597,6 +1619,16 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
     }
 
     return false;
+}
+
+bool MainWindow::deferCloseResume()
+{
+    if (!d->closeAllAdmitted) {
+        return false;
+    }
+    d->closeResumeDeferred = true;
+    Q_EMIT closeResumeDeferred();
+    return true;
 }
 
 void MainWindow::activateNextWindow()

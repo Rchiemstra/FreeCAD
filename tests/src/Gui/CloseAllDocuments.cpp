@@ -26,6 +26,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDialog>
+#include <QDir>
 #include <QEvent>
 #include <QEventLoop>
 #include <QPointer>
@@ -4504,6 +4505,138 @@ TEST_F(CloseAllDocumentsTest, aggregateFailedSaveCancelKeepsDocuments)
     EXPECT_EQ(failedSaveDecisions, 1);
     EXPECT_NE(App::GetApplication().getDocument(name.c_str()), nullptr);
     Gui::Application::Instance->getDocument(document)->setModified(false);
+}
+
+TEST_F(CloseAllDocumentsTest, nestedCloseAllInsideSavePromptIsRefusedBeforeAnyEffect)
+{
+    auto* first = createSynchronousDocument("NestedAdmissionFirst");
+    ASSERT_NE(first, nullptr);
+    auto* second = createSynchronousDocument("NestedAdmissionSecond");
+    ASSERT_NE(second, nullptr);
+    window->setActiveWindow(Gui::Application::Instance->getDocument(first)->getActiveView());
+
+    int promptsAfterNested = -1;
+    SavePromptHandler* promptHandler = nullptr;
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        if (index == 1) {
+            // The standard command is invoked from inside the first prompt.
+            runCloseAll();
+            promptsAfterNested = promptHandler->prompts;
+        }
+        clickPromptButton(box, QMessageBox::Discard);
+    });
+    promptHandler = &prompt;
+
+    runCloseAll();
+
+    // The nested call neither prompted nor saved, and the outer call finished.
+    EXPECT_EQ(promptsAfterNested, 1);
+    EXPECT_EQ(prompt.prompts, 2);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, saveFinishedDuringLaterPromptResumesCloseAll)
+{
+    auto* first = createDocument("ResumeDeferredFirst");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(first->executionLane(), nullptr);
+    saveBaseline(first);
+    modifyDocument(first);
+    first->purgeTouched();
+    auto* second = createSynchronousDocument("ResumeDeferredSecond");
+    ASSERT_NE(second, nullptr);
+    window->setActiveWindow(Gui::Application::Instance->getDocument(first)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), first);
+
+    // The save of the first document finishes while the prompt of the second
+    // document is open. The event itself is the gate, no waiting by time.
+    bool resumeDeferred = false;
+    QEventLoop deferred;
+    const auto connection = QObject::connect(
+        window, &Gui::MainWindow::closeResumeDeferred, &deferred, [&] {
+            resumeDeferred = true;
+            deferred.quit();
+        });
+    SavePromptHandler prompt([&](int index, QMessageBox* box) {
+        if (index == 1) {
+            clickPromptButton(box, QMessageBox::Save);
+            return;
+        }
+        if (!resumeDeferred) {
+            QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &deferred, &QEventLoop::quit);
+            deferred.exec();
+        }
+        EXPECT_TRUE(resumeDeferred);
+        clickPromptButton(box, QMessageBox::Discard);
+    });
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 2);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+    QObject::disconnect(connection);
+}
+
+TEST_F(CloseAllDocumentsTest, failedSaveDuringLaterPromptKeepsDocumentsWithoutRepeat)
+{
+    auto* first = createDocument("ResumeFailedFirst");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(first->executionLane(), nullptr);
+    const QString folder = directory.filePath("resume-failed");
+    ASSERT_TRUE(QDir().mkpath(folder));
+    const auto path = folder + QStringLiteral("/first.FCStd");
+    ASSERT_TRUE(first->saveAsWithOutcome(path.toUtf8().constData(), false).succeeded());
+    modifyDocument(first);
+    first->purgeTouched();
+    const auto restorePermissions = qScopeGuard([folder] {
+        QFile::setPermissions(
+            folder,
+            QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    });
+    ASSERT_TRUE(QFile::setPermissions(folder, QFileDevice::ReadOwner | QFileDevice::ExeOwner));
+    auto* second = createSynchronousDocument("ResumeFailedSecond");
+    ASSERT_NE(second, nullptr);
+    window->setActiveWindow(Gui::Application::Instance->getDocument(first)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), first);
+
+    // A failed save asks no resume: the close request ends without a repeat pass.
+    bool resumeDeferred = false;
+    const auto connection = QObject::connect(
+        window, &Gui::MainWindow::closeResumeDeferred, window, [&] { resumeDeferred = true; });
+    int failureDialogs = 0;
+    QEventLoop failure;
+    SavePromptHandler prompt(
+        [&](int index, QMessageBox* box) {
+            if (index == 1) {
+                clickPromptButton(box, QMessageBox::Save);
+                return;
+            }
+            if (failureDialogs == 0) {
+                QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &failure, &QEventLoop::quit);
+                failure.exec();
+            }
+            clickPromptButton(box, QMessageBox::Discard);
+        },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box || box->standardButtons() != (QMessageBox::Discard | QMessageBox::Cancel)) {
+                ADD_FAILURE() << "Expected the Save failed dialog";
+                dialog->reject();
+            }
+            else {
+                ++failureDialogs;
+                clickPromptButton(box, QMessageBox::Cancel);
+            }
+            failure.quit();
+        });
+
+    runCloseAll();
+
+    EXPECT_EQ(failureDialogs, 1);
+    EXPECT_EQ(prompt.prompts, 2);
+    EXPECT_FALSE(resumeDeferred);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    QObject::disconnect(connection);
 }
 
 }  // namespace
