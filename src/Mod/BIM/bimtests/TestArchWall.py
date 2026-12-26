@@ -734,3 +734,186 @@ class TestArchWall(TestArchBase.TestArchBase):
             delta=1e-6,
             msg="Length expression of wall did not correctly update line",
         )
+
+    def test_wall_from_solid_base_face(self):
+        """Test that a wall based on a solid respects its Face property."""
+        self.printTestMessage("Checking Arch Wall Face property on solid Part Box base...")
+
+        box = self.document.addObject("Part::Box", "BaseBox")
+        box.Length = 1000.0
+        box.Width = 2000.0
+        box.Height = 3000.0
+        self.document.recompute()
+
+        wall = Arch.makeWall(box, width=200.0, height=3000.0, face=1)
+        self.document.recompute()
+
+        extdata = wall.Proxy.getExtrusionData(wall)
+        self.assertIsNotNone(
+            extdata, "getExtrusionData should not return None when Face > 0 on a solid Base."
+        )
+        self.assertEqual(extdata[0].ShapeType, "Face")
+        self.assertAlmostEqual(extdata[1].Length, 200.0, delta=1e-6)
+        self.assertFalse(wall.Shape.isNull(), "Wall shape should not be null.")
+        self.assertTrue(wall.Shape.isValid(), "Wall shape should be valid.")
+        self.assertEqual(len(wall.Shape.Solids), 1, "Wall should produce one solid.")
+        expected_volume = 200.0 * 2000.0 * 3000.0
+        self.assertAlmostEqual(wall.Shape.Volume, expected_volume, delta=1e-3)
+        self.assertNotAlmostEqual(
+            wall.Shape.Volume,
+            box.Shape.Volume,
+            delta=1.0,
+            msg="Wall shape should differ from the full base box solid.",
+        )
+        self.assertAlmostEqual(wall.Shape.BoundBox.XLength, 200.0, delta=1e-6)
+
+        # Face == 0 on a solid base continues to copy the full solid and returns None extrusion data.
+        wall.Face = 0
+        self.document.recompute()
+        self.assertIsNone(wall.Proxy.getExtrusionData(wall))
+        self.assertAlmostEqual(wall.Shape.Volume, box.Shape.Volume, delta=1e-3)
+
+        # Out-of-range Face index returns None extrusion data and falls back to the base solid.
+        wall.Face = 99
+        self.document.recompute()
+        self.assertIsNone(wall.Proxy.getExtrusionData(wall))
+        self.assertAlmostEqual(wall.Shape.Volume, box.Shape.Volume, delta=1e-3)
+
+    def test_wall_from_solid_base_face_align_normal_and_horizontal(self):
+        """Test Align, explicit Normal, horizontal Face, and rotated solid base with Face > 0."""
+        self.printTestMessage(
+            "Checking Arch Wall Face alignment, Normal, horizontal face, and rotated solid..."
+        )
+
+        box = self.document.addObject("Part::Box", "AlignBox")
+        box.Length = 1000.0
+        box.Width = 2000.0
+        box.Height = 3000.0
+        self.document.recompute()
+
+        # Face1 of Part::Box is at X=0 with outward normal (-1, 0, 0).
+        align_bounds = {
+            "Left": (-200.0, 0.0),
+            "Center": (-100.0, 100.0),
+            "Right": (0.0, 200.0),
+        }
+        for align_mode, (expected_xmin, expected_xmax) in align_bounds.items():
+            with self.subTest(align=align_mode):
+                wall = Arch.makeWall(box, width=200.0, height=3000.0, align=align_mode, face=1)
+                self.document.recompute()
+                self.assertTrue(wall.Shape.isValid())
+                self.assertAlmostEqual(wall.Shape.Volume, 200.0 * 2000.0 * 3000.0, delta=1e-3)
+                self.assertAlmostEqual(wall.Shape.BoundBox.XMin, expected_xmin, delta=1e-6)
+                self.assertAlmostEqual(wall.Shape.BoundBox.XMax, expected_xmax, delta=1e-6)
+
+        # Explicit non-unit Normal should be respected and normalized rather than overwritten.
+        wall_custom_normal = Arch.makeWall(box, width=200.0, height=3000.0, align="Left", face=1)
+        wall_custom_normal.Normal = App.Vector(2.0, 0.0, 0.0)
+        self.document.recompute()
+        self.assertTrue(wall_custom_normal.Shape.isValid())
+        self.assertAlmostEqual(wall_custom_normal.Shape.BoundBox.XMin, 0.0, delta=1e-6)
+        self.assertAlmostEqual(wall_custom_normal.Shape.BoundBox.XMax, 200.0, delta=1e-6)
+
+        # Top horizontal face (Face6, normal +Z) extrudes upward by Height.
+        wall_top = Arch.makeWall(box, width=200.0, height=1500.0, face=6)
+        self.document.recompute()
+        ext_top = wall_top.Proxy.getExtrusionData(wall_top)
+        self.assertIsNotNone(ext_top)
+        self.assertAlmostEqual(ext_top[1].Length, 1500.0, delta=1e-6)
+        self.assertTrue(wall_top.Shape.isValid())
+        self.assertAlmostEqual(wall_top.Shape.BoundBox.ZMin, 3000.0, delta=1e-6)
+        self.assertAlmostEqual(wall_top.Shape.BoundBox.ZMax, 4500.0, delta=1e-6)
+
+        # Rotated and translated solid base.
+        rotated_box = self.document.addObject("Part::Box", "RotatedBox")
+        rotated_box.Length = 1000.0
+        rotated_box.Width = 2000.0
+        rotated_box.Height = 3000.0
+        rotated_box.Placement = App.Placement(
+            App.Vector(500.0, 300.0, 100.0), App.Rotation(App.Vector(0, 0, 1), 37)
+        )
+        self.document.recompute()
+        wall_rot = Arch.makeWall(rotated_box, width=200.0, height=3000.0, align="Left", face=1)
+        self.document.recompute()
+        self.assertTrue(wall_rot.Shape.isValid())
+        self.assertAlmostEqual(wall_rot.Shape.Volume, 200.0 * 2000.0 * 3000.0, delta=1e-2)
+
+    def test_wall_from_space_extrusion_structure_and_shell_faces(self):
+        """Test Face selection on Arch Space, Part Extrusion, Arch Structure, Clone, and Shell."""
+        self.printTestMessage(
+            "Checking Arch Wall Face selection on Space, Extrusion, Structure, Clone, and Shell..."
+        )
+
+        # 1. Arch Space (solid) with Face=1
+        box = self.document.addObject("Part::Box", "SpaceBox")
+        box.Length = 1000.0
+        box.Width = 2000.0
+        box.Height = 3000.0
+        self.document.recompute()
+        space = Arch.makeSpace(box)
+        self.document.recompute()
+        wall_space = Arch.makeWall(space, width=200.0, height=3000.0, face=1)
+        self.document.recompute()
+        self.assertIsNotNone(wall_space.Proxy.getExtrusionData(wall_space))
+        self.assertTrue(wall_space.Shape.isValid())
+        self.assertAlmostEqual(wall_space.Shape.Volume, 200.0 * 2000.0 * 3000.0, delta=1e-3)
+        self.assertNotAlmostEqual(wall_space.Shape.Volume, space.Shape.Volume, delta=1.0)
+
+        # 2. Clone of face-based wall preserves getExtrusionData and geometry.
+        wall_clone = Arch.makeWall(None)
+        wall_clone.CloneOf = wall_space
+        self.document.recompute()
+        self.assertIsNotNone(wall_clone.Proxy.getExtrusionData(wall_clone))
+        self.assertAlmostEqual(wall_clone.Shape.Volume, wall_space.Shape.Volume, delta=1e-3)
+
+        # 3. Part::Extrusion (solid from closed wire): Face=0 keeps full solid, Face=1 extrudes face.
+        wire = Draft.make_rectangle(1000.0, 500.0, face=False)
+        self.document.recompute()
+        extrude = self.document.addObject("Part::Extrusion", "SolidExtrude")
+        extrude.Base = wire
+        extrude.Dir = App.Vector(0, 0, 1)
+        extrude.LengthFwd = 2000.0
+        extrude.Solid = True
+        self.document.recompute()
+
+        wall_ext_solid = Arch.makeWall(extrude, width=200.0, height=3000.0)
+        wall_ext_face = Arch.makeWall(extrude, width=200.0, height=3000.0, face=1)
+        self.document.recompute()
+        self.assertEqual(len(wall_ext_solid.Shape.Solids), 1)
+        self.assertAlmostEqual(wall_ext_solid.Shape.Volume, extrude.Shape.Volume, delta=1e-3)
+        ext_face_data = wall_ext_face.Proxy.getExtrusionData(wall_ext_face)
+        self.assertIsNotNone(ext_face_data)
+        self.assertEqual(ext_face_data[0].ShapeType, "Face")
+        self.assertAlmostEqual(ext_face_data[1].Length, 200.0, delta=1e-6)
+        self.assertTrue(wall_ext_face.Shape.isValid())
+        self.assertEqual(len(wall_ext_face.Shape.Solids), 1)
+        self.assertNotAlmostEqual(wall_ext_face.Shape.Volume, extrude.Shape.Volume, delta=1.0)
+
+        # 4. Arch::Structure with Subtraction: Face=0 keeps subtraction, Face=1 extrudes face.
+        rect = Draft.make_rectangle(1000.0, 500.0, face=True)
+        self.document.recompute()
+        structure = Arch.makeStructure(rect, height=2000.0)
+        cutbox = self.document.addObject("Part::Box", "CutBox")
+        cutbox.Length = 300.0
+        cutbox.Width = 300.0
+        cutbox.Height = 300.0
+        structure.Subtractions = [cutbox]
+        self.document.recompute()
+
+        wall_st_solid = Arch.makeWall(structure, width=200.0, height=3000.0)
+        wall_st_face = Arch.makeWall(structure, width=200.0, height=3000.0, face=1)
+        self.document.recompute()
+        self.assertAlmostEqual(wall_st_solid.Shape.Volume, structure.Shape.Volume, delta=1e-3)
+        self.assertIsNotNone(wall_st_face.Proxy.getExtrusionData(wall_st_face))
+        self.assertTrue(wall_st_face.Shape.isValid())
+        self.assertNotAlmostEqual(wall_st_face.Shape.Volume, structure.Shape.Volume, delta=1.0)
+
+        # 5. Non-solid multi-face Shell with Face=1 (previously raised Part.OCCError).
+        shell_obj = self.document.addObject("Part::Feature", "BoxShell")
+        shell_obj.Shape = Part.makeShell(box.Shape.Faces)
+        self.document.recompute()
+        wall_shell = Arch.makeWall(shell_obj, width=200.0, height=3000.0, face=1)
+        self.document.recompute()
+        self.assertIsNotNone(wall_shell.Proxy.getExtrusionData(wall_shell))
+        self.assertTrue(wall_shell.Shape.isValid())
+        self.assertAlmostEqual(wall_shell.Shape.Volume, 200.0 * 2000.0 * 3000.0, delta=1e-3)
