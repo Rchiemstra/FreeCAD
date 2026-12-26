@@ -82,3 +82,31 @@ class TestArchRoofGui(TestArchBaseGui):
         self.assertTrue(roof_oct.Shape.isValid())
         for height in roof_oct.Heights:
             self.assertAlmostEqual(height, expected_oct, places=3)
+
+    def testRoofZContourApexGui(self):
+        """Verify Z-shaped roof ignores non-overlapping and collinear opposite edges."""
+        self.printTestMessage("Arch Roof testRoofZContourApexGui")
+
+        z_pts = [
+            App.Vector(0, 0, 0),
+            App.Vector(2000, 0, 0),
+            App.Vector(2000, 1000, 0),
+            App.Vector(4000, 1000, 0),
+            App.Vector(4000, 5000, 0),
+            App.Vector(2000, 5000, 0),
+            App.Vector(2000, 2000, 0),
+            App.Vector(0, 2000, 0),
+        ]
+        z_wire = Draft.make_wire(z_pts, closed=True)
+        z_wire.MakeFace = False
+        recompute_document(self.document)
+
+        roof_z = Arch.makeRoof(z_wire, angles=[45], run=[2000])
+        recompute_document(self.document)
+        roof_z.Proxy.execute(roof_z)
+        self.assertFalse(roof_z.Shape.isNull())
+        self.assertTrue(roof_z.Shape.isValid())
+        expected_z = [1000, 1000, 2000, 1000, 2000, 1000, 1000, 1000]
+        self.assertEqual(len(roof_z.Heights), len(expected_z))
+        for idx, height in enumerate(expected_z):
+            self.assertAlmostEqual(roof_z.Heights[idx], height, places=3)

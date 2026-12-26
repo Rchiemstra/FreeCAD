@@ -383,6 +383,8 @@ class _Roof(ArchComponent.Component):
         if not 0.0 < profilCurr["angle"] < 90.0:
             return
         vecCurr = profilCurr["vec"]
+        ptCurr = profilCurr["edge"].Vertexes[0].Point
+        vecLen = vecCurr.Length
         runs = []
         for profilOther in self.profilsDico:
             if (
@@ -391,6 +393,14 @@ class _Roof(ArchComponent.Component):
                 and 0.0 < profilOther["angle"] < 90.0
                 and math.isclose(vecCurr.getAngle(profilOther["vec"]), math.pi, abs_tol=1e-7)
             ):
+                edgeOther = profilOther["edge"]
+                delta = edgeOther.Vertexes[0].Point.sub(ptCurr)
+                if vecCurr.cross(delta).z / vecLen * self.orientation <= 1e-7:
+                    continue
+                t0 = delta.dot(vecCurr) / vecLen
+                t1 = edgeOther.Vertexes[1].Point.sub(ptCurr).dot(vecCurr) / vecLen
+                if min(vecLen, max(t0, t1)) <= max(0.0, min(t0, t1)) + 1e-7:
+                    continue
                 runs.append(self.helperCalcApex(profilCurr, profilOther))
         runs.sort()
         if len(runs) != 0 and runs[0] != profilCurr["run"]:
@@ -697,6 +707,12 @@ class _Roof(ArchComponent.Component):
                     edges = self.flipEdges(edges)
 
                 ln = len(edges)
+                area = 0.0
+                for edge in edges:
+                    p0 = edge.Vertexes[0].Point
+                    p1 = edge.Vertexes[1].Point
+                    area += p0.x * p1.y - p1.x * p0.y
+                self.orientation = math.copysign(1.0, area)
 
                 obj.Angles = adjust_list_len(obj.Angles, ln, obj.Angles[0])
                 obj.Runs = adjust_list_len(obj.Runs, ln, obj.Runs[0])

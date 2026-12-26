@@ -325,3 +325,62 @@ class TestArchRoof(TestArchBase.TestArchBase):
         self.assertFalse(roof_multi.Shape.isNull())
         self.assertTrue(roof_multi.Shape.isValid())
         self.assertAlmostEqual(roof_multi.Heights[0], 750.0, places=3)
+
+    def testRoofZContourApex(self):
+        """Verify apex calculation ignores face-away, non-overlapping, and collinear edges."""
+        operation = "Arch Roof testRoofZContourApex"
+        self.printTestMessage(operation)
+
+        # Z-shaped 8-edge contour with non-overlapping opposite edges (0/4, 2/6)
+        # and collinear opposite edges (1/5). Only edges facing each other and
+        # overlapping along the edge direction may truncate the run.
+        z_pts = [
+            App.Vector(0, 0, 0),
+            App.Vector(2000, 0, 0),
+            App.Vector(2000, 1000, 0),
+            App.Vector(4000, 1000, 0),
+            App.Vector(4000, 5000, 0),
+            App.Vector(2000, 5000, 0),
+            App.Vector(2000, 2000, 0),
+            App.Vector(0, 2000, 0),
+        ]
+        z_wire = Draft.make_wire(z_pts, closed=True)
+        z_wire.MakeFace = False
+        z_wire.recompute()
+
+        z_roof = Arch.makeRoof(z_wire, angles=[45], run=[2000])
+        z_roof.recompute()
+        self.assertFalse(z_roof.Shape.isNull(), "'{}' failed".format(operation))
+        self.assertTrue(z_roof.Shape.isValid(), "'{}' failed".format(operation))
+        expected_z = [1000, 1000, 2000, 1000, 2000, 1000, 1000, 1000]
+        self.assertEqual(len(z_roof.Heights), len(expected_z))
+        for idx, height in enumerate(expected_z):
+            self.assertAlmostEqual(
+                z_roof.Heights[idx],
+                height,
+                places=3,
+                msg=f"Z contour segment {idx} height was wrong",
+            )
+
+        # Notched contour where the +X edge at y=2000 faces away from the -X edge
+        # at y=1000 across the notch while overlapping it. Its valid opposite edge
+        # is at y=6000, so the run must stay at 2000 instead of truncating to 500.
+        notch_pts = [
+            App.Vector(0, 0, 0),
+            App.Vector(6000, 0, 0),
+            App.Vector(6000, 1000, 0),
+            App.Vector(3000, 1000, 0),
+            App.Vector(2000, 1500, 0),
+            App.Vector(2000, 2000, 0),
+            App.Vector(6000, 2000, 0),
+            App.Vector(6000, 6000, 0),
+            App.Vector(0, 6000, 0),
+        ]
+        notch_wire = Draft.make_wire(notch_pts, closed=True)
+        notch_wire.MakeFace = False
+        notch_wire.recompute()
+
+        notch_roof = Arch.makeRoof(notch_wire, angles=[45], run=[2000])
+        notch_roof.recompute()
+        self.assertFalse(notch_roof.Shape.isNull(), "'{}' failed".format(operation))
+        self.assertAlmostEqual(notch_roof.Heights[5], 2000.0, places=3)
