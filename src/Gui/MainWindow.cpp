@@ -372,6 +372,8 @@ struct MainWindowP
     ParameterGrp::handle hGrp;
     bool _restoring = false;
     QTime _showNormal;
+    // Save decisions of a Close All request that waits for an asynchronous save.
+    CloseAllAuthorization retainedCloseAll;
     void restoreWindowState(const QByteArray&);
 };
 
@@ -1297,8 +1299,17 @@ void Gui::detail::moveActiveDocumentToFront(
 
 bool MainWindow::closeAllDocuments(bool close)
 {
+    // A new request supersedes the decisions of an earlier waiting request.
+    d->retainedCloseAll = {};
     CloseAllAuthorization authorization;
     return closeAllDocuments(close, authorization);
+}
+
+bool MainWindow::resumeCloseAllDocuments()
+{
+    CloseAllAuthorization authorization = std::move(d->retainedCloseAll);
+    d->retainedCloseAll = {};
+    return closeAllDocuments(true, authorization);
 }
 
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
@@ -1307,6 +1318,13 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
     auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
         cancelPendingLaneCloses(authorization, laneCloseKind);
     });
+    // The request waits for an asynchronous save: its completion resumes with
+    // the decisions made so far, which stay valid until then.
+    const auto keepDecisionsForResume = [this, close, &authorization] {
+        if (close) {
+            d->retainedCloseAll = authorization;
+        }
+    };
     int failedSaves = 0;
     bool repeat = true;
 
@@ -1525,6 +1543,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         // Completion resumes the recorded close intent. No event-loop pump here.
         if (anyNewPendingSave) {
             cancelPendingOnRefusal.dismiss();
+            keepDecisionsForResume();
             return false;
         }
 
@@ -1541,6 +1560,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                         break;
                     }
                     cancelPendingOnRefusal.dismiss();
+                    keepDecisionsForResume();
                     return false;
                 }
             }
