@@ -3419,6 +3419,13 @@ bool Document::save()
             return saveResult;
         }
 
+        const std::string initiatorName = getDocument()->getName();
+        std::vector<SaveEntry> initiatorEntries;
+        if (!prepareSaveEntries({initiatorName}, initiatorEntries)) {
+            return false;
+        }
+        const SaveEntry initiator = initiatorEntries.front();
+
         try {
             std::vector<App::Document*> docs;
             try {
@@ -3503,6 +3510,9 @@ bool Document::save()
                     std::string saveFailureDiagnostic = outcome.diagnostic;
                     reportDocumentCommandSubmitBlocked(*doc, outcome);
                     access.reset();
+                    if (!initiator.handle.admit(initiator.identity)) {
+                        return false;
+                    }
                     if (!saveFailureDiagnostic.empty()
                         && askIfSavingFailed(QString::fromStdString(saveFailureDiagnostic))) {
                         continue;
@@ -3522,6 +3532,9 @@ bool Document::save()
         }
         catch (const Base::FileException& e) {
             e.reportException();
+            if (!initiator.handle.admit(initiator.identity)) {
+                return false;
+            }
             return askIfSavingFailed(QString::fromStdString(e.getTranslatedMessage()));
         }
         catch (const Base::Exception& e) {

@@ -53,6 +53,7 @@
 #include <App/RecoverySnapshot.h>
 #include <App/ScopedDocumentMutation.h>
 #include <App/DocumentObject.h>
+#include <App/PropertyLinks.h>
 #include <Base/Exception.h>
 #include <Gui/Application.h>
 #include <Gui/AutoSaver.h>
@@ -298,6 +299,20 @@ protected:
         auto* gui = Gui::Application::Instance->getDocument(doc);
         ASSERT_NE(gui, nullptr);
         ASSERT_TRUE(gui->isModified());
+    }
+
+    void addDependencyLink(App::Document* owner, App::Document* dependency)
+    {
+        ASSERT_NE(owner, nullptr);
+        ASSERT_NE(dependency, nullptr);
+        auto* object = owner->getObject("UnsavedFeature");
+        ASSERT_NE(object, nullptr);
+        auto* link = dynamic_cast<App::PropertyXLink*>(
+            object->addDynamicProperty("App::PropertyXLink", "DependencyLink"));
+        ASSERT_NE(link, nullptr);
+        auto* target = dependency->getObject("UnsavedFeature");
+        ASSERT_NE(target, nullptr);
+        link->setValue(target);
     }
 
     void runCloseAll()
@@ -1343,6 +1358,374 @@ TEST_F(CloseAllDocumentsTest, canonicalPathCloseAndReplacementDuringWarning)
     EXPECT_EQ(warnings, 2);
     EXPECT_EQ(App::GetApplication().getDocument(peerName.c_str()), nullptr);
     EXPECT_EQ(prompt.prompts, 0);
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveClosesInitiatorBeforeDependencySaveFailure)
+{
+    auto* initiator = createSynchronousDocument("CanonicalClosedInitiatorSync");
+    auto* dependency = createDocument("CanonicalClosedDependencySync");
+    auto* peer = createSynchronousDocument("CanonicalClosedPeerSync");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    dependency->shutdownExecutionLane();
+    ASSERT_EQ(dependency->executionLane(), nullptr);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+
+    const std::string initiatorName = initiator->getName();
+    const std::string dependencyName = dependency->getName();
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+
+    const std::string dependencyPath = dependency->FileName.getStrValue();
+    ASSERT_FALSE(dependencyPath.empty());
+    const QString dependencyFilePath = QString::fromStdString(dependencyPath);
+    const auto dependencyPermissions = QFile::permissions(dependencyFilePath);
+    const auto restoreDependencyPermissions = qScopeGuard([dependencyFilePath, dependencyPermissions] {
+        QFile::setPermissions(dependencyFilePath, dependencyPermissions);
+    });
+    ASSERT_TRUE(QFile::setPermissions(dependencyFilePath, QFileDevice::ReadOwner));
+    dependency->getObject("UnsavedFeature")->Label.setValue("failing dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const auto dependents = initiator->getDependentDocuments();
+    ASSERT_FALSE(dependents.empty());
+    ASSERT_EQ(dependents.front(), dependency);
+
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                EXPECT_TRUE(App::GetApplication().closeDocument(initiatorName.c_str()));
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                clickPromptButton(box, QMessageBox::No);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(initiatorName.c_str()), nullptr);
+    ASSERT_EQ(App::GetApplication().getDocument(dependencyName.c_str()), dependency);
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveClosesInitiatorBeforeDependencyLaneFailure)
+{
+    auto* initiator = createSynchronousDocument("CanonicalClosedInitiatorLane");
+    auto* dependency = createDocument("CanonicalClosedDependencyLane");
+    auto* peer = createSynchronousDocument("CanonicalClosedPeerLane");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+    dependency->getObject("UnsavedFeature")->Label.setValue("lane dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const std::string initiatorName = initiator->getName();
+    const std::string dependencyName = dependency->getName();
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+    auto dependencyLane =
+        App::DocumentExecutionLane::find(dependency->executionHandle().instanceId());
+    ASSERT_NE(dependencyLane, nullptr);
+    ASSERT_NE(dependency->executionLane(), nullptr);
+
+    const auto dependents = initiator->getDependentDocuments();
+    ASSERT_FALSE(dependents.empty());
+    ASSERT_EQ(dependents.front(), dependency);
+
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                EXPECT_TRUE(App::GetApplication().closeDocument(initiatorName.c_str()));
+                dependencyLane->requestShutdown("canonical dependency save failure");
+                dependencyLane->joinThread();
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                clickPromptButton(box, QMessageBox::No);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 0);
+    EXPECT_EQ(App::GetApplication().getDocument(initiatorName.c_str()), nullptr);
+    ASSERT_EQ(App::GetApplication().getDocument(dependencyName.c_str()), dependency);
+    ASSERT_NE(dependency->executionLane(), nullptr);
+    EXPECT_TRUE(dependency->executionLane()->shutdownRequested());
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveOffersSaveAsForDependencyLaneFailure)
+{
+    auto* initiator = createSynchronousDocument("CanonicalLiveInitiatorLane");
+    auto* dependency = createDocument("CanonicalLiveDependencyLane");
+    auto* peer = createSynchronousDocument("CanonicalLivePeerLane");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+    dependency->getObject("UnsavedFeature")->Label.setValue("live lane dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+    auto dependencyLane =
+        App::DocumentExecutionLane::find(dependency->executionHandle().instanceId());
+    ASSERT_NE(dependencyLane, nullptr);
+    dependencyLane->requestShutdown("canonical live lane failure");
+    dependencyLane->joinThread();
+    ASSERT_NE(dependency->executionLane(), nullptr);
+    ASSERT_TRUE(dependency->executionLane()->shutdownRequested());
+
+    auto initiatorGate =
+        App::propertyLinkLifetimeGate(initiator->collaborationService()).lock();
+    ASSERT_TRUE(initiatorGate);
+
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    const auto rescuedPath = directory.filePath("canonical-rescued.FCStd");
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    int fileDialogs = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            if (auto* file = qobject_cast<QFileDialog*>(dialog)) {
+                ++fileDialogs;
+                file->selectFile(rescuedPath);
+                dialog->accept();
+                return;
+            }
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                {
+                    std::lock_guard lock(initiatorGate->mutex);
+                    EXPECT_EQ(initiatorGate->activeAccesses, 0u);
+                }
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_TRUE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 1);
+    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_TRUE(QFileInfo::exists(rescuedPath));
+    EXPECT_EQ(
+        initiator->FileName.getStrValue(),
+        std::string(rescuedPath.toUtf8().constData())
+    );
+    EXPECT_FALSE(initiatorGui->isModified());
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, canonicalPathSaveReportsDependencyFileFailureToLiveInitiator)
+{
+    auto* initiator = createSynchronousDocument("CanonicalLiveInitiatorSync");
+    auto* dependency = createDocument("CanonicalLiveDependencySync");
+    auto* peer = createSynchronousDocument("CanonicalLivePeerSync");
+    ASSERT_NE(initiator, nullptr);
+    ASSERT_NE(dependency, nullptr);
+    ASSERT_NE(peer, nullptr);
+
+    modifyDocument(dependency);
+    dependency->purgeTouched();
+    saveBaseline(initiator);
+    saveBaseline(dependency);
+    addDependencyLink(initiator, dependency);
+    dependency->shutdownExecutionLane();
+    ASSERT_EQ(dependency->executionLane(), nullptr);
+    initiator->purgeTouched();
+    ASSERT_FALSE(initiator->mustExecute());
+
+    const std::string initiatorName = initiator->getName();
+    const auto sharedPath = initiator->FileName.getStrValue();
+    peer->FileName.setValue(sharedPath.c_str());
+    const std::string dependencyPath = dependency->FileName.getStrValue();
+    ASSERT_FALSE(dependencyPath.empty());
+    const QString dependencyFilePath = QString::fromStdString(dependencyPath);
+    const auto dependencyPermissions = QFile::permissions(dependencyFilePath);
+    const auto restoreDependencyPermissions = qScopeGuard([dependencyFilePath, dependencyPermissions] {
+        QFile::setPermissions(dependencyFilePath, dependencyPermissions);
+    });
+    ASSERT_TRUE(QFile::setPermissions(dependencyFilePath, QFileDevice::ReadOwner));
+    dependency->getObject("UnsavedFeature")->Label.setValue("live failing dependency edit");
+    ASSERT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+    ASSERT_FALSE(dependency->mustExecute());
+
+    const auto dependents = initiator->getDependentDocuments();
+    ASSERT_FALSE(dependents.empty());
+    ASSERT_EQ(dependents.front(), dependency);
+
+    auto initiatorGate =
+        App::propertyLinkLifetimeGate(initiator->collaborationService()).lock();
+    ASSERT_TRUE(initiatorGate);
+    auto* initiatorGui = Gui::Application::Instance->getDocument(initiator);
+    ASSERT_NE(initiatorGui, nullptr);
+
+    int dependencyPrompts = 0;
+    int canonicalWarnings = 0;
+    int saveFailurePrompts = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box) {
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Save dependent files")) {
+                ++dependencyPrompts;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Identical physical path")) {
+                ++canonicalWarnings;
+                clickPromptButton(box, QMessageBox::Yes);
+                return;
+            }
+            if (box->windowTitle() == QStringLiteral("Could not save document")) {
+                ++saveFailurePrompts;
+                {
+                    std::lock_guard lock(initiatorGate->mutex);
+                    EXPECT_EQ(initiatorGate->activeAccesses, 0u);
+                }
+                clickPromptButton(box, QMessageBox::No);
+                return;
+            }
+            ADD_FAILURE() << "Unexpected modal dialog: " << box->windowTitle().toStdString();
+            box->reject();
+        }
+    );
+
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(dependencyPrompts, 1);
+    EXPECT_EQ(canonicalWarnings, 1);
+    EXPECT_EQ(saveFailurePrompts, 1);
+    ASSERT_NE(App::GetApplication().getDocument(initiatorName.c_str()), nullptr);
+    EXPECT_TRUE(initiatorGui->isModified());
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(dependency)->isModified());
+
+    {
+        std::lock_guard lock(initiatorGate->mutex);
+        initiatorGate->sealed = true;
+    }
+    const int canonicalWarningsBeforeSeal = canonicalWarnings;
+    const int saveFailurePromptsBeforeSeal = saveFailurePrompts;
+    const int dependencyPromptsBeforeSeal = dependencyPrompts;
+    EXPECT_FALSE(initiatorGui->save());
+    EXPECT_EQ(canonicalWarnings, canonicalWarningsBeforeSeal);
+    EXPECT_EQ(saveFailurePrompts, saveFailurePromptsBeforeSeal);
+    EXPECT_EQ(dependencyPrompts, dependencyPromptsBeforeSeal);
+    {
+        std::lock_guard lock(initiatorGate->mutex);
+        initiatorGate->sealed = false;
+        initiatorGate->changed.notify_all();
+    }
 }
 
 TEST_F(CloseAllDocumentsTest, stableSaveAllSavesAndClosesSynchronousDocuments)
