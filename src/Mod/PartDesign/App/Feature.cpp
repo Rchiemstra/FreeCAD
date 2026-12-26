@@ -35,6 +35,8 @@
 #include <TopoDS.hxx>
 #include <TopoDS_Builder.hxx>
 
+#include <algorithm>
+#include <iterator>
 #include <set>
 #include <vector>
 
@@ -283,12 +285,16 @@ void Feature::onChanged(const App::Property* prop)
             auto body = Body::findBodyOf(this);
             if (body) {
                 if (prop == &BaseFeature && BaseFeature.getValue()) {
-                    int idx = -1;
-                    body->Group.find(this->getNameInDocument(), &idx);
-                    int baseidx = -1;
-                    body->Group.find(BaseFeature.getValue()->getNameInDocument(), &idx);
-                    if (idx >= 0 && baseidx >= 0 && baseidx + 1 != idx) {
-                        body->insertObject(BaseFeature.getValue(), this);
+                    auto* base = BaseFeature.getValue();
+                    auto group = body->Group.getValues();
+                    auto featureIt = std::find(group.begin(), group.end(), this);
+                    auto baseIt = std::find(group.begin(), group.end(), base);
+                    if (base != this && featureIt != group.end() && baseIt != group.end()
+                        && body->getPrevSolidFeature(this) != base) {
+                        group.erase(featureIt);
+                        baseIt = std::find(group.begin(), group.end(), base);
+                        group.insert(std::next(baseIt), this);
+                        body->Group.setValues(group);
                     }
                 }
             }
