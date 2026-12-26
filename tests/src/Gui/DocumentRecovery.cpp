@@ -1989,15 +1989,18 @@ TEST_F(AutoSaverRecoveryTest, BlockerCleanupDrainsActiveOwnerDispatchAfterCancel
     // Release the active owner dispatch only after cleanup pumps events past
     // the initial isIdle() check.
     auto armRelease = std::make_shared<std::function<void(int)>>();
-    *armRelease = [armRelease, &timerScope, &releaseDispatch](int remainingPumps) {
+    std::weak_ptr<std::function<void(int)>> weakArmRelease = armRelease;
+    *armRelease = [weakArmRelease, &timerScope, &releaseDispatch](int remainingPumps) {
         if (remainingPumps <= 0) {
             QTimer::singleShot(25, &timerScope, [&releaseDispatch] {
                 releaseDispatch();
             });
             return;
         }
-        QTimer::singleShot(0, &timerScope, [armRelease, remainingPumps] {
-            (*armRelease)(remainingPumps - 1);
+        QTimer::singleShot(0, &timerScope, [weakArmRelease, remainingPumps] {
+            if (const auto next = weakArmRelease.lock()) {
+                (*next)(remainingPumps - 1);
+            }
         });
     };
     (*armRelease)(2);
