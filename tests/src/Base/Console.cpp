@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -20,7 +21,9 @@
 #include "Base/Builder3D.h"
 #include "Base/Console.h"
 #include "Base/ConsoleModulePy.h"
+#include "Base/ConsoleObserver.h"
 #include "Base/PyObjectBase.h"
+#include <src/TempDirectory.h>
 
 namespace
 {
@@ -791,4 +794,100 @@ TEST(Console, ConcurrentAttachDetachLogAndStatusQueries)
         PyErr_Clear();
     }
     PyGILState_Release(gilState);
+}
+
+namespace Base
+{
+class ConsoleObserverFileTestAccess
+{
+public:
+    static std::mutex& mutex(ConsoleObserverFile& observer) { return observer.writeMutex; }
+    static std::ostream& stream(ConsoleObserverFile& observer) { return observer.cFileStream; }
+};
+}  // namespace Base
+
+namespace
+{
+
+class FileObserverBuffer final: public std::streambuf
+{
+public:
+    FileObserverBuffer(std::streambuf* original, std::mutex& mutex)
+        : original(original)
+        , mutex(mutex)
+    {}
+    std::streamsize xsputn(const char* data, std::streamsize size) override
+    {
+        record("put", std::string(data, size));
+        return original->sputn(data, size);
+    }
+    int sync() override
+    {
+        record("flush", "");
+        return original->pubsync();
+    }
+    std::string events;
+
+private:
+    void record(const std::string& event, const std::string& text)
+    {
+        const bool locked = std::async(std::launch::async, [this] {
+            return mutex.try_lock() ? (mutex.unlock(), false) : true;
+        }).get();
+        events += event + (locked ? ":locked:" : ":unlocked:") + text + ";";
+    }
+    std::streambuf* original;
+    std::mutex& mutex;
+};
+
+void sendFileObserverRecord(Base::ConsoleObserverFile& observer, const char* message)
+{
+    observer.sendLog("", message, Base::LogStyle::Message, Base::IntendedRecipient::All,
+                     Base::ContentType::Untranslated);
+}
+std::string readFileBytes(const std::string& path)
+{
+    Base::ifstream file(Base::FileInfo(path), std::ios::in | std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+}  // namespace
+
+TEST(Console, FileObserverSerializesRecords)
+{
+    tests::TempDirectory tempDir {"console_file_observer"};
+    const std::string logPath = (tempDir.path() / "console.log").string();
+    Base::ConsoleObserverFile observer(logPath.c_str());
+    std::ostream& stream = Base::ConsoleObserverFileTestAccess::stream(observer);
+    std::streambuf* original = stream.rdbuf();
+    FileObserverBuffer proxy(original, Base::ConsoleObserverFileTestAccess::mutex(observer));
+    stream.rdbuf(&proxy);
+    sendFileObserverRecord(observer, "record-A\n");
+    std::thread second([&] { sendFileObserverRecord(observer, "record-B\n"); });
+    second.join();
+    stream.rdbuf(original);
+    ASSERT_EQ(
+        proxy.events,
+        "put:locked:Msg: ;put:locked:record-A\n;flush:locked:;"
+        "put:locked:Msg: ;put:locked:record-B\n;flush:locked:;"
+    );
+    const std::string base = std::string("\xEF\xBB\xBF") + "Msg: record-A\nMsg: record-B\n";
+    ASSERT_EQ(readFileBytes(logPath), base);
+
+    std::promise<void> start;
+    const auto gate = start.get_future().share();
+    auto writer = [&](const char* message) {
+        gate.wait();
+        sendFileObserverRecord(observer, message);
+    };
+    std::thread first(writer, "concurrent-A\n");
+    std::thread third(writer, "concurrent-B\n");
+    start.set_value();
+    first.join();
+    third.join();
+    const std::string actual = readFileBytes(logPath);
+    EXPECT_TRUE(
+        actual == base + "Msg: concurrent-A\nMsg: concurrent-B\n"
+        || actual == base + "Msg: concurrent-B\nMsg: concurrent-A\n"
+    );
 }

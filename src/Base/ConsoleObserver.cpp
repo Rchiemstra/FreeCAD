@@ -96,6 +96,7 @@ void ConsoleObserverFile::sendLog(
             break;
     }
 
+    std::lock_guard<std::mutex> lock(writeMutex);
     cFileStream << prefix << msg;
     cFileStream.flush();
 }
