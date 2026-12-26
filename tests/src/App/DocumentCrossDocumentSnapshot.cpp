@@ -7,8 +7,39 @@
 #include <App/DocumentCrossDocumentSnapshot.h>
 #include <src/App/InitApplication.h>
 
+#include <cstdlib>
+#include <new>
+
 namespace
 {
+
+thread_local bool failAllocationArmed = false;
+thread_local std::size_t failAllocationSize = 0;
+
+class ScopedAllocationFailure
+{
+public:
+    explicit ScopedAllocationFailure(std::size_t size) noexcept
+        : _previousArmed(failAllocationArmed)
+        , _previousSize(failAllocationSize)
+    {
+        failAllocationSize = size;
+        failAllocationArmed = true;
+    }
+
+    ~ScopedAllocationFailure()
+    {
+        failAllocationArmed = _previousArmed;
+        failAllocationSize = _previousSize;
+    }
+
+    ScopedAllocationFailure(const ScopedAllocationFailure&) = delete;
+    ScopedAllocationFailure& operator=(const ScopedAllocationFailure&) = delete;
+
+private:
+    bool _previousArmed;
+    std::size_t _previousSize;
+};
 
 class DocumentCrossDocumentSnapshotTest : public ::testing::Test
 {
@@ -83,4 +114,79 @@ TEST_F(DocumentCrossDocumentSnapshotTest, SecondReservationReturnsBusyWithoutWai
     EXPECT_EQ(second.result, App::DocumentCrossDocumentReservationResult::Busy);
 
     App::releaseCrossDocumentReservations(first.reservedInOrder);
+}
+
+void* operator new(std::size_t size)
+{
+    if (failAllocationArmed && size == failAllocationSize) {
+        throw std::bad_alloc();
+    }
+    if (void* pointer = std::malloc(size == 0 ? 1 : size)) {
+        return pointer;
+    }
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size)
+{
+    return ::operator new(size);
+}
+
+void operator delete(void* pointer) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, std::size_t) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer, std::size_t) noexcept
+{
+    std::free(pointer);
+}
+
+TEST_F(DocumentCrossDocumentSnapshotTest, AllocationFailureRollsBackReservations)
+{
+    const auto identityA = *_docA->collaborationRevisions().documentIdentity();
+    const auto identityB = *_docB->collaborationRevisions().documentIdentity();
+
+    // Prepopulate the reservation slots so the armed call only allocates for
+    // the reservedInOrder vector growth.
+    const auto warmup = App::tryReserveDocumentsForCrossDocumentCommand(
+        {identityA, identityB},
+        App::DocumentCrossDocumentDependencyKind::DeclaredSnapshot);
+    ASSERT_EQ(warmup.result, App::DocumentCrossDocumentReservationResult::Reserved);
+    App::releaseCrossDocumentReservations(warmup.reservedInOrder);
+
+    std::vector<App::DocumentRevisionIdentityBinding> identities {identityA, identityB};
+    bool threw = false;
+    try {
+        ScopedAllocationFailure failure {2 * sizeof(App::DocumentRevisionIdentityBinding)};
+        static_cast<void>(App::tryReserveDocumentsForCrossDocumentCommand(
+            std::move(identities),
+            App::DocumentCrossDocumentDependencyKind::DeclaredSnapshot));
+    }
+    catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+
+    const auto retryFirst = App::tryReserveDocumentsForCrossDocumentCommand(
+        {identityA},
+        App::DocumentCrossDocumentDependencyKind::DeclaredSnapshot);
+    EXPECT_EQ(retryFirst.result, App::DocumentCrossDocumentReservationResult::Reserved);
+    App::releaseCrossDocumentReservations(retryFirst.reservedInOrder);
+
+    const auto retryBoth = App::tryReserveDocumentsForCrossDocumentCommand(
+        {identityA, identityB},
+        App::DocumentCrossDocumentDependencyKind::DeclaredSnapshot);
+    EXPECT_EQ(retryBoth.result, App::DocumentCrossDocumentReservationResult::Reserved);
+    App::releaseCrossDocumentReservations(retryBoth.reservedInOrder);
 }
