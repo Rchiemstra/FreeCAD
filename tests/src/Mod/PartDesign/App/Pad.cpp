@@ -3,6 +3,9 @@
 #include <gtest/gtest.h>
 #include "src/App/InitApplication.h"
 
+#include <algorithm>
+#include <vector>
+
 #include <App/Application.h>
 #include <App/Document.h>
 #include <Mod/Part/App/Geometry.h>
@@ -88,6 +91,51 @@ TEST_F(PadTest, TestMidPlaneTwoLength)
     EXPECT_DOUBLE_EQ(bbox.MinY, -10.0);
     EXPECT_DOUBLE_EQ(bbox.MaxZ, 10.0);
     EXPECT_DOUBLE_EQ(bbox.MinZ, -20.0);
+}
+
+TEST_F(PadTest, BaseFeatureMovesFeatureAfterBase)
+{
+    auto doc = getDocument();
+    auto body = getBody();
+    auto sketch = getSketch();
+
+    auto a = doc->addObject<PartDesign::Pad>("A");
+    auto b = doc->addObject<PartDesign::Pad>("B");
+    auto c = doc->addObject<PartDesign::Pad>("C");
+    body->addObject(a);
+    body->addObject(b);
+    body->addObject(c);
+
+    ASSERT_EQ(body->Tip.getValue(), c);
+    ASSERT_EQ(b->BaseFeature.getValue(), a);
+    ASSERT_EQ(c->BaseFeature.getValue(), b);
+    ASSERT_EQ(body->Group.getValues(), (std::vector<App::DocumentObject*> {sketch, a, b, c}));
+
+    c->BaseFeature.setValue(a);
+
+    const std::vector<App::DocumentObject*> expected {sketch, a, c, b};
+    const auto group = body->Group.getValues();
+    EXPECT_EQ(group, expected);
+    EXPECT_EQ(std::count(group.begin(), group.end(), c), 1);
+    auto aIt = std::find(group.begin(), group.end(), a);
+    ASSERT_NE(aIt, group.end());
+    ASSERT_NE(std::next(aIt), group.end());
+    EXPECT_EQ(*std::next(aIt), c);
+
+    EXPECT_EQ(c->BaseFeature.getValue(), a);
+    EXPECT_EQ(b->BaseFeature.getValue(), a);
+    EXPECT_EQ(a->BaseFeature.getValue(), nullptr);
+    EXPECT_EQ(body->Tip.getValue(), c);
+
+    int groupChanges = 0;
+    const fastsignals::scoped_connection connection = body->Group.signalChanged.connect(
+        [&groupChanges](const App::Property&) { ++groupChanges; }
+    );
+    c->BaseFeature.setValue(a);
+    EXPECT_EQ(groupChanges, 0);
+    EXPECT_EQ(body->Group.getValues(), expected);
+    EXPECT_EQ(body->Tip.getValue(), c);
+    EXPECT_EQ(b->BaseFeature.getValue(), a);
 }
 
 // NOLINTEND(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
