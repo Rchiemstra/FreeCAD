@@ -278,4 +278,46 @@ TEST_F(TestMaterialValue, TestArray3DType)
     EXPECT_THROW(mat2.setValue(0, 2, Base::Quantity::parse("32 C")), Materials::InvalidIndex);
 }
 
+TEST_F(TestMaterialValue, TestArray3DCurrentDepth)
+{
+    auto array = Materials::Array3D();
+    array.setColumns(2);
+
+    EXPECT_EQ(array.depth(), 0);
+    EXPECT_NO_THROW(array.setCurrentDepth(0));
+    EXPECT_EQ(array.currentDepth(), 0);
+    EXPECT_NO_THROW(array.setCurrentDepth(-1));
+    EXPECT_EQ(array.currentDepth(), 0);
+    EXPECT_NO_THROW(array.setCurrentDepth(10));
+    EXPECT_EQ(array.currentDepth(), 0);
+
+    Base::Quantity quantity;
+    quantity.setInvalid();
+    array.addDepth(quantity);
+    array.setRows(0, 1);
+    ASSERT_EQ(array.depth(), 1);
+    ASSERT_EQ(array.rows(0), 1);
+    EXPECT_NO_THROW(array.setCurrentDepth(array.depth()));
+    EXPECT_EQ(array.currentDepth(), 0);
+    EXPECT_NO_THROW(array.setCurrentDepth(-1));
+    EXPECT_EQ(array.currentDepth(), 0);
+
+    array.addDepth(quantity);
+    array.addDepth(quantity);
+    ASSERT_EQ(array.depth(), 3);
+    EXPECT_NO_THROW(array.setCurrentDepth(1));
+    EXPECT_EQ(array.currentDepth(), 1);
+    EXPECT_NO_THROW(array.setCurrentDepth(array.depth()));
+    EXPECT_EQ(array.currentDepth(), 2);
+    EXPECT_NO_THROW(array.setCurrentDepth(100));
+    EXPECT_EQ(array.currentDepth(), 2);
+    EXPECT_NO_THROW(array.setCurrentDepth(-1));
+    EXPECT_EQ(array.currentDepth(), 0);
+
+    EXPECT_THROW(array.getDepthValue(-1), Materials::InvalidIndex);
+    EXPECT_THROW(array.getDepthValue(array.depth()), Materials::InvalidIndex);
+    EXPECT_THROW(array.getValue(array.depth(), 0, 0), Materials::InvalidIndex);
+    EXPECT_THROW(array.getValue(0, 0, 2), Materials::InvalidIndex);
+}
+
 // clang-format on
