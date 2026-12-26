@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <boost/core/ignore_unused.hpp>
 #include <numbers>
 #include <stdexcept>
@@ -403,4 +404,218 @@ TEST_F(GeometryTest, ClosestParameterOffsetUnboundedAndPeriodic)
     EXPECT_NEAR(foot3d.x, point3d.x * scale, 1e-7);
     EXPECT_NEAR(foot3d.y, point3d.y * scale, 1e-7);
     EXPECT_NEAR(foot3d.z, 0.0, 1e-7);
+}
+
+namespace
+{
+bool hasIntersectionNear(
+    const std::vector<std::pair<Base::Vector3d, Base::Vector3d>>& points,
+    const Base::Vector3d& expected,
+    double tol = 1e-6
+)
+{
+    return std::any_of(points.begin(), points.end(), [&](const auto& pair) {
+        return (pair.first - expected).Length() < tol && (pair.second - expected).Length() < tol;
+    });
+}
+}  // namespace
+
+TEST_F(GeometryTest, IntersectOffsetArcSharedEndpoint)
+{
+    constexpr double pi = std::numbers::pi;
+    const gp_Dir normal(0.0, 0.0, 1.0);
+
+    Part::GeomArcOfCircle arc;
+    arc.setRadius(10.0);
+    arc.setRange(0.0, 0.5 * pi, false);
+
+    Part::GeomOffsetCurve offset(Handle(Geom_Curve)::DownCast(arc.handle()), 0.5, normal);
+    const Base::Vector3d pStart = offset.value(offset.getFirstParameter());
+    const Base::Vector3d pEnd = offset.value(offset.getLastParameter());
+    ASSERT_NEAR(pStart.x, 10.5, 1e-7);
+    ASSERT_NEAR(pStart.y, 0.0, 1e-7);
+    ASSERT_NEAR(pEnd.x, 0.0, 1e-7);
+    ASSERT_NEAR(pEnd.y, 10.5, 1e-7);
+
+    // Start-to-start touching only at the start endpoint.
+    Part::GeomLineSegment startSeg;
+    startSeg.setPoints(pStart, pStart + Base::Vector3d(0.0, -5.0, 0.0));
+    std::vector<std::pair<Base::Vector3d, Base::Vector3d>> points;
+    EXPECT_TRUE(offset.intersect(&startSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pStart));
+
+    points.clear();
+    EXPECT_TRUE(startSeg.intersect(&offset, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pStart));
+
+    // Start-to-end touching at the offset start endpoint.
+    Part::GeomLineSegment toStartSeg;
+    toStartSeg.setPoints(pStart + Base::Vector3d(0.0, -5.0, 0.0), pStart);
+    points.clear();
+    EXPECT_TRUE(offset.intersect(&toStartSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pStart));
+
+    // End-to-start touching only at the end endpoint.
+    Part::GeomLineSegment endSeg;
+    endSeg.setPoints(pEnd, pEnd + Base::Vector3d(-5.0, 0.0, 0.0));
+    points.clear();
+    EXPECT_TRUE(offset.intersect(&endSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pEnd));
+
+    // End-to-end touching at the offset end endpoint.
+    Part::GeomLineSegment toEndSeg;
+    toEndSeg.setPoints(pEnd + Base::Vector3d(-5.0, 0.0, 0.0), pEnd);
+    points.clear();
+    EXPECT_TRUE(offset.intersect(&toEndSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pEnd));
+
+    // Angled line segment leaving the offset arc start point.
+    Part::GeomLineSegment angledSeg;
+    angledSeg.setPoints(pStart, pStart + Base::Vector3d(5.0, -5.0, 0.0));
+    points.clear();
+    EXPECT_TRUE(offset.intersect(&angledSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pStart));
+
+    // Nested offset of an arc still has finite endpoints.
+    Part::GeomOffsetCurve nestedOffset(Handle(Geom_Curve)::DownCast(offset.handle()), 0.5, normal);
+    const Base::Vector3d nestedStart = nestedOffset.value(nestedOffset.getFirstParameter());
+    ASSERT_NEAR(nestedStart.x, 11.0, 1e-7);
+    ASSERT_NEAR(nestedStart.y, 0.0, 1e-7);
+    Part::GeomLineSegment nestedSeg;
+    nestedSeg.setPoints(nestedStart, nestedStart + Base::Vector3d(0.0, -5.0, 0.0));
+    points.clear();
+    EXPECT_TRUE(nestedOffset.intersect(&nestedSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, nestedStart));
+
+    // Disjoint segment returns false and leaves any pre-existing entries intact.
+    Part::GeomLineSegment disjointSeg;
+    disjointSeg.setPoints(Base::Vector3d(20.0, 0.0, 0.0), Base::Vector3d(20.0, -5.0, 0.0));
+    points.clear();
+    EXPECT_FALSE(offset.intersect(&disjointSeg, points));
+    EXPECT_TRUE(points.empty());
+
+    points.emplace_back(Base::Vector3d(1.0, 2.0, 3.0), Base::Vector3d(1.0, 2.0, 3.0));
+    EXPECT_FALSE(offset.intersect(&disjointSeg, points));
+    EXPECT_EQ(points.size(), 1U);
+}
+
+TEST_F(GeometryTest, IntersectOffsetOpenBSplineSharedEndpoint)
+{
+    const gp_Dir normal(0.0, 0.0, 1.0);
+    const std::vector<Base::Vector3d> poles {
+        Base::Vector3d(0.0, 0.0, 0.0),
+        Base::Vector3d(3.0, 2.0, 0.0),
+        Base::Vector3d(7.0, 2.0, 0.0),
+        Base::Vector3d(10.0, 0.0, 0.0),
+    };
+    const std::vector<double> weights(poles.size(), 1.0);
+    const std::vector<double> knots {0.0, 1.0};
+    const std::vector<int> multiplicities {4, 4};
+    Part::GeomBSplineCurve spline(poles, weights, knots, multiplicities, 3, false);
+
+    Part::GeomOffsetCurve offset(Handle(Geom_Curve)::DownCast(spline.handle()), 0.5, normal);
+    const Base::Vector3d pStart = offset.value(offset.getFirstParameter());
+    const Base::Vector3d pEnd = offset.value(offset.getLastParameter());
+    Base::Vector3d tStart;
+    Base::Vector3d tEnd;
+    ASSERT_TRUE(offset.tangent(offset.getFirstParameter(), tStart));
+    ASSERT_TRUE(offset.tangent(offset.getLastParameter(), tEnd));
+
+    Part::GeomLineSegment startSeg;
+    startSeg.setPoints(pStart, pStart - 5.0 * tStart);
+    std::vector<std::pair<Base::Vector3d, Base::Vector3d>> points;
+    EXPECT_TRUE(offset.intersect(&startSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pStart));
+
+    points.clear();
+    EXPECT_TRUE(startSeg.intersect(&offset, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pStart));
+
+    Part::GeomLineSegment endSeg;
+    endSeg.setPoints(pEnd, pEnd + 5.0 * tEnd);
+    points.clear();
+    EXPECT_TRUE(offset.intersect(&endSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pEnd));
+
+    points.clear();
+    EXPECT_TRUE(endSeg.intersect(&offset, points));
+    EXPECT_TRUE(hasIntersectionNear(points, pEnd));
+
+    // Offset of a linear open B-spline touching a collinear segment at its start endpoint.
+    Part::GeomBSplineCurve linearSpline;
+    Part::GeomOffsetCurve linearOffset(
+        Handle(Geom_Curve)::DownCast(linearSpline.handle()),
+        0.5,
+        normal
+    );
+    const Base::Vector3d linStart = linearOffset.value(linearOffset.getFirstParameter());
+    Part::GeomLineSegment linSeg;
+    linSeg.setPoints(linStart, linStart + Base::Vector3d(-5.0, 0.0, 0.0));
+    points.clear();
+    EXPECT_TRUE(linearOffset.intersect(&linSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, linStart));
+
+    // Disjoint segment returns false.
+    Part::GeomLineSegment disjointSeg;
+    disjointSeg.setPoints(Base::Vector3d(0.0, 10.0, 0.0), Base::Vector3d(10.0, 10.0, 0.0));
+    points.clear();
+    EXPECT_FALSE(offset.intersect(&disjointSeg, points));
+    EXPECT_TRUE(points.empty());
+}
+
+TEST_F(GeometryTest, IntersectBoundedCurveSharedEndpointWhenExtremaMisses)
+{
+    constexpr double pi = std::numbers::pi;
+    const gp_Dir normal(0.0, 0.0, 1.0);
+
+    // Bounded arc meeting an angled segment only at its start or end point:
+    // OCCT extrema finds nothing, so the early return must preserve the endpoint match.
+    Part::GeomArcOfCircle arc;
+    arc.setRadius(10.5);
+    arc.setRange(0.0, 0.5 * pi, false);
+
+    Part::GeomLineSegment startAngled;
+    startAngled.setPoints(Base::Vector3d(10.5, 0.0, 0.0), Base::Vector3d(15.5, -5.0, 0.0));
+    std::vector<std::pair<Base::Vector3d, Base::Vector3d>> points;
+    EXPECT_TRUE(arc.intersect(&startAngled, points));
+    EXPECT_TRUE(hasIntersectionNear(points, Base::Vector3d(10.5, 0.0, 0.0)));
+
+    Part::GeomLineSegment endAngled;
+    endAngled.setPoints(Base::Vector3d(0.0, 10.5, 0.0), Base::Vector3d(-5.0, 15.5, 0.0));
+    points.clear();
+    EXPECT_TRUE(arc.intersect(&endAngled, points));
+    EXPECT_TRUE(hasIntersectionNear(points, Base::Vector3d(0.0, 10.5, 0.0)));
+
+    // Offsets of unbounded or periodic curves have no finite endpoints and still intersect normally.
+    Part::GeomLine infLine(Base::Vector3d(0.0, 0.0, 0.0), Base::Vector3d(1.0, 0.0, 0.0));
+    Part::GeomOffsetCurve lineOffset(Handle(Geom_Curve)::DownCast(infLine.handle()), 0.5, normal);
+    Part::GeomLineSegment crossSeg;
+    crossSeg.setPoints(Base::Vector3d(2.0, -3.0, 0.0), Base::Vector3d(2.0, 3.0, 0.0));
+    points.clear();
+    EXPECT_TRUE(lineOffset.intersect(&crossSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, Base::Vector3d(2.0, -0.5, 0.0)));
+
+    points.clear();
+    EXPECT_TRUE(crossSeg.intersect(&lineOffset, points));
+    EXPECT_TRUE(hasIntersectionNear(points, Base::Vector3d(2.0, -0.5, 0.0)));
+
+    Part::GeomCircle circle;
+    circle.setRadius(10.0);
+    Part::GeomOffsetCurve circleOffset(Handle(Geom_Curve)::DownCast(circle.handle()), 0.5, normal);
+    Part::GeomLineSegment radialSeg;
+    radialSeg.setPoints(Base::Vector3d(0.0, 0.0, 0.0), Base::Vector3d(15.0, 0.0, 0.0));
+    points.clear();
+    EXPECT_TRUE(circleOffset.intersect(&radialSeg, points));
+    EXPECT_TRUE(hasIntersectionNear(points, Base::Vector3d(10.5, 0.0, 0.0)));
+
+    // Degenerate offset curve (tangent parallel to offset direction) raises CADKernelError cleanly.
+    Part::GeomLineSegment verticalSeg;
+    verticalSeg.setPoints(Base::Vector3d(0.0, 0.0, 0.0), Base::Vector3d(0.0, 0.0, 10.0));
+    Part::GeomOffsetCurve degenerateOffset(
+        Handle(Geom_Curve)::DownCast(verticalSeg.handle()),
+        0.5,
+        normal
+    );
+    points.clear();
+    EXPECT_THROW(degenerateOffset.intersect(&crossSeg, points), Base::CADKernelError);
 }
