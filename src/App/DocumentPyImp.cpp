@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <future>
 #include <map>
@@ -2259,6 +2260,13 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                 [](PyObject* self, PyObject* args) -> PyObject* {
                     double timeoutSecs = -1.0;
                     if (!PyArg_ParseTuple(args, "|d:wait", &timeoutSecs)) {
+                        return nullptr;
+                    }
+                    if (!std::isfinite(timeoutSecs) || timeoutSecs > 86'400.0) {
+                        PyErr_SetString(
+                            PyExc_ValueError,
+                            "timeout must be finite and at most 86400 seconds, or negative to wait "
+                            "indefinitely");
                         return nullptr;
                     }
                     auto* state = static_cast<AsyncWaitState*>(

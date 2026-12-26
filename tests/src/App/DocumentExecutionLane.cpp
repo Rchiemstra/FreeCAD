@@ -4238,6 +4238,65 @@ if not isinstance(result, dict) or not result.get("committed"):
     EXPECT_NO_THROW(Base::Interpreter().runString(script.c_str()));
 }
 
+// Issue 602: invalid timeout domains are rejected before waiting; the ready
+// result stays available for a later successful wait.
+TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRejectsInvalidTimeoutDomains)
+{
+    struct Cleanup
+    {
+        ~Cleanup()
+        {
+            try {
+                Base::Interpreter().runString(
+                    "globals().pop('_timeout602', None)");
+            }
+            catch (...) {}
+        }
+    } cleanup;
+    const std::string setup = std::string(R"PY(
+import FreeCAD as App
+doc = App.getDocument(")PY")
+        + doc()->getName() + R"PY(")
+def cb():
+    doc.addObject("App::FeatureTest", "AsyncTimeoutDomain")
+_timeout602 = doc.commitCompatibilityMutationAsync(
+    cb, structural=True, recompute=False)
+)PY";
+    ASSERT_NO_THROW(Base::Interpreter().runString(setup.c_str()));
+
+    // A barrier posted after the async mutation guarantees its receipt is ready.
+    auto barrier = doc()->executionLane()->postToOwner([] {});
+    ASSERT_EQ(barrier.wait_for(10s), std::future_status::ready);
+    ASSERT_NO_THROW(barrier.get());
+
+    const std::string check = R"PY(
+handle = _timeout602
+for timeout in (float("nan"), float("inf"), float("-inf"), 86400.5, 1e300):
+    try:
+        handle["wait"](timeout)
+    except ValueError as exc:
+        if "timeout must be finite" not in str(exc):
+            raise RuntimeError("unexpected timeout error: %s" % exc)
+    else:
+        raise AssertionError(
+            "wait(%r) accepted an invalid timeout" % (timeout,))
+result = handle["wait"](-1.0)
+if not isinstance(result, dict) or not result.get("committed"):
+    raise RuntimeError("valid wait after invalid timeouts did not commit: %r" % (result,))
+if doc.getObject("AsyncTimeoutDomain") is None:
+    raise RuntimeError("async mutation did not create the object")
+try:
+    handle["wait"](10.0)
+except RuntimeError as exc:
+    if "result already consumed" not in str(exc):
+        raise RuntimeError("unexpected post-consume error: %s" % exc)
+else:
+    raise RuntimeError("completed async receipt succeeded twice")
+del handle, result, doc, cb
+)PY";
+    EXPECT_NO_THROW(Base::Interpreter().runString(check.c_str()));
+}
+
 // N3: wait() on the thread the hooks call the GUI thread must refuse.
 TEST_F(DocumentExecutionLaneTest, AsyncMutationWaitRefusesGuiThread)
 {
