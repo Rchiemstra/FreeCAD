@@ -5845,6 +5845,206 @@ TEST_F(DocumentCollaborationBoundaryTest, lifetimeHandleReacquiresOnlyExactLiveI
     EXPECT_TRUE(handle->admit(identity));
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, lifetimeLookupSelectsByNameAndActiveDocument)
+{
+    using Handle = App::Internal::DocumentLifetimeHandle;
+    auto& application = App::GetApplication();
+    const std::string firstName = document()->getName();
+    EXPECT_FALSE(Handle::lookup(application, ""));
+    EXPECT_FALSE(Handle::lookup(application, "lifetimeLookupMissingDocument"));
+
+    ScopedApplicationDocument other("lifetimeLookupOther");
+    ASSERT_NE(other.document, nullptr);
+    ASSERT_NE(other.document, document());
+    auto firstGate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    auto otherGate = App::propertyLinkLifetimeGate(other.document->collaborationService()).lock();
+    ASSERT_TRUE(firstGate && otherGate);
+
+    application.setActiveDocument(other.document);
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    auto byName = Handle::lookup(application, firstName);
+    ASSERT_TRUE(byName);
+    EXPECT_EQ(byName->name(), firstName);
+    if (auto access = byName->admit()) {
+        EXPECT_EQ(access->document(), document());
+    }
+    else {
+        ADD_FAILURE() << "expected name lookup handle to admit first document";
+    }
+
+    auto active = Handle::active(application);
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active->name(), other.name);
+    if (auto access = active->admit()) {
+        EXPECT_EQ(access->document(), other.document);
+    }
+    else {
+        ADD_FAILURE() << "expected active handle to admit active document";
+    }
+
+    auto otherHandle = Handle::lookup(application, other.name);
+    ASSERT_TRUE(otherHandle);
+    EXPECT_EQ(otherHandle->name(), other.name);
+
+    application.setActiveDocument(document());
+    auto switched = Handle::active(application);
+    ASSERT_TRUE(switched);
+    EXPECT_EQ(switched->name(), firstName);
+
+    application.setActiveDocument("");
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+    EXPECT_FALSE(Handle::active(application));
+    ASSERT_TRUE(Handle::lookup(application, firstName));
+
+    application.setActiveDocument(firstName.c_str());
+    EXPECT_EQ(application.getActiveDocument(), document());
+    auto restored = Handle::active(application);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->name(), firstName);
+    for (const auto& gate : {firstGate, otherGate}) {
+        std::lock_guard lock(gate->mutex);
+        EXPECT_EQ(gate->activeAccesses, 0u);
+    }
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, lifetimeLookupAdmissionSealsAndExactEpoch)
+{
+    using Handle = App::Internal::DocumentLifetimeHandle;
+    auto& application = App::GetApplication();
+    const std::string name = document()->getName();
+    auto handle = Handle::lookup(application, name);
+    ASSERT_TRUE(handle);
+    auto gate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    auto activeCount = [&] {
+        std::lock_guard lock(gate->mutex);
+        return gate->activeAccesses;
+    };
+
+    auto access = handle->admit();
+    ASSERT_TRUE(access);
+    EXPECT_EQ(access->document(), document());
+    const auto oldIdentity = access->identity();
+    EXPECT_EQ(activeCount(), 1u);
+    access.reset();
+    EXPECT_EQ(activeCount(), 0u);
+    ASSERT_TRUE(handle->admit(oldIdentity));
+
+    const auto advanced = application.advanceDocumentCollaborationEpoch(
+        *document(), App::RecoverySnapshotSaveOptions {}, "Epoch advance for lifetime lookup");
+    EXPECT_EQ(advanced.instanceId, oldIdentity.instanceId);
+    EXPECT_NE(advanced.lifecycleEpoch, oldIdentity.lifecycleEpoch);
+    EXPECT_FALSE(handle->admit(oldIdentity));
+    EXPECT_EQ(activeCount(), 0u);
+    auto afterAdvance = handle->admit(advanced);
+    ASSERT_TRUE(afterAdvance);
+    EXPECT_EQ(afterAdvance->document(), document());
+    afterAdvance.reset();
+    EXPECT_EQ(activeCount(), 0u);
+
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    auto sealedHandle = Handle::lookup(application, name);
+    ASSERT_TRUE(sealedHandle);
+    EXPECT_EQ(sealedHandle->name(), name);
+    EXPECT_FALSE(sealedHandle->admit());
+    EXPECT_FALSE(sealedHandle->admit(advanced));
+    auto sealedActive = Handle::active(application);
+    ASSERT_TRUE(sealedActive);
+    EXPECT_EQ(sealedActive->name(), name);
+    EXPECT_FALSE(sealedActive->admit(advanced));
+    EXPECT_EQ(activeCount(), 0u);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    ASSERT_TRUE(handle->admit(advanced));
+    EXPECT_EQ(activeCount(), 0u);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, lifetimeLookupOwnsNameAcrossCloseAndReplacement)
+{
+    using Handle = App::Internal::DocumentLifetimeHandle;
+    auto& application = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const std::string name = application.getUniqueDocumentName("lifetimeLookupReplaced");
+    auto closeGuard = [&](App::Document* target) {
+        return qScopeGuard([&, target] {
+            if (application.getDocument(name.c_str()) == target) {
+                application.closeDocument(name.c_str());
+            }
+        });
+    };
+
+    auto* first = application.newDocument(name.c_str(), "first", flags);
+    ASSERT_NE(first, nullptr);
+    auto closeFirst = closeGuard(first);
+    auto firstHandle = Handle::lookup(application, name);
+    ASSERT_TRUE(firstHandle);
+    EXPECT_EQ(firstHandle->name(), name);
+    EXPECT_NE(firstHandle->name().c_str(), application.getDocumentName(first));
+    auto firstAdmission = firstHandle->admit();
+    ASSERT_TRUE(firstAdmission);
+    const auto firstIdentity = firstAdmission->identity();
+    auto firstGate = App::propertyLinkLifetimeGate(first->collaborationService()).lock();
+    ASSERT_TRUE(firstGate);
+    firstAdmission.reset();
+
+    ASSERT_TRUE(application.closeDocument(name.c_str()));
+    closeFirst.dismiss();
+    EXPECT_EQ(firstHandle->name(), name);
+    EXPECT_FALSE(firstHandle->admit());
+    EXPECT_FALSE(firstHandle->admit(firstIdentity));
+    EXPECT_EQ(application.getDocument(name.c_str()), nullptr);
+    EXPECT_FALSE(Handle::lookup(application, name));
+    EXPECT_FALSE(Handle::active(application));
+    EXPECT_TRUE(Handle::lookup(application, document()->getName()));
+
+    auto* second = application.newDocument(name.c_str(), "second", flags);
+    ASSERT_NE(second, nullptr);
+    auto closeSecond = closeGuard(second);
+    EXPECT_EQ(second->getName(), name);
+    auto secondHandle = Handle::lookup(application, name);
+    ASSERT_TRUE(secondHandle);
+    EXPECT_EQ(secondHandle->name(), name);
+    auto secondAdmission = secondHandle->admit();
+    ASSERT_TRUE(secondAdmission);
+    EXPECT_EQ(secondAdmission->document(), second);
+    EXPECT_NE(secondAdmission->identity().instanceId, firstIdentity.instanceId);
+    auto secondGate = App::propertyLinkLifetimeGate(second->collaborationService()).lock();
+    ASSERT_TRUE(secondGate);
+    EXPECT_NE(secondGate.get(), firstGate.get());
+    EXPECT_FALSE(firstHandle->admit());
+    EXPECT_FALSE(firstHandle->admit(firstIdentity));
+    EXPECT_FALSE(secondHandle->admit(firstIdentity));
+    auto activeHandle = Handle::active(application);
+    ASSERT_TRUE(activeHandle);
+    EXPECT_EQ(activeHandle->name(), name);
+    if (auto activeAdmission = activeHandle->admit()) {
+        EXPECT_EQ(activeAdmission->document(), second);
+    }
+    else {
+        ADD_FAILURE() << "expected active handle to admit replacement document";
+    }
+    secondAdmission.reset();
+
+    application.setActiveDocument(document());
+    ASSERT_TRUE(application.closeDocument(name.c_str()));
+    closeSecond.dismiss();
+    auto survivingActive = Handle::active(application);
+    ASSERT_TRUE(survivingActive);
+    EXPECT_EQ(survivingActive->name(), document()->getName());
+    for (const auto& gate : {firstGate, secondGate}) {
+        std::lock_guard lock(gate->mutex);
+        EXPECT_EQ(gate->activeAccesses, 0u);
+        EXPECT_TRUE(gate->sealed);
+    }
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, closeAllPinsEveryDocumentDuringPreflightCallbacks)
 {
     if (!isIsolatedCloseAllChild()) {
