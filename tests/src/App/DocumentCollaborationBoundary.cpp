@@ -1448,6 +1448,71 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_STREQ(second->Label.getValue(), "Before second");
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, activeTransactionRefusesUnavailableSelection)
+{
+    auto& application = App::GetApplication();
+    application.setActiveDocument(document());
+    auto gate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    const auto bookedId = application.setActiveTransaction(
+        App::TransactionName {.name = "real booked transaction", .temporary = false});
+    ASSERT_NE(bookedId, App::NullTransaction);
+    const auto globalId = application.openGlobalTransaction(
+        App::TransactionName {.name = "active transaction sentinel", .temporary = false});
+    ASSERT_NE(globalId, App::NullTransaction);
+    const auto setSealed = [&](bool sealed) {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = sealed;
+        gate->changed.notify_all();
+    };
+    const auto cleanup = qScopeGuard([&] {
+        setSealed(false);
+        if (const int booked = document()->getBookedTransactionID()) {
+            static_cast<void>(application.abortTransaction(booked));
+        }
+        if (application.transactionIsActive(globalId)) {
+            static_cast<void>(application.abortTransaction(globalId));
+        }
+        application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    });
+    setSealed(true);
+    EXPECT_EQ(
+        application.setActiveTransaction(
+            App::TransactionName {.name = "sealed selection", .temporary = false}),
+        App::NullTransaction);
+    EXPECT_EQ(document()->getBookedTransactionID(), bookedId);
+    EXPECT_TRUE(application.transactionIsActive(bookedId));
+    EXPECT_FALSE(application.closeActiveTransaction(App::TransactionCloseMode::Commit));
+    EXPECT_EQ(document()->getBookedTransactionID(), bookedId);
+    EXPECT_TRUE(application.transactionIsActive(bookedId));
+    EXPECT_EQ(application.getGlobalTransaction(), globalId);
+    EXPECT_TRUE(application.transactionIsActive(globalId));
+    setSealed(false);
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return false; }, [](std::function<void()>&& fn, bool) { fn(); });
+        EXPECT_THROW(
+            static_cast<void>(application.setActiveTransaction(
+                App::TransactionName {.name = "foreign selection", .temporary = false})),
+            App::DocumentWouldBlock);
+        EXPECT_THROW(
+            static_cast<void>(application.closeActiveTransaction(App::TransactionCloseMode::Abort)),
+            App::DocumentWouldBlock);
+    }
+    EXPECT_EQ(document()->getBookedTransactionID(), bookedId);
+    EXPECT_TRUE(application.transactionIsActive(bookedId));
+    EXPECT_TRUE(application.abortTransaction(globalId));
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    const auto fallbackId = application.setActiveTransaction(
+        App::TransactionName {.name = "no active global fallback", .temporary = false});
+    ASSERT_NE(fallbackId, App::NullTransaction);
+    EXPECT_EQ(application.getGlobalTransaction(), fallbackId);
+    EXPECT_TRUE(application.closeActiveTransaction(App::TransactionCloseMode::Abort));
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+    std::lock_guard gateLock(gate->mutex);
+    EXPECT_EQ(gate->activeAccesses, 0u);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCanCloseUnrelatedDocument)
 {
     ScopedApplicationDocument otherDocument("transactionObserverOther");

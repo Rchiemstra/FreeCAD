@@ -5,8 +5,10 @@
 #include <App/Application.h>
 #include <App/CollaborativeOperation.h>
 #include <App/Document.h>
+#include <App/DocumentCollaborationService.h>
 #include <App/DocumentCommandHandle.h>
 #include <App/DocumentExecutionLane.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/DocumentRecomputeCoordinator.h>
 #include <App/DocumentExecutionStall.h>
 #include <App/DocumentFileWriter.h>
@@ -17,8 +19,10 @@
 #include <App/FeatureTest.h>
 #include <App/MainThreadSignal.h>
 #include <App/MutationClassification.h>
+#include <App/PropertyLinks.h>
 #include <App/PropertyStandard.h>
 #include <App/RecomputeHandle.h>
+#include <App/RecoverySnapshot.h>
 #include <App/RecomputeHandlePy.h>
 #include <App/private/CollaborativeOperationRegistryInternal.h>
 #include <App/private/DocumentCommandReceipt.h>
@@ -5271,6 +5275,242 @@ TEST_F(DocumentExecutionLaneTest, PumpSnapshotCaptureAndCancelOverlapPreservesLo
     ASSERT_TRUE(terminalSnapshot.recompute.has_value());
     EXPECT_EQ(terminalSnapshot.recompute->state, App::DocumentCommandRecomputeState::Cancelled);
     EXPECT_EQ(terminalSnapshot.recompute->diagnostic, longCancelReason);
+}
+
+struct LaneOwnerBarrier
+{
+    struct State
+    {
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool entered {false};
+        bool released {false};
+    };
+
+    std::shared_ptr<State> state {std::make_shared<State>()};
+    std::future<void> completion;
+    bool completionRetrieved {false};
+
+    explicit LaneOwnerBarrier(
+        App::DocumentExecutionLane& lane,
+        std::function<void()> afterRelease = {})
+    {
+        completion = lane.postToOwner([state = state, afterRelease = std::move(afterRelease)] {
+            {
+                std::unique_lock lock(state->mutex);
+                state->entered = true;
+                state->changed.notify_all();
+                if (!state->changed.wait_for(
+                        lock, tests::scaledTimeout(5s), [&] { return state->released; })) {
+                    throw std::runtime_error("LaneOwnerBarrier timed out waiting for release");
+                }
+            }
+            if (afterRelease) {
+                afterRelease();
+            }
+        });
+        std::unique_lock lock(state->mutex);
+        if (!state->changed.wait_for(
+                lock, tests::scaledTimeout(5s), [&] { return state->entered; })) {
+            lock.unlock();
+            release(state);
+            throw std::runtime_error("LaneOwnerBarrier owner callback did not start");
+        }
+    }
+
+    ~LaneOwnerBarrier()
+    {
+        release(state);
+        if (completionRetrieved) {
+            return;
+        }
+        const auto status = completion.wait_for(tests::scaledTimeout(5s));
+        EXPECT_EQ(status, std::future_status::ready)
+            << "LaneOwnerBarrier owner callback did not finish";
+        if (status != std::future_status::ready) {
+            return;
+        }
+        completionRetrieved = true;
+        EXPECT_NO_THROW(completion.get()) << "LaneOwnerBarrier owner callback failed";
+    }
+
+    static void release(const std::shared_ptr<State>& state)
+    {
+        std::lock_guard lock(state->mutex);
+        state->released = true;
+        state->changed.notify_all();
+    }
+
+    bool wait()
+    {
+        if (completion.wait_for(tests::scaledTimeout(5s)) != std::future_status::ready) {
+            return false;
+        }
+        completionRetrieved = true;
+        completion.get();
+        return true;
+    }
+};
+
+TEST_F(DocumentExecutionLaneTest, activeTransactionSelectionSwitchKeepsSelectedIdentity)
+{
+    auto& application = App::GetApplication();
+    auto* selected = doc();
+    auto* lane = selected->executionLane();
+    ASSERT_NE(lane, nullptr);
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const std::string otherName =
+        application.getUniqueDocumentName("lane-active-transaction-other");
+    auto* other = application.newDocument(otherName.c_str(), "testUser", flags);
+    ASSERT_NE(other, nullptr);
+    int transactionId = App::NullTransaction;
+    Base::ScopeGuard cleanup([&] {
+        static_cast<void>(application.closeDocument(otherName.c_str()));
+    });
+    application.setActiveDocument(selected);
+    auto gate = App::propertyLinkLifetimeGate(selected->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    struct SwitchState
+    {
+        std::size_t activeAccesses {0};
+        App::Document* activeAfterSwitch {nullptr};
+    };
+    auto state = std::make_shared<SwitchState>();
+    auto barrier = LaneOwnerBarrier(*lane);
+    {
+        GuiCloseDispatcher dispatcher(true);
+        std::jthread notifier([state, barrierState = barrier.state, gate, other] {
+            App::MainThreadSignalConfig::invoke(
+                [state, barrierState, gate, other] {
+                    {
+                        std::lock_guard gateLock(gate->mutex);
+                        state->activeAccesses = gate->activeAccesses;
+                    }
+                    auto& app = App::GetApplication();
+                    app.setActiveDocument(other);
+                    state->activeAfterSwitch = app.getActiveDocument();
+                    LaneOwnerBarrier::release(barrierState);
+                },
+                false);
+        });
+        notifier.join();
+        transactionId = application.setActiveTransaction(
+            App::TransactionName {.name = "selected before switch", .temporary = false});
+    }
+    LaneOwnerBarrier::release(barrier.state);
+    ASSERT_TRUE(barrier.wait());
+    EXPECT_NE(transactionId, App::NullTransaction);
+    EXPECT_EQ(state->activeAccesses, 0u);
+    EXPECT_EQ(state->activeAfterSwitch, other);
+    EXPECT_EQ(application.transactionInitiator(transactionId), selected);
+    EXPECT_EQ(selected->getBookedTransactionID(), transactionId);
+    EXPECT_EQ(other->getBookedTransactionID(), App::NullTransaction);
+    if (transactionId != App::NullTransaction
+        && application.transactionIsActive(transactionId)) {
+        EXPECT_TRUE(application.abortTransaction(transactionId));
+    }
+}
+
+TEST_F(DocumentExecutionLaneTest, activeTransactionStaleSelectionFailsClosedDuringDispatch)
+{
+    auto& application = App::GetApplication();
+    auto* selected = doc();
+    auto* lane = selected->executionLane();
+    ASSERT_NE(lane, nullptr);
+    application.setActiveDocument(selected);
+    const auto selectedIdentity = selected->collaborationIdentity();
+    auto selectedHandle =
+        App::Internal::DocumentLifetimeHandle::lookup(application, selected->getName());
+    ASSERT_TRUE(selectedHandle);
+    auto gate = App::propertyLinkLifetimeGate(selected->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    struct IdentityState
+    {
+        std::size_t activeAccesses {1};
+        std::optional<App::DocumentIdentity> advanced;
+    };
+    auto state = std::make_shared<IdentityState>();
+    auto barrier = LaneOwnerBarrier(*lane, [state, handle = *selectedHandle] {
+        auto admission = handle.admit();
+        if (!admission) {
+            return;
+        }
+        state->advanced = App::GetApplication().advanceDocumentCollaborationEpoch(
+            *admission->document(),
+            App::RecoverySnapshotSaveOptions {},
+            "active transaction identity change");
+    });
+    int transactionId = App::NullTransaction;
+    {
+        GuiCloseDispatcher dispatcher(true);
+        std::jthread notifier([state, barrierState = barrier.state, gate] {
+            App::MainThreadSignalConfig::invoke(
+                [state, barrierState, gate] {
+                    {
+                        std::lock_guard gateLock(gate->mutex);
+                        state->activeAccesses = gate->activeAccesses;
+                    }
+                    LaneOwnerBarrier::release(barrierState);
+                },
+                false);
+        });
+        notifier.join();
+        transactionId = application.setActiveTransaction(
+            App::TransactionName {.name = "stale selected identity", .temporary = false});
+        EXPECT_EQ(transactionId, App::NullTransaction);
+    }
+    LaneOwnerBarrier::release(barrier.state);
+    ASSERT_TRUE(barrier.wait());
+    ASSERT_TRUE(state->advanced.has_value());
+    EXPECT_EQ(state->advanced->instanceId, selectedIdentity.instanceId);
+    EXPECT_NE(state->advanced->lifecycleEpoch, selectedIdentity.lifecycleEpoch);
+    EXPECT_EQ(state->activeAccesses, 0u);
+    EXPECT_EQ(selected->getBookedTransactionID(), App::NullTransaction);
+    if (const int booked = selected->getBookedTransactionID();
+        booked != App::NullTransaction) {
+        EXPECT_TRUE(application.abortTransaction(booked));
+    }
+}
+
+TEST_F(DocumentExecutionLaneTest, activeTransactionClosingSelectionFailsClosedDuringDispatch)
+{
+    auto& application = App::GetApplication();
+    auto* selected = doc();
+    auto* lane = selected->executionLane();
+    ASSERT_NE(lane, nullptr);
+    application.setActiveDocument(selected);
+    auto gate = App::propertyLinkLifetimeGate(selected->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    auto barrier = LaneOwnerBarrier(*lane, [gate] {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+        gate->changed.notify_all();
+    });
+    int transactionId = App::NullTransaction;
+    {
+        GuiCloseDispatcher dispatcher(true);
+        std::jthread notifier([barrierState = barrier.state] {
+            App::MainThreadSignalConfig::invoke(
+                [barrierState] { LaneOwnerBarrier::release(barrierState); },
+                false);
+        });
+        notifier.join();
+        transactionId = application.setActiveTransaction(
+            App::TransactionName {.name = "closing selected identity", .temporary = false});
+        EXPECT_EQ(transactionId, App::NullTransaction);
+    }
+    LaneOwnerBarrier::release(barrier.state);
+    ASSERT_TRUE(barrier.wait());
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    }
+    if (transactionId != App::NullTransaction) {
+        EXPECT_TRUE(application.abortTransaction(transactionId));
+    }
+    EXPECT_EQ(selected->getBookedTransactionID(), App::NullTransaction);
 }
 
 }  // namespace
