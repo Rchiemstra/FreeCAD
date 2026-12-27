@@ -248,6 +248,11 @@ class TestHole(unittest.TestCase):
         self.assertEqual(self.Hole.HoleCutType, "Counterbore")
 
         self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.HoleCutType = "ISO 10642"
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.assertEqual(self.Hole.HoleCutType, "ISO 10642")
+
+        self.Hole.ThreadType = "ISOMetricFineProfile"
         self.assertIn("ISO 12474", self.Hole.getEnumerationsOfProperty("HoleCutType"))
         self.Hole.HoleCutType = "ISO 12474"
         self.assertEqual(self.Hole.HoleCutType, "ISO 12474")
