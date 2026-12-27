@@ -1447,6 +1447,50 @@ TEST_F(InterferenceScanTest, ordinaryGroupPathPrefixAndPenetration)
     EXPECT_TRUE(sawFolderLeaf);
 }
 
+TEST_F(InterferenceScanTest, linkGroupInSiblingFolderKeepsPartInScan)
+{
+    auto* folder = freecad_cast<App::DocumentObjectGroup*>(
+        _doc->addObject("App::DocumentObjectGroup", "Folder")
+    );
+    ASSERT_NE(folder, nullptr);
+    auto* linkGroup = _doc->addObject<App::LinkGroup>("LinkGroup");
+    ASSERT_NE(linkGroup, nullptr);
+
+    auto* part = _doc->addObject<App::Part>("PartInLinkGroup");
+    auto* solid = makeBox(_doc, "PartBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    part->addObject(solid);
+
+    auto* other = _doc->addObject<App::Part>("OtherPart");
+    other->Placement.setValue(Base::Placement(Base::Vector3d(10, 0, 0), Base::Rotation()));
+    auto* otherSolid = makeBox(_doc, "OtherBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    other->addObject(otherSolid);
+
+    linkGroup->ElementList.setValues({part});
+    folder->addObject(linkGroup);
+    _assembly->addObject(folder);
+    _assembly->addObject(part);
+    _assembly->addObject(other);
+    _doc->recompute();
+
+    // Recursive hasObject now reaches the LinkGroup member, but the scan does not
+    // descend into a LinkGroup, so the directly hosted part must not be skipped.
+    ASSERT_TRUE(folder->hasObject(part, true));
+
+    auto listed = Assembly::listInterferenceComponentOccurrences(_assembly, false);
+    bool listedPart = false;
+    for (const auto& occ : listed) {
+        if (occ.occurrencePrefix.find("PartInLinkGroup.") != std::string::npos) {
+            listedPart = true;
+        }
+    }
+    EXPECT_TRUE(listedPart);
+
+    Assembly::InterferenceScanOptions options;
+    auto result = Assembly::runInterferenceScanAllVisibleComponents(_assembly, false, options);
+    ASSERT_TRUE(result.complete);
+    EXPECT_GE(result.counts.penetrations, 1);
+}
+
 TEST_F(InterferenceScanTest, hiddenParentGroupOmitsComponentUnlessIncludeHidden)
 {
     auto* folder = freecad_cast<App::DocumentObjectGroup*>(
