@@ -90,6 +90,7 @@ add_executable(Gui_tests_run
         NavigationStylePinchTest.cpp
         NavigationStyleWheelTest.cpp
         SelectionTest.cpp
+        SelectionNestedSelectableTest.cpp
         SelectionPythonThread.cpp
         SelectionRecomputeDeletion.cpp
         SplashScreenThreadDispatch.cpp
