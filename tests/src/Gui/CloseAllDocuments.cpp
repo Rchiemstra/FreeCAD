@@ -4585,4 +4585,128 @@ TEST_F(CloseAllDocumentsTest, decisionsSurviveTwoAsynchronousSaves)
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, cancelledSaveAsIsAskedAgainAfterAsynchronousSave)
+{
+    auto* unsaved = createSynchronousDocument("RetainCancelledSaveAs");
+    ASSERT_NE(unsaved, nullptr);
+    const std::string unsavedName = unsaved->getName();
+    auto* saved = createDocument("RetainSavedAfterCancel");
+    ASSERT_NE(saved, nullptr);
+    ASSERT_NE(saved->executionLane(), nullptr);
+    saveBaseline(saved);
+    modifyDocument(saved);
+    saved->purgeTouched();
+    window->setActiveWindow(Gui::Application::Instance->getDocument(unsaved)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), unsaved);
+
+    int fileDialogs = 0;
+    QEventLoop completion;
+    SavePromptHandler prompt(
+        [&](int index, QMessageBox* box) {
+            if (index <= 2) {
+                clickPromptButton(box, QMessageBox::Save);
+                return;
+            }
+            // The save of the other document has ended and resumed the close.
+            clickPromptButton(box, QMessageBox::Cancel);
+            completion.quit();
+        },
+        [&](QDialog* dialog) {
+            if (qobject_cast<QFileDialog*>(dialog)) {
+                ++fileDialogs;
+            }
+            else {
+                ADD_FAILURE() << "Expected the Save As dialog";
+            }
+            dialog->reject();
+        });
+    const fastsignals::scoped_connection closed =
+        App::GetApplication().signalDeletedDocument.connect([&] { completion.quit(); });
+
+    runCloseAll();
+    if (prompt.prompts < 3) {
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_EQ(prompt.prompts, 3);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    expectModified(unsavedName);
+}
+
+TEST_F(CloseAllDocumentsTest, failedSaveIsAskedAgainAfterOtherAsynchronousSave)
+{
+    auto* failing = createDocument("RetainFailedSave");
+    ASSERT_NE(failing, nullptr);
+    ASSERT_NE(failing->executionLane(), nullptr);
+    const std::string failingName = failing->getName();
+    const QString folder = directory.filePath("retain-failed");
+    ASSERT_TRUE(QDir().mkpath(folder));
+    const auto path = folder + QStringLiteral("/failing.FCStd");
+    ASSERT_TRUE(failing->saveAsWithOutcome(path.toUtf8().constData(), false).succeeded());
+    modifyDocument(failing);
+    failing->purgeTouched();
+    // A file in the place of the folder makes the save fail for every user.
+    ASSERT_TRUE(QDir(folder).removeRecursively());
+    QFile blocker(folder);
+    ASSERT_TRUE(blocker.open(QIODevice::WriteOnly));
+    ASSERT_EQ(blocker.write("block"), 5);
+    blocker.close();
+    auto* saved = createDocument("RetainSavedAfterFailure");
+    ASSERT_NE(saved, nullptr);
+    ASSERT_NE(saved->executionLane(), nullptr);
+    saveBaseline(saved);
+    modifyDocument(saved);
+    saved->purgeTouched();
+    window->setActiveWindow(Gui::Application::Instance->getDocument(failing)->getActiveView());
+    ASSERT_EQ(window->activeWindow()->getAppDocument(), failing);
+
+    int failureDialogs = 0;
+    QEventLoop failure;
+    QEventLoop completion;
+    SavePromptHandler prompt(
+        [&](int index, QMessageBox* box) {
+            if (index == 1) {
+                clickPromptButton(box, QMessageBox::Save);
+                return;
+            }
+            if (index == 2) {
+                if (failureDialogs == 0) {
+                    QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &failure, &QEventLoop::quit);
+                    failure.exec();
+                }
+                clickPromptButton(box, QMessageBox::Save);
+                return;
+            }
+            clickPromptButton(box, QMessageBox::Cancel);
+            completion.quit();
+        },
+        [&](QDialog* dialog) {
+            auto* box = qobject_cast<QMessageBox*>(dialog);
+            if (!box || box->standardButtons() != (QMessageBox::Discard | QMessageBox::Cancel)) {
+                ADD_FAILURE() << "Expected the Save failed dialog";
+                dialog->reject();
+            }
+            else {
+                ++failureDialogs;
+                clickPromptButton(box, QMessageBox::Cancel);
+            }
+            failure.quit();
+        });
+    const fastsignals::scoped_connection closed =
+        App::GetApplication().signalDeletedDocument.connect([&] { completion.quit(); });
+
+    runCloseAll();
+    if (prompt.prompts < 3) {
+        QTimer::singleShot(tests::scaledTimeout(std::chrono::seconds(30)), &completion, &QEventLoop::quit);
+        completion.exec();
+    }
+
+    EXPECT_EQ(failureDialogs, 1);
+    EXPECT_EQ(prompt.prompts, 3);
+    EXPECT_EQ(App::GetApplication().getDocuments().size(), 2u);
+    expectModified(failingName);
+}
+
 }  // namespace

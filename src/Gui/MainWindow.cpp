@@ -1285,6 +1285,21 @@ void cancelPendingLaneCloses(const CloseAllAuthorization& authorization,
     }
 }
 
+// A save that was tried and does not run any more decides nothing: a saved
+// document has no changes left, a failed or cancelled one must be asked again.
+void dropFinishedSaveDecisions(CloseAllAuthorization& authorization)
+{
+    std::erase_if(authorization.entries, [](const auto& entry) {
+        if (!entry.save || !entry.applied) {
+            return false;
+        }
+        auto* guiDocument = closeAllDocumentIsLive(entry.document)
+            ? Application::Instance->getDocument(entry.document)
+            : nullptr;
+        return !guiDocument || !guiDocument->isPendingLaneClose();
+    });
+}
+
 }  // namespace
 
 void Gui::detail::moveActiveDocumentToFront(
@@ -1309,6 +1324,7 @@ bool MainWindow::resumeCloseAllDocuments()
 {
     CloseAllAuthorization authorization = std::move(d->retainedCloseAll);
     d->retainedCloseAll = {};
+    dropFinishedSaveDecisions(authorization);
     return closeAllDocuments(true, authorization);
 }
 
@@ -1359,7 +1375,8 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
             // Its completion will resume the recorded close intent.
             if (gdoc->isPendingLaneClose()) {
                 if (!entry) {
-                    setCloseAllAuthorization(authorization, doc, false, true);
+                    // A running save is no decision to discard the document.
+                    setCloseAllAuthorization(authorization, doc, true, true);
                 }
                 continue;
             }
