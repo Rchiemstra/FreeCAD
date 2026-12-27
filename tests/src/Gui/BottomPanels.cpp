@@ -183,4 +183,48 @@ TEST_F(BottomPanelsTest, toggleStateTracksBottomDockVisibilityAndArea)
     expectChecked(true, "command refresh with visible bottom dock");
 }
 
+TEST_F(BottomPanelsTest, dockVisibilityNotificationDuringWindowDestruction)
+{
+    if (!qEnvironmentVariableIsSet(childMarker)) {
+        const auto previousPlatform = qgetenv("QT_QPA_PLATFORM");
+        const bool platformWasSet = qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+        Gui::Test::expectIsolatedGuiTest(
+            QStringLiteral("BottomPanelsTest.dockVisibilityNotificationDuringWindowDestruction"),
+            QString::fromLatin1(childMarker)
+        );
+        if (platformWasSet) {
+            qputenv("QT_QPA_PLATFORM", previousPlatform);
+        }
+        else {
+            qunsetenv("QT_QPA_PLATFORM");
+        }
+        return;
+    }
+
+    auto* content = new QWidget(window);
+    testWidget = content;
+    testDock = Gui::DockWindowManager::instance()
+                   ->addDockWindow(bottomPanelDockName, content, Qt::BottomDockWidgetArea);
+    ASSERT_FALSE(testDock.isNull());
+
+    bool notified = false;
+    QObject::connect(window, &QObject::destroyed, testDock.data(), [&] {
+        EXPECT_EQ(Gui::MainWindow::getInstance(), nullptr);
+        ASSERT_FALSE(testDock.isNull());
+        notified = true;
+        testDock->visibilityChanged(false);
+        testDock->toggleViewAction()->triggered(false);
+        testDock->topLevelChanged(false);
+        testDock->dockLocationChanged(Qt::LeftDockWidgetArea);
+    });
+
+    auto* windowToDelete = window;
+    window = nullptr;  // TearDown must not access the deleted window.
+    delete windowToDelete;
+    EXPECT_TRUE(notified);
+    EXPECT_TRUE(testDock.isNull());
+    EXPECT_TRUE(testWidget.isNull());
+}
+
 }  // namespace
