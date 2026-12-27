@@ -51,6 +51,8 @@ def get_ifc_version():
 @lru_cache(maxsize=None)
 def get_ifc_products(schema):
     """Return the IFC products table for the given schema version."""
+    if schema not in ifcVersions:
+        schema = ifcVersions[0]
     with open(
         os.path.join(
             FreeCAD.getResourceDir(), "Mod", "BIM", "Presets", "ifc_products_" + schema + ".json"

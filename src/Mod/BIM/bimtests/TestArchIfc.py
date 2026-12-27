@@ -780,3 +780,29 @@ class TestArchIfc(TestArchBase.TestArchBase):
                 arch_grp.SetInt("IfcVersion", old_ifc_version)
             else:
                 arch_grp.RemInt("IfcVersion")
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_lock_ifc4x3_project_with_loose_objects_uses_ifc4_products(self):
+        """Locking an IFC4X3 project with loose objects falls back to the IFC4 products table."""
+        from nativeifc import ifc_status
+
+        ifc_file = ifcopenshell.api.run("project.create_file", version="IFC4X3")
+        ifcopenshell.api.run(
+            "root.create_entity", ifc_file, ifc_class="IfcProject", name="IFC4X3Project"
+        )
+        ifc_path = self._temp_ifc_path("ifc4x3_project.ifc")
+        ifc_file.write(ifc_path)
+
+        project = ifc_tools.create_document_object(self.document, filename=ifc_path, silent=True)
+        self.assertEqual(ifc_tools.ifc_schema_name(project.Proxy.ifcfile), "IFC4X3")
+        loose = Arch.makeWall(None, length=1000, width=200, height=3000, name="LooseWall")
+        loose_label = loose.Label
+        self.document.recompute()
+
+        ifc_status.lock_document()
+
+        self.assertEqual(self.document.Schema, "IFC4X3")
+        locked_file = self.document.Proxy.ifcfile
+        self.assertEqual(ifc_tools.ifc_schema_name(locked_file), "IFC4X3")
+        walls = locked_file.by_type("IfcWall")
+        self.assertEqual([wall.Name for wall in walls], [loose_label])
