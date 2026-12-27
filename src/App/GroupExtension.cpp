@@ -29,6 +29,7 @@
 #include "Document.h"
 #include "GeoFeatureGroupExtension.h"
 #include "GroupExtensionPy.h"
+#include "Link.h"
 
 
 using namespace App;
@@ -203,11 +204,24 @@ DocumentObject* GroupExtension::getObject(const char* Name) const
 
 bool GroupExtension::hasObject(const DocumentObject* obj, bool recursive) const
 {
+    return hasObject(obj, recursive, true);
+}
+
+bool GroupExtension::hasObject(
+    const DocumentObject* obj,
+    bool recursive,
+    bool followLinks
+) const
+{
     if (obj == getExtendedObject()) {
         return false;
     }
 
     try {
+        std::vector<const DocumentObject*> history;
+        if (recursive) {
+            history.push_back(getExtendedObject());
+        }
         const std::vector<DocumentObject*>& grp = Group.getValues();
         for (auto child : grp) {
 
@@ -222,15 +236,8 @@ bool GroupExtension::hasObject(const DocumentObject* obj, bool recursive) const
                 throw Base::RuntimeError(
                     "Cyclic dependencies detected: Search cannot be performed");
             }
-            if (recursive && child->hasExtension(GroupExtension::getExtensionClassTypeId())) {
-                App::GroupExtension* subGroup = static_cast<App::GroupExtension*>(
-                    child->getExtension(GroupExtension::getExtensionClassTypeId()));
-                std::vector<const GroupExtension*> history;
-                history.push_back(this);
-
-                if (subGroup->recursiveHasObject(obj, subGroup, history)) {
-                    return true;
-                }
+            if (recursive && recursiveHasObject(obj, child, history, followLinks)) {
+                return true;
             }
         }
 
@@ -242,43 +249,69 @@ bool GroupExtension::hasObject(const DocumentObject* obj, bool recursive) const
     }
 }
 
-bool GroupExtension::recursiveHasObject(const DocumentObject* obj,
-                                        const GroupExtension* group,
-                                        std::vector<const GroupExtension*> history) const
+bool GroupExtension::recursiveHasObject(
+    const DocumentObject* obj,
+    const DocumentObject* child,
+    std::vector<const DocumentObject*>& history,
+    bool followLinks
+)
 {
-
-    // the purpose is to prevent infinite recursion when groups form a cyclic graph. To do this
-    // we store every group we processed on the current leave of the tree, and if we reach an
-    // already processed group we know that it not really is a tree but a cycle.
-    history.push_back(this);
-
-    // we use hasObject with out recursion to allow override in derived classes
-    if (group->hasObject(obj, false)) {
-        return true;
+    const auto* group = child->getExtensionByType<GroupExtension>(true);
+    const auto* link = followLinks ? child->getExtensionByType<LinkBaseExtension>(true) : nullptr;
+    if (!group && !link) {
+        return false;
     }
 
-    // we checked for the searched object already with hasObject and did not find it, now we need to
-    // do the same for all subgroups
-    for (auto child : group->Group.getValues()) {
+    // the purpose is to prevent infinite recursion when groups or links form a cyclic graph. To do
+    // this we store every container we processed on the current branch of the tree, and if we reach
+    // an already processed container we know that it is not a tree but a cycle.
+    if (std::ranges::find(history, child) != history.end()) {
+        throw Base::RuntimeError("Cyclic dependencies detected: Search cannot be performed");
+    }
 
-        if (!child) {
-            continue;
+    history.push_back(child);
+
+    if (group) {
+        // we use hasObject without recursion to allow override in derived classes
+        if (group->hasObject(obj, false)) {
+            return true;
         }
 
-        if (child->hasExtension(GroupExtension::getExtensionClassTypeId())) {
-
-            auto ext = child->getExtensionByType<GroupExtension>();
-
-            if (std::ranges::find(history, ext) != history.end()) {
-                throw Base::RuntimeError(
-                    "Cyclic dependencies detected: Search cannot be performed");
+        // we checked for the searched object already with hasObject and did not find it, now we
+        // need to do the same for all subgroups and link children
+        for (auto subChild : group->Group.getValues()) {
+            if (!subChild) {
+                continue;
             }
-
-            if (recursiveHasObject(obj, ext, history)) {
+            if (recursiveHasObject(obj, subChild, history, followLinks)) {
                 return true;
             }
         }
     }
+
+    if (link) {
+        if (const auto* plainGroup = link->linkedPlainGroup()) {
+            if (recursiveHasObject(
+                    obj,
+                    plainGroup->getExtendedObject(),
+                    history,
+                    followLinks
+                )) {
+                return true;
+            }
+        }
+
+        for (auto element : link->_getElementListValue()) {
+            if (!element) {
+                continue;
+            }
+            if (element == obj || recursiveHasObject(obj, element, history, followLinks)) {
+                return true;
+            }
+        }
+    }
+
+    history.pop_back();
     return false;
 }
 

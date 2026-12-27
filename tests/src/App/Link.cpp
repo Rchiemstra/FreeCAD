@@ -22,6 +22,8 @@
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/Link.h>
+#include <App/Origin.h>
+#include <App/Part.h>
 #include <Base/Placement.h>
 #include <Base/Vector3D.h>
 
@@ -875,4 +877,153 @@ TEST_F(LinkTest, xlinkRegistryReaderDuringDocumentClose)
     }
     finish();
     EXPECT_GT(reads.load(), 0u);
+}
+
+TEST_F(LinkTest, groupHasObjectFindsLinkElements)
+{
+    auto* part = _doc->addObject<App::Part>("Part");
+    auto* target = _doc->addObject("App::DocumentObject", "Target");
+    auto* unrelated = _doc->addObject("App::DocumentObject", "Unrelated");
+    auto* link = addLink(_doc);
+    link->LinkedObject.setValue(target);
+    link->ElementCount.setValue(2);
+    link->ShowElement.setValue(true);
+    part->addObject(link);
+
+    // Also place a link array inside a nested subgroup to exercise recursive group -> link lookup.
+    auto* subGroup = _doc->addObject<App::DocumentObjectGroup>("SubGroup");
+    auto* nestedLink = addLink(_doc);
+    nestedLink->LinkedObject.setValue(target);
+    nestedLink->ElementCount.setValue(2);
+    nestedLink->ShowElement.setValue(true);
+    subGroup->addObject(nestedLink);
+    part->addObject(subGroup);
+
+    _doc->recompute();
+
+    const auto elements = link->ElementList.getValues();
+    ASSERT_EQ(elements.size(), 2u);
+    ASSERT_NE(elements[0], nullptr);
+    ASSERT_NE(elements[1], nullptr);
+    EXPECT_TRUE(elements[0]->isDerivedFrom<App::LinkElement>());
+
+    EXPECT_FALSE(part->hasObject(elements[0], false));
+    EXPECT_TRUE(part->hasObject(elements[0], true));
+    EXPECT_TRUE(part->hasObject(elements[1], true));
+    EXPECT_FALSE(part->hasObject(target, true));
+    EXPECT_FALSE(part->hasObject(unrelated, true));
+
+    const auto nestedElements = nestedLink->ElementList.getValues();
+    ASSERT_EQ(nestedElements.size(), 2u);
+    ASSERT_NE(nestedElements[0], nullptr);
+    EXPECT_FALSE(part->hasObject(nestedElements[0], false));
+    EXPECT_TRUE(part->hasObject(nestedElements[0], true));
+}
+
+TEST_F(LinkTest, groupHasObjectFindsLinkGroupMembers)
+{
+    auto* part = _doc->addObject<App::Part>("Part");
+    auto* linkGroup = _doc->addObject<App::LinkGroup>("LinkGroup");
+    auto* member = _doc->addObject("App::DocumentObject", "Member");
+    auto* nestedLinkGroup = _doc->addObject<App::LinkGroup>("NestedLinkGroup");
+    auto* deepMember = _doc->addObject("App::DocumentObject", "DeepMember");
+    auto* subPart = _doc->addObject<App::Part>("SubPart");
+    auto* subPartMember = _doc->addObject("App::DocumentObject", "SubPartMember");
+    auto* unrelated = _doc->addObject("App::DocumentObject", "Unrelated");
+
+    nestedLinkGroup->ElementList.setValues({deepMember});
+    subPart->addObject(subPartMember);
+    linkGroup->ElementList.setValues({member, nestedLinkGroup, subPart});
+    part->addObject(linkGroup);
+    _doc->recompute();
+
+    EXPECT_FALSE(part->hasObject(member, false));
+    EXPECT_TRUE(part->hasObject(member, true));
+    EXPECT_TRUE(part->hasObject(deepMember, true));
+    EXPECT_TRUE(part->hasObject(subPartMember, true));
+    ASSERT_NE(subPart->Origin.getValue(), nullptr);
+    EXPECT_TRUE(part->hasObject(subPart->getOrigin(), true));
+    EXPECT_FALSE(part->hasObject(unrelated, true));
+    EXPECT_FALSE(part->hasObject(nullptr, true));
+}
+
+TEST_F(LinkTest, groupHasObjectFindsLinkedPlainGroupMembers)
+{
+    auto* part = _doc->addObject<App::Part>("Part");
+    auto* plainGroup = _doc->addObject<App::DocumentObjectGroup>("PlainGroup");
+    auto* plainMember = _doc->addObject("App::DocumentObject", "PlainMember");
+    auto* nestedPart = _doc->addObject<App::Part>("NestedPart");
+    auto* nestedPartMember = _doc->addObject("App::DocumentObject", "NestedPartMember");
+    auto* externalPart = _doc->addObject<App::Part>("ExternalPart");
+    auto* externalPartChild = _doc->addObject("App::DocumentObject", "ExternalPartChild");
+    auto* afterLinks = _doc->addObject("App::DocumentObject", "AfterLinks");
+    auto* unrelated = _doc->addObject("App::DocumentObject", "Unrelated");
+
+    nestedPart->addObject(nestedPartMember);
+    plainGroup->addObject(plainMember);
+    plainGroup->addObject(nestedPart);
+    externalPart->addObject(externalPartChild);
+
+    auto* link1 = addLink(_doc);
+    link1->LinkedObject.setValue(plainGroup);
+    auto* link2 = addLink(_doc);
+    link2->LinkedObject.setValue(plainGroup);
+    auto* linkToPart = addLink(_doc);
+    linkToPart->LinkedObject.setValue(externalPart);
+
+    // Two links referencing the same plain group form a diamond DAG, not a cycle.
+    part->addObject(link1);
+    part->addObject(link2);
+    part->addObject(linkToPart);
+    part->addObject(afterLinks);
+    _doc->recompute();
+
+    EXPECT_FALSE(part->hasObject(plainMember, false));
+    EXPECT_TRUE(part->hasObject(plainMember, true));
+    EXPECT_TRUE(part->hasObject(nestedPartMember, true));
+    ASSERT_NE(nestedPart->Origin.getValue(), nullptr);
+    EXPECT_TRUE(part->hasObject(nestedPart->getOrigin(), true));
+    EXPECT_TRUE(part->hasObject(afterLinks, true));
+    EXPECT_FALSE(part->hasObject(plainGroup, true));
+    EXPECT_FALSE(part->hasObject(externalPartChild, true));
+    EXPECT_FALSE(part->hasObject(unrelated, true));
+}
+
+TEST_F(LinkTest, groupHasObjectDetectsCyclesAcrossLinksAndGroups)
+{
+    auto* part = _doc->addObject<App::Part>("Part");
+    auto* lg1 = _doc->addObject<App::LinkGroup>("CycleLinkGroup1");
+    auto* lg2 = _doc->addObject<App::LinkGroup>("CycleLinkGroup2");
+    auto* member = _doc->addObject("App::DocumentObject", "CycleMember");
+    auto* unrelated = _doc->addObject("App::DocumentObject", "CycleUnrelated");
+
+    lg2->ElementList.setValues({member});
+    lg1->ElementList.setValues({lg2});
+    part->addObject(lg1);
+    EXPECT_TRUE(part->hasObject(member, true));
+
+    // Close the LinkGroup cycle: part -> lg1 -> lg2 -> lg1
+    lg2->ElementList.setValues({member, lg1});
+    EXPECT_TRUE(part->hasObject(member, true));
+    EXPECT_FALSE(part->hasObject(unrelated, true));
+
+    // Mixed plain group <-> Link cycle: plainGroup -> selfLink -> plainGroup
+    auto* plainGroup = _doc->addObject<App::DocumentObjectGroup>("CyclePlainGroup");
+    auto* selfLink = addLink(_doc);
+    plainGroup->addObject(selfLink);
+    selfLink->LinkedObject.setValue(plainGroup);
+    EXPECT_FALSE(plainGroup->hasObject(unrelated, true));
+
+    // Part -> LinkGroup -> Part cycle
+    auto* part2 = _doc->addObject<App::Part>("CyclePart2");
+    auto* lgBack = _doc->addObject<App::LinkGroup>("CycleLinkGroupBack");
+    lgBack->ElementList.setValues({part2});
+    part2->addObject(lgBack);
+    EXPECT_FALSE(part2->hasObject(unrelated, true));
+
+    // Clear cyclic links before document teardown.
+    lg2->ElementList.setValues({});
+    lg1->ElementList.setValues({});
+    lgBack->ElementList.setValues({});
+    selfLink->LinkedObject.setValue(nullptr);
 }

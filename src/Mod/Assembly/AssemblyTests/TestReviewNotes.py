@@ -1399,9 +1399,9 @@ class TestReviewNotes(_ReviewNotesTestBase):
         self.assertGreaterEqual(len(elements), 1, operation)
         elem = elements[0]
         self.assertEqual(elem.TypeId, "App::LinkElement", operation)
-        self.assertFalse(
+        self.assertTrue(
             self.assembly.hasObject(elem, True),
-            "{}: precondition — hasObject must miss LinkElements".format(operation),
+            "{}: recursive hasObject must detect LinkElements".format(operation),
         )
 
         # Selection-style path: Assembly + LinkElement name.

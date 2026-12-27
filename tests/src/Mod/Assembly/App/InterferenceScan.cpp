@@ -1447,6 +1447,126 @@ TEST_F(InterferenceScanTest, ordinaryGroupPathPrefixAndPenetration)
     EXPECT_TRUE(sawFolderLeaf);
 }
 
+TEST_F(InterferenceScanTest, linkGroupInSiblingFolderKeepsPartInScan)
+{
+    auto* folder = freecad_cast<App::DocumentObjectGroup*>(
+        _doc->addObject("App::DocumentObjectGroup", "Folder")
+    );
+    ASSERT_NE(folder, nullptr);
+    auto* linkGroup = _doc->addObject<App::LinkGroup>("LinkGroup");
+    ASSERT_NE(linkGroup, nullptr);
+
+    auto* part = _doc->addObject<App::Part>("PartInLinkGroup");
+    auto* solid = makeBox(_doc, "PartBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    part->addObject(solid);
+
+    auto* other = _doc->addObject<App::Part>("OtherPart");
+    other->Placement.setValue(Base::Placement(Base::Vector3d(10, 0, 0), Base::Rotation()));
+    auto* otherSolid = makeBox(_doc, "OtherBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    other->addObject(otherSolid);
+
+    linkGroup->ElementList.setValues({part});
+    folder->addObject(linkGroup);
+    _assembly->addObject(folder);
+    _assembly->addObject(part);
+    _assembly->addObject(other);
+    _doc->recompute();
+
+    // Recursive hasObject now reaches the LinkGroup member, but the scan does not
+    // descend into a LinkGroup, so the directly hosted part must not be skipped.
+    ASSERT_TRUE(folder->hasObject(part, true));
+
+    auto listed = Assembly::listInterferenceComponentOccurrences(_assembly, false);
+    bool listedPart = false;
+    for (const auto& occ : listed) {
+        if (occ.occurrencePrefix.find("PartInLinkGroup.") != std::string::npos) {
+            listedPart = true;
+        }
+    }
+    EXPECT_TRUE(listedPart);
+
+    Assembly::InterferenceScanOptions options;
+    auto result = Assembly::runInterferenceScanAllVisibleComponents(_assembly, false, options);
+    ASSERT_TRUE(result.complete);
+    EXPECT_GE(result.counts.penetrations, 1);
+}
+
+TEST_F(InterferenceScanTest, linkToExternalGroupInSiblingFolderKeepsPartInScan)
+{
+    auto* externalGroup = freecad_cast<App::DocumentObjectGroup*>(
+        _doc->addObject("App::DocumentObjectGroup", "ExternalGroup")
+    );
+    ASSERT_NE(externalGroup, nullptr);
+    auto* folder = freecad_cast<App::DocumentObjectGroup*>(
+        _doc->addObject("App::DocumentObjectGroup", "Folder")
+    );
+    ASSERT_NE(folder, nullptr);
+    auto* linkToGroup = freecad_cast<App::Link*>(
+        _doc->addObject("App::Link", "LinkToExternalGroup")
+    );
+    ASSERT_NE(linkToGroup, nullptr);
+
+    auto* part = _doc->addObject<App::Part>("SharedPart");
+    auto* solid = makeBox(_doc, "PartBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    part->addObject(solid);
+
+    auto* other = _doc->addObject<App::Part>("OtherPart");
+    other->Placement.setValue(Base::Placement(Base::Vector3d(10, 0, 0), Base::Rotation()));
+    auto* otherSolid = makeBox(_doc, "OtherBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    other->addObject(otherSolid);
+
+    // Part belongs both to a plain group outside the assembly and directly to
+    // the assembly. A sibling folder holds a moved App::Link to that external
+    // group so only the direct part overlaps OtherPart.
+    externalGroup->addObject(part);
+    linkToGroup->setLink(-1, externalGroup);
+    linkToGroup->LinkPlacement.setValue(
+        Base::Placement(Base::Vector3d(100, 0, 0), Base::Rotation())
+    );
+    folder->addObject(linkToGroup);
+    _assembly->addObject(folder);
+    _assembly->addObject(part);
+    _assembly->addObject(other);
+    _doc->recompute();
+
+    ASSERT_TRUE(externalGroup->hasObject(part, false));
+    ASSERT_TRUE(_assembly->hasObject(part, false));
+    ASSERT_TRUE(folder->hasObject(part, true));
+
+    auto listed = Assembly::listInterferenceComponentOccurrences(_assembly, false);
+    bool listedDirectPart = false;
+    bool listedLinkedPart = false;
+    for (const auto& occ : listed) {
+        if (occ.occurrencePrefix == "SharedPart.") {
+            listedDirectPart = true;
+        }
+        if (occ.occurrencePrefix == "Folder.LinkToExternalGroup.") {
+            listedLinkedPart = true;
+        }
+    }
+    EXPECT_TRUE(listedDirectPart);
+    EXPECT_TRUE(listedLinkedPart);
+
+    Assembly::InterferenceScanOptions options;
+    auto result = Assembly::runInterferenceScanAllVisibleComponents(_assembly, false, options);
+    ASSERT_TRUE(result.complete);
+    EXPECT_GE(result.counts.penetrations, 1);
+
+    bool sawDirectPenetration = false;
+    for (const auto& pair : result.pairs) {
+        if (pair.detection.kind != Part::InterferenceKind::Penetration) {
+            continue;
+        }
+        const auto& a = result.leaves[pair.leafIndexA].occurrenceSubName;
+        const auto& b = result.leaves[pair.leafIndexB].occurrenceSubName;
+        if ((a.rfind("SharedPart.", 0) == 0 && b.rfind("OtherPart.", 0) == 0)
+            || (b.rfind("SharedPart.", 0) == 0 && a.rfind("OtherPart.", 0) == 0)) {
+            sawDirectPenetration = true;
+        }
+    }
+    EXPECT_TRUE(sawDirectPenetration);
+}
+
 TEST_F(InterferenceScanTest, hiddenParentGroupOmitsComponentUnlessIncludeHidden)
 {
     auto* folder = freecad_cast<App::DocumentObjectGroup*>(
@@ -1920,6 +2040,53 @@ TEST_F(InterferenceScanTest, emptyOrSingleComponentInvalidOptionsAndCancel)
     cancel.store(true);
     auto r6 = Assembly::runInterferenceScanAllVisibleComponents(_assembly, false, cancelled);
     EXPECT_TRUE(r6.cancelled);
+}
+
+TEST_F(InterferenceScanTest, selectedPairIgnoresEarlierPartLinkToGroup)
+{
+    auto* externalGroup = _doc->addObject<App::DocumentObjectGroup>("ExternalSelectionGroup");
+    auto* earlier = _doc->addObject<App::Part>("EarlierPart");
+    auto* link = _doc->addObject<App::Link>("SelectionGroupLink");
+    auto* array = _doc->addObject<App::Link>("EarlierArray");
+    auto* picked = _doc->addObject<App::Part>("PickedPart");
+    auto* other = _doc->addObject<App::Part>("OtherSelectedPart");
+    auto* child = makeBox(_doc, "EarlierChild", Base::Vector3d(), 10, 10, 10);
+    externalGroup->addObject(picked);
+    link->setLink(-1, externalGroup);
+    earlier->addObject(link);
+    earlier->addObject(child);
+    array->setLink(-1, earlier);
+    array->ShowElement.setValue(true);
+    array->ElementCount.setValue(2);
+    _assembly->addObject(array);
+    _assembly->addObject(earlier);
+    _assembly->addObject(picked);
+    _assembly->addObject(other);
+    _doc->recompute();
+
+    ASSERT_TRUE(externalGroup->hasObject(picked, false));
+    ASSERT_TRUE(_assembly->hasObject(picked, false));
+    ASSERT_TRUE(earlier->hasObject(picked, true));
+    ASSERT_EQ(array->ElementList.getSize(), 2);
+    auto* element = freecad_cast<App::LinkElement*>(array->ElementList.getValues()[0]);
+    ASSERT_NE(element, nullptr);
+
+    const auto scope
+        = Assembly::resolveInterferenceSelectionScope(_assembly, {{picked, {}}, {other, {}}});
+    ASSERT_EQ(scope.mode, Assembly::InterferenceScanScopeMode::SelectedPair);
+    EXPECT_EQ(scope.first.component, picked);
+    EXPECT_EQ(scope.first.occurrencePrefix, "PickedPart.");
+    EXPECT_EQ(scope.second.component, other);
+    EXPECT_EQ(scope.second.occurrencePrefix, "OtherSelectedPart.");
+
+    const auto childScope
+        = Assembly::resolveInterferenceSelectionScope(_assembly, {{child, {}}, {other, {}}});
+    ASSERT_EQ(childScope.mode, Assembly::InterferenceScanScopeMode::SelectedPair);
+    EXPECT_EQ(
+        childScope.first.occurrencePrefix,
+        std::string("EarlierArray.") + element->getNameInDocument() + "."
+    );
+    EXPECT_EQ(childScope.second.component, other);
 }
 
 TEST_F(InterferenceScanTest, selectionCardinalityExactTwoSubelements)

@@ -98,6 +98,11 @@ public:
      */
     virtual bool hasObject(const DocumentObject* obj, bool recursive = false) const;
     /**
+     * Checks whether the object \a obj is part of this group, optionally without
+     * descending into links.
+     */
+    bool hasObject(const DocumentObject* obj, bool recursive, bool followLinks) const;
+    /**
      * Checks whether this group object is a child (or sub-child if enabled)
      * of the given group object.
      */
@@ -145,11 +150,14 @@ public:
 private:
     void removeObjectFromDocument(DocumentObject*);
     // This function stores the already searched objects to prevent infinite recursion in case of a
-    // cyclic group graph It throws an exception of type Base::RuntimeError if a cyclic dependency
-    // is detected.
-    bool recursiveHasObject(const DocumentObject* obj,
-                            const GroupExtension* group,
-                            std::vector<const GroupExtension*> history) const;
+    // cyclic group or link graph. It throws an exception of type Base::RuntimeError if a cyclic
+    // dependency is detected.
+    static bool recursiveHasObject(
+        const DocumentObject* obj,
+        const DocumentObject* child,
+        std::vector<const DocumentObject*>& history,
+        bool followLinks
+    );
 
     // for tracking children visibility
     void slotChildChanged(const App::DocumentObject&, const App::Property&);
