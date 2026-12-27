@@ -10,9 +10,64 @@ import Part
 from PySide import QtCore, QtGui
 
 from SketcherTests.GuiTestCase import SketcherGuiTestCase
+from Test.GuiRecompute import wait_for_mutation_ready
 
 
 class TestSketchReferenceRepairGui(SketcherGuiTestCase):
+    def test_delete_group_constraint_and_selected_geometry(self):
+        import Sketcher
+
+        sketch = self.make_solver_update_fixture()
+        sketch.toggleConstruction(0)
+        sketch.addGeometry(Part.LineSegment(App.Vector(30, 0, 0), App.Vector(40, 0, 0)), False)
+        sketch.addGeometry(Part.LineSegment(App.Vector(50, 0, 0), App.Vector(60, 0, 0)), False)
+        sketch.addGeometry(Part.LineSegment(App.Vector(70, 0, 0), App.Vector(80, 0, 0)), False)
+        sketch.addConstraint([Sketcher.Constraint("Group", [0, 0, 1, 0])])
+        self.recompute_gui_document()
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(sketch, "Constraint1")
+        Gui.Selection.addSelection(sketch, "Edge3")
+        Gui.Selection.addSelection(sketch, "RootPoint")
+        Gui.runCommand("Std_Delete")
+        wait_for_mutation_ready(self.doc)
+        self.assertEqual(sketch.GeometryCount, 2)
+        self.assertEqual([round(g.StartPoint.x) for g in sketch.Geometry], [30, 70])
+
+    def test_delete_group_constraint_and_selected_frame(self):
+        import Sketcher
+
+        sketch = self.make_solver_update_fixture()
+        sketch.toggleConstruction(0)
+        sketch.addGeometry(Part.LineSegment(App.Vector(30, 0, 0), App.Vector(40, 0, 0)), False)
+        sketch.addGeometry(Part.LineSegment(App.Vector(50, 0, 0), App.Vector(60, 0, 0)), False)
+        sketch.addConstraint([Sketcher.Constraint("Group", [0, 0, 1, 0])])
+        self.recompute_gui_document()
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(sketch, "Constraint1")
+        Gui.Selection.addSelection(sketch, "Edge1")
+        Gui.runCommand("Std_Delete")
+        wait_for_mutation_ready(self.doc)
+        self.assertEqual(sketch.GeometryCount, 1)
+        self.assertAlmostEqual(sketch.Geometry[0].StartPoint.x, 50)
+
+    def test_delete_group_constraint_and_selected_vertex(self):
+        import Sketcher
+
+        sketch = self.make_solver_update_fixture()
+        sketch.toggleConstruction(0)
+        sketch.addGeometry(Part.LineSegment(App.Vector(30, 0, 0), App.Vector(40, 0, 0)), False)
+        sketch.addGeometry(Part.LineSegment(App.Vector(30, 0, 0), App.Vector(30, 10, 0)), False)
+        sketch.addConstraint([Sketcher.Constraint("Group", [0, 0, 1, 0]),
+                              Sketcher.Constraint("Coincident", 1, 1, 2, 1)])
+        self.recompute_gui_document()
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(sketch, "Constraint1")
+        Gui.Selection.addSelection(sketch, "Vertex5")
+        Gui.runCommand("Std_Delete")
+        wait_for_mutation_ready(self.doc)
+        self.assertEqual(sketch.GeometryCount, 2)
+        self.assertFalse(any(c.Type == "Coincident" for c in sketch.Constraints))
+
     def test_command_preview_cancel(self):
         Gui.activateWorkbench("SketcherWorkbench")
         import SketchReferenceRepairGui as repair_gui
@@ -1231,9 +1286,17 @@ class TestSketchReferenceRepairGui(SketcherGuiTestCase):
         sketch.delConstraint(0)
         sketch.solve()
         self.flush_gui(100)
-        self.assertEqual(len(self.scene_points("PointsCoordinate0")), 5)
+        self.assertEqual(sketch.GeometryCount, 1)
+        arc = sketch.Geometry[0]
+        self.assertIsInstance(arc, Part.ArcOfCircle)
+        points = self.scene_points("PointsCoordinate0")
+        self.assertEqual(len(points), 3)
+        for point in (arc.Center, arc.StartPoint, arc.EndPoint):
+            self.assertTrue(any(abs(x - point.x) < 1e-5 and abs(y - point.y) < 1e-5
+                                for x, y in points), points)
         self.assertEqual(self.edit_scene_node("InformationGroup").getNumChildren(), 1)
-        self.assertFalse(elements.item(1).isHidden())
+        self.assertEqual(elements.count(), 1)
+        self.assertFalse(elements.item(0).isHidden())
 
     def test_temporary_drag_geometry_reaches_scene_before_release(self):
         sketch = self.make_solver_update_fixture()
