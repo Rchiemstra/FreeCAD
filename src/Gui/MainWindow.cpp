@@ -376,6 +376,8 @@ struct MainWindowP
     ParameterGrp::handle hGrp;
     bool _restoring = false;
     QTime _showNormal;
+    // Save decisions of a Close All request that waits for an asynchronous save.
+    CloseAllAuthorization retainedCloseAll;
     void restoreWindowState(const QByteArray&);
 };
 
@@ -1303,6 +1305,21 @@ bool dropEndedLaneSaves(CloseAllAuthorization& authorization)
            }) > 0;
 }
 
+// A save that was tried and does not run any more decides nothing: a saved
+// document has no changes left, a failed or cancelled one must be asked again.
+void dropFinishedSaveDecisions(CloseAllAuthorization& authorization)
+{
+    std::erase_if(authorization.entries, [](const auto& entry) {
+        if (!entry.save) {
+            return false;
+        }
+        auto* guiDocument = closeAllDocumentIsLive(entry.document)
+            ? Application::Instance->getDocument(entry.document)
+            : nullptr;
+        return !guiDocument || !guiDocument->isPendingLaneClose();
+    });
+}
+
 }  // namespace
 
 void Gui::detail::moveActiveDocumentToFront(
@@ -1321,6 +1338,14 @@ bool MainWindow::closeAllDocuments(bool close)
     return closeAllDocuments(close, authorization);
 }
 
+bool MainWindow::resumeCloseAllDocuments()
+{
+    CloseAllAuthorization authorization = std::move(d->retainedCloseAll);
+    d->retainedCloseAll = {};
+    dropFinishedSaveDecisions(authorization);
+    return closeAllDocuments(true, authorization);
+}
+
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
 {
     // Admit one Close All request before any prompt or save. A nested call from
@@ -1329,6 +1354,8 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         return false;
     }
     d->closeAllAdmitted = true;
+    // A new request supersedes the decisions of an earlier waiting request.
+    d->retainedCloseAll = {};
     auto releaseAdmission = qScopeGuard([this] {
         d->closeAllAdmitted = false;
         d->closeResumeDeferred = false;
@@ -1337,6 +1364,13 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
     auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
         cancelPendingLaneCloses(authorization, laneCloseKind);
     });
+    // The request waits for an asynchronous save: its completion resumes with
+    // the decisions made so far, which stay valid until then.
+    const auto keepDecisionsForResume = [this, close, &authorization] {
+        if (close) {
+            d->retainedCloseAll = authorization;
+        }
+    };
     int failedSaves = 0;
     bool repeat = true;
 
@@ -1566,6 +1600,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                 continue;
             }
             cancelPendingOnRefusal.dismiss();
+            keepDecisionsForResume();
             return false;
         }
 
@@ -1582,6 +1617,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                         break;
                     }
                     cancelPendingOnRefusal.dismiss();
+                    keepDecisionsForResume();
                     return false;
                 }
             }
