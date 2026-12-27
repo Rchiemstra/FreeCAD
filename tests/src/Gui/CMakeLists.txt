@@ -71,6 +71,7 @@ add_executable(Gui_tests_run
         StyleParameters/ColorShadingTest.cpp
         InputHintTest.cpp
         MainWindow.cpp
+        MenuShortcuts.cpp
         MDIViewSmallArea.cpp
         TreeDocumentRename.cpp
         TreeWidgetDestruction.cpp
