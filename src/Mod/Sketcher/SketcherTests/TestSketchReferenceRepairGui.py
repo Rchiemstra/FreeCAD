@@ -1231,9 +1231,17 @@ class TestSketchReferenceRepairGui(SketcherGuiTestCase):
         sketch.delConstraint(0)
         sketch.solve()
         self.flush_gui(100)
-        self.assertEqual(len(self.scene_points("PointsCoordinate0")), 5)
+        self.assertEqual(sketch.GeometryCount, 1)
+        arc = sketch.Geometry[0]
+        self.assertIsInstance(arc, Part.ArcOfCircle)
+        points = self.scene_points("PointsCoordinate0")
+        self.assertEqual(len(points), 3)
+        for point in (arc.Center, arc.StartPoint, arc.EndPoint):
+            self.assertTrue(any(abs(x - point.x) < 1e-5 and abs(y - point.y) < 1e-5
+                                for x, y in points), points)
         self.assertEqual(self.edit_scene_node("InformationGroup").getNumChildren(), 1)
-        self.assertFalse(elements.item(1).isHidden())
+        self.assertEqual(elements.count(), 1)
+        self.assertFalse(elements.item(0).isHidden())
 
     def test_temporary_drag_geometry_reaches_scene_before_release(self):
         sketch = self.make_solver_update_fixture()
