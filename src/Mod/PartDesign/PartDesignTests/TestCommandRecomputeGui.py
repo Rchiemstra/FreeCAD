@@ -312,6 +312,175 @@ class TestCommandRecomputeGui(unittest.TestCase):
             self.assertIn(feature, body.Group)
             self.assertNotIn("Invalid", feature.State, feature.getStatusString())
 
+    def testDirectMirrorPlaneSelection(self):
+        foreign_doc, foreign_body = self._new_body("ForeignMirrorPlane")
+        self.addCleanup(self._close_document, foreign_doc)
+        foreign_plane = next(
+            obj for obj in foreign_body.Origin.OriginFeatures if obj.TypeId == "App::Plane"
+        )
+        recompute_document(foreign_doc)
+        doc, body = self._new_body("DirectMirrorPlane")
+        settled = False
+        try:
+            base = body.newObject("PartDesign::AdditiveBox", "Base")
+            base.Length = base.Width = base.Height = 10
+            recompute_document(doc)
+            feature = self._run_command(doc, body, "PartDesign_Mirrored", "Mirrored", [base])
+            self._assert_feature(doc, body, feature, 2000)
+
+            default_plane = feature.MirrorPlane[0]
+            planes = [obj for obj in body.Origin.OriginFeatures if obj.TypeId == "App::Plane"]
+            plane = next(obj for obj in planes if obj.Name == "XZ_Plane")
+            if plane == default_plane:
+                plane = next(obj for obj in planes if obj.Name == "YZ_Plane")
+            unrelated = next(obj for obj in body.Origin.OriginFeatures if obj.TypeId == "App::Line")
+            self.assertTrue(plane.ViewObject.isVisible())
+            self.assertNotEqual(plane, default_plane)
+
+            Gui.Selection.clearSelection()
+            Gui.Selection.addSelection(unrelated)
+            self.assertIn(unrelated, Gui.Selection.getSelection())
+            self.assertEqual(feature.MirrorPlane[0], default_plane)
+            self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+
+            Gui.Selection.clearSelection()
+            Gui.Selection.addSelection(foreign_plane)
+            self.assertIn(foreign_plane, Gui.Selection.getSelection(foreign_doc.Name))
+            self.assertEqual(feature.MirrorPlane[0], default_plane)
+            self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+
+            loop = QtCore.QEventLoop()
+            timeout = QtCore.QTimer()
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(loop.quit)
+            recomputed = threading.Event()
+
+            class RecomputeObserver:
+                def slotRecomputedObject(self, obj):
+                    if obj == feature:
+                        recomputed.set()
+                        loop.quit()
+
+            observer = RecomputeObserver()
+            App.addDocumentObserver(observer)
+            try:
+                Gui.Selection.clearSelection()
+                Gui.Selection.addSelection(plane)
+                self.assertIn(plane, Gui.Selection.getSelection())
+                self.assertEqual(feature.MirrorPlane[0], plane)
+                self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+                if not recomputed.is_set():
+                    timeout.start(10000)
+                    loop.exec_()
+                self.assertTrue(recomputed.is_set(), "mirror preview did not recompute")
+            finally:
+                timeout.stop()
+                App.removeDocumentObserver(observer)
+
+            self._assert_feature(doc, body, feature, 2000)
+            bounds = feature.Shape.BoundBox
+            if plane.Name == "XZ_Plane":
+                self.assertAlmostEqual(bounds.YMin, -10)
+                self.assertAlmostEqual(bounds.XMin, 0)
+            else:
+                self.assertAlmostEqual(bounds.XMin, -10)
+                self.assertAlmostEqual(bounds.YMin, 0)
+
+            self._wait_feature_computed(doc, feature)
+            self.assertTrue(default_plane.ViewObject.isVisible())
+            update_view = Gui.getMainWindow().findChild(QtGui.QCheckBox, "checkBoxUpdateView")
+            self.assertIsNotNone(update_view)
+            update_view.setChecked(False)
+            self.assertFalse(update_view.isChecked())
+            combo = Gui.getMainWindow().findChild(QtGui.QComboBox, "comboPlane")
+            self.assertIsNotNone(combo)
+            previous_index = combo.currentIndex()
+            previous_shape = feature.Shape
+            recomputed.clear()
+            App.addDocumentObserver(observer)
+            try:
+                Gui.Selection.clearSelection()
+                Gui.Selection.addSelection(default_plane)
+                self.assertIn(default_plane, Gui.Selection.getSelection())
+                self.assertEqual(feature.MirrorPlane[0], default_plane)
+                self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+                self.assertNotEqual(combo.currentIndex(), previous_index)
+                self.assertTrue(feature.Shape.isEqual(previous_shape))
+                self.assertFalse(recomputed.is_set())
+                Gui.Control.activeTaskDialog().accept()
+                if not recomputed.is_set():
+                    timeout.start(10000)
+                    loop.exec_()
+                self.assertTrue(recomputed.is_set(), "accepted mirror did not recompute")
+            finally:
+                timeout.stop()
+                App.removeDocumentObserver(observer)
+            _settle_presentation(doc, 30)
+            settled = True
+            self.assertEqual(feature.MirrorPlane[0], default_plane)
+            self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+            self._assert_feature(doc, body, feature, 2000)
+            self.assertFalse(feature.Shape.isEqual(previous_shape))
+        finally:
+            if not settled:
+                _settle_presentation(doc, 30)
+            self._close_document(doc)
+
+        doc, body = self._new_body("MirrorUnrelatedSelection")
+        try:
+            base = body.newObject("PartDesign::AdditiveBox", "Base")
+            base.Length = base.Width = base.Height = 10
+            recompute_document(doc)
+            feature = self._run_command(doc, body, "PartDesign_Mirrored", "Mirrored", [base])
+            default_plane = feature.MirrorPlane[0]
+            plane = next(
+                obj for obj in body.Origin.OriginFeatures
+                if obj.TypeId == "App::Plane" and obj != default_plane
+            )
+            unrelated = next(obj for obj in body.Origin.OriginFeatures if obj.TypeId == "App::Line")
+
+            Gui.Selection.clearSelection()
+            Gui.Selection.addSelection(unrelated)
+            self.assertIn(unrelated, Gui.Selection.getSelection())
+            self.assertEqual(feature.MirrorPlane[0], default_plane)
+            self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+
+            add_button = Gui.getMainWindow().findChild(QtGui.QPushButton, "buttonAddFeature")
+            self.assertIsNotNone(add_button)
+            self.assertTrue(add_button.isEnabled())
+            add_button.click()
+            self.assertTrue(add_button.isChecked())
+
+            loop = QtCore.QEventLoop()
+            timeout = QtCore.QTimer()
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(loop.quit)
+            recomputed = threading.Event()
+
+            class RecomputeObserver:
+                def slotRecomputedObject(self, obj):
+                    if obj == feature:
+                        recomputed.set()
+                        loop.quit()
+
+            observer = RecomputeObserver()
+            App.addDocumentObserver(observer)
+            try:
+                Gui.Selection.addSelection(plane)
+                self.assertIn(plane, Gui.Selection.getSelection())
+                self.assertEqual(feature.MirrorPlane[0], plane)
+                self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+                self.assertFalse(add_button.isChecked())
+                if not recomputed.is_set():
+                    timeout.start(10000)
+                    loop.exec_()
+                self.assertTrue(recomputed.is_set(), "mirror preview did not recompute")
+            finally:
+                timeout.stop()
+                App.removeDocumentObserver(observer)
+        finally:
+            self._close_document(doc)
+
     def testFinishFeatureBusyLaneReportsRecompute(self):
         doc, body = self._new_body("BusyFinishFeature")
         try:
