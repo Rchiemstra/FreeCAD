@@ -223,6 +223,8 @@ public:
     void loadWindowSettings();
     /// Saves the main window settings.
     void saveWindowSettings(bool canDelay = false);
+    /// Synchronizes the bottom panels toggle action and status bar button.
+    void updateBottomPanelsToggle();
     //@}
 
     /** @name Menu

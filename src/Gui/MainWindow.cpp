@@ -50,6 +50,7 @@
 #include <QScopeGuard>
 #include <QScreen>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSignalMapper>
 #include <QStatusBar>
 #include <QTabBar>
@@ -445,6 +446,7 @@ MainWindow::MainWindow(QWidget* parent, Qt::WindowFlags f)
         d->restoreWindowState(QByteArray::fromBase64(d->hGrp->GetASCII("MainWindowState").c_str()));
         ToolBarManager::getInstance()->restoreState();
         OverlayManager::instance()->reload(OverlayManager::ReloadMode::ReloadResume);
+        updateBottomPanelsToggle();
     });
 
     // support for grouped dragging of dockwidgets
@@ -593,10 +595,6 @@ MainWindow::MainWindow(QWidget* parent, Qt::WindowFlags f)
     toggleBottomPanelsButton->setIconSize(QSize(16, 16));
     toggleBottomPanelsButton->setIcon(BitmapFactory().pixmap("Std_ToggleBottomPanels"));
     toggleBottomPanelsButton->setCheckable(true);
-    // Starts checked because FreeCAD shows bottom panels by default on first launch. On subsequent
-    // launches the command restores the persisted state, but that happens after this point, so
-    // the button state is always an approximation until the first toggle.
-    toggleBottomPanelsButton->setChecked(true);
     //: Tooltip for the status bar button that toggles bottom dock panels
     toggleBottomPanelsButton->setToolTip(tr("Toggles the bottom dock panels"));
     toggleBottomPanelsButton->setAutoRaise(true);
@@ -2817,6 +2815,29 @@ void MainWindow::switchToDockedMode()
     }
 }
 
+void MainWindow::updateBottomPanelsToggle()
+{
+    bool hasVisibleBottomPanel = false;
+    for (auto* panel : findChildren<QDockWidget*>()) {
+        if (dockWidgetArea(panel) == Qt::BottomDockWidgetArea && panel->isVisible()) {
+            hasVisibleBottomPanel = true;
+            break;
+        }
+    }
+
+    if (auto* command
+        = Application::Instance->commandManager().getCommandByName("Std_ToggleBottomPanels")) {
+        if (auto* action = command->getAction()) {
+            action->setBlockedChecked(hasVisibleBottomPanel);
+        }
+    }
+
+    if (auto* button = findChild<QToolButton*>(QStringLiteral("toggleBottomPanelsButton"))) {
+        QSignalBlocker blocker(button);
+        button->setChecked(hasVisibleBottomPanel);
+    }
+}
+
 void MainWindow::loadWindowSettings()
 {
     QString vendor = QString::fromStdString(App::Application::Config()["ExeVendor"]);
@@ -2892,6 +2913,7 @@ void MainWindow::loadWindowSettings()
     std::clog << "Toolbars restored" << std::endl;
 
     OverlayManager::instance()->restore();
+    updateBottomPanelsToggle();
 }
 
 bool MainWindow::isRestoringWindowState() const
