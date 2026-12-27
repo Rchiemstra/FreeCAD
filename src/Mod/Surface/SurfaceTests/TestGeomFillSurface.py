@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import math
 import unittest
 
 import FreeCAD as App
@@ -35,8 +36,9 @@ class TestGeomFillSurface(unittest.TestCase):
         self.assertEqual(objects[reversed_edge].Shape.Orientation, "Reversed")
         return objects
 
-    def make_fill(self, objects, order, flagged=None):
+    def make_fill(self, objects, order, flagged=None, fill_type="Stretched"):
         fill = self.doc.addObject("Surface::GeomFillSurface", "Fill")
+        fill.FillType = fill_type
         fill.BoundaryList = [(objects[i], ["Edge1"]) for i in order]
         fill.ReversedList = [i == flagged for i in order]
         self.doc.recompute()
@@ -107,3 +109,16 @@ class TestGeomFillSurface(unittest.TestCase):
 
     def test_reversed_direct_bspline_line(self):
         self.check_reordered_boundary(1, (1, 0, 2), bezier=True, direct_spline=True)
+
+    def test_closed_semicircle_pair(self):
+        a, mid, b = App.Vector(0, 0, 0), App.Vector(2, -2, 0), App.Vector(4, 0, 0)
+        objects = []
+        for edge in (Part.Arc(a, mid, b).toShape(), Part.makeLine(b, a)):
+            obj = self.doc.addObject("Part::Feature", "Boundary")
+            obj.Shape = edge
+            objects.append(obj)
+        for fill_type in ("Stretched", "Coons"):
+            for flagged in (None, 0, 1):
+                with self.subTest(fill_type=fill_type, flagged=flagged):
+                    face = self.make_fill(objects, (0, 1), flagged, fill_type)
+                    self.assertLess(abs(face.Area - 2 * math.pi), 1e-4)

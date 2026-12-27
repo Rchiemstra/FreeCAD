@@ -260,9 +260,14 @@ bool GeomFillSurface::getWire(TopoDS_Wire& aWire)
 
     const auto& healed = aShFW->WireData();
     const TopoDS_Wire healedWire = aShFW->Wire();
-    // Open pairs retain the original parameter directions and selection flags.
-    // Closed boundaries instead use the connected orientations from healing.
-    if (healed->NbEdges() == 2 && !healedWire.IsNull() && !BRep_Tool::IsClosed(healedWire)) {
+    if (healed->NbEdges() == 2 && !healedWire.IsNull() && BRep_Tool::IsClosed(healedWire)) {
+        // The filling curves must run from the same endpoint.
+        TopoDS_Edge edge = healed->Edge(2);
+        edge.Reverse();
+        healed->Set(edge, 2);
+    }
+    else if (healed->NbEdges() == 2 && !healedWire.IsNull()) {
+        // Open pairs retain the original parameter directions and selection flags.
         std::vector<TopoDS_Shape> replacements;
         replacements.reserve(selectedEdges.size());
         for (const auto& selected : selectedEdges) {
