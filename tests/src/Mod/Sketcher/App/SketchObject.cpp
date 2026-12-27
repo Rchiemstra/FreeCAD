@@ -2,6 +2,8 @@
 
 #include <FCConfig.h>
 
+#include <BRepBuilderAPI_MakeEdge.hxx>
+
 #include <cstdlib>
 #include <memory>
 #include <utility>
@@ -9,10 +11,12 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/Expression.h>
+#include <App/Link.h>
 #include <App/ObjectIdentifier.h>
 #include <Base/Interpreter.h>
 #include <Base/Exception.h>
 #include <Base/PyObjectBase.h>
+#include <Mod/Part/App/DatumFeature.h>
 #include <Mod/Sketcher/App/GeoEnum.h>
 #include <Mod/Sketcher/App/GeoList.h>
 #include <Mod/Sketcher/App/ExternalGeometryFacade.h>
@@ -30,6 +34,49 @@ TEST_F(SketchObjectTest, createSketchObject)  // NOLINT
     // Act
 
     // Assert
+}
+
+namespace
+{
+class TestDatum: public Part::Datum
+{
+public:
+    const char* getViewProviderName() const override
+    {
+        return "";
+    }
+};
+}
+
+TEST_F(SketchObjectTest, testValidateExternalLink)
+{
+    auto* sketch = getObject();
+    auto* doc = sketch->getDocument();
+    auto* source = doc->addObject<Sketcher::SketchObject>("Source");
+    Part::GeomLineSegment line;
+    line.setPoints(Base::Vector3d(1, 2, 0), Base::Vector3d(4, 2, 0));
+    source->addGeometry(&line);
+    doc->recompute();
+    auto* link = doc->addObject<App::Link>("SourceLink");
+    link->LinkedObject.setValue(source);
+    doc->recompute();
+    auto* feature = doc->addObject<Part::Feature>("Feature");
+    const TopoDS_Shape edge = BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(2, 0, 0));
+    feature->Shape.setValue(edge);
+    auto* datum = new TestDatum;
+    ASSERT_TRUE(doc->addObject(datum, "Datum"));
+    datum->Shape.setValue(edge);
+    sketch->ExternalGeometry.setValues(
+        {link, feature, datum, feature}, {"Edge1", "Edge1", "Edge1", "Edge99"}
+    );
+
+    sketch->validateExternalLinks();
+
+    const auto objects = sketch->ExternalGeometry.getValues();
+    ASSERT_EQ(objects.size(), 3U);
+    EXPECT_EQ(objects[0], link);
+    EXPECT_EQ(objects[1], feature);
+    EXPECT_EQ(objects[2], datum);
 }
 
 TEST_F(SketchObjectTest, testGeoIdFromShapeTypeEdge)
