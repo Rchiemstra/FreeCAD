@@ -110,8 +110,8 @@ class DraftSVG(test_base.DraftTestCaseDoc):
             self.fail("no exception thrown")
 
 
-class DraftSVGExportRegression(test_base.DraftTestCaseDoc):
-    """Regression tests for SVG export edge cases."""
+class DraftSVGProjectionRegression(test_base.DraftTestCaseDoc):
+    """Regression tests for SVG projection orientation."""
 
     def test_svg_projection_axes(self):
         plane = WorkingPlane.PlaneBase()
@@ -129,13 +129,18 @@ class DraftSVGExportRegression(test_base.DraftTestCaseDoc):
                 self.assertTrue(plane.v.isEqual(App.Vector(0, 1, 0), 1e-7))
 
     def test_svg_box_side_projection_extents(self):
-        obj = self._add_shape("ProjectionBox", Part.makeBox(2, 3, 5))
+        obj = self.doc.addObject("Part::Feature", "ProjectionBox")
+        obj.Shape = Part.makeBox(2, 3, 5)
         svg = Draft.get_svg(obj, direction=App.Vector(1, 0, 0))
         coords = re.findall(r"[ML]\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)", svg)
         self.assertTrue(coords, svg)
         xs, ys = zip(*((float(x), float(y)) for x, y in coords))
         self.assertAlmostEqual(max(xs) - min(xs), 3.0)
         self.assertAlmostEqual(max(ys) - min(ys), 5.0)
+
+
+class DraftSVGExportRegression(test_base.DraftTestCaseDoc):
+    """Regression tests for SVG export edge cases."""
 
     @staticmethod
     def _make_face_with_circular_island():
