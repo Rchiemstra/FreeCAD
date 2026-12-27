@@ -2,6 +2,8 @@
 
 #include <FCConfig.h>
 
+#include <BRepBuilderAPI_MakeEdge.hxx>
+
 #include <cstdlib>
 #include <memory>
 #include <utility>
@@ -9,10 +11,12 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/Expression.h>
+#include <App/Link.h>
 #include <App/ObjectIdentifier.h>
 #include <Base/Interpreter.h>
 #include <Base/Exception.h>
 #include <Base/PyObjectBase.h>
+#include <Mod/Part/App/DatumFeature.h>
 #include <Mod/Sketcher/App/GeoEnum.h>
 #include <Mod/Sketcher/App/GeoList.h>
 #include <Mod/Sketcher/App/ExternalGeometryFacade.h>
@@ -30,6 +34,49 @@ TEST_F(SketchObjectTest, createSketchObject)  // NOLINT
     // Act
 
     // Assert
+}
+
+namespace
+{
+class TestDatum: public Part::Datum
+{
+public:
+    const char* getViewProviderName() const override
+    {
+        return "";
+    }
+};
+}
+
+TEST_F(SketchObjectTest, testValidateExternalLink)
+{
+    auto* sketch = getObject();
+    auto* doc = sketch->getDocument();
+    auto* source = doc->addObject<Sketcher::SketchObject>("Source");
+    Part::GeomLineSegment line;
+    line.setPoints(Base::Vector3d(1, 2, 0), Base::Vector3d(4, 2, 0));
+    source->addGeometry(&line);
+    doc->recompute();
+    auto* link = doc->addObject<App::Link>("SourceLink");
+    link->LinkedObject.setValue(source);
+    doc->recompute();
+    auto* feature = doc->addObject<Part::Feature>("Feature");
+    const TopoDS_Shape edge = BRepBuilderAPI_MakeEdge(gp_Pnt(0, 0, 0), gp_Pnt(2, 0, 0));
+    feature->Shape.setValue(edge);
+    auto* datum = new TestDatum;
+    ASSERT_TRUE(doc->addObject(datum, "Datum"));
+    datum->Shape.setValue(edge);
+    sketch->ExternalGeometry.setValues(
+        {link, feature, datum, feature}, {"Edge1", "Edge1", "Edge1", "Edge99"}
+    );
+
+    sketch->validateExternalLinks();
+
+    const auto objects = sketch->ExternalGeometry.getValues();
+    ASSERT_EQ(objects.size(), 3U);
+    EXPECT_EQ(objects[0], link);
+    EXPECT_EQ(objects[1], feature);
+    EXPECT_EQ(objects[2], datum);
 }
 
 TEST_F(SketchObjectTest, testGeoIdFromShapeTypeEdge)
@@ -1011,4 +1058,86 @@ TEST_F(SketchObjectTest, PresentationInputsSurviveOwnerReplacementAndRejectInval
     EXPECT_FALSE(hasAvailableGeometry(geometry, constraint));
     constraint.First = Sketcher::GeoEnum::GeoUndef;
     EXPECT_FALSE(hasAvailableGeometry(geometry, constraint));
+}
+
+// Exercise the same addCopy path used by the rectangular-array Python binding.
+TEST_F(SketchObjectTest, RectangularArrayCloneFollowsPointDistance)
+{
+    auto* sketch = getObject();
+    Part::GeomLineSegment first, second;
+    first.setPoints(Base::Vector3d(0, 0, 0), Base::Vector3d(4, 0, 0));
+    second.setPoints(Base::Vector3d(10, 0, 0), Base::Vector3d(14, 0, 0));
+    ASSERT_EQ(sketch->addGeometry(&first), 0);
+    ASSERT_EQ(sketch->addGeometry(&second), 1);
+    auto distance = std::make_unique<Sketcher::Constraint>();
+    distance->Type = Sketcher::Distance;
+    distance->First = 0;
+    distance->FirstPos = Sketcher::PointPos::start;
+    distance->Second = 1;
+    distance->SecondPos = Sketcher::PointPos::start;
+    distance->setValue(10.0);
+    const int datum = sketch->addConstraint(std::move(distance));
+    ASSERT_GE(datum, 0);
+    ASSERT_GE(sketch->addCopy({0, 1}, Base::Vector3d(40, 0, 0), false, true, 2, 1, false), 3);
+    ASSERT_EQ(sketch->solve(), Sketcher::SketchSolveStatus::Success);
+    auto separation = [sketch](int firstId, int secondId) {
+        return (sketch->getPoint(secondId, Sketcher::PointPos::start)
+                - sketch->getPoint(firstId, Sketcher::PointPos::start))
+            .Length();
+    };
+    EXPECT_NEAR(separation(2, 3), 10.0, 1e-5);
+    ASSERT_EQ(sketch->setDatum(datum, 20.0), Sketcher::SketchSolveStatus::Success);
+    ASSERT_NE(sketch->getDocument(), nullptr);
+    sketch->getDocument()->recompute();
+    ASSERT_EQ(sketch->solve(), Sketcher::SketchSolveStatus::Success);
+    EXPECT_NEAR(separation(0, 1), 20.0, 1e-5);
+    EXPECT_NEAR(separation(2, 3), 20.0, 1e-5);
+}
+
+TEST_F(SketchObjectTest, testNamedConstraintPaths)
+{
+    auto& constraints = getObject()->Constraints;
+    const std::vector<std::string> names {"Width", "Shelf Depth", "W", "H", "pi", " W"};
+    for (int i = 0; i < static_cast<int>(names.size()); ++i) {
+        Part::GeomLineSegment line;
+        line.setPoints(Base::Vector3d(0, i * 10, 0), Base::Vector3d(5, i * 10, 0));
+        ASSERT_EQ(getObject()->addGeometry(&line), i);
+        auto distance = std::make_unique<Sketcher::Constraint>();
+        distance->Type = Sketcher::Distance;
+        distance->First = i;
+        distance->setValue(5.0);
+        ASSERT_EQ(getObject()->addConstraint(std::move(distance)), i);
+        ASSERT_EQ(getObject()->renameConstraint(i, names[i]), 0);
+    }
+
+    using Id = App::ObjectIdentifier;
+    auto simple = Id(constraints) << Id::SimpleComponent("Width");
+    auto map = Id(constraints) << Id::MapComponent(Id::String("Shelf Depth", true));
+    auto range = Id(constraints) << Id::RangeComponent(0, 1);
+    std::vector<Id> paths;
+    ASSERT_NO_THROW(constraints.getPaths(paths));
+    ASSERT_EQ(paths.size(), names.size());
+    EXPECT_TRUE(paths[0].getPropertyComponent(1).isSimple());
+    EXPECT_EQ(paths[0].getPropertyComponent(1).getName(), "Width");
+    EXPECT_TRUE(paths[1].getPropertyComponent(1).isMap());
+    EXPECT_EQ(paths[1].getPropertyComponent(1).getName(), "Shelf Depth");
+    for (int i : {2, 3, 4}) {
+        EXPECT_TRUE(paths[i].getPropertyComponent(1).isSimple());
+        EXPECT_EQ(paths[i].getPropertyComponent(1).getName(), names[i]);
+    }
+    EXPECT_TRUE(paths[5].getPropertyComponent(1).isMap());
+    EXPECT_EQ(paths[5].getPropertyComponent(1).getName(), names[5]);
+    EXPECT_TRUE(constraints.canonicalPath(Id(constraints, 1)).getPropertyComponent(1).isMap());
+    ASSERT_NO_THROW(EXPECT_TRUE(constraints.canonicalPath(map).getPropertyComponent(1).isMap()));
+    EXPECT_EQ(constraints.getConstraint(simple)->Name, "Width");
+    ASSERT_NO_THROW(EXPECT_EQ(constraints.getConstraint(map)->Name, "Shelf Depth"));
+    constraints.setPathValue(simple, 8.0);
+    ASSERT_NO_THROW(constraints.setPathValue(map, 9.0));
+    Py::Object result;
+    EXPECT_TRUE(constraints.getPyPathValue(simple, result));
+    EXPECT_TRUE(constraints.getPyPathValue(map, result));
+    EXPECT_FALSE(constraints.getPyPathValue(range, result));
+    EXPECT_THROW(constraints.getConstraint(range), Base::ValueError);
+    EXPECT_THROW(constraints.setPathValue(range, 1.0), Base::ValueError);
+    EXPECT_THROW(constraints.canonicalPath(range), Base::ValueError);
 }

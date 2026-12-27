@@ -43,6 +43,7 @@ from bimtests.TestArchGrid import TestArchGrid
 from bimtests.TestArchFence import TestArchFence
 from bimtests.TestArchEquipment import TestArchEquipment
 from bimtests.TestArchFrame import TestArchFrame
+from bimtests.TestArchIfc import TestArchIfc
 from bimtests.TestArchReference import TestArchReference
 from bimtests.TestArchSchedule import TestArchSchedule
 from bimtests.TestArchTruss import TestArchTruss

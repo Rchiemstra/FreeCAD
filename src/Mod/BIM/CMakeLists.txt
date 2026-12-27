@@ -239,6 +239,7 @@ SET(bimtests_SRCS
     bimtests/TestArchCoveringGui.py
     bimtests/TestArchBuildingPart.py
     bimtests/TestArchRoof.py
+    bimtests/TestArchRoofGui.py
     bimtests/test_roof_subtraction.brep
     bimtests/TestArchSpace.py
     bimtests/TestArchWall.py
@@ -260,6 +261,7 @@ SET(bimtests_SRCS
     bimtests/TestArchFence.py
     bimtests/TestArchEquipment.py
     bimtests/TestArchFrame.py
+    bimtests/TestArchIfc.py
     bimtests/TestArchReference.py
     bimtests/TestArchSchedule.py
     bimtests/TestArchSiteGui.py

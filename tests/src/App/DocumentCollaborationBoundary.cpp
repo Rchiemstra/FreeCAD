@@ -7,16 +7,26 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <iterator>
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
+#include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -76,6 +86,8 @@ public:
         return document.collaborationCommitMutex();
     }
 };
+
+void setPostLifecycleAdmissionHookForTesting(void (*hook)());
 }
 
 #if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
@@ -1149,6 +1161,282 @@ struct ScopedApplicationDocument
     App::Document* document;
 };
 
+std::optional<std::string> pythonActiveDocumentName()
+{
+    Base::PyGILStateLocker lock;
+    Py::Object active = Py::Module("FreeCAD").getAttr("ActiveDocument");
+    if (active.isNone()) {
+        return std::nullopt;
+    }
+    return Py::String(active.getAttr("Name")).as_std_string();
+}
+
+struct PythonLookupResult
+{
+    bool ok {false};
+    bool isNone {false};
+    std::string value;
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    std::string errorType;
+};
+
+std::string pythonString(PyObject* object)
+{
+    if (!object) {
+        return {};
+    }
+    PyObject* text = PyObject_Str(object);
+    if (!text) {
+        PyErr_Clear();
+        return {};
+    }
+    const char* utf8 = PyUnicode_AsUTF8(text);
+    std::string result = utf8 ? utf8 : std::string();
+    if (!utf8) {
+        PyErr_Clear();
+    }
+    Py_DECREF(text);
+    return result;
+}
+
+void capturePythonException(PythonLookupResult& result)
+{
+    PyObject* type = nullptr;
+    PyObject* value = nullptr;
+    PyObject* traceback = nullptr;
+    PyErr_Fetch(&type, &value, &traceback);
+    PyErr_NormalizeException(&type, &value, &traceback);
+    if (type) {
+        PyObject* name = PyObject_GetAttrString(type, "__name__");
+        if (name) {
+            result.errorType = pythonString(name);
+            Py_DECREF(name);
+        }
+        else {
+            PyErr_Clear();
+        }
+    }
+    Py_XDECREF(type);
+    Py_XDECREF(value);
+    Py_XDECREF(traceback);
+    PyErr_Clear();
+}
+
+PythonLookupResult callPythonLookup(const char* functionName, const std::string* argument = nullptr)
+{
+    PythonLookupResult result;
+    Base::PyGILStateLocker lock;
+    PyObject* module = PyImport_ImportModule("FreeCAD");
+    PyObject* function = module ? PyObject_GetAttrString(module, functionName) : nullptr;
+    Py_XDECREF(module);
+    if (!function) {
+        capturePythonException(result);
+        return result;
+    }
+    PyObject* callArgument =
+        argument ? PyUnicode_FromStringAndSize(argument->data(), argument->size()) : nullptr;
+    PyObject* value = argument ? PyObject_CallOneArg(function, callArgument)
+                               : PyObject_CallNoArgs(function);
+    Py_XDECREF(callArgument);
+    Py_DECREF(function);
+    if (!value) {
+        capturePythonException(result);
+        return result;
+    }
+    result.ok = true;
+    if (value == Py_None) {
+        result.isNone = true;
+    }
+    else {
+        PyObject* name = PyObject_GetAttrString(value, "Name");
+        if (name) {
+            result.value = pythonString(name);
+            Py_DECREF(name);
+        }
+        else {
+            PyErr_Clear();
+            result.ok = false;
+        }
+    }
+    Py_DECREF(value);
+    return result;
+}
+
+PythonLookupResult pythonActiveDocumentLookup()
+{
+    return callPythonLookup("activeDocument");
+}
+
+PythonLookupResult pythonNamedLookup(const char* function, std::string_view name)
+{
+    const std::string owned(name);
+    return callPythonLookup(function, &owned);
+}
+
+PythonLookupResult pythonListDocumentsLookup(bool sort)
+{
+    PythonLookupResult result;
+    Base::PyGILStateLocker lock;
+    PyObject* module = PyImport_ImportModule("FreeCAD");
+    PyObject* function = module ? PyObject_GetAttrString(module, "listDocuments") : nullptr;
+    Py_XDECREF(module);
+    if (!function) {
+        capturePythonException(result);
+        return result;
+    }
+    PyObject* argument = PyBool_FromLong(sort ? 1 : 0);
+    PyObject* value = PyObject_CallOneArg(function, argument);
+    Py_DECREF(argument);
+    Py_DECREF(function);
+    if (!value) {
+        capturePythonException(result);
+        return result;
+    }
+    result.ok = true;
+    Py_ssize_t position = 0;
+    PyObject* key = nullptr;
+    PyObject* item = nullptr;
+    while (PyDict_Next(value, &position, &key, &item)) {
+        result.keys.emplace_back(PyUnicode_AsUTF8(key));
+        PyObject* name = PyObject_GetAttrString(item, "Name");
+        result.values.push_back(name ? pythonString(name) : std::string());
+        Py_XDECREF(name);
+        if (!name) {
+            PyErr_Clear();
+        }
+    }
+    Py_DECREF(value);
+    EXPECT_EQ(result.keys, result.values);
+    return result;
+}
+
+class AdmissionHook
+{
+public:
+    explicit AdmissionHook(std::function<void()> action, bool repeat = false)
+        : _action(std::move(action))
+        , _repeat(repeat)
+    {
+        Active = this;
+        App::Internal::setPostLifecycleAdmissionHookForTesting(&invoke);
+    }
+
+    ~AdmissionHook()
+    {
+        App::Internal::setPostLifecycleAdmissionHookForTesting(nullptr);
+        if (Active == this) {
+            Active = nullptr;
+        }
+    }
+
+private:
+    static void invoke()
+    {
+        auto* self = Active;
+        if (!self || !self->_action) {
+            return;
+        }
+        if (self->_repeat) {
+            self->_action();
+            return;
+        }
+        auto action = std::move(self->_action);
+        self->_action = {};
+        action();
+    }
+
+    inline static AdmissionHook* Active {nullptr};
+    std::function<void()> _action;
+    bool _repeat {false};
+};
+
+class ManualOwnerDispatcher
+{
+    struct Task
+    {
+        std::function<void()> fn;
+        std::promise<void> done;
+    };
+
+public:
+    ManualOwnerDispatcher()
+    {
+        sActive.store(this, std::memory_order_release);
+    }
+
+    ~ManualOwnerDispatcher()
+    {
+        sActive.store(nullptr, std::memory_order_release);
+        runAll();
+    }
+
+    static bool isMain()
+    {
+        const auto* active = sActive.load(std::memory_order_acquire);
+        return !active || active->_owner == std::this_thread::get_id();
+    }
+
+    static void invoke(std::function<void()>&& fn, bool blocking)
+    {
+        auto* active = sActive.load(std::memory_order_acquire);
+        if (!active || active->_owner == std::this_thread::get_id()) {
+            fn();
+            return;
+        }
+        auto task = std::make_shared<Task>();
+        task->fn = std::move(fn);
+        {
+            std::lock_guard lock(active->_mutex);
+            active->_tasks.push_back(task);
+        }
+        active->_changed.notify_all();
+        if (blocking) {
+            task->done.get_future().wait();
+        }
+    }
+
+    bool waitForPending()
+    {
+        std::unique_lock lock(_mutex);
+        return _changed.wait_for(lock, tests::scaledTimeout(std::chrono::seconds(5)),
+                                 [&] { return !_tasks.empty(); });
+    }
+
+    bool runOne()
+    {
+        std::shared_ptr<Task> task;
+        {
+            std::lock_guard lock(_mutex);
+            if (_tasks.empty()) {
+                return false;
+            }
+            task = std::move(_tasks.front());
+            _tasks.pop_front();
+        }
+        try {
+            task->fn();
+            task->done.set_value();
+        }
+        catch (...) {
+            task->done.set_exception(std::current_exception());
+        }
+        return true;
+    }
+
+    void runAll()
+    {
+        while (runOne()) {}
+    }
+
+private:
+    inline static std::atomic<ManualOwnerDispatcher*> sActive {nullptr};
+    const std::thread::id _owner {std::this_thread::get_id()};
+    std::mutex _mutex;
+    std::condition_variable _changed;
+    std::deque<std::shared_ptr<Task>> _tasks;
+};
+
 class DocumentCollaborationBoundaryTest: public ::testing::Test
 {
 protected:
@@ -1347,6 +1635,71 @@ TEST_F(DocumentCollaborationBoundaryTest,
     EXPECT_STREQ(second->Label.getValue(), "Before second");
 }
 
+TEST_F(DocumentCollaborationBoundaryTest, activeTransactionRefusesUnavailableSelection)
+{
+    auto& application = App::GetApplication();
+    application.setActiveDocument(document());
+    auto gate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    const auto bookedId = application.setActiveTransaction(
+        App::TransactionName {.name = "real booked transaction", .temporary = false});
+    ASSERT_NE(bookedId, App::NullTransaction);
+    const auto globalId = application.openGlobalTransaction(
+        App::TransactionName {.name = "active transaction sentinel", .temporary = false});
+    ASSERT_NE(globalId, App::NullTransaction);
+    const auto setSealed = [&](bool sealed) {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = sealed;
+        gate->changed.notify_all();
+    };
+    const auto cleanup = qScopeGuard([&] {
+        setSealed(false);
+        if (const int booked = document()->getBookedTransactionID()) {
+            static_cast<void>(application.abortTransaction(booked));
+        }
+        if (application.transactionIsActive(globalId)) {
+            static_cast<void>(application.abortTransaction(globalId));
+        }
+        application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    });
+    setSealed(true);
+    EXPECT_EQ(
+        application.setActiveTransaction(
+            App::TransactionName {.name = "sealed selection", .temporary = false}),
+        App::NullTransaction);
+    EXPECT_EQ(document()->getBookedTransactionID(), bookedId);
+    EXPECT_TRUE(application.transactionIsActive(bookedId));
+    EXPECT_FALSE(application.closeActiveTransaction(App::TransactionCloseMode::Commit));
+    EXPECT_EQ(document()->getBookedTransactionID(), bookedId);
+    EXPECT_TRUE(application.transactionIsActive(bookedId));
+    EXPECT_EQ(application.getGlobalTransaction(), globalId);
+    EXPECT_TRUE(application.transactionIsActive(globalId));
+    setSealed(false);
+    {
+        tests::ScopedMainThreadHooks hooks(
+            [] { return false; }, [](std::function<void()>&& fn, bool) { fn(); });
+        EXPECT_THROW(
+            static_cast<void>(application.setActiveTransaction(
+                App::TransactionName {.name = "foreign selection", .temporary = false})),
+            App::DocumentWouldBlock);
+        EXPECT_THROW(
+            static_cast<void>(application.closeActiveTransaction(App::TransactionCloseMode::Abort)),
+            App::DocumentWouldBlock);
+    }
+    EXPECT_EQ(document()->getBookedTransactionID(), bookedId);
+    EXPECT_TRUE(application.transactionIsActive(bookedId));
+    EXPECT_TRUE(application.abortTransaction(globalId));
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    const auto fallbackId = application.setActiveTransaction(
+        App::TransactionName {.name = "no active global fallback", .temporary = false});
+    ASSERT_NE(fallbackId, App::NullTransaction);
+    EXPECT_EQ(application.getGlobalTransaction(), fallbackId);
+    EXPECT_TRUE(application.closeActiveTransaction(App::TransactionCloseMode::Abort));
+    EXPECT_EQ(application.getGlobalTransaction(), App::NullTransaction);
+    std::lock_guard gateLock(gate->mutex);
+    EXPECT_EQ(gate->activeAccesses, 0u);
+}
+
 TEST_F(DocumentCollaborationBoundaryTest, transactionObserverCanCloseUnrelatedDocument)
 {
     ScopedApplicationDocument otherDocument("transactionObserverOther");
@@ -1446,6 +1799,10 @@ TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionLookupRenameAndC
     EXPECT_EQ(application.transactionInitiator(id), document());
     EXPECT_EQ(application.getTransactionName(id), "draft");
     EXPECT_TRUE(application.transactionTmpName(id));
+    ASSERT_EQ(document()->setActiveTransaction(
+                  App::TransactionName {.name = "draft", .temporary = true}, id),
+              id);
+    EXPECT_EQ(document()->getBookedTransactionID(), id);
     {
         App::ScopedDocumentMutation blocked(*document());
         EXPECT_THROW(application.setTransactionDescription(id, final), Base::RuntimeError);
@@ -1480,6 +1837,275 @@ TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionLookupRenameAndC
     EXPECT_NE(contents.find("transaction rename to 'final'"), std::string::npos);
     EXPECT_NE(contents.find("close transaction 'final' 1"), std::string::npos);
     EXPECT_NE(contents.find("close transaction 'committed' 0"), std::string::npos);
+}
+
+namespace
+{
+
+void expectTransactionRenameObserverClosesUnrelatedAndNextDocument(bool viaDescription)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument unrelated("aaRenameObserverUnrelated1065");
+    ScopedApplicationDocument first("bbRenameObserverFirst1065");
+    ScopedApplicationDocument next("ccRenameObserverNext1065");
+    ASSERT_NE(unrelated.document, nullptr);
+    ASSERT_NE(first.document, nullptr);
+    ASSERT_NE(next.document, nullptr);
+    auto* firstTarget = first.document->addObject<App::FeatureTest>("FirstRenameTarget");
+    ASSERT_NE(firstTarget, nullptr);
+
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary observer", .temporary = true});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    ASSERT_EQ(next.document->setActiveTransaction(
+                  App::TransactionName {.name = "temporary observer", .temporary = true}, id),
+              id);
+    ASSERT_FALSE(next.document->hasPendingTransaction());
+    firstTarget->Label.setValue("first changed");
+    ASSERT_EQ(first.document->getBookedTransactionID(), id);
+    ASSERT_EQ(next.document->getBookedTransactionID(), id);
+    ASSERT_NE(unrelated.document->getBookedTransactionID(), id);
+
+    bool hookFired = false;
+    bool closedUnrelated = false;
+    bool closedNext = false;
+    {
+        const std::thread::id caller = std::this_thread::get_id();
+        AdmissionHook hook(
+            [&] {
+                if (std::this_thread::get_id() != caller || hookFired) {
+                    return;
+                }
+                if (!first.document
+                    || !first.document->collaborationService().closeAdmissionActive()) {
+                    return;
+                }
+                hookFired = true;
+                closedUnrelated = application.closeDocument(unrelated.name.c_str());
+                closedNext = application.closeDocument(next.name.c_str());
+            },
+            true
+        );
+        if (viaDescription) {
+            application.setTransactionDescription(
+                id,
+                App::TransactionDescription {
+                    .initiator = first.document,
+                    .name = {.name = "final observer", .temporary = false}
+                }
+            );
+        }
+        else {
+            application.setTransactionName(
+                id,
+                App::TransactionName {.name = "final observer", .temporary = false}
+            );
+        }
+    }
+
+    EXPECT_TRUE(hookFired);
+    EXPECT_TRUE(closedUnrelated);
+    EXPECT_TRUE(closedNext);
+    EXPECT_EQ(application.getDocument(unrelated.name.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(next.name.c_str()), nullptr);
+    EXPECT_EQ(application.getTransactionName(id), "final observer");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_EQ(first.document->getAvailableUndoNames(),
+              std::vector<std::string> {"final observer"});
+}
+
+void expectTransactionRenameSkipsUnrelatedMutationScope(bool viaDescription)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument target("aaRenameBookingTarget1065");
+    ScopedApplicationDocument unrelated("bbRenameBookingUnrelated1065");
+    ASSERT_NE(target.document, nullptr);
+    ASSERT_NE(unrelated.document, nullptr);
+    auto* targetObject = target.document->addObject<App::FeatureTest>("BookingTarget");
+    ASSERT_NE(targetObject, nullptr);
+
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary booking", .temporary = true});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    targetObject->Integer.setValue(1);
+    ASSERT_EQ(target.document->getBookedTransactionID(), id);
+    ASSERT_NE(unrelated.document->getBookedTransactionID(), id);
+
+    {
+        App::ScopedDocumentMutation blocked(*unrelated.document);
+        if (viaDescription) {
+            EXPECT_NO_THROW(application.setTransactionDescription(
+                id,
+                App::TransactionDescription {
+                    .initiator = target.document,
+                    .name = {.name = "final booking", .temporary = false}
+                }
+            ));
+        }
+        else {
+            EXPECT_NO_THROW(application.setTransactionName(
+                id,
+                App::TransactionName {.name = "final booking", .temporary = false}
+            ));
+        }
+    }
+
+    EXPECT_EQ(application.getTransactionName(id), "final booking");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_EQ(target.document->getAvailableUndoNames(),
+              std::vector<std::string> {"final booking"});
+}
+
+enum class ConcurrentTransactionAction
+{
+    DescriptionRename,
+    Abort,
+};
+
+void expectConcurrentUnrelatedClose(ConcurrentTransactionAction action)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument unrelated("aaRenameConcurrentUnrelated1065");
+    ScopedApplicationDocument target("bbRenameConcurrentTarget1065");
+    ASSERT_NE(unrelated.document, nullptr);
+    ASSERT_NE(target.document, nullptr);
+    auto* targetObject = target.document->addObject<App::FeatureTest>("ConcurrentTarget");
+    ASSERT_NE(targetObject, nullptr);
+
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary concurrent", .temporary = true});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    targetObject->Label.setValue("changed concurrently");
+    ASSERT_EQ(target.document->getBookedTransactionID(), id);
+    ASSERT_NE(unrelated.document->getBookedTransactionID(), id);
+
+    std::promise<void> start;
+    std::promise<void> done;
+    auto startFuture = start.get_future().share();
+    auto doneFuture = done.get_future();
+    const std::thread::id caller = std::this_thread::get_id();
+    bool startSent = false;
+    bool hookFired = false;
+    bool timedOut = false;
+    bool closeResult = false;
+    bool transactionClosed = false;
+    const auto signalStart = [&] {
+        if (!startSent) {
+            startSent = true;
+            start.set_value();
+        }
+    };
+    std::thread worker([&] {
+        startFuture.wait();
+        closeResult = application.closeDocument(unrelated.name.c_str());
+        done.set_value();
+    });
+    auto releaseWorker = qScopeGuard([&] {
+        signalStart();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    });
+
+    {
+        AdmissionHook hook(
+            [&] {
+                if (std::this_thread::get_id() != caller || hookFired) {
+                    return;
+                }
+                if (!target.document
+                    || !target.document->collaborationService().closeAdmissionActive()) {
+                    return;
+                }
+                hookFired = true;
+                signalStart();
+                if (doneFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+                    != std::future_status::ready) {
+                    timedOut = true;
+                }
+            },
+            true
+        );
+        switch (action) {
+            case ConcurrentTransactionAction::DescriptionRename:
+                application.setTransactionDescription(
+                    id,
+                    App::TransactionDescription {
+                        .initiator = target.document,
+                        .name = {.name = "final concurrent", .temporary = false}
+                    }
+                );
+                break;
+            case ConcurrentTransactionAction::Abort:
+                transactionClosed = application.abortTransaction(id);
+                break;
+        }
+    }
+
+    signalStart();
+    if (worker.joinable()) {
+        worker.join();
+    }
+    releaseWorker.dismiss();
+
+    EXPECT_TRUE(hookFired);
+    EXPECT_FALSE(timedOut);
+    EXPECT_TRUE(closeResult);
+    EXPECT_EQ(application.getDocument(unrelated.name.c_str()), nullptr);
+    switch (action) {
+        case ConcurrentTransactionAction::DescriptionRename:
+            EXPECT_EQ(application.getTransactionName(id), "final concurrent");
+            EXPECT_FALSE(application.transactionTmpName(id));
+            ASSERT_TRUE(application.commitTransaction(id));
+            EXPECT_EQ(target.document->getAvailableUndoNames(),
+                      std::vector<std::string> {"final concurrent"});
+            break;
+        case ConcurrentTransactionAction::Abort:
+            EXPECT_TRUE(transactionClosed);
+            EXPECT_FALSE(application.transactionIsActive(id));
+            EXPECT_FALSE(target.document->hasPendingTransaction());
+            EXPECT_EQ(target.document->getBookedTransactionID(), App::NullTransaction);
+            break;
+    }
+}
+}  // namespace
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       transactionDescriptionRenameObserverClosesUnrelatedAndNextDocument)
+{
+    expectTransactionRenameObserverClosesUnrelatedAndNextDocument(true);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       transactionNameRenameObserverClosesUnrelatedAndNextDocument)
+{
+    expectTransactionRenameObserverClosesUnrelatedAndNextDocument(false);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionRenameSkipsUnrelatedMutationScope)
+{
+    expectTransactionRenameSkipsUnrelatedMutationScope(true);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionNameRenameSkipsUnrelatedMutationScope)
+{
+    expectTransactionRenameSkipsUnrelatedMutationScope(false);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       transactionDescriptionRenameAllowsConcurrentUnrelatedClose)
+{
+    expectConcurrentUnrelatedClose(ConcurrentTransactionAction::DescriptionRename);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionAbortAllowsConcurrentUnrelatedClose)
+{
+    expectConcurrentUnrelatedClose(ConcurrentTransactionAction::Abort);
 }
 
 TEST(DocumentCollaborationBoundaryInventory, mixedPythonRouteControlsRejectMissingSafeguards)
@@ -5556,6 +6182,28 @@ namespace
 {
 constexpr auto closeAllChildTestVariable = "FREECAD_CLOSE_ALL_TEST_CHILD";
 
+struct CreationPublicationGate
+{
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool reached = false;
+    bool release = false;
+};
+
+CreationPublicationGate* creationPublicationGate = nullptr;
+
+void pauseBeforeDocumentPublication(int stage)
+{
+    auto* gate = creationPublicationGate;
+    if (!gate || stage != 3) {
+        return;
+    }
+    std::unique_lock lock(gate->mutex);
+    gate->reached = true;
+    gate->changed.notify_all();
+    gate->changed.wait(lock, [&] { return gate->release; });
+}
+
 QString closeAllTestName()
 {
     const auto* test = testing::UnitTest::GetInstance()->current_test_info();
@@ -6043,6 +6691,832 @@ TEST_F(DocumentCollaborationBoundaryTest, lifetimeLookupOwnsNameAcrossCloseAndRe
         EXPECT_EQ(gate->activeAccesses, 0u);
         EXPECT_TRUE(gate->sealed);
     }
+}
+
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonLookupsRequireLiveAdmissions)
+{
+    auto& application = App::GetApplication();
+    const std::string fixtureName = document()->getName();
+
+    application.setActiveDocument(document());
+    auto active = pythonActiveDocumentLookup();
+    ASSERT_TRUE(active.ok);
+    EXPECT_FALSE(active.isNone);
+    EXPECT_EQ(active.value, fixtureName);
+
+    auto named = pythonNamedLookup("getDocument", fixtureName);
+    ASSERT_TRUE(named.ok);
+    EXPECT_EQ(named.value, fixtureName);
+
+    auto missing = pythonNamedLookup("getDocument", "pythonLookupMissing1043");
+    EXPECT_FALSE(missing.ok);
+    EXPECT_EQ(missing.errorType, "NameError");
+
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    auto noActive = pythonActiveDocumentLookup();
+    ASSERT_TRUE(noActive.ok);
+    EXPECT_TRUE(noActive.isNone);
+
+    ScopedApplicationDocument sealed("aaPythonLookupSealed1043");
+    ASSERT_NE(sealed.document, nullptr);
+    application.setActiveDocument(sealed.document);
+    ASSERT_EQ(application.getActiveDocument(), sealed.document);
+    auto gate = App::propertyLinkLifetimeGate(sealed.document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = true;
+    }
+    auto unseal = qScopeGuard([&] {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = false;
+        gate->changed.notify_all();
+    });
+    auto sealedActive = pythonActiveDocumentLookup();
+    ASSERT_TRUE(sealedActive.ok);
+    EXPECT_TRUE(sealedActive.isNone);
+    auto sealedNamed = pythonNamedLookup("getDocument", sealed.name);
+    EXPECT_FALSE(sealedNamed.ok);
+    EXPECT_EQ(sealedNamed.errorType, "NameError");
+    for (bool sort : {false, true}) {
+        auto result = pythonListDocumentsLookup(sort);
+        ASSERT_TRUE(result.ok);
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), fixtureName),
+                  result.keys.end());
+        EXPECT_EQ(std::find(result.keys.begin(), result.keys.end(), sealed.name),
+                  result.keys.end());
+    }
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonListDocumentsPreservesBothOrders)
+{
+    auto& application = App::GetApplication();
+    ScopedTemporaryDirectory temporary("pythonListOrder1043");
+    ScopedApplicationDocument owner("pythonListAlpha1043");
+    ScopedApplicationDocument target("pythonListZulu1043");
+    ASSERT_NE(owner.document, nullptr);
+    ASSERT_NE(target.document, nullptr);
+    auto* ownerObject = owner.document->addObject("App::FeatureTest", "Owner1043");
+    auto* targetObject = target.document->addObject("App::FeatureTest", "Target1043");
+    ASSERT_NE(ownerObject, nullptr);
+    ASSERT_NE(targetObject, nullptr);
+    const std::string ownerPath = (temporary.path / "owner.FCStd").string();
+    const std::string targetPath = (temporary.path / "target.FCStd").string();
+    ASSERT_EQ(owner.document->saveAsWithOutcome(ownerPath.c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    ASSERT_EQ(target.document->saveAsWithOutcome(targetPath.c_str()).disposition,
+              App::DocumentSaveDisposition::Written);
+    auto* link = dynamic_cast<App::PropertyXLink*>(
+        ownerObject->addDynamicProperty("App::PropertyXLink", "ExternalTarget1043"));
+    ASSERT_NE(link, nullptr);
+    link->setValue(targetObject);
+    ASSERT_EQ(link->getValue(), targetObject);
+
+    auto defaultList = pythonListDocumentsLookup(false);
+    ASSERT_TRUE(defaultList.ok);
+    std::vector<std::string> expectedDefault;
+    for (auto* current : application.getDocuments()) {
+        expectedDefault.push_back(current->getName());
+    }
+    std::sort(expectedDefault.begin(), expectedDefault.end());
+    EXPECT_EQ(defaultList.keys, expectedDefault);
+
+    auto sortedList = pythonListDocumentsLookup(true);
+    ASSERT_TRUE(sortedList.ok);
+    EXPECT_EQ(std::set<std::string>(sortedList.keys.begin(), sortedList.keys.end()),
+              std::set<std::string>(expectedDefault.begin(), expectedDefault.end()));
+    auto ownerPosition = std::find(sortedList.keys.begin(), sortedList.keys.end(), owner.name);
+    auto targetPosition = std::find(sortedList.keys.begin(), sortedList.keys.end(), target.name);
+    ASSERT_NE(ownerPosition, sortedList.keys.end());
+    ASSERT_NE(targetPosition, sortedList.keys.end());
+    EXPECT_LT(
+        std::distance(sortedList.keys.begin(), targetPosition),
+        std::distance(sortedList.keys.begin(), ownerPosition));
+    EXPECT_NE(sortedList.keys, defaultList.keys);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonLookupsRefuseCloseWhileAdmittedForWrapperCreation)
+{
+    auto& application = App::GetApplication();
+    const std::string fixtureName = document()->getName();
+
+    {
+        ScopedApplicationDocument target("aaPythonActiveAdmission1043");
+        ASSERT_NE(target.document, nullptr);
+        application.setActiveDocument(target.document);
+        bool fired = false;
+        bool closeResult = true;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook([&] {
+                fired = true;
+                closeResult = application.closeDocument(target.name.c_str());
+            });
+            result = pythonActiveDocumentLookup();
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_FALSE(closeResult);
+        ASSERT_TRUE(result.ok);
+        EXPECT_FALSE(result.isNone);
+        EXPECT_EQ(result.value, target.name);
+        EXPECT_EQ(application.getDocument(target.name.c_str()), target.document);
+    }
+
+    {
+        ScopedApplicationDocument target("aaPythonNamedAdmission1043");
+        ASSERT_NE(target.document, nullptr);
+        bool fired = false;
+        bool closeResult = true;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook([&] {
+                fired = true;
+                closeResult = application.closeDocument(target.name.c_str());
+            });
+            result = pythonNamedLookup("getDocument", target.name);
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_FALSE(closeResult);
+        ASSERT_TRUE(result.ok);
+        EXPECT_EQ(result.value, target.name);
+        EXPECT_EQ(application.getDocument(target.name.c_str()), target.document);
+    }
+
+    {
+        ScopedApplicationDocument target("aaPythonListAdmission1043");
+        ASSERT_NE(target.document, nullptr);
+        bool fired = false;
+        bool closeResult = true;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook(
+                [&] {
+                    if (fired) {
+                        return;
+                    }
+                    auto gate = App::propertyLinkLifetimeGate(
+                                    target.document->collaborationService())
+                                    .lock();
+                    if (!gate) {
+                        return;
+                    }
+                    {
+                        std::lock_guard lock(gate->mutex);
+                        if (gate->activeAccesses == 0) {
+                            return;
+                        }
+                    }
+                    fired = true;
+                    closeResult = application.closeDocument(target.name.c_str());
+                },
+                true
+            );
+            result = pythonListDocumentsLookup(false);
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_FALSE(closeResult);
+        ASSERT_TRUE(result.ok);
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), target.name),
+                  result.keys.end());
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), fixtureName),
+                  result.keys.end());
+    }
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonListDocumentsSkipsDocumentsReplacedAfterEnumeration)
+{
+    auto& application = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const std::string fixtureName = document()->getName();
+    for (bool sort : {false, true}) {
+        const std::string name = application.getUniqueDocumentName(
+            sort ? "zzPythonListRemovedSorted1043" : "zzPythonListRemovedUnsorted1043");
+        ASSERT_NE(application.newDocument(name.c_str(), "old", flags), nullptr);
+        bool fired = false;
+        bool closedOld = false;
+        App::Document* replacement = nullptr;
+        PythonLookupResult result;
+        {
+            AdmissionHook hook([&] {
+                fired = true;
+                closedOld = application.closeDocument(name.c_str());
+                replacement = application.newDocument(name.c_str(), "new", flags);
+            });
+            result = pythonListDocumentsLookup(sort);
+        }
+        EXPECT_TRUE(fired);
+        EXPECT_TRUE(closedOld);
+        ASSERT_NE(replacement, nullptr);
+        ASSERT_TRUE(result.ok);
+        EXPECT_EQ(std::find(result.keys.begin(), result.keys.end(), name),
+                  result.keys.end());
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), fixtureName),
+                  result.keys.end());
+        EXPECT_EQ(application.getDocument(name.c_str()), replacement);
+        if (application.getDocument(name.c_str())) {
+            application.closeDocument(name.c_str());
+        }
+    }
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, pythonCloseDocumentUsesOwnedName)
+{
+    auto& application = App::GetApplication();
+    const std::string name = application.getUniqueDocumentName("pythonCloseOwnedName1043");
+    ASSERT_NE(application.newDocument(name.c_str(), "owned name"), nullptr);
+    auto missing = pythonNamedLookup("closeDocument", "pythonCloseMissingDocument1043");
+    EXPECT_FALSE(missing.ok);
+    EXPECT_EQ(missing.errorType, "NameError");
+    auto closed = pythonNamedLookup("closeDocument", name);
+    ASSERT_TRUE(closed.ok);
+    EXPECT_EQ(application.getDocument(name.c_str()), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, activeSelectionDeliveryRechecksGenerationOnOwner)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument other("activeSelectionOwnerOther");
+    ASSERT_NE(other.document, nullptr);
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    ManualOwnerDispatcher dispatcher;
+    std::vector<std::string> signaled;
+    fastsignals::scoped_connection connection = application.signalActiveDocument.connect(
+        [&](const App::Document& activated) { signaled.push_back(activated.getName()); });
+    {
+        tests::ScopedMainThreadHooks hooks(
+            &ManualOwnerDispatcher::isMain, &ManualOwnerDispatcher::invoke);
+        std::thread worker;
+        auto cleanup = qScopeGuard([&] {
+            dispatcher.runAll();
+            if (worker.joinable()) {
+                worker.join();
+            }
+        });
+        worker = std::thread([&] { application.setActiveDocument(document()); });
+        ASSERT_TRUE(dispatcher.waitForPending());
+        application.setActiveDocument(other.document);
+        ASSERT_TRUE(dispatcher.runOne());
+        worker.join();
+    }
+    EXPECT_EQ(signaled, std::vector<std::string> {other.name});
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, activeSelectionEmptyNameAndNullPublishPythonMirror)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument other("activeSelectionPythonOther");
+    ASSERT_NE(other.document, nullptr);
+    application.setActiveDocument(document());
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {document()->getName()});
+    application.setActiveDocument("");
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+    EXPECT_FALSE(pythonActiveDocumentName().has_value());
+    application.setActiveDocument(other.name.c_str());
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+    EXPECT_FALSE(pythonActiveDocumentName().has_value());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, activeSelectionReentrantSignalActivationSurvivesPythonMirror)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument other("activeSelectionReentrantOther");
+    ASSERT_NE(other.document, nullptr);
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    bool reentrantSignalRan = false;
+    fastsignals::scoped_connection connection = application.signalActiveDocument.connect(
+        [&](const App::Document& activated) {
+            if (&activated != document()) {
+                return;
+            }
+            reentrantSignalRan = true;
+            application.setActiveDocument(other.document);
+            EXPECT_EQ(application.getActiveDocument(), other.document);
+            EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+        });
+    application.setActiveDocument(document());
+    EXPECT_TRUE(reentrantSignalRan);
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, activeSelectionSurvivesCloseResetWithConcurrentAndReentrantActivation)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument other("activeSelectionCloseOther");
+    ASSERT_NE(other.document, nullptr);
+    application.setActiveDocument(document());
+    bool reentrantActivated = false;
+    std::optional<std::string> pythonDuringCallback;
+    {
+        fastsignals::scoped_connection connection = application.signalDeleteDocument.connect(
+            [&](const App::Document& closing) {
+                if (&closing != document()) {
+                    return;
+                }
+                reentrantActivated = true;
+                application.setActiveDocument(other.document);
+                pythonDuringCallback = pythonActiveDocumentName();
+            });
+        const std::string name = document()->getName();
+        ASSERT_TRUE(application.closeDocument(name.c_str()));
+    }
+    EXPECT_TRUE(reentrantActivated);
+    EXPECT_EQ(pythonDuringCallback, std::optional<std::string> {other.name});
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+
+    ScopedApplicationDocument closing("activeSelectionClosing");
+    ASSERT_NE(closing.document, nullptr);
+    application.setActiveDocument(closing.document);
+    std::promise<void> paused;
+    std::promise<void> resume;
+    auto pausedFuture = paused.get_future();
+    auto resumeFuture = resume.get_future();
+    bool pausedCallback = false;
+    bool closed = false;
+    fastsignals::scoped_connection connection = application.signalDeleteDocument.connect(
+        [&](const App::Document& deleted) {
+            if (&deleted != closing.document) {
+                return;
+            }
+            pausedCallback = true;
+            paused.set_value();
+            resumeFuture.wait();
+        });
+    std::thread closer([&] { closed = application.closeDocument(closing.name.c_str()); });
+    bool resumed = false;
+    auto releaseCloser = qScopeGuard([&] {
+        if (!resumed) {
+            resumed = true;
+            resume.set_value();
+        }
+        if (closer.joinable()) {
+            closer.join();
+        }
+    });
+    ASSERT_EQ(pausedFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5))),
+              std::future_status::ready);
+    EXPECT_TRUE(pausedCallback);
+    application.setActiveDocument(other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+    resumed = true;
+    resume.set_value();
+    closer.join();
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+    connection.disconnect();
+
+    ScopedApplicationDocument activeClosing("activeSelectionActiveClosing");
+    ASSERT_NE(activeClosing.document, nullptr);
+    application.setActiveDocument(activeClosing.document);
+    ASSERT_TRUE(application.closeDocument(activeClosing.name.c_str()));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+    EXPECT_FALSE(pythonActiveDocumentName().has_value());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, activeSelectionRejectsSealedTargetAndSkipsSealedDelivery)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument other("activeSelectionSealedOther");
+    ASSERT_NE(other.document, nullptr);
+    application.setActiveDocument(other.document);
+    auto gate = App::propertyLinkLifetimeGate(document()->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    const auto setSealed = [&](bool sealed) {
+        std::lock_guard lock(gate->mutex);
+        gate->sealed = sealed;
+        gate->changed.notify_all();
+    };
+    setSealed(true);
+    auto unseal = qScopeGuard([&] { setSealed(false); });
+    const std::string name = document()->getName();
+    EXPECT_THROW(application.setActiveDocument(name.c_str()), Base::RuntimeError);
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+    application.setActiveDocument(document());
+    EXPECT_EQ(application.getActiveDocument(), other.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {other.name});
+
+    setSealed(false);
+    application.setActiveDocument(static_cast<App::Document*>(nullptr));
+    ManualOwnerDispatcher dispatcher;
+    std::vector<std::string> signaled;
+    fastsignals::scoped_connection connection = application.signalActiveDocument.connect(
+        [&](const App::Document& activated) { signaled.push_back(activated.getName()); });
+    {
+        tests::ScopedMainThreadHooks hooks(
+            &ManualOwnerDispatcher::isMain, &ManualOwnerDispatcher::invoke);
+        std::thread worker;
+        auto cleanup = qScopeGuard([&] {
+            dispatcher.runAll();
+            if (worker.joinable()) {
+                worker.join();
+            }
+        });
+        worker = std::thread([&] { application.setActiveDocument(document()); });
+        ASSERT_TRUE(dispatcher.waitForPending());
+        setSealed(true);
+        EXPECT_TRUE(dispatcher.runOne());
+        worker.join();
+    }
+    connection.disconnect();
+    EXPECT_TRUE(signaled.empty());
+    EXPECT_EQ(application.getActiveDocument(), document());
+    EXPECT_FALSE(pythonActiveDocumentName().has_value());
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, activeSelectionDeliveryReleasesGilWhileWaitingForLock)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument other("activeSelectionHeadlessOther");
+    ASSERT_NE(other.document, nullptr);
+
+    const auto oldStyle = GTEST_FLAG_GET(death_test_style);
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT({
+        using namespace std::chrono_literals;
+        if (!Py_IsInitialized() || App::MainThreadSignalConfig::hasHooks() || PyGILState_Check()) {
+            std::_Exit(92);
+        }
+
+        std::mutex watchdogMutex;
+        std::condition_variable watchdogChanged;
+        bool finished = false;
+        std::thread watchdog([&] {
+            std::unique_lock lock(watchdogMutex);
+            if (!watchdogChanged.wait_for(lock, tests::scaledTimeout(20s), [&] { return finished; })) {
+                std::_Exit(91);
+            }
+        });
+
+        application.setActiveDocument(static_cast<App::Document*>(nullptr));
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool observerEntered = false;
+        bool allowObserverGil = false;
+        bool observerAcquiredGil = false;
+        std::vector<std::string> events;
+        fastsignals::scoped_connection connection = application.signalActiveDocument.connect(
+            [&](const App::Document& activated) {
+                std::unique_lock lock(mutex);
+                if (&activated != document()) {
+                    events.push_back(activated.getName());
+                    return;
+                }
+                events.emplace_back("worker-start");
+                observerEntered = true;
+                changed.notify_all();
+                changed.wait(lock, [&] { return allowObserverGil; });
+                lock.unlock();
+                {
+                    Base::PyGILStateLocker gil;
+                    if (!PyGILState_Check()) {
+                        std::_Exit(93);
+                    }
+                }
+                {
+                    std::lock_guard doneLock(mutex);
+                    events.emplace_back("worker-end");
+                    observerAcquiredGil = true;
+                    changed.notify_all();
+                }
+            });
+
+        std::thread worker([&] { application.setActiveDocument(document()); });
+        {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return observerEntered; });
+        }
+
+        PyGILState_STATE gilState = PyGILState_Ensure();
+        if (!PyGILState_Check()) {
+            std::_Exit(94);
+        }
+        {
+            std::lock_guard lock(mutex);
+            allowObserverGil = true;
+            changed.notify_all();
+        }
+        PyObject* module = PyImport_ImportModule("FreeCAD");
+        if (!module) {
+            PyErr_Clear();
+            PyGILState_Release(gilState);
+            std::_Exit(95);
+        }
+        PyObject* result =
+            PyObject_CallMethod(module, "setActiveDocument", "s", other.name.c_str());
+        const bool callOk = result != nullptr;
+        if (!callOk) {
+            PyErr_Clear();
+        }
+        Py_XDECREF(result);
+        Py_DECREF(module);
+        PyGILState_Release(gilState);
+        if (!callOk) {
+            std::_Exit(96);
+        }
+
+        worker.join();
+        if (!observerAcquiredGil) {
+            std::_Exit(97);
+        }
+        if (application.getActiveDocument() != other.document) {
+            std::_Exit(98);
+        }
+        std::optional<std::string> activeName;
+        {
+            Base::PyGILStateLocker gil;
+            Py::Object active = Py::Module("FreeCAD").getAttr("ActiveDocument");
+            if (!active.isNone()) {
+                activeName = Py::String(active.getAttr("Name")).as_std_string();
+            }
+        }
+        if (!activeName || *activeName != other.name) {
+            std::_Exit(99);
+        }
+        {
+            std::vector<std::string> expected;
+            expected.emplace_back("worker-start");
+            expected.emplace_back("worker-end");
+            expected.emplace_back(other.name);
+            std::lock_guard lock(mutex);
+            if (events != expected) {
+                std::_Exit(100);
+            }
+        }
+        {
+            std::lock_guard lock(watchdogMutex);
+            finished = true;
+        }
+        watchdogChanged.notify_all();
+        watchdog.join();
+        std::_Exit(0);
+    }, ::testing::ExitedWithCode(0), "");
+    GTEST_FLAG_SET(death_test_style, oldStyle);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentSignalsKeepNewThenRestoredActiveOrder)
+{
+    auto& application = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    std::vector<std::string> events;
+    fastsignals::scoped_connection newConnection = application.signalNewDocument.connect(
+        [&](const App::Document& created, bool) {
+            events.push_back(std::string("new:") + created.getName());
+        });
+    fastsignals::scoped_connection activeConnection = application.signalActiveDocument.connect(
+        [&](const App::Document& activated) {
+            events.push_back(std::string("active:") + activated.getName());
+        });
+    application.setActiveDocument(document());
+    events.clear();
+
+    App::DocumentInitFlags temporaryFlags = flags;
+    temporaryFlags.temporary = true;
+    const std::string temporaryName =
+        application.getUniqueDocumentName("newDocumentSignalOrderTemporary", true);
+    auto* temporary =
+        application.newDocument(temporaryName.c_str(), "Signal order temporary", temporaryFlags);
+    ASSERT_NE(temporary, nullptr);
+    EXPECT_EQ(events, (std::vector<std::string> {
+                          std::string("new:") + temporaryName,
+                          std::string("active:") + document()->getName(),
+                      }));
+    EXPECT_EQ(application.getActiveDocument(), document());
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {document()->getName()});
+    ASSERT_TRUE(application.closeDocument(temporaryName.c_str()));
+    events.clear();
+
+    const std::string permanentName =
+        application.getUniqueDocumentName("newDocumentSignalOrderPermanent");
+    auto* permanent =
+        application.newDocument(permanentName.c_str(), "Signal order permanent", flags);
+    ASSERT_NE(permanent, nullptr);
+    EXPECT_EQ(events, std::vector<std::string> {std::string("new:") + permanentName});
+    EXPECT_EQ(application.getActiveDocument(), permanent);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {permanentName});
+    ASSERT_TRUE(application.closeDocument(permanentName.c_str()));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+    events.clear();
+
+    const std::string noPriorName =
+        application.getUniqueDocumentName("newDocumentSignalOrderNoPrior", true);
+    auto* noPrior =
+        application.newDocument(noPriorName.c_str(), "Signal order no prior", temporaryFlags);
+    ASSERT_NE(noPrior, nullptr);
+    EXPECT_EQ(events, std::vector<std::string> {std::string("new:") + noPriorName});
+    EXPECT_EQ(application.getActiveDocument(), noPrior);
+    ASSERT_TRUE(application.closeDocument(noPriorName.c_str()));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentTemporaryKeepsObserverSelection)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument third("newDocumentObserverThird");
+    ASSERT_NE(third.document, nullptr);
+    application.setActiveDocument(document());
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    flags.temporary = true;
+    const std::string temporaryName =
+        application.getUniqueDocumentName("newDocumentObserverSelected", true);
+    bool observerSelectedThird = false;
+    fastsignals::scoped_connection connection = application.signalNewDocument.connect(
+        [&](const App::Document& created, bool) {
+            if (created.getName() != temporaryName) {
+                return;
+            }
+            application.setActiveDocument(third.document);
+            observerSelectedThird = true;
+        });
+    auto* created =
+        application.newDocument(temporaryName.c_str(), "Observer selection", flags);
+    connection.disconnect();
+    ASSERT_NE(created, nullptr);
+    EXPECT_TRUE(observerSelectedThird);
+    EXPECT_EQ(application.getDocument(temporaryName.c_str()), created);
+    EXPECT_EQ(application.getActiveDocument(), third.document);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {third.name});
+    EXPECT_TRUE(application.closeDocument(temporaryName.c_str()));
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentTemporarySkipsClosedPreviousActive)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    App::Document* prior = document();
+    const std::string priorName = prior->getName();
+    ASSERT_EQ(application.getActiveDocument(), prior);
+    bool priorClosed = false;
+    bool preDeleteSawDocument = false;
+    fastsignals::scoped_connection deleted = application.signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (&closing != prior) {
+                return;
+            }
+            preDeleteSawDocument = application.getDocument(priorName.c_str()) == prior;
+        });
+    const std::string temporaryName =
+        application.getUniqueDocumentName("newDocumentClosedPrevious", true);
+    fastsignals::scoped_connection createdConnection = application.signalNewDocument.connect(
+        [&](const App::Document& created, bool) {
+            if (created.getName() != temporaryName) {
+                return;
+            }
+#if defined(__GLIBC__)
+            ASSERT_NE(mallopt(M_PERTURB, 165), 0);
+#endif
+            priorClosed = application.closeDocument(priorName.c_str());
+        });
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    flags.temporary = true;
+    auto* created =
+        application.newDocument(temporaryName.c_str(), "Closed previous", flags);
+    createdConnection.disconnect();
+    deleted.disconnect();
+    ASSERT_NE(created, nullptr);
+    EXPECT_TRUE(priorClosed);
+    EXPECT_TRUE(preDeleteSawDocument);
+    EXPECT_EQ(application.getDocument(priorName.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(temporaryName.c_str()), created);
+    EXPECT_EQ(application.getActiveDocument(), created);
+    EXPECT_EQ(pythonActiveDocumentName(), std::optional<std::string> {temporaryName});
+    ASSERT_TRUE(application.closeDocument(temporaryName.c_str()));
+    EXPECT_EQ(application.getActiveDocument(), nullptr);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, newDocumentCloseDuringCreationIsRefusedUntilDelivery)
+{
+    if (!isIsolatedCloseAllChild()) {
+        expectIsolatedCloseAllTest();
+        return;
+    }
+    auto& application = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+    const std::string name = application.getUniqueDocumentName("newDocumentQueuedClose");
+    ManualOwnerDispatcher dispatcher;
+    bool sawNewDocument = false;
+    bool activeDuringNewDocument = false;
+    std::string pythonDuringNewDocument;
+    CreationPublicationGate gate;
+    creationPublicationGate = &gate;
+    App::Internal::setDocumentRegistrationTestHook(&pauseBeforeDocumentPublication);
+    App::Document* created = nullptr;
+    std::thread worker;
+    bool joined = false;
+    auto keepWorkerReleasable = qScopeGuard([&] {
+        creationPublicationGate = nullptr;
+        App::Internal::setDocumentRegistrationTestHook(nullptr);
+        {
+            std::lock_guard lock(gate.mutex);
+            gate.release = true;
+        }
+        gate.changed.notify_all();
+        dispatcher.runAll();
+        if (!joined && worker.joinable()) {
+            worker.join();
+        }
+    });
+    worker = std::thread([&] {
+        created = application.newDocument(name.c_str(), "Queued creation", flags);
+    });
+    {
+        std::unique_lock lock(gate.mutex);
+        ASSERT_TRUE(gate.changed.wait_for(
+            lock,
+            tests::scaledTimeout(std::chrono::seconds(5)),
+            [&] { return gate.reached; }));
+    }
+    {
+        tests::ScopedMainThreadHooks hooks(
+            &ManualOwnerDispatcher::isMain, &ManualOwnerDispatcher::invoke);
+        fastsignals::scoped_connection newConnection = application.signalNewDocument.connect(
+            [&](const App::Document& createdDocument, bool) {
+                if (createdDocument.getName() != name) {
+                    return;
+                }
+                sawNewDocument = true;
+                activeDuringNewDocument = application.getActiveDocument() == &createdDocument;
+                pythonDuringNewDocument =
+                    pythonActiveDocumentName().value_or(std::string {});
+            });
+        {
+            std::lock_guard lock(gate.mutex);
+            gate.release = true;
+        }
+        gate.changed.notify_all();
+        ASSERT_TRUE(dispatcher.waitForPending());
+        const bool closed = application.closeDocument(name.c_str());
+        EXPECT_FALSE(closed);
+        if (closed) {
+            std::_Exit(2);
+        }
+        EXPECT_NE(application.getDocument(name.c_str()), nullptr);
+        ASSERT_TRUE(dispatcher.runOne());
+        ASSERT_TRUE(dispatcher.waitForPending());
+        ASSERT_TRUE(dispatcher.runOne());
+        worker.join();
+        joined = true;
+    }
+    keepWorkerReleasable.dismiss();
+    creationPublicationGate = nullptr;
+    App::Internal::setDocumentRegistrationTestHook(nullptr);
+    ASSERT_NE(created, nullptr);
+    EXPECT_EQ(application.getDocument(name.c_str()), created);
+    EXPECT_EQ(application.getActiveDocument(), created);
+    EXPECT_TRUE(sawNewDocument);
+    EXPECT_TRUE(activeDuringNewDocument);
+    EXPECT_EQ(pythonDuringNewDocument, name);
+    bool preDeleteSawDocument = false;
+    fastsignals::scoped_connection deleted = application.signalDeleteDocument.connect(
+        [&](const App::Document& closing) {
+            if (closing.getName() != name) {
+                return;
+            }
+            preDeleteSawDocument = application.getDocument(name.c_str()) == &closing;
+        });
+    ASSERT_TRUE(application.closeDocument(name.c_str()));
+    deleted.disconnect();
+    EXPECT_TRUE(preDeleteSawDocument);
+    EXPECT_EQ(application.getDocument(name.c_str()), nullptr);
+
+    bool observerRan = false;
+    bool observerCloseAccepted = false;
+    bool observerSawMapEntry = false;
+    const std::string observedName =
+        application.getUniqueDocumentName("newDocumentObserverClose");
+    fastsignals::scoped_connection observer = application.signalNewDocument.connect(
+        [&](const App::Document& observed, bool) {
+            if (observed.getName() != observedName) {
+                return;
+            }
+            observerRan = true;
+            observerCloseAccepted = application.closeDocument(observedName.c_str());
+            observerSawMapEntry = application.getDocument(observedName.c_str()) == &observed;
+        });
+    auto* watched = application.newDocument(observedName.c_str(), "Observer close", flags);
+    observer.disconnect();
+    ASSERT_NE(watched, nullptr);
+    EXPECT_TRUE(observerRan);
+    EXPECT_FALSE(observerCloseAccepted);
+    EXPECT_TRUE(observerSawMapEntry);
+    EXPECT_EQ(application.getDocument(observedName.c_str()), watched);
+    EXPECT_TRUE(application.closeDocument(observedName.c_str()));
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, closeAllPinsEveryDocumentDuringPreflightCallbacks)

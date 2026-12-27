@@ -1719,10 +1719,8 @@ Base::Placement AttachEngine3D::_calculateAttachedPlacement(
                 );
             }
 
-            bool bThruVertex = false;
             if (shapes[0]->shapeType() == TopAbs_VERTEX) {
                 std::swap(shapes[0], shapes[1]);
-                bThruVertex = true;
             }
 
             TopoDS_Face face;
@@ -1788,12 +1786,7 @@ Base::Placement AttachEngine3D::_calculateAttachedPlacement(
 
             SketchXAxis = gp_Vec(dirX).Reversed();  // yields upside-down sketches less often.
 
-            if (bThruVertex) {
-                SketchBasePoint = p;
-            }
-            else {
-                SketchBasePoint = projector.NearestPoint();
-            }
+            SketchBasePoint = p;
         } break;
         case mmNormalToPath:
         case mmFrenetNB:

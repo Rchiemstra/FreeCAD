@@ -418,7 +418,7 @@ SbBox3f ViewProviderDatum::getRelevantBoundBox(
     const std::vector<App::DocumentObject*>& objs
 )
 {
-    SbBox3f bbox = defaultBoundBox();
+    SbBox3f bbox;
 
     // Adds the bbox of given feature to the output
     for (auto obj : objs) {

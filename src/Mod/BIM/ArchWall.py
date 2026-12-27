@@ -603,7 +603,7 @@ class _Wall(ArchComponent.Component):
                     if not obj.Base.Shape.Solids:
                         # let pass invalid objects if they have solids...
                         return
-                elif obj.Base.Shape.Solids:
+                elif obj.Base.Shape.Solids and not (extdata and obj.Face > 0):
                     base = Part.Shape(obj.Base.Shape)
 
             elif obj.Base.isDerivedFrom("Mesh::Feature"):
@@ -813,8 +813,10 @@ class _Wall(ArchComponent.Component):
         propSetUuid = self.ArchSkPropSetPickedUuid
 
         # If ArchComponent.Component.getExtrusionData() can successfully get
-        # extrusion data, just use that.
-        data = ArchComponent.Component.getExtrusionData(self, obj)
+        # extrusion data, just use that, unless a specific Face of Base is chosen.
+        data = None
+        if not (obj.Base and obj.Face > 0 and not getattr(obj, "CloneOf", None)):
+            data = ArchComponent.Component.getExtrusionData(self, obj)
         if data:
             if not isinstance(data[0], list):
                 # multifuses not considered here
@@ -1010,31 +1012,31 @@ class _Wall(ArchComponent.Component):
         if self.ensureBase(obj):
             if hasattr(obj.Base, "Shape"):
                 if obj.Base.Shape:
-                    if obj.Base.Shape.Solids:
+                    if obj.Base.Shape.Solids and obj.Face <= 0:
                         return None
 
                     # If the user has defined a specific face of the Base
-                    # object to build the wall from, extrude from that face,
-                    # and return the extrusion moved to (0,0,0), normal of the
-                    # face, and placement to move the extrusion back to its
-                    # original position.
+                    # object to build the wall from, rebase that face and
+                    # return it with the local extrusion vector and placement
+                    # needed to move the face back to its original position.
                     elif obj.Face > 0:
                         if len(obj.Base.Shape.Faces) >= obj.Face:
-                            face = obj.Base.Shape.Faces[obj.Face - 1]
-                            if obj.Normal != Vector(0, 0, 0):
+                            face = obj.Base.Shape.Faces[obj.Face - 1].copy()
+                            if obj.Normal == Vector(0, 0, 0):
                                 normal = face.normalAt(0, 0)
+                            normal.normalize()
                             if normal.getAngle(Vector(0, 0, 1)) > math.pi / 4:
-                                normal.multiply(width)
-                                base = face.extrude(normal)
+                                extrusion = Vector(normal).multiply(width)
                                 if obj.Align == "Center":
-                                    base.translate(normal.negative().multiply(0.5))
+                                    face.translate(extrusion.negative().multiply(0.5))
                                 elif obj.Align == "Right":
-                                    base.translate(normal.negative())
+                                    face.translate(extrusion.negative())
                             else:
-                                normal.multiply(height)
-                                base = face.extrude(normal)
-                            base, placement = self.rebase(base)
-                            return (base, normal, placement)
+                                extrusion = Vector(normal).multiply(height)
+                            base, placement = self.rebase(face)
+                            extrusion = placement.inverse().Rotation.multVec(extrusion)
+                            return (base, extrusion, placement)
+                        return None
 
                     # If the Base has faces, but no specific one has been
                     # selected, rebase the faces and continue.

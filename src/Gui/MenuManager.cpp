@@ -201,7 +201,14 @@ void MenuManager::setup(MenuItem* menuItems) const
         return;  // empty menu bar
     }
 
-    QMenuBar* menuBar = getMainWindow()->menuBar();
+    auto* window = getMainWindow();
+    for (const auto& action : menuShortcutActions) {
+        if (action) {
+            window->removeAction(action);
+        }
+    }
+    menuShortcutActions.clear();
+    QMenuBar* menuBar = window->menuBar();
 
     // By right, it should be fine for more than one command action having the
     // same shortcut but in different workbench. It should not require manual
@@ -257,7 +264,7 @@ void MenuManager::setup(MenuItem* menuItems) const
 
         // flll up the menu
         if (!action->isSeparator()) {
-            setup(item, action->menu());
+            setup(item, action->menu(), true);
         }
     }
 
@@ -270,7 +277,7 @@ void MenuManager::setup(MenuItem* menuItems) const
     // menuBar->setUpdatesEnabled(true);
 }
 
-void MenuManager::setup(MenuItem* item, QMenu* menu) const
+void MenuManager::setup(MenuItem* item, QMenu* menu, bool attachShortcuts) const
 {
     CommandManager& mgr = Application::Instance->commandManager();
     QList<QAction*> actions = menu->actions();
@@ -325,9 +332,20 @@ void MenuManager::setup(MenuItem* item, QMenu* menu) const
             }
         }
 
+        // Attach only command actions from the menu bar, not context menus.
+        if (attachShortcuts && !item->hasItems() && item->command() != "Separator") {
+            auto* window = getMainWindow();
+            for (auto* action : used_actions) {
+                if (!window->actions().contains(action)) {
+                    window->addAction(action);
+                    menuShortcutActions.append(action);
+                }
+            }
+        }
+
         // fill up the submenu
         if (item->hasItems()) {
-            setup(item, used_actions.front()->menu());
+            setup(item, used_actions.front()->menu(), attachShortcuts);
         }
     }
 
@@ -409,5 +427,5 @@ QList<QAction*> MenuManager::findActions(const QList<QAction*>& acts, const QStr
 
 void MenuManager::setupContextMenu(MenuItem* item, QMenu& menu) const
 {
-    setup(item, &menu);
+    setup(item, &menu, false);
 }

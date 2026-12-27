@@ -49,6 +49,10 @@ from Test.GuiRecompute import (
 # ---------------------------------------------------------------------------
 
 
+class _WorkerFinishedSignal(QtCore.QObject):
+    finished = QtCore.Signal()
+
+
 class TestGuiDocument(unittest.TestCase):
     def setUp(self):
         # Create a new document
@@ -188,6 +192,104 @@ class TestGuiDocument(unittest.TestCase):
                 self.assertIsNone(self.doc.getObject("StructuralHelperMoveSource"))
         finally:
             close_document(source)
+
+    def testForeignThreadImportLinksRestoreLoadAreRefusedBeforeSideEffects(self):
+        from Test.GuiRecompute import _pump_gui_until
+
+        target = self.doc.addObject("Part::Feature", "RestoreTarget")
+        source = FreeCAD.newDocument("ImportLinksSource")
+        other = FreeCAD.newDocument("LoadOtherSource")
+        try:
+            source_obj = source.addObject("Part::Feature", "LinkedSourceObject")
+            other.addObject("Part::Feature", "LoadedOtherObject")
+            with tempfile.TemporaryDirectory() as directory:
+                source_archive = os.path.join(directory, "ImportLinksSource.FCStd")
+                other_archive = os.path.join(directory, "LoadOtherSource.FCStd")
+                doc_archive = os.path.join(directory, "RestoreTarget.FCStd")
+                save_document_as(source, source_archive)
+                save_document_as(other, other_archive)
+                close_document(other)
+                other = None
+                save_document_as(self.doc, doc_archive)
+
+                unsaved = self.doc.addObject("Part::Feature", "UnsavedBeforeRestore")
+                link = self.doc.addObject("App::Link", "ExternalLink")
+                link.LinkedObject = source_obj
+                recompute_document(self.doc)
+                recompute_document(source)
+
+                filename_before = self.doc.FileName
+                objects_before = tuple(obj.Name for obj in self.doc.Objects)
+                source_before = tuple(obj.Name for obj in source.Objects)
+                results = []
+                finished = threading.Event()
+
+                def worker():
+                    try:
+                        for name, action in (
+                            ("import-links-default", self.doc.importLinks),
+                            ("import-links-explicit", lambda: self.doc.importLinks([link])),
+                            ("restore", self.doc.restore),
+                            ("load", lambda: self.doc.load(other_archive)),
+                        ):
+                            try:
+                                action()
+                            except Exception as error:
+                                results.append((name, error))
+                            else:
+                                results.append((name, None))
+                    finally:
+                        finished.set()
+
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                _pump_gui_until(finished.is_set, 10)
+                thread.join(timeout=scaled_timeout(10))
+                self.assertFalse(thread.is_alive(), "foreign calls did not return")
+                self.assertEqual(
+                    [name for name, _ in results],
+                    ["import-links-default", "import-links-explicit", "restore", "load"],
+                )
+                for name, error in results:
+                    with self.subTest(operation=name):
+                        self.assertIsInstance(error, RuntimeError)
+                        self.assertIn("foreign thread", str(error))
+
+                self.assertEqual(self.doc.FileName, filename_before)
+                self.assertEqual(
+                    tuple(obj.Name for obj in self.doc.Objects), objects_before
+                )
+                self.assertIs(self.doc.getObject("RestoreTarget"), target)
+                self.assertIs(self.doc.getObject("UnsavedBeforeRestore"), unsaved)
+                self.assertIs(link.LinkedObject, source_obj)
+                self.assertIsNone(self.doc.getObject("LinkedSourceObject"))
+                self.assertIsNone(self.doc.getObject("LoadedOtherObject"))
+                self.assertEqual(
+                    tuple(obj.Name for obj in source.Objects), source_before
+                )
+
+                # GUI-thread calls keep working.
+                imported = self.doc.importLinks([link])
+                self.assertEqual(len(imported), 1)
+                self.assertEqual(imported[0].Document, self.doc)
+                self.assertEqual(link.LinkedObject.Document, self.doc)
+
+                self.doc.restore()
+                self.assertIsNotNone(self.doc.getObject("RestoreTarget"))
+                self.assertIsNone(self.doc.getObject("UnsavedBeforeRestore"))
+                self.assertIsNone(self.doc.getObject("ExternalLink"))
+                self.assertIsNone(self.doc.getObject("LinkedSourceObject"))
+
+                self.doc.load(other_archive)
+                self.assertTrue(os.path.samefile(self.doc.FileName, other_archive))
+                self.assertIsNotNone(self.doc.getObject("LoadedOtherObject"))
+                self.assertIsNone(self.doc.getObject("RestoreTarget"))
+                recompute_document(self.doc)
+        finally:
+            if other is not None and other.Name in FreeCAD.listDocuments():
+                close_document(other)
+            if source.Name in FreeCAD.listDocuments():
+                close_document(source)
 
     def testGuiPythonAddRemoveAndUndoStillWork(self):
         self.doc.UndoMode = 1
@@ -586,6 +688,35 @@ class TestGuiDocument(unittest.TestCase):
         with zipfile.ZipFile(target_path, "r") as target:
             self.assertIn("Document.xml", target.namelist())
             self.assertNotIn("GuiDocument.xml", target.namelist())
+
+    def _waitForCameraFit(self, view, timeout=3.0):
+        from pivy import coin
+
+        loop = QtCore.QEventLoop()
+        deadline = QtCore.QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        fitted = [False]
+
+        def cameraChanged(*_args):
+            position = view.getCameraNode().position.getValue().getValue()
+            if sum(abs(component) for component in position) > 10.0:
+                fitted[0] = True
+                if loop.isRunning():
+                    loop.quit()
+
+        sensor = coin.SoNodeSensor(cameraChanged, None)
+        sensor.setPriority(0)
+        sensor.attach(view.getCameraNode())
+        try:
+            cameraChanged()
+            if not fitted[0]:
+                deadline.start(int(scaled_timeout(timeout) * 1000))
+                loop.exec()
+        finally:
+            deadline.stop()
+            sensor.detach()
+        return fitted[0]
 
     def testGetTreeRootObject(self):
         # Create objects at the root level
@@ -1190,16 +1321,135 @@ class TestGuiDocument(unittest.TestCase):
                 self.assertFalse(restored_doc.HiddenCylinder.Visibility)
                 self.assertFalse(restored_doc.HiddenCylinder.ViewObject.Visibility)
 
-                def cameraIsFitted():
-                    view.fitAll()
-                    FreeCADGui.updateGui()
-                    position = view.getCameraNode().position.getValue().getValue()
-                    return sum(abs(component) for component in position) > 10.0
-
                 self.assertTrue(
-                    self._processEventsUntil(cameraIsFitted, timeout=15.0),
+                    self._waitForCameraFit(view),
                     view.getCamera(),
                 )
+            finally:
+                if self.doc is not None and self.doc.Name in FreeCAD.listDocuments():
+                    close_document(self.doc)
+                self.doc = None
+
+    def testRestoreWithoutGuiDocumentRetriesRefusedViewFit(self):
+        try:
+            from pivy import coin  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"Coin bindings are unavailable: {exc}") from exc
+
+        try:
+            import Part  # noqa: F401
+        except ImportError as exc:
+            raise unittest.SkipTest(f"Part workbench objects are unavailable: {exc}") from exc
+
+        visible_box = self.doc.addObject("Part::Box", "VisibleBox")
+        visible_box.Length = 25
+        visible_box.Width = 20
+        visible_box.Height = 15
+        visible_box.Placement.Base = FreeCAD.Vector(80, 35, 45)
+        visible_box.Visibility = True
+        visible_box.ViewObject.Visibility = True
+        recompute_document(self.doc)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = os.path.join(temp_dir, "with_gui_document.FCStd")
+            target_path = os.path.join(temp_dir, "without_gui_document.FCStd")
+            save_document_as(self.doc, source_path)
+            self._writeArchiveWithoutGuiDocument(source_path, target_path)
+            close_document(self.doc)
+            self.doc = None
+
+            restored_doc = FreeCAD.openDocument(target_path)
+            self.doc = restored_doc
+            try:
+                FreeCAD.setActiveDocument(restored_doc.Name)
+                view = FreeCADGui.getDocument(restored_doc.Name).ActiveView
+                self.assertIsNotNone(view)
+
+                entered, release = threading.Event(), threading.Event()
+                errors = []
+                worker_signal = _WorkerFinishedSignal()
+                worker_done = [False]
+                wait_loop = [None]
+
+                def onWorkerDone():
+                    worker_done[0] = True
+                    if wait_loop[0] is not None and wait_loop[0].isRunning():
+                        wait_loop[0].quit()
+
+                worker_signal.finished.connect(
+                    onWorkerDone, QtCore.Qt.ConnectionType.QueuedConnection
+                )
+
+                def hold_lane():
+                    entered.set()
+                    if not release.wait(scaled_timeout(10)):
+                        raise RuntimeError("restore fit test did not release the lane")
+
+                def worker():
+                    try:
+                        restored_doc.commitCompatibilityMutation(
+                            hold_lane, structural=False, recompute=False
+                        )
+                    except BaseException as exc:
+                        errors.append(exc)
+                    finally:
+                        worker_signal.finished.emit()
+
+                def waitForWorker():
+                    if worker_done[0]:
+                        return True
+                    loop = QtCore.QEventLoop()
+                    wait_loop[0] = loop
+                    deadline = QtCore.QTimer()
+                    deadline.setSingleShot(True)
+                    deadline.timeout.connect(loop.quit)
+                    deadline.start(int(scaled_timeout(10) * 1000))
+                    loop.exec()
+                    deadline.stop()
+                    wait_loop[0] = None
+                    return worker_done[0]
+
+                thread = threading.Thread(target=worker)
+                thread.start()
+                try:
+                    self.assertTrue(
+                        entered.wait(scaled_timeout(5)),
+                        "document lane did not become busy",
+                    )
+
+                    marker_loop = QtCore.QEventLoop()
+                    marker_deadline = QtCore.QTimer()
+                    marker_deadline.setSingleShot(True)
+                    marker_deadline.timeout.connect(marker_loop.quit)
+                    marked = [False]
+
+                    def mark():
+                        marked[0] = True
+                        marker_loop.quit()
+
+                    QtCore.QTimer.singleShot(0, mark)
+                    marker_deadline.start(int(scaled_timeout(5) * 1000))
+                    marker_loop.exec()
+                    marker_deadline.stop()
+                    self.assertTrue(marked[0], "restore refresh callback did not run")
+
+                    position = view.getCameraNode().position.getValue().getValue()
+                    self.assertLessEqual(
+                        sum(abs(component) for component in position),
+                        10.0,
+                        "restore fit ran while live presentation was refused",
+                    )
+
+                    release.set()
+                    fitted = self._waitForCameraFit(view)
+                    self.assertTrue(waitForWorker(), "restore worker did not finish")
+                    self.assertFalse(errors, errors)
+                    self.assertTrue(fitted, view.getCamera())
+                finally:
+                    release.set()
+                    waitForWorker()
+                    thread.join(timeout=scaled_timeout(10))
+                self.assertFalse(thread.is_alive())
             finally:
                 if self.doc is not None and self.doc.Name in FreeCAD.listDocuments():
                     close_document(self.doc)

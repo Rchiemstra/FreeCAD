@@ -972,6 +972,21 @@ bool GeomCurve::normalAt(const Base::Vector3d& curvepoint, Base::Vector3d& dir) 
     return normalAt(u, dir);
 }
 
+namespace
+{
+bool hasFiniteEndpoints(const Handle(Geom_Curve) & curve)
+{
+    if (curve->IsKind(STANDARD_TYPE(Geom_BoundedCurve))) {
+        return true;
+    }
+    Handle(Geom_OffsetCurve) offset = Handle(Geom_OffsetCurve)::DownCast(curve);
+    if (!offset.IsNull()) {
+        return hasFiniteEndpoints(offset->BasisCurve());
+    }
+    return false;
+}
+}  // namespace
+
 bool GeomCurve::intersect(
     const GeomCurve* curve,
     std::vector<std::pair<Base::Vector3d, Base::Vector3d>>& points,
@@ -996,40 +1011,36 @@ bool GeomCurve::intersect(
     double tol
 )
 {
-    // https://forum.freecad.org/viewtopic.php?f=10&t=31700
-    if (curve1->IsKind(STANDARD_TYPE(Geom_BoundedCurve))
-        && curve2->IsKind(STANDARD_TYPE(Geom_BoundedCurve))) {
-
-        Handle(Geom_BoundedCurve) bcurve1 = Handle(Geom_BoundedCurve)::DownCast(curve1);
-        Handle(Geom_BoundedCurve) bcurve2 = Handle(Geom_BoundedCurve)::DownCast(curve2);
-
-        gp_Pnt c1s = bcurve1->StartPoint();
-        gp_Pnt c2s = bcurve2->StartPoint();
-        gp_Pnt c1e = bcurve1->EndPoint();
-        gp_Pnt c2e = bcurve2->EndPoint();
-
-        auto checkendpoints = [&points, tol](gp_Pnt p1, gp_Pnt p2) {
-            if (p1.Distance(p2) < tol) {
-                points.emplace_back(
-                    Base::Vector3d(p1.X(), p1.Y(), p1.Z()),
-                    Base::Vector3d(p2.X(), p2.Y(), p2.Z())
-                );
-            }
-        };
-
-        checkendpoints(c1s, c2s);
-        checkendpoints(c1s, c2e);
-        checkendpoints(c1e, c2s);
-        checkendpoints(c1e, c2e);
-    }
+    const std::size_t initialCount = points.size();
 
     try {
+        // https://forum.freecad.org/viewtopic.php?f=10&t=31700
+        if (hasFiniteEndpoints(curve1) && hasFiniteEndpoints(curve2)) {
+            gp_Pnt c1s = curve1->Value(curve1->FirstParameter());
+            gp_Pnt c2s = curve2->Value(curve2->FirstParameter());
+            gp_Pnt c1e = curve1->Value(curve1->LastParameter());
+            gp_Pnt c2e = curve2->Value(curve2->LastParameter());
+
+            auto checkendpoints = [&points, tol](gp_Pnt p1, gp_Pnt p2) {
+                if (p1.Distance(p2) < tol) {
+                    points.emplace_back(
+                        Base::Vector3d(p1.X(), p1.Y(), p1.Z()),
+                        Base::Vector3d(p2.X(), p2.Y(), p2.Z())
+                    );
+                }
+            };
+
+            checkendpoints(c1s, c2s);
+            checkendpoints(c1s, c2e);
+            checkendpoints(c1e, c2s);
+            checkendpoints(c1e, c2e);
+        }
 
         GeomAPI_ExtremaCurveCurve intersector(curve1, curve2);
 
         if (intersector.NbExtrema() == 0 || intersector.LowerDistance() > tol) {
-            // No intersection
-            return false;
+            // No extrema intersection; preserve any shared-endpoint match found above
+            return points.size() > initialCount;
         }
 
         for (int index = 1; index <= intersector.NbExtrema(); index++) {
@@ -1047,8 +1058,8 @@ bool GeomCurve::intersect(
     }
     catch (Standard_Failure& exc) {
         // Yes Extrema finding failed, but if we got an intersection then go on with it
-        if (!points.empty()) {
-            return !points.empty();
+        if (points.size() > initialCount) {
+            return true;
         }
         else {
             THROWM(Base::CADKernelError, exc.GetMessageString())
@@ -1056,23 +1067,8 @@ bool GeomCurve::intersect(
     }
 
 
-    return !points.empty();
+    return points.size() > initialCount;
 }
-
-namespace
-{
-bool hasFiniteEndpoints(const Handle(Geom_Curve) & curve)
-{
-    if (curve->IsKind(STANDARD_TYPE(Geom_BoundedCurve))) {
-        return true;
-    }
-    Handle(Geom_OffsetCurve) offset = Handle(Geom_OffsetCurve)::DownCast(curve);
-    if (!offset.IsNull()) {
-        return hasFiniteEndpoints(offset->BasisCurve());
-    }
-    return false;
-}
-}  // namespace
 
 bool GeomCurve::closestParameter(const Base::Vector3d& point, double& u) const
 {

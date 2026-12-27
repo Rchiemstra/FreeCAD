@@ -4182,12 +4182,17 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
         };
         fitViewsWithoutGuiDocument(*this);
         const std::string documentName = doc.getName();
-        Gui::schedulePassiveGuiRefresh([documentName]() {
+        const auto fitAfterLivePresentation = [documentName](const auto& self) {
             if (!Gui::Application::Instance) {
                 return;
             }
             auto* guiDocument = Gui::Application::Instance->getDocument(documentName.c_str());
             if (!guiDocument) {
+                return;
+            }
+            guiDocument->scheduleLivePresentationCatchUp();
+            if (!guiDocument->applyQueuedLivePresentation()) {
+                Gui::schedulePassiveGuiRefresh([self]() { self(self); });
                 return;
             }
             for (auto* mdiView : guiDocument->getMDIViews()) {
@@ -4196,6 +4201,9 @@ void Document::slotFinishRestoreDocument(const App::Document& doc)
                     return;
                 }
             }
+        };
+        Gui::schedulePassiveGuiRefresh([fitAfterLivePresentation]() {
+            fitAfterLivePresentation(fitAfterLivePresentation);
         });
     }
 

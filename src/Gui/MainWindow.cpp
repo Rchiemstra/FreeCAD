@@ -77,6 +77,7 @@
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentHandle.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/ImagePlane.h>
@@ -338,6 +339,10 @@ struct StatusBarItem
 struct MainWindowP
 {
     bool nonInteractiveSessionClose {false};
+    // Set while closeAllDocuments() owns a Close All request.
+    bool closeAllAdmitted {false};
+    // An asynchronous save finished while the request was waiting in a prompt.
+    bool closeResumeDeferred {false};
     DimensionWidget* sizeLabel;
     StatusBarLabel* actionLabel;
     InputHintWidget* hintLabel;
@@ -372,6 +377,8 @@ struct MainWindowP
     ParameterGrp::handle hGrp;
     bool _restoring = false;
     QTime _showNormal;
+    // Save decisions of a Close All request that waits for an asynchronous save.
+    CloseAllAuthorization retainedCloseAll;
     void restoreWindowState(const QByteArray&);
 };
 
@@ -1247,18 +1254,19 @@ void setCloseAllAuthorization(
     CloseAllAuthorization& authorization,
     App::Document* document,
     bool save,
-    bool applied
+    bool applied,
+    bool laneSave = false
 )
 {
     const auto uid = document->Uid.getValueStr();
     const auto tokens = document->getPersistentFileChangeTokens();
     for (auto& entry : authorization.entries) {
         if (entry.document == document) {
-            entry = {document, uid, tokens, save, applied};
+            entry = {document, uid, tokens, save, applied, laneSave};
             return;
         }
     }
-    authorization.entries.push_back({document, uid, tokens, save, applied});
+    authorization.entries.push_back({document, uid, tokens, save, applied, laneSave});
 }
 
 // A refused or cancelled Close All must not resume from a save that was
@@ -1283,6 +1291,36 @@ void cancelPendingLaneCloses(const CloseAllAuthorization& authorization,
     }
 }
 
+// A lane save that has ended decides nothing any more: a saved document has no
+// changes left, and a document whose save failed must be asked again.
+bool dropEndedLaneSaves(CloseAllAuthorization& authorization)
+{
+    return std::erase_if(authorization.entries, [](const auto& entry) {
+               if (!entry.laneSave) {
+                   return false;
+               }
+               auto* guiDocument = closeAllDocumentIsLive(entry.document)
+                   ? Application::Instance->getDocument(entry.document)
+                   : nullptr;
+               return !guiDocument || !guiDocument->isPendingLaneClose();
+           }) > 0;
+}
+
+// A save that was tried and does not run any more decides nothing: a saved
+// document has no changes left, a failed or cancelled one must be asked again.
+void dropFinishedSaveDecisions(CloseAllAuthorization& authorization)
+{
+    std::erase_if(authorization.entries, [](const auto& entry) {
+        if (!entry.save) {
+            return false;
+        }
+        auto* guiDocument = closeAllDocumentIsLive(entry.document)
+            ? Application::Instance->getDocument(entry.document)
+            : nullptr;
+        return !guiDocument || !guiDocument->isPendingLaneClose();
+    });
+}
+
 }  // namespace
 
 void Gui::detail::moveActiveDocumentToFront(
@@ -1301,12 +1339,39 @@ bool MainWindow::closeAllDocuments(bool close)
     return closeAllDocuments(close, authorization);
 }
 
+bool MainWindow::resumeCloseAllDocuments()
+{
+    CloseAllAuthorization authorization = std::move(d->retainedCloseAll);
+    d->retainedCloseAll = {};
+    dropFinishedSaveDecisions(authorization);
+    return closeAllDocuments(true, authorization);
+}
+
 bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorization)
 {
+    // Admit one Close All request before any prompt or save. A nested call from
+    // inside a prompt or save callback is refused without side effects.
+    if (d->closeAllAdmitted) {
+        return false;
+    }
+    d->closeAllAdmitted = true;
+    // A new request supersedes the decisions of an earlier waiting request.
+    d->retainedCloseAll = {};
+    auto releaseAdmission = qScopeGuard([this] {
+        d->closeAllAdmitted = false;
+        d->closeResumeDeferred = false;
+    });
     const auto laneCloseKind = Document::closeAllPendingLaneCloseKind(close);
     auto cancelPendingOnRefusal = qScopeGuard([&authorization, laneCloseKind] {
         cancelPendingLaneCloses(authorization, laneCloseKind);
     });
+    // The request waits for an asynchronous save: its completion resumes with
+    // the decisions made so far, which stay valid until then.
+    const auto keepDecisionsForResume = [this, close, &authorization] {
+        if (close) {
+            d->retainedCloseAll = authorization;
+        }
+    };
     int failedSaves = 0;
     bool repeat = true;
 
@@ -1341,7 +1406,8 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
             // Its completion will resume the recorded close intent.
             if (gdoc->isPendingLaneClose()) {
                 if (!entry) {
-                    setCloseAllAuthorization(authorization, doc, false, true);
+                    // A running save is no decision to discard the document.
+                    setCloseAllAuthorization(authorization, doc, true, true, true);
                 }
                 continue;
             }
@@ -1443,18 +1509,37 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
 
             const auto beforeSave = captureCloseAllDocumentStates();
             if (!doc->isSaved()) {
-                // B3: saveAs() shows a dialog. An admitted lane Save As sets the
-                // pending close flag and must not be judged by
-                // FileName, which the lane has not written yet (N9 / B3).
+                // B3: saveAs() shows a dialog. Capture a lifetime handle before
+                // the nested event loop, release the admission across the modal
+                // dialog, and re-admit the App and Gui documents afterwards.
+                const auto saveHandle = App::Internal::DocumentLifetimeHandle::lookup(
+                    App::GetApplication(), doc->getName());
+                auto saveAdmission = saveHandle ? saveHandle->admit() : nullptr;
+                if (!saveAdmission) {
+                    return false;
+                }
+                const auto saveIdentity = saveAdmission->identity();
+                saveAdmission.reset();
                 gdoc->saveAs(laneCloseKind);
+                auto liveAdmission = saveHandle->admit(saveIdentity);
+                auto* liveDoc = liveAdmission ? liveAdmission->document() : nullptr;
+                auto* liveGui = liveDoc ? Application::Instance->getDocument(liveDoc) : nullptr;
+                entry = liveGui ? findCloseAllAuthorization(authorization, liveDoc) : nullptr;
+                if (!entry) {
+                    restart = true;
+                    break;
+                }
                 entry->applied = true;
-                if (gdoc->isPendingLaneClose()) {
+                const bool pendingLaneClose = liveGui->isPendingLaneClose();
+                if (pendingLaneClose) {
+                    entry->laneSave = true;
                     anyNewPendingSave = true;
                 }
-                else if (!doc->isSaved()) {
+                else if (!liveDoc->isSaved()) {
                     failedSaves++;
                 }
-                if (!gdoc->isPendingLaneClose()) {
+                liveAdmission.reset();
+                if (!pendingLaneClose) {
                     const auto permission = recheckCloseAllPermissions();
                     if (permission == CloseAllPermissionRecheck::Vetoed) {
                         return false;
@@ -1479,6 +1564,7 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                 // Submit async save. Completion resumes the recorded close intent.
                 const auto outcome = submitDocumentKindCommand(*doc, App::DocumentCommandKind::Save);
                 if (outcome.accepted()) {
+                    entry->laneSave = true;
                     scheduleSaveCommandCompletion(
                         doc->getName(),
                         doc->executionHandle().identity(),
@@ -1524,7 +1610,16 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
         // H4: if any async lane save was submitted this pass, defer the close.
         // Completion resumes the recorded close intent. No event-loop pump here.
         if (anyNewPendingSave) {
+            if (d->closeResumeDeferred) {
+                // The save finished while a later prompt was open, and its
+                // resume was handed back to this pass. Pending saves are
+                // skipped, decisions already made stay valid.
+                d->closeResumeDeferred = false;
+                repeat = true;
+                continue;
+            }
             cancelPendingOnRefusal.dismiss();
+            keepDecisionsForResume();
             return false;
         }
 
@@ -1541,11 +1636,14 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
                         break;
                     }
                     cancelPendingOnRefusal.dismiss();
+                    keepDecisionsForResume();
                     return false;
                 }
             }
         }
-        if (repeat) {
+        if (repeat || dropEndedLaneSaves(authorization)) {
+            // Ask again for each document whose lane save ended without saving it.
+            repeat = true;
             continue;
         }
 
@@ -1597,6 +1695,16 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
     }
 
     return false;
+}
+
+bool MainWindow::deferCloseResume()
+{
+    if (!d->closeAllAdmitted) {
+        return false;
+    }
+    d->closeResumeDeferred = true;
+    Q_EMIT closeResumeDeferred();
+    return true;
 }
 
 void MainWindow::activateNextWindow()

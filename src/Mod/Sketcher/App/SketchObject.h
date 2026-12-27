@@ -1027,6 +1027,8 @@ public:  // geometry extension functionalities for single element sketch object 
     void replaceGeometries(std::vector<int> oldGeoIds, std::vector<Part::Geometry*>& newGeos);
 
 protected:
+    static constexpr const char* arrayCloneExpressionComment = "SketcherArrayClone";
+
     // Only the first flag is toggled, the rest of the flags is set or cleared following the first
     // flag.
     int toggleExternalGeometryFlag(
@@ -1159,6 +1161,22 @@ public:
     void changeConstraintAfterDeletingGeo(Constraint* constr, const int deletedGeoId) const;
 
 private:
+    int splitAndGetRemovedFrames(
+        int geoId, const Base::Vector3d& point, std::vector<int>& removedFrames
+    );
+    int delConstraintsAndGetRemovedFrames(
+        std::vector<int> constraints,
+        DeleteOptions options,
+        std::vector<int>& removed,
+        int preservedGeoId
+    );
+    void remapAfterFrameDeletion(
+        const std::vector<int>& removedFrames,
+        int& geoId,
+        std::vector<int>& newIds,
+        std::vector<Constraint*>& constraints
+    ) const;
+
     /// As getGeometry, but warns instead of quietly returning nullptr when @p geoId cannot be
     /// resolved, so that a constraint left without an orientation is traceable.
     const Part::Geometry* getGeometryOrWarn(int geoId) const;

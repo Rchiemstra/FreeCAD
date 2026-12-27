@@ -248,7 +248,11 @@ bool ViewProviderCompound::canDropObjects() const
 
 bool ViewProviderCompound::canDropObject(App::DocumentObject* obj) const
 {
-    return obj->isDerivedFrom<Part::Feature>();
+    if (obj->isDerivedFrom<Part::Feature>()) {
+        return true;
+    }
+    return !Part::Feature::getTopoShape(obj, Part::ShapeOption::ResolveLink | Part::ShapeOption::Transform)
+                .isNull();
 }
 
 void ViewProviderCompound::dropObject(App::DocumentObject* obj)

@@ -71,6 +71,7 @@ add_executable(Gui_tests_run
         StyleParameters/ColorShadingTest.cpp
         InputHintTest.cpp
         MainWindow.cpp
+        MenuShortcuts.cpp
         MDIViewSmallArea.cpp
         TreeDocumentRename.cpp
         TreeWidgetDestruction.cpp
@@ -89,6 +90,7 @@ add_executable(Gui_tests_run
         NavigationStylePinchTest.cpp
         NavigationStyleWheelTest.cpp
         SelectionTest.cpp
+        SelectionNestedSelectableTest.cpp
         SelectionPythonThread.cpp
         SelectionRecomputeDeletion.cpp
         SplashScreenThreadDispatch.cpp
@@ -114,8 +116,19 @@ target_link_libraries(Gui_tests_run PRIVATE
 )
 
 if(TARGET MeasureGui)
-    target_sources(Gui_tests_run PRIVATE ViewProviderMeasureLifetime.cpp)
+    target_sources(Gui_tests_run PRIVATE
+        ViewProviderMeasureLifetime.cpp
+        ../Mod/Measure/Gui/TaskMeasure.cpp
+    )
     target_link_libraries(Gui_tests_run PRIVATE MeasureGui)
+endif()
+
+if(TARGET SpreadsheetGui)
+    target_sources(Gui_tests_run PRIVATE
+        SpreadsheetPropertiesDialog.cpp
+        SpreadsheetConfiguration.cpp
+    )
+    target_link_libraries(Gui_tests_run PRIVATE Spreadsheet SpreadsheetGui)
 endif()
 
 if(TARGET CAMSimulator)
@@ -124,6 +137,7 @@ if(TARGET CAMSimulator)
 endif()
 
 if(TARGET PartGui)
+    target_sources(Gui_tests_run PRIVATE Placement.cpp)
     target_link_libraries(Gui_tests_run PRIVATE PartGui)
     target_compile_definitions(Gui_tests_run PRIVATE FREECAD_TEST_PART_CAPTURE_CACHE)
 endif()

@@ -6,6 +6,8 @@
 #include <src/App/InitApplication.h>
 #include <App/Document.h>
 #include <Mod/Part/App/Attacher.h>
+#include <Mod/Part/App/Datums.h>
+#include <Mod/Part/App/PrimitiveFeature.h>
 
 using namespace Part;
 using namespace Attacher;
@@ -363,4 +365,57 @@ TEST_F(AttacherTest, TestAllModesBoundaries)
     EXPECT_TRUE(
         boxesMatch(_boxes[1]->Shape.getBoundingBox(), Base::BoundBox3d(0.5, 1, 1.5, 3.5, 2, 3.5))
     );
+}
+
+TEST_F(AttacherTest, TangentPlaneOffPlaneVertexBothOrders)
+{
+    auto face = _doc->addObject<Part::Plane>("TangentFace");
+    auto vertex = _doc->addObject<Part::Vertex>("OffPlaneVertex");
+    auto datum = _doc->addObject<Part::DatumPlane>("AttachedPlane");
+    ASSERT_TRUE(face);
+    ASSERT_TRUE(vertex);
+    ASSERT_TRUE(datum);
+
+    face->Length.setValue(2.0);
+    face->Width.setValue(3.0);
+    vertex->X.setValue(0.5);
+    vertex->Y.setValue(0.5);
+    vertex->Z.setValue(5.0);
+    _doc->recompute();
+
+    auto attach = [&](App::DocumentObject* first, App::DocumentObject* second) {
+        datum->AttachmentSupport.setValues(
+            std::vector<App::DocumentObject*> {first, second},
+            std::vector<std::string> {"", ""}
+        );
+        datum->MapMode.setValue(mmTangentPlane);
+        datum->recomputeFeature();
+        return datum->Placement.getValue();
+    };
+
+    const Base::Placement faceFirst = attach(face, vertex);
+    const Base::Placement vertexFirst = attach(vertex, face);
+    const Base::Vector3d expectedPosition(0.5, 0.5, 5.0);
+
+    for (const Base::Placement* placement : {&faceFirst, &vertexFirst}) {
+        EXPECT_NEAR(placement->getPosition().x, expectedPosition.x, 1e-7);
+        EXPECT_NEAR(placement->getPosition().y, expectedPosition.y, 1e-7);
+        EXPECT_NEAR(placement->getPosition().z, expectedPosition.z, 1e-7);
+
+        Base::Vector3d normal;
+        placement->getRotation().multVec(Base::Vector3d(0, 0, 1), normal);
+        EXPECT_NEAR(normal.x, 0.0, 1e-7);
+        EXPECT_NEAR(normal.y, 0.0, 1e-7);
+        EXPECT_NEAR(normal.z, 1.0, 1e-7);
+
+        // TangentPlane keeps the existing reversed X axis.
+        Base::Vector3d xAxis;
+        placement->getRotation().multVec(Base::Vector3d(1, 0, 0), xAxis);
+        EXPECT_NEAR(xAxis.x, -1.0, 1e-7);
+        EXPECT_NEAR(xAxis.y, 0.0, 1e-7);
+        EXPECT_NEAR(xAxis.z, 0.0, 1e-7);
+    }
+
+    EXPECT_TRUE(faceFirst.getPosition().IsEqual(vertexFirst.getPosition(), 1e-7));
+    EXPECT_TRUE(faceFirst.getRotation().isSame(vertexFirst.getRotation(), 1e-7));
 }

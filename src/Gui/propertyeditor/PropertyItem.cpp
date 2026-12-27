@@ -28,6 +28,7 @@
 #include <limits>
 #include <map>
 #include <QSet>
+#include <utility>
 #include <vector>
 #include <QApplication>
 #include <QComboBox>
@@ -37,6 +38,7 @@
 #include <QMessageBox>
 #include <QPalette>
 #include <QPixmap>
+#include <QScopedValueRollback>
 #include <QTextStream>
 #include <QTimer>
 #include <QtGlobal>
@@ -82,6 +84,77 @@ namespace
 constexpr const int lowPrec = 2;
 constexpr const int highPrec = 16;
 thread_local std::uint64_t propertyReadRefusalCount = 0;
+
+using PropertyValueFormatter = std::function<std::string(const App::Property*)>;
+thread_local const PropertyValueFormatter* activePropertyValueFormatter = nullptr;
+
+std::string formatVectorValue(const Base::Vector3d& val)
+{
+    return std::format(
+        "({:.{}g}, {:.{}g}, {:.{}g})",
+        val.x,
+        highPrec,
+        val.y,
+        highPrec,
+        val.z,
+        highPrec
+    );
+}
+
+std::string formatMatrixValue(const Base::Matrix4D& val)
+{
+    // NOLINTBEGIN
+    return std::format(
+        "FreeCAD.Matrix("
+        "{:.{}g}, {:.{}g}, {:.{}g}, {:.{}g}, "
+        "{:.{}g}, {:.{}g}, {:.{}g}, {:.{}g}, "
+        "{:.{}g}, {:.{}g}, {:.{}g}, {:.{}g}, "
+        "{:.{}g}, {:.{}g}, {:.{}g}, {:.{}g})",
+        val[0][0], highPrec, val[0][1], highPrec, val[0][2], highPrec, val[0][3], highPrec,
+        val[1][0], highPrec, val[1][1], highPrec, val[1][2], highPrec, val[1][3], highPrec,
+        val[2][0], highPrec, val[2][1], highPrec, val[2][2], highPrec, val[2][3], highPrec,
+        val[3][0], highPrec, val[3][1], highPrec, val[3][2], highPrec, val[3][3], highPrec
+    );
+    // NOLINTEND
+}
+
+std::string formatRotationValue(const Base::Vector3d& axis, double angle)
+{
+    return std::format(
+        "App.Rotation(App.Vector({:.{}g},{:.{}g},{:.{}g}),{:.{}g})",
+        axis.x,
+        highPrec,
+        axis.y,
+        highPrec,
+        axis.z,
+        highPrec,
+        angle,
+        highPrec
+    );
+}
+
+std::string formatPlacementValue(const Base::Vector3d& pos, const Base::Vector3d& axis, double angle)
+{
+    return std::format(
+        "App.Placement("
+        "App.Vector({:.{}g},{:.{}g},{:.{}g}),"
+        "App.Rotation(App.Vector({:.{}g},{:.{}g},{:.{}g}),{:.{}g}))",
+        pos.x,
+        highPrec,
+        pos.y,
+        highPrec,
+        pos.z,
+        highPrec,
+        axis.x,
+        highPrec,
+        axis.y,
+        highPrec,
+        axis.z,
+        highPrec,
+        angle,
+        highPrec
+    );
+}
 }  // namespace
 
 
@@ -672,8 +745,20 @@ void PropertyItem::setEditTransactionName(std::string name)
     editTransactionName = std::move(name);
 }
 
+void PropertyItem::setPropertyValues(
+    const std::function<std::string(const App::Property*)>& formatValue)
+{
+    if (hasExpression()) {
+        return;
+    }
+    QScopedValueRollback<const PropertyValueFormatter*> guard(
+        activePropertyValueFormatter, &formatValue);
+    setPropertyValue(std::string {});
+}
+
 void PropertyItem::setPropertyValue(const std::string& value)
 {
+    const auto* valueFormatter = std::exchange(activePropertyValueFormatter, nullptr);
     const auto runLegacyCommand = [](const std::string& command) {
         Gui::Command::runCommand(Gui::Command::App, command.c_str());
     };
@@ -686,8 +771,13 @@ void PropertyItem::setPropertyValue(const std::string& value)
                 continue;
             }
 
+            std::string formattedValue;
+            const std::string& propValue = valueFormatter
+                ? (formattedValue = (*valueFormatter)(prop))
+                : value;
+
             std::ostringstream assignment;
-            assignment << parent->getPropertyPrefix() << prop->getName() << " = " << value;
+            assignment << parent->getPropertyPrefix() << prop->getName() << " = " << propValue;
             const std::string line = assignment.str();
             const char* propertyName = prop->getName();
             if (!propertyName || *propertyName == '\0') {
@@ -703,7 +793,7 @@ void PropertyItem::setPropertyValue(const std::string& value)
                     runLegacyCommand(command);
                     continue;
                 }
-                const auto copiedValue = copyPropertyValueFromPythonRhs(*prop, value);
+                const auto copiedValue = copyPropertyValueFromPythonRhs(*prop, propValue);
                 if (!copiedValue) {
                     Base::Console().error(
                         "PropertyItem::setPropertyValue: failed to copy document property '{}'\n",
@@ -750,7 +840,7 @@ void PropertyItem::setPropertyValue(const std::string& value)
                 continue;
             }
 
-            const auto copiedValue = copyPropertyValueFromPythonRhs(*prop, value);
+            const auto copiedValue = copyPropertyValueFromPythonRhs(*prop, propValue);
             if (!copiedValue) {
                 Base::Console().error(
                     "PropertyItem::setPropertyValue: failed to copy property '{}' on '{}'\n",
@@ -1320,8 +1410,8 @@ QWidget* PropertyFloatItem::createEditor(
     auto sb = new Gui::DoubleSpinBox(parent);
     sb->setKeyboardTracking(false);
     sb->setFrame(static_cast<bool>(frameOption));
-    sb->setDecimals(highPrec);  // let users type in the full number, not just 2 decimals. Dont
-                                // truncate what they type.
+    // let users type in the full number, not just 2 decimals. Dont truncate what they type.
+    sb->setDecimals(std::numeric_limits<double>::max_digits10);
     QObject::connect(sb, qOverload<double>(&Gui::DoubleSpinBox::valueChanged), method);
 
     if (isBound()) {
@@ -1496,8 +1586,8 @@ QWidget* PropertyFloatConstraintItem::createEditor(
 {
     auto sb = new Gui::DoubleSpinBox(parent);
     sb->setKeyboardTracking(false);
-    sb->setDecimals(highPrec);  // let users type in the full number, not just 2 decimals. Dont
-                                // truncate what they type.
+    // let users type in the full number, not just 2 decimals. Dont truncate what they type.
+    sb->setDecimals(std::numeric_limits<double>::max_digits10);
     sb->setFrame(static_cast<bool>(frameOption));
     QObject::connect(sb, qOverload<double>(&Gui::DoubleSpinBox::valueChanged), method);
 
@@ -1752,6 +1842,37 @@ QVariant PropertyVectorItem::editorData(QWidget* editor) const
     return {le->text()};
 }
 
+void PropertyVectorItem::setComponent(int component, double coord)
+{
+    if (propertyItems.empty()) {
+        if (auto* placement = qobject_cast<PropertyPlacementItem*>(parent());
+            placement && placement->getPropertyData().size() > 1) {
+            if (!hasAnyExpression()) {
+                placement->setAxisComponent(component, coord);
+            }
+            return;
+        }
+        if (auto* rotation = qobject_cast<PropertyRotationItem*>(parent());
+            rotation && rotation->getPropertyData().size() > 1) {
+            if (!hasAnyExpression()) {
+                rotation->setAxisComponent(component, coord);
+            }
+            return;
+        }
+    }
+    if (propertyItems.size() > 1) {
+        setPropertyValues([this, component, coord](const App::Property* prop) {
+            auto vec = value(prop).value<Base::Vector3d>();
+            vec[component] = coord;
+            return formatVectorValue(vec);
+        });
+        return;
+    }
+    auto vec = data(1, Qt::EditRole).value<Base::Vector3d>();
+    vec[component] = coord;
+    setData(QVariant::fromValue(vec));
+}
+
 double PropertyVectorItem::x() const
 {
     return data(1, Qt::EditRole).value<Base::Vector3d>().x;
@@ -1759,7 +1880,7 @@ double PropertyVectorItem::x() const
 
 void PropertyVectorItem::setX(double x)
 {
-    setData(QVariant::fromValue(Base::Vector3d(x, y(), z())));
+    setComponent(0, x);
 }
 
 double PropertyVectorItem::y() const
@@ -1769,7 +1890,7 @@ double PropertyVectorItem::y() const
 
 void PropertyVectorItem::setY(double y)
 {
-    setData(QVariant::fromValue(Base::Vector3d(x(), y, z())));
+    setComponent(1, y);
 }
 
 double PropertyVectorItem::z() const
@@ -1779,7 +1900,7 @@ double PropertyVectorItem::z() const
 
 void PropertyVectorItem::setZ(double z)
 {
-    setData(QVariant::fromValue(Base::Vector3d(x(), y(), z)));
+    setComponent(2, z);
 }
 
 void PropertyVectorItem::propertyBound()
@@ -2057,6 +2178,29 @@ QVariant PropertyVectorDistanceItem::editorData(QWidget* editor) const
     return {le->text()};
 }
 
+void PropertyVectorDistanceItem::setComponent(int component, Base::Quantity coord)
+{
+    if (auto* placement = propertyItems.empty() ? qobject_cast<PropertyPlacementItem*>(parent()) : nullptr;
+        placement && placement->getPropertyData().size() > 1) {
+        if (!hasAnyExpression()) {
+            placement->setPositionComponent(component, coord.getValue());
+        }
+        return;
+    }
+    const double scalar = coord.getValue();
+    if (propertyItems.size() > 1) {
+        setPropertyValues([this, component, scalar](const App::Property* prop) {
+            auto vec = value(prop).value<Base::Vector3d>();
+            vec[component] = scalar;
+            return formatVectorValue(vec);
+        });
+        return;
+    }
+    auto vec = data(1, Qt::EditRole).value<Base::Vector3d>();
+    vec[component] = scalar;
+    setData(QVariant::fromValue(vec));
+}
+
 Base::Quantity PropertyVectorDistanceItem::x() const
 {
     return Base::Quantity(data(1, Qt::EditRole).value<Base::Vector3d>().x, Base::Unit::Length);
@@ -2064,7 +2208,7 @@ Base::Quantity PropertyVectorDistanceItem::x() const
 
 void PropertyVectorDistanceItem::setX(Base::Quantity x)
 {
-    setData(QVariant::fromValue(Base::Vector3d(x.getValue(), y().getValue(), z().getValue())));
+    setComponent(0, x);
 }
 
 Base::Quantity PropertyVectorDistanceItem::y() const
@@ -2074,7 +2218,7 @@ Base::Quantity PropertyVectorDistanceItem::y() const
 
 void PropertyVectorDistanceItem::setY(Base::Quantity y)
 {
-    setData(QVariant::fromValue(Base::Vector3d(x().getValue(), y.getValue(), z().getValue())));
+    setComponent(1, y);
 }
 
 Base::Quantity PropertyVectorDistanceItem::z() const
@@ -2084,7 +2228,7 @@ Base::Quantity PropertyVectorDistanceItem::z() const
 
 void PropertyVectorDistanceItem::setZ(Base::Quantity z)
 {
-    setData(QVariant::fromValue(Base::Vector3d(x().getValue(), y().getValue(), z.getValue())));
+    setComponent(2, z);
 }
 
 void PropertyVectorDistanceItem::propertyBound()
@@ -2288,6 +2432,21 @@ QVariant PropertyMatrixItem::editorData(QWidget* editor) const
     return {le->text()};
 }
 
+void PropertyMatrixItem::setElement(unsigned short row, unsigned short col, double val)
+{
+    if (propertyItems.size() > 1) {
+        setPropertyValues([this, row, col, val](const App::Property* prop) {
+            auto mat = value(prop).value<Base::Matrix4D>();
+            mat[row][col] = val;
+            return formatMatrixValue(mat);
+        });
+        return;
+    }
+    auto mat = data(1, Qt::EditRole).value<Base::Matrix4D>();
+    mat[row][col] = val;
+    setData(QVariant::fromValue(mat));
+}
+
 // clang-format off
 double PropertyMatrixItem::getA11() const
 {
@@ -2296,10 +2455,7 @@ double PropertyMatrixItem::getA11() const
 
 void PropertyMatrixItem::setA11(double A11)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(A11, getA12(), getA13(),getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(0, 0, A11);
 }
 
 double PropertyMatrixItem::getA12() const
@@ -2309,10 +2465,7 @@ double PropertyMatrixItem::getA12() const
 
 void PropertyMatrixItem::setA12(double A12)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), A12, getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(0, 1, A12);
 }
 
 double PropertyMatrixItem::getA13() const
@@ -2322,10 +2475,7 @@ double PropertyMatrixItem::getA13() const
 
 void PropertyMatrixItem::setA13(double A13)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), A13, getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(0, 2, A13);
 }
 
 double PropertyMatrixItem::getA14() const
@@ -2335,10 +2485,7 @@ double PropertyMatrixItem::getA14() const
 
 void PropertyMatrixItem::setA14(double A14)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), A14,
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(0, 3, A14);
 }
 
 double PropertyMatrixItem::getA21() const
@@ -2348,10 +2495,7 @@ double PropertyMatrixItem::getA21() const
 
 void PropertyMatrixItem::setA21(double A21)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               A21, getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(1, 0, A21);
 }
 
 double PropertyMatrixItem::getA22() const
@@ -2361,10 +2505,7 @@ double PropertyMatrixItem::getA22() const
 
 void PropertyMatrixItem::setA22(double A22)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), A22, getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(1, 1, A22);
 }
 
 double PropertyMatrixItem::getA23() const
@@ -2374,10 +2515,7 @@ double PropertyMatrixItem::getA23() const
 
 void PropertyMatrixItem::setA23(double A23)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), A23, getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(1, 2, A23);
 }
 
 double PropertyMatrixItem::getA24() const
@@ -2387,10 +2525,7 @@ double PropertyMatrixItem::getA24() const
 
 void PropertyMatrixItem::setA24(double A24)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), A24,
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(1, 3, A24);
 }
 
 double PropertyMatrixItem::getA31() const
@@ -2400,10 +2535,7 @@ double PropertyMatrixItem::getA31() const
 
 void PropertyMatrixItem::setA31(double A31)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               A31, getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(2, 0, A31);
 }
 
 double PropertyMatrixItem::getA32() const
@@ -2413,10 +2545,7 @@ double PropertyMatrixItem::getA32() const
 
 void PropertyMatrixItem::setA32(double A32)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), A32, getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(2, 1, A32);
 }
 
 double PropertyMatrixItem::getA33() const
@@ -2426,10 +2555,7 @@ double PropertyMatrixItem::getA33() const
 
 void PropertyMatrixItem::setA33(double A33)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), A33, getA34(),
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(2, 2, A33);
 }
 
 double PropertyMatrixItem::getA34() const
@@ -2439,10 +2565,7 @@ double PropertyMatrixItem::getA34() const
 
 void PropertyMatrixItem::setA34(double A34)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), A34,
-                                               getA41(), getA42(), getA43(), getA44())));
+    setElement(2, 3, A34);
 }
 
 double PropertyMatrixItem::getA41() const
@@ -2452,10 +2575,7 @@ double PropertyMatrixItem::getA41() const
 
 void PropertyMatrixItem::setA41(double A41)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               A41, getA42(), getA43(), getA44())));
+    setElement(3, 0, A41);
 }
 
 double PropertyMatrixItem::getA42() const
@@ -2465,10 +2585,7 @@ double PropertyMatrixItem::getA42() const
 
 void PropertyMatrixItem::setA42(double A42)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), A42, getA43(), getA44())));
+    setElement(3, 1, A42);
 }
 
 double PropertyMatrixItem::getA43() const
@@ -2478,10 +2595,7 @@ double PropertyMatrixItem::getA43() const
 
 void PropertyMatrixItem::setA43(double A43)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), A43, getA44())));
+    setElement(3, 2, A43);
 }
 
 double PropertyMatrixItem::getA44() const
@@ -2491,10 +2605,7 @@ double PropertyMatrixItem::getA44() const
 
 void PropertyMatrixItem::setA44(double A44)
 {
-    setData(QVariant::fromValue(Base::Matrix4D(getA11(), getA12(), getA13(), getA14(),
-                                               getA21(), getA22(), getA23(), getA24(),
-                                               getA31(), getA32(), getA33(), getA34(),
-                                               getA41(), getA42(), getA43(), A44)));
+    setElement(3, 3, A44);
 }
 // clang-format on
 
@@ -2637,6 +2748,27 @@ Base::Quantity PropertyRotationItem::getAngle() const
 
 void PropertyRotationItem::setAngle(Base::Quantity angle)
 {
+    if (propertyItems.size() > 1) {
+        value(propertyItems.front());
+        const double newAngle = angle.getValue();
+        if (!hasExpression()) {
+            h.setAngle(newAngle);
+            h.setChanged(false);
+        }
+        setPropertyValues([this, newAngle](const App::Property* prop) {
+            Base::Vector3d axis;
+            if (prop == propertyItems.front()) {
+                axis = h.getAxis();
+            }
+            else {
+                double unusedAngle {};
+                value(prop).value<Base::Rotation>().getRawValue(axis, unusedAngle);
+            }
+            return formatRotationValue(axis, newAngle);
+        });
+        return;
+    }
+
     QVariant value = data(1, Qt::EditRole);
     if (!value.canConvert<Base::Rotation>()) {
         return;
@@ -2653,6 +2785,26 @@ Base::Vector3d PropertyRotationItem::getAxis() const
 
 void PropertyRotationItem::setAxis(const Base::Vector3d& axis)
 {
+    if (propertyItems.size() > 1) {
+        const auto firstRot = value(propertyItems.front()).value<Base::Rotation>();
+        const double firstAngle = Base::toDegrees(h.getAngle(firstRot));
+        if (!hasExpression()) {
+            h.setAxis(firstRot, axis);
+            h.setChanged(false);
+        }
+        setPropertyValues([this, axis, firstAngle](const App::Property* prop) {
+            double angleDeg = firstAngle;
+            if (prop != propertyItems.front()) {
+                Base::Vector3d unusedAxis;
+                double rad {};
+                value(prop).value<Base::Rotation>().getRawValue(unusedAxis, rad);
+                angleDeg = Base::toDegrees(rad);
+            }
+            return formatRotationValue(axis, angleDeg);
+        });
+        return;
+    }
+
     QVariant value = data(1, Qt::EditRole);
     if (!value.canConvert<Base::Rotation>()) {
         return;
@@ -2663,8 +2815,33 @@ void PropertyRotationItem::setAxis(const Base::Vector3d& axis)
     setValue(QVariant::fromValue(rot));
 }
 
+void PropertyRotationItem::setAxisComponent(int component, double coord)
+{
+    const auto firstRot = value(propertyItems.front()).value<Base::Rotation>();
+    const double firstAngle = Base::toDegrees(h.getAngle(firstRot));
+    Base::Vector3d firstAxis = h.getAxis();
+    firstAxis[component] = coord;
+    if (!hasExpression()) {
+        h.setAxis(firstRot, firstAxis);
+        h.setChanged(false);
+    }
+    setPropertyValues([this, component, coord, firstAxis, firstAngle](const App::Property* prop) {
+        if (prop == propertyItems.front()) {
+            return formatRotationValue(firstAxis, firstAngle);
+        }
+        Base::Vector3d axis;
+        double rad {};
+        value(prop).value<Base::Rotation>().getRawValue(axis, rad);
+        axis[component] = coord;
+        return formatRotationValue(axis, Base::toDegrees(rad));
+    });
+}
+
 void PropertyRotationItem::assignProperty(const App::Property* prop)
 {
+    if (!propertyItems.empty() && prop != propertyItems.front()) {
+        return;
+    }
     // Choose an adaptive epsilon to avoid changing the axis when they are considered to
     // be equal. See https://forum.freecad.org/viewtopic.php?f=10&t=24662&start=10
     double eps = std::pow(10.0, -2 * (decimals() + 1));  // NOLINT
@@ -2931,6 +3108,28 @@ Base::Quantity PropertyPlacementItem::getAngle() const
 
 void PropertyPlacementItem::setAngle(Base::Quantity angle)
 {
+    if (propertyItems.size() > 1) {
+        value(propertyItems.front());
+        const double newAngle = angle.getValue();
+        if (!hasExpression()) {
+            h.setAngle(newAngle);
+            h.setChanged(false);
+        }
+        setPropertyValues([this, newAngle](const App::Property* prop) {
+            const auto plm = value(prop).value<Base::Placement>();
+            Base::Vector3d axis;
+            if (prop == propertyItems.front()) {
+                axis = h.getAxis();
+            }
+            else {
+                double unusedAngle {};
+                plm.getRotation().getRawValue(axis, unusedAngle);
+            }
+            return formatPlacementValue(plm.getPosition(), axis, newAngle);
+        });
+        return;
+    }
+
     QVariant value = data(1, Qt::EditRole);
     if (!value.canConvert<Base::Placement>()) {
         return;
@@ -2949,6 +3148,27 @@ Base::Vector3d PropertyPlacementItem::getAxis() const
 
 void PropertyPlacementItem::setAxis(const Base::Vector3d& axis)
 {
+    if (propertyItems.size() > 1) {
+        const auto firstPlm = value(propertyItems.front()).value<Base::Placement>();
+        const double firstAngle = Base::toDegrees(h.getAngle(firstPlm.getRotation()));
+        if (!hasExpression()) {
+            h.setAxis(firstPlm.getRotation(), axis);
+            h.setChanged(false);
+        }
+        setPropertyValues([this, axis, firstAngle](const App::Property* prop) {
+            const auto plm = value(prop).value<Base::Placement>();
+            double angleDeg = firstAngle;
+            if (prop != propertyItems.front()) {
+                Base::Vector3d unusedAxis;
+                double rad {};
+                plm.getRotation().getRawValue(unusedAxis, rad);
+                angleDeg = Base::toDegrees(rad);
+            }
+            return formatPlacementValue(plm.getPosition(), axis, angleDeg);
+        });
+        return;
+    }
+
     QVariant value = data(1, Qt::EditRole);
     if (!value.canConvert<Base::Placement>()) {
         return;
@@ -2959,6 +3179,29 @@ void PropertyPlacementItem::setAxis(const Base::Vector3d& axis)
     rot = h.setAxis(rot, axis);
     val.setRotation(rot);
     setValue(QVariant::fromValue(val));
+}
+
+void PropertyPlacementItem::setAxisComponent(int component, double coord)
+{
+    const auto firstPlm = value(propertyItems.front()).value<Base::Placement>();
+    const double firstAngle = Base::toDegrees(h.getAngle(firstPlm.getRotation()));
+    Base::Vector3d firstAxis = h.getAxis();
+    firstAxis[component] = coord;
+    if (!hasExpression()) {
+        h.setAxis(firstPlm.getRotation(), firstAxis);
+        h.setChanged(false);
+    }
+    setPropertyValues([this, component, coord, firstAxis, firstAngle](const App::Property* prop) {
+        const auto plm = value(prop).value<Base::Placement>();
+        if (prop == propertyItems.front()) {
+            return formatPlacementValue(plm.getPosition(), firstAxis, firstAngle);
+        }
+        Base::Vector3d axis;
+        double rad {};
+        plm.getRotation().getRawValue(axis, rad);
+        axis[component] = coord;
+        return formatPlacementValue(plm.getPosition(), axis, Base::toDegrees(rad));
+    });
 }
 
 Base::Vector3d PropertyPlacementItem::getPosition() const
@@ -2973,6 +3216,18 @@ Base::Vector3d PropertyPlacementItem::getPosition() const
 
 void PropertyPlacementItem::setPosition(const Base::Vector3d& pos)
 {
+    if (propertyItems.size() > 1) {
+        value(propertyItems.front());
+        setPropertyValues([this, pos](const App::Property* prop) {
+            const auto plm = value(prop).value<Base::Placement>();
+            Base::Vector3d axis;
+            double rad {};
+            plm.getRotation().getRawValue(axis, rad);
+            return formatPlacementValue(pos, axis, Base::toDegrees(rad));
+        });
+        return;
+    }
+
     QVariant value = data(1, Qt::EditRole);
     if (!value.canConvert<Base::Placement>()) {
         return;
@@ -2984,8 +3239,25 @@ void PropertyPlacementItem::setPosition(const Base::Vector3d& pos)
     setValue(QVariant::fromValue(val));
 }
 
+void PropertyPlacementItem::setPositionComponent(int component, double coord)
+{
+    value(propertyItems.front());
+    setPropertyValues([this, component, coord](const App::Property* prop) {
+        const auto plm = value(prop).value<Base::Placement>();
+        Base::Vector3d pos = plm.getPosition();
+        pos[component] = coord;
+        Base::Vector3d axis;
+        double rad {};
+        plm.getRotation().getRawValue(axis, rad);
+        return formatPlacementValue(pos, axis, Base::toDegrees(rad));
+    });
+}
+
 void PropertyPlacementItem::assignProperty(const App::Property* prop)
 {
+    if (!propertyItems.empty() && prop != propertyItems.front()) {
+        return;
+    }
     // Choose an adaptive epsilon to avoid changing the axis when they are considered to
     // be equal. See https://forum.freecad.org/viewtopic.php?f=10&t=24662&start=10
     double eps = std::pow(10.0, -2 * (decimals() + 1));  // NOLINT
@@ -3819,6 +4091,56 @@ PropertyMaterialItem::~PropertyMaterialItem() = default;
 void PropertyMaterialItem::propertyBound()
 {}
 
+namespace
+{
+std::string formatMaterialValue(const Gui::PropertyEditor::Material& mat)
+{
+    Base::Color dc;
+    dc.setValue<QColor>(mat.diffuseColor);
+    Base::Color ac;
+    ac.setValue<QColor>(mat.ambientColor);
+    Base::Color sc;
+    sc.setValue<QColor>(mat.specularColor);
+    Base::Color ec;
+    ec.setValue<QColor>(mat.emissiveColor);
+    return std::format(
+        "App.Material("
+        "DiffuseColor = {},"
+        "AmbientColor = {},"
+        "SpecularColor = {},"
+        "EmissiveColor = {},"
+        "Shininess = {:.10f},"
+        "Transparency = {:.10f},"
+        ")",
+        dc.getPackedValue(),
+        ac.getPackedValue(),
+        sc.getPackedValue(),
+        ec.getPackedValue(),
+        mat.shininess,
+        mat.transparency
+    );
+}
+}  // namespace
+
+void PropertyMaterialItem::setMaterialField(const std::function<void(Material&)>& update)
+{
+    if (propertyItems.size() > 1) {
+        setPropertyValues([this, &update](const App::Property* prop) {
+            auto mat = value(prop).value<Material>();
+            update(mat);
+            return formatMaterialValue(mat);
+        });
+        return;
+    }
+    QVariant current = data(1, Qt::EditRole);
+    if (!current.canConvert<Material>()) {
+        return;
+    }
+    auto mat = current.value<Material>();
+    update(mat);
+    setValue(QVariant::fromValue<Material>(mat));
+}
+
 QColor PropertyMaterialItem::getDiffuseColor() const
 {
     QVariant value = data(1, Qt::EditRole);
@@ -3832,14 +4154,7 @@ QColor PropertyMaterialItem::getDiffuseColor() const
 
 void PropertyMaterialItem::setDiffuseColor(const QColor& color)
 {
-    QVariant value = data(1, Qt::EditRole);
-    if (!value.canConvert<Material>()) {
-        return;
-    }
-
-    auto mat = value.value<Material>();
-    mat.diffuseColor = color;
-    setValue(QVariant::fromValue<Material>(mat));
+    setMaterialField([&color](Material& mat) { mat.diffuseColor = color; });
 }
 
 QColor PropertyMaterialItem::getAmbientColor() const
@@ -3855,14 +4170,7 @@ QColor PropertyMaterialItem::getAmbientColor() const
 
 void PropertyMaterialItem::setAmbientColor(const QColor& color)
 {
-    QVariant value = data(1, Qt::EditRole);
-    if (!value.canConvert<Material>()) {
-        return;
-    }
-
-    auto mat = value.value<Material>();
-    mat.ambientColor = color;
-    setValue(QVariant::fromValue<Material>(mat));
+    setMaterialField([&color](Material& mat) { mat.ambientColor = color; });
 }
 
 QColor PropertyMaterialItem::getSpecularColor() const
@@ -3878,14 +4186,7 @@ QColor PropertyMaterialItem::getSpecularColor() const
 
 void PropertyMaterialItem::setSpecularColor(const QColor& color)
 {
-    QVariant value = data(1, Qt::EditRole);
-    if (!value.canConvert<Material>()) {
-        return;
-    }
-
-    auto mat = value.value<Material>();
-    mat.specularColor = color;
-    setValue(QVariant::fromValue<Material>(mat));
+    setMaterialField([&color](Material& mat) { mat.specularColor = color; });
 }
 
 QColor PropertyMaterialItem::getEmissiveColor() const
@@ -3901,14 +4202,7 @@ QColor PropertyMaterialItem::getEmissiveColor() const
 
 void PropertyMaterialItem::setEmissiveColor(const QColor& color)
 {
-    QVariant value = data(1, Qt::EditRole);
-    if (!value.canConvert<Material>()) {
-        return;
-    }
-
-    auto mat = value.value<Material>();
-    mat.emissiveColor = color;
-    setValue(QVariant::fromValue<Material>(mat));
+    setMaterialField([&color](Material& mat) { mat.emissiveColor = color; });
 }
 
 int PropertyMaterialItem::getShininess() const
@@ -3924,14 +4218,7 @@ int PropertyMaterialItem::getShininess() const
 
 void PropertyMaterialItem::setShininess(int s)
 {
-    QVariant value = data(1, Qt::EditRole);
-    if (!value.canConvert<Material>()) {
-        return;
-    }
-
-    auto mat = value.value<Material>();
-    mat.shininess = Base::fromPercent(s);
-    setValue(QVariant::fromValue<Material>(mat));
+    setMaterialField([s](Material& mat) { mat.shininess = Base::fromPercent(s); });
 }
 
 int PropertyMaterialItem::getTransparency() const
@@ -3947,14 +4234,7 @@ int PropertyMaterialItem::getTransparency() const
 
 void PropertyMaterialItem::setTransparency(int t)
 {
-    QVariant value = data(1, Qt::EditRole);
-    if (!value.canConvert<Material>()) {
-        return;
-    }
-
-    auto mat = value.value<Material>();
-    mat.transparency = Base::fromPercent(t);
-    setValue(QVariant::fromValue<Material>(mat));
+    setMaterialField([t](Material& mat) { mat.transparency = Base::fromPercent(t); });
 }
 
 QVariant PropertyMaterialItem::decoration(const QVariant& value) const

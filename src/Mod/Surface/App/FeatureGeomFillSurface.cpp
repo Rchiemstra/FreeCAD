@@ -36,6 +36,7 @@
 #include <Geom_BezierCurve.hxx>
 #include <Geom_BezierSurface.hxx>
 #include <Geom_TrimmedCurve.hxx>
+#include <ShapeBuild_ReShape.hxx>
 #include <ShapeConstruct_Curve.hxx>
 #include <ShapeExtend_WireData.hxx>
 #include <ShapeFix_Wire.hxx>
@@ -216,11 +217,26 @@ bool GeomFillSurface::getWire(TopoDS_Wire& aWire)
     }
 
     ShapeValidator validator;
+    const auto& flags = ReversedList.getValues();
+    std::vector<std::pair<TopoDS_Edge, bool>> selectedEdges;
+    std::size_t selectionIndex = 0;
     for (const auto& set : boundary) {
         if (set.first->isDerivedFrom<Part::Feature>()) {
             for (const auto& jt : set.second) {
                 const Part::TopoShape& ts = static_cast<Part::Feature*>(set.first)->Shape.getShape();
+                const int first = aWD->NbEdges() + 1;
                 validator.checkAndAdd(ts, jt.c_str(), &aWD);
+                const bool reversed = flags.size() == static_cast<std::size_t>(BoundaryList.getSize())
+                    && flags[selectionIndex];
+                for (int i = first; i <= aWD->NbEdges(); ++i) {
+                    TopoDS_Edge edge = aWD->Edge(i);
+                    if (reversed) {
+                        edge.Reverse();
+                        aWD->Set(edge, i);
+                    }
+                    selectedEdges.emplace_back(edge, reversed);
+                }
+                ++selectionIndex;
             }
         }
         else {
@@ -234,12 +250,53 @@ bool GeomFillSurface::getWire(TopoDS_Wire& aWire)
 
     // Reorder the curves and fix the wire if required
 
+    aShFW->SetContext(new ShapeBuild_ReShape);
     aShFW->Load(aWD);                         // Load in the wire
     aShFW->FixReorder();                      // Fix the order of the edges if required
     aShFW->ClosedWireMode() = Standard_True;  // Enables closed wire mode
     aShFW->FixConnected();                    // Fix connection between wires
     aShFW->FixSelfIntersection();             // Fix Self Intersection
     aShFW->Perform();                         // Perform the fixes
+
+    const auto& healed = aShFW->WireData();
+    const TopoDS_Wire healedWire = aShFW->Wire();
+    if (healed->NbEdges() == 2 && !healedWire.IsNull() && BRep_Tool::IsClosed(healedWire)
+        && !BRep_Tool::IsClosed(healed->Edge(1)) && !BRep_Tool::IsClosed(healed->Edge(2))) {
+        // The filling curves must run from the same endpoint.
+        TopoDS_Edge edge = healed->Edge(2);
+        edge.Reverse();
+        healed->Set(edge, 2);
+    }
+    else if (healed->NbEdges() == 2 && !healedWire.IsNull()) {
+        // Independent curves retain the original parameter directions and selection flags.
+        std::vector<TopoDS_Shape> replacements;
+        replacements.reserve(selectedEdges.size());
+        for (const auto& selected : selectedEdges) {
+            replacements.push_back(aShFW->Context()->Apply(selected.first));
+        }
+        std::vector<bool> matched(selectedEdges.size(), false);
+        for (int i = 1; i <= healed->NbEdges(); ++i) {
+            TopoDS_Edge edge = healed->Edge(i);
+            edge.Orientation(TopAbs_FORWARD);
+            for (std::size_t j = 0; j < selectedEdges.size(); ++j) {
+                for (TopExp_Explorer exp(replacements[j], TopAbs_EDGE); exp.More(); exp.Next()) {
+                    if (exp.Current().IsSame(edge)) {
+                        matched[j] = true;
+                        if (selectedEdges[j].second) {
+                            edge.Reverse();
+                        }
+                        break;
+                    }
+                }
+            }
+            healed->Set(edge, i);
+        }
+        for (std::size_t i = 0; i < selectedEdges.size(); ++i) {
+            if (selectedEdges[i].second && !matched[i]) {
+                throw Standard_Failure("Unable to match reversed boundary after wire healing.");
+            }
+        }
+    }
 
     aWire = aShFW->Wire();  // Healed Wire
 
@@ -288,6 +345,9 @@ void GeomFillSurface::createBezierSurface(TopoDS_Wire& aWire)
             bezier->Segment(u1, u2);  // DownCast(c_geom) will not trim bezier, so DIY
             gp_Trsf transf = heloc.Transformation();
             bezier->Transform(transf);  // apply original transformation to control points
+            if (hedge.Orientation() == TopAbs_REVERSED) {
+                bezier->Reverse();
+            }
             // Store Underlying Geometry
             curves.push_back(bezier);
         }
@@ -300,14 +360,6 @@ void GeomFillSurface::createBezierSurface(TopoDS_Wire& aWire)
     GeomFill_BezierCurves aSurfBuilder;  // Create Surface Builder
 
     std::size_t edgeCount = curves.size();
-    const boost::dynamic_bitset<>& booleans = ReversedList.getValues();
-    if (edgeCount == booleans.size()) {
-        for (std::size_t i = 0; i < edgeCount; i++) {
-            if (booleans[i]) {
-                curves[i]->Reverse();
-            }
-        }
-    }
 
     if (edgeCount == 2) {
         aSurfBuilder.Init(curves[0], curves[1], fstyle);
@@ -335,53 +387,37 @@ void GeomFillSurface::createBSplineSurface(TopoDS_Wire& aWire)
         Handle(Geom_BSplineCurve)
             bspline = Handle(Geom_BSplineCurve)::DownCast(c_geom);  // Try to get BSpline curve
 
-        gp_Trsf transf = heloc.Transformation();
         if (!bspline.IsNull()) {
-            bspline->Segment(u1, u2);    // DownCast(c_geom) will not trim spline, so DIY
-            bspline->Transform(transf);  // apply original transformation to control points
-            // Store Underlying Geometry
-            curves.push_back(bspline);
+            bspline->Segment(u1, u2);  // DownCast(c_geom) does not trim the spline
         }
         else {
-            // try to convert it into a B-spline
+            // Approximate the curve to a non-rational polynomial B-spline.
             Handle(Geom_TrimmedCurve) trim = new Geom_TrimmedCurve(c_geom, u1, u2);
-            // Approximate the curve to non-rational polynomial BSpline
-            // to avoid C0 continuity in output surface
             GeomConvert conv;
             Convert_ParameterisationType paratype = Convert_Polynomial;
-            Handle(Geom_BSplineCurve) bspline2 = conv.CurveToBSplineCurve(trim, paratype);
-            if (!bspline2.IsNull()) {
-                bspline2->Transform(transf);  // apply original transformation to control points
-                curves.push_back(bspline2);
-            }
-            else {
-                // GeomConvert failed, try ShapeConstruct_Curve now
+            bspline = conv.CurveToBSplineCurve(trim, paratype);
+            if (bspline.IsNull()) {
+                // GeomConvert failed, try ShapeConstruct_Curve now.
                 ShapeConstruct_Curve scc;
-                Handle(Geom_BSplineCurve)
-                    spline = scc.ConvertToBSpline(c_geom, u1, u2, Precision::Confusion());
-                if (spline.IsNull()) {
+                bspline = scc.ConvertToBSpline(c_geom, u1, u2, Precision::Confusion());
+                if (bspline.IsNull()) {
                     throw Standard_Failure(
                         "A curve was not a B-spline and could not be converted into one."
                     );
                 }
-                spline->Transform(transf);  // apply original transformation to control points
-                curves.push_back(spline);
             }
         }
+        bspline->Transform(heloc.Transformation());
+        if (edge.Orientation() == TopAbs_REVERSED) {
+            bspline->Reverse();
+        }
+        curves.push_back(bspline);
     }
 
     GeomFill_FillingStyle fstyle = getFillingStyle();
     GeomFill_BSplineCurves aSurfBuilder;  // Create Surface Builder
 
     std::size_t edgeCount = curves.size();
-    const boost::dynamic_bitset<>& booleans = ReversedList.getValues();
-    if (edgeCount == booleans.size()) {
-        for (std::size_t i = 0; i < edgeCount; i++) {
-            if (booleans[i]) {
-                curves[i]->Reverse();
-            }
-        }
-    }
     if (edgeCount == 2) {
         aSurfBuilder.Init(curves[0], curves[1], fstyle);
     }

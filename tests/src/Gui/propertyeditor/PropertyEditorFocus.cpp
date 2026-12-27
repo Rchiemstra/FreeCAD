@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include <limits>
+
 #include <QAbstractItemDelegate>
 #include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QFileDialog>
 #include <QLineEdit>
+#include <QLocale>
 #include <QIdentityProxyModel>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -28,6 +31,7 @@
 #include <src/App/InitApplication.h>
 
 #include "Gui/QuantitySpinBox.h"
+#include "Gui/SpinBox.h"
 #include "Gui/propertyeditor/PropertyEditor.h"
 
 class TestDocument
@@ -250,9 +254,12 @@ private Q_SLOTS:
             }
         }
         for (const auto* type : {"App::PropertyFloat", "App::PropertyFloatConstraint"}) {
-            for (const auto& action : {Action {"tab", int(Qt::Key_Tab)},
-                                       Action {"backtab", int(Qt::Key_Backtab)},
-                                       Action {"focus-out", 0}}) {
+            for (const auto& action :
+                 {Action {"tab", int(Qt::Key_Tab)},
+                  Action {"backtab", int(Qt::Key_Backtab)},
+                  Action {"focus-out", 0},
+                  Action {"return", int(Qt::Key_Return)},
+                  Action {"enter", int(Qt::Key_Enter)}}) {
                 const QByteArray name = QByteArray("untouched-") + type + '-' + action.name;
                 QTest::newRow(name.constData()) << QString::fromLatin1(type)
                                                 << 1.2345678901234567 << 0.5 << action.key << false;
@@ -291,6 +298,9 @@ private Q_SLOTS:
         else {
             static_cast<App::PropertyInteger*>(property)->setValue(static_cast<long>(oldValue));
         }
+        fixture.object->purgeTouched();
+        QVERIFY(!fixture.object->isTouched());
+        QVERIFY(!property->isTouched());
 
         Gui::PropertyEditor::PropertyEditor view;
         view.setAutomaticDocumentUpdate(true);
@@ -327,10 +337,12 @@ private Q_SLOTS:
 
         if (!typed || key == Qt::Key_Escape) {
             QVERIFY(model->edits.isEmpty());
+            QVERIFY(!fixture.object->isTouched());
+            QVERIFY(!property->isTouched());
             const double value = isFloat
                 ? static_cast<App::PropertyFloat*>(property)->getValue()
                 : double(static_cast<App::PropertyInteger*>(property)->getValue());
-            QCOMPARE(value, oldValue);
+            QVERIFY(value == oldValue);
             return;
         }
         const double expected = key == Qt::Key_Up ? 250.0 + step
@@ -956,6 +968,17 @@ private Q_SLOTS:
         QCoreApplication::sendEvent(editor, &focusOut);
         QVERIFY(closeRequested);
         QVERIFY(!editor);
+    }
+
+    void doubleSpinBoxKeepsNormalSixteenDigitFormat()
+    {
+        Gui::DoubleSpinBox spinBox;
+        spinBox.setLocale(QLocale::c());
+        spinBox.setDecimals(16);
+        QCOMPARE(spinBox.textFromValue(1.2345678901234567), QStringLiteral("1.234567890123457"));
+        spinBox.setDecimals(std::numeric_limits<double>::max_digits10);
+        QCOMPARE(spinBox.textFromValue(100000.0), QLocale().toString(100000.0, 'g', 16));
+        QCOMPARE(spinBox.textFromValue(0.0001), QLocale().toString(0.0001, 'g', 16));
     }
 };
 
