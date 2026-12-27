@@ -367,8 +367,16 @@ int SketchObject::fillet(int GeoId1, int GeoId2, const Base::Vector3d& refPnt1,
                 {
                     int highest = getHighestCurveIndex();
 
-                    split(geoId, point);
+                    std::vector<int> removedFrames;
+                    splitAndGetRemovedFrames(geoId, point, removedFrames);
                     int newId = highest + 1;
+                    for (int removed : removedFrames) {
+                        for (int* id : {&GeoId1, &GeoId2, &filletId, &newId1, &newId2, &newId}) {
+                            if (*id > removed) {
+                                --*id;
+                            }
+                        }
+                    }
 
                     const bool needsSwap = pos == PointPos::start;
                     if(needsSwap) {
@@ -1186,6 +1194,14 @@ SketchSolveStatus SketchObject::trim(int GeoId, const Base::Vector3d& point, boo
 
 int SketchObject::split(int GeoId, const Base::Vector3d& point)
 {
+    std::vector<int> removedFrames;
+    return splitAndGetRemovedFrames(GeoId, point, removedFrames);
+}
+
+int SketchObject::splitAndGetRemovedFrames(
+    int GeoId, const Base::Vector3d& point, std::vector<int>& removedFrames
+)
+{
     // No need to check input data validity as this is an sketchobject managed operation
 
     Base::StateLocker lock(managedoperation, true);
@@ -1302,7 +1318,6 @@ int SketchObject::split(int GeoId, const Base::Vector3d& point)
         transferConstraints(GeoId, PointPos::mid, newIds.front(), PointPos::mid);
     }
 
-    std::vector<int> removedFrames;
     delConstraintsAndGetRemovedFrames(
         std::move(idsOfOldConstraints),
         DeleteOption::NoSolve,

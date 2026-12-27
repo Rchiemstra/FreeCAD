@@ -1161,6 +1161,9 @@ public:
     void changeConstraintAfterDeletingGeo(Constraint* constr, const int deletedGeoId) const;
 
 private:
+    int splitAndGetRemovedFrames(
+        int geoId, const Base::Vector3d& point, std::vector<int>& removedFrames
+    );
     int delConstraintsAndGetRemovedFrames(
         std::vector<int> constraints,
         DeleteOptions options,
