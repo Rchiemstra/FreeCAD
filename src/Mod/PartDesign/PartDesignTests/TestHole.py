@@ -260,6 +260,17 @@ class TestHole(unittest.TestCase):
         self.assertNotIn("ISO 12474", self.Hole.getEnumerationsOfProperty("HoleCutType"))
         self.assertEqual(self.Hole.HoleCutType, "None")
 
+    def testMetricThreadSizeKeepsDiameterWhenChangingToFine(self):
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.Hole.ThreadSize = "M10x1.5"
+        self.Doc.recompute()
+        self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, 10.0)
+
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Doc.recompute()
+        self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, 10.0)
+        self.assertTrue(self.Hole.ThreadSize.startswith("M10x"), self.Hole.ThreadSize)
+
     def testThreadEnums(self):
         """Test thread enums for correct order"""
         # Due to the savefile use of indexes and not strings

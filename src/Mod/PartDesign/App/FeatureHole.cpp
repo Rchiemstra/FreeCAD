@@ -1262,18 +1262,13 @@ double Hole::getThreadProfileAngle()
     return 90 - 1.79;
 }
 
-void Hole::findClosestDesignation()
+void Hole::findClosestDesignation(double diameter)
 {
     int threadType = ThreadType.getValue();
     const int numTypes = static_cast<int>(std::size(threadDescription));
 
     if (threadType < 0 || threadType >= numTypes) {
         throw Base::IndexError(QT_TRANSLATE_NOOP("Exception", "Thread type is invalid"));
-    }
-
-    double diameter = ThreadDiameter.getValue();
-    if (diameter == 0.0) {
-        diameter = Diameter.getValue();
     }
 
     int oldSizeIndex = ThreadSize.getValue();
@@ -1323,9 +1318,11 @@ void Hole::onChanged(const App::Property* prop)
 
         if (ThreadType.isValid()) {
             type = ThreadType.getValueAsString();
+            const double previousDiameter = ThreadDiameter.getValue() == 0.0
+                ? Diameter.getValue() : ThreadDiameter.getValue();
             ThreadSize.setEnums(getThreadDesignations(ThreadType.getValue()));
             if (type != "None") {
-                findClosestDesignation();
+                findClosestDesignation(previousDiameter);
             }
             // All thread profiles start with the same built-in cut choices.
             constexpr auto builtInCuts = std::ssize(HoleCutType_None_Enums) - 1;
