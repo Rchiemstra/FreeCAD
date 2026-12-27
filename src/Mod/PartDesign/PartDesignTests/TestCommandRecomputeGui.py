@@ -437,7 +437,7 @@ class TestCommandRecomputeGui(unittest.TestCase):
             if getattr(observer, counter) <= baseline:
                 self.fail(message)
 
-        def check_update_view(disable_before_open):
+        def check_update_view(disable_before_open, scaled=False):
             doc = None
             try:
                 doc, body = self._new_body("MultiTransformUpdateView")
@@ -447,17 +447,20 @@ class TestCommandRecomputeGui(unittest.TestCase):
                 pad.Profile = sketch
                 pad.Length = 1.0
                 recompute_document(doc)
-                child = body.newObject("PartDesign::LinearPattern", "Pattern")
-                child.Direction = (sketch, ["H_Axis"])
-                child.Length = 30.0
-                child.Occurrences = 2
+                if scaled:
+                    child = body.newObject("PartDesign::Scaled", "Scale")
+                else:
+                    child = body.newObject("PartDesign::LinearPattern", "Pattern")
+                    child.Direction = (sketch, ["H_Axis"])
+                    child.Length = 30.0
+                    child.Occurrences = 2
                 multi = body.newObject("PartDesign::MultiTransform", "MultiTransform")
                 multi.Originals = [pad]
                 multi.Transformations = [child]
                 body.Tip = multi
                 recompute_document(doc)
                 self.assertTrue(multi.Shape.isValid())
-                self.assertAlmostEqual(multi.Shape.Volume, 200.0, places=3)
+                self.assertAlmostEqual(multi.Shape.Volume, 800.0 if scaled else 200.0, places=3)
                 before_signature = shape_signature(multi.Shape)
 
                 Gui.Selection.clearSelection()
@@ -479,10 +482,42 @@ class TestCommandRecomputeGui(unittest.TestCase):
                 features.activated.emit(features.model().index(0, 0))
                 sub = task.findChild(QtGui.QWidget, "subFeatureWidget")
                 self.assertIsNotNone(sub)
-                placeholder = sub.findChild(QtGui.QWidget, "parametersWidgetPlaceholder")
+                placeholder = (
+                    sub if scaled else sub.findChild(QtGui.QWidget, "parametersWidgetPlaceholder")
+                )
                 self.assertIsNotNone(placeholder)
                 spin = placeholder.findChild(QtGui.QSpinBox, "spinOccurrences")
                 self.assertIsNotNone(spin)
+                if scaled:
+                    factor = placeholder.findChild(QtGui.QWidget, "spinFactor")
+                    self.assertIsNotNone(factor)
+                    observer = RecomputeObserver(doc.Name)
+                    App.addDocumentObserver(observer)
+                    try:
+                        self.assertTrue(factor.setProperty("rawValue", 3.0))
+                        self.assertAlmostEqual(factor.property("rawValue"), 3.0)
+                        self.assertEqual(spin.text(), "2")
+                        spin.stepUp()
+                        self.assertEqual(spin.text(), "3")
+                        self.assertEqual(observer.submitted, 0)
+                        self.assertEqual(observer.recomputed, 0)
+                        self.assertEqual(shape_signature(multi.Shape), before_signature)
+                        self.assertAlmostEqual(child.Factor, 3.0)
+                        self.assertEqual(child.Occurrences, 3)
+                        wait_for_observer_event(
+                            observer,
+                            "recomputed",
+                            observer.recomputed,
+                            lambda: Gui.Control.activeTaskDialog().accept(),
+                            "timed out waiting for the accepted scale recompute",
+                        )
+                        self.assertAlmostEqual(child.Factor, 3.0)
+                        self.assertEqual(child.Occurrences, 3)
+                        self.assertTrue(multi.Shape.isValid())
+                        self.assertAlmostEqual(multi.Shape.Volume, 2700.0, places=3)
+                    finally:
+                        App.removeDocumentObserver(observer)
+                    return
                 timers = [
                     candidate
                     for candidate in task.findChildren(QtCore.QTimer)
@@ -546,6 +581,9 @@ class TestCommandRecomputeGui(unittest.TestCase):
         for disable_before_open in (True, False):
             with self.subTest(disable_before_open=disable_before_open):
                 check_update_view(disable_before_open)
+
+        with self.subTest(transform="scale", disable_before_open=True):
+            check_update_view(True, scaled=True)
 
         def check_reference_selection(kind):
             doc = None
