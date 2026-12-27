@@ -8,6 +8,8 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <Base/Exception.h>
+#include <Mod/Part/App/Datums.h>
 #include <Mod/Part/App/Geometry.h>
 
 #include <cmath>
@@ -151,6 +153,60 @@ TEST_F(PadTest, PocketZeroLengthClearsPreview)
     EXPECT_GT(volumeOf(pocket->AddSubShape.getShape().getShape()), 0.0);
     EXPECT_GT(volumeOf(pocket->Shape.getValue()), 0.0);
     EXPECT_LT(volumeOf(pocket->Shape.getValue()), volumeOf(pad->Shape.getValue()));
+}
+
+TEST_F(PadTest, PlaneProfileWithoutBaseUsesPlanePlacement)
+{
+    auto* doc = getDocument();
+    auto* plane = doc->addObject<Part::DatumPlane>("Plane");
+    getBody()->addObject(plane);
+    auto* pad = doc->addObject<PartDesign::Pad>("Pad");
+    getBody()->addObject(pad);
+    pad->Profile.setValue(plane, {""});
+
+    const Base::Placement initial(Base::Vector3d(2.0, 3.0, 5.0), Base::Rotation());
+    plane->Placement.setValue(initial);
+    ASSERT_EQ(pad->getVerifiedObject(), static_cast<App::DocumentObject*>(plane));
+    EXPECT_EQ(pad->getBaseObject(true), nullptr);
+    EXPECT_THROW(static_cast<void>(pad->getBaseObject()), Base::RuntimeError);
+    EXPECT_EQ(pad->getSketchAxisCount(), -1);
+
+    pad->positionByPrevious();
+    EXPECT_TRUE(pad->Placement.getValue().isSame(initial));
+
+    const Base::Placement move(Base::Vector3d(0.0, 0.0, 4.0), Base::Rotation());
+    pad->transformPlacement(move);
+    EXPECT_TRUE(plane->Placement.getValue().isSame(move * initial));
+    EXPECT_TRUE(pad->Placement.getValue().isSame(plane->Placement.getValue()));
+}
+
+TEST_F(PadTest, ProfileValidationAndSketchPlacement)
+{
+    auto* doc = getDocument();
+    auto* pad = doc->addObject<PartDesign::Pad>("Pad");
+    auto* invalid = doc->addObject<App::DocumentObject>("InvalidProfile");
+
+    for (auto* profile : {invalid, static_cast<App::DocumentObject*>(nullptr)}) {
+        pad->Profile.setValue(profile, {""});
+        EXPECT_EQ(pad->getVerifiedObject(true), nullptr);
+        EXPECT_THROW(static_cast<void>(pad->getVerifiedObject()), Base::RuntimeError);
+        EXPECT_EQ(pad->getBaseObject(true), nullptr);
+    }
+
+    auto* feature = doc->addObject<Part::Feature>("FeatureProfile");
+    pad->Profile.setValue(feature, {""});
+    EXPECT_EQ(pad->getVerifiedObject(), feature);
+    EXPECT_EQ(pad->getBaseObject(true), feature);
+
+    auto* sketch = getSketch();
+    sketch->AttachmentSupport.setValue(nullptr, "");
+    pad->Profile.setValue(sketch, {""});
+    EXPECT_EQ(pad->getVerifiedObject(), sketch);
+    EXPECT_EQ(pad->getSketchAxisCount(), sketch->getAxisCount());
+    const Base::Placement initial = sketch->Placement.getValue();
+    const Base::Placement move(Base::Vector3d(0.0, 0.0, 4.0), Base::Rotation());
+    pad->transformPlacement(move);
+    EXPECT_TRUE(sketch->Placement.getValue().isSame(move * initial));
 }
 
 TEST_F(PadTest, OverlappingProfilesPadPreviewUsesUnionVolume)

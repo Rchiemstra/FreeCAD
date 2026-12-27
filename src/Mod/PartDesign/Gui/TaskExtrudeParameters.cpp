@@ -761,7 +761,7 @@ void TaskExtrudeParameters::onTaperChanged(double angle, Side side)
 bool TaskExtrudeParameters::hasProfileFace(PartDesign::ProfileBased* profile) const
 {
     try {
-        Part::Feature* pcFeature = profile->getVerifiedObject();
+        App::DocumentObject* pcFeature = profile->getVerifiedObject();
         Base::Vector3d SketchVector = profile->getProfileNormal();
         Q_UNUSED(pcFeature)
         Q_UNUSED(SketchVector)

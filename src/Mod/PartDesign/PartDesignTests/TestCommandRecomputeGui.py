@@ -38,6 +38,51 @@ class TestCommandRecomputeGui(unittest.TestCase):
     def tearDown(self):
         Gui.Selection.clearSelection()
 
+    def testPocketCommandWithPartDatumPlane(self):
+        doc, body = self._new_body("PocketPartDatumPlane")
+        try:
+            box = body.newObject("PartDesign::AdditiveBox", "Box")
+            box.Length = box.Width = box.Height = 10
+            plane = doc.addObject("Part::DatumPlane", "DatumPlane")
+            plane.Placement.Base = App.Vector(0, 0, 5)
+            body.addObject(plane)
+            doc.recompute()
+
+            Gui.Selection.clearSelection()
+            Gui.Selection.addSelection(plane)
+            Gui.runCommand("PartDesign_Pocket")
+
+            pocket = doc.getObject("Pocket")
+            self.assertIsNotNone(pocket, "Pocket command did not create a feature")
+            self.assertEqual(pocket.Profile[0], plane)
+            self.assertIn(pocket, body.Group)
+        finally:
+            if Gui.Control.activeDialog():
+                Gui.Control.closeDialog(Gui.getDocument(doc.Name))
+            Gui.Selection.clearSelection()
+            App.closeDocument(doc.Name)
+
+    def testPocketCommandRejectsPartDatumLine(self):
+        doc, body = self._new_body("PocketPartDatumLine")
+        try:
+            box = body.newObject("PartDesign::AdditiveBox", "Box")
+            box.Length = box.Width = box.Height = 10
+            line = doc.addObject("Part::DatumLine", "DatumLine")
+            body.addObject(line)
+            doc.recompute()
+
+            Gui.Selection.clearSelection()
+            Gui.Selection.addSelection(line)
+            Gui.runCommand("PartDesign_Pocket")
+
+            self.assertIsNone(doc.getObject("Pocket"))
+            self.assertFalse(Gui.Control.activeDialog())
+        finally:
+            if Gui.Control.activeDialog():
+                Gui.Control.closeDialog(Gui.getDocument(doc.Name))
+            Gui.Selection.clearSelection()
+            App.closeDocument(doc.Name)
+
     def _new_body(self, name):
         doc = App.newDocument(name)
         doc.UndoMode = 1
