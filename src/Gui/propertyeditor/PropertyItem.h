@@ -249,6 +249,7 @@ protected:
     PropertyItem();
 
     void setPropertyValue(const std::string& value);
+    void setPropertyValues(const std::function<std::string(const App::Property*)>& formatValue);
     virtual QVariant displayName() const;
     virtual QVariant decoration(const QVariant&) const;
     virtual QVariant toolTip(const App::Property*) const;
@@ -654,6 +655,8 @@ protected:
     void propertyBound() override;
 
 private:
+    void setComponent(int component, double coord);
+
     PropertyFloatItem* m_x;
     PropertyFloatItem* m_y;
     PropertyFloatItem* m_z;
@@ -769,6 +772,8 @@ protected:
     PropertyVectorDistanceItem();
 
 private:
+    void setComponent(int component, Base::Quantity coord);
+
     PropertyUnitItem* m_x;
     PropertyUnitItem* m_y;
     PropertyUnitItem* m_z;
@@ -860,6 +865,8 @@ protected:
     QVariant toolTip(const App::Property*) const override;
 
 private:
+    void setElement(unsigned short row, unsigned short col, double val);
+
     PropertyFloatItem* m_a11;
     PropertyFloatItem* m_a12;
     PropertyFloatItem* m_a13;
@@ -938,9 +945,13 @@ protected:
     void setValue(const QVariant&) override;
 
 private:
+    void setAxisComponent(int component, double coord);
+
     mutable RotationHelper h;
     PropertyUnitItem* m_a;
     PropertyVectorItem* m_d;
+
+    friend class PropertyVectorItem;
 };
 
 class PlacementEditor: public Gui::LabelButton
@@ -1004,10 +1015,16 @@ protected:
     void setValue(const QVariant&) override;
 
 private:
+    void setAxisComponent(int component, double coord);
+    void setPositionComponent(int component, double coord);
+
     mutable RotationHelper h;
     PropertyUnitItem* m_a;
     PropertyVectorItem* m_d;
     PropertyVectorDistanceItem* m_p;
+
+    friend class PropertyVectorItem;
+    friend class PropertyVectorDistanceItem;
 };
 
 class PropertyStringListItem;
@@ -1167,6 +1184,8 @@ protected:
     PropertyColorItem();
 };
 
+class Material;
+
 /**
  * Change a material property.
  * \author Werner Mayer
@@ -1218,6 +1237,8 @@ protected:
     void setValue(const QVariant&) override;
 
 private:
+    void setMaterialField(const std::function<void(Material&)>& update);
+
     PropertyColorItem* ambient;
     PropertyColorItem* diffuse;
     PropertyColorItem* specular;
