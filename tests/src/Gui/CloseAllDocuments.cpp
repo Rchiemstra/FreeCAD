@@ -5079,4 +5079,227 @@ TEST_F(CloseAllDocumentsTest, saveAllTwoAsynchronousSavesKeepEarlierDiscardAcros
     EXPECT_TRUE(App::GetApplication().getDocuments().empty());
 }
 
+TEST_F(CloseAllDocumentsTest, closeDuringSaveAsDialogAbortsWithoutUsingClosedDocument)
+{
+    auto* document = createSynchronousDocument("RepreflightSaveAsClosed");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    const QString path = directory.filePath("repreflight-save-as-closed.FCStd");
+    int fileDialogs = 0;
+    SaveErrorCapture errorLog;
+    SavePromptHandler prompt(
+        [](int index, QMessageBox* box) {
+            EXPECT_EQ(index, 1);
+            box->button(QMessageBox::Save)->click();
+        },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            ++fileDialogs;
+            EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+            file->selectFile(path);
+            dialog->accept();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_TRUE(errorLog.hasUnavailableReport(name)) << errorLog.errors;
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    EXPECT_FALSE(QFileInfo::exists(path));
+}
+
+TEST_F(CloseAllDocumentsTest, replacementDuringSaveAsDialogGetsOwnPrompt)
+{
+    auto* original = createSynchronousDocument("RepreflightSaveAsReplaced");
+    ASSERT_NE(original, nullptr);
+    const std::string name = original->getName();
+    const QString path = directory.filePath("repreflight-save-as-replaced.FCStd");
+    App::Document* replacement = nullptr;
+    std::string replacementName;
+    int fileDialogs = 0;
+    SaveErrorCapture errorLog;
+    SavePromptHandler prompt(
+        [&](int index, QMessageBox* box) {
+            if (index == 1) {
+                box->button(QMessageBox::Save)->click();
+                return;
+            }
+            EXPECT_EQ(index, 2);
+            EXPECT_TRUE(box->text().contains(QString::fromStdString(name)));
+            auto* live = App::GetApplication().getDocument(name.c_str());
+            ASSERT_NE(live, nullptr);
+            EXPECT_EQ(live, replacement);
+            EXPECT_TRUE(Gui::Application::Instance->getDocument(live)->isModified());
+            clickPromptButton(box, QMessageBox::Discard);
+        },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Expected Save As";
+                dialog->reject();
+                return;
+            }
+            ++fileDialogs;
+            EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+            replacement = createDocument(name.c_str());
+            if (replacement) {
+                replacementName = replacement->getName();
+                modifyDocument(replacement);
+            }
+            file->selectFile(path);
+            dialog->accept();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 2);
+    EXPECT_EQ(fileDialogs, 1);
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_EQ(replacementName, name);
+    EXPECT_TRUE(errorLog.hasUnavailableReport(name)) << errorLog.errors;
+    EXPECT_FALSE(QFileInfo::exists(path));
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, closeDuringCancelledSaveAsDialogDoesNotTreatClosedDocumentAsFailedSave)
+{
+    auto* document = createSynchronousDocument("RepreflightSaveAsClosedCancel");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    int fileDialogs = 0;
+    SavePromptHandler prompt(
+        [](int index, QMessageBox* box) {
+            EXPECT_EQ(index, 1);
+            box->button(QMessageBox::Save)->click();
+        },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Unexpected dialog after closed document cancelled Save As: "
+                              << dialog->windowTitle().toStdString();
+                dialog->reject();
+                return;
+            }
+            ++fileDialogs;
+            EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+            dialog->reject();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_EQ(App::GetApplication().getDocument(name.c_str()), nullptr);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, editDuringCancelledSaveAsDialogRepromptsWithoutSpuriousFailedSave)
+{
+    auto* document = createSynchronousDocument("RepreflightSaveAsEditedCancel");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    int fileDialogs = 0;
+    SavePromptHandler prompt(
+        [&](int index, QMessageBox* box) {
+            if (index == 1) {
+                box->button(QMessageBox::Save)->click();
+                return;
+            }
+            EXPECT_EQ(index, 2);
+            EXPECT_TRUE(box->text().contains(QString::fromStdString(name)));
+            clickPromptButton(box, QMessageBox::Discard);
+        },
+        [&](QDialog* dialog) {
+            auto* file = qobject_cast<QFileDialog*>(dialog);
+            if (!file) {
+                ADD_FAILURE() << "Unexpected dialog after edited document cancelled Save As: "
+                              << dialog->windowTitle().toStdString();
+                dialog->reject();
+                return;
+            }
+            ++fileDialogs;
+            modifyDocument(document, "EditedDuringSaveAs");
+            document->purgeTouched();
+            dialog->reject();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 2);
+    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_TRUE(App::GetApplication().getDocuments().empty());
+}
+
+TEST_F(CloseAllDocumentsTest, saveAsRejectsSealedDocumentBeforeDialog)
+{
+    auto* document = createSynchronousDocument("RepreflightSaveAsSealed");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    auto* gui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(gui, nullptr);
+    auto gate = App::propertyLinkLifetimeGate(document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    const auto unseal = qScopeGuard([gate] { setGateSealed(gate, false); });
+    setGateSealed(gate, true);
+
+    int dialogs = 0;
+    SavePromptHandler prompt(
+        [](int, QMessageBox* box) {
+            ADD_FAILURE() << "Unexpected save prompt";
+            box->reject();
+        },
+        [&](QDialog* dialog) {
+            ++dialogs;
+            dialog->reject();
+        }
+    );
+    SaveErrorCapture errorLog;
+
+    EXPECT_FALSE(gui->saveAs());
+    EXPECT_EQ(dialogs, 0);
+    EXPECT_TRUE(errorLog.hasUnavailableReport(name)) << errorLog.errors;
+    EXPECT_EQ(Gui::Application::Instance->getDocument(document), gui);
+}
+
+TEST_F(CloseAllDocumentsTest, closeAllSealedDocumentAbortsBeforeSaveDialog)
+{
+    auto* document = createSynchronousDocument("RepreflightCloseAllSealed");
+    ASSERT_NE(document, nullptr);
+    const std::string name = document->getName();
+    auto gate = App::propertyLinkLifetimeGate(document->collaborationService()).lock();
+    ASSERT_TRUE(gate);
+    const auto unseal = qScopeGuard([gate] { setGateSealed(gate, false); });
+    setGateSealed(gate, true);
+
+    int fileDialogs = 0;
+    SavePromptHandler prompt(
+        [](int index, QMessageBox* box) {
+            EXPECT_EQ(index, 1);
+            box->button(QMessageBox::Save)->click();
+        },
+        [&](QDialog* dialog) {
+            ++fileDialogs;
+            dialog->reject();
+        }
+    );
+
+    runCloseAll();
+
+    EXPECT_EQ(prompt.prompts, 1);
+    EXPECT_EQ(fileDialogs, 0);
+    auto* live = App::GetApplication().getDocument(name.c_str());
+    ASSERT_NE(live, nullptr);
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(live)->isModified());
+}
+
 }  // namespace

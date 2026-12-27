@@ -3604,6 +3604,14 @@ bool Document::saveAs(const PendingLaneCloseKind closeAfter)
 {
     getMainWindow()->showMessage(QObject::tr("Save document under new filename…"));
 
+    const std::string targetName = getDocument()->getName();
+    std::vector<SaveEntry> targetEntries;
+    if (!prepareSaveEntries({targetName}, targetEntries)) {
+        reportSaveDocumentUnavailable("Cannot save document", targetName);
+        return false;
+    }
+    const SaveEntry target = std::move(targetEntries.front());
+
     QString exe = qApp->applicationName();
     QString name = QString::fromUtf8(getDocument()->FileName.getValue());
     if (name.isEmpty()) {
@@ -3626,13 +3634,20 @@ bool Document::saveAs(const PendingLaneCloseKind closeAfter)
         QFileInfo fi;
         fi.setFile(fn);
 
-        const char* DocName = App::GetApplication().getDocumentName(getDocument());
-
         // save as new file name
         try {
+            // The file dialog runs a nested event loop. Re-resolve the document
+            // through its retained lifetime handle before touching any state.
+            auto access = target.handle.admit(target.identity);
+            auto* appDocument = access ? access->document() : nullptr;
+            auto* guiDocument = appDocument ? Application::Instance->getDocument(appDocument) : nullptr;
+            if (!guiDocument) {
+                reportSaveDocumentUnavailable("Cannot save document", target.name);
+                return false;
+            }
+
             Gui::WaitCursor wc;
             const std::string nativePath = fn.toUtf8().constData();
-            auto* appDocument = getDocument();
             if (appDocument->executionLane()) {
                 if (documentExecutionLaneBusy(*appDocument)) {
                     App::DocumentCommandSubmitOutcome busy;
@@ -3648,7 +3663,7 @@ bool Document::saveAs(const PendingLaneCloseKind closeAfter)
                     return false;
                 }
                 scheduleSaveCommandCompletion(
-                    DocName,
+                    target.name.c_str(),
                     appDocument->executionHandle().identity(),
                     outcome.commandId);
                 reportDocumentSaveAdmitted(*appDocument);
@@ -3656,7 +3671,7 @@ bool Document::saveAs(const PendingLaneCloseKind closeAfter)
                 // after the lane Save As reaches a terminal state (B3 / N2).
                 // Do not read FileName here; the lane writes it when the save finishes (N9).
                 if (closeAfter != PendingLaneCloseKind::None) {
-                    setPendingLaneCloseAfterSave(closeAfter);
+                    guiDocument->setPendingLaneCloseAfterSave(closeAfter);
                 }
                 return false;
             }
@@ -3669,7 +3684,7 @@ bool Document::saveAs(const PendingLaneCloseKind closeAfter)
                         : saveOutcome.message);
             }
             // App::Document::saveAs() may modify the passed file name
-            fi.setFile(QString::fromUtf8(d->_pcDocument->FileName.getValue()));
+            fi.setFile(QString::fromUtf8(appDocument->FileName.getValue()));
             getMainWindow()->appendRecentFile(fi.filePath());
         }
         catch (const Base::FileException& e) {

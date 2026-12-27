@@ -77,6 +77,7 @@
 #include <App/Document.h>
 #include <App/DocumentExecutionLane.h>
 #include <App/DocumentHandle.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/DocumentObject.h>
 #include <App/DocumentObjectGroup.h>
 #include <App/ImagePlane.h>
@@ -1508,19 +1509,37 @@ bool MainWindow::closeAllDocuments(bool close, CloseAllAuthorization& authorizat
 
             const auto beforeSave = captureCloseAllDocumentStates();
             if (!doc->isSaved()) {
-                // B3: saveAs() shows a dialog. An admitted lane Save As sets the
-                // pending close flag and must not be judged by
-                // FileName, which the lane has not written yet (N9 / B3).
+                // B3: saveAs() shows a dialog. Capture a lifetime handle before
+                // the nested event loop, release the admission across the modal
+                // dialog, and re-admit the App and Gui documents afterwards.
+                const auto saveHandle = App::Internal::DocumentLifetimeHandle::lookup(
+                    App::GetApplication(), doc->getName());
+                auto saveAdmission = saveHandle ? saveHandle->admit() : nullptr;
+                if (!saveAdmission) {
+                    return false;
+                }
+                const auto saveIdentity = saveAdmission->identity();
+                saveAdmission.reset();
                 gdoc->saveAs(laneCloseKind);
+                auto liveAdmission = saveHandle->admit(saveIdentity);
+                auto* liveDoc = liveAdmission ? liveAdmission->document() : nullptr;
+                auto* liveGui = liveDoc ? Application::Instance->getDocument(liveDoc) : nullptr;
+                entry = liveGui ? findCloseAllAuthorization(authorization, liveDoc) : nullptr;
+                if (!entry) {
+                    restart = true;
+                    break;
+                }
                 entry->applied = true;
-                if (gdoc->isPendingLaneClose()) {
+                const bool pendingLaneClose = liveGui->isPendingLaneClose();
+                if (pendingLaneClose) {
                     entry->laneSave = true;
                     anyNewPendingSave = true;
                 }
-                else if (!doc->isSaved()) {
+                else if (!liveDoc->isSaved()) {
                     failedSaves++;
                 }
-                if (!gdoc->isPendingLaneClose()) {
+                liveAdmission.reset();
+                if (!pendingLaneClose) {
                     const auto permission = recheckCloseAllPermissions();
                     if (permission == CloseAllPermissionRecheck::Vetoed) {
                         return false;
