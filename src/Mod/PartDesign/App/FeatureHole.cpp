@@ -24,6 +24,7 @@
 
 
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <gp_Circ.hxx>
 #include <gp_Dir.hxx>
@@ -1325,6 +1326,12 @@ void Hole::onChanged(const App::Property* prop)
             ThreadSize.setEnums(getThreadDesignations(ThreadType.getValue()));
             if (type != "None") {
                 findClosestDesignation();
+            }
+            // All thread profiles start with the same built-in cut choices.
+            constexpr auto builtInCuts = std::ssize(HoleCutType_None_Enums) - 1;
+            if (HoleCutType.getValue() >= builtInCuts
+                && !HoleCutTypeMap.count(CutDimensionKey(type, HoleCutType.getValueAsString()))) {
+                HoleCutType.setValue("None");
             }
         }
 

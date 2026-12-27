@@ -241,6 +241,20 @@ class TestHole(unittest.TestCase):
         self.Doc.recompute()
         self.assertEqual(len(self.Hole.Shape.Faces), 7)
 
+    def testFineThreadCutResetsWhenChangingToCoarse(self):
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.HoleCutType = "Counterbore"
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.assertEqual(self.Hole.HoleCutType, "Counterbore")
+
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.assertIn("ISO 12474", self.Hole.getEnumerationsOfProperty("HoleCutType"))
+        self.Hole.HoleCutType = "ISO 12474"
+        self.assertEqual(self.Hole.HoleCutType, "ISO 12474")
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.assertNotIn("ISO 12474", self.Hole.getEnumerationsOfProperty("HoleCutType"))
+        self.assertEqual(self.Hole.HoleCutType, "None")
+
     def testThreadEnums(self):
         """Test thread enums for correct order"""
         # Due to the savefile use of indexes and not strings
