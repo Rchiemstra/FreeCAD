@@ -26,6 +26,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <set>
 
 #include <QCoreApplication>
 
@@ -1090,6 +1091,40 @@ int SketchObject::addConstraint(std::unique_ptr<Constraint> constraint)
     return this->Constraints.getSize() - 1;
 }
 
+// Only remove frames that no remaining constraint uses. Delete in descending order
+// so that deleting one frame does not change the indices of the others.
+static void removeUnreferencedGroupFrames(SketchObject& sketch, const std::set<int>& frames)
+{
+    std::vector<int> unreferenced;
+    for (int frame : frames) {
+        if (frame < 0 || frame >= static_cast<int>(sketch.getInternalGeometry().size())) {
+            continue;
+        }
+        const auto* geometry = sketch.getInternalGeometry()[frame];
+        if (!geometry->is<Part::GeomLineSegment>() || !GeometryFacade::getConstruction(geometry)) {
+            continue;
+        }
+        bool referenced = false;
+        for (const auto* constraint : sketch.Constraints.getValues()) {
+            for (size_t i = 0; constraint->hasElement(i); ++i) {
+                if (constraint->getGeoId(i) == frame) {
+                    referenced = true;
+                    break;
+                }
+            }
+            if (referenced) {
+                break;
+            }
+        }
+        if (!referenced) {
+            unreferenced.push_back(frame);
+        }
+    }
+    for (auto it = unreferenced.rbegin(); it != unreferenced.rend(); ++it) {
+        sketch.delGeometry(*it, DeleteOption::NoSolve);
+    }
+}
+
 int SketchObject::delConstraint(int ConstrId, DeleteOptions options)
 {
     // no need to check input data validity as this is an sketchobject managed operation.
@@ -1102,9 +1137,14 @@ int SketchObject::delConstraint(int ConstrId, DeleteOptions options)
 
     std::vector<Constraint*> newVals(vals);
     auto ctriter = newVals.begin() + ConstrId;
+    std::set<int> frames;
+    if ((*ctriter)->Type == Group && (*ctriter)->hasElement(0)) {
+        frames.insert((*ctriter)->getGeoId(0));
+    }
     removeGeometryState(*ctriter);
     newVals.erase(ctriter);
     this->Constraints.setValues(std::move(newVals));
+    removeUnreferencedGroupFrames(*this, frames);
 
     // if we do not have a recompute, the sketch must be solved to update the DoF of the solver
     if (noRecomputes && !options.testFlag(DeleteOption::NoSolve)) {
@@ -1131,13 +1171,18 @@ int SketchObject::delConstraints(std::vector<int> ConstrIds, DeleteOptions optio
     if (ConstrIds.front() < 0 || ConstrIds.back() >= int(vals.size()))
         return -1;
 
+    std::set<int> frames;
     for (auto rit = ConstrIds.rbegin(); rit != ConstrIds.rend(); rit++) {
         auto ctriter = newVals.begin() + *rit;
+        if ((*ctriter)->Type == Group && (*ctriter)->hasElement(0)) {
+            frames.insert((*ctriter)->getGeoId(0));
+        }
         removeGeometryState(*ctriter);
         newVals.erase(ctriter);
     }
 
     this->Constraints.setValues(std::move(newVals));
+    removeUnreferencedGroupFrames(*this, frames);
 
     // if we do not have a recompute, the sketch must be solved to update the DoF of the solver
     if (noRecomputes && !options.testFlag(DeleteOption::NoSolve)) {
