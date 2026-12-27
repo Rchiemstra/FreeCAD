@@ -70,6 +70,7 @@
 #include "Navigation/NavigationStyle.h"
 #include "SoFCDB.h"
 #include "SoFCSelectionAction.h"
+#include "SoFCUnifiedSelection.h"
 #include "SoFCVectorizeSVGAction.h"
 #include "View3DInventorViewer.h"
 #include "View3DPy.h"
@@ -802,6 +803,9 @@ RayPickInfo View3DInventor::getObjInfoRay(Base::Vector3d* startvec, Base::Vector
             }
             auto obj = vpd->getObject();
             if (!obj) {
+                return ret;
+            }
+            if (!SoFCUnifiedSelection::isSubObjectSelectable(obj, subname.c_str(), vp)) {
                 return ret;
             }
             if (!subname.empty()) {

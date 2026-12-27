@@ -81,6 +81,45 @@ class TestSketchFillet(unittest.TestCase):
         SketchFeature.fillet(0, 2, 0.25, True, True)
         self.assertAlmostEqual(SketchFeature.Geometry[4].Radius, 0.25)
 
+    def checkGroupedFilletKeepsCorner(self, separate_groups):
+        sketch = self.Doc.addObject("Sketcher::SketchObject", "GroupedFillet")
+        sketch.addGeometry(Part.LineSegment(App.Vector(0, 20, 0), App.Vector(10, 20, 0)), True)
+        if separate_groups:
+            sketch.addGeometry(Part.LineSegment(App.Vector(0, 30, 0), App.Vector(10, 30, 0)), True)
+        first = 2 if separate_groups else 1
+        second = first + 1
+        sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)), False)
+        sketch.addGeometry(Part.LineSegment(App.Vector(10, 0, 0), App.Vector(10, 10, 0)), False)
+        groups = [Sketcher.Constraint("Group", [0, 0, first, 0])]
+        if separate_groups:
+            groups.append(Sketcher.Constraint("Group", [1, 0, second, 0]))
+        else:
+            groups[0] = Sketcher.Constraint("Group", [0, 0, first, 0, second, 0])
+        sketch.addConstraint([Sketcher.Constraint("Coincident", first, 2, second, 1)] + groups)
+        sketch.fillet(first, second, App.Vector(5, 0, 0), App.Vector(10, 5, 0), 1.0, True, True)
+        self.assertEqual(sketch.GeometryCount, 5)
+        self.assertTrue(all(sketch.getConstruction(i) for i in (0, 1)))
+        self.assertTrue(all(not sketch.getConstruction(i) for i in (2, 3, 4)))
+        self.assertIsInstance(sketch.Geometry[2], Part.ArcOfCircle)
+        self.assertAlmostEqual(sketch.Geometry[2].Radius, 1.0)
+        corner = App.Vector(10, 0, 0)
+        for i in (0, 1):
+            line = sketch.Geometry[i]
+            self.assertTrue(any((p - corner).Length < 1e-7 for p in (line.StartPoint, line.EndPoint)))
+        tangents = [{c.First, c.Second} for c in sketch.Constraints if c.Type == "Tangent"]
+        self.assertIn({3, 2}, tangents)
+        self.assertIn({4, 2}, tangents)
+        self.assertEqual(sketch.solve(), 0)
+        for constraint in sketch.Constraints:
+            for geo_id in (constraint.First, constraint.Second, constraint.Third):
+                self.assertLess(geo_id, sketch.GeometryCount)
+
+    def testFilletGroupedLinesKeepsCorner(self):
+        self.checkGroupedFilletKeepsCorner(False)
+
+    def testFilletSeparatelyGroupedLinesKeepsCorner(self):
+        self.checkGroupedFilletKeepsCorner(True)
+
     # Fillets cannot be made even between unconnected lines
     def testUnconnected(self):
         SketchFeature = self.Doc.addObject("Sketcher::SketchObject", "Unconnected")

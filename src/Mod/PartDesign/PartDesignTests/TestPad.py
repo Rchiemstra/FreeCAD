@@ -74,6 +74,38 @@ class TestPad(unittest.TestCase):
         self.Doc.recompute()
         self.assertEqual(len(self.Pad.Shape.Faces), 6)
 
+    def testPocketThroughAllFromPartDatumPlane(self):
+        body = self.Doc.addObject("PartDesign::Body", "Body")
+        box = body.newObject("PartDesign::AdditiveBox", "Box")
+        box.Length = box.Width = box.Height = 10
+        plane = self.Doc.addObject("Part::DatumPlane", "DatumPlane")
+        plane.Placement.Base = Base.Vector(0, 0, 5)
+        body.addObject(plane)
+        self.Doc.recompute()
+        original_volume = box.Shape.Volume
+
+        pocket = body.newObject("PartDesign::Pocket", "Pocket")
+        pocket.Profile = plane
+        pocket.Type = "ThroughAll"
+        pocket.Reversed = True
+        self.Doc.recompute()
+
+        self.assertNotIn("Invalid", pocket.State, pocket.getStatusString())
+        self.assertFalse(pocket.Shape.isNull())
+        self.assertTrue(pocket.Shape.isValid())
+        self.assertGreater(pocket.Shape.Volume, 0)
+        self.assertLess(pocket.Shape.Volume, original_volume)
+
+        volume_without_axis = pocket.Shape.Volume
+        pocket.ReferenceAxis = (self.Doc.Z_Axis, [""])
+        self.Doc.recompute()
+        self.assertNotIn("Invalid", pocket.State, pocket.getStatusString())
+        self.assertTrue(pocket.Shape.isValid())
+        self.assertAlmostEqual(pocket.Direction.x, 0)
+        self.assertAlmostEqual(pocket.Direction.y, 0)
+        self.assertAlmostEqual(pocket.Direction.z, -1)
+        self.assertAlmostEqual(pocket.Shape.Volume, volume_without_axis)
+
     def testSketchAttachmentDoesNotImportExternalBody(self):
         source_body = self.Doc.addObject("PartDesign::Body", "SourceBody")
         source_box = source_body.newObject("PartDesign::AdditiveBox", "SourceBox")

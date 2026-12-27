@@ -167,7 +167,7 @@ public:
 
 private:
     App::ObjectIdentifier makeArrayPath(int idx);
-    App::ObjectIdentifier makeSimplePath(const Constraint* c);
+    App::ObjectIdentifier makeSimplePath(const Constraint* c) const;
     App::ObjectIdentifier makePath(int idx, const Constraint* c);
 
     std::vector<Constraint*> _lValueList;

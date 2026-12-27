@@ -5213,7 +5213,8 @@ bool ViewProviderSketch::onDelete(const std::vector<std::string>& subList)
 
         const auto& constraints = getSketchObject()->Constraints.getValues();
 
-        std::set<int> delInternalGeometries, delExternalGeometries, delCoincidents, delConstraints;
+        std::set<int> delInternalGeometries, delExternalGeometries, delConstraints;
+        std::set<std::pair<int, PointPos>> delCoincidents;
         // go through the selected subelements
         for (std::vector<std::string>::const_iterator it = SubNames.begin(); it != SubNames.end();
              ++it) {
@@ -5246,21 +5247,44 @@ bool ViewProviderSketch::onDelete(const std::vector<std::string>& subList)
                 int GeoId;
                 Sketcher::PointPos PosId;
                 getSketchObject()->getGeoVertexIndex(VtId, GeoId, PosId);
-                if (getSketchObject()->getGeometry(GeoId)->is<Part::GeomPoint>()) {
+                const auto* geometry = getSketchObject()->getGeometry(GeoId);
+                if (!geometry) {
+                    continue;
+                }
+                if (geometry->is<Part::GeomPoint>()) {
                     if (GeoId >= 0)
                         delInternalGeometries.insert(GeoId);
                     else
                         delExternalGeometries.insert(Sketcher::GeoEnum::RefExt - GeoId);
                 }
                 else
-                    delCoincidents.insert(VtId);
+                    delCoincidents.emplace(GeoId, PosId);
             }
             else if (*it == "RootPoint") {
-                delCoincidents.insert(Sketcher::GeoEnum::RtPnt);
+                delCoincidents.emplace(Sketcher::GeoEnum::RtPnt, PointPos::start);
             }
             else if (it->size() > 10 && it->substr(0, 10) == "Constraint") {
                 int ConstrId = Sketcher::PropertyConstraintList::getIndexFromConstraintName(*it);
                 delConstraints.insert(ConstrId);
+            }
+        }
+
+        // Preserve the selected geometry identities and vertex positions across
+        // constraint deletion, which can also delete a group frame.
+        std::map<boost::uuids::uuid, int> selectedIds;
+        if (!delConstraints.empty()) {
+            auto captureTag = [&](int id) {
+                if (id >= 0) {
+                    if (const auto* geometry = getSketchObject()->getGeometry(id)) {
+                        selectedIds.emplace(geometry->getTag(), id);
+                    }
+                }
+            };
+            for (int id : delInternalGeometries) {
+                captureTag(id);
+            }
+            for (const auto& vertex : delCoincidents) {
+                captureTag(vertex.first);
             }
         }
 
@@ -5278,17 +5302,37 @@ bool ViewProviderSketch::onDelete(const std::vector<std::string>& subList)
             }
         }
 
-        for (rit = delCoincidents.rbegin(); rit != delCoincidents.rend(); ++rit) {
-            int GeoId;
-            PointPos PosId;
+        std::map<int, int> remappedIds;
+        if (!delConstraints.empty()) {
+            const auto& geometries = getSketchObject()->getInternalGeometry();
+            for (size_t i = 0; i < geometries.size() && !selectedIds.empty(); ++i) {
+                auto selected = selectedIds.find(geometries[i]->getTag());
+                if (selected != selectedIds.end()) {
+                    remappedIds.emplace(selected->second, static_cast<int>(i));
+                    selectedIds.erase(selected);
+                }
+            }
+            std::set<int> remappedGeometries;
+            for (int id : delInternalGeometries) {
+                auto current = remappedIds.find(id);
+                if (current != remappedIds.end()) {
+                    remappedGeometries.insert(current->second);
+                }
+            }
+            delInternalGeometries = std::move(remappedGeometries);
+        }
+        auto remapGeoId = [&](int id) {
+            if (id < 0 || delConstraints.empty()) {
+                return id;
+            }
+            auto current = remappedIds.find(id);
+            return current == remappedIds.end() ? static_cast<int>(GeoEnum::GeoUndef)
+                                               : current->second;
+        };
 
-            if (*rit == GeoEnum::RtPnt) {// RootPoint
-                GeoId = Sketcher::GeoEnum::RtPnt;
-                PosId = Sketcher::PointPos::start;
-            }
-            else {
-                getSketchObject()->getGeoVertexIndex(*rit, GeoId, PosId);
-            }
+        for (auto vertex = delCoincidents.rbegin(); vertex != delCoincidents.rend(); ++vertex) {
+            int GeoId = remapGeoId(vertex->first);
+            PointPos PosId = vertex->second;
 
             if (GeoId != GeoEnum::GeoUndef) {
                 for (std::vector<Sketcher::Constraint*>::const_iterator it = vals.begin();
@@ -5767,6 +5811,18 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
 
     Gui::MenuItem menu;
     menu.setCommand("Sketcher Context");
+    const auto addCoincidentCommands = [&menu]() {
+        ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Mod/Sketcher/Constraints"
+        );
+        if (hGrp->GetBool("UnifiedCoincident", true)) {
+            menu << "Sketcher_ConstrainCoincidentUnified";
+        }
+        else {
+            menu << "Sketcher_ConstrainCoincident"
+                 << "Sketcher_ConstrainPointOnObject";
+        }
+    };
 
     std::vector<Gui::SelectionObject> selection =
         Gui::Selection().getSelectionEx(0, Sketcher::SketchObject::getClassTypeId());
@@ -5865,8 +5921,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
                 menu << "Sketcher_ConstrainBlock";
             }
             else if (selectedConics > 1 && selectedLines == 0) {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainTangent"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainTangent"
                      << "Sketcher_ConstrainEqual";
             }
             else if (selectedConics == 1 && selectedLines == 1) {
@@ -5877,8 +5933,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
         else if (selectedEdges == 1 && selectedPoints >= 1 && !onlyOrigin) {
             menu << "Sketcher_Dimension";
             if (selectedConics == 0 && selectedBsplines == 0) {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainHorVer"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainHorVer"
                      << "Sketcher_ConstrainHorizontal"
                      << "Sketcher_ConstrainVertical";
                 if (selectedPoints == 2) {
@@ -5891,8 +5947,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
                 }
             }
             else {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainPerpendicular"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainPerpendicular"
                      << "Sketcher_ConstrainTangent";
             }
         }
@@ -5900,8 +5956,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
             menu << "Sketcher_Dimension";
 
             if (selectedPoints > 1) {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainHorVer"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainHorVer"
                      << "Sketcher_ConstrainHorizontal"
                      << "Sketcher_ConstrainVertical";
             }
@@ -5920,7 +5976,7 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
             menu << "Sketcher_Dimension";
 
             if (selectedPoints == 1) {
-                menu << "Sketcher_ConstrainCoincidentUnified";
+                addCoincidentCommands();
             }
 
             menu << "Sketcher_ConstrainHorVer"

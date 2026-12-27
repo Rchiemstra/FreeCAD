@@ -46,6 +46,11 @@ class SbBox3f;
 class SbMatrix;
 
 
+namespace App
+{
+class DocumentObject;
+}
+
 namespace Gui
 {
 
@@ -68,6 +73,7 @@ GuiExport std::size_t choosePreferredPick(const std::vector<Candidate>& picked);
 }  // namespace SelectionPickPolicy
 
 class Document;
+class ViewProvider;
 class ViewProviderDocumentObject;
 
 /**  Unified Selection node
@@ -112,6 +118,12 @@ public:
     void GLRenderBelowPath(SoGLRenderAction* action) override;
 
     static bool hasHighlight();
+
+    static bool isSubObjectSelectable(
+        const App::DocumentObject* obj,
+        const char* subName,
+        const ViewProvider* vp
+    );
 
     static bool getShowSelectionBoundingBox();
 

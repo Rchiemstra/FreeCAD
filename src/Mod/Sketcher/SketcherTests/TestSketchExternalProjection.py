@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import tempfile
 import unittest
 
 import FreeCAD as App
@@ -49,6 +50,33 @@ class TestSketchExternalProjection(unittest.TestCase):
         self.assertIsNotNone(plane)
         normal = placement.Rotation.inverted().multVec(plane.Axis)
         self.assertGreater(normal.dot(App.Vector(*expected)), 1 - 1e-12)
+
+    def testCrossDocumentLinkProjectionFollowsPlacement(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        source_doc = App.newDocument("ExternalProjectionSource")
+        self.addCleanup(App.closeDocument, source_doc.Name)
+        source = source_doc.addObject("Sketcher::SketchObject", "Source")
+        source.addGeometry(Part.LineSegment(App.Vector(1, 2, 0), App.Vector(4, 2, 0)), False)
+        source_doc.recompute()
+        source_doc.saveAs(directory.name + "/source.FCStd")
+
+        self.doc.saveAs(directory.name + "/target.FCStd")
+        link = self.doc.addObject("App::Link", "SourceLink")
+        link.setLink(source)
+        sketch = self.doc.addObject("Sketcher::SketchObject", "Target")
+        self.doc.recompute()
+        index = sketch.addExternal(link.Name, "Edge1")
+        self.assertEqual(index, -3)
+        self.doc.recompute()
+        self.assertEqual(sketch.ExternalGeometry[0][0], link)
+        self.assertEqual(sketch.ExternalGeometry[0][1], ("Edge1",))
+        self.assertSegment(sketch.ExternalGeo[2], (1, 2, 0), (4, 2, 0))
+
+        link.Placement = App.Placement(App.Vector(10, 5, 0), App.Rotation(App.Vector(0, 0, 1), 90))
+        self.doc.recompute()
+        self.assertEqual(sketch.ExternalGeometry[0][0], link)
+        self.assertSegment(sketch.ExternalGeo[2], (8, 6, 0), (8, 9, 0))
 
     def testEdgeOnSplineKeepsDiagonalProjection(self):
         # #29677(a): averaging Y must happen before undoing the alignment rotation.

@@ -33,6 +33,7 @@
 #include <TopoDS_Face.hxx>
 
 
+#include <App/Datums.h>
 #include <App/Expression.h>
 #include <App/ObjectIdentifier.h>
 #include <App/Origin.h>
@@ -907,11 +908,12 @@ void prepareProfileBased(
     PartDesign::Body* pcActiveBody,
     Gui::Command* cmd,
     const std::string& which,
-    std::function<void(Part::Feature*, App::DocumentObject*)> func
+    std::function<void(App::DocumentObject*, App::DocumentObject*)> func
 )
 {
     auto base_worker = [=](App::DocumentObject* feature, const std::vector<std::string>& subs) {
-        if (!feature || !feature->isDerivedFrom<Part::Feature>()) {
+        if (!feature
+            || (!feature->isDerivedFrom<Part::Feature>() && !feature->isDerivedFrom<App::Plane>())) {
             return;
         }
 
@@ -1032,7 +1034,7 @@ void prepareProfileBased(
             runProfileCmdWithSubs();
         }
 
-        func(static_cast<Part::Feature*>(feature), Feat);
+        func(feature, Feat);
     };
 
 
@@ -1227,7 +1229,11 @@ void prepareProfileBased(
     }
 }
 
-void finishProfileBased(const Gui::Command* cmd, const Part::Feature* sketch, App::DocumentObject* Feat)
+void finishProfileBased(
+    const Gui::Command* cmd,
+    const App::DocumentObject* sketch,
+    App::DocumentObject* Feat
+)
 {
     if (sketch && sketch->isDerivedFrom<Part::Part2DObject>()) {
         FCMD_OBJ_HIDE(sketch);
@@ -1243,7 +1249,7 @@ void prepareProfileBased(Gui::Command* cmd, const std::string& which, double len
         return;
     }
 
-    auto worker = [cmd, length](Part::Feature* profile, App::DocumentObject* Feat) {
+    auto worker = [cmd, length](App::DocumentObject* profile, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1354,7 +1360,7 @@ void CmdPartDesignHole::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1400,7 +1406,7 @@ void CmdPartDesignRevolution::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd, &pcActiveBody](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd, &pcActiveBody](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1462,7 +1468,7 @@ void CmdPartDesignGroove::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd, &pcActiveBody](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd, &pcActiveBody](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1532,7 +1538,7 @@ void CmdPartDesignAdditivePipe::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1580,7 +1586,7 @@ void CmdPartDesignSubtractivePipe::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1628,7 +1634,7 @@ void CmdPartDesignAdditiveLoft::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1675,7 +1681,7 @@ void CmdPartDesignSubtractiveLoft::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1722,7 +1728,7 @@ void CmdPartDesignAdditiveHelix::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd, &pcActiveBody](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd, &pcActiveBody](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }
@@ -1804,7 +1810,7 @@ void CmdPartDesignSubtractiveHelix::activated(int iMsg)
     }
 
     Gui::Command* cmd = this;
-    auto worker = [cmd, &pcActiveBody](Part::Feature* sketch, App::DocumentObject* Feat) {
+    auto worker = [cmd, &pcActiveBody](App::DocumentObject* sketch, App::DocumentObject* Feat) {
         if (!Feat) {
             return;
         }

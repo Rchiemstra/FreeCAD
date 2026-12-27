@@ -74,6 +74,7 @@
 #include <App/Expression.h>
 #include <App/ExpressionParser.h>
 #include <App/IndexedName.h>
+#include <App/Link.h>
 #include <App/MappedName.h>
 #include <App/ObjectIdentifier.h>
 #include <App/Datums.h>
@@ -1339,7 +1340,12 @@ void SketchObject::validateExternalLinks()
 
         TopoDS_Shape refSubShape;
         try {
-            if (Obj->isDerivedFrom<Part::Datum>()) {
+            if (Obj->isDerivedFrom<App::Link>()) {
+                refSubShape = Part::Feature::getTopoShape(
+                    Obj, Part::ShapeOption::ResolveLink | Part::ShapeOption::Transform
+                ).getSubShape(SubElement.c_str());
+            }
+            else if (Obj->isDerivedFrom<Part::Datum>()) {
                 const auto* datum = static_cast<const Part::Datum*>(Obj);
                 refSubShape = datum->getShape();
             }
@@ -2497,7 +2503,12 @@ void SketchObject::rebuildExternalGeometry(std::optional<ExternalToAdd> extToAdd
                 }
             }
 
-            if (auto* datum = freecad_cast<const Part::Datum*>(resolvedObj)) {
+            if (Obj->isDerivedFrom<App::Link>()) {
+                refSubShape = Part::Feature::getTopoShape(
+                    Obj, Part::ShapeOption::ResolveLink | Part::ShapeOption::Transform
+                ).getSubShape(SubElement.c_str());
+            }
+            else if (auto* datum = freecad_cast<const Part::Datum*>(resolvedObj)) {
                 refSubShape = datum->getShape();
             }
             else if (auto* refObj = freecad_cast<const Part::Feature*>(resolvedObj)) {
