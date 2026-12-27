@@ -1488,6 +1488,14 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
+      "evidence": "App::Document::getDependentDocuments(App::GetApplication().getDocuments(), true);"
+    },
+    {
+      "path": "src/Gui/Document.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
       "evidence": "App::DocumentObject* pcFeat = getDocument()->getObject(name);"
     },
     {
@@ -1512,15 +1520,7 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
-      "evidence": "docs = App::Document::getDependentDocuments(App::GetApplication().getDocuments(), true);"
-    },
-    {
-      "path": "src/Gui/Document.cpp",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "Gui",
-      "disposition": "investigate",
-      "evidence": "docs = App::GetApplication().getDocuments();"
+      "evidence": "const auto docs = App::GetApplication().getDocuments();"
     },
     {
       "path": "src/Gui/Document.cpp",
