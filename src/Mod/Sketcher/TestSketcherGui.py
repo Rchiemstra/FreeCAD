@@ -3,7 +3,7 @@ from SketcherTests.TestConstraintPreselectionGui import SketcherGuiTestCases
 from SketcherTests.TestDistanceLabelExtensionGui import TestDistanceLabelExtensionGui
 from SketcherTests.TestConstraintCommandsGui import TestConstraintCommandsGui
 from SketcherTests.TestCoincidentCommandGui import TestCoincidentCommandGui
-from SketcherTests.TestCoincidentContextMenuGui import TestCoincidentContextMenuGui
+from SketcherTests.TestCoincidentContextMenuGui import TestCoincidentContextMenuGui, TestCoincidentClassicShortcuts
 from SketcherTests.TestOnViewParameterGui import TestOnViewParameterGui
 from SketcherTests.TestPlacementUpdate import TestSketchPlacementUpdate
 from SketcherTests.TestExternalFacePreselection import TestExternalFacePreselection
@@ -24,6 +24,7 @@ from SketcherTests.TestSketchClipboardGui import TestSketchClipboardGui
     and TestConstraintCommandsGui
     and TestCoincidentCommandGui
     and TestCoincidentContextMenuGui
+    and TestCoincidentClassicShortcuts
     and TestSketchPlacementUpdate
     and TestOnViewParameterGui
     and TestExternalFacePreselection

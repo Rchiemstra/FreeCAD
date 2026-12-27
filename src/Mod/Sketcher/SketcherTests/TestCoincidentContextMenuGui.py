@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import unittest
+
 import FreeCAD as App
 import Part
 from PySide import QtCore, QtGui
-from SketcherTests.GuiTestCase import FreeCADGui as Gui, SketcherGuiTestCase
+from SketcherTests.GuiTestCase import FreeCADGui as Gui, SketcherGuiTestCase, gui_available
 
 
 class MenuCapture(QtCore.QObject):
@@ -74,6 +76,12 @@ class TestCoincidentContextMenuGui(SketcherGuiTestCase):
                     index = menu.index(expected[0])
                     self.assertEqual(menu[index:index + len(expected) + 1], expected + [following])
 
+
+class TestCoincidentClassicShortcuts(unittest.TestCase):
+    def setUp(self):
+        if not gui_available():
+            self.skipTest('GUI not available')
+
     def test_classic_shortcuts(self):
         import os
         import subprocess
@@ -113,7 +121,7 @@ class TestCoincidentContextMenuGui(SketcherGuiTestCase):
                 env[variable] = directory
             result = subprocess.run(
                 [QtCore.QCoreApplication.applicationFilePath(), '-u', config, '-t',
-                 'TestSketcherGui.TestCoincidentContextMenuGui.test_classic_shortcuts'],
+                 'TestSketcherGui.TestCoincidentClassicShortcuts.test_classic_shortcuts'],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, timeout=180,
             )
