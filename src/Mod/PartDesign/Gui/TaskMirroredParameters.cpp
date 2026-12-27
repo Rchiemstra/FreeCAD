@@ -112,9 +112,7 @@ void TaskMirroredParameters::retranslateParameterUI(QWidget* widget)
 
 void TaskMirroredParameters::updateUI()
 {
-    if (blockUpdate) {
-        return;
-    }
+    const bool wasBlocked = blockUpdate;
     blockUpdate = true;
 
     auto pcMirrored = getObject<PartDesign::Mirrored>();
@@ -128,7 +126,7 @@ void TaskMirroredParameters::updateUI()
         planeLinks.setCurrentLink(pcMirrored->MirrorPlane);
     }
 
-    blockUpdate = false;
+    blockUpdate = wasBlocked;
 }
 
 void TaskMirroredParameters::onSelectionChanged(const Gui::SelectionChanges& msg)
@@ -155,7 +153,9 @@ void TaskMirroredParameters::onSelectionChanged(const Gui::SelectionChanges& msg
     if (selectionMode == SelectionMode::Reference || selObj->isDerivedFrom<App::Plane>()) {
         setupTransaction();
         pcMirrored->MirrorPlane.setValue(selObj, mirrorPlanes);
-        recomputeFeature();
+        if (!blockUpdate) {
+            recomputeFeature();
+        }
         updateUI();
     }
     exitSelectionMode();

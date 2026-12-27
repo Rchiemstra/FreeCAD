@@ -283,6 +283,9 @@ void TaskMultiTransformParameters::onTransformEdit()
     updateTabOrder();
 
     subTask->setEnabledTransaction(isEnabledTransaction());
+    if (blockUpdate) {
+        subTask->setUpdateView(false);
+    }
 }
 
 void TaskMultiTransformParameters::onTransformActivated(const QModelIndex& index)
@@ -652,6 +655,12 @@ void TaskMultiTransformParameters::onUpdateView(bool on)
 {
     blockUpdate = !on;
     if (on) {
+        getObject()->touch();
+    }
+    if (subTask) {
+        subTask->setUpdateView(on);
+    }
+    else if (on) {
         recomputeFeature();
     }
 }
