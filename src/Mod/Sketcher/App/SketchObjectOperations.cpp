@@ -27,6 +27,7 @@
 #include <tuple>
 
 #include <App/Expression.h>
+#include <App/ExpressionParser.h>
 #include <App/ObjectIdentifier.h>
 #include <Base/Console.h>
 #include <Base/Tools.h>
@@ -2262,6 +2263,7 @@ int SketchObject::addCopy(
 
     const std::vector<Constraint*>& constrvals = this->Constraints.getValues();
     std::vector<Constraint*> newconstrVals(constrvals);
+    std::vector<std::pair<int, int>> clonedDistanceLinks;
 
     if (!moveonly) {
         newgeoVals.reserve(geovals.size() + geoIdList.size());
@@ -2526,7 +2528,8 @@ int SketchObject::addCopy(
             inserted, double(x) * displacement + double(y) * perpendicularDisplacement);
 
         // handle geometry constraints
-        for (const auto& constr : constrvals) {
+        for (size_t sourceId = 0; sourceId < constrvals.size(); ++sourceId) {
+            const auto& constr = constrvals[sourceId];
             auto fit = geoIdMap.find(constr->First);
 
             if (fit == geoIdMap.end()) {
@@ -2602,6 +2605,13 @@ int SketchObject::addCopy(
                 Constraint* constNew = constr->copy();
                 constNew->First = fit->second;
                 constNew->Second = sit->second;
+                if (clone && constr->isDriving && constr->First != constr->Second
+                    && (constr->Type == Sketcher::Distance || constr->Type == Sketcher::DistanceX
+                        || constr->Type == Sketcher::DistanceY)) {
+                    constNew->Name.clear();
+                    clonedDistanceLinks.emplace_back(static_cast<int>(newconstrVals.size()),
+                                                     static_cast<int>(sourceId));
+                }
                 newconstrVals.push_back(constNew);
                 continue;
             }
@@ -2803,6 +2813,13 @@ int SketchObject::addCopy(
         if (newconstrVals.size() > constrvals.size()) {
             Constraints.setValues(std::move(newconstrVals));
         }
+    }
+
+    for (const auto& [copyId, sourceId] : clonedDistanceLinks) {
+        const auto sourcePath = Constraints.createPath(sourceId);
+        auto expression = std::make_shared<App::VariableExpression>(this, sourcePath.canonicalPath());
+        expression->comment = arrayCloneExpressionComment;
+        setExpression(Constraints.createPath(copyId), std::move(expression));
     }
 
     // we inhibited update, so we trigger it now

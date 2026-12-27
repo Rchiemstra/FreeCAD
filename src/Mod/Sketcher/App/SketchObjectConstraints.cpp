@@ -2515,11 +2515,20 @@ void SketchObject::constraintsRenamed(
 
 void SketchObject::constraintsRemoved(const std::set<App::ObjectIdentifier>& removed)
 {
-    auto i = removed.begin();
+    std::set<App::ObjectIdentifier> toRemove = removed;
+    for (const auto& entry : ExpressionEngine.getExpressions()) {
+        const auto* variable = dynamic_cast<const App::VariableExpression*>(entry.second);
+        if (!variable || variable->comment != arrayCloneExpressionComment
+            || entry.first.getProperty() != &Constraints) {
+            continue;
+        }
+        if (removed.count(variable->getPath().canonicalPath())) {
+            toRemove.insert(entry.first);
+        }
+    }
 
-    while (i != removed.end()) {
-        ExpressionEngine.setValue(*i, std::shared_ptr<App::Expression>());
-        ++i;
+    for (const auto& path : toRemove) {
+        ExpressionEngine.setValue(path, std::shared_ptr<App::Expression>());
     }
 }
 

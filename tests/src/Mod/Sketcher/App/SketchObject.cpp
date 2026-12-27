@@ -1012,3 +1012,37 @@ TEST_F(SketchObjectTest, PresentationInputsSurviveOwnerReplacementAndRejectInval
     constraint.First = Sketcher::GeoEnum::GeoUndef;
     EXPECT_FALSE(hasAvailableGeometry(geometry, constraint));
 }
+
+// Exercise the same addCopy path used by the rectangular-array Python binding.
+TEST_F(SketchObjectTest, RectangularArrayCloneFollowsPointDistance)
+{
+    auto* sketch = getObject();
+    Part::GeomLineSegment first, second;
+    first.setPoints(Base::Vector3d(0, 0, 0), Base::Vector3d(4, 0, 0));
+    second.setPoints(Base::Vector3d(10, 0, 0), Base::Vector3d(14, 0, 0));
+    ASSERT_EQ(sketch->addGeometry(&first), 0);
+    ASSERT_EQ(sketch->addGeometry(&second), 1);
+    auto distance = std::make_unique<Sketcher::Constraint>();
+    distance->Type = Sketcher::Distance;
+    distance->First = 0;
+    distance->FirstPos = Sketcher::PointPos::start;
+    distance->Second = 1;
+    distance->SecondPos = Sketcher::PointPos::start;
+    distance->setValue(10.0);
+    const int datum = sketch->addConstraint(std::move(distance));
+    ASSERT_GE(datum, 0);
+    ASSERT_GE(sketch->addCopy({0, 1}, Base::Vector3d(40, 0, 0), false, true, 2, 1, false), 3);
+    ASSERT_EQ(sketch->solve(), Sketcher::SketchSolveStatus::Success);
+    auto separation = [sketch](int firstId, int secondId) {
+        return (sketch->getPoint(secondId, Sketcher::PointPos::start)
+                - sketch->getPoint(firstId, Sketcher::PointPos::start))
+            .Length();
+    };
+    EXPECT_NEAR(separation(2, 3), 10.0, 1e-5);
+    ASSERT_EQ(sketch->setDatum(datum, 20.0), Sketcher::SketchSolveStatus::Success);
+    ASSERT_NE(sketch->getDocument(), nullptr);
+    sketch->getDocument()->recompute();
+    ASSERT_EQ(sketch->solve(), Sketcher::SketchSolveStatus::Success);
+    EXPECT_NEAR(separation(0, 1), 20.0, 1e-5);
+    EXPECT_NEAR(separation(2, 3), 20.0, 1e-5);
+}
