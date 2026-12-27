@@ -1027,6 +1027,8 @@ public:  // geometry extension functionalities for single element sketch object 
     void replaceGeometries(std::vector<int> oldGeoIds, std::vector<Part::Geometry*>& newGeos);
 
 protected:
+    static constexpr const char* arrayCloneExpressionComment = "SketcherArrayClone";
+
     // Only the first flag is toggled, the rest of the flags is set or cleared following the first
     // flag.
     int toggleExternalGeometryFlag(

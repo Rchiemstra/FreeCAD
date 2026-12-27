@@ -27,6 +27,7 @@
 #include <tuple>
 
 #include <App/Expression.h>
+#include <App/ExpressionParser.h>
 #include <App/ObjectIdentifier.h>
 #include <Base/Console.h>
 #include <Base/Tools.h>
@@ -2816,7 +2817,8 @@ int SketchObject::addCopy(
 
     for (const auto& [copyId, sourceId] : clonedDistanceLinks) {
         const auto sourcePath = Constraints.createPath(sourceId);
-        auto expression = App::Expression::parse(this, "." + sourcePath.toString());
+        auto expression = std::make_shared<App::VariableExpression>(this, sourcePath.canonicalPath());
+        expression->comment = arrayCloneExpressionComment;
         setExpression(Constraints.createPath(copyId), std::move(expression));
     }
 

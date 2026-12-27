@@ -167,6 +167,32 @@ class TestSketchExpression(unittest.TestCase):
             self.assertAlmostEqual(dimension(0, 2, offset), 9.0, places=5)
             self.assertAlmostEqual(dimension(1, 3, offset), 16.0, places=5)
 
+        # Both dimensions are unnamed. Deleting the first shifts the surviving
+        # source into its index, but must not redirect the deleted one's clone.
+        copies = {
+            (c.First, c.Second): i
+            for i, c in enumerate(sketch.Constraints)
+            if c.Type == "Distance" and c.First >= 4 and c.Second >= 4
+        }
+        widthCopy = copies[(4, 6)]
+        lengthCopy = copies[(5, 7)]
+        self.assertIn("Constraints[{}]".format(widthCopy), dict(sketch.ExpressionEngine))
+        self.assertIn("Constraints[{}]".format(lengthCopy), dict(sketch.ExpressionEngine))
+        sketch.delConstraint(width)
+        self.Doc.recompute()
+        widthCopy -= 1
+        lengthCopy -= 1
+        bindings = dict(sketch.ExpressionEngine)
+        self.assertNotIn("Constraints[{}]".format(widthCopy), bindings)
+        self.assertIn("Constraints[{}]".format(lengthCopy), bindings)
+        self.assertAlmostEqual(sketch.getDatum(widthCopy).Value, 9.0, places=5)
+        sketch.setDatum(length - 1, App.Units.Quantity("22 mm"))
+        self.Doc.recompute()
+        self.assertNotIn("Invalid", sketch.State)
+        self.assertAlmostEqual(dimension(0, 2, 4), 9.0, places=5)
+        for offset in (0, 4):
+            self.assertAlmostEqual(dimension(1, 3, offset), 22.0, places=5)
+
     def _externalConstraintLifecycle(self, mode):
         import tempfile
 
