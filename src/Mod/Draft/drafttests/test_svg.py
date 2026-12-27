@@ -33,9 +33,12 @@
 ## \addtogroup drafttests
 # @{
 
+import importlib.util
 import os
 import re
 import tempfile
+import types
+import xml.etree.ElementTree as ET
 import unittest
 from unittest import mock
 
@@ -137,6 +140,79 @@ class DraftSVGProjectionRegression(test_base.DraftTestCaseDoc):
         xs, ys = zip(*((float(x), float(y)) for x, y in coords))
         self.assertAlmostEqual(max(xs) - min(xs), 3.0)
         self.assertAlmostEqual(max(ys) - min(ys), 5.0)
+
+    def test_svg_arc_endpoints_match_projection(self):
+        for direction in (App.Vector(1, 0, 0), App.Vector(0, -1, 0), App.Vector(0, 0, 1)):
+            for reverse in (False, True):
+                with self.subTest(direction=direction, reverse=reverse):
+                    edge = Part.makeCircle(5, App.Vector(), direction, 0, 90)
+                    if reverse:
+                        edge.reverse()
+                    obj = self.doc.addObject("Part::Feature", "ArcProjection")
+                    obj.Shape = edge
+                    obj.Placement.Base = App.Vector(2, 3, 4)
+                    plane = WorkingPlane.PlaneBase()
+                    plane.align_to_point_and_axis_svg(App.Vector(), direction)
+                    svg = Draft.get_svg(obj, direction=direction)
+                    match = re.search(
+                        r"M\s+([-+0-9.eE]+)\s+([-+0-9.eE]+).*?"
+                        r"A\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)"
+                        r"\s+[01]\s+[01]\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)",
+                        svg,
+                    )
+                    self.assertIsNotNone(match, svg)
+                    start = svgshapes.get_proj(obj.Shape.Vertexes[0].Point, plane)
+                    end = svgshapes.get_proj(obj.Shape.Vertexes[-1].Point, plane)
+                    for actual, expected in zip(
+                        (match.group(1), match.group(2), match.group(6), match.group(7)),
+                        (start.x, start.y, end.x, end.y),
+                    ):
+                        self.assertAlmostEqual(float(actual), expected, places=5, msg=svg)
+
+    @unittest.skipUnless(importlib.util.find_spec("ArchSectionPlane"), "BIM module is not installed")
+    def test_section_fill_matches_outline(self):
+        import ArchSectionPlane
+        obj = self.doc.addObject("Part::Feature", "SectionObject")
+        obj.Shape = Part.makeBox(1, 3, 5, App.Vector(0, 2, 4))
+        for direction in (App.Vector(1, 0, 0), App.Vector(0, -1, 0)):
+            with self.subTest(direction=direction):
+                plane = WorkingPlane.PlaneBase()
+                plane.align_to_point_and_axis_svg(App.Vector(), direction)
+                corners = [plane.u * x + plane.v * y for x, y in
+                           ((2, 4), (5, 4), (5, 9), (2, 9), (2, 4))]
+                face = Part.Face(Part.makePolygon(corners))
+                cache = [[face], [face], [face], None, None, None, [(obj, [face])]]
+                source = types.SimpleNamespace(Proxy=types.SimpleNamespace(shapecache=cache))
+                section_data = ([obj], None, False, False, direction)
+                with mock.patch.object(ArchSectionPlane, "getSectionData", return_value=section_data), \
+                     mock.patch.object(ArchSectionPlane, "update_svg_cache", return_value=""):
+                    svg = ArchSectionPlane.getSVG(source, allOn=True, showFill=True, showHidden=True)
+                root = ET.fromstring("<svg>" + svg + "</svg>")
+                fill = root.find(".//g[@transform='rotate(180)']/path")
+                hidden = root.find(".//g[@transform='scale(-1,1)']")
+                self.assertIsNotNone(fill, svg)
+                self.assertIsNotNone(hidden, svg)
+
+                def points(path):
+                    return [(float(x), float(y)) for x, y in re.findall(
+                        r"[ML]\s*([-+0-9.eE]+)[,\s]+([-+0-9.eE]+)", path.get("d"))]
+
+                fill_points = [(-x, -y) for x, y in points(fill)]
+                hidden_paths = hidden.findall(".//path")
+                hidden_points = [(-x, -y) for path in hidden_paths for x, y in points(path)]
+                outline_groups = [group for group in root.findall("./g")
+                                  if group.get("transform") == "scale(1, -1)"]
+                outline_groups.sort(key=lambda group: float(group.get("stroke-width")[:-2]))
+                self.assertEqual(len(outline_groups), 2, svg)
+                outline_points = [[(x, -y) for path in group.findall(".//path")
+                                   for x, y in points(path)] for group in outline_groups]
+                for projected_points in (*outline_points, hidden_points):
+                    self.assertTrue(projected_points, svg)
+                    for i in (0, 1):
+                        self.assertAlmostEqual(min(p[i] for p in fill_points),
+                                               min(p[i] for p in projected_points), places=5, msg=svg)
+                        self.assertAlmostEqual(max(p[i] for p in fill_points),
+                                               max(p[i] for p in projected_points), places=5, msg=svg)
 
 
 class DraftSVGExportRegression(test_base.DraftTestCaseDoc):
