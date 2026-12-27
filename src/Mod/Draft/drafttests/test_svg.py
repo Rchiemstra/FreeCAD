@@ -34,6 +34,7 @@
 # @{
 
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -41,6 +42,7 @@ from unittest import mock
 import FreeCAD as App
 import Draft
 import Part
+import WorkingPlane
 import draftfunctions.svgshapes as svgshapes
 import importSVG
 from drafttests import auxiliary as aux
@@ -110,6 +112,30 @@ class DraftSVG(test_base.DraftTestCaseDoc):
 
 class DraftSVGExportRegression(test_base.DraftTestCaseDoc):
     """Regression tests for SVG export edge cases."""
+
+    def test_svg_projection_axes(self):
+        plane = WorkingPlane.PlaneBase()
+        for direction in (App.Vector(1, 0, 0), App.Vector(0, -1, 0)):
+            with self.subTest(direction=direction):
+                plane.align_to_point_and_axis_svg(App.Vector(), direction)
+                self.assertLess(abs(plane.u.z), 1e-7)
+                self.assertGreater(abs(plane.v.z), 0.999)
+
+        for direction, expected_u in ((App.Vector(0, 0, 1), App.Vector(1, 0, 0)),
+                                      (App.Vector(0, 0, -1), App.Vector(-1, 0, 0))):
+            with self.subTest(direction=direction):
+                plane.align_to_point_and_axis_svg(App.Vector(), direction)
+                self.assertTrue(plane.u.isEqual(expected_u, 1e-7))
+                self.assertTrue(plane.v.isEqual(App.Vector(0, 1, 0), 1e-7))
+
+    def test_svg_box_side_projection_extents(self):
+        obj = self._add_shape("ProjectionBox", Part.makeBox(2, 3, 5))
+        svg = Draft.get_svg(obj, direction=App.Vector(1, 0, 0))
+        coords = re.findall(r"[ML]\s+([-+0-9.eE]+)\s+([-+0-9.eE]+)", svg)
+        self.assertTrue(coords, svg)
+        xs, ys = zip(*((float(x), float(y)) for x, y in coords))
+        self.assertAlmostEqual(max(xs) - min(xs), 3.0)
+        self.assertAlmostEqual(max(ys) - min(ys), 5.0)
 
     @staticmethod
     def _make_face_with_circular_island():
