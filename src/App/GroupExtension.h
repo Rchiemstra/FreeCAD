@@ -145,11 +145,13 @@ public:
 private:
     void removeObjectFromDocument(DocumentObject*);
     // This function stores the already searched objects to prevent infinite recursion in case of a
-    // cyclic group graph It throws an exception of type Base::RuntimeError if a cyclic dependency
-    // is detected.
-    bool recursiveHasObject(const DocumentObject* obj,
-                            const GroupExtension* group,
-                            std::vector<const GroupExtension*> history) const;
+    // cyclic group or link graph. It throws an exception of type Base::RuntimeError if a cyclic
+    // dependency is detected.
+    static bool recursiveHasObject(
+        const DocumentObject* obj,
+        const DocumentObject* child,
+        std::vector<const DocumentObject*>& history
+    );
 
     // for tracking children visibility
     void slotChildChanged(const App::DocumentObject&, const App::Property&);
