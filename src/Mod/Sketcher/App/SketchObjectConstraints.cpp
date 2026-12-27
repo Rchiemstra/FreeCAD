@@ -1093,10 +1093,15 @@ int SketchObject::addConstraint(std::unique_ptr<Constraint> constraint)
 
 // Only remove frames that no remaining constraint uses. Delete in descending order
 // so that deleting one frame does not change the indices of the others.
-static void removeUnreferencedGroupFrames(SketchObject& sketch, const std::set<int>& frames)
+static void removeUnreferencedGroupFrames(SketchObject& sketch, const std::set<int>& frames,
+                                          std::vector<int>* removed = nullptr,
+                                          int preservedGeoId = GeoEnum::GeoUndef)
 {
     std::vector<int> unreferenced;
     for (int frame : frames) {
+        if (frame == preservedGeoId) {
+            continue;
+        }
         if (frame < 0 || frame >= static_cast<int>(sketch.getInternalGeometry().size())) {
             continue;
         }
@@ -1122,6 +1127,9 @@ static void removeUnreferencedGroupFrames(SketchObject& sketch, const std::set<i
     }
     for (auto it = unreferenced.rbegin(); it != unreferenced.rend(); ++it) {
         sketch.delGeometry(*it, DeleteOption::NoSolve);
+        if (removed) {
+            removed->push_back(*it);
+        }
     }
 }
 
@@ -1156,6 +1164,13 @@ int SketchObject::delConstraint(int ConstrId, DeleteOptions options)
 
 int SketchObject::delConstraints(std::vector<int> ConstrIds, DeleteOptions options)
 {
+    std::vector<int> removed;
+    return delConstraintsAndGetRemovedFrames(std::move(ConstrIds), options, removed, GeoEnum::GeoUndef);
+}
+
+int SketchObject::delConstraintsAndGetRemovedFrames(std::vector<int> ConstrIds, DeleteOptions options,
+                                                      std::vector<int>& removed, int preservedGeoId)
+{
     // no need to check input data validity as this is an sketchobject managed operation.
     Base::StateLocker lock(managedoperation, true);
     if (ConstrIds.empty()) {
@@ -1182,7 +1197,7 @@ int SketchObject::delConstraints(std::vector<int> ConstrIds, DeleteOptions optio
     }
 
     this->Constraints.setValues(std::move(newVals));
-    removeUnreferencedGroupFrames(*this, frames);
+    removeUnreferencedGroupFrames(*this, frames, &removed, preservedGeoId);
 
     // if we do not have a recompute, the sketch must be solved to update the DoF of the solver
     if (noRecomputes && !options.testFlag(DeleteOption::NoSolve)) {

@@ -193,5 +193,105 @@ class TestSketchMalformedConstraints(unittest.TestCase):
         self.assertFalse(sketch.getConstruction(0))
         self.assertEqual(sketch.Geometry[0].StartPoint.y, 0)
 
+    def makeGroupMemberOperationSketch(self):
+        sketch = self.Doc.addObject("Sketcher::SketchObject", "OperationGroup")
+        sketch.addGeometry(Part.LineSegment(App.Vector(0, 20, 0), App.Vector(10, 20, 0)), True)
+        sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)), False)
+        sketch.addGeometry(Part.LineSegment(App.Vector(5, -5, 0), App.Vector(5, 5, 0)), False)
+        sketch.addConstraint([Sketcher.Constraint("Group", [0, 0, 1, 0])])
+        return sketch
+
+    def assertConstraintGeoIdsValid(self, sketch):
+        for constraint in sketch.Constraints:
+            for geo_id in (constraint.First, constraint.Second, constraint.Third):
+                self.assertLess(geo_id, sketch.GeometryCount)
+
+    def testSplitGroupMemberRemapsGeometry(self):
+        sketch = self.makeGroupMemberOperationSketch()
+        sketch.split(1, App.Vector(5, 0, 0))
+        self.assertEqual(sketch.GeometryCount, 3)
+        horizontal = [g for g in sketch.Geometry if abs(g.StartPoint.y) < 1e-7 and abs(g.EndPoint.y) < 1e-7]
+        self.assertEqual(len(horizontal), 2)
+        self.assertEqual(sorted(round(g.length()) for g in horizontal), [5, 5])
+        self.assertEqual(sketch.solve(), 0)
+        self.assertConstraintGeoIdsValid(sketch)
+
+        # A derived Parallel constraint must not keep referring to the removed frame.
+        parallel = self.makeGroupMemberOperationSketch()
+        parallel.addConstraint([Sketcher.Constraint("Parallel", 0, 1)])
+        parallel.split(1, App.Vector(5, 0, 0))
+        self.assertEqual(parallel.GeometryCount, 3)
+        self.assertFalse(any(c.Type == "Parallel" for c in parallel.Constraints))
+        self.assertTrue(any(c.Type == "Tangent" and {c.First, c.Second} == {0, 2}
+                            for c in parallel.Constraints))
+        self.assertEqual(parallel.solve(), 0)
+
+    def makeGroupMemberBeforeFrame(self):
+        sketch = self.Doc.addObject("Sketcher::SketchObject", "MemberBeforeFrame")
+        sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)), False)
+        sketch.addGeometry(Part.LineSegment(App.Vector(0, 20, 0), App.Vector(10, 20, 0)), True)
+        sketch.addGeometry(Part.LineSegment(App.Vector(5, -5, 0), App.Vector(5, 5, 0)), False)
+        sketch.addConstraint([Sketcher.Constraint("Group", [1, 0, 0, 0])])
+        return sketch
+
+    def testSplitGroupMemberBeforeFrame(self):
+        sketch = self.makeGroupMemberBeforeFrame()
+        sketch.split(0, App.Vector(5, 0, 0))
+        self.assertEqual(sketch.GeometryCount, 3)
+        pieces = [g for g in sketch.Geometry if abs(g.StartPoint.y) < 1e-7
+                  and abs(g.EndPoint.y) < 1e-7]
+        self.assertEqual(sorted(round(g.length()) for g in pieces), [5, 5])
+        self.assertEqual(sketch.solve(), 0)
+        self.assertConstraintGeoIdsValid(sketch)
+
+    def testTrimGroupMemberBeforeFrame(self):
+        sketch = self.makeGroupMemberBeforeFrame()
+        sketch.trim(0, App.Vector(8, 0, 0))
+        self.assertEqual(sketch.GeometryCount, 2)
+        self.assertAlmostEqual(sketch.Geometry[0].length(), 5)
+        self.assertEqual(sketch.solve(), 0)
+        self.assertConstraintGeoIdsValid(sketch)
+
+    def testTrimGroupMemberCutByRemovedFrame(self):
+        sketch = self.Doc.addObject("Sketcher::SketchObject", "FrameCutter")
+        sketch.addGeometry(Part.LineSegment(App.Vector(5, -5, 0), App.Vector(5, 5, 0)), True)
+        sketch.addGeometry(Part.LineSegment(App.Vector(0, 0, 0), App.Vector(10, 0, 0)), False)
+        sketch.addConstraint([Sketcher.Constraint("Group", [0, 0, 1, 0])])
+        sketch.trim(1, App.Vector(8, 0, 0))
+        self.assertEqual(sketch.GeometryCount, 1)
+        self.assertAlmostEqual(sketch.Geometry[0].length(), 5)
+        self.assertEqual(sketch.solve(), 0)
+        self.assertEqual(list(sketch.Constraints), [])
+
+    def testSplitGroupFrameKeepsOperatedGeometry(self):
+        sketch = self.makeGroupMemberOperationSketch()
+        sketch.split(0, App.Vector(5, 20, 0))
+        self.assertEqual(sketch.GeometryCount, 4)
+        pieces = [g for g in sketch.Geometry if abs(g.StartPoint.y - 20) < 1e-7
+                  and abs(g.EndPoint.y - 20) < 1e-7]
+        self.assertEqual(len(pieces), 2)
+        self.assertEqual(sketch.solve(), 0)
+
+    def testTrimGroupMemberRemapsGeometry(self):
+        sketch = self.makeGroupMemberOperationSketch()
+        sketch.trim(1, App.Vector(8, 0, 0))
+        self.assertEqual(sketch.GeometryCount, 2)
+        self.assertAlmostEqual(sketch.Geometry[0].StartPoint.x, 0)
+        self.assertAlmostEqual(sketch.Geometry[0].EndPoint.x, 5)
+        self.assertEqual(sketch.solve(), 0)
+        self.assertConstraintGeoIdsValid(sketch)
+
+        # A closed conic must also be replaced at its remapped index.
+        circle = self.Doc.addObject("Sketcher::SketchObject", "CircleGroup")
+        circle.addGeometry(Part.LineSegment(App.Vector(0, 20, 0), App.Vector(10, 20, 0)), True)
+        circle.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), 5), False)
+        circle.addGeometry(Part.LineSegment(App.Vector(0, -10, 0), App.Vector(0, 10, 0)), False)
+        circle.addConstraint([Sketcher.Constraint("Group", [0, 0, 1, 0])])
+        circle.trim(1, App.Vector(5, 0, 0))
+        self.assertEqual(circle.GeometryCount, 2)
+        self.assertIsInstance(circle.Geometry[0], Part.ArcOfCircle)
+        self.assertConstraintGeoIdsValid(circle)
+        self.assertEqual(circle.solve(), 0)
+
     def tearDown(self):
         FreeCAD.closeDocument("SketchMalformedConstraintsTest")

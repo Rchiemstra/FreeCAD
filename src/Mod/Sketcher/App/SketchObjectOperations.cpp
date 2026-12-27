@@ -912,6 +912,28 @@ void createNewConstraintsForTrim(
     }
 }
 
+void SketchObject::remapAfterFrameDeletion(
+    const std::vector<int>& removedFrames,
+    int& geoId,
+    std::vector<int>& newIds,
+    std::vector<Constraint*>& constraints
+) const
+{
+    for (int removed : removedFrames) {
+        if (geoId > removed) {
+            --geoId;
+        }
+        for (auto& id : newIds) {
+            if (id > removed) {
+                --id;
+            }
+        }
+        for (auto* constraint : constraints) {
+            changeConstraintAfterDeletingGeo(constraint, removed);
+        }
+    }
+}
+
 SketchSolveStatus SketchObject::trim(int GeoId, const Base::Vector3d& point, bool includeSketchAxes)
 {
     if (!isGeoIdAllowedForTrim(this, GeoId)) {
@@ -1066,14 +1088,30 @@ SketchSolveStatus SketchObject::trim(int GeoId, const Base::Vector3d& point, boo
         }
     }
 
-    delConstraints(std::move(idsOfOldConstraints), DeleteOption::NoFlag);
+    const bool geomHasMid = geoAsCurve->isDerivedFrom<Part::GeomConic>()
+        || geoAsCurve->isDerivedFrom<Part::GeomArcOfConic>();
+    std::vector<int> removedFrames;
+    delConstraintsAndGetRemovedFrames(
+        std::move(idsOfOldConstraints),
+        DeleteOption::NoFlag,
+        removedFrames,
+        GeoId
+    );
+    remapAfterFrameDeletion(removedFrames, GeoId, newIds, newConstraints);
+    for (int removed : removedFrames) {
+        std::set<int, std::greater<>> remapped;
+        for (int id : geoIdsToBeDeleted) {
+            if (id != removed) {
+                remapped.insert(id > removed ? id - 1 : id);
+            }
+        }
+        geoIdsToBeDeleted = std::move(remapped);
+    }
 
     if (!isOriginalCurveClosed) {
         transferConstraints(GeoId, PointPos::start, newIds.front(), PointPos::start, true);
         transferConstraints(GeoId, PointPos::end, newIds.back(), PointPos::end, true);
     }
-    bool geomHasMid = geoAsCurve->isDerivedFrom<Part::GeomConic>()
-        || geoAsCurve->isDerivedFrom<Part::GeomArcOfConic>();
     if (geomHasMid) {
         transferConstraints(GeoId, PointPos::mid, newIds.front(), PointPos::mid, true);
         // Make centers coincident
@@ -1264,7 +1302,21 @@ int SketchObject::split(int GeoId, const Base::Vector3d& point)
         transferConstraints(GeoId, PointPos::mid, newIds.front(), PointPos::mid);
     }
 
-    delConstraints(std::move(idsOfOldConstraints), DeleteOption::NoSolve);
+    std::vector<int> removedFrames;
+    delConstraintsAndGetRemovedFrames(
+        std::move(idsOfOldConstraints),
+        DeleteOption::NoSolve,
+        removedFrames,
+        GeoId
+    );
+    remapAfterFrameDeletion(removedFrames, GeoId, newIds, newConstraints);
+    std::erase_if(newConstraints, [](Constraint* constraint) {
+        if (constraint->Type != ConstraintType::None) {
+            return false;
+        }
+        delete constraint;
+        return true;
+    });
     replaceGeometries({GeoId}, newGeos);
     addConstraints(newConstraints);
 

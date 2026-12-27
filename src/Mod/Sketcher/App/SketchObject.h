@@ -1161,6 +1161,19 @@ public:
     void changeConstraintAfterDeletingGeo(Constraint* constr, const int deletedGeoId) const;
 
 private:
+    int delConstraintsAndGetRemovedFrames(
+        std::vector<int> constraints,
+        DeleteOptions options,
+        std::vector<int>& removed,
+        int preservedGeoId
+    );
+    void remapAfterFrameDeletion(
+        const std::vector<int>& removedFrames,
+        int& geoId,
+        std::vector<int>& newIds,
+        std::vector<Constraint*>& constraints
+    ) const;
+
     /// As getGeometry, but warns instead of quietly returning nullptr when @p geoId cannot be
     /// resolved, so that a constraint left without an orientation is traceable.
     const Part::Geometry* getGeometryOrWarn(int geoId) const;
