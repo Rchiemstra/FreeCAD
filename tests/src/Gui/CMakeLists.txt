@@ -43,6 +43,7 @@ add_executable(Gui_tests_run
         DocumentPresentationCache.cpp
         DocumentExternalChange.cpp
         DocumentRecovery.cpp
+        BottomPanels.cpp
         DockWidget.cpp
         DockPlatformPlacement.cpp
         OverlayTitleBarDrag.cpp

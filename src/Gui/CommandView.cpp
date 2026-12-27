@@ -44,9 +44,7 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPointer>
-#include <QSignalBlocker>
 #include <QTextStream>
-#include <QToolButton>
 
 #include <App/ComplexGeoDataPy.h>
 #include <App/Document.h>
@@ -3881,8 +3879,6 @@ void StdCmdToggleBottomPanels::activated(int iMsg)
         }
     }
 
-    bool panelsNowVisible = false;
-
     if (panelsToHide.isEmpty()) {
         // No visible bottom panels: restore the previously hidden ones. The default covers a fresh
         // install with no saved state.
@@ -3900,8 +3896,6 @@ void StdCmdToggleBottomPanels::activated(int iMsg)
                 panel->show();
             }
         }
-
-        panelsNowVisible = true;
     }
     else {
         // Hide all visible bottom panels and save their names so they can be restored when the
@@ -3916,21 +3910,7 @@ void StdCmdToggleBottomPanels::activated(int iMsg)
         hGrp->SetASCII("HiddenBottomWidgets", panelNamesToSave.join(QStringLiteral(";;")).toStdString());
     }
 
-    // Sync the checked state of the menu action
-    if (_pcAction) {
-        _pcAction->setBlockedChecked(panelsNowVisible);
-    }
-
-    // Sync the checked state of the the status bar button.
-    auto* toggleButton = mainWindow->findChild<QToolButton*>(
-        QStringLiteral("toggleBottomPanelsButton")
-    );
-    if (toggleButton) {
-        // Signal blocking prevents setChecked from triggering clicked, which would call activated()
-        // again
-        QSignalBlocker blocker(toggleButton);
-        toggleButton->setChecked(panelsNowVisible);
-    }
+    mainWindow->updateBottomPanelsToggle();
 }
 
 Action* StdCmdToggleBottomPanels::createAction()
@@ -3938,6 +3918,7 @@ Action* StdCmdToggleBottomPanels::createAction()
     _pcAction = Command::createAction();
     // Checkable so the action reflects panel visibility when placed in a toolbar or menu
     _pcAction->setCheckable(true);
+    getMainWindow()->updateBottomPanelsToggle();
     return _pcAction;
 }
 
