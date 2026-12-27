@@ -434,7 +434,7 @@ App::DocumentObjectExecReturn* FeatureExtrude::buildExtrusion(ExtrudeOptions opt
         }
     }
 
-    Part::Feature* obj = nullptr;
+    App::DocumentObject* obj = nullptr;
     TopoShape sketchshape;
     try {
         obj = getVerifiedObject();
