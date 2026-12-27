@@ -639,13 +639,45 @@ class TestCommandRecomputeGui(unittest.TestCase):
                     self.assertEqual(selected[0], pad)
                     self.assertIn(element, selected[1])
 
-                    enter_reference_selection()
-                    update.setChecked(False)
+                    if kind == "mirror":
+                        submitted_before = observer.submitted
+                        recomputed_before = observer.recomputed
+                        update.setChecked(False)
+                        request_reference()
+                    else:
+                        enter_reference_selection()
+                        update.setChecked(False)
                     next_element = "Edge2" if kind == "pattern" else "Face2"
                     select_reference(next_element)
                     selected = child.Direction if kind == "pattern" else child.MirrorPlane
                     self.assertEqual(selected[0], pad)
                     self.assertIn(next_element, selected[1])
+
+                    if kind == "mirror":
+                        self.assertEqual(observer.submitted, submitted_before)
+                        self.assertEqual(observer.recomputed, recomputed_before)
+
+                        # Leave the chooser on its empty Select reference entry.
+                        saved_reference = (selected[0], tuple(selected[1]))
+                        request_reference()
+                        self.assertEqual(combo.itemData(combo.currentIndex()), -3)
+                        self.assertEqual(observer.submitted, submitted_before)
+                        self.assertEqual(observer.recomputed, recomputed_before)
+
+                        def enable_with_empty_reference():
+                            update.setChecked(True)
+                            current = child.MirrorPlane
+                            self.assertEqual((current[0], tuple(current[1])), saved_reference)
+
+                        wait_for_observer_event(
+                            observer,
+                            "recomputed",
+                            recomputed_before,
+                            enable_with_empty_reference,
+                            "timed out re-enabling the mirror preview",
+                        )
+                        self.assertEqual(observer.submitted, submitted_before + 1)
+                        self.assertEqual(observer.recomputed, recomputed_before + 1)
                 finally:
                     App.removeDocumentObserver(observer)
             finally:
