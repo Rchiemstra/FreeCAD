@@ -392,6 +392,13 @@ App::DocumentObjectExecReturn* FeatureExtrude::buildExtrusion(ExtrudeOptions opt
         return App::DocumentObject::StdReturn;
     }
 
+    bool buildSucceeded = false;
+    Base::ScopeGuard clearStaleResult([this, &buildSucceeded] {
+        if (!buildSucceeded) {
+            AddSubShape.setValue(TopoShape());
+            PreviewShape.setValue(TopoShape());
+        }
+    });
 
     bool makeface = options.testFlag(ExtrudeOption::MakeFace);
     bool fuse = options.testFlag(ExtrudeOption::MakeFuse);
@@ -410,7 +417,7 @@ App::DocumentObjectExecReturn* FeatureExtrude::buildExtrusion(ExtrudeOptions opt
                                                                     : 0.0
                                           : 0.0;
 
-    if ((Sidemethod == "One side" && method == "Length")
+    if (((Sidemethod == "One side" || Sidemethod == "Symmetric") && method == "Length")
         || (Sidemethod == "Two sides" && method == "Length" && method2 == "Length")) {
 
         if (std::abs(L + L2) < Precision::Confusion()) {
@@ -835,6 +842,11 @@ App::DocumentObjectExecReturn* FeatureExtrude::buildExtrusion(ExtrudeOptions opt
         // store shape before refinement
         this->rawShape = prism;
         prism = refineShapeIfActive(prism);
+
+        if (prism.countSubShapes(TopAbs_SOLID) > 1) {
+            prism.makeElementFuse(prism.getSubTopoShapes(TopAbs_SOLID));
+        }
+
         // set the additive shape property for later usage in e.g. pattern
         this->AddSubShape.setValue(prism);
 
@@ -878,10 +890,6 @@ App::DocumentObjectExecReturn* FeatureExtrude::buildExtrusion(ExtrudeOptions opt
             this->Shape.setValue(getSolid(solRes));
         }
         else if (prism.hasSubShape(TopAbs_SOLID)) {
-            if (prism.countSubShapes(TopAbs_SOLID) > 1) {
-                prism.makeElementFuse(prism.getSubTopoShapes(TopAbs_SOLID));
-            }
-
             // store shape before refinement
             this->rawShape = prism;
             prism = refineShapeIfActive(prism);
@@ -910,6 +918,7 @@ App::DocumentObjectExecReturn* FeatureExtrude::buildExtrusion(ExtrudeOptions opt
         // eventually disable some settings that are not valid for the current method
         updateProperties();
 
+        buildSucceeded = true;
         return App::DocumentObject::StdReturn;
     }
     catch (Standard_Failure& e) {

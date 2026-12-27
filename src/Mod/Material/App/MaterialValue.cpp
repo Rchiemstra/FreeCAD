@@ -921,8 +921,6 @@ int Array3D::currentDepth() const
 
 void Array3D::setCurrentDepth(int depth)
 {
-    validateDepth(depth);
-
     if (depth < 0 || _rowMap.empty()) {
         _currentDepth = 0;
     }
