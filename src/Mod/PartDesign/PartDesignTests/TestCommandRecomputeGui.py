@@ -194,6 +194,36 @@ class TestCommandRecomputeGui(unittest.TestCase):
                 finally:
                     self._close_document(doc)
 
+    def testPrimitiveActionsDuringDisplayProperties(self):
+        doc, body = self._new_body("PrimitiveDisplayProperties")
+        try:
+            primitive = body.newObject("PartDesign::AdditiveBox", "Box")
+            recompute_document(doc)
+            Gui.Selection.clearSelection()
+            Gui.Selection.addSelection(primitive)
+            main_window = Gui.getMainWindow()
+            # Clear any deferred action update before opening the dialog.
+            QtCore.QMetaObject.invokeMethod(
+                main_window, "_updateActions", QtCore.Qt.DirectConnection
+            )
+            Gui.runCommand("Std_SetAppearance")
+            self.assertTrue(Gui.Control.activeDialog(), "Display properties did not open")
+
+            # Refresh command availability for the now-open task dialog.
+            QtCore.QMetaObject.invokeMethod(
+                main_window, "_updateActions", QtCore.Qt.DirectConnection
+            )
+            for command in (
+                "PartDesign_CompPrimitiveAdditive",
+                "PartDesign_CompPrimitiveSubtractive",
+            ):
+                actions = main_window.findChildren(QtGui.QAction, command)
+                self.assertTrue(actions, f"No toolbar action found for {command}")
+                for action in actions:
+                    self.assertTrue(action.isEnabled(), f"{command} is disabled")
+        finally:
+            self._close_document(doc)
+
     def _check_command(self, doc, body, case):
         if case == "Pad":
             sketch = self._add_sketch(
