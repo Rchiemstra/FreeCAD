@@ -43,6 +43,22 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
 {
     TopoShape ts;
 
+    std::shared_ptr<TopoShapeCache> parentCache;
+    std::shared_ptr<TopoShapeCache> parentParentCache;
+    TopLoc_Location parentSubLocation;
+    TopoDS_Shape parentShape;
+    long parentTag = 0;
+    App::StringHasherRef parentHasher;
+    {
+        std::lock_guard<std::recursive_mutex> lock(parent._cacheMutex);
+        parentCache = parent._cache;
+        parentParentCache = parent._parentCache;
+        parentSubLocation = parent._subLocation;
+        parentShape = parent._Shape;
+        parentTag = parent.Tag;
+        parentHasher = parent.Hasher;
+    }
+
     {
         std::lock_guard lock(owner->cacheMutex);
         if (int(topoShapes.size()) >= index) {
@@ -52,26 +68,25 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
 
     if (ts.isNull()) {
         ts = shapes.FindKey(index);
-        ts.initCache();
-        ts._cache->subLocation = ts._Shape.Location();
+        ts.initCache()->setSubLocation(ts._Shape.Location());
     }
 
-    if (ts._Shape.IsEqual(parent._cache->shape)) {
+    if (ts._Shape.IsEqual(parentCache->shape)) {
         return parent;
     }
 
     TopoShape res(ts);
-    res.Tag = parent.Tag;
-    res.Hasher = parent.Hasher;
+    res.Tag = parentTag;
+    res.Hasher = parentHasher;
 
-    if (!parent.getShape().Location().IsIdentity()) {
-        res.setShape(TopoShape::moved(res._Shape, parent.getShape().Location()), false);
+    if (!parentShape.Location().IsIdentity()) {
+        res.setShape(TopoShape::moved(res._Shape, parentShape.Location()), false);
     }
 
     if (auto elementMap = ts._cache->getElementMap()) {
         res.resetElementMap(elementMap);
     }
-    else if (parent._parentCache) {
+    else if (parentParentCache) {
         // If no cachedElementMap exists, we use _parentCache for
         // delayed generation of sub element map so that we don't need
         // to always generate a full map whenever we return a sub
@@ -86,8 +101,8 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
         // in the direct parent shape, while TopoShape::_subLocation is
         // used to accumulate locations in higher ancestors. We
         // separate these two to avoid invalidating cache.
-        res._subLocation = parent._subLocation * parent._cache->getSubLocation();
-        res._parentCache = parent._parentCache;
+        res._subLocation = parentSubLocation * parentCache->getSubLocation();
+        res._parentCache = parentParentCache;
     }
     else {
         res._parentCache = owner->shared_from_this();
@@ -242,6 +257,12 @@ TopLoc_Location TopoShapeCache::getSubLocation() const
 {
     std::lock_guard lock(cacheMutex);
     return subLocation;
+}
+
+void TopoShapeCache::setSubLocation(const TopLoc_Location& location)
+{
+    std::lock_guard lock(cacheMutex);
+    subLocation = location;
 }
 
 void TopoShapeCache::clearSubShapes()

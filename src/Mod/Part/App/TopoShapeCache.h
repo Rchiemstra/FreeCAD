@@ -130,6 +130,7 @@ public:
     bool hasElementMap() const;
     void setElementMap(const Data::ElementMapPtr& elementMap);
     TopLoc_Location getSubLocation() const;
+    void setSubLocation(const TopLoc_Location& location);
 
     /// Drop the sub shapes that belong to an older element map.
     void clearSubShapes();
