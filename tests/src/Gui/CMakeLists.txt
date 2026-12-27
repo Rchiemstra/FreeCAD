@@ -122,7 +122,10 @@ if(TARGET MeasureGui)
 endif()
 
 if(TARGET SpreadsheetGui)
-    target_sources(Gui_tests_run PRIVATE SpreadsheetPropertiesDialog.cpp)
+    target_sources(Gui_tests_run PRIVATE
+        SpreadsheetPropertiesDialog.cpp
+        SpreadsheetConfiguration.cpp
+    )
     target_link_libraries(Gui_tests_run PRIVATE Spreadsheet SpreadsheetGui)
 endif()
 
