@@ -125,6 +125,8 @@ struct CloseAllAuthorization
         std::array<std::uint64_t, 6> tokens {};
         bool save {false};
         bool applied {false};
+        // The save runs, or ran, on the execution lane of the document.
+        bool laneSave {false};
     };
 
     std::vector<Entry> entries;
