@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <numbers>
 #include <string>
 #include <thread>
 #include <utility>
@@ -23,6 +24,8 @@
 #include "App/DocumentObject.h"
 #include "App/Expression.h"
 #include "App/ExpressionParser.h"
+#include "App/PropertyLinks.h"
+#include "App/PropertyStandard.h"
 #include "App/PropertyUnits.h"
 
 #include "src/App/InitApplication.h"
@@ -632,6 +635,99 @@ TEST_F(ExpressionParserTest, canParseProperties)
     labelled->addDynamicProperty("App::PropertyFloat", "Alias");
     EXPECT_THAT(parseExpr("<<Dims>>.Alias"), IsDouble(0))
         << "GUI-style object-label reference";
+}
+
+TEST_F(ExpressionParserTest, canParseMathPseudoModuleConstants)
+{
+    EXPECT_THAT(parseExpr("_math.pi"), IsDouble(DoubleEq(std::numbers::pi)));
+    EXPECT_THAT(parseExpr("_math.e"), IsDouble(DoubleEq(std::numbers::e)));
+    EXPECT_THAT(parseExpr("_math.pi * 2"), IsDouble(DoubleEq(2.0 * std::numbers::pi)));
+
+    const auto piExpr = parse(this_obj(), "_math.pi");
+    const auto reparsedPi = parse(this_obj(), piExpr->toString().c_str());
+    EXPECT_THAT(reparsedPi->simplify()->getValueAsAny(), IsDouble(DoubleEq(std::numbers::pi)));
+
+    const auto eExpr = parse(this_obj(), "_math.e");
+    const auto reparsedE = parse(this_obj(), eExpr->toString().c_str());
+    EXPECT_THAT(reparsedE->simplify()->getValueAsAny(), IsDouble(DoubleEq(std::numbers::e)));
+
+    const Base::NumericLocaleContext deDe {"de_DE", ",", ".", "+", "-", 3, 3, "0"};
+    EXPECT_THAT(
+        parseUserInput(this_obj(), "_math.pi", deDe)->simplify()->getValueAsAny(),
+        IsDouble(DoubleEq(std::numbers::pi))
+    );
+    EXPECT_THAT(
+        parseUserInput(this_obj(), "_math.e", deDe)->simplify()->getValueAsAny(),
+        IsDouble(DoubleEq(std::numbers::e))
+    );
+}
+
+TEST_F(ExpressionParserTest, canParseConstantNamedPathComponents)
+{
+    auto addFloat = [](App::DocumentObject* obj, const char* name, double value) {
+        auto* prop = freecad_cast<App::PropertyFloat*>(
+            obj->addDynamicProperty("App::PropertyFloat", name)
+        );
+        ASSERT_NE(prop, nullptr);
+        prop->setValue(value);
+    };
+
+    addFloat(this_obj(), "pi", 1.5);
+    addFloat(this_obj(), "e", 2.5);
+    addFloat(this_obj(), "None", 3.5);
+    addFloat(this_obj(), "True", 4.5);
+    addFloat(this_obj(), "False", 5.5);
+    addFloat(this_obj(), "true", 6.5);
+    addFloat(this_obj(), "false", 7.5);
+
+    // object '.' path_component
+    EXPECT_THAT(parseExpr("Sketch.pi"), IsDouble(1.5));
+    EXPECT_THAT(parseExpr("Sketch.e"), IsDouble(2.5));
+    EXPECT_THAT(parseExpr("Sketch.None"), IsDouble(3.5));
+    EXPECT_THAT(parseExpr("Sketch.True"), IsDouble(4.5));
+    EXPECT_THAT(parseExpr("Sketch.False"), IsDouble(5.5));
+    EXPECT_THAT(parseExpr("Sketch.true"), IsDouble(6.5));
+    EXPECT_THAT(parseExpr("Sketch.false"), IsDouble(7.5));
+
+    // '.' path_component
+    EXPECT_THAT(parseExpr(".pi"), IsDouble(1.5));
+    EXPECT_THAT(parseExpr(".e"), IsDouble(2.5));
+    EXPECT_THAT(parseExpr(".None"), IsDouble(3.5));
+    EXPECT_THAT(parseExpr(".True"), IsDouble(4.5));
+    EXPECT_THAT(parseExpr(".False"), IsDouble(5.5));
+    EXPECT_THAT(parseExpr(".true"), IsDouble(6.5));
+    EXPECT_THAT(parseExpr(".false"), IsDouble(7.5));
+
+    // document '#' object '.' path_component
+    EXPECT_THAT(parseExpr((doc_name() + "#Sketch.pi").c_str()), IsDouble(1.5));
+    EXPECT_THAT(parseExpr((doc_name() + "#Sketch.e").c_str()), IsDouble(2.5));
+
+    // indexable '.' path_component
+    auto* target = this_doc()->addObject("App::FeaturePython", "Target");
+    addFloat(target, "pi", 8.5);
+    addFloat(target, "e", 9.5);
+    auto* links = freecad_cast<App::PropertyLinkList*>(
+        this_obj()->addDynamicProperty("App::PropertyLinkList", "Links")
+    );
+    ASSERT_NE(links, nullptr);
+    links->setValues({target});
+    EXPECT_THAT(parseExpr("Sketch.Links[0].pi"), IsDouble(8.5));
+    EXPECT_THAT(parseExpr("Sketch.Links[0].e"), IsDouble(9.5));
+
+    // Bare constants keep their constant semantics and canonical string form.
+    EXPECT_THAT(parseExpr("pi"), IsDouble(DoubleEq(std::numbers::pi)));
+    EXPECT_THAT(parseExpr("e"), IsDouble(DoubleEq(std::numbers::e)));
+    EXPECT_THAT(parseExpr("pi rad"), IsQuantity(Base::Quantity(180.0, Base::Unit::Angle)));
+    EXPECT_EQ(parse(this_obj(), "True")->toString(), "True");
+    EXPECT_EQ(parse(this_obj(), "true")->toString(), "True");
+    EXPECT_EQ(parse(this_obj(), "False")->toString(), "False");
+    EXPECT_EQ(parse(this_obj(), "false")->toString(), "False");
+    EXPECT_EQ(parse(this_obj(), "None")->toString(), "None");
+    EXPECT_THAT(parseExpr("True ? 1 : 0"), IsLong(1));
+    EXPECT_THAT(parseExpr("true ? 1 : 0"), IsLong(1));
+    EXPECT_THAT(parseExpr("False ? 1 : 0"), IsLong(0));
+    EXPECT_THAT(parseExpr("false ? 1 : 0"), IsLong(0));
+    EXPECT_THAT(parseExpr("None ? 1 : 0"), IsLong(0));
 }
 
 // Documents are recomputed on worker threads while the GUI thread also reads expressions, so one
