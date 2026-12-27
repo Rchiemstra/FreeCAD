@@ -319,6 +319,7 @@ class TestCommandRecomputeGui(unittest.TestCase):
         )
         recompute_document(foreign_doc)
         doc, body = self._new_body("DirectMirrorPlane")
+        settled = False
         try:
             base = body.newObject("PartDesign::AdditiveBox", "Base")
             base.Length = base.Width = base.Height = 10
@@ -383,7 +384,45 @@ class TestCommandRecomputeGui(unittest.TestCase):
             else:
                 self.assertAlmostEqual(bounds.XMin, -10)
                 self.assertAlmostEqual(bounds.YMin, 0)
+
+            self._wait_feature_computed(doc, feature)
+            self.assertTrue(default_plane.ViewObject.isVisible())
+            update_view = Gui.getMainWindow().findChild(QtGui.QCheckBox, "checkBoxUpdateView")
+            self.assertIsNotNone(update_view)
+            update_view.setChecked(False)
+            self.assertFalse(update_view.isChecked())
+            combo = Gui.getMainWindow().findChild(QtGui.QComboBox, "comboPlane")
+            self.assertIsNotNone(combo)
+            previous_index = combo.currentIndex()
+            previous_shape = feature.Shape
+            recomputed.clear()
+            App.addDocumentObserver(observer)
+            try:
+                Gui.Selection.clearSelection()
+                Gui.Selection.addSelection(default_plane)
+                self.assertIn(default_plane, Gui.Selection.getSelection())
+                self.assertEqual(feature.MirrorPlane[0], default_plane)
+                self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+                self.assertNotEqual(combo.currentIndex(), previous_index)
+                self.assertTrue(feature.Shape.isEqual(previous_shape))
+                self.assertFalse(recomputed.is_set())
+                Gui.Control.activeTaskDialog().accept()
+                if not recomputed.is_set():
+                    timeout.start(10000)
+                    loop.exec_()
+                self.assertTrue(recomputed.is_set(), "accepted mirror did not recompute")
+            finally:
+                timeout.stop()
+                App.removeDocumentObserver(observer)
+            _settle_presentation(doc, 30)
+            settled = True
+            self.assertEqual(feature.MirrorPlane[0], default_plane)
+            self.assertTrue(all(not sub for sub in feature.MirrorPlane[1]))
+            self._assert_feature(doc, body, feature, 2000)
+            self.assertFalse(feature.Shape.isEqual(previous_shape))
         finally:
+            if not settled:
+                _settle_presentation(doc, 30)
             self._close_document(doc)
 
         doc, body = self._new_body("MirrorUnrelatedSelection")
