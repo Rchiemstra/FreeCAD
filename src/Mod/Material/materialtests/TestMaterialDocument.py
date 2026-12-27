@@ -206,6 +206,31 @@ class DocumentTestCases(unittest.TestCase):
         self.assertEqual(index.data(), name)
         self.assertEqual(index.parent().data(), folder)
 
+        # Renaming an existing material keeps its folder but proposes the new name.
+        with open(original, "rb") as original_file:
+            original_contents = original_file.read()
+        renamed = name + "_renamed"
+        renamed_path = os.path.join(library_root, folder, renamed + ".FCMat")
+        edit_name = editor.findChild(QtGui.QLineEdit, "editName")
+        edit_name.selectAll()
+        edit_name.insert(renamed)
+
+        def accept_rename(dialog, result):
+            if result["filename"] != renamed + ".FCMat":
+                dialog.reject()
+                return
+            accept_overwrite(dialog, result)
+
+        renamed_observed = inspect_save_dialog(accept_rename)
+        self.assertNotIn("error", renamed_observed)
+        self.assertEqual(renamed_observed.get("library"), "User")
+        self.assertEqual(renamed_observed.get("parent"), folder)
+        self.assertEqual(renamed_observed.get("filename"), renamed + ".FCMat")
+        self.assertEqual(renamed_observed.get("confirmation"), "Confirm Save as New Material")
+        self.assertTrue(os.path.isfile(renamed_path))
+        with open(original, "rb") as original_file:
+            self.assertEqual(original_file.read(), original_contents)
+
         # A new material still opens at the library root with its default filename.
         editor.findChild(QtGui.QPushButton, "buttonNew").click()
 

@@ -62,14 +62,6 @@ MaterialSave::MaterialSave(const std::shared_ptr<Materials::Material>& material,
     }
     showSelectedTree();
 
-    if (_material->getName().length() > 0) {
-        ui->editFilename->setText(_material->getName() + QStringLiteral(".FCMat"));
-    }
-    else {
-        ui->editFilename->setText(QStringLiteral("NewMaterial.FCMat"));
-    }
-    _filename = QString(ui->editFilename->text());  // No filename by default
-
     ui->checkDerived->setChecked(_saveInherited);
 #if QT_VERSION >= QT_VERSION_CHECK(6,7,0)
     connect(ui->checkDerived, &QCheckBox::checkStateChanged, this, &MaterialSave::onInherited);
@@ -124,6 +116,14 @@ MaterialSave::MaterialSave(const std::shared_ptr<Materials::Material>& material,
             matches.value(0),
             QItemSelectionModel::ClearAndSelect);
     }
+
+    if (_material->getName().length() > 0) {
+        ui->editFilename->setText(_material->getName() + QStringLiteral(".FCMat"));
+    }
+    else {
+        ui->editFilename->setText(QStringLiteral("NewMaterial.FCMat"));
+    }
+    _filename = QString(ui->editFilename->text());  // No filename by default
 }
 
 /*
