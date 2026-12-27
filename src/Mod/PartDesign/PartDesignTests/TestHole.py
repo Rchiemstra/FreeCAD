@@ -271,6 +271,21 @@ class TestHole(unittest.TestCase):
         self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, 10.0)
         self.assertTrue(self.Hole.ThreadSize.startswith("M10x"), self.Hole.ThreadSize)
 
+    def testMetricThreadSizeSwitchPreservesClosestDiameter(self):
+        cases = (
+            ("M8x1.25", "BSP", "1/16", 7.723),
+            ("M10x1.5", "BSW", "3/8", 9.525),
+        )
+        for original, profile, expected_size, expected_diameter in cases:
+            with self.subTest(original=original, profile=profile):
+                self.Hole.ThreadType = "ISOMetricProfile"
+                self.Hole.ThreadSize = original
+                self.Doc.recompute()
+                self.Hole.ThreadType = profile
+                self.Doc.recompute()
+                self.assertEqual(self.Hole.ThreadSize, expected_size)
+                self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, expected_diameter)
+
     def testThreadEnums(self):
         """Test thread enums for correct order"""
         # Due to the savefile use of indexes and not strings

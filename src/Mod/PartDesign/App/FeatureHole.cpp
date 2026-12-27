@@ -1248,7 +1248,7 @@ void Hole::updateDiameterParam()
 {
     int threadType = ThreadType.getValue();
     int threadSize = ThreadSize.getValue();
-    if (threadType > 0 && threadSize > 0) {
+    if (threadType > 0 && threadSize >= 0) {
         ThreadDiameter.setValue(threadDescription[threadType][threadSize].diameter);
     }
     if (auto opt = determineDiameter()) {
@@ -1271,35 +1271,14 @@ void Hole::findClosestDesignation(double diameter)
         throw Base::IndexError(QT_TRANSLATE_NOOP("Exception", "Thread type is invalid"));
     }
 
-    int oldSizeIndex = ThreadSize.getValue();
     const auto& options = threadDescription[threadType];
-    double targetPitch = 0.0;
-    if (oldSizeIndex >= 0 && oldSizeIndex < static_cast<int>(options.size())) {
-        targetPitch = options[oldSizeIndex].pitch;
-    }
     size_t bestIndex = 0;
-    if (targetPitch == 0.0) {
-        // If pitch is unknown, prioritize the closest diameter
-        double bestDiameterDiff = std::numeric_limits<double>::infinity();
-        for (size_t i = 0; i < options.size(); ++i) {
-            double dDiff = std::abs(options[i].diameter - diameter);
-            if (dDiff < bestDiameterDiff) {
-                bestDiameterDiff = dDiff;
-                bestIndex = i;
-            }
-        }
-    }
-    else {
-        // Scan all entries to find the minimal (Δdiameter, Δpitch) Euclidean distance
-        double bestMetric = std::numeric_limits<double>::infinity();
-        for (size_t i = 0; i < options.size(); ++i) {
-            double dDiff = options[i].diameter - diameter;
-            double pDiff = options[i].pitch - targetPitch;
-            double metric = std::hypot(dDiff, pDiff);
-            if (metric < bestMetric) {
-                bestMetric = metric;
-                bestIndex = i;
-            }
+    double bestDiameterDiff = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < options.size(); ++i) {
+        double dDiff = std::abs(options[i].diameter - diameter);
+        if (dDiff < bestDiameterDiff) {
+            bestDiameterDiff = dDiff;
+            bestIndex = i;
         }
     }
 
