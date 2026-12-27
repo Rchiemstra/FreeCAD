@@ -4867,11 +4867,11 @@ void ViewProviderSketch::unsetEdit(int ModNum)
         Base::ObjectStatusLocker<App::Property::Status, App::Property> temporaryTempoVis(
             App::Property::NoModify, &TempoVis);
         QString cmdstr =
-            QStringLiteral("ActiveSketch = App.getDocument('%1').getObject('%2')\n"
-                                "tv = ActiveSketch.ViewObject.TempoVis\n"
+            QStringLiteral("ActiveSketch = Gui.getDocument('%1').getObject('%2')\n"
+                                "tv = ActiveSketch.TempoVis\n"
                                 "if tv:\n"
                                 "  tv.restore()\n"
-                                "ActiveSketch.ViewObject.TempoVis = None\n"
+                                "ActiveSketch.TempoVis = None\n"
                                 "del(tv)\n"
                                 "del(ActiveSketch)\n")
                 .arg(QString::fromLatin1(getDocument()->getDocument()->getName()),

@@ -4308,14 +4308,6 @@
     },
     {
       "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",
-      "occurrence": 2,
-      "category": "live-app-dereference",
-      "subsystem": "Assembly",
-      "disposition": "investigate",
-      "evidence": "\"appDoc = App.getDocument('%s')\\n\""
-    },
-    {
-      "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "Assembly",

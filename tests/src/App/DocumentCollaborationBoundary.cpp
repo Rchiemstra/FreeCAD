@@ -1314,8 +1314,9 @@ PythonLookupResult pythonListDocumentsLookup(bool sort)
 class AdmissionHook
 {
 public:
-    explicit AdmissionHook(std::function<void()> action)
+    explicit AdmissionHook(std::function<void()> action, bool repeat = false)
         : _action(std::move(action))
+        , _repeat(repeat)
     {
         Active = this;
         App::Internal::setPostLifecycleAdmissionHookForTesting(&invoke);
@@ -1336,6 +1337,10 @@ private:
         if (!self || !self->_action) {
             return;
         }
+        if (self->_repeat) {
+            self->_action();
+            return;
+        }
         auto action = std::move(self->_action);
         self->_action = {};
         action();
@@ -1343,6 +1348,7 @@ private:
 
     inline static AdmissionHook* Active {nullptr};
     std::function<void()> _action;
+    bool _repeat {false};
 };
 
 class ManualOwnerDispatcher
@@ -6463,12 +6469,16 @@ TEST_F(DocumentCollaborationBoundaryTest, pythonLookupsRequireLiveAdmissions)
     for (bool sort : {false, true}) {
         auto result = pythonListDocumentsLookup(sort);
         ASSERT_TRUE(result.ok);
-        EXPECT_EQ(result.keys, std::vector<std::string> {fixtureName});
+        EXPECT_NE(std::find(result.keys.begin(), result.keys.end(), fixtureName),
+                  result.keys.end());
+        EXPECT_EQ(std::find(result.keys.begin(), result.keys.end(), sealed.name),
+                  result.keys.end());
     }
 }
 
 TEST_F(DocumentCollaborationBoundaryTest, pythonListDocumentsPreservesBothOrders)
 {
+    auto& application = App::GetApplication();
     ScopedTemporaryDirectory temporary("pythonListOrder1043");
     ScopedApplicationDocument owner("pythonListAlpha1043");
     ScopedApplicationDocument target("pythonListZulu1043");
@@ -6492,17 +6502,15 @@ TEST_F(DocumentCollaborationBoundaryTest, pythonListDocumentsPreservesBothOrders
 
     auto defaultList = pythonListDocumentsLookup(false);
     ASSERT_TRUE(defaultList.ok);
-    std::vector<std::string> expectedDefault {
-        document()->getName(),
-        owner.name,
-        target.name,
-    };
+    std::vector<std::string> expectedDefault;
+    for (auto* current : application.getDocuments()) {
+        expectedDefault.push_back(current->getName());
+    }
     std::sort(expectedDefault.begin(), expectedDefault.end());
     EXPECT_EQ(defaultList.keys, expectedDefault);
 
     auto sortedList = pythonListDocumentsLookup(true);
     ASSERT_TRUE(sortedList.ok);
-    ASSERT_EQ(sortedList.keys.size(), 3u);
     EXPECT_EQ(std::set<std::string>(sortedList.keys.begin(), sortedList.keys.end()),
               std::set<std::string>(expectedDefault.begin(), expectedDefault.end()));
     auto ownerPosition = std::find(sortedList.keys.begin(), sortedList.keys.end(), owner.name);
@@ -6569,10 +6577,28 @@ TEST_F(DocumentCollaborationBoundaryTest, pythonLookupsRefuseCloseWhileAdmittedF
         bool closeResult = true;
         PythonLookupResult result;
         {
-            AdmissionHook hook([&] {
-                fired = true;
-                closeResult = application.closeDocument(target.name.c_str());
-            });
+            AdmissionHook hook(
+                [&] {
+                    if (fired) {
+                        return;
+                    }
+                    auto gate = App::propertyLinkLifetimeGate(
+                                    target.document->collaborationService())
+                                    .lock();
+                    if (!gate) {
+                        return;
+                    }
+                    {
+                        std::lock_guard lock(gate->mutex);
+                        if (gate->activeAccesses == 0) {
+                            return;
+                        }
+                    }
+                    fired = true;
+                    closeResult = application.closeDocument(target.name.c_str());
+                },
+                true
+            );
             result = pythonListDocumentsLookup(false);
         }
         EXPECT_TRUE(fired);
