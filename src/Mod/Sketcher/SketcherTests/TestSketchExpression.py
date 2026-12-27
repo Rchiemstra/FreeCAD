@@ -79,6 +79,52 @@ class TestSketchExpression(unittest.TestCase):
             context.exception
         )
 
+    def testNamedConstraintExpressionPersistence(self):
+        import tempfile
+
+        for spaced in (False, True):
+            with self.subTest(spaced=spaced):
+                sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch")
+                sketch.addGeometry(
+                    [Part.LineSegment(App.Vector(0, 0, 0), App.Vector(5, 0, 0)),
+                     Part.LineSegment(App.Vector(0, 10, 0), App.Vector(5, 10, 0))], False)
+                source = sketch.addConstraint(Sketcher.Constraint("Distance", 0, 5.0))
+                target = sketch.addConstraint(Sketcher.Constraint("Distance", 1, 10.0))
+                sketch.renameConstraint(source, "Width")
+                sketch.renameConstraint(target, "Result Depth" if spaced else "Height")
+                sketch.setExpression("Constraints[{}]".format(target), ".Constraints.Width * 2")
+                if spaced:
+                    sketch.renameConstraint(source, "Shelf Depth")
+                    self.assertIn("Shelf Depth", next(iter(dict(sketch.ExpressionEngine).values())))
+                    sketch.setExpression("Constraints[{}]".format(target),
+                                         ".Constraints[<<Shelf Depth>>] * 2")
+                self.Doc.recompute()
+                sketch.setDatum(source, App.Units.Quantity("7 mm"))
+                self.Doc.recompute()
+                self.assertAlmostEqual(sketch.getDatum(target).Value, 14.0)
+
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "Named.FCStd")
+                    self.Doc.saveAs(path)
+                    FreeCAD.closeDocument(self.Doc.Name)
+                    self.Doc = FreeCAD.openDocument(path)
+                    sketch = self.Doc.getObject("Sketch")
+                    bindings = dict(sketch.ExpressionEngine)
+                    self.assertEqual(len(bindings), 1)
+                    dest, expr = next(iter(bindings.items()))
+                    if spaced:
+                        self.assertIn("Result Depth", dest)
+                        self.assertIn("Shelf Depth", expr)
+                    else:
+                        self.assertIn("Constraints.Height", dest)
+                        self.assertIn(".Constraints.Width", expr)
+                    self.Doc.recompute()
+                    self.assertAlmostEqual(sketch.getDatum(target).Value, 14.0)
+                    sketch.setDatum(source, App.Units.Quantity("9 mm"))
+                    self.Doc.recompute()
+                    self.assertAlmostEqual(sketch.getDatum(target).Value, 18.0)
+                self.Doc.removeObject(sketch.Name)
+
     def testRectangularArrayClonesFollowDistance(self):
         for kind in ("Distance", "DistanceX", "DistanceY"):
             for clone in (True, False):
