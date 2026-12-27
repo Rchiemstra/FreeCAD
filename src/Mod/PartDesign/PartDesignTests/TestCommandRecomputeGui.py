@@ -116,6 +116,63 @@ class TestCommandRecomputeGui(unittest.TestCase):
         self.assertTrue(Gui.Control.activeDialog(), f"{command} did not open its edit dialog")
         return feature
 
+    def testAutomaticDatumPlaneExtents(self):
+        from pivy import coin
+
+        doc, body = self._new_body("AutomaticDatumPlaneExtents")
+        try:
+            box = body.newObject("PartDesign::AdditiveBox", "Box")
+            box.Length = box.Width = box.Height = 10
+            recompute_document(doc)
+            box.ViewObject.show()
+
+            plane = body.newObject("PartDesign::Plane", "Plane")
+            plane.AttachmentSupport = (box, ["Face1"])
+            plane.MapMode = "InertialCS"
+            for offset in (False, True):
+                with self.subTest(offset=offset):
+                    box.Placement = App.Placement(
+                        App.Vector() if offset else App.Vector(-5, -5, -5), App.Rotation()
+                    )
+                    plane.AttachmentOffset = App.Placement(
+                        App.Vector(2, 3, 0) if offset else App.Vector(), App.Rotation()
+                    )
+                    recompute_document(doc)
+
+                    self.assertNotIn("Invalid", plane.State, plane.getStatusString())
+                    self.assertAlmostEqual(plane.Length.Value, 12.0, places=4)
+                    self.assertAlmostEqual(plane.Width.Value, 12.0, places=4)
+
+                    search = coin.SoSearchAction()
+                    search.setType(coin.SoType.fromName("SoCoordinate3"))
+                    search.setInterest(coin.SoSearchAction.ALL)
+                    search.setSearchingAll(True)
+                    search.apply(plane.ViewObject.RootNode)
+                    nodes = [path.getTail() for path in search.getPaths()]
+                    self.assertEqual(len(nodes), 1)
+                    corners = [App.Vector(*point.getValue()) for point in nodes[0].point.getValues()]
+                    self.assertEqual(len(corners), 4)
+                    self.assertAlmostEqual(
+                        max(p.x for p in corners) - min(p.x for p in corners), 12, places=4
+                    )
+                    self.assertAlmostEqual(
+                        max(p.y for p in corners) - min(p.y for p in corners), 12, places=4
+                    )
+                    center = sum(corners, App.Vector()) * 0.25
+                    expected = plane.Placement.inverse().multVec(
+                        box.Placement.multVec(App.Vector(5, 5, 5))
+                    )
+                    if offset:
+                        self.assertGreater(math.hypot(expected.x, expected.y), 1)
+                    else:
+                        self.assertAlmostEqual(expected.x, 0, places=4)
+                        self.assertAlmostEqual(expected.y, 0, places=4)
+                    self.assertAlmostEqual(center.x, expected.x, places=4)
+                    self.assertAlmostEqual(center.y, expected.y, places=4)
+                    self.assertAlmostEqual(center.z, 0, places=4)
+        finally:
+            self._close_document(doc)
+
     def testCommandsCreateValidFeatures(self):
         cases = (
             "Pad",
