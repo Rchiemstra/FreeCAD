@@ -288,6 +288,12 @@ class TestHole(unittest.TestCase):
                 self.assertEqual(self.Hole.ThreadSize, expected_size)
                 self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, expected_diameter)
 
+    def testFineThreadSizeSurvivesSameProfile(self):
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.ThreadSize = "M10x1.0"
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.assertEqual(self.Hole.ThreadSize, "M10x1.0")
+
     def testFineThreadSizeSurvivesSaveAndReopen(self):
         self.Hole.ThreadType = "ISOMetricFineProfile"
         self.Hole.ThreadSize = "M10x1.0"
