@@ -22,6 +22,8 @@
 #   USA                                                                   *
 # **************************************************************************
 from math import pi
+import os
+import tempfile
 import unittest
 
 import FreeCAD
@@ -285,6 +287,20 @@ class TestHole(unittest.TestCase):
                 self.Doc.recompute()
                 self.assertEqual(self.Hole.ThreadSize, expected_size)
                 self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, expected_diameter)
+
+    def testFineThreadSizeSurvivesSaveAndReopen(self):
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.ThreadSize = "M10x1.0"
+        self.Doc.recompute()
+        self.assertEqual(self.Hole.ThreadSize, "M10x1.0")
+
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = os.path.join(temp_dir.name, "PartDesignTestHole.FCStd")
+        self.Doc.saveAs(path)
+        FreeCAD.closeDocument(self.Doc.Name)
+        self.Doc = FreeCAD.openDocument(path)
+        self.assertEqual(self.Doc.getObject("Hole").ThreadSize, "M10x1.0")
 
     def testThreadEnums(self):
         """Test thread enums for correct order"""
@@ -762,5 +778,6 @@ class TestHole(unittest.TestCase):
 
     def tearDown(self):
         # closing doc
-        FreeCAD.closeDocument("PartDesignTestHole")
+        if "PartDesignTestHole" in FreeCAD.listDocuments():
+            FreeCAD.closeDocument("PartDesignTestHole")
         # print ("omit closing document for debugging")

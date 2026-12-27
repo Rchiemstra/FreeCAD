@@ -1300,7 +1300,7 @@ void Hole::onChanged(const App::Property* prop)
             const double previousDiameter = ThreadDiameter.getValue() == 0.0
                 ? Diameter.getValue() : ThreadDiameter.getValue();
             ThreadSize.setEnums(getThreadDesignations(ThreadType.getValue()));
-            if (type != "None") {
+            if (type != "None" && (!isRestoring() || !ThreadSize.isValid())) {
                 findClosestDesignation(previousDiameter);
             }
             // All thread profiles start with the same built-in cut choices.
