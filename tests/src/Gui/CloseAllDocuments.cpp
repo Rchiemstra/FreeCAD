@@ -1784,6 +1784,35 @@ public:
     std::string errors;
 };
 
+class ThrowingSaveLogger final: public Base::ILogger
+{
+public:
+    explicit ThrowingSaveLogger(std::string marker)
+        : marker(std::move(marker))
+    {
+        Base::Console().attachObserver(this);
+    }
+    ~ThrowingSaveLogger() override { Base::Console().detachObserver(this); }
+
+    void sendLog(
+        const std::string& /*notifiername*/,
+        const std::string& msg,
+        Base::LogStyle /*level*/,
+        Base::IntendedRecipient /*recipient*/,
+        Base::ContentType /*content*/) override
+    {
+        if (armed && msg.find(marker) != std::string::npos) {
+            armed = false;
+            throw Base::FileException("injected save observer failure");
+        }
+    }
+
+    bool armed {true};
+
+private:
+    std::string marker;
+};
+
 void clickOlderVersionSave(QMessageBox* box)
 {
     for (auto* candidate : box->buttons()) {
@@ -2262,9 +2291,15 @@ TEST_F(CloseAllDocumentsTest, saveAllCyclicPromptRevalidatesClosedAndReplacedDoc
     auto* closing = createSavedDependency("SaveAllCyclicClosing");
     auto* peer = createSavedDependency("SaveAllCyclicPeer");
     auto* survivor = createSavedDependency("SaveAllCyclicSurvivor");
+    auto* partial = createSavedDependency("SaveAllCyclicPartial");
+    auto* temporary = createSavedDependency("SaveAllCyclicTemporary");
     ASSERT_NE(closing, nullptr);
     ASSERT_NE(peer, nullptr);
     ASSERT_NE(survivor, nullptr);
+    ASSERT_NE(partial, nullptr);
+    ASSERT_NE(temporary, nullptr);
+    partial->setStatus(App::Document::PartialDoc, true);
+    temporary->setStatus(App::Document::TempDoc, true);
     survivor->shutdownExecutionLane();
     ASSERT_EQ(survivor->executionLane(), nullptr);
     linkAndMakeSynchronous(closing, peer, "CycleForward");
@@ -2380,6 +2415,48 @@ TEST_F(CloseAllDocumentsTest, saveAllCyclicPromptRevalidatesClosedAndReplacedDoc
     EXPECT_EQ(declinedPrompts, 1);
     EXPECT_TRUE(declinedAGui->isModified());
     EXPECT_TRUE(declinedBGui->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, saveAllCyclicRejectsUnavailableDocumentBeforePrompt)
+{
+    auto* first = createSavedDependency("SaveAllCyclicSealedFirst");
+    auto* second = createSavedDependency("SaveAllCyclicSealedSecond");
+    auto* unavailable = createSavedDependency("SaveAllCyclicSealedUnavailable");
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(unavailable, nullptr);
+    linkAndMakeSynchronous(first, second, "SealedForward");
+    linkAndMakeSynchronous(second, first, "SealedBackward");
+    first->getObject("UnsavedFeature")->Label.setValue("sealed first edit");
+    second->getObject("UnsavedFeature")->Label.setValue("sealed second edit");
+    first->purgeTouched();
+    second->purgeTouched();
+
+    auto* firstGui = Gui::Application::Instance->getDocument(first);
+    auto* secondGui = Gui::Application::Instance->getDocument(second);
+    ASSERT_NE(firstGui, nullptr);
+    ASSERT_NE(secondGui, nullptr);
+    auto unavailableGate =
+        App::propertyLinkLifetimeGate(unavailable->collaborationService()).lock();
+    ASSERT_TRUE(unavailableGate);
+    setGateSealed(unavailableGate, true);
+    const auto unseal = qScopeGuard([&] { setGateSealed(unavailableGate, false); });
+
+    int dialogs = 0;
+    {
+        SavePromptHandler prompt(
+            [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
+            [&](QDialog* dialog) {
+                ++dialogs;
+                ADD_FAILURE() << "Unexpected modal dialog";
+                dialog->reject();
+            });
+        Gui::Document::saveAll();
+    }
+
+    EXPECT_EQ(dialogs, 0);
+    EXPECT_TRUE(firstGui->isModified());
+    EXPECT_TRUE(secondGui->isModified());
 }
 
 TEST_F(CloseAllDocumentsTest, saveAllChooserRevalidatesClosedAndReplacedDependency)
@@ -2545,6 +2622,167 @@ TEST_F(CloseAllDocumentsTest, saveAsChooserRevalidatesClosedAndReplacedInitiator
         std::string::npos
     )
         << errorLog.errors;
+}
+
+TEST_F(CloseAllDocumentsTest, saveFailurePromptDismissalAbortsSave)
+{
+    auto* document = createSynchronousDocument("SaveFailureCancelled");
+    ASSERT_NE(document, nullptr);
+    saveBaseline(document);
+    const QString path = QString::fromStdString(document->FileName.getStrValue());
+    const auto permissions = QFile::permissions(path);
+    const auto restorePermissions = qScopeGuard(
+        [path, permissions] { QFile::setPermissions(path, permissions); }
+    );
+    ASSERT_TRUE(QFile::setPermissions(path, QFileDevice::ReadOwner));
+    document->getObject("UnsavedFeature")->Label.setValue("cancelled failure edit");
+    document->purgeTouched();
+    auto* documentGui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(documentGui, nullptr);
+
+    int failurePrompts = 0;
+    {
+        SavePromptHandler prompt(
+            [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save prompt"; },
+            [&](QDialog* dialog) {
+                auto* box = qobject_cast<QMessageBox*>(dialog);
+                if (!box || box->windowTitle() != QStringLiteral("Could not save document")) {
+                    ADD_FAILURE() << "Unexpected modal dialog";
+                    dialog->reject();
+                    return;
+                }
+                ++failurePrompts;
+                dialog->reject();
+            });
+        EXPECT_FALSE(documentGui->save());
+    }
+    EXPECT_EQ(failurePrompts, 1);
+    EXPECT_TRUE(documentGui->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, saveAsReportsObserverFileExceptionToLiveTarget)
+{
+    auto* closing = createSynchronousDocument("SaveAsObserverExceptionClosing");
+    ASSERT_NE(closing, nullptr);
+    const std::string closingName = closing->getName();
+    auto* closingGui = Gui::Application::Instance->getDocument(closing);
+    ASSERT_NE(closingGui, nullptr);
+
+    App::Document* replacement = nullptr;
+    ThrowingSaveLogger throwing(
+        "Cannot save document '" + closingName + "' because it is no longer available"
+    );
+    const auto chosenPath = directory.filePath("save-as-observer-exception.FCStd");
+    int fileDialogs = 0;
+    int failurePrompts = 0;
+    bool saved = true;
+    {
+        SavePromptHandler prompt(
+            [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save prompt"; },
+            [&](QDialog* dialog) {
+                if (auto* file = qobject_cast<QFileDialog*>(dialog)) {
+                    ++fileDialogs;
+                    EXPECT_TRUE(App::GetApplication().closeDocument(closingName.c_str()));
+                    App::DocumentInitFlags flags;
+                    flags.createView = false;
+                    replacement = App::GetApplication().newDocument(
+                        closingName.c_str(),
+                        nullptr,
+                        flags
+                    );
+                    if (replacement) {
+                        replacement->shutdownExecutionLane();
+                        modifyDocument(replacement);
+                        replacement->purgeTouched();
+                        const auto replPath =
+                            directory.filePath("save-as-observer-exception-replacement.FCStd")
+                                .toUtf8();
+                        EXPECT_TRUE(
+                            replacement->saveAsWithOutcome(replPath.constData(), false).succeeded()
+                        );
+                        replacement->getObject("UnsavedFeature")->Label.setValue(
+                            "replacement observer edit"
+                        );
+                    }
+                    file->selectFile(chosenPath);
+                    dialog->accept();
+                    return;
+                }
+                auto* box = qobject_cast<QMessageBox*>(dialog);
+                if (!box || box->windowTitle() != QStringLiteral("Could not save document")) {
+                    ADD_FAILURE() << "Unexpected modal dialog";
+                    dialog->reject();
+                    return;
+                }
+                ++failurePrompts;
+                clickPromptButton(box, QMessageBox::No);
+            });
+
+        saved = closingGui->saveAs();
+    }
+
+    EXPECT_FALSE(saved);
+    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_EQ(failurePrompts, 1);
+    EXPECT_FALSE(throwing.armed);
+    EXPECT_FALSE(QFileInfo::exists(chosenPath));
+    ASSERT_NE(replacement, nullptr);
+    EXPECT_TRUE(Gui::Application::Instance->getDocument(replacement)->isModified());
+}
+
+TEST_F(CloseAllDocumentsTest, saveAsFileExceptionRetryCanSaveWithDifferentName)
+{
+    auto* document = createDocument("SaveAsObserverRetry");
+    ASSERT_NE(document, nullptr);
+    modifyDocument(document);
+    document->purgeTouched();
+    auto* documentGui = Gui::Application::Instance->getDocument(document);
+    ASSERT_NE(documentGui, nullptr);
+
+    auto lane = App::DocumentExecutionLane::find(document->executionHandle().instanceId());
+    ASSERT_NE(lane, nullptr);
+    lane->requestShutdown("save observer retry failure");
+    lane->joinThread();
+    ASSERT_NE(document->executionLane(), nullptr);
+    ASSERT_TRUE(document->executionLane()->shutdownRequested());
+
+    ThrowingSaveLogger throwing("save observer retry failure");
+    const auto rejectedPath = directory.filePath("save-as-retry-rejected.FCStd");
+    const auto acceptedPath = directory.filePath("save-as-retry-accepted.FCStd");
+    int fileDialogs = 0;
+    int failurePrompts = 0;
+    bool saved = false;
+    {
+        SavePromptHandler prompt(
+            [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save prompt"; },
+            [&](QDialog* dialog) {
+                if (auto* file = qobject_cast<QFileDialog*>(dialog)) {
+                    ++fileDialogs;
+                    file->selectFile(fileDialogs == 1 ? rejectedPath : acceptedPath);
+                    dialog->accept();
+                    return;
+                }
+                auto* box = qobject_cast<QMessageBox*>(dialog);
+                if (!box || box->windowTitle() != QStringLiteral("Could not save document")) {
+                    ADD_FAILURE() << "Unexpected modal dialog";
+                    dialog->reject();
+                    return;
+                }
+                ++failurePrompts;
+                document->shutdownExecutionLane();
+                clickPromptButton(box, QMessageBox::Yes);
+            });
+
+        saved = documentGui->saveAs();
+    }
+
+    EXPECT_TRUE(saved);
+    EXPECT_EQ(fileDialogs, 2);
+    EXPECT_EQ(failurePrompts, 1);
+    EXPECT_FALSE(throwing.armed);
+    EXPECT_FALSE(QFileInfo::exists(rejectedPath));
+    EXPECT_TRUE(QFileInfo::exists(acceptedPath));
+    EXPECT_FALSE(documentGui->isModified());
 }
 
 TEST_F(CloseAllDocumentsTest, saveAllStopsWhenSaveAsFails)
