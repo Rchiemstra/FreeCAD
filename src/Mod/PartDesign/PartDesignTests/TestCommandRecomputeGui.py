@@ -194,6 +194,20 @@ class TestCommandRecomputeGui(unittest.TestCase):
                 finally:
                     self._close_document(doc)
 
+    def _assert_primitive_actions_enabled(self, enabled):
+        main_window = Gui.getMainWindow()
+        QtCore.QMetaObject.invokeMethod(
+            main_window, "_updateActions", QtCore.Qt.DirectConnection
+        )
+        for command in (
+            "PartDesign_CompPrimitiveAdditive",
+            "PartDesign_CompPrimitiveSubtractive",
+        ):
+            actions = main_window.findChildren(QtGui.QAction, command)
+            self.assertTrue(actions, f"No toolbar action found for {command}")
+            for action in actions:
+                self.assertEqual(action.isEnabled(), enabled, f"Unexpected state for {command}")
+
     def testPrimitiveActionsDuringDisplayProperties(self):
         doc, body = self._new_body("PrimitiveDisplayProperties")
         try:
@@ -209,18 +223,15 @@ class TestCommandRecomputeGui(unittest.TestCase):
             Gui.runCommand("Std_SetAppearance")
             self.assertTrue(Gui.Control.activeDialog(), "Display properties did not open")
 
-            # Refresh command availability for the now-open task dialog.
-            QtCore.QMetaObject.invokeMethod(
-                main_window, "_updateActions", QtCore.Qt.DirectConnection
-            )
-            for command in (
-                "PartDesign_CompPrimitiveAdditive",
-                "PartDesign_CompPrimitiveSubtractive",
-            ):
-                actions = main_window.findChildren(QtGui.QAction, command)
-                self.assertTrue(actions, f"No toolbar action found for {command}")
-                for action in actions:
-                    self.assertTrue(action.isEnabled(), f"{command} is disabled")
+            self._assert_primitive_actions_enabled(True)
+        finally:
+            self._close_document(doc)
+
+    def testPrimitiveActionsDuringPadEdit(self):
+        doc, body = self._new_body("PrimitivePadEdit")
+        try:
+            self._check_command(doc, body, "Pad")
+            self._assert_primitive_actions_enabled(False)
         finally:
             self._close_document(doc)
 

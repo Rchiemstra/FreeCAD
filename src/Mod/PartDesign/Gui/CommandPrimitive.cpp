@@ -272,7 +272,7 @@ void CmdPrimtiveCompAdditive::languageChange()
 
 bool CmdPrimtiveCompAdditive::isActive()
 {
-    return hasActiveDocument();
+    return hasActiveDocument() && Gui::Control().isAllowedAlterDocument();
 }
 
 DEF_STD_CMD_ACL(CmdPrimtiveCompSubtractive)
@@ -457,7 +457,7 @@ void CmdPrimtiveCompSubtractive::languageChange()
 
 bool CmdPrimtiveCompSubtractive::isActive()
 {
-    return hasActiveDocument();
+    return hasActiveDocument() && Gui::Control().isAllowedAlterDocument();
 }
 
 //===========================================================================
