@@ -56,6 +56,10 @@ MaterialSave::MaterialSave(const std::shared_ptr<Materials::Material>& material,
 
     setLibraries();
     createModelTree();
+    auto materialLibrary = _material->getLibrary();
+    if (materialLibrary) {
+        ui->comboLibrary->setCurrentText(materialLibrary->getName());
+    }
     showSelectedTree();
 
     if (_material->getName().length() > 0) {
@@ -108,6 +112,18 @@ MaterialSave::MaterialSave(const std::shared_ptr<Materials::Material>& material,
 
     auto model = static_cast<QStandardItemModel*>(ui->treeMaterials->model());
     connect(model, &QStandardItemModel::itemChanged, this, &MaterialSave::onItemChanged);
+
+    if (materialLibrary) {
+        const QModelIndexList matches = model->match(
+            model->index(0, 0),
+            Qt::UserRole + 1,
+            QVariant(materialLibrary->getName() + QLatin1Char('/') + _material->getUUID()),
+            1,
+            Qt::MatchExactly | Qt::MatchRecursive);
+        selectionModel->setCurrentIndex(
+            matches.value(0),
+            QItemSelectionModel::ClearAndSelect);
+    }
 }
 
 /*
@@ -342,6 +358,7 @@ void MaterialSave::addMaterials(
             card->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsDragEnabled
                            | Qt::ItemIsDropEnabled);
             card->setData(QVariant(uuid), Qt::UserRole);
+            card->setData(QVariant(_libraryName + QLatin1Char('/') + uuid), Qt::UserRole + 1);
 
             addExpanded(tree, &parent, card);
         }
@@ -420,7 +437,7 @@ void MaterialSave::onSelectModel(const QItemSelection& selected, const QItemSele
                 _selectedPath = getPath(item->parent());
                 _selectedFull = getPath(item);
                 _selectedUUID = _selected.toString();
-                _filename = item->text();
+                _filename = item->text() + QStringLiteral(".FCMat");
             }
             else {
                 _selectedPath = getPath(item);
