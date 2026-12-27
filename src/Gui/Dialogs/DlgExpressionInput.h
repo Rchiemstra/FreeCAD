@@ -28,6 +28,7 @@
 #include <QTreeWidget>
 #include <QStandardItemModel>
 #include <App/ObjectIdentifier.h>
+#include <App/QuantityInput.h>
 #include <Base/Type.h>
 #include <Base/Unit.h>
 #include <memory>
@@ -77,6 +78,13 @@ public:
         std::shared_ptr<const App::Expression> _expression,
         const Base::Unit& _impliedUnit,
         QWidget* parent = nullptr
+    );
+    DlgExpressionInput(
+        const App::ObjectIdentifier& path,
+        std::shared_ptr<const App::Expression> expression,
+        const Base::Unit& impliedUnit,
+        QWidget* parent,
+        const App::QuantityInputUnit* displayUnit
     );
     ~DlgExpressionInput() override;
 
@@ -146,6 +154,8 @@ private:
     App::ObjectIdentifier path;
     bool discarded;
     const Base::Unit impliedUnit;
+    const App::QuantityInputUnit displayUnit;
+    const QString initialExpressionText;
     NumberRange numberRange;
 
     std::string message;

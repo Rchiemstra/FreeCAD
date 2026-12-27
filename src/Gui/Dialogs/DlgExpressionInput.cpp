@@ -56,10 +56,20 @@ using namespace Gui::Dialog;
 FC_LOG_LEVEL_INIT("DlgExpressionInput", true, true)
 
 DlgExpressionInput::DlgExpressionInput(
+    const App::ObjectIdentifier& path,
+    std::shared_ptr<const Expression> expression,
+    const Base::Unit& impliedUnit,
+    QWidget* parent
+)
+    : DlgExpressionInput(path, expression, impliedUnit, parent, nullptr)
+{}
+
+DlgExpressionInput::DlgExpressionInput(
     const App::ObjectIdentifier& _path,
     std::shared_ptr<const Expression> _expression,
     const Base::Unit& _impliedUnit,
-    QWidget* parent
+    QWidget* parent,
+    const App::QuantityInputUnit* _displayUnit
 )
     : QDialog(parent)
     , ui(new Ui::DlgExpressionInput)
@@ -67,6 +77,8 @@ DlgExpressionInput::DlgExpressionInput(
     , path(_path)
     , discarded(false)
     , impliedUnit(_impliedUnit)
+    , displayUnit(_displayUnit ? *_displayUnit : App::QuantityInputUnit(_impliedUnit))
+    , initialExpressionText(_expression ? QString::fromStdString(_expression->toString()) : QString())
     , varSetsVisible(false)
     , comboBoxGroup(this)
 {
@@ -361,12 +373,27 @@ void DlgExpressionInput::checkExpression(const QString& text)
 
     if (expr) {
         std::string error = path.getDocumentObject()->ExpressionEngine.validateExpression(path, expr);
-
         if (!error.empty()) {
             throw Base::RuntimeError(error.c_str());
         }
 
-        std::unique_ptr<Expression> result(expr->eval());
+        auto result = expr->eval();
+        auto* number = freecad_cast<NumberExpression*>(result.get());
+        if (number && number->getQuantity().isDimensionless()
+            && displayUnit.getScale().getValue() != 1.0 && text != initialExpressionText) {
+            auto unit = std::make_unique<UnitExpression>(
+                expr->getOwner(),
+                displayUnit.getScale(),
+                displayUnit.getSymbol()
+            );
+            expr = std::make_shared<OperatorExpression>(
+                expr->getOwner(),
+                expr->copy().release(),
+                OperatorExpression::UNIT,
+                unit.release()
+            );
+            result = expr->eval();
+        }
         message = result->toString();
 
         expression = expr;
