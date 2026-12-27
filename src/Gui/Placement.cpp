@@ -387,6 +387,17 @@ QString PlacementHandler::getSimplePlacement(const App::DocumentObject* obj, con
         );
 }
 
+namespace
+{
+Base::Placement inverseObjectPlacement(const App::DocumentObject* obj)
+{
+    if (const auto* prop = obj ? obj->getPlacementProperty() : nullptr) {
+        return prop->getValue().inverse();
+    }
+    return {};
+}
+}  // namespace
+
 Base::Vector3d PlacementHandler::computeCenterOfMass() const
 {
     Base::Vector3d centerOfMass;
@@ -399,6 +410,9 @@ Base::Vector3d PlacementHandler::computeCenterOfMass() const
                 = static_cast<App::GeoFeature*>(it)->getPropertyOfGeometry();
             const Data::ComplexGeoData* geodata = propgeo ? propgeo->getComplexData() : nullptr;
             if (geodata && geodata->getCenterOfGravity(centerOfMass)) {
+                Base::Vector3d localCenter;
+                inverseObjectPlacement(it).multVec(centerOfMass, localCenter);
+                centerOfMass = localCenter;
                 break;
             }
         }
@@ -425,6 +439,14 @@ std::tuple<Base::Vector3d, std::vector<Base::Vector3d>> PlacementHandler::getSel
     Base::Vector3d firstSelected;  // first selected will be central point when 3 points picked
     for (auto it = selection.begin(); it != selection.end(); ++it) {
         std::vector<Base::Vector3d> points = it->getPickedPoints();
+        if (!points.empty()) {
+            const Base::Placement inv = inverseObjectPlacement(it->getObject());
+            for (auto& point : points) {
+                Base::Vector3d localPoint;
+                inv.multVec(point, localPoint);
+                point = localPoint;
+            }
+        }
         if (it == selection.begin() && !points.empty()) {
             firstSelected = points[0];
         }
