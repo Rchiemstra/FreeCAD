@@ -2047,11 +2047,18 @@ TEST_F(InterferenceScanTest, selectedPairIgnoresEarlierPartLinkToGroup)
     auto* externalGroup = _doc->addObject<App::DocumentObjectGroup>("ExternalSelectionGroup");
     auto* earlier = _doc->addObject<App::Part>("EarlierPart");
     auto* link = _doc->addObject<App::Link>("SelectionGroupLink");
+    auto* array = _doc->addObject<App::Link>("EarlierArray");
     auto* picked = _doc->addObject<App::Part>("PickedPart");
     auto* other = _doc->addObject<App::Part>("OtherSelectedPart");
+    auto* child = makeBox(_doc, "EarlierChild", Base::Vector3d(), 10, 10, 10);
     externalGroup->addObject(picked);
     link->setLink(-1, externalGroup);
     earlier->addObject(link);
+    earlier->addObject(child);
+    array->setLink(-1, earlier);
+    array->ShowElement.setValue(true);
+    array->ElementCount.setValue(2);
+    _assembly->addObject(array);
     _assembly->addObject(earlier);
     _assembly->addObject(picked);
     _assembly->addObject(other);
@@ -2060,6 +2067,9 @@ TEST_F(InterferenceScanTest, selectedPairIgnoresEarlierPartLinkToGroup)
     ASSERT_TRUE(externalGroup->hasObject(picked, false));
     ASSERT_TRUE(_assembly->hasObject(picked, false));
     ASSERT_TRUE(earlier->hasObject(picked, true));
+    ASSERT_EQ(array->ElementList.getSize(), 2);
+    auto* element = freecad_cast<App::LinkElement*>(array->ElementList.getValues()[0]);
+    ASSERT_NE(element, nullptr);
 
     const auto scope
         = Assembly::resolveInterferenceSelectionScope(_assembly, {{picked, {}}, {other, {}}});
@@ -2068,6 +2078,15 @@ TEST_F(InterferenceScanTest, selectedPairIgnoresEarlierPartLinkToGroup)
     EXPECT_EQ(scope.first.occurrencePrefix, "PickedPart.");
     EXPECT_EQ(scope.second.component, other);
     EXPECT_EQ(scope.second.occurrencePrefix, "OtherSelectedPart.");
+
+    const auto childScope
+        = Assembly::resolveInterferenceSelectionScope(_assembly, {{child, {}}, {other, {}}});
+    ASSERT_EQ(childScope.mode, Assembly::InterferenceScanScopeMode::SelectedPair);
+    EXPECT_EQ(
+        childScope.first.occurrencePrefix,
+        std::string("EarlierArray.") + element->getNameInDocument() + "."
+    );
+    EXPECT_EQ(childScope.second.component, other);
 }
 
 TEST_F(InterferenceScanTest, selectionCardinalityExactTwoSubelements)
