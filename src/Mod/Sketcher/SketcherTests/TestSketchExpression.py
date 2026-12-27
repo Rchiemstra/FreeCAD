@@ -79,6 +79,94 @@ class TestSketchExpression(unittest.TestCase):
             context.exception
         )
 
+    def testRectangularArrayClonesFollowDistance(self):
+        for kind in ("Distance", "DistanceX", "DistanceY"):
+            for clone in (True, False):
+                with self.subTest(kind=kind, clone=clone):
+                    sketch = self.Doc.addObject("Sketcher::SketchObject", "Array")
+                    sketch.addGeometry(
+                        [
+                            Part.LineSegment(App.Vector(0, 0, 0), App.Vector(4, 0, 0)),
+                            Part.LineSegment(App.Vector(10, 10, 0), App.Vector(14, 10, 0)),
+                        ],
+                        False,
+                    )
+                    initial = math.sqrt(200) if kind == "Distance" else 10.0
+                    changed = math.sqrt(800) if kind == "Distance" else 20.0
+                    datum = sketch.addConstraint(Sketcher.Constraint(kind, 0, 1, 1, 1, initial))
+                    sketch.renameConstraint(datum, "SourceDistance")
+                    sketch.addRectangularArray([0, 1], App.Vector(40, 0, 0), clone, 2, 1)
+                    self.Doc.recompute()
+                    self.assertGreaterEqual(sketch.GeometryCount, 4)
+                    if not clone:
+                        self.assertEqual(sketch.ExpressionEngine, [])
+
+                    def separation(first, second):
+                        delta = sketch.getPoint(second, 1).sub(sketch.getPoint(first, 1))
+                        return (
+                            delta.Length
+                            if kind == "Distance"
+                            else (delta.x if kind == "DistanceX" else delta.y)
+                        )
+
+                    self.assertAlmostEqual(separation(0, 1), initial, places=5)
+                    self.assertAlmostEqual(separation(2, 3), initial, places=5)
+                    sketch.setDatum(datum, App.Units.Quantity("{} mm".format(changed)))
+                    self.Doc.recompute()
+                    self.assertNotIn("Invalid", sketch.State)
+                    self.assertAlmostEqual(separation(0, 1), changed, places=5)
+                    self.assertAlmostEqual(
+                        separation(2, 3), changed if clone else initial, places=5
+                    )
+
+    def testRectangularArrayClonesFollowRectangleOnViewDimensions(self):
+        sketch = self.Doc.addObject("Sketcher::SketchObject", "RectangleArray")
+        corners = [
+            App.Vector(0, 0, 0),
+            App.Vector(10, 0, 0),
+            App.Vector(10, 6, 0),
+            App.Vector(0, 6, 0),
+        ]
+        sketch.addGeometry(
+            [Part.LineSegment(corners[i], corners[(i + 1) % 4]) for i in range(4)], False
+        )
+        constraints = [Sketcher.Constraint("Coincident", i, 2, (i + 1) % 4, 1) for i in range(4)]
+        constraints.extend(
+            [
+                Sketcher.Constraint("Horizontal", 0),
+                Sketcher.Constraint("Vertical", 1),
+                Sketcher.Constraint("Horizontal", 2),
+                Sketcher.Constraint("Vertical", 3),
+            ]
+        )
+        sketch.addConstraint(constraints)
+        width = sketch.addConstraint(Sketcher.Constraint("Distance", 0, 1, 2, 2, 6.0))
+        length = sketch.addConstraint(Sketcher.Constraint("Distance", 1, 1, 3, 2, 10.0))
+        sketch.addRectangularArray([0, 1, 2, 3], App.Vector(40, 0, 0), True, 2, 1)
+        self.Doc.recompute()
+        self.assertGreaterEqual(sketch.GeometryCount, 8)
+
+        def dimension(first, second, offset):
+            return (
+                sketch.getPoint(first + offset, 1).sub(sketch.getPoint(second + offset, 2)).Length
+            )
+
+        for offset in (0, 4):
+            self.assertAlmostEqual(dimension(0, 2, offset), 6.0, places=5)
+            self.assertAlmostEqual(dimension(1, 3, offset), 10.0, places=5)
+        sketch.setDatum(length, App.Units.Quantity("16 mm"))
+        self.Doc.recompute()
+        self.assertNotIn("Invalid", sketch.State)
+        for offset in (0, 4):
+            self.assertAlmostEqual(dimension(1, 3, offset), 16.0, places=5)
+            self.assertAlmostEqual(dimension(0, 2, offset), 6.0, places=5)
+        sketch.setDatum(width, App.Units.Quantity("9 mm"))
+        self.Doc.recompute()
+        self.assertNotIn("Invalid", sketch.State)
+        for offset in (0, 4):
+            self.assertAlmostEqual(dimension(0, 2, offset), 9.0, places=5)
+            self.assertAlmostEqual(dimension(1, 3, offset), 16.0, places=5)
+
     def _externalConstraintLifecycle(self, mode):
         import tempfile
 
