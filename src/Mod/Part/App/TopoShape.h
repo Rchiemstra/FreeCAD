@@ -62,6 +62,10 @@ namespace Part
 struct ShapeHasher;
 class TopoShape;
 class TopoShapeCache;
+namespace Internal
+{
+class TopoShapeTestAccess;
+}
 using TopoShapeMap = std::unordered_map<TopoShape, TopoShape, ShapeHasher, ShapeHasher>;
 
 /** Controls whether shape-making operations preserve mapped element names. */
@@ -2970,6 +2974,7 @@ public:
     friend class TopoShapeCache;
 
 private:
+    friend class Internal::TopoShapeTestAccess;
     void dropElementNaming();
     std::shared_ptr<TopoShapeCache> cacheIfPresent() const;
 
