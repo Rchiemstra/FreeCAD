@@ -9,12 +9,32 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <Mod/Part/App/Geometry.h>
+
+#include <cmath>
+#include <numbers>
+#include <string>
+
+#include <BRepGProp.hxx>
+#include <GProp_GProps.hxx>
+
 #include <Mod/PartDesign/App/Body.h>
 #include <Mod/PartDesign/App/FeaturePad.h>
 #include <Mod/PartDesign/App/FeaturePocket.h>
 #include <Mod/Sketcher/App/SketchObject.h>
 
 // NOLINTBEGIN(readability-magic-numbers,cppcoreguidelines-avoid-magic-numbers)
+
+namespace
+{
+
+double volumeOf(const TopoDS_Shape& shape)
+{
+    GProp_GProps properties;
+    BRepGProp::VolumeProperties(shape, properties);
+    return std::abs(properties.Mass());
+}
+
+}  // namespace
 
 class PadTest: public ::testing::Test
 {
@@ -63,6 +83,115 @@ private:
     PartDesign::Body* _body = nullptr;
     Sketcher::SketchObject* _sketch = nullptr;
 };
+
+TEST_F(PadTest, PocketZeroLengthClearsPreview)
+{
+    auto doc = getDocument();
+    auto body = getBody();
+    auto sketch = getSketch();
+
+    doc->recompute();
+
+    auto pad = doc->addObject<PartDesign::Pad>("Pad");
+    body->addObject(pad);
+    pad->Profile.setValue(sketch, {""});
+    pad->Length.setValue(10.0);
+    doc->recompute();
+    ASSERT_FALSE(pad->isError()) << pad->getStatusString();
+
+    auto pocketSketch = doc->addObject<Sketcher::SketchObject>("PocketSketch");
+    body->addObject(pocketSketch);
+    pocketSketch->AttachmentSupport.setValue(doc->getObject("XY_Plane"), "");
+    pocketSketch->MapMode.setValue("FlatFace");
+    Part::GeomCircle pocketCircle;
+    pocketCircle.setRadius(5.0);
+    pocketSketch->addGeometry(&pocketCircle, false);
+    doc->recompute();
+
+    auto pocket = doc->addObject<PartDesign::Pocket>("Pocket");
+    body->addObject(pocket);
+    pocket->Profile.setValue(pocketSketch, {""});
+    pocket->Reversed.setValue(true);
+    pocket->Length.setValue(5.0);
+    doc->recompute();
+    ASSERT_FALSE(pocket->isError()) << pocket->getStatusString();
+    EXPECT_GT(volumeOf(pocket->AddSubShape.getShape().getShape()), 0.0);
+    EXPECT_LT(volumeOf(pocket->Shape.getValue()), volumeOf(pad->Shape.getValue()));
+    pocket->updatePreviewShape();
+    EXPECT_GT(volumeOf(pocket->PreviewShape.getShape().getShape()), 0.0);
+
+    pocket->Length.setValue(0.0);
+    doc->recompute();
+    EXPECT_TRUE(pocket->isError());
+    EXPECT_NE(std::string(pocket->getStatusString()).find("zero"), std::string::npos);
+    EXPECT_TRUE(pocket->AddSubShape.getShape().isEmpty());
+    EXPECT_TRUE(pocket->PreviewShape.getShape().isEmpty());
+
+    pocket->Length.setValue(5.0);
+    pocket->SideType.setValue("Symmetric");
+    doc->recompute();
+    ASSERT_FALSE(pocket->isError()) << pocket->getStatusString();
+    EXPECT_GT(volumeOf(pocket->AddSubShape.getShape().getShape()), 0.0);
+    pocket->updatePreviewShape();
+    EXPECT_GT(volumeOf(pocket->PreviewShape.getShape().getShape()), 0.0);
+
+    pocket->Length.setValue(0.0);
+    doc->recompute();
+    EXPECT_TRUE(pocket->isError());
+    EXPECT_NE(std::string(pocket->getStatusString()).find("zero"), std::string::npos);
+    EXPECT_TRUE(pocket->AddSubShape.getShape().isEmpty());
+    EXPECT_TRUE(pocket->PreviewShape.getShape().isEmpty());
+
+    pocket->SideType.setValue("Two sides");
+    pocket->Type.setValue("ThroughAll");
+    pocket->Type2.setValue("Length");
+    pocket->Length2.setValue(0.0);
+    doc->recompute();
+    ASSERT_FALSE(pocket->isError()) << pocket->getStatusString();
+    EXPECT_GT(volumeOf(pocket->AddSubShape.getShape().getShape()), 0.0);
+    EXPECT_GT(volumeOf(pocket->Shape.getValue()), 0.0);
+    EXPECT_LT(volumeOf(pocket->Shape.getValue()), volumeOf(pad->Shape.getValue()));
+}
+
+TEST_F(PadTest, OverlappingProfilesPadPreviewUsesUnionVolume)
+{
+    auto doc = getDocument();
+    auto body = getBody();
+    auto sketch = getSketch();
+
+    Part::GeomCircle secondCircle;
+    secondCircle.setCenter(Base::Vector3d(10.0, 0.0, 0.0));
+    secondCircle.setRadius(10.0);
+    sketch->addGeometry(&secondCircle, false);
+    doc->recompute();
+
+    auto pad = doc->addObject<PartDesign::Pad>("Pad");
+    body->addObject(pad);
+    pad->Profile.setValue(sketch, {""});
+    pad->Length.setValue(10.0);
+    doc->recompute();
+    ASSERT_FALSE(pad->isError()) << pad->getStatusString();
+
+    pad->updatePreviewShape();
+
+    const double radius = 10.0;
+    const double centreDistance = 10.0;
+    const double height = 10.0;
+    const double lensArea = 2.0 * radius * radius * std::acos(centreDistance / (2.0 * radius))
+        - 0.5 * centreDistance * std::sqrt(4.0 * radius * radius - centreDistance * centreDistance);
+    const double unionArea = 2.0 * std::numbers::pi * radius * radius - lensArea;
+    const double unionVolume = unionArea * height;
+    const double sumVolume = 2.0 * std::numbers::pi * radius * radius * height;
+
+    const double toolVolume = volumeOf(pad->AddSubShape.getShape().getShape());
+    const double previewVolume = volumeOf(pad->PreviewShape.getShape().getShape());
+    const double finalVolume = volumeOf(pad->Shape.getValue());
+
+    EXPECT_NEAR(toolVolume, unionVolume, 1e-3);
+    EXPECT_NEAR(previewVolume, unionVolume, 1e-3);
+    EXPECT_NEAR(finalVolume, unionVolume, 1e-3);
+    EXPECT_LT(toolVolume, sumVolume);
+}
 
 TEST_F(PadTest, TestMidPlaneTwoLength)
 {
