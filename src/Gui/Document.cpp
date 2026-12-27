@@ -3272,72 +3272,29 @@ bool checkCanonicalPath(const std::vector<SaveEntry>& selected)
     return ret == QMessageBox::Yes;
 }
 
-enum class SaveAsSelectionStatus
-{
-    Selected,
-    Cancelled,
-    Unavailable
-};
-
-struct SaveAsSelection
-{
-    SaveAsSelectionStatus status {SaveAsSelectionStatus::Cancelled};
-    QString fileName;
-};
-
-enum class SaveAsExecutionStatus
-{
-    Saved,
-    Pending,
-    Failed,
-    Unavailable
-};
-
 bool saveAsTarget(const SaveEntry& target, Document::PendingLaneCloseKind closeAfter);
+}  // namespace
 
-SaveAsSelection selectSaveAsFileName(const SaveEntry& target)
+#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
+namespace Gui::Test
 {
-    QString suggestedName;
-    {
-        auto access = target.handle.admit(target.identity);
-        if (!access) {
-            reportSaveDocumentUnavailable("Cannot save document", target.name);
-            return {SaveAsSelectionStatus::Unavailable, {}};
-        }
-        auto* document = access->document();
-        suggestedName = QString::fromUtf8(document->FileName.getValue());
-        if (suggestedName.isEmpty()) {
-            suggestedName = QString::fromUtf8(document->Label.getValue());
-        }
+GuiExport bool canonicalPathCheckForTesting(App::Document* document)
+{
+    std::vector<std::string> names;
+    if (document) {
+        names.emplace_back(document->getName());
     }
-    if (suggestedName.endsWith(QStringLiteral(".FCBak"), Qt::CaseInsensitive)) {
-        suggestedName.chop(QStringLiteral(".FCBak").size());
-        if (!suggestedName.endsWith(QStringLiteral(".FCStd"), Qt::CaseInsensitive)) {
-            suggestedName += QStringLiteral(".FCStd");
-        }
+    std::vector<SaveEntry> entries;
+    if (!prepareSaveEntries(names, entries)) {
+        return false;
     }
-
-    QPointer<MainWindow> receiver = getMainWindow();
-    if (!receiver) {
-        return {SaveAsSelectionStatus::Cancelled, {}};
-    }
-    receiver->showMessage(QObject::tr("Save document under new filename…"));
-    const QString exe = qApp->applicationName();
-    const QString fn = FileDialog::getSaveFileName(
-        receiver.data(),
-        QObject::tr("Save %1 Document").arg(exe),
-        suggestedName,
-        FileDialog::FilterList {{QObject::tr("%1 document").arg(exe), {"*.FCStd"}}}
-    );
-    if (fn.isEmpty()) {
-        if (receiver) {
-            receiver->showMessage(QObject::tr("Saving aborted"), 2000);
-        }
-        return {SaveAsSelectionStatus::Cancelled, {}};
-    }
-    return {SaveAsSelectionStatus::Selected, fn};
+    return checkCanonicalPath(entries);
 }
+}  // namespace Gui::Test
+#endif
 
+namespace
+{
 bool askIfSavingFailedForTarget(const SaveEntry& target, const QString& error)
 {
     QPointer<MainWindow> receiver = getMainWindow();
@@ -3364,132 +3321,12 @@ bool askIfSavingFailedForTarget(const SaveEntry& target, const QString& error)
         return false;
     }
     if (ret == QMessageBox::Yes) {
-        if (!target.handle.admit(target.identity)) {
-            reportSaveDocumentUnavailable("Cannot save document", target.name);
-            return false;
-        }
         return saveAsTarget(target, Document::PendingLaneCloseKind::None);
     }
     return false;
 }
 
-SaveAsExecutionStatus executeSaveAs(const SaveEntry& target,
-                                    const QString& fn,
-                                    const Document::PendingLaneCloseKind closeAfter)
-{
-    const std::string nativePath = fn.toUtf8().constData();
-    try {
-        auto access = target.handle.admit(target.identity);
-        if (!access) {
-            reportSaveDocumentUnavailable("Cannot save document", target.name);
-            return SaveAsExecutionStatus::Unavailable;
-        }
-        auto* appDocument = access->document();
-        auto* guiDocument = Application::Instance->getDocument(appDocument);
-        if (!guiDocument) {
-            reportSaveDocumentUnavailable("Cannot save document", target.name);
-            return SaveAsExecutionStatus::Unavailable;
-        }
-
-        // save as new file name
-        Gui::WaitCursor wc;
-        if (appDocument->executionLane()) {
-            if (documentExecutionLaneBusy(*appDocument)) {
-                App::DocumentCommandSubmitOutcome busy;
-                busy.result = App::DocumentCommandSubmitResult::Busy;
-                busy.diagnostic = "document execution lane is busy";
-                reportDocumentCommandSubmitBlocked(*appDocument, busy);
-                return SaveAsExecutionStatus::Failed;
-            }
-            const auto outcome = submitDocumentSaveAs(
-                *appDocument,
-                nativePath,
-                true
-            );
-            if (!outcome.accepted()) {
-                reportDocumentCommandSubmitBlocked(*appDocument, outcome);
-                return SaveAsExecutionStatus::Failed;
-            }
-            scheduleSaveCommandCompletion(
-                target.name.c_str(),
-                appDocument->executionHandle().identity(),
-                outcome.commandId
-            );
-            reportDocumentSaveAdmitted(*appDocument);
-            // Admission is not completion. Record the close to re-issue only
-            // after the lane Save As reaches a terminal state (B3 / N2).
-            // Do not read FileName here; the lane writes it when the save finishes (N9).
-            if (closeAfter != Document::PendingLaneCloseKind::None) {
-                guiDocument->setPendingLaneCloseAfterSave(closeAfter);
-            }
-            return SaveAsExecutionStatus::Pending;
-        }
-        const auto saveOutcome =
-            appDocument->saveAsWithOutcome(nativePath.c_str(), true);
-        if (!saveOutcome.succeeded()) {
-            throw Base::RuntimeError(
-                saveOutcome.message.empty()
-                    ? "The document could not be saved under the requested path"
-                    : saveOutcome.message
-            );
-        }
-        // App::Document::saveAs() may modify the passed file name
-        QFileInfo fi;
-        fi.setFile(QString::fromUtf8(appDocument->FileName.getValue()));
-        access.reset();
-        if (auto* window = getMainWindow()) {
-            window->appendRecentFile(fi.filePath());
-        }
-        return SaveAsExecutionStatus::Saved;
-    }
-    catch (const Base::FileException& e) {
-        e.reportException();
-        return askIfSavingFailedForTarget(
-                   target,
-                   QString::fromUtf8(e.getTranslatedMessage().c_str())
-               )
-            ? SaveAsExecutionStatus::Saved
-            : SaveAsExecutionStatus::Failed;
-    }
-    catch (const Base::Exception& e) {
-        if (auto* window = getMainWindow()) {
-            QMessageBox::critical(
-                window,
-                QObject::tr("Saving document failed"),
-                QString::fromLatin1(e.what())
-            );
-        }
-        return SaveAsExecutionStatus::Failed;
-    }
-}
-
-bool saveAsTarget(const SaveEntry& target, const Document::PendingLaneCloseKind closeAfter)
-{
-    const auto selection = selectSaveAsFileName(target);
-    if (selection.status != SaveAsSelectionStatus::Selected) {
-        return false;
-    }
-    return executeSaveAs(target, selection.fileName, closeAfter) == SaveAsExecutionStatus::Saved;
-}
 }  // namespace
-
-#if defined(FREECAD_DOCUMENTFILEWRITER_TEST_API)
-namespace Gui::Test
-{
-GuiExport bool canonicalPathCheckForTesting(App::Document* document)
-{
-    std::vector<std::string> names;
-    if (document) {
-        names.emplace_back(document->getName());
-    }
-    std::vector<SaveEntry> entries;
-    if (!prepareSaveEntries(names, entries)) {
-        return false;
-    }
-    return checkCanonicalPath(entries);
-}
-}  // namespace Gui::Test
-#endif
 
 bool Document::askIfSavingFailed(const QString& error)
 {
@@ -3769,12 +3606,166 @@ bool Document::save()
     }
 }
 
+namespace
+{
+enum class SaveAsExecutionStatus
+{
+    Saved,
+    Pending,
+    Failed,
+    Unavailable
+};
+
+QString saveAsSuggestedName(const App::Document& document)
+{
+    QString name = QString::fromUtf8(document.FileName.getValue());
+    if (name.isEmpty()) {
+        name = QString::fromUtf8(document.Label.getValue());
+    }
+    if (name.endsWith(QStringLiteral(".FCBak"), Qt::CaseInsensitive)) {
+        name.chop(QStringLiteral(".FCBak").size());
+        if (!name.endsWith(QStringLiteral(".FCStd"), Qt::CaseInsensitive)) {
+            name += QStringLiteral(".FCStd");
+        }
+    }
+
+    return name;
+}
+
+QString chooseSaveAsFileName(const QString& name)
+{
+    QPointer<MainWindow> receiver = getMainWindow();
+    if (!receiver) {
+        return {};
+    }
+    receiver->showMessage(QObject::tr("Save document under new filename…"));
+    QString exe = qApp->applicationName();
+    QString fn = FileDialog::getSaveFileName(
+        receiver.data(),
+        QObject::tr("Save %1 Document").arg(exe),
+        name,
+        FileDialog::FilterList {{QObject::tr("%1 document").arg(exe), {"*.FCStd"}}}
+    );
+    if (fn.isEmpty()) {
+        if (receiver) {
+            receiver->showMessage(QObject::tr("Saving aborted"), 2000);
+        }
+        return {};
+    }
+    return fn;
+}
+
+SaveAsExecutionStatus executeSaveAs(const SaveEntry& target,
+                                    const QString& fn,
+                                    const Document::PendingLaneCloseKind closeAfter)
+{
+    if (!fn.isEmpty()) {
+        const std::string nativePath = fn.toUtf8().constData();
+        try {
+            auto access = target.handle.admit(target.identity);
+            if (!access) {
+                reportSaveDocumentUnavailable("Cannot save document", target.name);
+                return SaveAsExecutionStatus::Unavailable;
+            }
+            auto* appDocument = access->document();
+            auto* guiDocument = Application::Instance->getDocument(appDocument);
+            if (!guiDocument) {
+                reportSaveDocumentUnavailable("Cannot save document", target.name);
+                return SaveAsExecutionStatus::Unavailable;
+            }
+
+            // save as new file name
+            Gui::WaitCursor wc;
+            if (appDocument->executionLane()) {
+                if (documentExecutionLaneBusy(*appDocument)) {
+                    App::DocumentCommandSubmitOutcome busy;
+                    busy.result = App::DocumentCommandSubmitResult::Busy;
+                    busy.diagnostic = "document execution lane is busy";
+                    reportDocumentCommandSubmitBlocked(*appDocument, busy);
+                    return SaveAsExecutionStatus::Failed;
+                }
+                const auto outcome = submitDocumentSaveAs(
+                    *appDocument, nativePath, true);
+                if (!outcome.accepted()) {
+                    reportDocumentCommandSubmitBlocked(*appDocument, outcome);
+                    return SaveAsExecutionStatus::Failed;
+                }
+                scheduleSaveCommandCompletion(
+                    target.name.c_str(),
+                    appDocument->executionHandle().identity(),
+                    outcome.commandId);
+                reportDocumentSaveAdmitted(*appDocument);
+                // Admission is not completion. Record the close to re-issue only
+                // after the lane Save As reaches a terminal state (B3 / N2).
+                // Do not read FileName here; the lane writes it when the save finishes (N9).
+                if (closeAfter != Document::PendingLaneCloseKind::None) {
+                    guiDocument->setPendingLaneCloseAfterSave(closeAfter);
+                }
+                return SaveAsExecutionStatus::Pending;
+            }
+            const auto saveOutcome =
+                appDocument->saveAsWithOutcome(nativePath.c_str(), true);
+            if (!saveOutcome.succeeded()) {
+                throw Base::RuntimeError(
+                    saveOutcome.message.empty()
+                        ? "The document could not be saved under the requested path"
+                        : saveOutcome.message);
+            }
+            // App::Document::saveAs() may modify the passed file name
+            QFileInfo fi;
+            fi.setFile(QString::fromUtf8(appDocument->FileName.getValue()));
+            access.reset();
+            if (auto* window = getMainWindow()) {
+                window->appendRecentFile(fi.filePath());
+            }
+            return SaveAsExecutionStatus::Saved;
+        }
+        catch (const Base::FileException& e) {
+            e.reportException();
+            return askIfSavingFailedForTarget(
+                       target,
+                       QString::fromUtf8(e.getTranslatedMessage().c_str())
+                   )
+                ? SaveAsExecutionStatus::Saved
+                : SaveAsExecutionStatus::Failed;
+        }
+        catch (const Base::Exception& e) {
+            if (auto* window = getMainWindow()) {
+                QMessageBox::critical(
+                    window,
+                    QObject::tr("Saving document failed"),
+                    QString::fromLatin1(e.what())
+                );
+            }
+            return SaveAsExecutionStatus::Failed;
+        }
+    }
+    return SaveAsExecutionStatus::Failed;
+}
+
+bool saveAsTarget(const SaveEntry& target, const Document::PendingLaneCloseKind closeAfter)
+{
+    QString suggestedName;
+    {
+        auto access = target.handle.admit(target.identity);
+        if (!access) {
+            reportSaveDocumentUnavailable("Cannot save document", target.name);
+            return false;
+        }
+        suggestedName = saveAsSuggestedName(*access->document());
+    }
+    const QString fileName = chooseSaveAsFileName(suggestedName);
+    return executeSaveAs(target, fileName, closeAfter) == SaveAsExecutionStatus::Saved;
+}
+}  // namespace
+
 /// Save the document under a new file name
 bool Document::saveAs(const PendingLaneCloseKind closeAfter)
 {
     const std::string targetName = getDocument()->getName();
     std::vector<SaveEntry> targetEntries;
     if (!prepareSaveEntries({targetName}, targetEntries)) {
+        reportSaveDocumentUnavailable("Cannot save document", targetName);
         return false;
     }
     const SaveEntry target = std::move(targetEntries.front());
@@ -3848,18 +3839,12 @@ void Document::saveAll()
             // cyclic dependency), so refresh the flag before choosing a save path.
             entry.mustExecute = doc->mustExecute();
             if (!doc->isSaved()) {
+                const QString suggestedName = saveAsSuggestedName(*doc);
                 access.reset();
-                const auto selection = selectSaveAsFileName(entry);
-                if (selection.status == SaveAsSelectionStatus::Cancelled) {
-                    break;
-                }
-                if (selection.status == SaveAsSelectionStatus::Unavailable) {
-                    ++skippedSaves;
-                    continue;
-                }
+                const QString fileName = chooseSaveAsFileName(suggestedName);
                 const auto outcome = executeSaveAs(
                     entry,
-                    selection.fileName,
+                    fileName,
                     PendingLaneCloseKind::None
                 );
                 if (outcome == SaveAsExecutionStatus::Failed) {

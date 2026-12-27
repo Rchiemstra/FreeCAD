@@ -2384,17 +2384,23 @@ TEST_F(CloseAllDocumentsTest, saveAllCyclicPromptRevalidatesClosedAndReplacedDoc
 
 TEST_F(CloseAllDocumentsTest, saveAllChooserRevalidatesClosedAndReplacedDependency)
 {
+    auto* pending = createDocument("SaveAllChooserA0Pending");
     auto* unsaved = createSynchronousDocument("SaveAllChooserClosing");
     auto* before = createSynchronousDocument("SaveAllChooserAlpha");
     auto* after = createSynchronousDocument("SaveAllChooserZulu");
+    ASSERT_NE(pending, nullptr);
     ASSERT_NE(unsaved, nullptr);
     ASSERT_NE(before, nullptr);
     ASSERT_NE(after, nullptr);
+    modifyDocument(pending);
+    pending->Label.setValue("pending-backup.FCBak");
+    ASSERT_NE(pending->executionLane(), nullptr);
     saveBaseline(before);
     saveBaseline(after);
     unsaved->getObject("UnsavedFeature")->Label.setValue("unsaved chooser edit");
     before->getObject("UnsavedFeature")->Label.setValue("before chooser edit");
     after->getObject("UnsavedFeature")->Label.setValue("after chooser edit");
+    pending->purgeTouched();
     unsaved->purgeTouched();
     before->purgeTouched();
     after->purgeTouched();
@@ -2411,6 +2417,7 @@ TEST_F(CloseAllDocumentsTest, saveAllChooserRevalidatesClosedAndReplacedDependen
     App::Document* replacement = nullptr;
     SaveErrorCapture errorLog;
     int fileDialogs = 0;
+    const QString pendingPath = directory.filePath("save-all-pending.FCStd");
     {
         SavePromptHandler prompt(
             [](int, QMessageBox*) { ADD_FAILURE() << "Unexpected save confirmation prompt"; },
@@ -2422,6 +2429,15 @@ TEST_F(CloseAllDocumentsTest, saveAllChooserRevalidatesClosedAndReplacedDependen
                     return;
                 }
                 ++fileDialogs;
+                if (fileDialogs == 1) {
+                    EXPECT_EQ(
+                        QFileInfo(file->selectedFiles().value(0)).fileName(),
+                        QStringLiteral("pending-backup.FCStd")
+                    );
+                    file->selectFile(pendingPath);
+                    dialog->accept();
+                    return;
+                }
                 for (const auto& gate : {beforeGate, afterGate}) {
                     std::lock_guard lock(gate->mutex);
                     EXPECT_EQ(gate->activeAccesses, 0u);
@@ -2454,7 +2470,10 @@ TEST_F(CloseAllDocumentsTest, saveAllChooserRevalidatesClosedAndReplacedDependen
         Gui::Document::saveAll();
     }
 
-    EXPECT_EQ(fileDialogs, 1);
+    EXPECT_EQ(fileDialogs, 2);
+    ASSERT_TRUE(waitForLaneIdle(pending->executionLane()));
+    EXPECT_TRUE(QFileInfo::exists(pendingPath));
+    EXPECT_FALSE(Gui::Application::Instance->getDocument(pending)->isModified());
     EXPECT_FALSE(beforeGui->isModified()) << errorLog.errors;
     EXPECT_FALSE(afterGui->isModified()) << errorLog.errors;
     ASSERT_NE(replacement, nullptr);
@@ -2544,17 +2563,17 @@ TEST_F(CloseAllDocumentsTest, saveAllStopsWhenSaveAsFails)
     ASSERT_NE(failingGui, nullptr);
     ASSERT_NE(remainingGui, nullptr);
 
-    const QString readOnlyDir = directory.filePath("readonly-save-as-dir");
-    ASSERT_TRUE(QDir().mkdir(readOnlyDir));
-    const auto dirPermissions = QFile::permissions(readOnlyDir);
-    const auto restoreDirPermissions = qScopeGuard(
-        [readOnlyDir, dirPermissions] { QFile::setPermissions(readOnlyDir, dirPermissions); }
+    const QString badPath = directory.filePath("save-as-failure.FCStd");
+    {
+        QFile existing(badPath);
+        ASSERT_TRUE(existing.open(QIODevice::WriteOnly));
+        ASSERT_EQ(existing.write("existing destination"), qint64(20));
+    }
+    const auto badPathPermissions = QFile::permissions(badPath);
+    const auto restoreBadPathPermissions = qScopeGuard(
+        [badPath, badPathPermissions] { QFile::setPermissions(badPath, badPathPermissions); }
     );
-    ASSERT_TRUE(QFile::setPermissions(
-        readOnlyDir,
-        QFileDevice::ReadOwner | QFileDevice::ExeOwner
-    ));
-    const auto badPath = QDir(readOnlyDir).filePath("save-as-failure.FCStd");
+    ASSERT_TRUE(QFile::setPermissions(badPath, QFileDevice::ReadOwner));
     int fileDialogs = 0;
     int failurePrompts = 0;
     {
@@ -2563,6 +2582,7 @@ TEST_F(CloseAllDocumentsTest, saveAllStopsWhenSaveAsFails)
             [&](QDialog* dialog) {
                 if (auto* file = qobject_cast<QFileDialog*>(dialog)) {
                     ++fileDialogs;
+                    file->setOption(QFileDialog::DontConfirmOverwrite, true);
                     file->selectFile(badPath);
                     dialog->accept();
                     return;
