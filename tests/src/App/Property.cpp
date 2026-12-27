@@ -45,6 +45,7 @@
 
 #include <App/Application.h>
 #include <App/Document.h>
+#include <App/Enumeration.h>
 #include <App/Expression.h>
 #include <App/ObjectIdentifier.h>
 #include <App/PropertyContainer.h>
@@ -89,6 +90,60 @@ TEST(PropertyCloseAdmission, waitsForAnActiveOwnerDispatch)
     EXPECT_TRUE(App::Internal::PropertyTestCloseAdmission::wait(
         *lane, tests::scaledTimeout(5s)));
     EXPECT_TRUE(App::GetApplication().closeDocument(name.c_str()));
+}
+
+namespace
+{
+template<typename SetEnums>
+void checkEnumerationReplacement(SetEnums setEnums)
+{
+    App::Enumeration value;
+    setEnums(value, 0);
+    value.setValue(1L);
+    setEnums(value, 1);
+    EXPECT_EQ(value.getInt(), 1);
+    EXPECT_STREQ(value.getCStr(), "renamed");
+
+    setEnums(value, 2);
+    EXPECT_EQ(value.getInt(), 2);
+    EXPECT_STREQ(value.getCStr(), "renamed");
+
+    setEnums(value, 3);
+    EXPECT_EQ(value.getInt(), 0);
+    EXPECT_STREQ(value.getCStr(), "only");
+
+    setEnums(value, 4);
+    EXPECT_FALSE(value.isValid());
+    EXPECT_EQ(value.getInt(), -1);
+    EXPECT_EQ(value.getCStr(), nullptr);
+}
+}  // namespace
+
+TEST(Enumeration, SetEnumsCStringPreservesSelection)
+{
+    const char* original[] = {"first", "second", "third", nullptr};
+    const char* renamed[] = {"first", "renamed", "third", nullptr};
+    const char* moved[] = {"first", "third", "renamed", nullptr};
+    const char* shorter[] = {"only", nullptr};
+    const char* empty[] = {nullptr};
+    const char** lists[] = {original, renamed, moved, shorter, empty};
+    checkEnumerationReplacement([&](App::Enumeration& value, int index) {
+        value.setEnums(lists[index]);
+    });
+}
+
+TEST(Enumeration, SetEnumsVectorPreservesSelection)
+{
+    const std::vector<std::vector<std::string>> lists = {
+        {"first", "second", "third"},
+        {"first", "renamed", "third"},
+        {"first", "third", "renamed"},
+        {"only"},
+        {},
+    };
+    checkEnumerationReplacement([&](App::Enumeration& value, int index) {
+        value.setEnums(lists[index]);
+    });
 }
 
 TEST(PropertyLink, TestSetValues)
