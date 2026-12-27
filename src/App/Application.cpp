@@ -651,6 +651,23 @@ struct ActiveDocumentCreationReservation
 
     std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
 };
+
+std::map<std::string, Document*>::const_iterator findDocumentEntryLocked(
+    const std::map<std::string, Document*>& docMap,
+    std::string_view name
+)
+{
+    // Callers reject empty names before calling; Base::Tools::getIdentifier("") is "_".
+    const std::string key(name);
+    if (const auto pos = docMap.find(key); pos != docMap.end()) {
+        return pos;
+    }
+    const std::string cleanName = Base::Tools::getIdentifier(name);
+    if (cleanName == key) {
+        return docMap.end();
+    }
+    return docMap.find(cleanName);
+}
 }  // namespace
 
 Document* Application::newDocument(const char * proposedName, const char * proposedLabel, DocumentInitFlags CreateFlags)
@@ -1006,6 +1023,19 @@ bool Application::closeDocument(const char* name, bool* retryWhenStable)
     if (isClosingAll()) {
         return false;
     }
+    if (Base::Tools::isNullOrEmpty(name)) {
+        return false;
+    }
+    std::string resolvedName;
+    {
+        std::lock_guard lock(_collaborationServiceLifetimeMutex);
+        const auto pos = findDocumentEntryLocked(DocMap, name);
+        if (pos == DocMap.end()) {
+            return false;
+        }
+        resolvedName = pos->first;
+    }
+    name = resolvedName.c_str();
     // Resolve through registered lifetime gates before dereferencing a document.
     std::unique_ptr<DocumentCollaborationService::LifecyclePin> provisionalPin;
     std::shared_ptr<Internal::CollaborationServiceLifetimeGate> targetGate;
@@ -1352,12 +1382,11 @@ Internal::DocumentLifetimeHandle::lookup(const Application& application, std::st
     if (name.empty()) {
         return std::nullopt;
     }
-    const std::string key(name);
     std::shared_ptr<Internal::CollaborationServiceLifetimeGate> gate;
     std::string copiedName;
     {
         std::lock_guard lock(application._collaborationServiceLifetimeMutex);
-        if (const auto document = application.DocMap.find(key);
+        if (const auto document = findDocumentEntryLocked(application.DocMap, name);
             document != application.DocMap.end()) {
             Impl::resolveEntryLocked(application, *document, gate, copiedName);
         }
@@ -1559,8 +1588,11 @@ bool Application::closeAllDocuments()
 
 Document* Application::getDocument(const char *Name) const
 {
+    if (Base::Tools::isNullOrEmpty(Name)) {
+        return nullptr;
+    }
     std::lock_guard lock(_collaborationServiceLifetimeMutex);
-    const auto pos = DocMap.find(Name);
+    const auto pos = findDocumentEntryLocked(DocMap, Name);
 
     if (pos == DocMap.end())
         return nullptr;
