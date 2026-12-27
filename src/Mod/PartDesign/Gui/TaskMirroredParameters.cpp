@@ -133,8 +133,11 @@ void TaskMirroredParameters::updateUI()
 
 void TaskMirroredParameters::onSelectionChanged(const Gui::SelectionChanges& msg)
 {
-    // Handle selection ONLY when in reference selection mode
-    if (selectionMode == SelectionMode::None || msg.Type != Gui::SelectionChanges::AddSelection) {
+    if (msg.Type != Gui::SelectionChanges::AddSelection) {
+        return;
+    }
+
+    if (selectionMode == SelectionMode::None && !msg.Object.getObjectAs<App::Plane>()) {
         return;
     }
 
@@ -158,7 +161,9 @@ void TaskMirroredParameters::onSelectionChanged(const Gui::SelectionChanges& msg
         recomputeFeature();
         updateUI();
     }
-    exitSelectionMode();
+    if (selectionMode != SelectionMode::None) {
+        exitSelectionMode();
+    }
 }
 
 void TaskMirroredParameters::onPlaneChanged(int /*num*/)
