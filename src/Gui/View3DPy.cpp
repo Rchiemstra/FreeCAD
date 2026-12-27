@@ -63,6 +63,7 @@
 #include "SoFCDB.h"
 #include "SoFCOffscreenRenderer.h"
 #include "SoFCSelectionAction.h"
+#include "SoFCUnifiedSelection.h"
 #include "SoFCVectorizeSVGAction.h"
 #include "SoFCVectorizeU3DAction.h"
 #include "View3DInventor.h"
@@ -1562,6 +1563,9 @@ Py::Object View3DInventorPy::getObjectInfo(const Py::Tuple& args)
                     if (!obj) {
                         return ret;
                     }
+                    if (!SoFCUnifiedSelection::isSubObjectSelectable(obj, subname.c_str(), vp)) {
+                        return ret;
+                    }
                     if (!subname.empty()) {
                         App::ElementNamePair elementName;
                         auto sobj = App::GeoFeature::resolveElement(obj, subname.c_str(), elementName);
@@ -1672,6 +1676,9 @@ Py::Object View3DInventorPy::getObjectsInfo(const Py::Tuple& args)
                         }
                         auto obj = vpd->getObject();
                         if (!obj) {
+                            continue;
+                        }
+                        if (!SoFCUnifiedSelection::isSubObjectSelectable(obj, subname.c_str(), vp)) {
                             continue;
                         }
                         if (!subname.empty()) {
