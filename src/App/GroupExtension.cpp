@@ -210,7 +210,7 @@ bool GroupExtension::hasObject(const DocumentObject* obj, bool recursive) const
 bool GroupExtension::hasObject(
     const DocumentObject* obj,
     bool recursive,
-    bool followLinkGroups
+    bool followLinks
 ) const
 {
     if (obj == getExtendedObject()) {
@@ -236,7 +236,7 @@ bool GroupExtension::hasObject(
                 throw Base::RuntimeError(
                     "Cyclic dependencies detected: Search cannot be performed");
             }
-            if (recursive && recursiveHasObject(obj, child, history, followLinkGroups)) {
+            if (recursive && recursiveHasObject(obj, child, history, followLinks)) {
                 return true;
             }
         }
@@ -253,14 +253,11 @@ bool GroupExtension::recursiveHasObject(
     const DocumentObject* obj,
     const DocumentObject* child,
     std::vector<const DocumentObject*>& history,
-    bool followLinkGroups
+    bool followLinks
 )
 {
-    if (!followLinkGroups && child->isDerivedFrom<App::LinkGroup>()) {
-        return false;
-    }
     const auto* group = child->getExtensionByType<GroupExtension>(true);
-    const auto* link = child->getExtensionByType<LinkBaseExtension>(true);
+    const auto* link = followLinks ? child->getExtensionByType<LinkBaseExtension>(true) : nullptr;
     if (!group && !link) {
         return false;
     }
@@ -286,7 +283,7 @@ bool GroupExtension::recursiveHasObject(
             if (!subChild) {
                 continue;
             }
-            if (recursiveHasObject(obj, subChild, history, followLinkGroups)) {
+            if (recursiveHasObject(obj, subChild, history, followLinks)) {
                 return true;
             }
         }
@@ -298,7 +295,7 @@ bool GroupExtension::recursiveHasObject(
                     obj,
                     plainGroup->getExtendedObject(),
                     history,
-                    followLinkGroups
+                    followLinks
                 )) {
                 return true;
             }
@@ -308,7 +305,7 @@ bool GroupExtension::recursiveHasObject(
             if (!element) {
                 continue;
             }
-            if (element == obj || recursiveHasObject(obj, element, history, followLinkGroups)) {
+            if (element == obj || recursiveHasObject(obj, element, history, followLinks)) {
                 return true;
             }
         }

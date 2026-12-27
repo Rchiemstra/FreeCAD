@@ -99,9 +99,9 @@ public:
     virtual bool hasObject(const DocumentObject* obj, bool recursive = false) const;
     /**
      * Checks whether the object \a obj is part of this group, optionally without
-     * descending into App::LinkGroup elements.
+     * descending into links.
      */
-    bool hasObject(const DocumentObject* obj, bool recursive, bool followLinkGroups) const;
+    bool hasObject(const DocumentObject* obj, bool recursive, bool followLinks) const;
     /**
      * Checks whether this group object is a child (or sub-child if enabled)
      * of the given group object.
@@ -156,7 +156,7 @@ private:
         const DocumentObject* obj,
         const DocumentObject* child,
         std::vector<const DocumentObject*>& history,
-        bool followLinkGroups
+        bool followLinks
     );
 
     // for tracking children visibility

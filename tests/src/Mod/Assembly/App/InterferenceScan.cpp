@@ -1491,6 +1491,82 @@ TEST_F(InterferenceScanTest, linkGroupInSiblingFolderKeepsPartInScan)
     EXPECT_GE(result.counts.penetrations, 1);
 }
 
+TEST_F(InterferenceScanTest, linkToExternalGroupInSiblingFolderKeepsPartInScan)
+{
+    auto* externalGroup = freecad_cast<App::DocumentObjectGroup*>(
+        _doc->addObject("App::DocumentObjectGroup", "ExternalGroup")
+    );
+    ASSERT_NE(externalGroup, nullptr);
+    auto* folder = freecad_cast<App::DocumentObjectGroup*>(
+        _doc->addObject("App::DocumentObjectGroup", "Folder")
+    );
+    ASSERT_NE(folder, nullptr);
+    auto* linkToGroup = freecad_cast<App::Link*>(
+        _doc->addObject("App::Link", "LinkToExternalGroup")
+    );
+    ASSERT_NE(linkToGroup, nullptr);
+
+    auto* part = _doc->addObject<App::Part>("SharedPart");
+    auto* solid = makeBox(_doc, "PartBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    part->addObject(solid);
+
+    auto* other = _doc->addObject<App::Part>("OtherPart");
+    other->Placement.setValue(Base::Placement(Base::Vector3d(10, 0, 0), Base::Rotation()));
+    auto* otherSolid = makeBox(_doc, "OtherBox", Base::Vector3d(0, 0, 0), 20, 20, 20);
+    other->addObject(otherSolid);
+
+    // Part belongs both to a plain group outside the assembly and directly to
+    // the assembly. A sibling folder holds a moved App::Link to that external
+    // group so only the direct part overlaps OtherPart.
+    externalGroup->addObject(part);
+    linkToGroup->setLink(-1, externalGroup);
+    linkToGroup->LinkPlacement.setValue(
+        Base::Placement(Base::Vector3d(100, 0, 0), Base::Rotation())
+    );
+    folder->addObject(linkToGroup);
+    _assembly->addObject(folder);
+    _assembly->addObject(part);
+    _assembly->addObject(other);
+    _doc->recompute();
+
+    ASSERT_TRUE(externalGroup->hasObject(part, false));
+    ASSERT_TRUE(_assembly->hasObject(part, false));
+    ASSERT_TRUE(folder->hasObject(part, true));
+
+    auto listed = Assembly::listInterferenceComponentOccurrences(_assembly, false);
+    bool listedDirectPart = false;
+    bool listedLinkedPart = false;
+    for (const auto& occ : listed) {
+        if (occ.occurrencePrefix == "SharedPart.") {
+            listedDirectPart = true;
+        }
+        if (occ.occurrencePrefix == "Folder.LinkToExternalGroup.") {
+            listedLinkedPart = true;
+        }
+    }
+    EXPECT_TRUE(listedDirectPart);
+    EXPECT_TRUE(listedLinkedPart);
+
+    Assembly::InterferenceScanOptions options;
+    auto result = Assembly::runInterferenceScanAllVisibleComponents(_assembly, false, options);
+    ASSERT_TRUE(result.complete);
+    EXPECT_GE(result.counts.penetrations, 1);
+
+    bool sawDirectPenetration = false;
+    for (const auto& pair : result.pairs) {
+        if (pair.detection.kind != Part::InterferenceKind::Penetration) {
+            continue;
+        }
+        const auto& a = result.leaves[pair.leafIndexA].occurrenceSubName;
+        const auto& b = result.leaves[pair.leafIndexB].occurrenceSubName;
+        if ((a.rfind("SharedPart.", 0) == 0 && b.rfind("OtherPart.", 0) == 0)
+            || (b.rfind("SharedPart.", 0) == 0 && a.rfind("OtherPart.", 0) == 0)) {
+            sawDirectPenetration = true;
+        }
+    }
+    EXPECT_TRUE(sawDirectPenetration);
+}
+
 TEST_F(InterferenceScanTest, hiddenParentGroupOmitsComponentUnlessIncludeHidden)
 {
     auto* folder = freecad_cast<App::DocumentObjectGroup*>(

@@ -306,8 +306,8 @@ bool isOwnedBySiblingStructuralGroup(
             continue;
         }
         if (auto* group = sibling->getExtensionByType<App::GroupExtension>(true)) {
-            // The scan never enters an App::LinkGroup, so membership reached
-            // only through one must not suppress the object from the scan.
+            // Follow no links here: membership reached through App::Link or
+            // App::LinkGroup must not suppress a directly hosted sibling.
             if (group->hasObject(obj, false) || group->hasObject(obj, true, false)) {
                 return true;
             }
