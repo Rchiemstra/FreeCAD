@@ -2897,7 +2897,11 @@ def create_annotation(anno, ifcfile, context, history, preferences):
                 col = ifcbin.createIfcColourRgb(rgb[0], rgb[1], rgb[2])
                 cvf = ifcfile.createIfcDraughtingPredefinedCurveFont("continuous")
                 ics = ifcfile.createIfcCurveStyle("Line", cvf, None, col)
-                psa = ifcfile.createIfcPresentationStyleAssignment([ics])
+                psa = (
+                    ics
+                    if ifcfile.schema == "IFC4X3"
+                    else ifcfile.createIfcPresentationStyleAssignment([ics])
+                )
                 curvestyles[rgb] = psa
             for rep in reps:
                 isi = ifcfile.createIfcStyledItem(rep, [psa], None)

@@ -806,3 +806,8 @@ class TestArchIfc(TestArchBase.TestArchBase):
         self.assertEqual(ifc_tools.ifc_schema_name(locked_file), "IFC4X3")
         walls = locked_file.by_type("IfcWall")
         self.assertEqual([wall.Name for wall in walls], [loose_label])
+        styled_items = locked_file.by_type("IfcStyledItem")
+        self.assertTrue(styled_items)
+        self.assertTrue(
+            any(style.is_a("IfcSurfaceStyle") for item in styled_items for style in item.Styles)
+        )
