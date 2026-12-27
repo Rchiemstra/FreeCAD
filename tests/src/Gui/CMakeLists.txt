@@ -114,7 +114,10 @@ target_link_libraries(Gui_tests_run PRIVATE
 )
 
 if(TARGET MeasureGui)
-    target_sources(Gui_tests_run PRIVATE ViewProviderMeasureLifetime.cpp)
+    target_sources(Gui_tests_run PRIVATE
+        ViewProviderMeasureLifetime.cpp
+        ../Mod/Measure/Gui/TaskMeasure.cpp
+    )
     target_link_libraries(Gui_tests_run PRIVATE MeasureGui)
 endif()
 
