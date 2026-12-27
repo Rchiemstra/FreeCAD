@@ -2042,6 +2042,34 @@ TEST_F(InterferenceScanTest, emptyOrSingleComponentInvalidOptionsAndCancel)
     EXPECT_TRUE(r6.cancelled);
 }
 
+TEST_F(InterferenceScanTest, selectedPairIgnoresEarlierPartLinkToGroup)
+{
+    auto* externalGroup = _doc->addObject<App::DocumentObjectGroup>("ExternalSelectionGroup");
+    auto* earlier = _doc->addObject<App::Part>("EarlierPart");
+    auto* link = _doc->addObject<App::Link>("SelectionGroupLink");
+    auto* picked = _doc->addObject<App::Part>("PickedPart");
+    auto* other = _doc->addObject<App::Part>("OtherSelectedPart");
+    externalGroup->addObject(picked);
+    link->setLink(-1, externalGroup);
+    earlier->addObject(link);
+    _assembly->addObject(earlier);
+    _assembly->addObject(picked);
+    _assembly->addObject(other);
+    _doc->recompute();
+
+    ASSERT_TRUE(externalGroup->hasObject(picked, false));
+    ASSERT_TRUE(_assembly->hasObject(picked, false));
+    ASSERT_TRUE(earlier->hasObject(picked, true));
+
+    const auto scope
+        = Assembly::resolveInterferenceSelectionScope(_assembly, {{picked, {}}, {other, {}}});
+    ASSERT_EQ(scope.mode, Assembly::InterferenceScanScopeMode::SelectedPair);
+    EXPECT_EQ(scope.first.component, picked);
+    EXPECT_EQ(scope.first.occurrencePrefix, "PickedPart.");
+    EXPECT_EQ(scope.second.component, other);
+    EXPECT_EQ(scope.second.occurrencePrefix, "OtherSelectedPart.");
+}
+
 TEST_F(InterferenceScanTest, selectionCardinalityExactTwoSubelements)
 {
     auto* a = _doc->addObject<App::Part>("SelA");

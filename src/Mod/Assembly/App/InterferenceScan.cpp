@@ -183,6 +183,11 @@ bool isFilteredNonCollectableLeaf(const App::DocumentObject* obj)
     return false;
 }
 
+bool ownsSelection(const App::GroupExtension* group, const App::DocumentObject* selObj)
+{
+    return group->hasObject(selObj, false) || group->hasObject(selObj, true, false);
+}
+
 bool expandedLinkElementOwns(
     App::DocumentObject* element,
     App::DocumentObject* selObj
@@ -195,7 +200,7 @@ bool expandedLinkElementOwns(
         return true;
     }
     if (auto* part = freecad_cast<App::Part*>(element)) {
-        return part->hasObject(selObj, true);
+        return ownsSelection(part, selObj);
     }
     if (element->isLink()) {
         if (auto* linked = element->getLinkedObject(true)) {
@@ -203,12 +208,12 @@ bool expandedLinkElementOwns(
                 return true;
             }
             if (auto* part = freecad_cast<App::Part*>(linked)) {
-                return part->hasObject(selObj, true);
+                return ownsSelection(part, selObj);
             }
         }
     }
     if (auto* group = element->getExtensionByType<App::GroupExtension>(true)) {
-        return group->hasObject(selObj, true);
+        return ownsSelection(group, selObj);
     }
     return false;
 }
@@ -1581,13 +1586,13 @@ bool resolveAdmittedComponentOccurrence(
         bool owns = (obj == selObj);
         if (!owns) {
             if (auto* part = freecad_cast<App::Part*>(obj)) {
-                owns = part->hasObject(selObj, true);
+                owns = ownsSelection(part, selObj);
             }
             else if (auto* link = freecad_cast<App::Link*>(obj)) {
                 owns = link->getLinkedObject(true) == selObj;
             }
             else if (auto* asmLink = freecad_cast<AssemblyLink*>(obj)) {
-                owns = asmLink->hasObject(selObj, true);
+                owns = ownsSelection(asmLink, selObj);
             }
         }
         if (owns) {
