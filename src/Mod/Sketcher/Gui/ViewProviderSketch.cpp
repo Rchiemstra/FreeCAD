@@ -5767,6 +5767,18 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
 
     Gui::MenuItem menu;
     menu.setCommand("Sketcher Context");
+    const auto addCoincidentCommands = [&menu]() {
+        ParameterGrp::handle hGrp = App::GetApplication().GetParameterGroupByPath(
+            "User parameter:BaseApp/Preferences/Mod/Sketcher/Constraints"
+        );
+        if (hGrp->GetBool("UnifiedCoincident", true)) {
+            menu << "Sketcher_ConstrainCoincidentUnified";
+        }
+        else {
+            menu << "Sketcher_ConstrainCoincident"
+                 << "Sketcher_ConstrainPointOnObject";
+        }
+    };
 
     std::vector<Gui::SelectionObject> selection =
         Gui::Selection().getSelectionEx(0, Sketcher::SketchObject::getClassTypeId());
@@ -5865,8 +5877,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
                 menu << "Sketcher_ConstrainBlock";
             }
             else if (selectedConics > 1 && selectedLines == 0) {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainTangent"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainTangent"
                      << "Sketcher_ConstrainEqual";
             }
             else if (selectedConics == 1 && selectedLines == 1) {
@@ -5877,8 +5889,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
         else if (selectedEdges == 1 && selectedPoints >= 1 && !onlyOrigin) {
             menu << "Sketcher_Dimension";
             if (selectedConics == 0 && selectedBsplines == 0) {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainHorVer"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainHorVer"
                      << "Sketcher_ConstrainHorizontal"
                      << "Sketcher_ConstrainVertical";
                 if (selectedPoints == 2) {
@@ -5891,8 +5903,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
                 }
             }
             else {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainPerpendicular"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainPerpendicular"
                      << "Sketcher_ConstrainTangent";
             }
         }
@@ -5900,8 +5912,8 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
             menu << "Sketcher_Dimension";
 
             if (selectedPoints > 1) {
-                menu << "Sketcher_ConstrainCoincidentUnified"
-                     << "Sketcher_ConstrainHorVer"
+                addCoincidentCommands();
+                menu << "Sketcher_ConstrainHorVer"
                      << "Sketcher_ConstrainHorizontal"
                      << "Sketcher_ConstrainVertical";
             }
@@ -5920,7 +5932,7 @@ void ViewProviderSketch::generateContextMenu(const Gui::View3DInventorViewer* vi
             menu << "Sketcher_Dimension";
 
             if (selectedPoints == 1) {
-                menu << "Sketcher_ConstrainCoincidentUnified";
+                addCoincidentCommands();
             }
 
             menu << "Sketcher_ConstrainHorVer"
