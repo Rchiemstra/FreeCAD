@@ -706,7 +706,8 @@ void QuantitySpinBox::openFormulaDialog()
     Q_EMIT showFormulaDialog(true);
 
     Q_D(const QuantitySpinBox);
-    auto box = new Gui::Dialog::DlgExpressionInput(getPath(), getExpression(), d->unit, this);
+    auto box
+        = new Gui::Dialog::DlgExpressionInput(getPath(), getExpression(), d->unit, this, &d->displayUnit);
     if (d->checkRangeInExpression) {
         box->setRange(d->minimum, d->maximum);
     }
