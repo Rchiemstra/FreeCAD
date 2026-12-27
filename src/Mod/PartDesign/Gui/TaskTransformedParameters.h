@@ -90,6 +90,9 @@ public:
      */
     void setEnabledTransaction(bool /*unused*/);
 
+    /// Apply the Update view setting of a parent MultiTransform task to this task.
+    void setUpdateView(bool on);
+
     /// Exit the selection mode of the associated task panel
     void exitSelectionMode();
 

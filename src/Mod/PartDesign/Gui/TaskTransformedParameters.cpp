@@ -306,6 +306,11 @@ void TaskTransformedParameters::setEnabledTransaction(bool on)
     enableTransaction = on;
 }
 
+void TaskTransformedParameters::setUpdateView(bool on)
+{
+    onUpdateView(on);
+}
+
 bool TaskTransformedParameters::isEnabledTransaction() const
 {
     return enableTransaction;

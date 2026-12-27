@@ -18,6 +18,7 @@ from Test.GuiRecompute import (
     _settle_presentation,
     close_document,
     recompute_document,
+    scaled_timeout,
 )
 
 
@@ -374,3 +375,357 @@ class TestCommandRecomputeGui(unittest.TestCase):
                 _settle_presentation(doc, 10)
         finally:
             self._close_document(doc)
+
+    def testMultiTransformUpdateView(self):
+        def shape_signature(shape):
+            box = shape.BoundBox
+            return (
+                round(shape.Volume, 6),
+                round(box.XMin, 6),
+                round(box.YMin, 6),
+                round(box.ZMin, 6),
+                round(box.XMax, 6),
+                round(box.YMax, 6),
+                round(box.ZMax, 6),
+            )
+
+        class RecomputeObserver:
+            def __init__(self, doc_name):
+                self.doc_name = doc_name
+                self.submitted = 0
+                self.recomputed = 0
+                self.on_event = None
+
+            def slotBeforeRecomputeDocument(self, doc):
+                if doc.Name != self.doc_name:
+                    return
+                self.submitted += 1
+                if self.on_event is not None:
+                    self.on_event()
+
+            def slotRecomputedDocument(self, doc):
+                if doc.Name != self.doc_name:
+                    return
+                self.recomputed += 1
+                if self.on_event is not None:
+                    self.on_event()
+
+        def failure_timer(loop):
+            timer = QtCore.QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(loop.quit)
+            timer.start(max(1, int(scaled_timeout(30.0) * 1000)))
+            return timer
+
+        def wait_for_observer_event(observer, counter, baseline, trigger, message):
+            loop = QtCore.QEventLoop()
+
+            def on_event():
+                if getattr(observer, counter) > baseline:
+                    loop.quit()
+
+            observer.on_event = on_event
+            timeout = failure_timer(loop)
+            try:
+                trigger()
+                if getattr(observer, counter) <= baseline:
+                    loop.exec()
+            finally:
+                timeout.stop()
+                timeout.deleteLater()
+                observer.on_event = None
+            if getattr(observer, counter) <= baseline:
+                self.fail(message)
+
+        def check_update_view(disable_before_open, scaled=False):
+            doc = None
+            try:
+                doc, body = self._new_body("MultiTransformUpdateView")
+                sketch = self._add_sketch(doc, body, "Profile", _rectangle(0, 0, 10, 10))
+                recompute_document(doc)
+                pad = body.newObject("PartDesign::Pad", "Pad")
+                pad.Profile = sketch
+                pad.Length = 1.0
+                recompute_document(doc)
+                if scaled:
+                    child = body.newObject("PartDesign::Scaled", "Scale")
+                else:
+                    child = body.newObject("PartDesign::LinearPattern", "Pattern")
+                    child.Direction = (sketch, ["H_Axis"])
+                    child.Length = 30.0
+                    child.Occurrences = 2
+                multi = body.newObject("PartDesign::MultiTransform", "MultiTransform")
+                multi.Originals = [pad]
+                multi.Transformations = [child]
+                body.Tip = multi
+                recompute_document(doc)
+                self.assertTrue(multi.Shape.isValid())
+                self.assertAlmostEqual(multi.Shape.Volume, 800.0 if scaled else 200.0, places=3)
+                before_signature = shape_signature(multi.Shape)
+
+                Gui.Selection.clearSelection()
+                Gui.activeDocument().setEdit(multi.Name)
+                self.assertTrue(Gui.Control.activeDialog())
+                task = next(
+                    widget
+                    for widget in Gui.Control.activeTaskDialog().getDialogContent()
+                    if widget.findChild(QtGui.QCheckBox, "checkBoxUpdateView") is not None
+                )
+                update = task.findChild(QtGui.QCheckBox, "checkBoxUpdateView")
+                self.assertIsNotNone(update)
+                self.assertTrue(update.isChecked())
+                features = task.findChild(QtGui.QListWidget, "listTransformFeatures")
+                self.assertIsNotNone(features)
+                if disable_before_open:
+                    update.setChecked(False)
+                features.setCurrentRow(0)
+                features.activated.emit(features.model().index(0, 0))
+                sub = task.findChild(QtGui.QWidget, "subFeatureWidget")
+                self.assertIsNotNone(sub)
+                placeholder = (
+                    sub if scaled else sub.findChild(QtGui.QWidget, "parametersWidgetPlaceholder")
+                )
+                self.assertIsNotNone(placeholder)
+                spin = placeholder.findChild(QtGui.QSpinBox, "spinOccurrences")
+                self.assertIsNotNone(spin)
+                if scaled:
+                    factor = placeholder.findChild(QtGui.QWidget, "spinFactor")
+                    self.assertIsNotNone(factor)
+                    observer = RecomputeObserver(doc.Name)
+                    App.addDocumentObserver(observer)
+                    try:
+                        self.assertTrue(factor.setProperty("rawValue", 3.0))
+                        self.assertAlmostEqual(factor.property("rawValue"), 3.0)
+                        self.assertEqual(spin.text(), "2")
+                        spin.stepUp()
+                        self.assertEqual(spin.text(), "3")
+                        self.assertEqual(observer.submitted, 0)
+                        self.assertEqual(observer.recomputed, 0)
+                        self.assertEqual(shape_signature(multi.Shape), before_signature)
+                        self.assertAlmostEqual(child.Factor, 3.0)
+                        self.assertEqual(child.Occurrences, 3)
+                        wait_for_observer_event(
+                            observer,
+                            "recomputed",
+                            observer.recomputed,
+                            lambda: Gui.Control.activeTaskDialog().accept(),
+                            "timed out waiting for the accepted scale recompute",
+                        )
+                        self.assertAlmostEqual(child.Factor, 3.0)
+                        self.assertEqual(child.Occurrences, 3)
+                        self.assertTrue(multi.Shape.isValid())
+                        self.assertAlmostEqual(multi.Shape.Volume, 2700.0, places=3)
+                    finally:
+                        App.removeDocumentObserver(observer)
+                    return
+                timers = [
+                    candidate
+                    for candidate in task.findChildren(QtCore.QTimer)
+                    if candidate.isSingleShot()
+                    and "TaskPatternParameters"
+                    in candidate.parent().metaObject().className()
+                ]
+                self.assertEqual(len(timers), 1)
+                timer = timers[0]
+                self.assertGreater(timer.interval(), 0)
+                observer = RecomputeObserver(doc.Name)
+                App.addDocumentObserver(observer)
+                try:
+                    submitted_before = observer.submitted
+                    if not disable_before_open:
+                        spin.stepUp()
+                        self.assertTrue(timer.isActive(), "enabled edit did not schedule a preview")
+                        update.setChecked(False)
+                        self.assertFalse(
+                            timer.isActive(), "disabling updates did not cancel preview"
+                        )
+                    self.assertFalse(update.isChecked())
+                    spin.stepUp()
+                    expected_occurrences = 3 if disable_before_open else 4
+                    self.assertEqual(child.Occurrences, expected_occurrences)
+                    self.assertFalse(timer.isActive(), "blocked edit scheduled a preview")
+                    self.assertEqual(
+                        observer.submitted,
+                        submitted_before,
+                        "child recompute was submitted while Update view was off",
+                    )
+                    self.assertEqual(observer.recomputed, 0)
+                    self.assertEqual(shape_signature(multi.Shape), before_signature)
+
+                    recomputed_before = observer.recomputed
+                    wait_for_observer_event(
+                        observer,
+                        "recomputed",
+                        recomputed_before,
+                        lambda: update.setChecked(True),
+                        "timed out waiting for the document recompute",
+                    )
+                    self.assertEqual(observer.submitted, submitted_before + 1)
+                    self.assertEqual(observer.recomputed, recomputed_before + 1)
+                    self.assertTrue(update.isChecked())
+                    self.assertTrue(multi.Shape.isValid())
+                    self.assertNotEqual(shape_signature(multi.Shape), before_signature)
+                    self.assertAlmostEqual(
+                        multi.Shape.Volume, expected_occurrences * 100.0, places=3
+                    )
+                finally:
+                    App.removeDocumentObserver(observer)
+            finally:
+                if doc is not None:
+                    _settle_presentation(doc, 30)
+                    if Gui.Control.activeDialog():
+                        Gui.Control.closeDialog(Gui.getDocument(doc.Name))
+                        _settle_presentation(doc, 30)
+                self._close_document(doc)
+
+        for disable_before_open in (True, False):
+            with self.subTest(disable_before_open=disable_before_open):
+                check_update_view(disable_before_open)
+
+        with self.subTest(transform="scale", disable_before_open=True):
+            check_update_view(True, scaled=True)
+
+        def check_reference_selection(kind):
+            doc = None
+            try:
+                doc, body = self._new_body("MultiTransformReference")
+                sketch = self._add_sketch(doc, body, "Profile", _rectangle(0, 0, 10, 10))
+                recompute_document(doc)
+                pad = body.newObject("PartDesign::Pad", "Pad")
+                pad.Profile = sketch
+                pad.Length = 1.0
+                recompute_document(doc)
+                if kind == "pattern":
+                    child = body.newObject("PartDesign::LinearPattern", "Pattern")
+                    child.Direction = (sketch, ["H_Axis"])
+                    child.Length = 30.0
+                    child.Occurrences = 2
+                    combo_name, element = "comboDirection", "Edge1"
+                else:
+                    child = body.newObject("PartDesign::Mirrored", "Mirror")
+                    child.MirrorPlane = (sketch, ["V_Axis"])
+                    combo_name, element = "comboPlane", "Face1"
+                multi = body.newObject("PartDesign::MultiTransform", "MultiTransform")
+                multi.Originals = [pad]
+                multi.Transformations = [child]
+                body.Tip = multi
+                recompute_document(doc)
+
+                Gui.Selection.clearSelection()
+                Gui.activeDocument().setEdit(multi.Name)
+                task = next(
+                    widget
+                    for widget in Gui.Control.activeTaskDialog().getDialogContent()
+                    if widget.findChild(QtGui.QCheckBox, "checkBoxUpdateView") is not None
+                )
+                update = task.findChild(QtGui.QCheckBox, "checkBoxUpdateView")
+                features = task.findChild(QtGui.QListWidget, "listTransformFeatures")
+                observer = RecomputeObserver(doc.Name)
+                App.addDocumentObserver(observer)
+                try:
+                    # Cover re-enabling with no child task open.
+                    update.setChecked(False)
+                    multi.touch()
+                    wait_for_observer_event(
+                        observer,
+                        "recomputed",
+                        observer.recomputed,
+                        lambda: update.setChecked(True),
+                        "timed out waiting for the parent preview",
+                    )
+                    features.setCurrentRow(0)
+                    features.activated.emit(features.model().index(0, 0))
+                    sub = task.findChild(QtGui.QWidget, "subFeatureWidget")
+                    combo = sub.findChild(QtGui.QComboBox, combo_name)
+                    self.assertIsNotNone(combo)
+                    # ComboLinks uses -3 for the explicit Select reference action.
+                    reference_index = combo.findData(-3)
+                    self.assertGreaterEqual(reference_index, 0)
+
+                    def request_reference():
+                        combo.setCurrentIndex(reference_index)
+                        combo.activated[int].emit(reference_index)
+
+                    def select_reference(subname):
+                        Gui.Selection.addSelection(doc.Name, pad.Name, subname)
+
+                    def enter_reference_selection():
+                        if kind == "mirror":
+                            # Entering mirror selection requests a preview. Touch the
+                            # parent so this is a real recompute even on the baseline.
+                            multi.touch()
+                            wait_for_observer_event(
+                                observer,
+                                "recomputed",
+                                observer.recomputed,
+                                request_reference,
+                                "timed out entering mirror reference selection",
+                            )
+                        else:
+                            request_reference()
+
+                    enter_reference_selection()
+                    multi.touch()
+                    wait_for_observer_event(
+                        observer,
+                        "recomputed",
+                        observer.recomputed,
+                        lambda: select_reference(element),
+                        "timed out waiting for the reference preview",
+                    )
+                    selected = child.Direction if kind == "pattern" else child.MirrorPlane
+                    self.assertEqual(selected[0], pad)
+                    self.assertIn(element, selected[1])
+
+                    if kind == "mirror":
+                        submitted_before = observer.submitted
+                        recomputed_before = observer.recomputed
+                        update.setChecked(False)
+                        request_reference()
+                    else:
+                        enter_reference_selection()
+                        update.setChecked(False)
+                    next_element = "Edge2" if kind == "pattern" else "Face2"
+                    select_reference(next_element)
+                    selected = child.Direction if kind == "pattern" else child.MirrorPlane
+                    self.assertEqual(selected[0], pad)
+                    self.assertIn(next_element, selected[1])
+
+                    if kind == "mirror":
+                        self.assertEqual(observer.submitted, submitted_before)
+                        self.assertEqual(observer.recomputed, recomputed_before)
+
+                        # Leave the chooser on its empty Select reference entry.
+                        saved_reference = (selected[0], tuple(selected[1]))
+                        request_reference()
+                        self.assertEqual(combo.itemData(combo.currentIndex()), -3)
+                        self.assertEqual(observer.submitted, submitted_before)
+                        self.assertEqual(observer.recomputed, recomputed_before)
+
+                        def enable_with_empty_reference():
+                            update.setChecked(True)
+                            current = child.MirrorPlane
+                            self.assertEqual((current[0], tuple(current[1])), saved_reference)
+
+                        wait_for_observer_event(
+                            observer,
+                            "recomputed",
+                            recomputed_before,
+                            enable_with_empty_reference,
+                            "timed out re-enabling the mirror preview",
+                        )
+                        self.assertEqual(observer.submitted, submitted_before + 1)
+                        self.assertEqual(observer.recomputed, recomputed_before + 1)
+                finally:
+                    App.removeDocumentObserver(observer)
+            finally:
+                if doc is not None:
+                    _settle_presentation(doc, 30)
+                    if Gui.Control.activeDialog():
+                        Gui.Control.closeDialog(Gui.getDocument(doc.Name))
+                        _settle_presentation(doc, 30)
+                self._close_document(doc)
+
+        for kind in ("pattern", "mirror"):
+            with self.subTest(reference_kind=kind):
+                check_reference_selection(kind)
