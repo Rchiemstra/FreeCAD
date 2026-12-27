@@ -65,16 +65,6 @@ void requireGlobalTransactionOwner()
     }
 }
 
-auto admitDocuments(Application& application)
-{
-    std::vector<std::unique_ptr<Internal::DocumentLifetimeAdmission>> admissions;
-    for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(application)) {
-        if (auto admission = handle.admit()) {
-            admissions.push_back(std::move(admission));
-        }
-    }
-    return admissions;
-}
 void logTransactionDescription(const char* action, const std::string& name, const char* suffix = "")
 {
     FC_LOG(action << " '" << name << "'" << suffix);
@@ -262,8 +252,16 @@ void Application::setTransactionDescription(int tid, const TransactionDescriptio
     if (previous) {
         // Callbacks must run outside the map lock. Only replace the same
         // description afterwards; a close or newer rename must not be undone.
-        for (const auto& admission : admitDocuments(*this)) {
-            admission->document()->renameTransaction(desc.name.name, tid);
+        for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(*this)) {
+            auto admission = handle.admit();
+            if (!admission) {
+                continue;
+            }
+            auto* document = admission->document();
+            if (document->getBookedTransactionID() != tid) {
+                continue;
+            }
+            document->renameTransaction(desc.name.name, tid);
         }
         std::lock_guard<std::mutex> lock(_transactionStateMutex);
         auto found = _activeTransactionDescriptions.find(tid);
@@ -291,8 +289,16 @@ void Application::setTransactionName(int tid, const TransactionName& name)
         found->second.name = name;
     }
     logTransactionDescription("transaction rename to", name.name);
-    for (const auto& admission : admitDocuments(*this)) {
-        admission->document()->renameTransaction(name.name, tid);
+    for (const auto& handle : Internal::DocumentLifetimeHandle::snapshot(*this)) {
+        auto admission = handle.admit();
+        if (!admission) {
+            continue;
+        }
+        auto* document = admission->document();
+        if (document->getBookedTransactionID() != tid) {
+            continue;
+        }
+        document->renameTransaction(name.name, tid);
     }
 }
 

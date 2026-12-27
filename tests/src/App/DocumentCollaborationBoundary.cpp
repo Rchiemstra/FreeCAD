@@ -1799,6 +1799,10 @@ TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionLookupRenameAndC
     EXPECT_EQ(application.transactionInitiator(id), document());
     EXPECT_EQ(application.getTransactionName(id), "draft");
     EXPECT_TRUE(application.transactionTmpName(id));
+    ASSERT_EQ(document()->setActiveTransaction(
+                  App::TransactionName {.name = "draft", .temporary = true}, id),
+              id);
+    EXPECT_EQ(document()->getBookedTransactionID(), id);
     {
         App::ScopedDocumentMutation blocked(*document());
         EXPECT_THROW(application.setTransactionDescription(id, final), Base::RuntimeError);
@@ -1833,6 +1837,275 @@ TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionLookupRenameAndC
     EXPECT_NE(contents.find("transaction rename to 'final'"), std::string::npos);
     EXPECT_NE(contents.find("close transaction 'final' 1"), std::string::npos);
     EXPECT_NE(contents.find("close transaction 'committed' 0"), std::string::npos);
+}
+
+namespace
+{
+
+void expectTransactionRenameObserverClosesUnrelatedAndNextDocument(bool viaDescription)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument unrelated("aaRenameObserverUnrelated1065");
+    ScopedApplicationDocument first("bbRenameObserverFirst1065");
+    ScopedApplicationDocument next("ccRenameObserverNext1065");
+    ASSERT_NE(unrelated.document, nullptr);
+    ASSERT_NE(first.document, nullptr);
+    ASSERT_NE(next.document, nullptr);
+    auto* firstTarget = first.document->addObject<App::FeatureTest>("FirstRenameTarget");
+    ASSERT_NE(firstTarget, nullptr);
+
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary observer", .temporary = true});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    ASSERT_EQ(next.document->setActiveTransaction(
+                  App::TransactionName {.name = "temporary observer", .temporary = true}, id),
+              id);
+    ASSERT_FALSE(next.document->hasPendingTransaction());
+    firstTarget->Label.setValue("first changed");
+    ASSERT_EQ(first.document->getBookedTransactionID(), id);
+    ASSERT_EQ(next.document->getBookedTransactionID(), id);
+    ASSERT_NE(unrelated.document->getBookedTransactionID(), id);
+
+    bool hookFired = false;
+    bool closedUnrelated = false;
+    bool closedNext = false;
+    {
+        const std::thread::id caller = std::this_thread::get_id();
+        AdmissionHook hook(
+            [&] {
+                if (std::this_thread::get_id() != caller || hookFired) {
+                    return;
+                }
+                if (!first.document
+                    || !first.document->collaborationService().closeAdmissionActive()) {
+                    return;
+                }
+                hookFired = true;
+                closedUnrelated = application.closeDocument(unrelated.name.c_str());
+                closedNext = application.closeDocument(next.name.c_str());
+            },
+            true
+        );
+        if (viaDescription) {
+            application.setTransactionDescription(
+                id,
+                App::TransactionDescription {
+                    .initiator = first.document,
+                    .name = {.name = "final observer", .temporary = false}
+                }
+            );
+        }
+        else {
+            application.setTransactionName(
+                id,
+                App::TransactionName {.name = "final observer", .temporary = false}
+            );
+        }
+    }
+
+    EXPECT_TRUE(hookFired);
+    EXPECT_TRUE(closedUnrelated);
+    EXPECT_TRUE(closedNext);
+    EXPECT_EQ(application.getDocument(unrelated.name.c_str()), nullptr);
+    EXPECT_EQ(application.getDocument(next.name.c_str()), nullptr);
+    EXPECT_EQ(application.getTransactionName(id), "final observer");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_EQ(first.document->getAvailableUndoNames(),
+              std::vector<std::string> {"final observer"});
+}
+
+void expectTransactionRenameSkipsUnrelatedMutationScope(bool viaDescription)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument target("aaRenameBookingTarget1065");
+    ScopedApplicationDocument unrelated("bbRenameBookingUnrelated1065");
+    ASSERT_NE(target.document, nullptr);
+    ASSERT_NE(unrelated.document, nullptr);
+    auto* targetObject = target.document->addObject<App::FeatureTest>("BookingTarget");
+    ASSERT_NE(targetObject, nullptr);
+
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary booking", .temporary = true});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    targetObject->Integer.setValue(1);
+    ASSERT_EQ(target.document->getBookedTransactionID(), id);
+    ASSERT_NE(unrelated.document->getBookedTransactionID(), id);
+
+    {
+        App::ScopedDocumentMutation blocked(*unrelated.document);
+        if (viaDescription) {
+            EXPECT_NO_THROW(application.setTransactionDescription(
+                id,
+                App::TransactionDescription {
+                    .initiator = target.document,
+                    .name = {.name = "final booking", .temporary = false}
+                }
+            ));
+        }
+        else {
+            EXPECT_NO_THROW(application.setTransactionName(
+                id,
+                App::TransactionName {.name = "final booking", .temporary = false}
+            ));
+        }
+    }
+
+    EXPECT_EQ(application.getTransactionName(id), "final booking");
+    EXPECT_FALSE(application.transactionTmpName(id));
+    ASSERT_TRUE(application.commitTransaction(id));
+    EXPECT_EQ(target.document->getAvailableUndoNames(),
+              std::vector<std::string> {"final booking"});
+}
+
+enum class ConcurrentTransactionAction
+{
+    DescriptionRename,
+    Abort,
+};
+
+void expectConcurrentUnrelatedClose(ConcurrentTransactionAction action)
+{
+    auto& application = App::GetApplication();
+    ScopedApplicationDocument unrelated("aaRenameConcurrentUnrelated1065");
+    ScopedApplicationDocument target("bbRenameConcurrentTarget1065");
+    ASSERT_NE(unrelated.document, nullptr);
+    ASSERT_NE(target.document, nullptr);
+    auto* targetObject = target.document->addObject<App::FeatureTest>("ConcurrentTarget");
+    ASSERT_NE(targetObject, nullptr);
+
+    const int id = application.openGlobalTransaction(
+        App::TransactionName {.name = "temporary concurrent", .temporary = true});
+    ASSERT_NE(id, App::NullTransaction);
+    const auto cleanup = qScopeGuard([&] { application.abortTransaction(id); });
+    targetObject->Label.setValue("changed concurrently");
+    ASSERT_EQ(target.document->getBookedTransactionID(), id);
+    ASSERT_NE(unrelated.document->getBookedTransactionID(), id);
+
+    std::promise<void> start;
+    std::promise<void> done;
+    auto startFuture = start.get_future().share();
+    auto doneFuture = done.get_future();
+    const std::thread::id caller = std::this_thread::get_id();
+    bool startSent = false;
+    bool hookFired = false;
+    bool timedOut = false;
+    bool closeResult = false;
+    bool transactionClosed = false;
+    const auto signalStart = [&] {
+        if (!startSent) {
+            startSent = true;
+            start.set_value();
+        }
+    };
+    std::thread worker([&] {
+        startFuture.wait();
+        closeResult = application.closeDocument(unrelated.name.c_str());
+        done.set_value();
+    });
+    auto releaseWorker = qScopeGuard([&] {
+        signalStart();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    });
+
+    {
+        AdmissionHook hook(
+            [&] {
+                if (std::this_thread::get_id() != caller || hookFired) {
+                    return;
+                }
+                if (!target.document
+                    || !target.document->collaborationService().closeAdmissionActive()) {
+                    return;
+                }
+                hookFired = true;
+                signalStart();
+                if (doneFuture.wait_for(tests::scaledTimeout(std::chrono::seconds(5)))
+                    != std::future_status::ready) {
+                    timedOut = true;
+                }
+            },
+            true
+        );
+        switch (action) {
+            case ConcurrentTransactionAction::DescriptionRename:
+                application.setTransactionDescription(
+                    id,
+                    App::TransactionDescription {
+                        .initiator = target.document,
+                        .name = {.name = "final concurrent", .temporary = false}
+                    }
+                );
+                break;
+            case ConcurrentTransactionAction::Abort:
+                transactionClosed = application.abortTransaction(id);
+                break;
+        }
+    }
+
+    signalStart();
+    if (worker.joinable()) {
+        worker.join();
+    }
+    releaseWorker.dismiss();
+
+    EXPECT_TRUE(hookFired);
+    EXPECT_FALSE(timedOut);
+    EXPECT_TRUE(closeResult);
+    EXPECT_EQ(application.getDocument(unrelated.name.c_str()), nullptr);
+    switch (action) {
+        case ConcurrentTransactionAction::DescriptionRename:
+            EXPECT_EQ(application.getTransactionName(id), "final concurrent");
+            EXPECT_FALSE(application.transactionTmpName(id));
+            ASSERT_TRUE(application.commitTransaction(id));
+            EXPECT_EQ(target.document->getAvailableUndoNames(),
+                      std::vector<std::string> {"final concurrent"});
+            break;
+        case ConcurrentTransactionAction::Abort:
+            EXPECT_TRUE(transactionClosed);
+            EXPECT_FALSE(application.transactionIsActive(id));
+            EXPECT_FALSE(target.document->hasPendingTransaction());
+            EXPECT_EQ(target.document->getBookedTransactionID(), App::NullTransaction);
+            break;
+    }
+}
+}  // namespace
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       transactionDescriptionRenameObserverClosesUnrelatedAndNextDocument)
+{
+    expectTransactionRenameObserverClosesUnrelatedAndNextDocument(true);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       transactionNameRenameObserverClosesUnrelatedAndNextDocument)
+{
+    expectTransactionRenameObserverClosesUnrelatedAndNextDocument(false);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionDescriptionRenameSkipsUnrelatedMutationScope)
+{
+    expectTransactionRenameSkipsUnrelatedMutationScope(true);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionNameRenameSkipsUnrelatedMutationScope)
+{
+    expectTransactionRenameSkipsUnrelatedMutationScope(false);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest,
+       transactionDescriptionRenameAllowsConcurrentUnrelatedClose)
+{
+    expectConcurrentUnrelatedClose(ConcurrentTransactionAction::DescriptionRename);
+}
+
+TEST_F(DocumentCollaborationBoundaryTest, transactionAbortAllowsConcurrentUnrelatedClose)
+{
+    expectConcurrentUnrelatedClose(ConcurrentTransactionAction::Abort);
 }
 
 TEST(DocumentCollaborationBoundaryInventory, mixedPythonRouteControlsRejectMissingSafeguards)
