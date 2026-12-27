@@ -491,6 +491,9 @@ void resumePendingClose(Gui::Document* guiDocument,
         guiDocument->markSkipSaveOnClose();
     }
     if (auto* window = getMainWindow()) {
+        if (window->deferCloseResume()) {
+            return;
+        }
         if (kind == Gui::Document::PendingLaneCloseKind::AllDocuments) {
             window->closeAllDocuments(true);
         }

@@ -125,6 +125,8 @@ struct CloseAllAuthorization
         std::array<std::uint64_t, 6> tokens {};
         bool save {false};
         bool applied {false};
+        // The save runs, or ran, on the execution lane of the document.
+        bool laneSave {false};
     };
 
     std::vector<Entry> entries;
@@ -326,6 +328,12 @@ public Q_SLOTS:
      * decision for a new document.
      */
     bool closeAllDocuments(bool close, CloseAllAuthorization& authorization);
+    /**
+     * Called when a save that holds a close request finished. While a Close All
+     * pass is still open, the pass continues the request itself: returns true
+     * and the caller must not start another close.
+     */
+    bool deferCloseResume();
     /** Pop up a message box asking for saving document
      */
     int confirmSave(App::Document* doc, QWidget* parent = nullptr, bool addCheckBox = false);
@@ -478,6 +486,8 @@ Q_SIGNALS:
     void workbenchActivated(const QString&);
     void mainWindowClosed();
     void recentFileAdded(const QString& filename);
+    /// A finished save handed its close request back to the open Close All pass.
+    void closeResumeDeferred();
 
 private:
     /// Re-applies the registered status-bar items to the QStatusBar in slot+order
