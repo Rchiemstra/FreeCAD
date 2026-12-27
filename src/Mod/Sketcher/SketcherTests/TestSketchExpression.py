@@ -79,6 +79,21 @@ class TestSketchExpression(unittest.TestCase):
             context.exception
         )
 
+    def testRenameQuotedPlainConstraintReference(self):
+        sketch = self.Doc.addObject("Sketcher::SketchObject", "Sketch")
+        sketch.addGeometry(
+            [Part.LineSegment(App.Vector(0, 0, 0), App.Vector(5, 0, 0)),
+             Part.LineSegment(App.Vector(0, 10, 0), App.Vector(5, 10, 0))], False)
+        source = sketch.addConstraint(Sketcher.Constraint("Distance", 0, 5.0))
+        target = sketch.addConstraint(Sketcher.Constraint("Distance", 1, 10.0))
+        sketch.renameConstraint(source, "Width")
+        sketch.setExpression("Constraints[{}]".format(target), ".Constraints[<<Width>>] * 2")
+        sketch.renameConstraint(source, "Length")
+        self.assertIn("Length", next(iter(dict(sketch.ExpressionEngine).values())))
+        sketch.setDatum(source, App.Units.Quantity("7 mm"))
+        self.Doc.recompute()
+        self.assertAlmostEqual(sketch.getDatum(target).Value, 14.0)
+
     def testNamedConstraintExpressionPersistence(self):
         import tempfile
 

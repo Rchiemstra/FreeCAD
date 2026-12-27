@@ -640,6 +640,13 @@ ObjectIdentifier PropertyConstraintList::canonicalPath(const ObjectIdentifier& p
         return p;
     }
     else if (c1.isSimple() || c1.isMap()) {
+        if (c1.isMap()) {
+            for (const auto* constraint : _lValueList) {
+                if (constraint->Name == c1.getName()) {
+                    return makeSimplePath(constraint);
+                }
+            }
+        }
         return p;
     }
     FC_THROWM(Base::ValueError, "Invalid constraint path " << p.toString());
