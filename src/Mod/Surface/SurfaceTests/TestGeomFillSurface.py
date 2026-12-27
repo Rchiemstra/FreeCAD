@@ -122,3 +122,14 @@ class TestGeomFillSurface(unittest.TestCase):
                 with self.subTest(fill_type=fill_type, flagged=flagged):
                     face = self.make_fill(objects, (0, 1), flagged, fill_type)
                     self.assertLess(abs(face.Area - 2 * math.pi), 1e-4)
+
+    def test_separate_circles(self):
+        objects = []
+        for z in (0, 3):
+            obj = self.doc.addObject("Part::Feature", "Circle")
+            obj.Shape = Part.makeCircle(2, App.Vector(0, 0, z), App.Vector(0, 0, 1))
+            objects.append(obj)
+        for fill_type in ("Stretched", "Coons"):
+            with self.subTest(fill_type=fill_type):
+                face = self.make_fill(objects, (0, 1), fill_type=fill_type)
+                self.assertLess(abs(face.Area - 12 * math.pi), 1e-3)
