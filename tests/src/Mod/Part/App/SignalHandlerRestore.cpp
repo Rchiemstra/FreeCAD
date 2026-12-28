@@ -18,9 +18,11 @@
 # include <sys/resource.h>
 # include <unistd.h>
 # include <utility>
+# include <variant>
 # include <BRepPrimAPI_MakeBox.hxx>
 # include <OSD_SIGSEGV.hxx>
 # include <Standard_ErrorHandler.hxx>
+# include <Standard_Version.hxx>
 # include <gp_Pnt.hxx>
 # include "Mod/Part/App/FCBRepAlgoAPI_Cut.h"
 # include "Mod/Part/App/SignalException.h"
@@ -240,6 +242,16 @@ void returnFromControlledSegvAbort(int)
     _exit(0);
 }
 
+// OCCT 8 keeps the caught signal in a variant instead of a transient handle.
+bool caughtSegv(Standard_ErrorHandler& handler)
+{
+# if OCC_VERSION_HEX >= 0x080000
+    return std::holds_alternative<OSD_SIGSEGV>(handler.Error());
+# else
+    return handler.Catches(STANDARD_TYPE(OSD_SIGSEGV));
+# endif
+}
+
 [[noreturn]] void recoverFromSegvInsideOccTryBlock()
 {
     const rlimit noCoreDumps {};
@@ -253,7 +265,7 @@ void returnFromControlledSegvAbort(int)
         _exit(2);
     }
     // The handler must longjmp into the active OCCT handler instead of aborting.
-    if (!occtErrorHandler.Catches(STANDARD_TYPE(OSD_SIGSEGV))) {
+    if (!caughtSegv(occtErrorHandler)) {
         _exit(3);
     }
     if (fcSaveNativeTestCoverage) {
@@ -366,8 +378,10 @@ bool mallocUsesProgramBreak()
     // unsorted chunk and is visited by the next malloc while the arena lock is held.
     void* volatile drain = std::malloc(64 * 1024 * 1024);  // NOLINT
     static_cast<void>(drain);
-    void* block = std::malloc(0x500);  // NOLINT
-    void* neighbor = std::malloc(0x40);  // NOLINT
+    // Everything here is volatile: the compiler may otherwise remove the
+    // allocations, the free and the write, and no fault would happen.
+    void* volatile block = std::malloc(0x500);  // NOLINT
+    void* volatile neighbor = std::malloc(0x40);  // NOLINT
     if (block == nullptr || neighbor == nullptr) {
         _exit(3);
     }
@@ -388,7 +402,7 @@ bool mallocUsesProgramBreak()
     const auto badAddress = reinterpret_cast<std::uintptr_t>(unmapped) + 0x100;
     // block is in the unsorted bin: corrupt its bk pointer so the following malloc
     // faults on an address outside the main heap while holding the arena lock.
-    reinterpret_cast<std::uintptr_t*>(blockAddress)[1] = badAddress;
+    reinterpret_cast<volatile std::uintptr_t*>(blockAddress)[1] = badAddress;
     void* volatile result = std::malloc(0x500);  // NOLINT
     static_cast<void>(result);
     _exit(2);
@@ -439,7 +453,7 @@ bool mallocUsesProgramBreak()
         copyBytes(destination, source, sizeof(source));
         _exit(2);
     }
-    if (!occtErrorHandler.Catches(STANDARD_TYPE(OSD_SIGSEGV))) {
+    if (!caughtSegv(occtErrorHandler)) {
         _exit(3);
     }
     if (fcSaveNativeTestCoverage) {

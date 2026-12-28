@@ -13,6 +13,7 @@
 #include <Base/Tools.h>
 #include <src/App/InitApplication.h>
 #include <BRepBuilderAPI_MakeVertex.hxx>
+#include <Standard_Version.hxx>
 #include <TColgp_Array1OfPnt2d.hxx>
 #include "PartTestHelpers.h"
 #include "App/MappedElement.h"
@@ -45,7 +46,12 @@ TEST_F(GeometryTest, constructorErrorTranslation)
     ASSERT_NE(module.ptr(), nullptr);
     struct NoMessageFailure: Standard_Failure
     {
+#if OCC_VERSION_HEX >= 0x080000
+        // OCCT 8 reports the message through std::exception::what().
+        const char* what() const noexcept override { return nullptr; }
+#else
         Standard_CString GetMessageString() const override { return nullptr; }
+#endif
     };
     const auto checkError = [](auto&& raise, PyObject* expected) {
         int result = 0;
