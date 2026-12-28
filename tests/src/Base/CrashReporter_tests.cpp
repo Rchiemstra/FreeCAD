@@ -557,6 +557,48 @@ TEST_F(CrashReporterTests, parseBadStringTableOffset)  // NOLINT
     EXPECT_THROW(auto _ = Base::CrashReporter::parse(fcrashPath.string()), Base::BadFormatError);
 }
 
+TEST_F(CrashReporterTests, parseStringTableOffsetInsideHeader)  // NOLINT
+{
+    auto fcrashPath = tempDir.path() / "string_table_offset_inside_header.fcrash";
+    {
+        std::ofstream ofs(fcrashPath, std::ios::binary);
+        auto buffer = createGoodCrashReport();
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, frameCount),
+            static_cast<std::uint32_t>(0)
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, frameTableOffset),
+            static_cast<std::uint32_t>(0)
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, stringTableOffset),
+            static_cast<std::uint32_t>(0)
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, buildIDStringOffset),
+            Base::CrashReporter::NoString
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, freecadVersionSuffixStringOffset),
+            Base::CrashReporter::NoString
+        );
+        const auto footerOffset = buffer.size() - sizeof(Base::CrashReporter::Footer);
+        const auto checksum = Base::CrashReporter::crc32(
+            std::span<const char>(buffer.data(), footerOffset)
+        );
+        overwriteAtOffset(buffer, footerOffset, checksum);
+        ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    }
+    // NOLINTNEXTLINE
+    EXPECT_THROW(auto _ = Base::CrashReporter::parse(fcrashPath.string()), Base::BadFormatError);
+}
+
 TEST_F(CrashReporterTests, parseBadFrameCount)  // NOLINT
 {
     auto fcrashPath = tempDir.path() / "bad_frame_count.fcrash";
@@ -585,6 +627,30 @@ TEST_F(CrashReporterTests, parseBadFrameTableOffset)  // NOLINT
             offsetof(Base::CrashReporter::Header, frameTableOffset),
             static_cast<std::uint32_t>(buffer.size())
         );
+        ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    }
+    // NOLINTNEXTLINE
+    EXPECT_THROW(auto _ = Base::CrashReporter::parse(fcrashPath.string()), Base::BadFormatError);
+}
+
+TEST_F(CrashReporterTests, parseFrameTableOffsetInsideHeader)  // NOLINT
+{
+    auto fcrashPath = tempDir.path() / "frame_table_offset_inside_header.fcrash";
+    {
+        std::ofstream ofs(fcrashPath, std::ios::binary);
+        auto buffer = createGoodCrashReport();
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, frameTableOffset),
+            static_cast<std::uint32_t>(
+                Base::CrashReporter::HeaderSize - sizeof(Base::CrashReporter::Frame)
+            )
+        );
+        const auto footerOffset = buffer.size() - sizeof(Base::CrashReporter::Footer);
+        const auto checksum = Base::CrashReporter::crc32(
+            std::span<const char>(buffer.data(), footerOffset)
+        );
+        overwriteAtOffset(buffer, footerOffset, checksum);
         ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
     }
     // NOLINTNEXTLINE

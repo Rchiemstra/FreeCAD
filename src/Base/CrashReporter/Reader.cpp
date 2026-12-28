@@ -189,6 +189,9 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
 
     parsedReport.captureWasSignalSafe = hasFlag(header.flags, Flags::CaptureWasSignalSafe);
 
+    if (header.stringTableOffset < HeaderSize) {
+        throw BadFormatError("String table offset points inside the header");
+    }
     if (header.stringTableOffset + sizeof(Footer) > header.fileSize) {
         throw BadFormatError("String table offset exceeds file size");
     }
@@ -211,6 +214,9 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
     // Read the stack frames (with some error checking):
     if (header.frameCount > MaxFrames) {
         throw BadFormatError("Frame count exceeds the maximum number of frames");
+    }
+    if (header.frameTableOffset < HeaderSize) {
+        throw BadFormatError("Frame table offset points inside the header");
     }
     if (header.frameTableOffset + (header.frameCount * sizeof(Frame)) > header.stringTableOffset) {
         throw BadFormatError("Frame count doesn't fit in available storage");
