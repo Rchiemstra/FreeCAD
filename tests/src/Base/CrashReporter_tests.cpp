@@ -1210,6 +1210,36 @@ TEST_F(CrashReporterTests, scanArchivesExistingMinidump)  // NOLINT
     EXPECT_FALSE(std::filesystem::exists(dumpPath));
 }
 
+TEST_F(CrashReporterTests, scanMissingDirectoryClearsPreviousReports)  // NOLINT
+{
+    placeReport(tempDir.path(), 1700000000, 1234, createGoodCrashReport());
+    Base::CrashReporter::Manager::scan(tempDir.string());
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    const auto archivedName = reports.at(0).pathToRawReportFile;
+    ASSERT_TRUE(Base::FileInfo(archivedName).exists());
+
+    Base::CrashReporter::Manager::scan((tempDir.path() / "missing").string());
+    EXPECT_TRUE(reports.empty());
+    Base::CrashReporter::Manager::clear();
+    EXPECT_TRUE(Base::FileInfo(archivedName).exists());
+}
+
+TEST_F(CrashReporterTests, scanRegularFileClearsPreviousReports)  // NOLINT
+{
+    placeReport(tempDir.path(), 1700000000, 1234, createGoodCrashReport());
+    Base::CrashReporter::Manager::scan(tempDir.string());
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    const auto archivedName = reports.at(0).pathToRawReportFile;
+    ASSERT_TRUE(Base::FileInfo(archivedName).exists());
+
+    Base::CrashReporter::Manager::scan(archivedName);
+    EXPECT_TRUE(reports.empty());
+    Base::CrashReporter::Manager::clear();
+    EXPECT_TRUE(Base::FileInfo(archivedName).exists());
+}
+
 TEST_F(CrashReporterTests, scanDetectsAndRenamesBadReport)  // NOLINT
 {
     auto buffer = createGoodCrashReport();
