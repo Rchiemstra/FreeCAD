@@ -239,7 +239,8 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
     const std::size_t frameTableStart
         = std::min<std::size_t>(header.frameTableOffset, frameTableEnd);
     const std::size_t availableFrameTableSize = frameTableEnd - frameTableStart;
-    const std::uint32_t readableFrameCount = static_cast<std::uint32_t>(
+    // Only read frames whose bytes are actually present in a truncated file.
+    header.frameCount = static_cast<std::uint32_t>(
         std::min<std::size_t>(header.frameCount, availableFrameTableSize / sizeof(Frame))
     );
 
@@ -256,7 +257,7 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
         // Symbolicate:
         cpptrace::object_trace objectTrace;
         std::unordered_map<cpptrace::frame_ptr, std::string> modulePathMap;
-        for (std::uint32_t i = 0; i < readableFrameCount; i++) {
+        for (std::uint32_t i = 0; i < header.frameCount; i++) {
             Frame rawFrame;
             std::memcpy(
                 &rawFrame,
@@ -317,7 +318,7 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
     }
     else {
         parsedReport.stackFrames.reserve(header.frameCount);
-        for (std::uint32_t i = 0; i < readableFrameCount; i++) {
+        for (std::uint32_t i = 0; i < header.frameCount; i++) {
             Frame rawFrame;
             std::memcpy(
                 &rawFrame,
