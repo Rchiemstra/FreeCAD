@@ -98,6 +98,7 @@ protected:
     SbLineProjector projector;
 
 private:
+    friend class DraggerRoundingTestAccessor;
     SbVec3f roundTranslation(const SbVec3f& vecIn, float incrementIn);
 
     SoSeparator* buildLabelGeometry();
