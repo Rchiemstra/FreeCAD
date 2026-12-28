@@ -82,7 +82,6 @@ add_executable(Gui_tests_run
         View3DInventorViewer.cpp
         SoftwareRendererWarning.cpp
         SoDatumLabel.cpp
-        SoFCBackgroundGradient.cpp
         WindowLayout.cpp
         ViewProviderDoubleClick.cpp
         ViewProviderPythonRestore.cpp

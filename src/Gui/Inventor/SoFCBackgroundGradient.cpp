@@ -299,7 +299,7 @@ void SoFCBackgroundGradient::updateRadialGeometry(const GeometryState& state)
         const float sqrtHalf = std::sqrt(0.5f);
         for (int i = 0; i < CircleSegments; ++i) {
             const float angle = angleStep * i;
-            innerPoints[i].setValue(sqrtHalf * std::cos(angle), sqrtHalf * std::sin(angle), 0.0f);
+            innerPoints[i].setValue(0.3f * sqrt2 * std::cos(angle), sqrtHalf * std::sin(angle), 0.0f);
         }
     }
 
