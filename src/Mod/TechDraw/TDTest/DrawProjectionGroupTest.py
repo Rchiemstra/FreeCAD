@@ -36,6 +36,15 @@ class DrawProjectionGroupTest(unittest.TestCase):
     def tearDown(self):
         FreeCAD.closeDocument("TDGroup")
 
+    def testFeatureProjectionUsesLinkedShape(self):
+        projection = self.document.addObject("TechDraw::FeatureProjection", "Projection")
+        projection.Source = self.fusion
+        projection.Direction = FreeCAD.Vector(0, 0, 1)
+        projection.recompute()
+        self.assertIn("Up-to-date", projection.State)
+        self.assertFalse(projection.Shape.isNull())
+        self.assertTrue(projection.Shape.Edges)
+
     def testMakeProjectionGroup(self):
         """Tests if a projection group can be added to view1"""
         # make projection group
