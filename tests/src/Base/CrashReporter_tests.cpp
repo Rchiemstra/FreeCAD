@@ -83,7 +83,8 @@ class CrashReporterTests: public testing::Test
 {
 public:
     static std::vector<char> createGoodCrashReport(
-        std::uint32_t faultCode = syntheticFaultCodeWithAddress()
+        std::uint32_t faultCode = syntheticFaultCodeWithAddress(),
+        std::optional<std::string_view> minidumpPath = std::nullopt
     );
 
     /// Sometimes we need a name that can actually be parsed (for example, to test `scan()`). This
@@ -123,7 +124,10 @@ uint32_t addStringToTable(std::vector<char>& stringTable, std::string_view strin
     return offset;
 }
 
-std::vector<char> CrashReporterTests::createGoodCrashReport(std::uint32_t faultCode)
+std::vector<char> CrashReporterTests::createGoodCrashReport(
+    std::uint32_t faultCode,
+    std::optional<std::string_view> minidumpPath
+)
 {
     std::vector<char> buffer;
 
@@ -154,7 +158,8 @@ std::vector<char> CrashReporterTests::createGoodCrashReport(std::uint32_t faultC
     const auto hash = Base::FCVersionInfo::RepositoryHash();
     header.buildIDStringOffset = addStringToTable(stringTable, !hash.empty() ? hash : "R43210");
     header.freecadVersionSuffixStringOffset = addStringToTable(stringTable, "dev");
-    header.minidumpPathStringOffset = Base::CrashReporter::NoString;
+    header.minidumpPathStringOffset = minidumpPath ? addStringToTable(stringTable, *minidumpPath)
+                                                   : Base::CrashReporter::NoString;
 
     header.frameCount = 4;
     std::vector<Base::CrashReporter::Frame> frames(header.frameCount);
@@ -1157,6 +1162,52 @@ TEST_F(CrashReporterTests, scanDetectsAndArchivesGoodReport)  // NOLINT
     EXPECT_FALSE(Base::FileInfo(originalName).exists());
     EXPECT_NE(reports.at(0).pathToRawReportFile.find("archive"), std::string::npos);
     EXPECT_TRUE(Base::FileInfo(reports.at(0).pathToRawReportFile).exists());
+    EXPECT_EQ(reports.at(0).minidumpPath, std::nullopt);
+}
+
+TEST_F(CrashReporterTests, scanClearsMissingMinidumpPath)  // NOLINT
+{
+    const auto dumpPath = Base::FileInfo::pathToString(tempDir.path() / "missing.dmp");
+    const auto buffer = createGoodCrashReport(syntheticFaultCodeWithAddress(), dumpPath);
+    placeReport(tempDir.path(), 1700000000, 1234, buffer);
+    Base::CrashReporter::Manager::scan(tempDir.string());
+
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    EXPECT_EQ(reports.at(0).minidumpPath, std::nullopt);
+}
+
+TEST_F(CrashReporterTests, scanClearsEmptyMinidumpPath)  // NOLINT
+{
+    const auto buffer = createGoodCrashReport(syntheticFaultCodeWithAddress(), "");
+    placeReport(tempDir.path(), 1700000000, 1234, buffer);
+    Base::CrashReporter::Manager::scan(tempDir.string());
+
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    EXPECT_EQ(reports.at(0).minidumpPath, std::nullopt);
+}
+
+TEST_F(CrashReporterTests, scanArchivesExistingMinidump)  // NOLINT
+{
+    const auto dumpPath = tempDir.path() / "crash-1700000000-1234.dmp";
+    std::ofstream {dumpPath, std::ios::binary} << "dump";
+    const auto buffer = createGoodCrashReport(
+        syntheticFaultCodeWithAddress(),
+        Base::FileInfo::pathToString(dumpPath)
+    );
+    placeReport(tempDir.path(), 1700000000, 1234, buffer);
+    Base::CrashReporter::Manager::scan(tempDir.string());
+
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    ASSERT_TRUE(reports.at(0).minidumpPath.has_value());
+    EXPECT_EQ(
+        reports.at(0).minidumpPath.value(),
+        Base::FileInfo::pathToString(tempDir.path() / "archive" / dumpPath.filename())
+    );
+    EXPECT_TRUE(std::filesystem::exists(reports.at(0).minidumpPath.value()));
+    EXPECT_FALSE(std::filesystem::exists(dumpPath));
 }
 
 TEST_F(CrashReporterTests, scanDetectsAndRenamesBadReport)  // NOLINT
