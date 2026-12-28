@@ -257,15 +257,21 @@ class DraftToolBar:
 
     def slotDeletedDocument(self, doc):
         """Document observer callback."""
-        if self.tray is None or not self.tray.isEnabled() or FreeCAD.ActiveDocument is not None:
+        if self.tray is None:
             return
-        self.tray.setEnabled(False)
+        if FreeCAD.ActiveDocument is None:
+            self.setAutoGroup(None)
+            self.tray.setEnabled(False)
+        elif self.autogroup:
+            self.setAutoGroup(self.autogroup)
 
     def slotActivateDocument(self, doc):
         """Document observer callback."""
-        if self.tray is None or self.tray.isEnabled():
+        if self.tray is None:
             return
         self.tray.setEnabled(True)
+        if self.autogroup:
+            self.setAutoGroup(self.autogroup)
 
     # ---------------------------------------------------------------------------
     # General UI setup
