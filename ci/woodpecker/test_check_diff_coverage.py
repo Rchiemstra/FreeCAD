@@ -1372,6 +1372,27 @@ class ToolSmokeTests(unittest.TestCase):
             self.assertEqual(env["QT_QPA_PLATFORM"], "xcb")
             self.assertTrue(Path(env["FREECAD_USER_DATA"]).is_dir())
 
+    def test_a_split_character_in_test_output_does_not_stop_a_suite(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            program = root / "FreeCADCmd"
+            # A warning on stderr lands inside the three bytes of an ellipsis.
+            program.write_text(
+                f"#!{sys.executable}\n"
+                "import os\n"
+                "os.write(1, b'Importing wall (1/2)\\xe2')\n"
+                "os.write(2, b'a console message\\n')\n"
+                "os.write(1, b'\\x80\\xa6\\n')\n"
+                "os.write(2, b'Ran 3 tests in 1.5s\\n\\nOK\\n')\n",
+                encoding="utf-8",
+            )
+            program.chmod(0o755)
+            env = {"PATH": os.environ["PATH"], "LC_ALL": "C.UTF-8"}
+            self.assertEqual(gate.run_suite(root, "TestArchGui", False, env, root / "home", program=program), 3)
+            # Output that is measured, not only searched, is still read strictly.
+            with self.assertRaises(UnicodeDecodeError):
+                gate._run(["printf", r"\342"])
+
     def test_unittest_cases_ran_counts_executed_tests(self):
         for output, expected in (
             ("Ran 3 tests in 0.1s\n\nOK\n", 3),
@@ -2189,6 +2210,19 @@ class FasterPythonCoverageTests(unittest.TestCase):
             self.assertEqual(coverage["tools/widget.py"][2].branches, [1, 1])
 
     """Parallel pytest files, the test-only path and the hand-off between steps."""
+
+    def test_a_broken_character_in_test_output_does_not_stop_the_run(self):
+        _needs_pytest(self)
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            (root / "test_bytes.py").write_text(
+                "import atexit, os\n"
+                "atexit.register(os.write, 1, b'\\xe2\\n')\n"
+                "def test_ok():\n    assert True\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.run_pytest_files(root, ["test_bytes.py"], [sys.executable], None, 1), 1)
 
     def test_every_failing_file_is_reported_and_empty_files_are_skipped(self):
         _needs_pytest(self)
