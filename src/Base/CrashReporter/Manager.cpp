@@ -214,7 +214,7 @@ std::pair<std::string, std::optional<std::string>> Manager::archiveFile(
     const std::optional<std::string>& dumpPath
 )
 {
-    std::pair<std::string, std::optional<std::string>> newPaths {fcrashPath, dumpPath};
+    std::pair<std::string, std::optional<std::string>> newPaths {fcrashPath, std::nullopt};
     auto archivePath = getArchive();
     if (!archivePath.exists()) {
         if (!archivePath.createDirectories()) {
