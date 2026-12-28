@@ -686,6 +686,7 @@ INSTALL(FILES ${FemTools_SRCS} DESTINATION Mod/Fem/femtools)
 
 SET(FemGuiBaseModules_SRCS
     TestFemGui.py
+    TestFemConstraintFluidBoundaryGui.py
 )
 
 SET(FemGuiObjects_SRCS

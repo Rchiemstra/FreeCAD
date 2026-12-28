@@ -59,6 +59,7 @@ sys.meta_path.append(FemMigrateGui())
 # Disabled on 2025-10-30 because of unexplained failing CI that appears to trace back to these
 # few tests. - chennes
 # FreeCAD.__unit_test__ += ["TestFemGui"]
+FreeCAD.__unit_test__ += ["TestFemConstraintFluidBoundaryGui"]
 
 
 class FemWorkbench(Workbench):

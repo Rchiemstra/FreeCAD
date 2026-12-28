@@ -26,6 +26,7 @@
 
 #include <iosfwd>
 #include <list>
+#include <mutex>
 #include <unordered_map>
 
 #include <App/ComplexGeoData.h>
@@ -61,6 +62,10 @@ namespace Part
 struct ShapeHasher;
 class TopoShape;
 class TopoShapeCache;
+namespace Internal
+{
+class TopoShapeTestAccess;
+}
 using TopoShapeMap = std::unordered_map<TopoShape, TopoShape, ShapeHasher, ShapeHasher>;
 
 /** Controls whether shape-making operations preserve mapped element names. */
@@ -302,6 +307,8 @@ public:
     ~TopoShape() override;
 
     void setShape(const TopoDS_Shape& shape, bool resetElementMap = true);
+    void setTag(long tag) const;
+    void setTagIfUnset(long tag) const;
 
     inline void setShape(const TopoShape& shape)
     {
@@ -1663,7 +1670,7 @@ public:
      * improve performance.
      */
     //@{
-    void initCache(int reset = 0) const;
+    std::shared_ptr<TopoShapeCache> initCache(int reset = 0) const;
     int findShape(const TopoDS_Shape& subshape) const;
     TopoDS_Shape findShape(const char* name) const;
     TopoDS_Shape findShape(TopAbs_ShapeEnum type, int idx) const;
@@ -2967,9 +2974,12 @@ public:
     friend class TopoShapeCache;
 
 private:
+    friend class Internal::TopoShapeTestAccess;
     void dropElementNaming();
+    std::shared_ptr<TopoShapeCache> cacheIfPresent() const;
 
     // Cache storage
+    mutable std::recursive_mutex _cacheMutex;
     mutable std::shared_ptr<TopoShapeCache> _parentCache;
     mutable std::shared_ptr<TopoShapeCache> _cache;
     mutable TopLoc_Location _subLocation;
@@ -2997,6 +3007,7 @@ private:
         void Nullify()
         {
             if (!this->IsNull()) {
+                std::lock_guard<std::recursive_mutex> lock(_owner->_cacheMutex);
                 _owner->resetElementMap();
                 _owner->_cache.reset();
                 _owner->_parentCache.reset();
@@ -3025,6 +3036,7 @@ private:
         using TopoDS_Shape::Orientation;
         void Orientation(const TopAbs_Orientation Orient)
         {
+            std::lock_guard<std::recursive_mutex> lock(_owner->_cacheMutex);
             _owner->flushElementMap();
             TopoDS_Shape::Orientation(Orient);
             if (_owner->_cache) {
@@ -3034,6 +3046,7 @@ private:
 
         void Reverse()
         {
+            std::lock_guard<std::recursive_mutex> lock(_owner->_cacheMutex);
             _owner->flushElementMap();
             TopoDS_Shape::Reverse();
             if (_owner->_cache) {
@@ -3043,6 +3056,7 @@ private:
 
         void Complement()
         {
+            std::lock_guard<std::recursive_mutex> lock(_owner->_cacheMutex);
             _owner->flushElementMap();
             TopoDS_Shape::Complement();
             if (_owner->_cache) {
@@ -3052,6 +3066,7 @@ private:
 
         void Compose(const TopAbs_Orientation Orient)
         {
+            std::lock_guard<std::recursive_mutex> lock(_owner->_cacheMutex);
             _owner->flushElementMap();
             TopoDS_Shape::Compose(Orient);
             if (_owner->_cache) {
@@ -3061,6 +3076,7 @@ private:
 
         void EmptyCopy()
         {
+            std::lock_guard<std::recursive_mutex> lock(_owner->_cacheMutex);
             _owner->flushElementMap();
             TopoDS_Shape::EmptyCopy();
             if (_owner->_cache) {
@@ -3070,6 +3086,7 @@ private:
 
         void TShape(const Handle(TopoDS_TShape) & T)
         {
+            std::lock_guard<std::recursive_mutex> lock(_owner->_cacheMutex);
             _owner->flushElementMap();
             TopoDS_Shape::TShape(T);
             if (_owner->_cache) {
