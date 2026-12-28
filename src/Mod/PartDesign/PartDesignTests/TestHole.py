@@ -22,6 +22,8 @@
 #   USA                                                                   *
 # **************************************************************************
 from math import pi
+import os
+import tempfile
 import unittest
 
 import FreeCAD
@@ -240,6 +242,71 @@ class TestHole(unittest.TestCase):
         self.Hole.Refine = True
         self.Doc.recompute()
         self.assertEqual(len(self.Hole.Shape.Faces), 7)
+
+    def testFineThreadCutResetsWhenChangingToCoarse(self):
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.HoleCutType = "Counterbore"
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.assertEqual(self.Hole.HoleCutType, "Counterbore")
+
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.HoleCutType = "ISO 10642"
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.assertEqual(self.Hole.HoleCutType, "ISO 10642")
+
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.assertIn("ISO 12474", self.Hole.getEnumerationsOfProperty("HoleCutType"))
+        self.Hole.HoleCutType = "ISO 12474"
+        self.assertEqual(self.Hole.HoleCutType, "ISO 12474")
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.assertNotIn("ISO 12474", self.Hole.getEnumerationsOfProperty("HoleCutType"))
+        self.assertEqual(self.Hole.HoleCutType, "None")
+
+    def testMetricThreadSizeKeepsDiameterWhenChangingToFine(self):
+        self.Hole.ThreadType = "ISOMetricProfile"
+        self.Hole.ThreadSize = "M10x1.5"
+        self.Doc.recompute()
+        self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, 10.0)
+
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Doc.recompute()
+        self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, 10.0)
+        self.assertTrue(self.Hole.ThreadSize.startswith("M10x"), self.Hole.ThreadSize)
+
+    def testMetricThreadSizeSwitchPreservesClosestDiameter(self):
+        cases = (
+            ("M8x1.25", "BSP", "1/16", 7.723),
+            ("M10x1.5", "BSW", "3/8", 9.525),
+        )
+        for original, profile, expected_size, expected_diameter in cases:
+            with self.subTest(original=original, profile=profile):
+                self.Hole.ThreadType = "ISOMetricProfile"
+                self.Hole.ThreadSize = original
+                self.Doc.recompute()
+                self.Hole.ThreadType = profile
+                self.Doc.recompute()
+                self.assertEqual(self.Hole.ThreadSize, expected_size)
+                self.assertAlmostEqual(self.Hole.ThreadDiameter.Value, expected_diameter)
+
+    def testFineThreadSizeSurvivesSameProfile(self):
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.ThreadSize = "M10x1.0"
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.assertEqual(self.Hole.ThreadSize, "M10x1.0")
+
+    def testFineThreadSizeSurvivesSaveAndReopen(self):
+        self.Hole.ThreadType = "ISOMetricFineProfile"
+        self.Hole.ThreadSize = "M10x1.0"
+        self.Doc.recompute()
+        self.assertEqual(self.Hole.ThreadSize, "M10x1.0")
+
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = os.path.join(temp_dir.name, "PartDesignTestHole.FCStd")
+        self.Doc.saveAs(path)
+        FreeCAD.closeDocument(self.Doc.Name)
+        self.Doc = FreeCAD.openDocument(path)
+        self.assertEqual(self.Doc.getObject("Hole").ThreadSize, "M10x1.0")
 
     def testThreadEnums(self):
         """Test thread enums for correct order"""
@@ -717,5 +784,6 @@ class TestHole(unittest.TestCase):
 
     def tearDown(self):
         # closing doc
-        FreeCAD.closeDocument("PartDesignTestHole")
+        if "PartDesignTestHole" in FreeCAD.listDocuments():
+            FreeCAD.closeDocument("PartDesignTestHole")
         # print ("omit closing document for debugging")

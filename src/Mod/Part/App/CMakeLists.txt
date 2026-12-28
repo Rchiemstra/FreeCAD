@@ -658,6 +658,8 @@ if(FREECAD_USE_PCH)
     target_precompile_headers(Part PRIVATE
             $<$<COMPILE_LANGUAGE:CXX>:"${CMAKE_CURRENT_LIST_DIR}/PreCompiled.h">
     )
+    # This file selects how OCCT converts signals before it includes OCCT headers.
+    set_source_files_properties(SignalException.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 endif(FREECAD_USE_PCH)
 
 # Suppress some very long Eigen3 warnings of older versions

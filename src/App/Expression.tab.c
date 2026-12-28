@@ -491,18 +491,18 @@ union yyalloc
 #endif /* !YYCOPY_NEEDED */
 
 /* YYFINAL -- State number of the termination state.  */
-#define YYFINAL  43
+#define YYFINAL  44
 /* YYLAST -- Last index in YYTABLE.  */
-#define YYLAST   425
+#define YYLAST   435
 
 /* YYNTOKENS -- Number of terminals.  */
 #define YYNTOKENS  42
 /* YYNNTS -- Number of nonterminals.  */
 #define YYNNTS  19
 /* YYNRULES -- Number of rules.  */
-#define YYNRULES  80
+#define YYNRULES  81
 /* YYNSTATES -- Number of states.  */
-#define YYNSTATES  144
+#define YYNSTATES  145
 
 /* YYMAXUTOK -- Last valid token kind.  */
 #define YYMAXUTOK   281
@@ -559,10 +559,10 @@ static const yytype_uint8 yyrline[] =
      104,   105,   106,   107,   108,   109,   110,   111,   112,   113,
      116,   117,   118,   119,   121,   122,   123,   124,   125,   126,
      129,   133,   134,   136,   137,   138,   139,   140,   141,   142,
-     145,   146,   150,   151,   159,   160,   161,   165,   166,   170,
-     175,   180,   186,   193,   200,   207,   211,   212,   213,   214,
-     215,   216,   217,   218,   222,   223,   224,   228,   229,   233,
-     234
+     145,   146,   150,   151,   160,   161,   162,   163,   167,   168,
+     172,   177,   182,   188,   195,   202,   209,   213,   214,   215,
+     216,   217,   218,   219,   220,   224,   225,   226,   230,   231,
+     235,   236
 };
 #endif
 
@@ -596,12 +596,12 @@ yysymbol_name (yysymbol_kind_t yysymbol)
 }
 #endif
 
-#define YYPACT_NINF (-65)
+#define YYPACT_NINF (-32)
 
 #define yypact_value_is_default(Yyn) \
   ((Yyn) == YYPACT_NINF)
 
-#define YYTABLE_NINF (-81)
+#define YYTABLE_NINF (-82)
 
 #define yytable_value_is_error(Yyn) \
   0
@@ -610,21 +610,21 @@ yysymbol_name (yysymbol_kind_t yysymbol)
    STATE-NUM.  */
 static const yytype_int16 yypact[] =
 {
-     166,   214,   -65,   -65,   -36,   -65,   -65,   -65,   -65,   -65,
-       7,   214,   214,   166,    55,    47,   -65,   394,     0,   -65,
-     -65,    86,    18,    19,    31,    -9,    70,    84,   214,   394,
-     -17,   -65,   -21,   -65,   -65,   350,    88,   -65,   -65,   -65,
-      91,   -65,   -65,   -65,   214,   214,   214,   214,   214,   214,
-     214,   214,   214,   214,   166,   214,   214,     0,    89,    93,
-       0,     0,     2,   177,   -65,   128,   128,   -65,     4,    94,
-     -65,   214,   214,     3,     0,   -65,   128,    22,    22,    22,
-      22,    22,    22,   162,   374,   162,   107,   107,    93,   107,
-     -65,   134,    93,    93,   -65,   -65,    51,   -65,   203,   230,
-     -65,   -65,   -65,   -65,   105,   106,   -65,   394,   -65,   394,
-     -65,   -65,    93,   -65,   214,   -65,   -65,   214,   250,   122,
-     -65,   100,   128,   394,    11,   214,   -65,   214,   -65,   270,
-     112,   -65,   -65,   -65,   290,   310,   214,   -65,   128,   -65,
-     -65,   330,   -65,   -65
+     167,   204,   -32,   -32,   -31,   -32,   -32,   -32,   -32,   -32,
+      63,   204,   204,   167,    39,    25,   -32,   404,    -5,   -32,
+     -32,    81,    -7,    -6,     2,    52,    22,    26,   204,   404,
+     108,   -32,   -10,   -32,   -32,   360,    72,   -32,   -32,   -32,
+     -32,    29,   -32,   -32,   -32,   204,   204,   204,   204,   204,
+     204,   204,   204,   204,   204,   167,   204,   204,    -5,   115,
+      43,    -5,    -5,     5,   123,   -32,   129,   129,   -32,    12,
+      45,   -32,   204,   204,    10,    -5,   -32,   129,    87,    87,
+      87,    87,    87,    87,    31,   384,    31,    64,    64,    43,
+      64,   -32,    62,    43,    43,   -32,   -32,    13,   -32,   178,
+     220,   -32,   -32,   -32,   -32,    79,    85,   -32,   404,   -32,
+     404,   -32,   -32,    43,   -32,   204,   -32,   -32,   204,   240,
+       1,   -32,   184,   129,   404,   280,   204,   -32,   204,   -32,
+     260,    92,   -32,   -32,   -32,   300,   320,   204,   -32,   129,
+     -32,   -32,   340,   -32,   -32
 };
 
 /* YYDEFACT[STATE-NUM] -- Default reduction number in state STATE-NUM.
@@ -634,33 +634,33 @@ static const yytype_int8 yydefact[] =
 {
        0,     0,    30,    31,    52,    42,    41,    32,    33,    53,
        9,     0,     0,     0,     0,     0,     8,     2,     7,    44,
-      43,     3,    57,    10,    58,    26,     0,     0,     0,    34,
-       0,    35,    57,    11,    12,     0,     0,    52,    55,    56,
-       0,    54,    60,     1,     0,     0,     0,     0,     0,     0,
-       0,     0,     0,     0,     0,     0,     0,     0,    44,     4,
-       0,     0,     0,     0,    74,     0,     0,    75,     0,     0,
-      27,     0,     0,     0,    29,    49,     0,    20,    21,    22,
-      23,    24,    25,    14,     0,    13,    15,    16,    18,    17,
-      19,     0,    46,    45,    51,    50,     0,    47,     0,     0,
-      65,    76,    79,    80,     0,     0,    62,    36,    38,    37,
-      39,    40,     5,    59,     0,     6,    48,     0,     0,     0,
-      66,     0,     0,    28,     0,     0,    68,     0,    67,     0,
-       0,    63,    61,    69,     0,     0,     0,    70,     0,    72,
-      71,     0,    64,    73
+      43,     3,    58,    10,    59,    26,     0,     0,     0,    34,
+       0,    35,    58,    11,    12,     0,     0,    52,    55,    56,
+      57,     0,    54,    61,     1,     0,     0,     0,     0,     0,
+       0,     0,     0,     0,     0,     0,     0,     0,     0,    44,
+       4,     0,     0,     0,     0,    75,     0,     0,    76,     0,
+       0,    27,     0,     0,     0,    29,    49,     0,    20,    21,
+      22,    23,    24,    25,    14,     0,    13,    15,    16,    18,
+      17,    19,     0,    46,    45,    51,    50,     0,    47,     0,
+       0,    66,    77,    80,    81,     0,     0,    63,    36,    38,
+      37,    39,    40,     5,    60,     0,     6,    48,     0,     0,
+       0,    67,     0,     0,    28,     0,     0,    69,     0,    68,
+       0,     0,    64,    62,    70,     0,     0,     0,    71,     0,
+      73,    72,     0,    65,    74
 };
 
 /* YYPGOTO[NTERM-NUM].  */
-static const yytype_int16 yypgoto[] =
+static const yytype_int8 yypgoto[] =
 {
-     -65,   -65,   -65,    32,    87,   -65,    20,    -2,   -65,    36,
-      56,    -1,   -64,   -65,   -65,   129,   -65,   -65,    85
+     -32,   -32,   -32,    32,    94,   -32,    82,   -17,   -32,    36,
+      49,    -1,   -29,   -32,   -32,   126,   -32,   -32,    90
 };
 
 /* YYDEFGOTO[NTERM-NUM].  */
 static const yytype_int8 yydefgoto[] =
 {
        0,    15,    16,    35,    18,    30,    31,    19,    20,    36,
-      97,    22,    42,    23,    24,    64,    25,    26,    27
+      98,    22,    43,    23,    24,    65,    25,    26,    27
 };
 
 /* YYTABLE[YYPACT[STATE-NUM]] -- What to do in state STATE-NUM.  If
@@ -668,83 +668,85 @@ static const yytype_int8 yydefgoto[] =
    number is the opposite.  If YYTABLE_NINF, syntax error.  */
 static const yytype_int16 yytable[] =
 {
-      32,   100,   101,   -78,    73,   106,    94,     5,     6,    37,
-      37,    95,   113,    41,     9,     9,    58,   -80,    70,    71,
-      72,    96,   102,    44,    45,    46,    47,    48,    49,    66,
-      50,    63,    17,    29,    57,    51,    21,    52,    53,    54,
-      55,    50,    56,    33,    34,   -79,   -77,    43,    52,    53,
-      54,    55,   133,    56,    59,    94,   -80,   131,   132,    63,
-      95,    37,    38,    39,    41,    41,     9,   103,    41,    65,
-      32,    32,   111,    40,   142,    41,    77,    78,    79,    80,
-      81,    82,    83,    84,    85,    86,    87,    89,    90,   115,
-      88,   108,   110,     2,     3,    99,    92,    93,     7,     8,
-      37,    38,    39,   107,   109,     9,    37,    38,    39,    68,
-     112,     9,   105,    60,    61,    60,    61,    62,   130,    62,
-      41,    41,    69,    75,    62,     1,     2,     3,     4,    76,
-     118,     7,     8,     9,    37,    38,    39,    41,    56,     9,
-      10,    11,     6,   121,   122,    91,   123,   127,    12,   124,
-     138,   129,   116,   104,    67,     0,    28,   134,     0,   135,
-      14,     0,     0,   128,     0,     0,     0,     0,   141,     1,
-       2,     3,     4,     5,     6,     7,     8,     9,     0,     0,
-       1,     2,     3,     4,    10,    11,     7,     8,     9,    53,
-      54,    55,    12,    56,     0,    10,    11,     0,     0,     0,
-      13,     0,    98,    12,    14,     0,     1,     2,     3,     4,
-       0,    28,     7,     8,     9,    14,     0,     1,     2,     3,
-       4,    10,    11,     7,     8,     9,     0,     0,   117,    12,
-       0,     0,    10,    11,     0,     0,     0,    28,     0,     0,
-      12,    14,    44,    45,    46,    47,    48,    49,    28,    50,
-       0,     0,    14,     0,    51,   119,    52,    53,    54,    55,
-       0,    56,    44,    45,    46,    47,    48,    49,     0,    50,
-       0,   120,     0,     0,    51,   125,    52,    53,    54,    55,
-       0,    56,    44,    45,    46,    47,    48,    49,     0,    50,
-       0,   126,     0,     0,    51,   136,    52,    53,    54,    55,
-       0,    56,    44,    45,    46,    47,    48,    49,     0,    50,
-       0,   137,     0,     0,    51,     0,    52,    53,    54,    55,
-       0,    56,    44,    45,    46,    47,    48,    49,     0,    50,
-       0,   139,     0,     0,    51,     0,    52,    53,    54,    55,
-       0,    56,    44,    45,    46,    47,    48,    49,     0,    50,
-       0,   140,     0,     0,    51,     0,    52,    53,    54,    55,
-       0,    56,    44,    45,    46,    47,    48,    49,     0,    50,
-       0,   143,     0,     0,    51,     0,    52,    53,    54,    55,
-       0,    56,     0,     0,     0,    74,    44,    45,    46,    47,
-      48,    49,     0,    50,     0,     0,     0,     0,    51,   114,
-      52,    53,    54,    55,     0,    56,    44,    45,    46,    47,
-      48,    49,     0,    50,     0,     0,     0,     0,    51,     0,
-      52,    53,    54,    55,     0,    56
+      32,    59,     5,     6,     1,     2,     3,     4,   -79,    95,
+       7,     8,     9,    42,    96,    74,    37,    95,    37,    10,
+      11,     9,    96,     9,    97,    44,   128,    12,   -81,    58,
+     103,   -81,    17,    29,    64,    28,    21,   101,   102,    14,
+      66,   107,   129,    33,    34,    37,    38,    39,   114,    40,
+       9,    37,    38,    39,    60,    40,     9,    41,    54,    55,
+      56,    69,    57,   106,    70,    42,    42,    77,   104,    42,
+       6,    32,    32,   112,    63,   116,    42,    78,    79,    80,
+      81,    82,    83,    84,    85,    86,    87,    88,    90,    91,
+      67,    89,    64,   132,   133,    57,   100,    93,    94,    61,
+      62,   -80,   -78,    63,   108,   110,    51,    76,    61,    62,
+     143,   113,    63,    53,    54,    55,    56,   122,    57,     2,
+       3,    42,    42,   123,     7,     8,     1,     2,     3,     4,
+     139,   119,     7,     8,     9,    37,    38,    39,    42,    40,
+       9,    10,    11,    71,    72,    73,   117,   124,    99,    12,
+     125,    68,   130,    92,   109,   111,     0,    28,   135,   105,
+     136,    14,     0,     0,     0,     0,     0,     0,     0,   142,
+       1,     2,     3,     4,     5,     6,     7,     8,     9,     0,
+       0,     1,     2,     3,     4,    10,    11,     7,     8,     9,
+      37,    38,    39,    12,    40,     9,    10,    11,     0,     0,
+       0,    13,   131,   118,    12,    14,     0,     1,     2,     3,
+       4,     0,    28,     7,     8,     9,    14,     0,     0,     0,
+       0,     0,    10,    11,     0,     0,     0,     0,     0,     0,
+      12,     0,    45,    46,    47,    48,    49,    50,    28,    51,
+       0,     0,    14,     0,    52,   120,    53,    54,    55,    56,
+       0,    57,    45,    46,    47,    48,    49,    50,     0,    51,
+       0,   121,     0,     0,    52,   126,    53,    54,    55,    56,
+       0,    57,    45,    46,    47,    48,    49,    50,     0,    51,
+       0,   127,     0,     0,    52,   137,    53,    54,    55,    56,
+       0,    57,    45,    46,    47,    48,    49,    50,     0,    51,
+       0,   138,     0,     0,    52,     0,    53,    54,    55,    56,
+       0,    57,    45,    46,    47,    48,    49,    50,     0,    51,
+       0,   134,     0,     0,    52,     0,    53,    54,    55,    56,
+       0,    57,    45,    46,    47,    48,    49,    50,     0,    51,
+       0,   140,     0,     0,    52,     0,    53,    54,    55,    56,
+       0,    57,    45,    46,    47,    48,    49,    50,     0,    51,
+       0,   141,     0,     0,    52,     0,    53,    54,    55,    56,
+       0,    57,    45,    46,    47,    48,    49,    50,     0,    51,
+       0,   144,     0,     0,    52,     0,    53,    54,    55,    56,
+       0,    57,     0,     0,     0,    75,    45,    46,    47,    48,
+      49,    50,     0,    51,     0,     0,     0,     0,    52,   115,
+      53,    54,    55,    56,     0,    57,    45,    46,    47,    48,
+      49,    50,     0,    51,     0,     0,     0,     0,    52,     0,
+      53,    54,    55,    56,     0,    57
 };
 
 static const yytype_int16 yycheck[] =
 {
-       1,    65,    66,    39,    25,    69,     4,     7,     8,     6,
-       6,     9,    76,    14,    11,    11,    18,    38,    35,    36,
-      37,    19,    18,    12,    13,    14,    15,    16,    17,    38,
-      19,    40,     0,     1,    34,    24,     0,    26,    27,    28,
-      29,    19,    31,    11,    12,    38,    39,     0,    26,    27,
-      28,    29,    41,    31,    18,     4,    38,   121,   122,    40,
-       9,     6,     7,     8,    65,    66,    11,    68,    69,    38,
-      71,    72,    73,    18,   138,    76,    44,    45,    46,    47,
-      48,    49,    50,    51,    52,    53,    54,    55,    56,    91,
-      54,    71,    72,     4,     5,    63,    60,    61,     9,    10,
-       6,     7,     8,    71,    72,    11,     6,     7,     8,    39,
-      74,    11,    18,    27,    28,    27,    28,    31,    18,    31,
-     121,   122,    38,    35,    31,     3,     4,     5,     6,    38,
-      98,     9,    10,    11,     6,     7,     8,   138,    31,    11,
-      18,    19,     8,    38,    38,    58,   114,    25,    26,   117,
-      38,   119,    96,    68,    25,    -1,    34,   125,    -1,   127,
-      38,    -1,    -1,    41,    -1,    -1,    -1,    -1,   136,     3,
-       4,     5,     6,     7,     8,     9,    10,    11,    -1,    -1,
-       3,     4,     5,     6,    18,    19,     9,    10,    11,    27,
-      28,    29,    26,    31,    -1,    18,    19,    -1,    -1,    -1,
-      34,    -1,    25,    26,    38,    -1,     3,     4,     5,     6,
-      -1,    34,     9,    10,    11,    38,    -1,     3,     4,     5,
-       6,    18,    19,     9,    10,    11,    -1,    -1,    25,    26,
-      -1,    -1,    18,    19,    -1,    -1,    -1,    34,    -1,    -1,
-      26,    38,    12,    13,    14,    15,    16,    17,    34,    19,
+       1,    18,     7,     8,     3,     4,     5,     6,    39,     4,
+       9,    10,    11,    14,     9,    25,     6,     4,     6,    18,
+      19,    11,     9,    11,    19,     0,    25,    26,    38,    34,
+      18,    38,     0,     1,    40,    34,     0,    66,    67,    38,
+      38,    70,    41,    11,    12,     6,     7,     8,    77,    10,
+      11,     6,     7,     8,    18,    10,    11,    18,    27,    28,
+      29,    39,    31,    18,    38,    66,    67,    38,    69,    70,
+       8,    72,    73,    74,    31,    92,    77,    45,    46,    47,
+      48,    49,    50,    51,    52,    53,    54,    55,    56,    57,
+      38,    55,    40,   122,   123,    31,    64,    61,    62,    27,
+      28,    38,    39,    31,    72,    73,    19,    35,    27,    28,
+     139,    75,    31,    26,    27,    28,    29,    38,    31,     4,
+       5,   122,   123,    38,     9,    10,     3,     4,     5,     6,
+      38,    99,     9,    10,    11,     6,     7,     8,   139,    10,
+      11,    18,    19,    35,    36,    37,    97,   115,    25,    26,
+     118,    25,   120,    59,    72,    73,    -1,    34,   126,    69,
+     128,    38,    -1,    -1,    -1,    -1,    -1,    -1,    -1,   137,
+       3,     4,     5,     6,     7,     8,     9,    10,    11,    -1,
+      -1,     3,     4,     5,     6,    18,    19,     9,    10,    11,
+       6,     7,     8,    26,    10,    11,    18,    19,    -1,    -1,
+      -1,    34,    18,    25,    26,    38,    -1,     3,     4,     5,
+       6,    -1,    34,     9,    10,    11,    38,    -1,    -1,    -1,
+      -1,    -1,    18,    19,    -1,    -1,    -1,    -1,    -1,    -1,
+      26,    -1,    12,    13,    14,    15,    16,    17,    34,    19,
       -1,    -1,    38,    -1,    24,    25,    26,    27,    28,    29,
       -1,    31,    12,    13,    14,    15,    16,    17,    -1,    19,
       -1,    41,    -1,    -1,    24,    25,    26,    27,    28,    29,
       -1,    31,    12,    13,    14,    15,    16,    17,    -1,    19,
       -1,    41,    -1,    -1,    24,    25,    26,    27,    28,    29,
+      -1,    31,    12,    13,    14,    15,    16,    17,    -1,    19,
+      -1,    41,    -1,    -1,    24,    -1,    26,    27,    28,    29,
       -1,    31,    12,    13,    14,    15,    16,    17,    -1,    19,
       -1,    41,    -1,    -1,    24,    -1,    26,    27,    28,    29,
       -1,    31,    12,    13,    14,    15,    16,    17,    -1,    19,
@@ -768,17 +770,17 @@ static const yytype_int8 yystos[] =
       18,    19,    26,    34,    38,    43,    44,    45,    46,    49,
       50,    51,    53,    55,    56,    58,    59,    60,    34,    45,
       47,    48,    53,    45,    45,    45,    51,     6,     7,     8,
-      18,    53,    54,     0,    12,    13,    14,    15,    16,    17,
-      19,    24,    26,    27,    28,    29,    31,    34,    49,    51,
-      27,    28,    31,    40,    57,    38,    38,    57,    39,    38,
-      35,    36,    37,    25,    35,    35,    38,    45,    45,    45,
-      45,    45,    45,    45,    45,    45,    45,    45,    51,    45,
-      45,    46,    51,    51,     4,     9,    19,    52,    25,    45,
-      54,    54,    18,    53,    60,    18,    54,    45,    48,    45,
-      48,    53,    51,    54,    25,    49,    52,    25,    45,    25,
-      41,    38,    38,    45,    45,    25,    41,    25,    41,    45,
-      18,    54,    54,    41,    45,    45,    25,    41,    38,    41,
-      41,    45,    54,    41
+      10,    18,    53,    54,     0,    12,    13,    14,    15,    16,
+      17,    19,    24,    26,    27,    28,    29,    31,    34,    49,
+      51,    27,    28,    31,    40,    57,    38,    38,    57,    39,
+      38,    35,    36,    37,    25,    35,    35,    38,    45,    45,
+      45,    45,    45,    45,    45,    45,    45,    45,    45,    51,
+      45,    45,    46,    51,    51,     4,     9,    19,    52,    25,
+      45,    54,    54,    18,    53,    60,    18,    54,    45,    48,
+      45,    48,    53,    51,    54,    25,    49,    52,    25,    45,
+      25,    41,    38,    38,    45,    45,    25,    41,    25,    41,
+      45,    18,    54,    54,    41,    45,    45,    25,    41,    38,
+      41,    41,    45,    54,    41
 };
 
 /* YYR1[RULE-NUM] -- Symbol kind of the left-hand side of rule RULE-NUM.  */
@@ -789,10 +791,10 @@ static const yytype_int8 yyr1[] =
       45,    45,    45,    45,    45,    45,    45,    45,    45,    45,
       46,    46,    46,    46,    47,    47,    47,    47,    47,    47,
       48,    49,    50,    51,    51,    51,    51,    51,    51,    51,
-      52,    52,    53,    53,    54,    54,    54,    55,    55,    56,
-      56,    56,    56,    56,    56,    56,    57,    57,    57,    57,
-      57,    57,    57,    57,    58,    58,    58,    59,    59,    60,
-      60
+      52,    52,    53,    53,    54,    54,    54,    54,    55,    55,
+      56,    56,    56,    56,    56,    56,    56,    57,    57,    57,
+      57,    57,    57,    57,    57,    58,    58,    58,    59,    59,
+      60,    60
 };
 
 /* YYR2[RULE-NUM] -- Number of symbols on the right-hand side of rule RULE-NUM.  */
@@ -803,10 +805,10 @@ static const yytype_int8 yyr2[] =
        3,     3,     3,     3,     3,     3,     1,     3,     5,     3,
        1,     1,     1,     1,     1,     1,     3,     3,     3,     3,
        3,     1,     1,     1,     1,     3,     3,     3,     4,     3,
-       1,     1,     1,     1,     1,     1,     1,     1,     1,     4,
-       2,     5,     3,     5,     7,     3,     3,     4,     4,     5,
-       5,     6,     6,     7,     2,     2,     3,     1,     1,     1,
-       1
+       1,     1,     1,     1,     1,     1,     1,     1,     1,     1,
+       4,     2,     5,     3,     5,     7,     3,     3,     4,     4,
+       5,     5,     6,     6,     7,     2,     2,     3,     1,     1,
+       1,     1
 };
 
 
@@ -1014,43 +1016,43 @@ yydestruct (const char *yymsg,
     case YYSYMBOL_exp: /* exp  */
 #line 74 "Expression.y"
             { delete ((*yyvaluep).expr); }
-#line 1015 "Expression.tab.c"
+#line 1017 "Expression.tab.c"
         break;
 
     case YYSYMBOL_num: /* num  */
 #line 74 "Expression.y"
             { delete ((*yyvaluep).expr); }
-#line 1021 "Expression.tab.c"
+#line 1023 "Expression.tab.c"
         break;
 
     case YYSYMBOL_args: /* args  */
 #line 76 "Expression.y"
             { std::vector<Expression*>::const_iterator i = ((*yyvaluep).arguments).begin(); while (i != ((*yyvaluep).arguments).end()) { delete *i; ++i; } }
-#line 1027 "Expression.tab.c"
+#line 1029 "Expression.tab.c"
         break;
 
     case YYSYMBOL_range: /* range  */
 #line 74 "Expression.y"
             { delete ((*yyvaluep).expr); }
-#line 1033 "Expression.tab.c"
+#line 1035 "Expression.tab.c"
         break;
 
     case YYSYMBOL_unit_exp: /* unit_exp  */
 #line 74 "Expression.y"
             { delete ((*yyvaluep).expr); }
-#line 1039 "Expression.tab.c"
+#line 1041 "Expression.tab.c"
         break;
 
     case YYSYMBOL_indexer: /* indexer  */
 #line 75 "Expression.y"
             { delete ((*yyvaluep).component); }
-#line 1045 "Expression.tab.c"
+#line 1047 "Expression.tab.c"
         break;
 
     case YYSYMBOL_indexable: /* indexable  */
 #line 74 "Expression.y"
             { delete ((*yyvaluep).expr); }
-#line 1051 "Expression.tab.c"
+#line 1053 "Expression.tab.c"
         break;
 
       default:
@@ -1326,378 +1328,384 @@ yyreduce:
   case 2: /* input: exp  */
 #line 82 "Expression.y"
                                                 { ScanResult = std::unique_ptr<Expression>((yyvsp[0].expr)); valueExpression = true;                                        }
-#line 1327 "Expression.tab.c"
+#line 1329 "Expression.tab.c"
     break;
 
   case 3: /* input: unit_exp  */
 #line 83 "Expression.y"
                                                 { ScanResult = std::unique_ptr<Expression>((yyvsp[0].expr)); unitExpression = true;                                         }
-#line 1333 "Expression.tab.c"
+#line 1335 "Expression.tab.c"
     break;
 
   case 4: /* unit_num: num unit_exp  */
 #line 86 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-1].expr), OperatorExpression::UNIT, (yyvsp[0].expr));  }
-#line 1339 "Expression.tab.c"
+#line 1341 "Expression.tab.c"
     break;
 
   case 5: /* unit_num: '(' exp ')' unit_exp  */
 #line 87 "Expression.y"
                                                   { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::UNIT, (yyvsp[0].expr)); }
-#line 1345 "Expression.tab.c"
+#line 1347 "Expression.tab.c"
     break;
 
   case 6: /* unit_num: num us_building_unit num us_building_unit  */
 #line 88 "Expression.y"
                                                                          { (yyval.expr) = new OperatorExpression(DocumentObject, new OperatorExpression(DocumentObject, (yyvsp[-3].expr), OperatorExpression::UNIT, (yyvsp[-2].expr)), OperatorExpression::ADD, new OperatorExpression(DocumentObject, (yyvsp[-1].expr), OperatorExpression::UNIT, (yyvsp[0].expr)));}
-#line 1351 "Expression.tab.c"
+#line 1353 "Expression.tab.c"
     break;
 
   case 7: /* exp: num  */
 #line 91 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[0].expr);                                                                        }
-#line 1357 "Expression.tab.c"
+#line 1359 "Expression.tab.c"
     break;
 
   case 8: /* exp: unit_num  */
 #line 92 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[0].expr);                                                                        }
-#line 1363 "Expression.tab.c"
+#line 1365 "Expression.tab.c"
     break;
 
   case 9: /* exp: STRING  */
 #line 93 "Expression.y"
                                                 { (yyval.expr) = new StringExpression(DocumentObject, (yyvsp[0].string));                                  }
-#line 1369 "Expression.tab.c"
+#line 1371 "Expression.tab.c"
     break;
 
   case 10: /* exp: identifier  */
 #line 94 "Expression.y"
                                                 { (yyval.expr) = new VariableExpression(DocumentObject, (yyvsp[0].path));                                }
-#line 1375 "Expression.tab.c"
+#line 1377 "Expression.tab.c"
     break;
 
   case 11: /* exp: MINUSSIGN exp  */
 #line 95 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[0].expr), OperatorExpression::NEG, new NumberExpression(DocumentObject, Quantity(-1))); }
-#line 1381 "Expression.tab.c"
+#line 1383 "Expression.tab.c"
     break;
 
   case 12: /* exp: '+' exp  */
 #line 96 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[0].expr), OperatorExpression::POS, new NumberExpression(DocumentObject, Quantity(1))); }
-#line 1387 "Expression.tab.c"
+#line 1389 "Expression.tab.c"
     break;
 
   case 13: /* exp: exp '+' exp  */
 #line 97 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::ADD, (yyvsp[0].expr));   }
-#line 1393 "Expression.tab.c"
+#line 1395 "Expression.tab.c"
     break;
 
   case 14: /* exp: exp MINUSSIGN exp  */
 #line 98 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::SUB, (yyvsp[0].expr));   }
-#line 1399 "Expression.tab.c"
+#line 1401 "Expression.tab.c"
     break;
 
   case 15: /* exp: exp '*' exp  */
 #line 99 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MUL, (yyvsp[0].expr));   }
-#line 1405 "Expression.tab.c"
+#line 1407 "Expression.tab.c"
     break;
 
   case 16: /* exp: exp '/' exp  */
 #line 100 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
-#line 1411 "Expression.tab.c"
+#line 1413 "Expression.tab.c"
     break;
 
   case 17: /* exp: exp '%' exp  */
 #line 101 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MOD, (yyvsp[0].expr));   }
-#line 1417 "Expression.tab.c"
+#line 1419 "Expression.tab.c"
     break;
 
   case 18: /* exp: exp '/' unit_exp  */
 #line 102 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
-#line 1423 "Expression.tab.c"
+#line 1425 "Expression.tab.c"
     break;
 
   case 19: /* exp: exp '^' exp  */
 #line 103 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::POW, (yyvsp[0].expr));   }
-#line 1429 "Expression.tab.c"
+#line 1431 "Expression.tab.c"
     break;
 
   case 20: /* exp: exp EQ exp  */
 #line 104 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::EQ, (yyvsp[0].expr));    }
-#line 1435 "Expression.tab.c"
+#line 1437 "Expression.tab.c"
     break;
 
   case 21: /* exp: exp NEQ exp  */
 #line 105 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::NEQ, (yyvsp[0].expr));   }
-#line 1441 "Expression.tab.c"
+#line 1443 "Expression.tab.c"
     break;
 
   case 22: /* exp: exp LT exp  */
 #line 106 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::LT, (yyvsp[0].expr));    }
-#line 1447 "Expression.tab.c"
+#line 1449 "Expression.tab.c"
     break;
 
   case 23: /* exp: exp GT exp  */
 #line 107 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::GT, (yyvsp[0].expr));    }
-#line 1453 "Expression.tab.c"
+#line 1455 "Expression.tab.c"
     break;
 
   case 24: /* exp: exp GTE exp  */
 #line 108 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::GTE, (yyvsp[0].expr));   }
-#line 1459 "Expression.tab.c"
+#line 1461 "Expression.tab.c"
     break;
 
   case 25: /* exp: exp LTE exp  */
 #line 109 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::LTE, (yyvsp[0].expr));   }
-#line 1465 "Expression.tab.c"
+#line 1467 "Expression.tab.c"
     break;
 
   case 26: /* exp: indexable  */
 #line 110 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[0].expr);                                                                        }
-#line 1471 "Expression.tab.c"
+#line 1473 "Expression.tab.c"
     break;
 
   case 27: /* exp: FUNC args ')'  */
 #line 111 "Expression.y"
                                                 { (yyval.expr) = new FunctionExpression(DocumentObject, (yyvsp[-2].func).first, std::move((yyvsp[-2].func).second), (yyvsp[-1].arguments));}
-#line 1477 "Expression.tab.c"
+#line 1479 "Expression.tab.c"
     break;
 
   case 28: /* exp: exp '?' exp ':' exp  */
 #line 112 "Expression.y"
                                                 { (yyval.expr) = new ConditionalExpression(DocumentObject, (yyvsp[-4].expr), (yyvsp[-2].expr), (yyvsp[0].expr));                     }
-#line 1483 "Expression.tab.c"
+#line 1485 "Expression.tab.c"
     break;
 
   case 29: /* exp: '(' exp ')'  */
 #line 113 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[-1].expr); }
-#line 1489 "Expression.tab.c"
+#line 1491 "Expression.tab.c"
     break;
 
   case 30: /* num: ONE  */
 #line 116 "Expression.y"
                                                 { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((yyvsp[0].fvalue)));                        }
-#line 1495 "Expression.tab.c"
+#line 1497 "Expression.tab.c"
     break;
 
   case 31: /* num: NUM  */
 #line 117 "Expression.y"
                                                 { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((yyvsp[0].fvalue)));                        }
-#line 1501 "Expression.tab.c"
+#line 1503 "Expression.tab.c"
     break;
 
   case 32: /* num: INTEGER  */
 #line 118 "Expression.y"
                                                 { (yyval.expr) = new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue)));                }
-#line 1507 "Expression.tab.c"
+#line 1509 "Expression.tab.c"
     break;
 
   case 33: /* num: CONSTANT  */
 #line 119 "Expression.y"
-                                                { (yyval.expr) = new ConstantExpression(DocumentObject, (yyvsp[0].constant).name, Quantity((yyvsp[0].constant).fvalue));      }
-#line 1513 "Expression.tab.c"
+                                                { const char* cname = strcmp((yyvsp[0].constant).name, "true") == 0 ? "True" : (strcmp((yyvsp[0].constant).name, "false") == 0 ? "False" : (yyvsp[0].constant).name); (yyval.expr) = new ConstantExpression(DocumentObject, cname, Quantity((yyvsp[0].constant).fvalue)); }
+#line 1515 "Expression.tab.c"
     break;
 
   case 34: /* args: exp  */
 #line 121 "Expression.y"
                                                 { (yyval.arguments).push_back((yyvsp[0].expr));                                                               }
-#line 1519 "Expression.tab.c"
+#line 1521 "Expression.tab.c"
     break;
 
   case 35: /* args: range  */
 #line 122 "Expression.y"
                                                 { (yyval.arguments).push_back((yyvsp[0].expr));                                                               }
-#line 1525 "Expression.tab.c"
+#line 1527 "Expression.tab.c"
     break;
 
   case 36: /* args: args ',' exp  */
 #line 123 "Expression.y"
                                                 { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
-#line 1531 "Expression.tab.c"
+#line 1533 "Expression.tab.c"
     break;
 
   case 37: /* args: args ';' exp  */
 #line 124 "Expression.y"
                                                 { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
-#line 1537 "Expression.tab.c"
+#line 1539 "Expression.tab.c"
     break;
 
   case 38: /* args: args ',' range  */
 #line 125 "Expression.y"
                                                 { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
-#line 1543 "Expression.tab.c"
+#line 1545 "Expression.tab.c"
     break;
 
   case 39: /* args: args ';' range  */
 #line 126 "Expression.y"
                                                 { (yyvsp[-2].arguments).push_back((yyvsp[0].expr));  (yyval.arguments) = (yyvsp[-2].arguments);                                                     }
-#line 1549 "Expression.tab.c"
+#line 1551 "Expression.tab.c"
     break;
 
   case 40: /* range: id_or_cell ':' id_or_cell  */
 #line 129 "Expression.y"
                                                 { (yyval.expr) = new RangeExpression(DocumentObject, (yyvsp[-2].string), (yyvsp[0].string));                               }
-#line 1555 "Expression.tab.c"
+#line 1557 "Expression.tab.c"
     break;
 
   case 41: /* us_building_unit: USUNIT  */
 #line 133 "Expression.y"
                                                 { (yyval.expr) = new UnitExpression(DocumentObject, (yyvsp[0].quantity).scaler, (yyvsp[0].quantity).unitStr );                }
-#line 1561 "Expression.tab.c"
+#line 1563 "Expression.tab.c"
     break;
 
   case 42: /* other_unit: UNIT  */
 #line 134 "Expression.y"
                                                 { (yyval.expr) = new UnitExpression(DocumentObject, (yyvsp[0].quantity).scaler, (yyvsp[0].quantity).unitStr );                }
-#line 1567 "Expression.tab.c"
+#line 1569 "Expression.tab.c"
     break;
 
   case 43: /* unit_exp: other_unit  */
 #line 136 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[0].expr); }
-#line 1573 "Expression.tab.c"
+#line 1575 "Expression.tab.c"
     break;
 
   case 44: /* unit_exp: us_building_unit  */
 #line 137 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[0].expr); }
-#line 1579 "Expression.tab.c"
+#line 1581 "Expression.tab.c"
     break;
 
   case 45: /* unit_exp: unit_exp '/' unit_exp  */
 #line 138 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::DIV, (yyvsp[0].expr));   }
-#line 1585 "Expression.tab.c"
+#line 1587 "Expression.tab.c"
     break;
 
   case 46: /* unit_exp: unit_exp '*' unit_exp  */
 #line 139 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::MUL, (yyvsp[0].expr));   }
-#line 1591 "Expression.tab.c"
+#line 1593 "Expression.tab.c"
     break;
 
   case 47: /* unit_exp: unit_exp '^' integer  */
 #line 140 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-2].expr), OperatorExpression::POW, new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue))));   }
-#line 1597 "Expression.tab.c"
+#line 1599 "Expression.tab.c"
     break;
 
   case 48: /* unit_exp: unit_exp '^' MINUSSIGN integer  */
 #line 141 "Expression.y"
                                                 { (yyval.expr) = new OperatorExpression(DocumentObject, (yyvsp[-3].expr), OperatorExpression::POW, new OperatorExpression(DocumentObject, new NumberExpression(DocumentObject, Quantity((double)(yyvsp[0].ivalue))), OperatorExpression::NEG, new NumberExpression(DocumentObject, Quantity(-1))));   }
-#line 1603 "Expression.tab.c"
+#line 1605 "Expression.tab.c"
     break;
 
   case 49: /* unit_exp: '(' unit_exp ')'  */
 #line 142 "Expression.y"
                                                 { (yyval.expr) = (yyvsp[-1].expr);                                                                        }
-#line 1609 "Expression.tab.c"
+#line 1611 "Expression.tab.c"
     break;
 
   case 50: /* integer: INTEGER  */
 #line 145 "Expression.y"
                  { (yyval.ivalue) = (yyvsp[0].ivalue); }
-#line 1615 "Expression.tab.c"
+#line 1617 "Expression.tab.c"
     break;
 
   case 51: /* integer: ONE  */
 #line 146 "Expression.y"
              { (yyval.ivalue) = (yyvsp[0].fvalue); }
-#line 1621 "Expression.tab.c"
+#line 1623 "Expression.tab.c"
     break;
 
   case 52: /* id_or_cell: IDENTIFIER  */
 #line 150 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].string)); }
-#line 1627 "Expression.tab.c"
+#line 1629 "Expression.tab.c"
     break;
 
   case 53: /* id_or_cell: CELLADDRESS  */
 #line 151 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].string)); }
-#line 1633 "Expression.tab.c"
+#line 1635 "Expression.tab.c"
     break;
 
   case 54: /* path_component: id_or_cell  */
-#line 159 "Expression.y"
+#line 160 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].string)); }
-#line 1639 "Expression.tab.c"
+#line 1641 "Expression.tab.c"
     break;
 
   case 55: /* path_component: UNIT  */
-#line 160 "Expression.y"
+#line 161 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].quantity).unitStr); }
-#line 1645 "Expression.tab.c"
+#line 1647 "Expression.tab.c"
     break;
 
   case 56: /* path_component: USUNIT  */
-#line 161 "Expression.y"
+#line 162 "Expression.y"
                                             { (yyval.string) = std::move((yyvsp[0].quantity).unitStr); }
-#line 1651 "Expression.tab.c"
+#line 1653 "Expression.tab.c"
     break;
 
-  case 57: /* identifier: id_or_cell  */
-#line 165 "Expression.y"
+  case 57: /* path_component: CONSTANT  */
+#line 163 "Expression.y"
+                                            { (yyval.string) = (yyvsp[0].constant).name; }
+#line 1659 "Expression.tab.c"
+    break;
+
+  case 58: /* identifier: id_or_cell  */
+#line 167 "Expression.y"
                                             { (yyval.path) = ObjectIdentifier(DocumentObject); (yyval.path) << ObjectIdentifier::SimpleComponent((yyvsp[0].string)); }
-#line 1657 "Expression.tab.c"
+#line 1665 "Expression.tab.c"
     break;
 
-  case 58: /* identifier: iden  */
-#line 166 "Expression.y"
+  case 59: /* identifier: iden  */
+#line 168 "Expression.y"
                                             { (yyval.path) = std::move((yyvsp[0].path)); }
-#line 1663 "Expression.tab.c"
+#line 1671 "Expression.tab.c"
     break;
 
-  case 59: /* iden: '.' STRING '.' path_component  */
-#line 170 "Expression.y"
+  case 60: /* iden: '.' STRING '.' path_component  */
+#line 172 "Expression.y"
                                             { /* Path to property of a sub-object of the current object*/
                                                 (yyval.path) = ObjectIdentifier(DocumentObject,true);
                                                 (yyval.path).setDocumentObjectName(DocumentObject,false,ObjectIdentifier::String(std::move((yyvsp[-2].string)),true),true);
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                             }
-#line 1673 "Expression.tab.c"
+#line 1681 "Expression.tab.c"
     break;
 
-  case 60: /* iden: '.' path_component  */
-#line 175 "Expression.y"
+  case 61: /* iden: '.' path_component  */
+#line 177 "Expression.y"
                                             { /* Path to property of the current document object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject,true);
                                                 (yyval.path).setDocumentObjectName(DocumentObject);
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                             }
-#line 1683 "Expression.tab.c"
+#line 1691 "Expression.tab.c"
     break;
 
-  case 61: /* iden: object '.' STRING '.' path_component  */
-#line 180 "Expression.y"
+  case 62: /* iden: object '.' STRING '.' path_component  */
+#line 182 "Expression.y"
                                             { /* Path to property of a sub-object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyval.path).setDocumentObjectName(std::move((yyvsp[-4].string_or_identifier)), true, ObjectIdentifier::String(std::move((yyvsp[-2].string)),true),true);
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1694 "Expression.tab.c"
+#line 1702 "Expression.tab.c"
     break;
 
-  case 62: /* iden: object '.' path_component  */
-#line 186 "Expression.y"
+  case 63: /* iden: object '.' path_component  */
+#line 188 "Expression.y"
                                             { /* Path to property of a given document object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyvsp[-2].string_or_identifier).checkImport(DocumentObject);
@@ -1705,11 +1713,11 @@ yyreduce:
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1706 "Expression.tab.c"
+#line 1714 "Expression.tab.c"
     break;
 
-  case 63: /* iden: document '#' object '.' path_component  */
-#line 193 "Expression.y"
+  case 64: /* iden: document '#' object '.' path_component  */
+#line 195 "Expression.y"
                                              { /* Path to property from an external document, within a named document object */
                                                 (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyval.path).setDocumentName(std::move((yyvsp[-4].string_or_identifier)), true);
@@ -1717,118 +1725,118 @@ yyreduce:
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1718 "Expression.tab.c"
+#line 1726 "Expression.tab.c"
     break;
 
-  case 64: /* iden: document '#' object '.' STRING '.' path_component  */
-#line 201 "Expression.y"
+  case 65: /* iden: document '#' object '.' STRING '.' path_component  */
+#line 203 "Expression.y"
                                             {   (yyval.path) = ObjectIdentifier(DocumentObject);
                                                 (yyval.path).setDocumentName(std::move((yyvsp[-6].string_or_identifier)), true);
                                                 (yyval.path).setDocumentObjectName(std::move((yyvsp[-4].string_or_identifier)), true, ObjectIdentifier::String(std::move((yyvsp[-2].string)),true));
                                                 (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string)));
                                                 (yyval.path).resolveAmbiguity();
                                             }
-#line 1729 "Expression.tab.c"
+#line 1737 "Expression.tab.c"
     break;
 
-  case 65: /* iden: iden '.' path_component  */
-#line 207 "Expression.y"
+  case 66: /* iden: iden '.' path_component  */
+#line 209 "Expression.y"
                                             { (yyval.path)= std::move((yyvsp[-2].path)); (yyval.path).addComponent(ObjectIdentifier::SimpleComponent((yyvsp[0].string))); }
-#line 1735 "Expression.tab.c"
+#line 1743 "Expression.tab.c"
     break;
 
-  case 66: /* indexer: '[' exp ']'  */
-#line 211 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-1].expr));   }
-#line 1741 "Expression.tab.c"
-    break;
-
-  case 67: /* indexer: '[' exp ':' ']'  */
-#line 212 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-2].expr),0,0,true); }
-#line 1747 "Expression.tab.c"
-    break;
-
-  case 68: /* indexer: '[' ':' exp ']'  */
+  case 67: /* indexer: '[' exp ']'  */
 #line 213 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-1].expr)); }
-#line 1753 "Expression.tab.c"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-1].expr));   }
+#line 1749 "Expression.tab.c"
     break;
 
-  case 69: /* indexer: '[' ':' ':' exp ']'  */
+  case 68: /* indexer: '[' exp ':' ']'  */
 #line 214 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent(0,0,(yyvsp[-1].expr)); }
-#line 1759 "Expression.tab.c"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-2].expr),0,0,true); }
+#line 1755 "Expression.tab.c"
     break;
 
-  case 70: /* indexer: '[' exp ':' exp ']'  */
+  case 69: /* indexer: '[' ':' exp ']'  */
 #line 215 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-3].expr),(yyvsp[-1].expr));}
-#line 1765 "Expression.tab.c"
+                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-1].expr)); }
+#line 1761 "Expression.tab.c"
     break;
 
-  case 71: /* indexer: '[' exp ':' ':' exp ']'  */
+  case 70: /* indexer: '[' ':' ':' exp ']'  */
 #line 216 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent((yyvsp[-4].expr),0,(yyvsp[-1].expr)); }
-#line 1771 "Expression.tab.c"
+                                            { (yyval.component) = Expression::createComponent(0,0,(yyvsp[-1].expr)); }
+#line 1767 "Expression.tab.c"
     break;
 
-  case 72: /* indexer: '[' ':' exp ':' exp ']'  */
+  case 71: /* indexer: '[' exp ':' exp ']'  */
 #line 217 "Expression.y"
-                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-3].expr),(yyvsp[-1].expr)); }
-#line 1777 "Expression.tab.c"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-3].expr),(yyvsp[-1].expr));}
+#line 1773 "Expression.tab.c"
     break;
 
-  case 73: /* indexer: '[' exp ':' exp ':' exp ']'  */
+  case 72: /* indexer: '[' exp ':' ':' exp ']'  */
 #line 218 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent((yyvsp[-4].expr),0,(yyvsp[-1].expr)); }
+#line 1779 "Expression.tab.c"
+    break;
+
+  case 73: /* indexer: '[' ':' exp ':' exp ']'  */
+#line 219 "Expression.y"
+                                            { (yyval.component) = Expression::createComponent(0,(yyvsp[-3].expr),(yyvsp[-1].expr)); }
+#line 1785 "Expression.tab.c"
+    break;
+
+  case 74: /* indexer: '[' exp ':' exp ':' exp ']'  */
+#line 220 "Expression.y"
                                             { (yyval.component) = Expression::createComponent((yyvsp[-5].expr),(yyvsp[-3].expr),(yyvsp[-1].expr));}
-#line 1783 "Expression.tab.c"
+#line 1791 "Expression.tab.c"
     break;
 
-  case 74: /* indexable: identifier indexer  */
-#line 222 "Expression.y"
-                                            { (yyval.expr) = new VariableExpression(DocumentObject,(yyvsp[-1].path)); (yyval.expr)->addComponent((yyvsp[0].component)); }
-#line 1789 "Expression.tab.c"
-    break;
-
-  case 75: /* indexable: indexable indexer  */
-#line 223 "Expression.y"
-                                            { (yyvsp[-1].expr)->addComponent(std::move((yyvsp[0].component))); (yyval.expr) = (yyvsp[-1].expr); }
-#line 1795 "Expression.tab.c"
-    break;
-
-  case 76: /* indexable: indexable '.' path_component  */
+  case 75: /* indexable: identifier indexer  */
 #line 224 "Expression.y"
+                                            { (yyval.expr) = new VariableExpression(DocumentObject,(yyvsp[-1].path)); (yyval.expr)->addComponent((yyvsp[0].component)); }
+#line 1797 "Expression.tab.c"
+    break;
+
+  case 76: /* indexable: indexable indexer  */
+#line 225 "Expression.y"
+                                            { (yyvsp[-1].expr)->addComponent(std::move((yyvsp[0].component))); (yyval.expr) = (yyvsp[-1].expr); }
+#line 1803 "Expression.tab.c"
+    break;
+
+  case 77: /* indexable: indexable '.' path_component  */
+#line 226 "Expression.y"
                                             { (yyvsp[-2].expr)->addComponent(Expression::createComponent((yyvsp[0].string))); (yyval.expr) = (yyvsp[-2].expr); }
-#line 1801 "Expression.tab.c"
+#line 1809 "Expression.tab.c"
     break;
 
-  case 77: /* document: STRING  */
-#line 228 "Expression.y"
+  case 78: /* document: STRING  */
+#line 230 "Expression.y"
                                             { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), true); }
-#line 1807 "Expression.tab.c"
+#line 1815 "Expression.tab.c"
     break;
 
-  case 78: /* document: IDENTIFIER  */
-#line 229 "Expression.y"
+  case 79: /* document: IDENTIFIER  */
+#line 231 "Expression.y"
                                             { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), false, true);}
-#line 1813 "Expression.tab.c"
+#line 1821 "Expression.tab.c"
     break;
 
-  case 79: /* object: STRING  */
-#line 233 "Expression.y"
+  case 80: /* object: STRING  */
+#line 235 "Expression.y"
                                             { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), true); }
-#line 1819 "Expression.tab.c"
+#line 1827 "Expression.tab.c"
     break;
 
-  case 80: /* object: id_or_cell  */
-#line 234 "Expression.y"
+  case 81: /* object: id_or_cell  */
+#line 236 "Expression.y"
                                             { (yyval.string_or_identifier) = ObjectIdentifier::String(std::move((yyvsp[0].string)), false);}
-#line 1825 "Expression.tab.c"
+#line 1833 "Expression.tab.c"
     break;
 
 
-#line 1829 "Expression.tab.c"
+#line 1837 "Expression.tab.c"
 
       default: break;
     }
@@ -2021,5 +2029,5 @@ yyreturnlab:
   return yyresult;
 }
 
-#line 237 "Expression.y"
+#line 239 "Expression.y"
 

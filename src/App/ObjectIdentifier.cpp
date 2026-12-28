@@ -1836,6 +1836,11 @@ ObjectIdentifier::access(const ResolveResults& result, const Py::Object* value, 
             setPropDep(lastObj, prop, attr);
             lastObj = nullptr;
         }
+        // Dependency tracking does not need the value of a terminal map
+        // component: there is no later component to inspect for dependencies.
+        if (deps && !value && idx + 1 == count && components[idx].isMap()) {
+            return pyobj;
+        }
         pyobj = components[idx].get(pyobj);
     }
     if (value) {

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
 #include <QDebug>
+#include <QDialogButtonBox>
+#include <QPushButton>
+#include <QLabel>
+#include <QPlainTextEdit>
+#include <Gui/Dialogs/DlgExpressionInput.h>
+#include <App/PropertyUnits.h>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QSignalBlocker>
@@ -13,6 +19,7 @@
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <App/Expression.h>
+#include <App/ExpressionParser.h>
 #include <App/ObjectIdentifier.h>
 #include <App/Property.h>
 
@@ -36,6 +43,9 @@ public:
 class QuantitySpinBoxWithExpression: public Gui::QuantitySpinBox
 {
 public:
+    using Gui::ExpressionBinding::getExpression;
+    using Gui::ExpressionBinding::getExpressionString;
+    using Gui::QuantitySpinBox::openFormulaDialog;
     using Gui::QuantitySpinBox::setExpression;
 };
 
@@ -49,11 +59,11 @@ const QString buildingUsSchema = QStringLiteral("ImperialBuilding");
 class ScopedExpressionOwner
 {
 public:
-    ScopedExpressionOwner()
+    explicit ScopedExpressionOwner(const char* type = "App::PropertyFloat")
         : documentName {App::GetApplication().getUniqueDocumentName("quantity_spinbox")}
         , document {App::GetApplication().newDocument(documentName.c_str(), "testUser")}
         , object {document->addObject("App::VarSet", "VarSet")}
-        , property {object->addDynamicProperty("App::PropertyFloat", "Value", "Test")}
+        , property {object->addDynamicProperty(type, "Value", "Test")}
     {}
 
     ~ScopedExpressionOwner()
@@ -1417,6 +1427,96 @@ private Q_SLOTS:
         QCOMPARE(spinBox.text(), QStringLiteral("12,345.67 mm"));
         QCOMPARE(spinBox.rawValue(), 12345.67);
         QVERIFY(spinBox.hasValidInput());
+    }
+
+    void test_FormulaLegacyDialogUsesBaseUnit()  // NOLINT
+    {
+        Base::UnitsApi::setSchema(usCustomarySchema.toStdString());
+        ScopedExpressionOwner owner("App::PropertyLength");
+        QuantitySpinBoxWithExpression spinBox;
+        Gui::Dialog::DlgExpressionInput dialog(owner.getPath(), nullptr, Base::Unit::Length, &spinBox);
+        auto* edit = dialog.findChild<QPlainTextEdit*>("expression");
+        QVERIFY(edit);
+        edit->setPlainText("10");
+        auto result = dialog.getExpression()->eval();
+        auto* number = freecad_cast<App::NumberExpression*>(result.get());
+        QVERIFY(number);
+        QCOMPARE(number->getQuantity().getValue(), 10.0);
+        QVERIFY(number->getQuantity().isDimensionless());
+    }
+
+    void test_FormulaDisplayUnit_data()
+    {
+        QTest::addColumn<QString>("schema");
+        QTest::addColumn<QString>("display");
+        QTest::newRow("imperial") << usCustomarySchema << QStringLiteral("10.00\"");
+        QTest::newRow("decimal") << imperialDecimalSchema << QStringLiteral("10.00 in");
+    }
+
+    void test_FormulaDisplayUnit()  // NOLINT
+    {
+        QFETCH(QString, schema);
+        QFETCH(QString, display);
+        tests::ScopedLocaleEnvironment localeState {
+            {.qtLocale = "en_US",
+             .formattingLocale = "en_US",
+             .icuLocale = "en_US",
+             .useQtSeparators = true}
+        };
+        Base::UnitsApi::setSchema(schema.toStdString());
+        ScopedExpressionOwner owner("App::PropertyLength");
+        QuantitySpinBoxWithExpression spinBox;
+        spinBox.bind(owner.getPath());
+        spinBox.setUnit(Base::Unit::Length);
+        Base::Quantity initial(25.4, "mm");
+        Base::QuantityFormat format(Base::QuantityFormat::Fixed, 2);
+        format.option = Base::QuantityFormat::None;
+        initial.setFormat(format);
+        spinBox.setValue(initial);
+        spinBox.setRange(0, 300);
+        spinBox.checkRangeInExpression(true);
+        spinBox.show();
+        spinBox.openFormulaDialog();
+        auto* dialog = spinBox.findChild<Gui::Dialog::DlgExpressionInput*>();
+        QVERIFY(dialog);
+        auto* edit = dialog->findChild<QPlainTextEdit*>("expression");
+        auto* buttons = dialog->findChild<QDialogButtonBox*>("buttonBox");
+        auto* message = dialog->findChild<QLabel*>("msg");
+        QVERIFY(edit);
+        QVERIFY(buttons);
+        QVERIFY(message);
+        edit->setPlainText("12");
+        QVERIFY(!buttons->button(QDialogButtonBox::Ok)->isEnabled());
+        edit->setPlainText("10");
+        QVERIFY(buttons->button(QDialogButtonBox::Ok)->isEnabled());
+        QCOMPARE(message->text(), display);
+        dialog->accept();
+        QCOMPARE(spinBox.value(), Base::Quantity(254, "mm"));
+        QCOMPARE(spinBox.text(), display);
+        owner.getObject()->setExpression(owner.getPath(), spinBox.getExpression());
+        owner.getObject()->getDocument()->recompute();
+        QCOMPARE(static_cast<App::PropertyLength*>(owner.getPath().getProperty())->getValue(), 254.0);
+        const auto existing = spinBox.getExpressionString();
+        spinBox.openFormulaDialog();
+        dialog = spinBox.findChildren<Gui::Dialog::DlgExpressionInput*>().last();
+        edit = dialog->findChild<QPlainTextEdit*>("expression");
+        QCOMPARE(edit->toPlainText().toStdString(), existing);
+        dialog->accept();
+        QCOMPARE(spinBox.getExpressionString(), existing);
+        spinBox.openFormulaDialog();
+        dialog = spinBox.findChildren<Gui::Dialog::DlgExpressionInput*>().last();
+        edit = dialog->findChild<QPlainTextEdit*>("expression");
+        edit->setPlainText("10 mm");
+        dialog->accept();
+        QCOMPARE(spinBox.value(), Base::Quantity(10, "mm"));
+
+        std::shared_ptr<App::Expression> existingBare(App::Expression::parse(owner.getObject(), "10"));
+        spinBox.setExpression(existingBare);
+        spinBox.openFormulaDialog();
+        dialog = spinBox.findChildren<Gui::Dialog::DlgExpressionInput*>().last();
+        dialog->accept();
+        QCOMPARE(spinBox.getExpressionString(), existingBare->toString());
+        QCOMPARE(spinBox.value(), Base::Quantity(10, "mm"));
     }
 
     void test_ExpressionResultKeepsRequiredUnit_data()

@@ -119,24 +119,34 @@ class Renderer:
     def addObjects(self, objs):
         "add objects to this renderer"
         for o in objs:
-            if o.isDerivedFrom("Part::Feature"):
-                self.objects.append(o)
-                color = o.ViewObject.ShapeColor
-                if o.Shape.Faces:
-                    colors = getattr(o.ViewObject, "DiffuseColor", [])
-                    solids = o.Shape.Solids
-                    if len(colors) == len(o.Shape.Faces) == sum(len(s.Faces) for s in solids):
-                        # cut() rebuilds the faces from self.shapes, so keep one color per solid
-                        i = 0
-                        for sol in solids:
-                            self.shapes.append([sol, colors[i]])
-                            i += len(sol.Faces)
-                        for f, c in zip(o.Shape.Faces, colors):
-                            self.faces.append([f, c])
-                        continue
-                    self.shapes.append([o.Shape, color])
-                    for f in o.Shape.Faces:
-                        self.faces.append([f, color])
+            if not (
+                o.isDerivedFrom("Part::Feature")
+                or o.isDerivedFrom("App::Link")
+                or o.isDerivedFrom("App::LinkElement")
+            ):
+                continue
+            shape = getattr(o, "Shape", None)
+            if shape is None or shape.isNull():
+                continue
+            faces = shape.Faces
+            if not faces:
+                continue
+            color = getattr(getattr(o, "ViewObject", None), "ShapeColor", (0.9, 0.9, 0.9, 1.0))
+            self.objects.append(o)
+            colors = getattr(getattr(o, "ViewObject", None), "DiffuseColor", [])
+            solids = shape.Solids
+            if len(colors) == len(faces) == sum(len(s.Faces) for s in solids):
+                # cut() rebuilds the faces from self.shapes, so keep one color per solid
+                i = 0
+                for sol in solids:
+                    self.shapes.append([sol, colors[i]])
+                    i += len(sol.Faces)
+                for f, c in zip(faces, colors):
+                    self.faces.append([f, c])
+                continue
+            self.shapes.append([shape, color])
+            for f in faces:
+                self.faces.append([f, color])
         self.resetFlags()
         if DEBUG:
             print("adding ", len(self.objects), " objects, ", len(self.faces), " faces")

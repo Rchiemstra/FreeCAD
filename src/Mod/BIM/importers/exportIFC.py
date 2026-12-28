@@ -57,8 +57,6 @@ from importers import exportIFCHelper
 from importers import exportIFCStructuralTools
 from importers.importIFCHelper import dd2dms
 
-PARAMS = FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/BIM")
-
 # Templates and other definitions ****
 # Specific FreeCAD <-> IFC slang translations
 translationtable = {
@@ -162,6 +160,22 @@ def _prepare_export_list_skipping_std_groups(initial_export_list, preferences_di
     return final_objects_for_processing
 
 
+def _find_spatial_parent(obj, candidate_names):
+    """Return the nearest ancestor name in candidate_names containing obj via Group."""
+    visited = {obj.Name}
+    queue = [obj]
+    while queue:
+        current = queue.pop(0)
+        for parent in current.InList:
+            parent_group = getattr(parent, "Group", None)
+            if parent.Name not in visited and parent_group and current in parent_group:
+                if parent.Name in candidate_names:
+                    return parent.Name
+                visited.add(parent.Name)
+                queue.append(parent)
+    return None
+
+
 def getPreferences():
     """Retrieve the IFC preferences available in import and export."""
 
@@ -232,12 +246,7 @@ def getPreferences():
         print("Could not retrieve IfcOpenShell version. Version is set to {}".format(ifcos_version))
 
     # set schema
-    if hasattr(ifcopenshell, "schema_identifier"):
-        schema = ifcopenshell.schema_identifier
-    else:
-        # v0.6 onwards allows one to set our own schema
-        schema = PARAMS.GetString("DefaultIfcExportVersion", "IFC4")
-    preferences["SCHEMA"] = schema
+    preferences["SCHEMA"] = ArchIFCSchema.get_ifc_version()
 
     return preferences
 
@@ -419,16 +428,19 @@ def export(exportList, filename, colors=None, preferences=None):
         project = contextCreator.project
         objectslist = [obj for obj in objectslist if obj != contextCreator.project_object]
 
-        if Draft.getObjectsOfType(
-            objectslist, "Site"
-        ):  # we assume one site and one representation context only
-            decl = Draft.getObjectsOfType(objectslist, "Site")[0].Declination.getValueAs(
-                FreeCAD.Units.Radian
-            )
-            contextCreator.model_context.TrueNorth.DirectionRatios = (
-                math.cos(decl + math.pi / 2),
-                math.sin(decl + math.pi / 2),
-            )
+        site_objs = Draft.getObjectsOfType(objectslist, "Site")
+        if site_objs:  # we assume one site and one representation context only
+            decl_prop = getattr(site_objs[0], "Declination", None)
+            if decl_prop is not None:
+                decl = (
+                    decl_prop.getValueAs(FreeCAD.Units.Radian)
+                    if hasattr(decl_prop, "getValueAs")
+                    else math.radians(decl_prop)
+                )
+                contextCreator.model_context.TrueNorth.DirectionRatios = (
+                    math.cos(decl + math.pi / 2),
+                    math.sin(decl + math.pi / 2),
+                )
 
     # reusable entity system
 
@@ -668,7 +680,7 @@ def export(exportList, filename, colors=None, preferences=None):
                     )
             continue
 
-        if ifctype not in ArchIFCSchema.IfcProducts:
+        if ifctype not in ArchIFCSchema.get_ifc_products(ifcfile.schema):
             ifctype = "IfcBuildingElementProxy"
 
         # getting the representation
@@ -1115,93 +1127,110 @@ def export(exportList, filename, colors=None, preferences=None):
                         ifcopenshell.guid.new(), history, "Assembly", "", products[bp.Name], subs
                     )
 
+    # storeys, buildings and sites
+
+    floor_objs = [
+        floor
+        for floor in Draft.getObjectsOfType(objectslist, "Floor")
+        + Draft.getObjectsOfType(objectslist, "BuildingPart")
+        if (Draft.getType(floor) == "Floor")
+        or (hasattr(floor, "IfcType") and floor.IfcType == "Building Storey")
+    ]
+    building_objs = [
+        building
+        for building in Draft.getObjectsOfType(objectslist, "Building")
+        + Draft.getObjectsOfType(objectslist, "BuildingPart")
+        if (Draft.getType(building) == "Building")
+        or (hasattr(building, "IfcType") and building.IfcType == "Building")
+    ]
+    site_objs = exportIFCHelper.getObjectsOfIfcType(objectslist, "Site")
+
+    floor_by_name = {obj.Name: products[obj.Name] for obj in floor_objs}
+    building_by_name = {obj.Name: products[obj.Name] for obj in building_objs}
+    site_by_name = {obj.Name: products[obj.Name] for obj in site_objs}
+    treated.extend(floor_by_name)
+    treated.extend(building_by_name)
+    treated.extend(site_by_name)
+
     # storeys
 
-    for floor in Draft.getObjectsOfType(objectslist, "Floor") + Draft.getObjectsOfType(
-        objectslist, "BuildingPart"
-    ):
-        if (Draft.getType(floor) == "Floor") or (
-            hasattr(floor, "IfcType") and floor.IfcType == "Building Storey"
-        ):
-            f = products[floor.Name]
-            floors.append(f)
-            defaulthost = f
-            treated.append(floor.Name)
+    for floor in floor_objs:
+        f = floor_by_name[floor.Name]
+        floors.append(f)
+        defaulthost = f
 
-            # objs will include the floor itself, we avoid duplicate processing with the treated list.
-            objs = Draft.get_group_contents(floor, walls=True, addgroups=True)
-            objs = Arch.pruneIncluded(objs)
-            buildingelements = []
-            spaces = []
-            for c in objs:
-                if c.Name not in treated and c.Name in products:
-                    prod = products[c.Name]
-                    if prod.is_a() == "IfcSpace":
-                        spaces.append(prod)
-                    else:
-                        buildingelements.append(prod)
-                    treated.append(c.Name)
-            if buildingelements:
-                ifcfile.createIfcRelContainedInSpatialStructure(
-                    ifcopenshell.guid.new(), history, "StoreyLink", "", buildingelements, f
-                )
-            if spaces:
-                ifcfile.createIfcRelAggregates(
-                    ifcopenshell.guid.new(), history, "StoreyLink", "", f, spaces
-                )
+        # objs will include the floor itself, we avoid duplicate processing with the treated list.
+        objs = Draft.get_group_contents(floor, walls=True, addgroups=True)
+        objs = Arch.pruneIncluded(objs)
+        buildingelements = []
+        spaces = []
+        for c in objs:
+            if c.Name not in treated and c.Name in products:
+                prod = products[c.Name]
+                if prod.is_a() == "IfcSpace":
+                    spaces.append(prod)
+                else:
+                    buildingelements.append(prod)
+                treated.append(c.Name)
+        if buildingelements:
+            ifcfile.createIfcRelContainedInSpatialStructure(
+                ifcopenshell.guid.new(), history, "StoreyLink", "", buildingelements, f
+            )
+        if spaces:
+            ifcfile.createIfcRelAggregates(
+                ifcopenshell.guid.new(), history, "StoreyLink", "", f, spaces
+            )
 
     # buildings
 
-    for building in Draft.getObjectsOfType(objectslist, "Building") + Draft.getObjectsOfType(
-        objectslist, "BuildingPart"
-    ):
-        if (Draft.getType(building) == "Building") or (
-            hasattr(building, "IfcType") and building.IfcType == "Building"
-        ):
-            b = products[building.Name]
-            buildings.append(b)
-            if not defaulthost and not preferences["ADD_DEFAULT_STOREY"]:
-                defaulthost = b
-            treated.append(building.Name)
+    building_aggregates = {}
+    for building in building_objs:
+        b = building_by_name[building.Name]
+        buildings.append(b)
+        if not defaulthost and not preferences["ADD_DEFAULT_STOREY"]:
+            defaulthost = b
 
-            # objs will include the building itself, we avoid duplicate processing with the treated list.
-            objs = Draft.get_group_contents(building, walls=True, addgroups=True)
-            objs = Arch.pruneIncluded(objs)
-            children = []
-            childfloors = []
-            for c in objs:
-                if c.Name not in treated and c.Name in products:
-                    if Draft.getType(c) in ["Floor", "BuildingPart", "Space"]:
-                        childfloors.append(products[c.Name])
-                        treated.append(c.Name)
-                    else:
-                        children.append(products[c.Name])
-                        treated.append(c.Name)
-            if children:
-                ifcfile.createIfcRelContainedInSpatialStructure(
-                    ifcopenshell.guid.new(), history, "BuildingLink", "", children, b
-                )
-            if childfloors:
-                ifcfile.createIfcRelAggregates(
-                    ifcopenshell.guid.new(), history, "BuildingLink", "", b, childfloors
-                )
+        # objs will include the building itself, we avoid duplicate processing with the treated list.
+        objs = Draft.get_group_contents(building, walls=True, addgroups=True)
+        objs = Arch.pruneIncluded(objs)
+        children = []
+        childspaces = []
+        for c in objs:
+            if c.Name not in treated and c.Name in products:
+                prod = products[c.Name]
+                if prod.is_a() == "IfcSpace":
+                    childspaces.append(prod)
+                else:
+                    children.append(prod)
+                treated.append(c.Name)
+        if children:
+            ifcfile.createIfcRelContainedInSpatialStructure(
+                ifcopenshell.guid.new(), history, "BuildingLink", "", children, b
+            )
+        if childspaces:
+            building_aggregates.setdefault(b.id(), []).extend(childspaces)
 
     # sites
 
-    for site in exportIFCHelper.getObjectsOfIfcType(objectslist, "Site"):
-        sites.append(products[site.Name])
-        treated.append(site.Name)
+    for site in site_objs:
+        sites.append(site_by_name[site.Name])
 
-        # objs will include the site itself, we avoid duplicate processing with the treated list.
-        objs = Draft.get_group_contents(site, walls=True, addgroups=True)
-        objs = Arch.pruneIncluded(objs)
-        children = []
-        childbuildings = []
-        for c in objs:
-            if c.Name not in treated and c.Name in products:
-                if Draft.getType(c) == "Building":
-                    childbuildings.append(products[c.Name])
-                    treated.append(c.Name)
+    parented_floors = set()
+    for floor in floor_objs:
+        f = floor_by_name[floor.Name]
+        parent_building = _find_spatial_parent(floor, building_by_name)
+        if parent_building:
+            building_aggregates.setdefault(building_by_name[parent_building].id(), []).append(f)
+            parented_floors.add(f.id())
+
+    site_buildings = {}
+    parented_buildings = set()
+    for building in building_objs:
+        b = building_by_name[building.Name]
+        parent_site = _find_spatial_parent(building, site_by_name)
+        if parent_site:
+            site_buildings.setdefault(site_by_name[parent_site].id(), []).append(b)
+            parented_buildings.add(b.id())
 
     # add default site, building and storey as required
 
@@ -1255,14 +1284,26 @@ def export(exportList, filename, colors=None, preferences=None):
         ifcfile.createIfcRelAggregates(
             ifcopenshell.guid.new(), history, "ProjectLink", "", project, buildings
         )
-    if floors and buildings:
-        ifcfile.createIfcRelAggregates(
-            ifcopenshell.guid.new(), history, "BuildingLink", "", buildings[0], floors
-        )
-    if sites and buildings:
-        ifcfile.createIfcRelAggregates(
-            ifcopenshell.guid.new(), history, "SiteLink", "", sites[0], buildings
-        )
+    unparented_floors = [f for f in floors if f.id() not in parented_floors]
+    if buildings:
+        if unparented_floors:
+            building_aggregates.setdefault(buildings[0].id(), []).extend(unparented_floors)
+        for b in buildings:
+            related = building_aggregates.get(b.id())
+            if related:
+                ifcfile.createIfcRelAggregates(
+                    ifcopenshell.guid.new(), history, "BuildingLink", "", b, related
+                )
+    unparented_buildings = [b for b in buildings if b.id() not in parented_buildings]
+    if sites:
+        if unparented_buildings:
+            site_buildings.setdefault(sites[0].id(), []).extend(unparented_buildings)
+        for s in sites:
+            related = site_buildings.get(s.id())
+            if related:
+                ifcfile.createIfcRelAggregates(
+                    ifcopenshell.guid.new(), history, "SiteLink", "", s, related
+                )
 
     # treat objects that are not related to any site, building or storey
 
@@ -1796,14 +1837,14 @@ def exportIfcAttributes(obj, kwargs, scale=0.001):
 
 def buildAddress(obj, ifcfile):
 
-    a = obj.Address or None
-    p = obj.PostalCode or None
-    t = obj.City or None
-    r = obj.Region or None
-    c = obj.Country or None
+    a = getattr(obj, "Address", None) or None
+    p = getattr(obj, "PostalCode", None) or None
+    t = getattr(obj, "City", None) or None
+    r = getattr(obj, "Region", None) or None
+    c = getattr(obj, "Country", None) or None
     if a or p or t or r or c:
         addr = ifcfile.createIfcPostalAddress(
-            "SITE", "Site Address", "", None, [a], None, t, r, p, c
+            "SITE", "Site Address", "", None, [a] if a else None, None, t, r, p, c
         )
     else:
         addr = None
@@ -1811,7 +1852,7 @@ def buildAddress(obj, ifcfile):
 
 
 def createCurve(ifcfile, wire, scaling=1.0):
-    """creates an IfcIndexdPolyCurve from a wire
+    """creates an IfcIndexedPolyCurve (IfcPolyline for IFC2X3) from a wire
     if possible, or defects to createCurveWithArcs"""
 
     if wire.ShapeType != "Wire":
@@ -1822,6 +1863,12 @@ def createCurve(ifcfile, wire, scaling=1.0):
     verts = [v.Point for v in wire.Vertexes]
     if scaling != 1:
         verts = [v.multiply(scaling) for v in verts]
+    if ifcfile.schema == "IFC2X3":
+        # IfcIndexedPolyCurve and IfcCartesianPointList3D only exist from IFC4 on
+        if wire.isClosed() and verts:
+            verts = verts + [verts[0]]
+        pts = [ifcfile.createIfcCartesianPoint(tuple(v)) for v in verts]
+        return ifcfile.createIfcPolyline(pts)
     verts = tuple([tuple(v) for v in verts])
     pts = ifcfile.createIfcCartesianPointList3D(verts)
     idc = ifcfile.createIfcIndexedPolyCurve(pts, None, None)
@@ -2541,15 +2588,20 @@ def createProduct(
         "Representation": representation,
     }
     if ifctype == "IfcSite":
-        kwargs.update(
-            {
-                "RefLatitude": dd2dms(obj.Latitude),
-                "RefLongitude": dd2dms(obj.Longitude),
-                "RefElevation": obj.Elevation.Value * preferences["SCALE_FACTOR"],
-                "SiteAddress": buildAddress(obj, ifcfile),
-                "CompositionType": "ELEMENT",
-            }
-        )
+        kwargs["CompositionType"] = "ELEMENT"
+        lat = getattr(obj, "Latitude", None)
+        if lat is not None:
+            kwargs["RefLatitude"] = dd2dms(lat)
+        lon = getattr(obj, "Longitude", None)
+        if lon is not None:
+            kwargs["RefLongitude"] = dd2dms(lon)
+        elev = getattr(obj, "Elevation", None)
+        if elev is not None:
+            elev_val = elev.Value if hasattr(elev, "Value") else elev
+            kwargs["RefElevation"] = float(elev_val) * preferences["SCALE_FACTOR"]
+        addr = buildAddress(obj, ifcfile)
+        if addr is not None:
+            kwargs["SiteAddress"] = addr
     if preferences["SCHEMA"] == "IFC2X3":
         kwargs = exportIFC2X3Attributes(obj, kwargs, preferences["SCALE_FACTOR"])
     else:
@@ -2558,7 +2610,7 @@ def createProduct(
         kwargs["Elevation"] = obj.Placement.Base.z * preferences["SCALE_FACTOR"]
     # in some cases object have wrong ifctypes, thus set it
     # https://forum.freecad.org/viewtopic.php?f=39&t=50085
-    if ifctype not in ArchIFCSchema.IfcProducts:
+    if ifctype not in ArchIFCSchema.get_ifc_products(ifcfile.schema):
         # print("Wrong IfcType: IfcBuildingElementProxy is used. {}".format(ifctype))
         ifctype = "IfcBuildingElementProxy"
     # print("createProduct: {}".format(ifctype))
@@ -2820,7 +2872,11 @@ def create_annotation(anno, ifcfile, context, history, preferences):
                 col = ifcbin.createIfcColourRgb(rgb[0], rgb[1], rgb[2])
                 cvf = ifcfile.createIfcDraughtingPredefinedCurveFont("continuous")
                 ics = ifcfile.createIfcCurveStyle("Line", cvf, None, col)
-                psa = ifcfile.createIfcPresentationStyleAssignment([ics])
+                psa = (
+                    ics
+                    if ifcfile.schema == "IFC4X3"
+                    else ifcfile.createIfcPresentationStyleAssignment([ics])
+                )
                 curvestyles[rgb] = psa
             for rep in reps:
                 isi = ifcfile.createIfcStyledItem(rep, [psa], None)

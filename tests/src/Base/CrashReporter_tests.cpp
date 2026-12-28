@@ -83,7 +83,8 @@ class CrashReporterTests: public testing::Test
 {
 public:
     static std::vector<char> createGoodCrashReport(
-        std::uint32_t faultCode = syntheticFaultCodeWithAddress()
+        std::uint32_t faultCode = syntheticFaultCodeWithAddress(),
+        std::optional<std::string_view> minidumpPath = std::nullopt
     );
 
     /// Sometimes we need a name that can actually be parsed (for example, to test `scan()`). This
@@ -123,7 +124,10 @@ uint32_t addStringToTable(std::vector<char>& stringTable, std::string_view strin
     return offset;
 }
 
-std::vector<char> CrashReporterTests::createGoodCrashReport(std::uint32_t faultCode)
+std::vector<char> CrashReporterTests::createGoodCrashReport(
+    std::uint32_t faultCode,
+    std::optional<std::string_view> minidumpPath
+)
 {
     std::vector<char> buffer;
 
@@ -154,7 +158,8 @@ std::vector<char> CrashReporterTests::createGoodCrashReport(std::uint32_t faultC
     const auto hash = Base::FCVersionInfo::RepositoryHash();
     header.buildIDStringOffset = addStringToTable(stringTable, !hash.empty() ? hash : "R43210");
     header.freecadVersionSuffixStringOffset = addStringToTable(stringTable, "dev");
-    header.minidumpPathStringOffset = Base::CrashReporter::NoString;
+    header.minidumpPathStringOffset = minidumpPath ? addStringToTable(stringTable, *minidumpPath)
+                                                   : Base::CrashReporter::NoString;
 
     header.frameCount = 4;
     std::vector<Base::CrashReporter::Frame> frames(header.frameCount);
@@ -557,6 +562,48 @@ TEST_F(CrashReporterTests, parseBadStringTableOffset)  // NOLINT
     EXPECT_THROW(auto _ = Base::CrashReporter::parse(fcrashPath.string()), Base::BadFormatError);
 }
 
+TEST_F(CrashReporterTests, parseStringTableOffsetInsideHeader)  // NOLINT
+{
+    auto fcrashPath = tempDir.path() / "string_table_offset_inside_header.fcrash";
+    {
+        std::ofstream ofs(fcrashPath, std::ios::binary);
+        auto buffer = createGoodCrashReport();
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, frameCount),
+            static_cast<std::uint32_t>(0)
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, frameTableOffset),
+            static_cast<std::uint32_t>(0)
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, stringTableOffset),
+            static_cast<std::uint32_t>(0)
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, buildIDStringOffset),
+            Base::CrashReporter::NoString
+        );
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, freecadVersionSuffixStringOffset),
+            Base::CrashReporter::NoString
+        );
+        const auto footerOffset = buffer.size() - sizeof(Base::CrashReporter::Footer);
+        const auto checksum = Base::CrashReporter::crc32(
+            std::span<const char>(buffer.data(), footerOffset)
+        );
+        overwriteAtOffset(buffer, footerOffset, checksum);
+        ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    }
+    // NOLINTNEXTLINE
+    EXPECT_THROW(auto _ = Base::CrashReporter::parse(fcrashPath.string()), Base::BadFormatError);
+}
+
 TEST_F(CrashReporterTests, parseBadFrameCount)  // NOLINT
 {
     auto fcrashPath = tempDir.path() / "bad_frame_count.fcrash";
@@ -591,6 +638,30 @@ TEST_F(CrashReporterTests, parseBadFrameTableOffset)  // NOLINT
     EXPECT_THROW(auto _ = Base::CrashReporter::parse(fcrashPath.string()), Base::BadFormatError);
 }
 
+TEST_F(CrashReporterTests, parseFrameTableOffsetInsideHeader)  // NOLINT
+{
+    auto fcrashPath = tempDir.path() / "frame_table_offset_inside_header.fcrash";
+    {
+        std::ofstream ofs(fcrashPath, std::ios::binary);
+        auto buffer = createGoodCrashReport();
+        overwriteAtOffset(
+            buffer,
+            offsetof(Base::CrashReporter::Header, frameTableOffset),
+            static_cast<std::uint32_t>(
+                Base::CrashReporter::HeaderSize - sizeof(Base::CrashReporter::Frame)
+            )
+        );
+        const auto footerOffset = buffer.size() - sizeof(Base::CrashReporter::Footer);
+        const auto checksum = Base::CrashReporter::crc32(
+            std::span<const char>(buffer.data(), footerOffset)
+        );
+        overwriteAtOffset(buffer, footerOffset, checksum);
+        ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    }
+    // NOLINTNEXTLINE
+    EXPECT_THROW(auto _ = Base::CrashReporter::parse(fcrashPath.string()), Base::BadFormatError);
+}
+
 
 TEST_F(CrashReporterTests, parseBadCRC)  // NOLINT
 {
@@ -609,6 +680,122 @@ TEST_F(CrashReporterTests, parseBadCRC)  // NOLINT
     // A bad checksum means the write got interrupted: this is somewhat recoverable, so it doesn't
     // throw, instead it just sets the partialWrite flag.
     EXPECT_TRUE(parsedReport.partialWrite);
+}
+
+TEST_F(CrashReporterTests, parseHonorsPartialWriteFlag)  // NOLINT
+{
+    auto buffer = createGoodCrashReport();
+    Base::CrashReporter::Header header;
+    std::memcpy(&header, buffer.data(), sizeof(header));
+    header.flags = Base::CrashReporter::Flags::PartialWrite;
+    std::memcpy(buffer.data(), &header, sizeof(header));
+    const auto checksum = Base::CrashReporter::crc32(
+        std::span<const char>(buffer.data(), buffer.size() - sizeof(Base::CrashReporter::Footer))
+    );
+    overwriteAtOffset(buffer, buffer.size() - sizeof(Base::CrashReporter::Footer), checksum);
+
+    const auto fcrashPath = tempDir.path() / "partial_flag.fcrash";
+    {
+        std::ofstream ofs(fcrashPath, std::ios::binary);
+        ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    }
+    const auto parsedReport = Base::CrashReporter::parse(fcrashPath.string());
+    EXPECT_TRUE(parsedReport.partialWrite);
+    EXPECT_EQ(parsedReport.code, syntheticFaultCodeWithAddress());
+    EXPECT_EQ(parsedReport.processID, 0xABCDU);
+}
+
+TEST_F(CrashReporterTests, parseTruncatedReportReturnsPartialReport)  // NOLINT
+{
+    auto buffer = createGoodCrashReport();
+    buffer.resize(buffer.size() - 3);
+    const auto fcrashPath = tempDir.path() / "truncated_report.fcrash";
+    {
+        std::ofstream ofs(fcrashPath, std::ios::binary);
+        ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    }
+
+    Base::CrashReporter::ParsedCrashReport report;
+    ASSERT_NO_THROW(report = Base::CrashReporter::parse(fcrashPath.string()));
+
+    EXPECT_TRUE(report.partialWrite);
+    EXPECT_EQ(report.code, syntheticFaultCodeWithAddress());
+    EXPECT_EQ(report.processID, 0xABCDU);
+    EXPECT_EQ(report.threadID, 0x1122334455667788);
+    EXPECT_EQ(report.faultAddress, 0xDEADBEEFCAFEF00D);
+    ASSERT_EQ(report.stackFrames.size(), 4U);
+    EXPECT_EQ(report.stackFrames.at(0).modulePath, "Module1");
+    EXPECT_EQ(report.stackFrames.at(2).modulePath, "Module2");
+}
+
+TEST_F(CrashReporterTests, parseReportTruncatedInStringTableReturnsPartialReport)  // NOLINT
+{
+    const auto fullBuffer = createGoodCrashReport();
+    const auto hash = Base::FCVersionInfo::RepositoryHash();
+    const std::string expectedBuildID = hash.empty() ? "R43210" : std::string(hash);
+    struct Truncation
+    {
+        std::size_t removedBytes;
+        bool module1Survives;
+    };
+    const Truncation truncations[] = {
+        {sizeof(Base::CrashReporter::Footer) + 1, true},   // Cut into Module2's text
+        {sizeof(Base::CrashReporter::Footer) + 8, true},   // Leave one byte of Module2's length
+        {sizeof(Base::CrashReporter::Footer) + 10, false}, // Remove Module2 and part of Module1
+    };
+
+    for (const auto& truncation : truncations) {
+        auto buffer = fullBuffer;
+        buffer.resize(buffer.size() - truncation.removedBytes);
+        const auto fcrashPath
+            = tempDir.path()
+            / ("truncated_string_table_" + std::to_string(truncation.removedBytes) + ".fcrash");
+        {
+            std::ofstream ofs(fcrashPath, std::ios::binary);
+            ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        }
+
+        Base::CrashReporter::ParsedCrashReport report;
+        ASSERT_NO_THROW(report = Base::CrashReporter::parse(fcrashPath.string()));
+
+        EXPECT_TRUE(report.partialWrite);
+        EXPECT_EQ(report.code, syntheticFaultCodeWithAddress());
+        EXPECT_EQ(report.processID, 0xABCDU);
+        EXPECT_EQ(report.buildID, expectedBuildID);
+        EXPECT_EQ(report.freecadVersionSuffix, "dev");
+        ASSERT_EQ(report.stackFrames.size(), 4U);
+        EXPECT_EQ(
+            report.stackFrames.at(0).modulePath,
+            truncation.module1Survives ? "Module1" : ""
+        );
+        // Module2 is the last string in the table and is always truncated here.
+        EXPECT_TRUE(report.stackFrames.at(2).modulePath.empty());
+    }
+}
+
+TEST_F(CrashReporterTests, parseReportTruncatedInFrameTableStopsCleanly)  // NOLINT
+{
+    auto buffer = createGoodCrashReport();
+    const std::size_t keptSize = sizeof(Base::CrashReporter::Header)
+        + (2 * sizeof(Base::CrashReporter::Frame)) + 5;
+    ASSERT_LT(keptSize, buffer.size());
+    buffer.resize(keptSize);
+    const auto fcrashPath = tempDir.path() / "truncated_frame_table.fcrash";
+    {
+        std::ofstream ofs(fcrashPath, std::ios::binary);
+        ofs.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+    }
+
+    Base::CrashReporter::ParsedCrashReport report;
+    ASSERT_NO_THROW(report = Base::CrashReporter::parse(fcrashPath.string()));
+
+    EXPECT_TRUE(report.partialWrite);
+    EXPECT_EQ(report.code, syntheticFaultCodeWithAddress());
+    EXPECT_EQ(report.processID, 0xABCDU);
+    EXPECT_FALSE(report.buildID.has_value());
+    ASSERT_EQ(report.stackFrames.size(), 2U);
+    EXPECT_EQ(report.stackFrames.at(0).rawAddress, 0x11111111U);
+    EXPECT_EQ(report.stackFrames.at(1).rawAddress, 0x22222222U);
 }
 
 TEST_F(CrashReporterTests, matchingHashAttemptsSymbolication)  // NOLINT
@@ -975,6 +1162,82 @@ TEST_F(CrashReporterTests, scanDetectsAndArchivesGoodReport)  // NOLINT
     EXPECT_FALSE(Base::FileInfo(originalName).exists());
     EXPECT_NE(reports.at(0).pathToRawReportFile.find("archive"), std::string::npos);
     EXPECT_TRUE(Base::FileInfo(reports.at(0).pathToRawReportFile).exists());
+    EXPECT_EQ(reports.at(0).minidumpPath, std::nullopt);
+}
+
+TEST_F(CrashReporterTests, scanClearsMissingMinidumpPath)  // NOLINT
+{
+    const auto dumpPath = Base::FileInfo::pathToString(tempDir.path() / "missing.dmp");
+    const auto buffer = createGoodCrashReport(syntheticFaultCodeWithAddress(), dumpPath);
+    placeReport(tempDir.path(), 1700000000, 1234, buffer);
+    Base::CrashReporter::Manager::scan(tempDir.string());
+
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    EXPECT_EQ(reports.at(0).minidumpPath, std::nullopt);
+}
+
+TEST_F(CrashReporterTests, scanClearsEmptyMinidumpPath)  // NOLINT
+{
+    const auto buffer = createGoodCrashReport(syntheticFaultCodeWithAddress(), "");
+    placeReport(tempDir.path(), 1700000000, 1234, buffer);
+    Base::CrashReporter::Manager::scan(tempDir.string());
+
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    EXPECT_EQ(reports.at(0).minidumpPath, std::nullopt);
+}
+
+TEST_F(CrashReporterTests, scanArchivesExistingMinidump)  // NOLINT
+{
+    const auto dumpPath = tempDir.path() / "crash-1700000000-1234.dmp";
+    std::ofstream {dumpPath, std::ios::binary} << "dump";
+    const auto buffer = createGoodCrashReport(
+        syntheticFaultCodeWithAddress(),
+        Base::FileInfo::pathToString(dumpPath)
+    );
+    placeReport(tempDir.path(), 1700000000, 1234, buffer);
+    Base::CrashReporter::Manager::scan(tempDir.string());
+
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    ASSERT_TRUE(reports.at(0).minidumpPath.has_value());
+    EXPECT_EQ(
+        reports.at(0).minidumpPath.value(),
+        Base::FileInfo::pathToString(tempDir.path() / "archive" / dumpPath.filename())
+    );
+    EXPECT_TRUE(std::filesystem::exists(reports.at(0).minidumpPath.value()));
+    EXPECT_FALSE(std::filesystem::exists(dumpPath));
+}
+
+TEST_F(CrashReporterTests, scanMissingDirectoryClearsPreviousReports)  // NOLINT
+{
+    placeReport(tempDir.path(), 1700000000, 1234, createGoodCrashReport());
+    Base::CrashReporter::Manager::scan(tempDir.string());
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    const auto archivedName = reports.at(0).pathToRawReportFile;
+    ASSERT_TRUE(Base::FileInfo(archivedName).exists());
+
+    Base::CrashReporter::Manager::scan((tempDir.path() / "missing").string());
+    EXPECT_TRUE(reports.empty());
+    Base::CrashReporter::Manager::clear();
+    EXPECT_TRUE(Base::FileInfo(archivedName).exists());
+}
+
+TEST_F(CrashReporterTests, scanRegularFileClearsPreviousReports)  // NOLINT
+{
+    placeReport(tempDir.path(), 1700000000, 1234, createGoodCrashReport());
+    Base::CrashReporter::Manager::scan(tempDir.string());
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    const auto archivedName = reports.at(0).pathToRawReportFile;
+    ASSERT_TRUE(Base::FileInfo(archivedName).exists());
+
+    Base::CrashReporter::Manager::scan(archivedName);
+    EXPECT_TRUE(reports.empty());
+    Base::CrashReporter::Manager::clear();
+    EXPECT_TRUE(Base::FileInfo(archivedName).exists());
 }
 
 TEST_F(CrashReporterTests, scanDetectsAndRenamesBadReport)  // NOLINT
@@ -1034,6 +1297,24 @@ TEST_F(CrashReporterTests, scanReportsIncompleteFiles)  // NOLINT
         return report.partialWrite;
     });
     EXPECT_EQ(partialWrites, 1U);
+}
+
+TEST_F(CrashReporterTests, scanStoresTruncatedReportWithoutRenamingToCorrupt)  // NOLINT
+{
+    auto buffer = createGoodCrashReport();
+    buffer.resize(buffer.size() - 3);
+    const auto originalName = placeReport(tempDir.path(), 1700000000, 1234, buffer);
+    Base::CrashReporter::Manager::scan(tempDir.string());
+
+    const auto& reports = Base::CrashReporter::Manager::reports();
+    ASSERT_EQ(reports.size(), 1U);
+    EXPECT_TRUE(reports.at(0).partialWrite);
+    EXPECT_EQ(reports.at(0).code, syntheticFaultCodeWithAddress());
+    EXPECT_EQ(reports.at(0).processID, 0xABCDU);
+    EXPECT_FALSE(Base::FileInfo(originalName).exists());
+    EXPECT_FALSE(Base::FileInfo(originalName + ".corrupt").exists());
+    EXPECT_NE(reports.at(0).pathToRawReportFile.find("archive"), std::string::npos);
+    EXPECT_TRUE(Base::FileInfo(reports.at(0).pathToRawReportFile).exists());
 }
 
 TEST_F(CrashReporterTests, clearRemovesEverything)  // NOLINT

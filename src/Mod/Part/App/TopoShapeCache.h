@@ -128,6 +128,7 @@ public:
     bool hasElementMap() const;
     void setElementMap(const Data::ElementMapPtr& elementMap);
     TopLoc_Location getSubLocation() const;
+    void setSubLocation(const TopLoc_Location& location);
 
     Ancestry& getAncestry(TopAbs_ShapeEnum type);
     int countShape(TopAbs_ShapeEnum type);

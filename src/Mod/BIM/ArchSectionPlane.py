@@ -590,8 +590,14 @@ def getSVG(
         if should_update_svg_cache:
             svgcache = ""
             # render using the TechDraw module
-            import TechDraw
             import Part
+            import WorkingPlane
+            from draftfunctions.svgshapes import project_to_svg
+
+            plane = WorkingPlane.PlaneBase()
+            plane.align_to_point_and_axis_svg(Vector(), direction)
+            hidden_plane = WorkingPlane.PlaneBase()
+            hidden_plane.align_to_point_and_axis_svg(Vector(), -direction)
 
             if vshapes:
                 baseshape = Part.makeCompound(vshapes)
@@ -600,9 +606,9 @@ def getSVG(
                     "stroke-linecap": "SVGLINECAP",
                     "stroke-width": "SVGLINEWIDTH",
                 }
-                svgcache += TechDraw.projectToSVG(
+                svgcache += project_to_svg(
                     baseshape,
-                    direction,
+                    plane,
                     hStyle=style,
                     h0Style=style,
                     h1Style=style,
@@ -619,9 +625,9 @@ def getSVG(
                     "stroke-dasharray": "SVGHIDDENPATTERN",
                 }
                 svgcache += '<g transform="scale(-1,1)">\n'
-                svgcache += TechDraw.projectToSVG(
+                svgcache += project_to_svg(
                     hshapes,
-                    -direction,
+                    hidden_plane,
                     hStyle=style,
                     h0Style=style,
                     h1Style=style,
@@ -658,9 +664,9 @@ def getSVG(
                     "stroke-linecap": "SVGLINECAP",
                     "stroke-width": "SVGCUTLINEWIDTH",
                 }
-                svgcache += TechDraw.projectToSVG(
+                svgcache += project_to_svg(
                     sshapes,
-                    direction,
+                    plane,
                     hStyle=style,
                     h0Style=style,
                     h1Style=style,

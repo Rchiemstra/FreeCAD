@@ -22,6 +22,7 @@
 #pragma once
 
 #include <Mod/Spreadsheet/App/Sheet.h>
+#include <Mod/Spreadsheet/SpreadsheetGlobal.h>
 #include <QDialog>
 
 namespace Ui
@@ -32,7 +33,7 @@ class PropertiesDialog;
 namespace SpreadsheetGui
 {
 
-class PropertiesDialog: public QDialog
+class SpreadsheetGuiExport PropertiesDialog: public QDialog
 {
     Q_OBJECT
 

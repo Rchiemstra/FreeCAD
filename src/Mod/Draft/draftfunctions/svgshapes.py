@@ -90,6 +90,14 @@ def getProj(vec, plane=None):
     return get_proj(vec, plane)
 
 
+def project_to_svg(shape, plane, **kwargs):
+    """Project a shape with TechDraw in the SVG working plane's axes."""
+    rotation = App.Rotation(plane.u, plane.v, plane.axis, "ZXY").inverted()
+    projected_shape = shape.copy()
+    projected_shape.rotate(App.Vector(), rotation.Axis, math.degrees(rotation.Angle))
+    return TechDraw.projectToSVG(projected_shape, App.Vector(0, 0, 1), **kwargs)
+
+
 def _get_path_circ_ellipse(
     plane, edge, verts, edata, iscircle, isellipse, fill, stroke, linewidth, lstyle, allow_final_svg
 ):
@@ -114,7 +122,8 @@ def _get_path_circ_ellipse(
     done = False
     if occversion >= (7, 1, 0):
         # if using occ >= 7.1, use HLR algorithm
-        snip = TechDraw.projectToSVG(edge, drawing_plane_normal)
+        snip = (project_to_svg(edge, plane) if plane
+                else TechDraw.projectToSVG(edge, drawing_plane_normal))
 
         if snip:
             try:

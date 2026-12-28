@@ -661,3 +661,96 @@ class TestArchWallGui(TestArchBaseGui.TestArchBaseGui):
         self.assertEqual(
             len(wall1.Additions), 0, "No join action should have occurred for based wall."
         )
+
+    def test_create_wall_from_solid_base_face(self):
+        """Verify Arch_Wall GUI command and solid-base Face extrusion paths."""
+        self.printTestMessage("Testing Arch Wall creation from a solid base Face in GUI mode...")
+
+        # 1. Arch_Wall GUI command on a selected face of an Arch Space (solid)
+        box = self.document.addObject("Part::Box", "GuiSpaceBox")
+        box.Length = 1000.0
+        box.Width = 2000.0
+        box.Height = 3000.0
+        recompute_document(self.document)
+        space = Arch.makeSpace(box)
+        recompute_document(self.document)
+
+        FreeCADGui.Selection.clearSelection()
+        FreeCADGui.Selection.addSelection(self.document.Name, space.Name, "Face1")
+        try:
+            Arch_Wall().Activated()
+            self.pump_gui_events()
+        finally:
+            FreeCADGui.Selection.clearSelection()
+
+        wall_space = self.document.Objects[-1]
+        self.assertEqual(Draft.get_type(wall_space), "Wall")
+        self.assertEqual(wall_space.Base, space)
+        self.assertEqual(wall_space.Face, 1)
+        self.assertIsNotNone(wall_space.Proxy.getExtrusionData(wall_space))
+        self.assertTrue(wall_space.Shape.isValid())
+        self.assertNotAlmostEqual(wall_space.Shape.Volume, space.Shape.Volume, delta=1.0)
+
+        # 2. Direct Part::Box solid base across Left/Center/Right, explicit Normal, horizontal
+        #    Face, Face=0, out-of-range Face, and Clone.
+        for align_mode, expected_xmin, expected_xmax in [
+            ("Left", -200.0, 0.0),
+            ("Center", -100.0, 100.0),
+            ("Right", 0.0, 200.0),
+        ]:
+            wall = Arch.makeWall(box, width=200.0, height=3000.0, align=align_mode, face=1)
+            recompute_document(self.document)
+            self.assertIsNotNone(wall.Proxy.getExtrusionData(wall))
+            self.assertTrue(wall.Shape.isValid())
+            self.assertAlmostEqual(wall.Shape.BoundBox.XMin, expected_xmin, delta=1e-6)
+            self.assertAlmostEqual(wall.Shape.BoundBox.XMax, expected_xmax, delta=1e-6)
+
+        wall_norm = Arch.makeWall(box, width=200.0, height=3000.0, align="Left", face=1)
+        wall_norm.Normal = FreeCAD.Vector(2.0, 0.0, 0.0)
+        recompute_document(self.document)
+        ext_norm = wall_norm.Proxy.getExtrusionData(wall_norm)
+        self.assertIsNotNone(ext_norm)
+        self.assertAlmostEqual(ext_norm[1].Length, 200.0, delta=1e-6)
+        self.assertAlmostEqual(wall_norm.Shape.BoundBox.XMax, 200.0, delta=1e-6)
+
+        wall_top = Arch.makeWall(box, width=200.0, height=1500.0, face=6)
+        recompute_document(self.document)
+        ext_top = wall_top.Proxy.getExtrusionData(wall_top)
+        self.assertIsNotNone(ext_top)
+        self.assertAlmostEqual(ext_top[1].Length, 1500.0, delta=1e-6)
+        self.assertAlmostEqual(wall_top.Shape.BoundBox.ZMax, 4500.0, delta=1e-6)
+
+        wall_norm.Face = 0
+        recompute_document(self.document)
+        wall_norm.Proxy.execute(wall_norm)
+        self.assertIsNone(wall_norm.Proxy.getExtrusionData(wall_norm))
+        self.assertAlmostEqual(wall_norm.Shape.Volume, box.Shape.Volume, delta=1e-3)
+
+        wall_norm.Face = 99
+        recompute_document(self.document)
+        self.assertIsNone(wall_norm.Proxy.getExtrusionData(wall_norm))
+        self.assertAlmostEqual(wall_norm.Shape.Volume, box.Shape.Volume, delta=1e-3)
+
+        # 3. Part::Extrusion solid base with Face=0 vs Face=1 and Clone delegation.
+        wire = Draft.make_rectangle(1000.0, 500.0, face=False)
+        recompute_document(self.document)
+        extrude = self.document.addObject("Part::Extrusion", "GuiSolidExtrude")
+        extrude.Base = wire
+        extrude.Dir = FreeCAD.Vector(0, 0, 1)
+        extrude.LengthFwd = 2000.0
+        extrude.Solid = True
+        recompute_document(self.document)
+
+        wall_ext_solid = Arch.makeWall(extrude, width=200.0, height=3000.0)
+        wall_ext_face = Arch.makeWall(extrude, width=200.0, height=3000.0, face=1)
+        wall_clone = Arch.makeWall(None)
+        wall_clone.CloneOf = wall_ext_face
+        recompute_document(self.document)
+
+        wall_ext_solid.Proxy.execute(wall_ext_solid)
+        wall_ext_face.Proxy.execute(wall_ext_face)
+        self.assertAlmostEqual(wall_ext_solid.Shape.Volume, extrude.Shape.Volume, delta=1e-3)
+        self.assertIsNotNone(wall_ext_face.Proxy.getExtrusionData(wall_ext_face))
+        self.assertNotAlmostEqual(wall_ext_face.Shape.Volume, extrude.Shape.Volume, delta=1.0)
+        self.assertIsNotNone(wall_clone.Proxy.getExtrusionData(wall_clone))
+        self.assertAlmostEqual(wall_clone.Shape.Volume, wall_ext_face.Shape.Volume, delta=1e-3)

@@ -31,6 +31,8 @@
 ## \addtogroup drafttests
 # @{
 
+import os
+import tempfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -42,6 +44,32 @@ from drafttests import test_base
 
 class DraftArray(test_base.DraftTestCaseDoc):
     """Test Draft array functions."""
+
+    def test_link_array_copy_on_change(self):
+        """Editing a tracked link array copies its source before changing it."""
+        box = self.doc.addObject("Part::Box", "Box")
+        box.setPropertyStatus("Length", "CopyOnChange")
+        self.doc.recompute()
+        array = Draft.make_ortho_array(box, use_link=True)
+        array.LinkCopyOnChange = "Tracking"
+        array.Length = 20
+        self.doc.recompute()
+        self.assertEqual(box.Length, 10)
+        self.assertIsNot(array.Base, box)
+        self.assertEqual(array.Base.Length, 20)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "array.FCStd")
+            name = self.doc.Name
+            array_name = array.Name
+            box_name = box.Name
+            self.doc.saveAs(path)
+            App.closeDocument(name)
+            self.doc = App.openDocument(path)
+            array = self.doc.getObject(array_name)
+            self.assertEqual(array.LinkCopyOnChange, "Tracking")
+            self.assertEqual(array.Base.Length, 20)
+            self.assertEqual(self.doc.getObject(box_name).Length, 10)
 
     def test_link_array(self):
         """Create a link array."""

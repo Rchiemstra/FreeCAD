@@ -128,7 +128,7 @@ void Enumeration::setEnums(const char** plEnums)
     if (_index < 0) {
         _index = 0;
     }
-    if (preserve) {
+    if (preserve && (!isValid() || contains(oldValue.c_str()))) {
         setValue(oldValue);
     }
 }
@@ -158,7 +158,7 @@ void Enumeration::setEnums(const std::vector<std::string>& values)
     if (_index < 0) {
         _index = 0;
     }
-    if (preserve) {
+    if (preserve && (!isValid() || contains(oldValue.c_str()))) {
         setValue(oldValue);
     }
 }

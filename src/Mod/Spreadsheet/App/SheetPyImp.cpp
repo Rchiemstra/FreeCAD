@@ -737,6 +737,9 @@ PyObject* SheetPy::getAlignment(PyObject* args)
         if (alignment & Cell::ALIGNMENT_RIGHT) {
             PySet_Add(s, PyUnicode_FromString("right"));
         }
+        if (alignment & Cell::ALIGNMENT_HIMPLIED) {
+            PySet_Add(s, PyUnicode_FromString("himplied"));
+        }
         if (alignment & Cell::ALIGNMENT_TOP) {
             PySet_Add(s, PyUnicode_FromString("top"));
         }
@@ -745,6 +748,9 @@ PyObject* SheetPy::getAlignment(PyObject* args)
         }
         if (alignment & Cell::ALIGNMENT_BOTTOM) {
             PySet_Add(s, PyUnicode_FromString("bottom"));
+        }
+        if (alignment & Cell::ALIGNMENT_VIMPLIED) {
+            PySet_Add(s, PyUnicode_FromString("vimplied"));
         }
 
         return s;

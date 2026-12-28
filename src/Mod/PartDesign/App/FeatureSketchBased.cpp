@@ -153,7 +153,12 @@ void ProfileBased::positionByPrevious()
         this->Placement.setValue(feat->Placement.getValue());
     }
     else {
-        // no base. Use either Sketch support's placement, or sketch's placement itself.
+        // No base: use a plane profile directly or the sketch support/placement.
+        auto* profile = getVerifiedObject();
+        if (profile->isDerivedFrom<App::Plane>()) {
+            this->Placement.setValue(static_cast<App::GeoFeature*>(profile)->Placement.getValue());
+            return;
+        }
         Part::Part2DObject* sketch = getVerifiedSketch();
         App::DocumentObject* support = sketch->AttachmentSupport.getValue();
         if (support && support->isDerivedFrom<App::GeoFeature>()) {
@@ -172,8 +177,13 @@ void ProfileBased::transformPlacement(const Base::Placement& transform)
         feat->transformPlacement(transform);
     }
     else {
-        Part::Part2DObject* sketch = getVerifiedSketch();
-        sketch->transformPlacement(transform);
+        auto* profile = getVerifiedObject();
+        if (profile->isDerivedFrom<App::Plane>()) {
+            static_cast<App::GeoFeature*>(profile)->transformPlacement(transform);
+        }
+        else {
+            getVerifiedSketch()->transformPlacement(transform);
+        }
     }
     positionByPrevious();
 }
@@ -200,7 +210,7 @@ Part::Part2DObject* ProfileBased::getVerifiedSketch(bool silent) const
     return static_cast<Part::Part2DObject*>(result);
 }
 
-Part::Feature* ProfileBased::getVerifiedObject(bool silent) const
+App::DocumentObject* ProfileBased::getVerifiedObject(bool silent) const
 {
 
     App::DocumentObject* result = Profile.getValue();
@@ -210,8 +220,9 @@ Part::Feature* ProfileBased::getVerifiedObject(bool silent) const
         err = "No object linked";
     }
     else {
-        if (!result->isDerivedFrom<Part::Feature>()) {
-            err = "Linked object is not a Sketch, Part2DObject or Feature";
+        if (!result->isDerivedFrom<Part::Feature>() && !result->isDerivedFrom<App::Plane>()) {
+            err = "Linked object is not a Sketch, Part2DObject, Feature or Plane";
+            result = nullptr;
         }
     }
 
@@ -219,7 +230,7 @@ Part::Feature* ProfileBased::getVerifiedObject(bool silent) const
         throw Base::RuntimeError(err);
     }
 
-    return static_cast<Part::Feature*>(result);
+    return result;
 }
 TopoShape ProfileBased::getTopoShapeVerifiedFace(
     bool silent,
@@ -683,7 +694,7 @@ TopoShape ProfileBased::getTopoShapeSupportFace() const
 
 int ProfileBased::getSketchAxisCount() const
 {
-    Part::Part2DObject* sketch = static_cast<Part::Part2DObject*>(Profile.getValue());
+    Part::Part2DObject* sketch = getVerifiedSketch(true);
     if (!sketch) {
         return -1;  // the link to the sketch is lost
     }
@@ -699,14 +710,17 @@ Part::Feature* ProfileBased::getBaseObject(bool silent) const
     }
 
     // getVerifiedObject() may throw it's own exception if fail
-    Part::Feature* obj = getVerifiedObject(silent);
+    App::DocumentObject* obj = getVerifiedObject(silent);
 
     if (!obj) {
         return nullptr;
     }
 
     if (!obj->isDerivedFrom<Part::Part2DObject>()) {
-        return obj;
+        if (obj->isDerivedFrom<Part::Feature>()) {
+            return static_cast<Part::Feature*>(obj);
+        }
+        return Feature::getBaseObject(silent);
     }
 
     // due to former test we know we have a 2d object
@@ -1357,7 +1371,7 @@ bool ProfileBased::isParallelPlane(const TopoDS_Shape& s1, const TopoDS_Shape& s
 double ProfileBased::getReversedAngle(const Base::Vector3d& b, const Base::Vector3d& v) const
 {
     try {
-        Part::Feature* obj = getVerifiedObject();
+        auto* obj = static_cast<App::GeoFeature*>(getVerifiedObject());
         TopoShape sketchshape = getTopoShapeVerifiedFace();
 
         // get centre of gravity of the sketch face
@@ -1483,8 +1497,9 @@ void ProfileBased::getAxis(
             }  // else - an edge of the sketch was selected as an axis
         }
     }
-    else if (profile->isDerivedFrom<Part::Feature>()) {
-        Base::Placement SketchPlm = getVerifiedObject()->Placement.getValue();
+    else if (profile->isDerivedFrom<Part::Feature>() || profile->isDerivedFrom<App::Plane>()) {
+        Base::Placement SketchPlm
+            = static_cast<App::GeoFeature*>(getVerifiedObject())->Placement.getValue();
         Base::Vector3d SketchVector = getProfileNormal();
         Base::Vector3d SketchPos = SketchPlm.getPosition();
         sketchplane = gp_Pln(
@@ -1555,7 +1570,7 @@ Base::Vector3d ProfileBased::getProfileNormal() const
 
     // get the Sketch plane
     if (obj->isDerivedFrom<Part::Part2DObject>()) {
-        Base::Placement SketchPos = obj->Placement.getValue();
+        Base::Placement SketchPos = static_cast<App::GeoFeature*>(obj)->Placement.getValue();
         Base::Rotation SketchOrientation = SketchPos.getRotation();
         SketchOrientation.multVec(SketchVector, SketchVector);
         return SketchVector;

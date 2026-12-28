@@ -720,16 +720,95 @@ PyObject* RestoreError::getPyExceptionType() const
 }
 
 #if defined(__GNUC__) && defined(FC_OS_LINUX)
-# include <stdexcept>
-# include <iostream>
+# include <cstddef>
+# include <cstdint>
+# include <cstdlib>
 # include <csignal>
+# include <cstring>
+# include <dlfcn.h>
+# include <fstream>
+# include <iostream>
+# include <mutex>
+# include <sstream>
+# include <stdexcept>
+# include <string>
+# include <sys/syscall.h>
+# include <ucontext.h>
+# include <unistd.h>
+
+// glibc keeps malloc/free and their internal helpers (including malloc_consolidate, _int_malloc,
+// and _int_free) in libc right after timer_settime (since glibc 2.34 merged librt into libc) and
+// around __default_morecore, ending before _obstack_begin. __libc_freeres is not a safe upper
+// bound: in glibc 2.37 and older it is placed after all libc code, which would treat faults such
+// as a bad memcpy as allocator faults.
+extern "C" void* __default_morecore(std::ptrdiff_t) __attribute__((weak));
+extern "C" void _obstack_begin() __attribute__((weak));
+
+# if defined(__x86_64__)
+#  define BASE_SIGNAL_FAULT_PC(context) ((context)->uc_mcontext.gregs[REG_RIP])
+# elif defined(__aarch64__)
+#  define BASE_SIGNAL_FAULT_PC(context) ((context)->uc_mcontext.pc)
+# else
+#  define BASE_SIGNAL_FAULT_PC(context) (static_cast<void>(context), 0)
+# endif
+
+namespace
+{
+std::mutex signalBoundsMutex;
+std::uintptr_t heapStart = 0;
+std::uintptr_t allocatorStart = 0;
+std::uintptr_t allocatorEnd = 0;
+
+std::uintptr_t findHeapStart()
+{
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    std::uintptr_t start = static_cast<std::uintptr_t>(syscall(SYS_brk, 0));
+    while (std::getline(maps, line)) {
+        if (line.find("[heap]") == std::string::npos) {
+            continue;
+        }
+        std::istringstream range(line);
+        char dash = 0;
+        std::uintptr_t end = 0;
+        range >> std::hex >> start >> dash >> end;
+        static_cast<void>(end);
+    }
+    return start;
+}
+
+std::uintptr_t faultProgramCounter(const void* context)
+{
+    const auto* uctx = static_cast<const ucontext_t*>(context);
+    return static_cast<std::uintptr_t>(BASE_SIGNAL_FAULT_PC(uctx));
+}
+
+void initSignalBounds()
+{
+    const std::lock_guard<std::mutex> lock(signalBoundsMutex);
+    if (heapStart != 0) {
+        return;
+    }
+    heapStart = findHeapStart();
+    const auto obstack = reinterpret_cast<std::uintptr_t>(&_obstack_begin);
+    const auto morecore = reinterpret_cast<std::uintptr_t>(&__default_morecore);
+    const auto timer = reinterpret_cast<std::uintptr_t>(dlsym(RTLD_DEFAULT, "timer_settime"));
+    constexpr std::uintptr_t maxAllocatorSpan = 0x20000U;
+    const auto start = (obstack - timer - 1) < maxAllocatorSpan ? timer : morecore;
+    if ((obstack - start - 1) < maxAllocatorSpan) {
+        allocatorStart = start;
+        allocatorEnd = obstack;
+    }
+}
+}  // namespace
 
 SignalException::SignalException()
 {
+    initSignalBounds();
     memset(&new_action, 0, sizeof(new_action));
-    new_action.sa_handler = throw_signal;
+    new_action.sa_sigaction = throw_signal;
     sigemptyset(&new_action.sa_mask);
-    new_action.sa_flags = 0;
+    new_action.sa_flags = SA_SIGINFO;
     ok = (sigaction(SIGSEGV, &new_action, &old_action) < 0);
 # ifdef _DEBUG
     std::cout << "Set new signal handler" << std::endl;
@@ -744,9 +823,27 @@ SignalException::~SignalException()
 # endif
 }
 
-void SignalException::throw_signal(const int signum)
+void SignalException::throw_signal(const int /*signum*/, siginfo_t* info, void* context)
 {
-    std::cerr << "SIGSEGV signal raised: " << signum << std::endl;
+    // A SIGSEGV may fire inside malloc() or free() while the heap lock is held or the heap is
+    // damaged. Print a fixed diagnostic with write() before deciding whether recovery can throw a
+    // C++ exception (which allocates).
+    constexpr char message[] = "SIGSEGV signal raised\n";
+    [[maybe_unused]] const ssize_t written = write(STDERR_FILENO, message, sizeof(message) - 1);
+
+    const auto faultAddress = reinterpret_cast<std::uintptr_t>(info->si_addr);
+    const auto programCounter = faultProgramCounter(context);
+    const auto heapEnd = static_cast<std::uintptr_t>(syscall(SYS_brk, 0));
+    const bool heapUnsafe = faultAddress - heapStart < heapEnd - heapStart;
+    const bool allocatorUnsafe = programCounter - allocatorStart < allocatorEnd - allocatorStart;
+    if (heapUnsafe || allocatorUnsafe) {
+        abort();
+    }
+
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGSEGV);
+    sigprocmask(SIG_UNBLOCK, &set, nullptr);
     throw std::runtime_error("throw_signal");
 }
 #endif

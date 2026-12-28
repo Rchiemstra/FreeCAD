@@ -312,10 +312,22 @@ QDockWidget* DockWindowManager::addDockWindow(const char* name, QWidget* widget,
         fastsignals::shared_connection_block blocker(d->_connParam);
         QByteArray dockName = dw->toggleViewAction()->data().toByteArray();
         d->_hPref->SetBool(dockName.constData(), dw->isVisible());
+        if (auto* mainWindow = getMainWindow()) {
+            mainWindow->updateBottomPanelsToggle();
+        }
+    });
+
+    connect(dw, &QDockWidget::visibilityChanged, [](bool) {
+        if (auto* mainWindow = getMainWindow()) {
+            mainWindow->updateBottomPanelsToggle();
+        }
     });
 
     auto cb = []() {
-        getMainWindow()->saveWindowSettings(true);
+        if (auto* mainWindow = getMainWindow()) {
+            mainWindow->saveWindowSettings(true);
+            mainWindow->updateBottomPanelsToggle();
+        }
     };
     connect(dw, &QDockWidget::topLevelChanged, cb);
     connect(dw, &QDockWidget::dockLocationChanged, cb);

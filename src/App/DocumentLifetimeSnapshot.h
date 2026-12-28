@@ -23,6 +23,8 @@ class DocumentLifetimeAdmission;
 
 class AppExport DocumentLifetimeHandle
 {
+    friend class ::App::Application;
+
 public:
     [[nodiscard]] static std::vector<DocumentLifetimeHandle> snapshot(Application& application);
     [[nodiscard]] static std::optional<DocumentLifetimeHandle> lookup(

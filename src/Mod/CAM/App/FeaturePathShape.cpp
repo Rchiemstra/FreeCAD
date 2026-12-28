@@ -62,7 +62,7 @@ App::DocumentObjectExecReturn* FeatureShape::execute()
         if (!(*it && (*it)->isDerivedFrom<Part::Feature>())) {
             continue;
         }
-        const TopoDS_Shape& shape = static_cast<Part::Feature*>(*it)->Shape.getShape().getShape();
+        const TopoDS_Shape shape = static_cast<Part::Feature*>(*it)->Shape.getShape().getShape();
         if (shape.IsNull()) {
             continue;
         }

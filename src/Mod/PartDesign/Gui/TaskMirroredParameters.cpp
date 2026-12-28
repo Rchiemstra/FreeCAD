@@ -112,9 +112,7 @@ void TaskMirroredParameters::retranslateParameterUI(QWidget* widget)
 
 void TaskMirroredParameters::updateUI()
 {
-    if (blockUpdate) {
-        return;
-    }
+    const bool wasBlocked = blockUpdate;
     blockUpdate = true;
 
     auto pcMirrored = getObject<PartDesign::Mirrored>();
@@ -128,13 +126,16 @@ void TaskMirroredParameters::updateUI()
         planeLinks.setCurrentLink(pcMirrored->MirrorPlane);
     }
 
-    blockUpdate = false;
+    blockUpdate = wasBlocked;
 }
 
 void TaskMirroredParameters::onSelectionChanged(const Gui::SelectionChanges& msg)
 {
-    // Handle selection ONLY when in reference selection mode
-    if (selectionMode == SelectionMode::None || msg.Type != Gui::SelectionChanges::AddSelection) {
+    if (msg.Type != Gui::SelectionChanges::AddSelection) {
+        return;
+    }
+
+    if (selectionMode == SelectionMode::None && !msg.Object.getObjectAs<App::Plane>()) {
         return;
     }
 
@@ -155,17 +156,18 @@ void TaskMirroredParameters::onSelectionChanged(const Gui::SelectionChanges& msg
     if (selectionMode == SelectionMode::Reference || selObj->isDerivedFrom<App::Plane>()) {
         setupTransaction();
         pcMirrored->MirrorPlane.setValue(selObj, mirrorPlanes);
-        recomputeFeature();
+        if (!blockUpdate) {
+            recomputeFeature();
+        }
         updateUI();
     }
-    exitSelectionMode();
+    if (selectionMode != SelectionMode::None) {
+        exitSelectionMode();
+    }
 }
 
 void TaskMirroredParameters::onPlaneChanged(int /*num*/)
 {
-    if (blockUpdate) {
-        return;
-    }
     setupTransaction();
     auto pcMirrored = getObject<PartDesign::Mirrored>();
     try {
@@ -186,29 +188,22 @@ void TaskMirroredParameters::onPlaneChanged(int /*num*/)
         QMessageBox::warning(nullptr, tr("Error"), QApplication::translate("Exception", e.what()));
     }
 
-    recomputeFeature();
+    if (!blockUpdate) {
+        recomputeFeature();
+    }
 }
 
 void TaskMirroredParameters::onUpdateView(bool on)
 {
     blockUpdate = !on;
     if (on) {
-        setupTransaction();
-        // Do the same like in TaskDlgMirroredParameters::accept() but without doCommand
-        auto pcMirrored = getObject<PartDesign::Mirrored>();
-        std::vector<std::string> mirrorPlanes;
-        App::DocumentObject* obj = nullptr;
-
-        getMirrorPlane(obj, mirrorPlanes);
-        pcMirrored->MirrorPlane.setValue(obj, mirrorPlanes);
-
         recomputeFeature();
     }
 }
 
 void TaskMirroredParameters::getMirrorPlane(App::DocumentObject*& obj, std::vector<std::string>& sub) const
 {
-    const App::PropertyLinkSub& lnk = planeLinks.getCurrentLink();
+    const App::PropertyLinkSub& lnk = getObject<PartDesign::Mirrored>()->MirrorPlane;
     obj = lnk.getValue();
     sub = lnk.getSubValues();
 }
@@ -218,6 +213,9 @@ void TaskMirroredParameters::apply()
     std::vector<std::string> mirrorPlanes;
     App::DocumentObject* obj = nullptr;
     getMirrorPlane(obj, mirrorPlanes);
+    if (!obj) {
+        return;
+    }
     std::string mirrorPlane = buildLinkSingleSubPythonStr(obj, mirrorPlanes);
 
     FCMD_OBJ_CMD(getObject(), "MirrorPlane = " << mirrorPlane);

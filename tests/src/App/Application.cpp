@@ -11,6 +11,7 @@
 #include <App/Application.h>
 #include <App/Document.h>
 #include <App/DocumentCollaborationService.h>
+#include <App/DocumentLifetimeSnapshot.h>
 #include <App/MainThreadSignal.h>
 #include <App/TranslationQtBridge.h>
 #include <Base/Translation.h>
@@ -1124,4 +1125,153 @@ TEST_F(ApplicationTest, processCmdLineFilesRunsCodeTooLongForAFileName)
     config = savedConfig;
 
     EXPECT_EQ(runMode, "Exit");
+}
+
+TEST_F(ApplicationTest, HyphenatedDocumentNameLookupActivateAndClose)
+{
+    auto& app = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+
+    std::vector<std::string> createdNames;
+    const auto cleanup = qScopeGuard([&] {
+        for (const auto& name : createdNames) {
+            if (app.getDocument(name.c_str())) {
+                app.closeDocument(name.c_str());
+            }
+        }
+    });
+
+    auto* doc = app.newDocument("some-thing", nullptr, flags);
+    ASSERT_NE(doc, nullptr);
+    const std::string sanitizedName = doc->getName();
+    createdNames.push_back(sanitizedName);
+    EXPECT_EQ(sanitizedName, "some_thing");
+
+    EXPECT_EQ(app.getDocument("some_thing"), doc);
+    EXPECT_EQ(app.getDocument("some-thing"), doc);
+    EXPECT_EQ(app.getDocumentOrActive("some-thing"), doc);
+
+    {
+        const auto handle = App::Internal::DocumentLifetimeHandle::lookup(app, "some-thing");
+        EXPECT_TRUE(handle);
+        if (handle) {
+            EXPECT_EQ(handle->name(), "some_thing");
+            const auto admission = handle->admit();
+            EXPECT_TRUE(admission);
+            if (admission) {
+                EXPECT_EQ(admission->document(), doc);
+            }
+        }
+    }
+
+    app.setActiveDocument("");
+    EXPECT_EQ(app.getActiveDocument(), nullptr);
+    EXPECT_NO_THROW(app.setActiveDocument("some-thing"));
+    EXPECT_EQ(app.getActiveDocument(), doc);
+
+    EXPECT_NO_THROW(
+        Base::Interpreter().runString(
+            "import FreeCAD\n"
+            "assert FreeCAD.getDocument('some-thing').Name == 'some_thing'\n"
+        )
+    );
+    EXPECT_NO_THROW(
+        Base::Interpreter().runString(
+            "import FreeCAD\n"
+            "FreeCAD.setActiveDocument('')\n"
+            "assert FreeCAD.ActiveDocument is None\n"
+            "FreeCAD.setActiveDocument('some-thing')\n"
+            "assert FreeCAD.ActiveDocument.Name == 'some_thing'\n"
+        )
+    );
+    EXPECT_NO_THROW(
+        Base::Interpreter().runString(
+            "import FreeCAD\n"
+            "FreeCAD.closeDocument('some-thing')\n"
+        )
+    );
+    EXPECT_EQ(app.getDocument("some_thing"), nullptr);
+    EXPECT_EQ(app.getDocument("some-thing"), nullptr);
+
+    if (!app.getDocument("some_thing")) {
+        EXPECT_NO_THROW(
+            Base::Interpreter().runString(
+                "import FreeCAD\n"
+                "for fn in (FreeCAD.getDocument, FreeCAD.closeDocument):\n"
+                "    try:\n"
+                "        fn('some-thing')\n"
+                "    except NameError:\n"
+                "        pass\n"
+                "    else:\n"
+                "        raise AssertionError('Expected NameError for closed document')\n"
+            )
+        );
+    }
+
+    auto* other = app.newDocument("other-doc", nullptr, flags);
+    ASSERT_NE(other, nullptr);
+    createdNames.emplace_back(other->getName());
+    EXPECT_STREQ(other->getName(), "other_doc");
+    EXPECT_TRUE(app.closeDocument("other-doc"));
+    EXPECT_EQ(app.getDocument("other_doc"), nullptr);
+    EXPECT_EQ(app.getDocument("other-doc"), nullptr);
+
+    auto* digitDoc = app.newDocument("123-doc", nullptr, flags);
+    ASSERT_NE(digitDoc, nullptr);
+    createdNames.emplace_back(digitDoc->getName());
+    EXPECT_STREQ(digitDoc->getName(), "_123_doc");
+    EXPECT_EQ(app.getDocument("123-doc"), digitDoc);
+    EXPECT_TRUE(app.closeDocument("123-doc"));
+    EXPECT_EQ(app.getDocument("_123_doc"), nullptr);
+}
+
+TEST_F(ApplicationTest, DocumentNameLookupRejectsEmptyNullAndMissingNames)
+{
+    auto& app = App::GetApplication();
+    App::DocumentInitFlags flags;
+    flags.createView = false;
+
+    auto* underscoreDoc = app.newDocument("-", nullptr, flags);
+    ASSERT_NE(underscoreDoc, nullptr);
+    const std::string sanitizedName = underscoreDoc->getName();
+    const auto cleanup = qScopeGuard([&] {
+        if (app.getDocument(sanitizedName.c_str())) {
+            app.closeDocument(sanitizedName.c_str());
+        }
+    });
+    EXPECT_EQ(sanitizedName, "_");
+    EXPECT_EQ(app.getDocument("_"), underscoreDoc);
+    ASSERT_EQ(app.getDocument("-"), underscoreDoc);
+
+    // Base::Tools::getIdentifier("") is "_", so empty/null names must never fall back to "_".
+    EXPECT_EQ(app.getDocument(nullptr), nullptr);
+    EXPECT_EQ(app.getDocument(""), nullptr);
+    EXPECT_FALSE(App::Internal::DocumentLifetimeHandle::lookup(app, ""));
+    EXPECT_FALSE(app.closeDocument(static_cast<const char*>(nullptr)));
+    EXPECT_FALSE(app.closeDocument(""));
+    EXPECT_EQ(app.getDocument("_"), underscoreDoc);
+
+    EXPECT_NO_THROW(
+        Base::Interpreter().runString(
+            "import FreeCAD\n"
+            "for fn in (FreeCAD.getDocument, FreeCAD.closeDocument):\n"
+            "    try:\n"
+            "        fn('')\n"
+            "    except NameError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('Expected NameError for empty document name')\n"
+        )
+    );
+
+    EXPECT_EQ(app.getDocument("missing_doc_1380"), nullptr);
+    EXPECT_EQ(app.getDocument("missing-doc-1380"), nullptr);
+    EXPECT_FALSE(App::Internal::DocumentLifetimeHandle::lookup(app, "missing_doc_1380"));
+    EXPECT_FALSE(App::Internal::DocumentLifetimeHandle::lookup(app, "missing-doc-1380"));
+    EXPECT_FALSE(app.closeDocument("missing_doc_1380"));
+    EXPECT_FALSE(app.closeDocument("missing-doc-1380"));
+
+    EXPECT_TRUE(app.closeDocument("-"));
+    EXPECT_EQ(app.getDocument("_"), nullptr);
 }

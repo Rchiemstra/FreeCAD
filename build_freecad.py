@@ -19,6 +19,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def host_platform_name() -> str:
@@ -309,12 +310,17 @@ def configured_with_fingerprint(stamp_file: Path, fingerprint: str) -> bool:
 
 def write_configure_fingerprint(stamp_file: Path, fingerprint: str) -> None:
     stamp_file.parent.mkdir(parents=True, exist_ok=True)
-    temporary = stamp_file.with_suffix(stamp_file.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps({"fingerprint": fingerprint}, indent=2) + "\n",
-        encoding="utf-8",
+    descriptor, name = tempfile.mkstemp(
+        dir=stamp_file.parent, prefix=stamp_file.name + ".", suffix=".tmp"
     )
-    temporary.replace(stamp_file)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps({"fingerprint": fingerprint}, indent=2) + "\n")
+        temporary.replace(stamp_file)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def ensure_compatible_pixi(pixi: str, repo_root: Path, dry_run: bool) -> None:

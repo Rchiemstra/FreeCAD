@@ -331,7 +331,8 @@ void TaskMeasure::tryUpdate()
 {
     App::Document* doc = App::GetApplication().getActiveDocument();
 
-    // Reset selection if the selected object is not valid
+    // Ignore selections whose objects have no measure handler
+    bool unsupportedSelection = false;
     for (auto sel : Gui::Selection().getSelection()) {
         App::DocumentObject* ob = sel.pObject;
         App::DocumentObject* sub = ob->getSubObject(sel.SubName);
@@ -344,8 +345,8 @@ void TaskMeasure::tryUpdate()
         std::string mod = Base::Type::getModuleName(sub->getTypeId().getName());
         if (!App::MeasureManager::hasMeasureHandler(mod.c_str())) {
             Base::Console().message("No measure handler available for geometry of module: {}\n", mod);
-            clearSelection();
-            return;
+            unsupportedSelection = true;
+            break;
         }
     }
 
@@ -367,9 +368,11 @@ void TaskMeasure::tryUpdate()
 
     // Get valid measure type
     App::MeasureType* measureType = nullptr;
-    auto measureTypes = App::MeasureManager::getValidMeasureTypes(selection, modeIdentifier);
-    if (!measureTypes.empty()) {
-        measureType = measureTypes.front();
+    if (!unsupportedSelection) {
+        auto measureTypes = App::MeasureManager::getValidMeasureTypes(selection, modeIdentifier);
+        if (!measureTypes.empty()) {
+            measureType = measureTypes.front();
+        }
     }
 
 

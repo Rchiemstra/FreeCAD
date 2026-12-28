@@ -2600,7 +2600,8 @@ int Sketch::addConstraint(const Constraint* constraint)
                 return -1;
             }
             // Check that the first element is correctly the group construction line
-            if (Geoms[checkGeoId(constraint->getGeoId(0))].type != Line) {
+            // Grouped geometry has no solver type, but can itself be a frame.
+            if (!Geoms[checkGeoId(constraint->getGeoId(0))].geo->is<GeomLineSegment>()) {
                 return -1;
             }
 

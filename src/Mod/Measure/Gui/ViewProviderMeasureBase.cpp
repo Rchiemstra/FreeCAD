@@ -33,6 +33,7 @@
 #include <Inventor/nodes/SoIndexedLineSet.h>
 #include <Inventor/nodes/SoMarkerSet.h>
 #include <Inventor/nodes/SoPickStyle.h>
+#include <Inventor/nodes/SoResetTransform.h>
 #include <Inventor/nodes/SoTransform.h>
 #include <Inventor/draggers/SoTranslate2Dragger.h>
 #include <Inventor/engines/SoComposeMatrix.h>
@@ -177,6 +178,11 @@ ViewProviderMeasureBase::ViewProviderMeasureBase()
     pTextSeparator->addChild(dragSeparator);
     pTextSeparator->addChild(pLabelTranslation);
     pTextSeparator->addChild(pLabel);
+    auto resetBoundingBox = static_cast<SoResetTransform*>(
+        SoResetTransform::getClassTypeId().createInstance()
+    );
+    resetBoundingBox->whatToReset = SoResetTransform::BBOX;
+    pTextSeparator->addChild(resetBoundingBox);
 
     // Empty line separator which can be populated by inherited class
     pLineSeparator = new SoSeparator();

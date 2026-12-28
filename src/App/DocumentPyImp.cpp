@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <future>
 #include <map>
@@ -1142,6 +1143,10 @@ PyObject* DocumentPy::canWriteRecoverySnapshot(PyObject* args)
 
 PyObject* DocumentPy::load(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     char* filename = nullptr;
     if (!PyArg_ParseTuple(args, "s", &filename)) {
         return nullptr;
@@ -1169,6 +1174,10 @@ PyObject* DocumentPy::load(PyObject* args)
 
 PyObject* DocumentPy::restore(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     if (!PyArg_ParseTuple(args, "")) {
         return nullptr;
     }
@@ -1519,6 +1528,10 @@ PyObject* DocumentPy::copyObject(PyObject* args, PyObject* kwd)
 
 PyObject* DocumentPy::importLinks(PyObject* args)
 {
+    if (DocumentWouldBlock::rejectForeignGuiStructuralMutation(getDocumentPtr())) {
+        return nullptr;
+    }
+
     PyObject* obj = Py_None;
     if (!PyArg_ParseTuple(args, "|O", &obj)) {
         return nullptr;
@@ -2244,6 +2257,13 @@ PyObject* DocumentPy::commitCompatibilityMutationAsync(PyObject* args, PyObject*
                 [](PyObject* self, PyObject* args) -> PyObject* {
                     double timeoutSecs = -1.0;
                     if (!PyArg_ParseTuple(args, "|d:wait", &timeoutSecs)) {
+                        return nullptr;
+                    }
+                    if (!std::isfinite(timeoutSecs) || timeoutSecs > 86400.0) {
+                        PyErr_SetString(
+                            PyExc_ValueError,
+                            "timeout must be finite and at most 86400 seconds, or negative to wait "
+                            "indefinitely");
                         return nullptr;
                     }
                     auto* state = static_cast<AsyncWaitState*>(

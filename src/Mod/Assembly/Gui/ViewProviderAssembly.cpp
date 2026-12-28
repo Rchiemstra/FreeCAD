@@ -398,8 +398,8 @@ void ViewProviderAssembly::unsetEdit(int mode)
         if (isActivePart(ASSEMBLYKEY)) {
             Gui::Command::doCommand(
                 Gui::Command::Gui,
-                "appDoc = App.getDocument('%s')\n"
-                "Gui.getDocument(appDoc).ActiveView.setActiveObject('%s', None)",
+                "guiDoc = Gui.getDocument('%s')\n"
+                "guiDoc.ActiveView.setActiveObject('%s', None)",
                 this->getObject()->getDocument()->getName(),
                 ASSEMBLYKEY
             );

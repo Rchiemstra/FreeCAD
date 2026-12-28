@@ -534,7 +534,7 @@ class recycler:
             return self.psas[key]
         else:
             iss = self.createIfcSurfaceStyle(name, r, g, b, a)
-            if ifc4:
+            if ifc4 or self.ifcfile.schema == "IFC4X3":
                 c = iss
             else:
                 c = self.ifcfile.createIfcPresentationStyleAssignment([iss])

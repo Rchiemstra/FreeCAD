@@ -69,11 +69,15 @@ App::ObjectIdentifier PropertyConstraintList::makeArrayPath(int idx)
     return App::ObjectIdentifier(*this, idx);
 }
 
-App::ObjectIdentifier PropertyConstraintList::makeSimplePath(const Constraint* c)
+App::ObjectIdentifier PropertyConstraintList::makeSimplePath(const Constraint* c) const
 {
-    return App::ObjectIdentifier(*this) << App::ObjectIdentifier::SimpleComponent(
-               App::ObjectIdentifier::String(c->Name, !ExpressionParser::isTokenAnIndentifier(c->Name))
-           );
+    if (c->Name.find_first_of(" \t\n\r") == std::string::npos
+        && (ExpressionParser::isTokenAnIndentifier(c->Name) || ExpressionParser::isTokenAUnit(c->Name)
+            || ExpressionParser::isTokenAConstant(c->Name))) {
+        return App::ObjectIdentifier(*this) << App::ObjectIdentifier::SimpleComponent(c->Name);
+    }
+    return App::ObjectIdentifier(*this)
+        << App::ObjectIdentifier::MapComponent(App::ObjectIdentifier::String(c->Name, true));
 }
 
 App::ObjectIdentifier PropertyConstraintList::makePath(int idx, const Constraint* c)
@@ -275,7 +279,7 @@ bool PropertyConstraintList::getPyPathValue(const App::ObjectIdentifier& path, P
     if (c1.isArray()) {
         cstr = _lValueList[c1.getIndex(_lValueList.size())];
     }
-    else if (c1.isSimple()) {
+    else if (c1.isSimple() || c1.isMap()) {
         ObjectIdentifier::Component c1 = path.getPropertyComponent(1);
         for (auto c : _lValueList) {
             if (c->Name == c1.getName()) {
@@ -562,7 +566,7 @@ void PropertyConstraintList::setPathValue(const ObjectIdentifier& path, const bo
         hasSetValue();
         return;
     }
-    else if (c1.isSimple()) {
+    else if (c1.isSimple() || c1.isMap()) {
         for (std::vector<Constraint*>::const_iterator it = _lValueList.begin();
              it != _lValueList.end();
              ++it) {
@@ -598,7 +602,7 @@ const Constraint* PropertyConstraintList::getConstraint(const ObjectIdentifier& 
     if (c1.isArray()) {
         return _lValueList[c1.getIndex(_lValueList.size())];
     }
-    else if (c1.isSimple()) {
+    else if (c1.isSimple() || c1.isMap()) {
         ObjectIdentifier::Component c1 = path.getPropertyComponent(1);
 
         for (std::vector<Constraint*>::const_iterator it = _lValueList.begin();
@@ -628,12 +632,18 @@ ObjectIdentifier PropertyConstraintList::canonicalPath(const ObjectIdentifier& p
     if (c1.isArray()) {
         size_t idx = c1.getIndex();
         if (idx < _lValueList.size() && !_lValueList[idx]->Name.empty()) {
-            return ObjectIdentifier(*this)
-                << ObjectIdentifier::SimpleComponent(_lValueList[idx]->Name);
+            return makeSimplePath(_lValueList[idx]);
         }
         return p;
     }
-    else if (c1.isSimple()) {
+    else if (c1.isSimple() || c1.isMap()) {
+        if (c1.isMap()) {
+            for (const auto* constraint : _lValueList) {
+                if (constraint->Name == c1.getName()) {
+                    return makeSimplePath(constraint);
+                }
+            }
+        }
         return p;
     }
     FC_THROWM(Base::ValueError, "Invalid constraint path " << p.toString());
@@ -644,7 +654,7 @@ void PropertyConstraintList::getPaths(std::vector<ObjectIdentifier>& paths) cons
     for (std::vector<Constraint*>::const_iterator it = _lValueList.begin(); it != _lValueList.end();
          ++it) {
         if (!(*it)->Name.empty()) {
-            paths.push_back(ObjectIdentifier(*this) << ObjectIdentifier::SimpleComponent((*it)->Name));
+            paths.push_back(makeSimplePath(*it));
         }
     }
 }

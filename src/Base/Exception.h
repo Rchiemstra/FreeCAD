@@ -603,7 +603,7 @@ public:
     ~SignalException();
 
 private:
-    static void throw_signal(int signum);
+    static void throw_signal(int signum, siginfo_t* info, void* context);
 
     struct sigaction new_action {};  // NOLINT (keep struct)
     struct sigaction old_action {};  // NOLINT (keep struct)

@@ -605,3 +605,76 @@ class DraftGuiManualInput(test_base.DraftTestCaseDoc):
             Gui.Snapper.off()
             if owner_name in App.listDocuments():
                 close_document(App.getDocument(owner_name))
+
+
+class DraftGuiAutoGroup(test_base.DraftTestCaseNoDoc):
+    """Keep the tray's autogroup in sync with the active document."""
+
+    def setUp(self):
+        super().setUp()
+        import Draft
+
+        self.tb = Gui.draftToolBar
+        self.a = App.newDocument("AutoGroupA")
+        self.layer = Draft.make_layer(name="L")
+        self.layer.Label = "Layer A"
+        self.b = App.newDocument("AutoGroupB")
+        App.setActiveDocument(self.a.Name)
+        self.tb.setAutoGroup(self.layer.Name)
+        self.assertEqual(self.tb.autoGroupButton.text(), "Layer A")
+
+    def tearDown(self):
+        for name in ("AutoGroupA", "AutoGroupB"):
+            if name in App.listDocuments():
+                close_document(App.getDocument(name))
+        self.tb.setAutoGroup(None)
+
+    def test_switch_documents(self):
+        import Draft
+
+        tray = self.tb.tray
+        try:
+            self.tb.tray = None
+            self.tb.slotActivateDocument(self.a)
+            self.tb.slotDeletedDocument(self.a)
+        finally:
+            self.tb.tray = tray
+
+        App.setActiveDocument(self.b.Name)
+        self.assertTrue(self.tb.tray.isEnabled())
+        self.assertIsNone(self.tb.autogroup)
+        self.assertEqual(self.tb.autoGroupButton.text(), "None")
+
+        other = Draft.make_layer(name="L")
+        self.assertEqual(other.Name, self.layer.Name)
+        other.Label = "Layer B"
+        App.setActiveDocument(self.a.Name)
+        self.tb.setAutoGroup(self.layer.Name)
+        App.setActiveDocument(self.b.Name)
+        self.assertEqual(self.tb.autogroup, other.Name)
+        self.assertEqual(self.tb.autoGroupButton.text(), "Layer B")
+
+    def test_close_documents(self):
+        import Draft
+
+        App.setActiveDocument(self.b.Name)
+        other = Draft.make_layer(name="L")
+        other.Label = "Layer B"
+        App.setActiveDocument(self.a.Name)
+        self.tb.setAutoGroup(self.layer.Name)
+        close_document(self.a)
+        self.assertIs(App.ActiveDocument, self.b)
+        self.assertEqual(self.tb.autogroup, other.Name)
+        self.assertEqual(self.tb.autoGroupButton.text(), "Layer B")
+        close_document(self.b)
+        self.assertIsNone(App.ActiveDocument)
+        self.assertIsNone(self.tb.autogroup)
+        self.assertEqual(self.tb.autoGroupButton.text(), "None")
+        self.assertFalse(self.tb.tray.isEnabled())
+
+    def test_close_document_without_matching_layer(self):
+        close_document(self.a)
+        self.assertIs(App.ActiveDocument, self.b)
+        self.assertIsNone(self.tb.autogroup)
+        self.assertEqual(self.tb.autoGroupButton.text(), "None")
+        self.assertTrue(self.tb.tray.isEnabled())

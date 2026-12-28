@@ -118,6 +118,7 @@ class TestFemCommon(unittest.TestCase):
                 mod == "femsolver.solver_taskpanel"
                 or mod == "femexamples.examplesgui"
                 or mod == "TestFemGui"
+                or mod == "TestFemConstraintFluidBoundaryGui"
             ) and not FreeCAD.GuiUp:
                 continue
 

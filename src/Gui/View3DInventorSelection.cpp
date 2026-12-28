@@ -172,6 +172,9 @@ void View3DInventorSelection::checkGroupOnTop(const SelectionChanges& Reason)
     if (!vp || !vp->isSelectable() || !vp->isShow()) {
         return;
     }
+    if (!SoFCUnifiedSelection::isSubObjectSelectable(obj, subname, vp)) {
+        return;
+    }
     auto svp = vp;
     if (subname && *subname) {
         auto sobj = obj->getSubObject(subname);

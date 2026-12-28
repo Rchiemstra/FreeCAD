@@ -55,6 +55,7 @@ from femguiutils.migrate_gui import FemMigrateGui
 sys.meta_path.append(FemMigrateGui())
 
 FreeCAD.__unit_test__ += ["TestFemGui"]
+FreeCAD.__unit_test__ += ["TestFemConstraintFluidBoundaryGui"]
 
 
 class FemWorkbench(Workbench):

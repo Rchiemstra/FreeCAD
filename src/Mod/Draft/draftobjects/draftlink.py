@@ -168,7 +168,19 @@ class DraftLink(DraftObject):
         if not hasattr(obj, "LinkCopyOnChange"):
             obj.addProperty("App::PropertyEnumeration", "LinkCopyOnChange", " Link", locked=True)
 
-        obj.configLinkProperty("LinkCopyOnChange", "LinkTransform", "ColoredElements")
+        if not hasattr(obj, "LinkCopyOnChangeSource"):
+            obj.addProperty("App::PropertyLink", "LinkCopyOnChangeSource", " Link", locked=True)
+
+        if not hasattr(obj, "LinkCopyOnChangeGroup"):
+            obj.addProperty("App::PropertyLink", "LinkCopyOnChangeGroup", " Link", locked=True)
+
+        if not hasattr(obj, "LinkCopyOnChangeTouched"):
+            obj.addProperty("App::PropertyBool", "LinkCopyOnChangeTouched", " Link", locked=True)
+
+        obj.configLinkProperty(
+            "LinkCopyOnChange", "LinkCopyOnChangeSource", "LinkCopyOnChangeGroup",
+            "LinkCopyOnChangeTouched", "LinkTransform", "ColoredElements"
+        )
 
         if not getattr(obj, "Fuse", False):
             obj.setPropertyStatus("Shape", "Transient")

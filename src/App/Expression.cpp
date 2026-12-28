@@ -3641,6 +3641,7 @@ static int yylex(semantic_type* yylval, void* scanner)
 # pragma clang diagnostic push
 # pragma clang diagnostic ignored "-Wsign-compare"
 # pragma clang diagnostic ignored "-Wunneeded-internal-declaration"
+# pragma clang diagnostic ignored "-Wunused-but-set-variable"
 #elif defined (__GNUC__)
 # pragma GCC diagnostic push
 # pragma GCC diagnostic ignored "-Wsign-compare"

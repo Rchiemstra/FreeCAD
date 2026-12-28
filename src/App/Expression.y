@@ -116,7 +116,7 @@ exp:      num                                   { $$ = $1;                      
 num:       ONE                                  { $$ = new NumberExpression(DocumentObject, Quantity($1));                        }
          | NUM                                  { $$ = new NumberExpression(DocumentObject, Quantity($1));                        }
          | INTEGER                              { $$ = new NumberExpression(DocumentObject, Quantity((double)$1));                }
-         | CONSTANT                             { $$ = new ConstantExpression(DocumentObject, $1.name, Quantity($1.fvalue));      }
+         | CONSTANT                             { const char* cname = strcmp($1.name, "true") == 0 ? "True" : (strcmp($1.name, "false") == 0 ? "False" : $1.name); $$ = new ConstantExpression(DocumentObject, cname, Quantity($1.fvalue)); }
 
 args: exp                                       { $$.push_back($1);                                                               }
     | range                                     { $$.push_back($1);                                                               }
@@ -152,13 +152,15 @@ id_or_cell
     ;
 
 /* A property or nested-component name follows an explicit path separator, so
- * a token that is also a unit symbol is unambiguously an identifier there.
- * This permits names such as Constraints.W and Constraints.H without changing
- * the meaning of bare W/H quantity expressions. */
+ * a token that is also a unit symbol or constant is unambiguously an identifier
+ * there. This permits names such as Constraints.W, Constraints.H, _math.pi,
+ * and _math.e without changing the meaning of bare unit or constant
+ * expressions. */
 path_component
     : id_or_cell                            { $$ = std::move($1); }
     | UNIT                                  { $$ = std::move($1.unitStr); }
     | USUNIT                                { $$ = std::move($1.unitStr); }
+    | CONSTANT                              { $$ = $1.name; }
     ;
 
 identifier

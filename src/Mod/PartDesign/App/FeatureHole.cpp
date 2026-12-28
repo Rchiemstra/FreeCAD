@@ -24,6 +24,7 @@
 
 
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <gp_Circ.hxx>
 #include <gp_Dir.hxx>
@@ -1247,7 +1248,7 @@ void Hole::updateDiameterParam()
 {
     int threadType = ThreadType.getValue();
     int threadSize = ThreadSize.getValue();
-    if (threadType > 0 && threadSize > 0) {
+    if (threadType > 0 && threadSize >= 0) {
         ThreadDiameter.setValue(threadDescription[threadType][threadSize].diameter);
     }
     if (auto opt = determineDiameter()) {
@@ -1261,7 +1262,7 @@ double Hole::getThreadProfileAngle()
     return 90 - 1.79;
 }
 
-void Hole::findClosestDesignation()
+void Hole::findClosestDesignation(double diameter)
 {
     int threadType = ThreadType.getValue();
     const int numTypes = static_cast<int>(std::size(threadDescription));
@@ -1270,40 +1271,14 @@ void Hole::findClosestDesignation()
         throw Base::IndexError(QT_TRANSLATE_NOOP("Exception", "Thread type is invalid"));
     }
 
-    double diameter = ThreadDiameter.getValue();
-    if (diameter == 0.0) {
-        diameter = Diameter.getValue();
-    }
-
-    int oldSizeIndex = ThreadSize.getValue();
     const auto& options = threadDescription[threadType];
-    double targetPitch = 0.0;
-    if (oldSizeIndex >= 0 && oldSizeIndex < static_cast<int>(options.size())) {
-        targetPitch = options[oldSizeIndex].pitch;
-    }
     size_t bestIndex = 0;
-    if (targetPitch == 0.0) {
-        // If pitch is unknown, prioritize the closest diameter
-        double bestDiameterDiff = std::numeric_limits<double>::infinity();
-        for (size_t i = 0; i < options.size(); ++i) {
-            double dDiff = std::abs(options[i].diameter - diameter);
-            if (dDiff < bestDiameterDiff) {
-                bestDiameterDiff = dDiff;
-                bestIndex = i;
-            }
-        }
-    }
-    else {
-        // Scan all entries to find the minimal (Δdiameter, Δpitch) Euclidean distance
-        double bestMetric = std::numeric_limits<double>::infinity();
-        for (size_t i = 0; i < options.size(); ++i) {
-            double dDiff = options[i].diameter - diameter;
-            double pDiff = options[i].pitch - targetPitch;
-            double metric = std::hypot(dDiff, pDiff);
-            if (metric < bestMetric) {
-                bestMetric = metric;
-                bestIndex = i;
-            }
+    double bestDiameterDiff = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < options.size(); ++i) {
+        double dDiff = std::abs(options[i].diameter - diameter);
+        if (dDiff < bestDiameterDiff) {
+            bestDiameterDiff = dDiff;
+            bestIndex = i;
         }
     }
 
@@ -1322,9 +1297,19 @@ void Hole::onChanged(const App::Property* prop)
 
         if (ThreadType.isValid()) {
             type = ThreadType.getValueAsString();
-            ThreadSize.setEnums(getThreadDesignations(ThreadType.getValue()));
-            if (type != "None") {
-                findClosestDesignation();
+            const double previousDiameter = ThreadDiameter.getValue() == 0.0
+                ? Diameter.getValue() : ThreadDiameter.getValue();
+            const auto designations = getThreadDesignations(ThreadType.getValue());
+            const bool sameProfile = ThreadSize.getEnumVector() == designations;
+            ThreadSize.setEnums(designations);
+            if (type != "None" && ((!isRestoring() && !sameProfile) || !ThreadSize.isValid())) {
+                findClosestDesignation(previousDiameter);
+            }
+            // All thread profiles start with the same built-in cut choices.
+            constexpr auto builtInCuts = std::ssize(HoleCutType_None_Enums) - 1;
+            if (HoleCutType.getValue() >= builtInCuts
+                && !HoleCutTypeMap.count(CutDimensionKey(type, HoleCutType.getValueAsString()))) {
+                HoleCutType.setValue("None");
             }
         }
 

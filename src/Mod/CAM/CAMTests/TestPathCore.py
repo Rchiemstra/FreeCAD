@@ -29,6 +29,20 @@ from CAMTests.PathTestUtils import PathTestBase
 
 
 class TestPathCore(PathTestBase):
+    def test_path_from_shape_uses_linked_shape(self):
+        import Part
+
+        doc = FreeCAD.newDocument("PathShapeSource")
+        try:
+            box = doc.addObject("Part::Box", "Box")
+            feature = doc.addObject("Path::FeatureShape", "PathShape")
+            feature.Sources = [box]
+            doc.recompute()
+            self.assertIn("Up-to-date", feature.State)
+            self.assertTrue(feature.Path.Commands)
+        finally:
+            FreeCAD.closeDocument(doc.Name)
+
     def test_path_property_copy_and_document_roundtrip(self):
         doc = FreeCAD.newDocument("PathPropertyRoundtrip")
         name = doc.Name
