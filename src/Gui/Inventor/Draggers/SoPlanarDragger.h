@@ -82,6 +82,7 @@ protected:
     SbPlaneProjector projector;
 
 private:
+    friend class DraggerRoundingTestAccessor;
     void buildFirstInstance();
     SbVec3f roundTranslation(const SbVec3f& vecIn, float incrementIn);
     SoGroup* buildGeometry();

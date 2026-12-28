@@ -23,6 +23,7 @@
  ***************************************************************************/
 
 #include <cassert>
+#include <cmath>
 #include <numbers>
 
 #include <Inventor/SbRotation.h>
@@ -300,18 +301,8 @@ SbBool SoRotationDragger::setUpConnections(SbBool onoff, SbBool doitalways)
 
 int SoRotationDragger::roundIncrement(const float& radiansIn)
 {
-    int rCount = 0;
-
     auto increment = static_cast<float>(rotationIncrement.getValue());
-    if (fabs(radiansIn) > (increment / 2.0)) {
-        rCount = static_cast<int>(radiansIn / increment);
-        float remainder = fmod(radiansIn, increment);
-        if (remainder >= (increment / 2.0)) {
-            rCount++;
-        }
-    }
-
-    return rCount;
+    return increment == 0.0f ? 0 : static_cast<int>(std::round(radiansIn / increment));
 }
 
 void SoRotationDragger::instantiateBaseGeometry()
