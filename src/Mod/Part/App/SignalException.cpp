@@ -37,6 +37,13 @@
 # include <sys/syscall.h>
 # include <ucontext.h>
 # include <unistd.h>
+# include <Standard_Version.hxx>
+// In OCCT 8 Standard_ErrorHandler::Abort is a header template. Without this
+// definition it throws out of the signal handler, which ends the process,
+// instead of jumping to the active OCCT error handler.
+# if OCC_VERSION_HEX >= 0x080000 && !defined(OCC_CONVERT_SIGNALS)
+#  define OCC_CONVERT_SIGNALS
+# endif
 # include <OSD.hxx>
 # include <OSD_WhoAmI.hxx>
 # include <OSD_SIGHUP.hxx>
@@ -51,7 +58,6 @@
 # include <Standard_NumericError.hxx>
 # include <Standard_ErrorHandler.hxx>
 # include <Standard_Assert.hxx>
-# include <Standard_Version.hxx>
 // OCCT 8 removed NewInstance/Jump in favor of Standard_ErrorHandler::Abort
 # if OCC_VERSION_HEX >= 0x080000
 #  define OSD_SIGNAL_THROW(Type, msg) Standard_ErrorHandler::Abort(Type(msg))
