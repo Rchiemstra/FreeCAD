@@ -9619,7 +9619,7 @@ COUNTCHARS; yylval.constant.fvalue = 1; yylval.constant.name = "True"; return CO
 case 153:
 YY_RULE_SETUP
 #line 364 "Expression.l"
-COUNTCHARS; yylval.constant.fvalue = 1; yylval.constant.name = "True"; return CONSTANT;
+COUNTCHARS; yylval.constant.fvalue = 1; yylval.constant.name = "true"; return CONSTANT;
 	YY_BREAK
 case 154:
 YY_RULE_SETUP
@@ -9629,7 +9629,7 @@ COUNTCHARS; yylval.constant.fvalue = 0; yylval.constant.name = "False"; return C
 case 155:
 YY_RULE_SETUP
 #line 366 "Expression.l"
-COUNTCHARS; yylval.constant.fvalue = 0; yylval.constant.name = "False"; return CONSTANT;
+COUNTCHARS; yylval.constant.fvalue = 0; yylval.constant.name = "false"; return CONSTANT;
 	YY_BREAK
 case 156:
 YY_RULE_SETUP

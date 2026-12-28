@@ -1049,6 +1049,14 @@ private:
     };
 
     void selectActiveDocument(App::Document* pDoc, bool notify);
+    void selectCreatedDocumentActive(
+        Document& document,
+        const DocumentIdentity& identity,
+        const std::shared_ptr<Internal::CollaborationServiceLifetimeGate>& gate);
+    bool restoreActiveDocumentSelection(
+        const Internal::DocumentLifetimeHandle& previousHandle,
+        const DocumentIdentity& previousIdentity,
+        const Document& temporaryDocument);
     void publishActiveDocumentSelection(ActiveDocumentSelection selection);
     void deliverActiveDocumentSelection(ActiveDocumentSelection selection);
     bool clearActiveDocumentSelectionIf(const Document& document);

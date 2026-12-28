@@ -18,6 +18,49 @@
 #include "src/App/InitApplication.h"
 
 
+namespace Part::Internal
+{
+
+class TopoShapeTestAccess
+{
+public:
+    static void nullify(TopoShape& shape)
+    {
+        shape._Shape.Nullify();
+    }
+    static void orientation(TopoShape& shape, TopAbs_Orientation orient)
+    {
+        shape._Shape.Orientation(orient);
+    }
+    static void reverse(TopoShape& shape)
+    {
+        shape._Shape.Reverse();
+    }
+    static void complement(TopoShape& shape)
+    {
+        shape._Shape.Complement();
+    }
+    static void compose(TopoShape& shape, TopAbs_Orientation orient)
+    {
+        shape._Shape.Compose(orient);
+    }
+    static void emptyCopy(TopoShape& shape)
+    {
+        shape._Shape.EmptyCopy();
+    }
+    static void tShape(TopoShape& shape, const Handle(TopoDS_TShape)& tShape)
+    {
+        shape._Shape.TShape(tShape);
+    }
+    static void mapSubElementForShape(TopoShape& shape, const TopoShape& other, const char* op)
+    {
+        shape.mapSubElementForShape(other, op);
+    }
+};
+
+}  // namespace Part::Internal
+
+
 class TopoShapeTest: public ::testing::Test
 {
 protected:
@@ -323,6 +366,61 @@ TEST_F(TopoShapeTest, distToShapeReportsDistanceAndEverySolution)
 
 // clang-format on
 
+
+TEST_F(TopoShapeTest, ShapeProtectorMutatorsRefreshCache)
+{
+    const TopoDS_Shape box = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    using Access = Part::Internal::TopoShapeTestAccess;
+
+    Part::TopoShape nullShape;
+    Access::nullify(nullShape);
+    EXPECT_TRUE(nullShape.isNull());
+
+    Part::TopoShape shape(box);
+    shape.getSubTopoShapes(TopAbs_FACE);
+    Access::nullify(shape);
+    EXPECT_FALSE(shape.isNull());
+
+    Part::TopoShape oriented(box);
+    Access::orientation(oriented, TopAbs_REVERSED);
+    EXPECT_EQ(oriented.getShape().Orientation(), TopAbs_REVERSED);
+
+    Part::TopoShape reversed(box);
+    reversed.getSubTopoShapes(TopAbs_FACE);
+    Access::reverse(reversed);
+    EXPECT_EQ(reversed.getShape().Orientation(), TopAbs_REVERSED);
+
+    Part::TopoShape complemented(box);
+    Access::complement(complemented);
+    EXPECT_EQ(complemented.getShape().Orientation(), TopAbs_REVERSED);
+
+    Part::TopoShape composed(box);
+    Access::compose(composed, TopAbs_REVERSED);
+    EXPECT_EQ(composed.getShape().Orientation(), TopAbs_REVERSED);
+
+    Part::TopoShape empty(box);
+    const Handle(TopoDS_TShape) originalTShape = empty.getShape().TShape();
+    Access::emptyCopy(empty);
+    EXPECT_FALSE(empty.isNull());
+    EXPECT_NE(empty.getShape().TShape(), originalTShape);
+
+    Part::TopoShape replaced(box);
+    const Handle(TopoDS_TShape) replacement =
+        BRepPrimAPI_MakeBox(2.0, 2.0, 2.0).Shape().TShape();
+    Access::tShape(replaced, replacement);
+    EXPECT_EQ(replaced.getShape().TShape(), replacement);
+}
+
+TEST_F(TopoShapeTest, mapSubElementForShapeRefreshesCache)
+{
+    const TopoDS_Shape box = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    Part::TopoShape target(box, 1L);
+    Part::TopoShape other(box, 2L);
+
+    Part::Internal::TopoShapeTestAccess::mapSubElementForShape(target, other, "Map");
+
+    EXPECT_GT(target.getElementMap().size(), 0U);
+}
 
 TEST_F(TopoShapeTest, RationalCylinderCenterOfGravity)
 {

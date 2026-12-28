@@ -27,6 +27,7 @@
 #include <tuple>
 
 #include <App/Expression.h>
+#include <App/ExpressionParser.h>
 #include <App/ObjectIdentifier.h>
 #include <Base/Console.h>
 #include <Base/Tools.h>
@@ -366,8 +367,16 @@ int SketchObject::fillet(int GeoId1, int GeoId2, const Base::Vector3d& refPnt1,
                 {
                     int highest = getHighestCurveIndex();
 
-                    split(geoId, point);
+                    std::vector<int> removedFrames;
+                    splitAndGetRemovedFrames(geoId, point, removedFrames);
                     int newId = highest + 1;
+                    for (int removed : removedFrames) {
+                        for (int* id : {&GeoId1, &GeoId2, &filletId, &newId1, &newId2, &newId}) {
+                            if (*id > removed) {
+                                --*id;
+                            }
+                        }
+                    }
 
                     const bool needsSwap = pos == PointPos::start;
                     if(needsSwap) {
@@ -911,6 +920,28 @@ void createNewConstraintsForTrim(
     }
 }
 
+void SketchObject::remapAfterFrameDeletion(
+    const std::vector<int>& removedFrames,
+    int& geoId,
+    std::vector<int>& newIds,
+    std::vector<Constraint*>& constraints
+) const
+{
+    for (int removed : removedFrames) {
+        if (geoId > removed) {
+            --geoId;
+        }
+        for (auto& id : newIds) {
+            if (id > removed) {
+                --id;
+            }
+        }
+        for (auto* constraint : constraints) {
+            changeConstraintAfterDeletingGeo(constraint, removed);
+        }
+    }
+}
+
 SketchSolveStatus SketchObject::trim(int GeoId, const Base::Vector3d& point, bool includeSketchAxes)
 {
     if (!isGeoIdAllowedForTrim(this, GeoId)) {
@@ -1065,14 +1096,30 @@ SketchSolveStatus SketchObject::trim(int GeoId, const Base::Vector3d& point, boo
         }
     }
 
-    delConstraints(std::move(idsOfOldConstraints), DeleteOption::NoFlag);
+    const bool geomHasMid = geoAsCurve->isDerivedFrom<Part::GeomConic>()
+        || geoAsCurve->isDerivedFrom<Part::GeomArcOfConic>();
+    std::vector<int> removedFrames;
+    delConstraintsAndGetRemovedFrames(
+        std::move(idsOfOldConstraints),
+        DeleteOption::NoFlag,
+        removedFrames,
+        GeoId
+    );
+    remapAfterFrameDeletion(removedFrames, GeoId, newIds, newConstraints);
+    for (int removed : removedFrames) {
+        std::set<int, std::greater<>> remapped;
+        for (int id : geoIdsToBeDeleted) {
+            if (id != removed) {
+                remapped.insert(id > removed ? id - 1 : id);
+            }
+        }
+        geoIdsToBeDeleted = std::move(remapped);
+    }
 
     if (!isOriginalCurveClosed) {
         transferConstraints(GeoId, PointPos::start, newIds.front(), PointPos::start, true);
         transferConstraints(GeoId, PointPos::end, newIds.back(), PointPos::end, true);
     }
-    bool geomHasMid = geoAsCurve->isDerivedFrom<Part::GeomConic>()
-        || geoAsCurve->isDerivedFrom<Part::GeomArcOfConic>();
     if (geomHasMid) {
         transferConstraints(GeoId, PointPos::mid, newIds.front(), PointPos::mid, true);
         // Make centers coincident
@@ -1146,6 +1193,14 @@ SketchSolveStatus SketchObject::trim(int GeoId, const Base::Vector3d& point, boo
 }
 
 int SketchObject::split(int GeoId, const Base::Vector3d& point)
+{
+    std::vector<int> removedFrames;
+    return splitAndGetRemovedFrames(GeoId, point, removedFrames);
+}
+
+int SketchObject::splitAndGetRemovedFrames(
+    int GeoId, const Base::Vector3d& point, std::vector<int>& removedFrames
+)
 {
     // No need to check input data validity as this is an sketchobject managed operation
 
@@ -1263,7 +1318,20 @@ int SketchObject::split(int GeoId, const Base::Vector3d& point)
         transferConstraints(GeoId, PointPos::mid, newIds.front(), PointPos::mid);
     }
 
-    delConstraints(std::move(idsOfOldConstraints), DeleteOption::NoSolve);
+    delConstraintsAndGetRemovedFrames(
+        std::move(idsOfOldConstraints),
+        DeleteOption::NoSolve,
+        removedFrames,
+        GeoId
+    );
+    remapAfterFrameDeletion(removedFrames, GeoId, newIds, newConstraints);
+    std::erase_if(newConstraints, [](Constraint* constraint) {
+        if (constraint->Type != ConstraintType::None) {
+            return false;
+        }
+        delete constraint;
+        return true;
+    });
     replaceGeometries({GeoId}, newGeos);
     addConstraints(newConstraints);
 
@@ -2262,6 +2330,7 @@ int SketchObject::addCopy(
 
     const std::vector<Constraint*>& constrvals = this->Constraints.getValues();
     std::vector<Constraint*> newconstrVals(constrvals);
+    std::vector<std::pair<int, int>> clonedDistanceLinks;
 
     if (!moveonly) {
         newgeoVals.reserve(geovals.size() + geoIdList.size());
@@ -2526,7 +2595,8 @@ int SketchObject::addCopy(
             inserted, double(x) * displacement + double(y) * perpendicularDisplacement);
 
         // handle geometry constraints
-        for (const auto& constr : constrvals) {
+        for (size_t sourceId = 0; sourceId < constrvals.size(); ++sourceId) {
+            const auto& constr = constrvals[sourceId];
             auto fit = geoIdMap.find(constr->First);
 
             if (fit == geoIdMap.end()) {
@@ -2602,6 +2672,13 @@ int SketchObject::addCopy(
                 Constraint* constNew = constr->copy();
                 constNew->First = fit->second;
                 constNew->Second = sit->second;
+                if (clone && constr->isDriving && constr->First != constr->Second
+                    && (constr->Type == Sketcher::Distance || constr->Type == Sketcher::DistanceX
+                        || constr->Type == Sketcher::DistanceY)) {
+                    constNew->Name.clear();
+                    clonedDistanceLinks.emplace_back(static_cast<int>(newconstrVals.size()),
+                                                     static_cast<int>(sourceId));
+                }
                 newconstrVals.push_back(constNew);
                 continue;
             }
@@ -2803,6 +2880,13 @@ int SketchObject::addCopy(
         if (newconstrVals.size() > constrvals.size()) {
             Constraints.setValues(std::move(newconstrVals));
         }
+    }
+
+    for (const auto& [copyId, sourceId] : clonedDistanceLinks) {
+        const auto sourcePath = Constraints.createPath(sourceId);
+        auto expression = std::make_shared<App::VariableExpression>(this, sourcePath.canonicalPath());
+        expression->comment = arrayCloneExpressionComment;
+        setExpression(Constraints.createPath(copyId), std::move(expression));
     }
 
     // we inhibited update, so we trigger it now

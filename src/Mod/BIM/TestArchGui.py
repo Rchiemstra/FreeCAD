@@ -31,8 +31,11 @@ from bimtests.TestArchBuildingPartGui import TestArchBuildingPartGui
 from bimtests.TestBimTrimexGui import TestBimTrimexGui
 from bimtests.TestArchStairsGui import TestArchStairsGui
 from bimtests.TestArchReportGui import TestArchReportGui
+from bimtests.TestArchRoofGui import TestArchRoofGui
 from bimtests.TestArchSiteGui import TestArchSiteGui
 from bimtests.TestArchWallGui import TestArchWallGui
 from bimtests.TestArchWindowGui import TestArchWindowGui
 from bimtests.TestWebGLExportGui import TestWebGLExportGui
 from bimtests.TestArchCoveringGui import TestArchCoveringGui
+
+from bimtests.TestArchSectionPlane import TestArchSectionPlaneGui

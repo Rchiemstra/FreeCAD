@@ -449,6 +449,70 @@ TEST_F(TopoShapeCacheTest, ConcurrentCopiesInsertAndLookUpRelations)
     }
 }
 
+TEST_F(TopoShapeCacheTest, ConcurrentReadersInitializeOneCache)
+{
+    const auto shapeData = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    constexpr int workers = 8;
+    constexpr int rounds = 64;
+    for (int round = 0; round < rounds; ++round) {
+        Part::TopoShape uncached(shapeData, 1);
+        QVector<Data::MappedElement> found;
+        EXPECT_FALSE(
+            uncached.getRelatedElementsCached(
+                Data::MappedName("Relation"),
+                Part::HistoryTraceType::followTypeChange,
+                found
+            )
+        );
+        std::barrier start(workers);
+        std::array<std::size_t, workers> faceCounts {};
+        std::vector<std::jthread> threads;
+        threads.reserve(workers);
+        for (int worker = 0; worker < workers; ++worker) {
+            threads.emplace_back([&, worker] {
+                start.arrive_and_wait();
+                faceCounts[worker] = uncached.getSubTopoShapes(TopAbs_FACE).size();
+            });
+        }
+        threads.clear();
+        for (const auto count : faceCounts) {
+            ASSERT_EQ(count, 6);
+        }
+    }
+}
+
+TEST_F(TopoShapeCacheTest, ConcurrentReadersReplaceOutdatedCacheOnce)
+{
+    const auto shapeData = BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape();
+    constexpr int workers = 8;
+    constexpr int rounds = 64;
+    const auto elementMap = std::make_shared<Data::ElementMap>();
+    const std::vector<Data::ElementMapPtr> spareOwners(workers * rounds * 2, elementMap);
+    for (int round = 0; round < rounds; ++round) {
+        Part::TopoShape shape(shapeData, 1);
+        shape.resetElementMap(elementMap);
+        // Make the existing cache outdated without refreshing it.
+        const_cast<TopoDS_Shape&>(shape.getShape()).Reverse();
+        const auto ownersBefore = elementMap.use_count();
+        std::barrier start(workers);
+        std::array<std::size_t, workers> faceCounts {};
+        std::vector<std::jthread> threads;
+        threads.reserve(workers);
+        for (int worker = 0; worker < workers; ++worker) {
+            threads.emplace_back([&, worker] {
+                start.arrive_and_wait();
+                faceCounts[worker] = shape.getSubTopoShapes(TopAbs_FACE).size();
+            });
+        }
+        threads.clear();
+        for (const auto count : faceCounts) {
+            ASSERT_EQ(count, 6);
+        }
+        // The replaced cache held one owner of the element map and is released once.
+        EXPECT_EQ(elementMap.use_count(), ownersBefore - 1);
+    }
+}
+
 TEST_F(TopoShapeCacheTest, ConcurrentCopiesReplaceTheSharedElementMapOnce)
 {
     Part::TopoShape source(BRepPrimAPI_MakeBox(1.0, 1.0, 1.0).Shape());

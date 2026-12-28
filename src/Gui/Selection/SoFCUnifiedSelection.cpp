@@ -251,6 +251,28 @@ bool SoFCUnifiedSelection::hasHighlight()
     return currentHighlightPath != nullptr;
 }
 
+bool SoFCUnifiedSelection::isSubObjectSelectable(
+    const App::DocumentObject* obj,
+    const char* subName,
+    const ViewProvider* vp
+)
+{
+    if (!vp || !vp->isSelectable()) {
+        return false;
+    }
+    if (!obj || !subName || !subName[0]) {
+        return true;
+    }
+    for (auto* checkObj : obj->getSubObjectList(subName)) {
+        if (auto* checkVp = Application::Instance->getViewProvider(checkObj)) {
+            if (!checkVp->isSelectable()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 void SoFCUnifiedSelection::applySettings()
 {
     ParameterGrp::handle hGrp = Gui::WindowParameter::getDefaultParameter()->GetGroup("View");
@@ -439,6 +461,16 @@ std::vector<SoFCUnifiedSelection::PickedInfo> SoFCUnifiedSelection::getPickedLis
         if (!info.vpd->getElementPicked(info.pp, info.element)) {
             continue;
         }
+        if (!isSubObjectSelectable(info.vpd->getObject(), info.element.c_str(), info.vpd)) {
+            if (!singlePick) {
+                continue;
+            }
+            if (ret.empty()) {
+                info.vpd = nullptr;
+                ret.push_back(info);
+            }
+            break;
+        }
 
         if (singlePick) {
             last_vp = vp;
@@ -537,6 +569,10 @@ void SoFCUnifiedSelection::doAction(SoAction* action)
             detailPath->truncate(0);
             auto subName = preselectAction->SelChange.pSubName;
 
+            if (!isSubObjectSelectable(obj, subName, vp)) {
+                return;
+            }
+
             SoFullPath* pathToHighlight = nullptr;
             if (vp && vp->isDerivedFrom(ViewProviderDocumentObject::getClassTypeId())
                 && (useNewSelection.getValue() || vp->useNewSelectionModel()) && vp->isSelectable()) {
@@ -596,26 +632,7 @@ void SoFCUnifiedSelection::doAction(SoAction* action)
             ViewProvider* vp = Application::Instance->getViewProvider(obj);
 
             // check if the subobject and all its parent containers are selectable
-            bool isSelectable = false;
-            if (vp) {
-                if (selectionAction->SelChange.pSubName && selectionAction->SelChange.pSubName[0]) {
-                    // get the entire object hierarchy from root to leaf
-                    auto objList = obj->getSubObjectList(selectionAction->SelChange.pSubName);
-
-                    isSelectable = true;
-                    for (auto* checkObj : objList) {
-                        if (auto checkVp = Application::Instance->getViewProvider(checkObj)) {
-                            if (!checkVp->isSelectable()) {
-                                isSelectable = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                else {
-                    isSelectable = vp->isSelectable();
-                }
-            }
+            bool isSelectable = isSubObjectSelectable(obj, selectionAction->SelChange.pSubName, vp);
 
             if (vp && (useNewSelection.getValue() || vp->useNewSelectionModel()) && isSelectable) {
                 SoDetail* detail = nullptr;
@@ -700,6 +717,10 @@ void SoFCUnifiedSelection::doAction(SoAction* action)
             App::Document* doc = App::GetApplication().getDocument(selectionAction->SelChange.pDocName);
             App::DocumentObject* obj = doc->getObject(selectionAction->SelChange.pObjectName);
             ViewProvider* vp = Application::Instance->getViewProvider(obj);
+            if (!isSubObjectSelectable(obj, selectionAction->SelChange.pSubName, vp)) {
+                setPreselect(PickedInfo());
+                return;
+            }
             if (vp && vp->isDerivedFrom(ViewProviderDocumentObject::getClassTypeId())
                 && (useNewSelection.getValue() || vp->useNewSelectionModel()) && vp->isSelectable()) {
                 detailPath->truncate(0);

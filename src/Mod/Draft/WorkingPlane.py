@@ -445,114 +445,31 @@ class PlaneBase:
         return True
 
     def align_to_point_and_axis_svg(self, point, axis, offset=0):
-        """Align the WP to a point and an axis with an optional offset.
+        """Align the SVG projection plane to a point and viewing axis.
 
-        It aligns `u` and `v` based on the magnitude of the components
-        of `axis`.
+        The horizontal axis is perpendicular to world Z and the viewing
+        axis; for a vertical view, world Y is used instead. The vertical
+        axis is the horizontal axis rotated 90 degrees about the view axis.
 
         Parameters
         ----------
         point: Base.Vector
-            The new `position` of the plane, adjusted by
-            the `offset`.
+            The new plane position before applying the offset.
         axis: Base.Vector
-            A vector whose unit vector will be used as the new `axis`
-            of the plane.
-            The magnitudes of the `x`, `y`, `z` components of the axis
-            determine the orientation of `u` and `v` of the plane.
+            The viewing axis, normalized for the plane orientation.
         offset: float, optional
-            Defaults to zero. A value which will be used to offset
-            the plane in the direction of its `axis`.
+            Distance to offset the position along the supplied axis.
 
         Returns
         -------
         `True`
-
-        Cases
-        -----
-        The `u` and `v` are always calculated the same
-
-            * `u` is the cross product of the positive or negative of `axis`
-              with a `reference vector`.
-              ::
-                  u = [+1|-1] axis.cross(ref_vec)
-            * `v` is `u` rotated 90 degrees around `axis`.
-
-        Whether the `axis` is positive or negative, and which reference
-        vector is used, depends on the absolute values of the `x`, `y`, `z`
-        components of the `axis` unit vector.
-
-         #. If `x > y`, and `y > z`
-             The reference vector is +Z
-             ::
-                 u = -1 axis.cross(+Z)
-         #. If `y > z`, and `z >= x`
-             The reference vector is +X.
-             ::
-                 u = -1 axis.cross(+X)
-         #. If `y >= x`, and `x > z`
-             The reference vector is +Z.
-             ::
-                 u = +1 axis.cross(+Z)
-         #. If `x > z`, and `z >= y`
-             The reference vector is +Y.
-             ::
-                 u = +1 axis.cross(+Y)
-         #. If `z >= y`, and `y > x`
-             The reference vector is +X.
-             ::
-                 u = +1 axis.cross(+X)
-         #. otherwise
-             The reference vector is +Y.
-             ::
-                 u = -1 axis.cross(+Y)
         """
         self.axis = Vector(axis).normalize()
-        ref_vec = Vector(0.0, 1.0, 0.0)
-
-        if (abs(axis.x) > abs(axis.y)) and (abs(axis.y) > abs(axis.z)):
-            ref_vec = Vector(0.0, 0.0, 1.0)
-            self.u = axis.negative().cross(ref_vec)
-            self.u.normalize()
-            self.v = DraftVecUtils.rotate(self.u, math.pi / 2, self.axis)
-            # projcase = "Case new"
-
-        elif (abs(axis.y) > abs(axis.z)) and (abs(axis.z) >= abs(axis.x)):
-            ref_vec = Vector(1.0, 0.0, 0.0)
-            self.u = axis.negative().cross(ref_vec)
-            self.u.normalize()
-            self.v = DraftVecUtils.rotate(self.u, math.pi / 2, self.axis)
-            # projcase = "Y>Z, View Y"
-
-        elif (abs(axis.y) >= abs(axis.x)) and (abs(axis.x) > abs(axis.z)):
-            ref_vec = Vector(0.0, 0.0, 1.0)
-            self.u = axis.cross(ref_vec)
-            self.u.normalize()
-            self.v = DraftVecUtils.rotate(self.u, math.pi / 2, self.axis)
-            # projcase = "ehem. XY, Case XY"
-
-        elif (abs(axis.x) > abs(axis.z)) and (abs(axis.z) >= abs(axis.y)):
-            self.u = axis.cross(ref_vec)
-            self.u.normalize()
-            self.v = DraftVecUtils.rotate(self.u, math.pi / 2, self.axis)
-            # projcase = "X>Z, View X"
-
-        elif (abs(axis.z) >= abs(axis.y)) and (abs(axis.y) > abs(axis.x)):
-            ref_vec = Vector(1.0, 0.0, 0.0)
-            self.u = axis.cross(ref_vec)
-            self.u.normalize()
-            self.v = DraftVecUtils.rotate(self.u, math.pi / 2, self.axis)
-            # projcase = "Y>X, Case YZ"
-
-        else:
-            self.u = axis.negative().cross(ref_vec)
-            self.u.normalize()
-            self.v = DraftVecUtils.rotate(self.u, math.pi / 2, self.axis)
-            # projcase = "else"
-
-        # spat_vec = self.u.cross(self.v)
-        # spat_res = spat_vec.dot(axis)
-        # Console.PrintMessage(projcase + " spat Prod = " + str(spat_res) + "\n")
+        up = Vector(0.0, 0.0, 1.0)
+        if up.cross(self.axis).Length < 1e-7:
+            up = Vector(0.0, 1.0, 0.0)
+        self.u = up.cross(self.axis).normalize()
+        self.v = DraftVecUtils.rotate(self.u, math.pi / 2, self.axis)
 
         offsetVector = Vector(axis)
         offsetVector.multiply(offset)

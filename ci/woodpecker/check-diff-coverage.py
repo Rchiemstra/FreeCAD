@@ -885,6 +885,9 @@ def _run(
     merge_output: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     stderr = subprocess.STDOUT if merge_output else subprocess.PIPE
+    # Two streams in one pipe can split a multi-byte character. Such output is
+    # only searched for summaries and error lines, so a broken one is replaced.
+    errors = "replace" if merge_output else "strict"
     if isinstance(command, str):
         proc = subprocess.run(
             ["sh", "-c", command],
@@ -893,6 +896,7 @@ def _run(
             stdout=subprocess.PIPE,
             stderr=stderr,
             text=True,
+            errors=errors,
             check=False,
         )
     else:
@@ -903,6 +907,7 @@ def _run(
             stdout=subprocess.PIPE,
             stderr=stderr,
             text=True,
+            errors=errors,
             check=False,
         )
     if proc.returncode != 0:
@@ -1221,6 +1226,7 @@ def run_pytest_files(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            errors="replace",
             check=False,
         )
         return name, proc.returncode, pytest_cases_ran(proc.stdout), proc.stdout, time.monotonic() - started

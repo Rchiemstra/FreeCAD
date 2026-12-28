@@ -1488,6 +1488,14 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
+      "evidence": "App::Document::getDependentDocuments(App::GetApplication().getDocuments(), true);"
+    },
+    {
+      "path": "src/Gui/Document.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Gui",
+      "disposition": "investigate",
       "evidence": "App::DocumentObject* pcFeat = getDocument()->getObject(name);"
     },
     {
@@ -1512,15 +1520,7 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
-      "evidence": "docs = App::Document::getDependentDocuments(App::GetApplication().getDocuments(), true);"
-    },
-    {
-      "path": "src/Gui/Document.cpp",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "Gui",
-      "disposition": "investigate",
-      "evidence": "docs = App::GetApplication().getDocuments();"
+      "evidence": "const auto docs = App::GetApplication().getDocuments();"
     },
     {
       "path": "src/Gui/Document.cpp",
@@ -4301,14 +4301,6 @@
     {
       "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",
       "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "Assembly",
-      "disposition": "investigate",
-      "evidence": "\"appDoc = App.getDocument('%s')\\n\""
-    },
-    {
-      "path": "src/Mod/Assembly/Gui/ViewProviderAssembly.cpp",
-      "occurrence": 2,
       "category": "live-app-dereference",
       "subsystem": "Assembly",
       "disposition": "investigate",
@@ -17912,7 +17904,7 @@
       "category": "live-app-dereference",
       "subsystem": "Draft",
       "disposition": "investigate",
-      "evidence": "if self.tray is None or not self.tray.isEnabled() or FreeCAD.ActiveDocument is not None:"
+      "evidence": "if FreeCAD.ActiveDocument is None:"
     },
     {
       "path": "src/Mod/Draft/DraftGui.py",

@@ -394,3 +394,45 @@ class TestArchSectionPlane(_SectionDimensionCommandLogic, TestArchBase.TestArchB
         self.assertAlmostEqual(section.Shape.Area, 1)
         self.assertIsNone(section.Proxy.svgcache)
         self.assertIsNone(section.Proxy.shapecache)
+
+
+class TestArchSectionPlaneGui(TestArchBase.TestArchBase):
+
+    def testRendererCollectsLinkedShapes(self):
+        """Solid rendering collects linked faces and ignores unusable shapes."""
+        import ArchVRM
+        import Part
+
+        box = self.document.addObject("Part::Box", "Box")
+        self.document.recompute()
+        link = self.document.addObject("App::Link", "BoxLink")
+        link.setLink(box)
+        link.Placement.Base = App.Vector(4000, 0, 0)
+        self.document.recompute()
+        renderer = ArchVRM.Renderer()
+        renderer.addObjects([link])
+        self.assertEqual(len(renderer.faces), 6)
+        self.assertEqual(renderer.objects, [link])
+        self.assertAlmostEqual(renderer.shapes[0][0].BoundBox.XMin, 4000)
+        self.assertEqual(renderer.faces[0][1],
+                         getattr(link.ViewObject, "ShapeColor", (0.9, 0.9, 0.9, 1.0)))
+
+        array = self.document.addObject("App::Link", "Array")
+        array.setLink(box)
+        array.ElementCount = 2
+        array.ShowElement = True
+        self.document.recompute()
+        element = array.ElementList[0]
+        empty = self.document.addObject("Part::Feature", "Empty")
+        other = self.document.addObject("App::DocumentObject", "Other")
+        unlinked = self.document.addObject("App::Link", "Unlinked")
+        edge = self.document.addObject("Part::Feature", "Edge")
+        edge.Shape = Part.makeLine(App.Vector(), App.Vector(1, 0, 0))
+        box.ViewObject.ShapeColor = (0.1, 0.2, 0.3)
+        self.document.recompute()
+        renderer.reset()
+        renderer.addObjects([other, empty, unlinked, edge, element, box])
+        self.assertEqual(renderer.objects, [element, box])
+        self.assertEqual(len(renderer.shapes), 2)
+        self.assertEqual(len(renderer.faces), 12)
+        self.assertEqual(renderer.shapes[1][1], box.ViewObject.ShapeColor)

@@ -192,6 +192,28 @@ class ColorPerFaceTest(unittest.TestCase):
         mat = paths.get(1).getTail()
         self.assertEqual(mat.diffuseColor.getNum(), 6)
 
+    def testCompoundAcceptsLinkedBox(self):
+        box = self.doc.addObject("Part::Box", "Box")
+        link = self.doc.addObject("App::Link", "Link")
+        link.setLink(box)
+        compound = self.doc.addObject("Part::Compound", "Compound")
+        empty_feature = self.doc.addObject("Part::Feature", "EmptyFeature")
+        non_shape = self.doc.addObject("App::FeaturePython", "NonShape")
+        recompute_document(self.doc)
+
+        self.assertTrue(compound.ViewObject.canDropObject(box))
+        self.assertTrue(compound.ViewObject.canDropObject(empty_feature))
+        self.assertFalse(compound.ViewObject.canDropObject(non_shape))
+        self.assertTrue(compound.ViewObject.canDropObject(link))
+        compound.ViewObject.dropObject(link)
+        self.assertEqual(compound.Links, [link])
+        recompute_document(self.doc)
+
+        self.assertFalse(compound.Shape.isNull())
+        self.assertTrue(compound.Shape.isValid())
+        self.assertEqual(len(compound.Shape.Solids), 1)
+        self.assertAlmostEqual(compound.Shape.Volume, box.Shape.Volume)
+
     def testTransparency(self):
         """
         If color per face is set then changing the transparency must not revert it

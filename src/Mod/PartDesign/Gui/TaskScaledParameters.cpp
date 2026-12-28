@@ -115,22 +115,20 @@ void TaskScaledParameters::updateUI()
 
 void TaskScaledParameters::onFactor(const double factor)
 {
-    if (blockUpdate) {
-        return;
-    }
     auto pcScaled = getObject<PartDesign::Scaled>();
     pcScaled->Factor.setValue(factor);
-    recomputeFeature();
+    if (!blockUpdate) {
+        recomputeFeature();
+    }
 }
 
 void TaskScaledParameters::onOccurrences(const uint number)
 {
-    if (blockUpdate) {
-        return;
-    }
     auto pcScaled = getObject<PartDesign::Scaled>();
     pcScaled->Occurrences.setValue(number);
-    recomputeFeature();
+    if (!blockUpdate) {
+        recomputeFeature();
+    }
 }
 
 void TaskScaledParameters::onUpdateView(bool on)

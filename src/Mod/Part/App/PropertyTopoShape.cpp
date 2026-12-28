@@ -68,29 +68,30 @@ void PropertyPartShape::setValue(const TopoShape& sh)
 {
     ValueChangeGuard valueChange(*this);
     aboutToSetValue();
-    _Shape = sh;
+    TopoShape updated(sh);
     auto obj = freecad_cast<App::DocumentObject*>(getContainer());
     if (obj) {
-        if (_Shape.getElementMap().size() != sh.getElementMap().size()) {
-            TopoShape res(obj->getID(), sh.Hasher, _Shape.getShape());
-            res.mapSubElement(_Shape);
-            _Shape = res;
+        if (updated.getElementMap().size() != sh.getElementMap().size()) {
+            TopoShape res(obj->getID(), sh.Hasher, updated.getShape());
+            res.mapSubElement(updated);
+            updated = res;
         }
 
         auto tag = obj->getID();
-        if (_Shape.Tag && tag != _Shape.Tag) {
-            auto hasher = _Shape.Hasher ? _Shape.Hasher : obj->getDocument()->getStringHasher();
+        if (updated.Tag && tag != updated.Tag) {
+            auto hasher = updated.Hasher ? updated.Hasher : obj->getDocument()->getStringHasher();
 
-            _Shape.reTagElementMap(tag, hasher);
+            updated.reTagElementMap(tag, hasher);
         }
         else {
-            _Shape.Tag = obj->getID();
+            updated.setTag(obj->getID());
         }
-        if (!_Shape.Hasher && _Shape.hasChildElementMap()) {
-            _Shape.Hasher = obj->getDocument()->getStringHasher();
-            _Shape.hashChildMaps();
+        if (!updated.Hasher && updated.hasChildElementMap()) {
+            updated.Hasher = obj->getDocument()->getStringHasher();
+            updated.hashChildMaps();
         }
     }
+    _Shape = updated;
     hasSetValue();
     _Ver.clear();
 }
@@ -101,7 +102,7 @@ void PropertyPartShape::setValue(const TopoDS_Shape& sh, bool resetElementMap)
     aboutToSetValue();
     auto obj = dynamic_cast<App::DocumentObject*>(getContainer());
     if (obj) {
-        _Shape.Tag = obj->getID();
+        _Shape.setTag(obj->getID());
     }
     _Shape.setShape(sh, resetElementMap);
     hasSetValue();
@@ -113,7 +114,7 @@ const TopoDS_Shape& PropertyPartShape::getValue() const
     return _Shape.getShape();
 }
 
-const TopoShape& PropertyPartShape::getShape() const
+TopoShape PropertyPartShape::getShape() const
 {
     _Shape.initCache(-1);
     // March, 2024 Toponaming project:  There was originally an unused feature to disable
@@ -121,10 +122,8 @@ const TopoShape& PropertyPartShape::getShape() const
     //    if (Feature::isElementMappingDisabled(getContainer()))
     //        res.Tag = -1;
     //    else if (!res.Tag) {
-    if (!_Shape.Tag) {
-        if (auto parent = freecad_cast<App::DocumentObject*>(getContainer())) {
-            _Shape.Tag = parent->getID();
-        }
+    if (auto parent = freecad_cast<App::DocumentObject*>(getContainer())) {
+        _Shape.setTagIfUnset(parent->getID());
     }
     return _Shape;
 }

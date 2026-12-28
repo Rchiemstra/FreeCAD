@@ -132,6 +132,27 @@ TEST_F(PropertyTopoShapeTest, testPropertyPartShapeTopoShape)
     EXPECT_EQ(topoShapeOut.getElementMapSize(), 26);
 }
 
+TEST_F(PropertyTopoShapeTest, testPropertyPartShapeGetShapeSetsTag)
+{
+    auto* property = _boxes[0]->addDynamicProperty("Part::PropertyPartShape", "empty");
+    auto* partShape = dynamic_cast<PropertyPartShape*>(property);
+    ASSERT_NE(partShape, nullptr);
+    EXPECT_EQ(partShape->getShape().Tag, _boxes[0]->getID());
+    EXPECT_EQ(partShape->getShape().Tag, _boxes[0]->getID());
+}
+
+TEST_F(PropertyTopoShapeTest, testPropertyPartShapeGetShapeReturnsSnapshot)
+{
+    const TopoShape first(BRepPrimAPI_MakeBox(1.0, 2.0, 3.0).Shape());
+    const TopoShape second(BRepPrimAPI_MakeBox(2.0, 3.0, 4.0).Shape());
+    PropertyPartShape property;
+    property.setValue(first);
+    const TopoShape& snapshot = property.getShape();
+    property.setValue(second);
+    EXPECT_TRUE(snapshot.isSame(first));
+    EXPECT_FALSE(snapshot.isSame(second));
+}
+
 TEST_F(PropertyTopoShapeTest, testPropertyPartShapeTopoDSShape)
 {
     // Arrange

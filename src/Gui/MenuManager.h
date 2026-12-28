@@ -24,6 +24,7 @@
 
 #include <string>
 #include <QList>
+#include <QPointer>
 #include <QString>
 #include <FCGlobal.h>
 
@@ -92,12 +93,13 @@ protected:
     ~MenuManager();
 
 private:
-    void setup(MenuItem*, QMenu*) const;
+    void setup(MenuItem*, QMenu*, bool attachShortcuts) const;
     void retranslate(QMenu*) const;
     QAction* findAction(const QList<QAction*>&, const QString&) const;
     QList<QAction*> findActions(const QList<QAction*>&, const QString&) const;
 
 private:
+    mutable QList<QPointer<QAction>> menuShortcutActions;
     static MenuManager* _instance;
 
     friend class MainWindow;

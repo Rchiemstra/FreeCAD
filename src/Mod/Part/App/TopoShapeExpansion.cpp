@@ -140,8 +140,9 @@ static void expandCompound(const TopoShape& shape, std::vector<TopoShape>& res)
     }
 }
 
-void TopoShape::initCache(int reset) const
+std::shared_ptr<TopoShapeCache> TopoShape::initCache(int reset) const
 {
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
     if (reset > 0 || !_cache || _cache->isTouched(_Shape)) {
         if (_parentCache) {
             _parentCache.reset();
@@ -149,10 +150,18 @@ void TopoShape::initCache(int reset) const
         }
         _cache = std::make_shared<TopoShapeCache>(_Shape);
     }
+    return _cache;
+}
+
+std::shared_ptr<TopoShapeCache> TopoShape::cacheIfPresent() const
+{
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
+    return _cache;
 }
 
 Data::ElementMapPtr TopoShape::resetElementMap(Data::ElementMapPtr elementMap)
 {
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
     if (_cache && elementMap != this->elementMap(false)) {
         _cache->clearSubShapes();
     }
@@ -169,6 +178,7 @@ Data::ElementMapPtr TopoShape::resetElementMap(Data::ElementMapPtr elementMap)
 
 void TopoShape::dropElementNaming()
 {
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
     resetElementMap();
     Tag = 0;
     Hasher = nullptr;
@@ -177,6 +187,7 @@ void TopoShape::dropElementNaming()
 
 void TopoShape::flushElementMap() const
 {
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
     initCache();
     if (!elementMap(false) && this->_cache) {
         if (auto cached = this->_cache->getElementMap()) {
@@ -200,8 +211,23 @@ void TopoShape::flushElementMap() const
     }
 }
 
+void TopoShape::setTag(long tag) const
+{
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
+    Tag = tag;
+}
+
+void TopoShape::setTagIfUnset(long tag) const
+{
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
+    if (!Tag) {
+        Tag = tag;
+    }
+}
+
 void TopoShape::setShape(const TopoDS_Shape& shape, bool resetElementMap)
 {
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
     if (resetElementMap) {
         this->resetElementMap();
     }
@@ -290,6 +316,7 @@ TopoDS_Shape TopoShape::located(const TopoDS_Shape& tds, const gp_Trsf& transfer
 void TopoShape::operator=(const TopoShape& sh)
 {
     if (this != &sh) {
+        std::scoped_lock lock(_cacheMutex, sh._cacheMutex);
         this->setShape(sh._Shape, true);
         this->Tag = sh.Tag;
         this->Hasher = sh.Hasher;
@@ -302,8 +329,8 @@ void TopoShape::operator=(const TopoShape& sh)
 
 int TopoShape::findShape(const TopoDS_Shape& subshape) const
 {
-    initCache();
-    return _cache->findShape(_Shape, subshape);
+    auto cache = initCache();
+    return cache->findShape(_Shape, subshape);
 }
 
 
@@ -322,14 +349,14 @@ TopoDS_Shape TopoShape::findShape(const char* name) const
     if (idx.second == 0) {
         return {};
     }
-    initCache();
-    return _cache->findShape(_Shape, idx.first, idx.second);
+    auto cache = initCache();
+    return cache->findShape(_Shape, idx.first, idx.second);
 }
 
 TopoDS_Shape TopoShape::findShape(TopAbs_ShapeEnum type, int idx) const
 {
-    initCache();
-    return _cache->findShape(_Shape, type, idx);
+    auto cache = initCache();
+    return cache->findShape(_Shape, type, idx);
 }
 
 std::vector<TopoShape> TopoShape::findSubShapesWithSharedVertex(
@@ -690,14 +717,14 @@ std::vector<TopoShape> TopoShape::findSubShapesWithSharedVertex(
 
 int TopoShape::findAncestor(const TopoDS_Shape& subshape, TopAbs_ShapeEnum type) const
 {
-    initCache();
-    return _cache->findShape(_Shape, _cache->findAncestor(_Shape, subshape, type));
+    auto cache = initCache();
+    return cache->findShape(_Shape, cache->findAncestor(_Shape, subshape, type));
 }
 
 TopoDS_Shape TopoShape::findAncestorShape(const TopoDS_Shape& subshape, TopAbs_ShapeEnum type) const
 {
-    initCache();
-    return _cache->findAncestor(_Shape, subshape, type);
+    auto cache = initCache();
+    return cache->findAncestor(_Shape, subshape, type);
 }
 
 std::vector<int> TopoShape::findAncestors(const TopoDS_Shape& subshape, TopAbs_ShapeEnum type) const
@@ -716,9 +743,9 @@ std::vector<TopoDS_Shape> TopoShape::findAncestorsShapes(
     TopAbs_ShapeEnum type
 ) const
 {
-    initCache();
+    auto cache = initCache();
     std::vector<TopoDS_Shape> shapes;
-    _cache->findAncestor(_Shape, subshape, type, &shapes);
+    cache->findAncestor(_Shape, subshape, type, &shapes);
     return shapes;
 }
 
@@ -735,6 +762,7 @@ std::vector<TopoDS_Shape> TopoShape::findAncestorsShapes(
 
 bool TopoShape::hasPendingElementMap() const
 {
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
     return !elementMap(false) && this->_cache
         && (this->_parentCache || this->_cache->hasElementMap());
 }
@@ -747,9 +775,9 @@ bool TopoShape::canMapElement(const TopoShape& other) const
     if ((other.Tag == 0) && !other.elementMap(false) && !other.hasPendingElementMap()) {
         return false;
     }
-    initCache();
+    auto cache = initCache();
     other.initCache();
-    _cache->clearRelations();
+    cache->clearRelations();
     return true;
 }
 
@@ -831,8 +859,10 @@ void TopoShape::mapSubElementTypeForShape(
     bool& warned
 )
 {
-    auto& shapeMap = _cache->getAncestry(type);
-    auto& otherMap = other._cache->getAncestry(type);
+    auto cache = initCache();
+    auto otherCache = other.initCache();
+    auto& shapeMap = cache->getAncestry(type);
+    auto& otherMap = otherCache->getAncestry(type);
     const char* shapeType = shapeName(type).c_str();
 
     // 1-indexed for readability (e.g. there is no "Edge0", we started at "Edge1", etc.)
@@ -884,9 +914,11 @@ void TopoShape::mapSubElementForShape(const TopoShape& other, const char* op)
     bool warned = false;
     static const std::array<TopAbs_ShapeEnum, 3> types = {TopAbs_VERTEX, TopAbs_EDGE, TopAbs_FACE};
 
+    auto cache = initCache();
+    auto otherCache = other.initCache();
     for (auto type : types) {
-        auto& shapeMap = _cache->getAncestry(type);
-        auto& otherMap = other._cache->getAncestry(type);
+        auto& shapeMap = cache->getAncestry(type);
+        auto& otherMap = otherCache->getAncestry(type);
         if ((shapeMap.empty()) || (otherMap.empty())) {
             continue;
         }
@@ -942,9 +974,11 @@ void TopoShape::mapSubElement(const TopoShape& other, const char* op, bool force
         }
     };
 
+    auto cache = initCache();
+    auto otherCache = other.initCache();
     for (auto type : types) {
-        auto& shapeMap = _cache->getAncestry(type);
-        auto& otherMap = other._cache->getAncestry(type);
+        auto& shapeMap = cache->getAncestry(type);
+        auto& otherMap = otherCache->getAncestry(type);
         if (!shapeMap.count() || !otherMap.count()) {
             continue;
         }
@@ -1133,8 +1167,8 @@ std::vector<TopoDS_Shape> TopoShape::getSubShapes(TopAbs_ShapeEnum type, TopAbs_
         }
         return ret;
     }
-    initCache();
-    auto& ancestry = _cache->getAncestry(type);
+    auto cache = initCache();
+    auto& ancestry = cache->getAncestry(type);
     int count = ancestry.count();
     ret.reserve(count);
     for (int i = 1; i <= count; ++i) {
@@ -1148,12 +1182,12 @@ std::vector<TopoShape> TopoShape::getSubTopoShapes(TopAbs_ShapeEnum type, TopAbs
     if (isNull()) {
         return std::vector<TopoShape>();
     }
-    initCache();
+    auto cache = initCache();
 
-    auto res = _cache->getAncestry(type).getTopoShapes(*this);
+    auto res = cache->getAncestry(type).getTopoShapes(*this);
     if (avoid != TopAbs_SHAPE && hasSubShape(avoid)) {
         for (auto it = res.begin(); it != res.end();) {
-            if (_cache->findAncestor(_Shape, it->getShape(), avoid).IsNull()) {
+            if (cache->findAncestor(_Shape, it->getShape(), avoid).IsNull()) {
                 ++it;
             }
             else {
@@ -1454,10 +1488,10 @@ TopoShape& TopoShape::makeShapeWithElementMap(
     std::string _op = op;
     _op += '_';
 
-    initCache();
-    ShapeInfo vertexInfo(_Shape, TopAbs_VERTEX, _cache->getAncestry(TopAbs_VERTEX));
-    ShapeInfo edgeInfo(_Shape, TopAbs_EDGE, _cache->getAncestry(TopAbs_EDGE));
-    ShapeInfo faceInfo(_Shape, TopAbs_FACE, _cache->getAncestry(TopAbs_FACE));
+    auto cache = initCache();
+    ShapeInfo vertexInfo(_Shape, TopAbs_VERTEX, cache->getAncestry(TopAbs_VERTEX));
+    ShapeInfo edgeInfo(_Shape, TopAbs_EDGE, cache->getAncestry(TopAbs_EDGE));
+    ShapeInfo faceInfo(_Shape, TopAbs_FACE, cache->getAncestry(TopAbs_FACE));
     mapSubElement(shapes);  // Intentionally leave the op off here
 
     std::array<ShapeInfo*, 3> infos = {&vertexInfo, &edgeInfo, &faceInfo};
@@ -1486,7 +1520,8 @@ TopoShape& TopoShape::makeShapeWithElementMap(
             if (!canMapElement(incomingShape)) {
                 continue;
             }
-            auto& otherMap = incomingShape._cache->getAncestry(info.type);
+            auto otherCache = incomingShape.initCache();
+            auto& otherMap = otherCache->getAncestry(info.type);
             if (otherMap.empty()) {
                 continue;
             }
@@ -2094,8 +2129,8 @@ TopoShape TopoShape::getSubTopoShape(TopAbs_ShapeEnum type, int idx, bool silent
         }
         return TopoShape();
     }
-    initCache();
-    auto& shapeMap = _cache->getAncestry(type);
+    auto cache = initCache();
+    auto& shapeMap = cache->getAncestry(type);
     if (idx > shapeMap.count()) {
         if (!silent) {
             FC_THROWM(Base::IndexError, "Shape index " << idx << " out of bound " << shapeMap.count());
@@ -6384,6 +6419,7 @@ void TopoShape::reTagElementMap(long tag, App::StringHasherRef hasher, const cha
         return;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(_cacheMutex);
     TopoShape tmp(*this);
     initCache(1);
     Hasher = hasher;
@@ -6398,8 +6434,7 @@ void TopoShape::cacheRelatedElements(
     const QVector<Data::MappedElement>& names
 ) const
 {
-    initCache();
-    _cache->insertRelation(ShapeRelationKey(name, sameType), names);
+    initCache()->insertRelation(ShapeRelationKey(name, sameType), names);
 }
 
 bool TopoShape::getRelatedElementsCached(
@@ -6408,10 +6443,11 @@ bool TopoShape::getRelatedElementsCached(
     QVector<Data::MappedElement>& names
 ) const
 {
-    if (!_cache) {
+    auto cache = cacheIfPresent();
+    if (!cache) {
         return false;
     }
-    return _cache->getRelation(ShapeRelationKey(name, sameType), names);
+    return cache->getRelation(ShapeRelationKey(name, sameType), names);
 }
 
 Data::MappedElement TopoShape::chooseMatchingSubShapeByPlaneOrLine(

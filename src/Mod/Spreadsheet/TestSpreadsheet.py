@@ -1878,6 +1878,23 @@ class SpreadsheetCases(unittest.TestCase):
         self.assertEqual(ss2.get("A3"), 4)
         self.assertEqual(ss2.get("A4"), 4)
 
+    def testConfigurationPreservesSelectionOnRename(self):
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Sheet")
+        for cell, text in (("A1", "first"), ("A2", "second"), ("A3", "third")):
+            sheet.set(cell, text)
+        obj = self.doc.addObject("App::FeaturePython", "Object")
+        obj.addProperty("App::PropertyEnumeration", "Configuration")
+        obj.setExpression(".Configuration.Enum", "Sheet.cells[<<A1:A3>>]")
+        self.doc.recompute()
+        obj.Configuration = 1
+        self.assertEqual(obj.Configuration, "second")
+        self.assertEqual(obj.getEnumerationsOfProperty("Configuration").index(obj.Configuration), 1)
+
+        sheet.set("A2", "renamed")
+        self.doc.recompute()
+        self.assertEqual(obj.Configuration, "renamed")
+        self.assertEqual(obj.getEnumerationsOfProperty("Configuration").index(obj.Configuration), 1)
+
     def testIssue6844(self):
         body = self.doc.addObject("App::FeaturePython", "Body")
         body.addProperty("App::PropertyEnumeration", "Configuration")
@@ -2001,6 +2018,26 @@ class SpreadsheetCases(unittest.TestCase):
         self.doc.recompute()
         with self.assertRaises(AttributeError):
             self.assertEqual(ss1.B1, "fail")
+
+    def testAlignmentImpliedFlags(self):
+        sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")
+        sheet.set("A1", "1")
+        sheet.set("A2", "text")
+        self.assertIsNone(sheet.getAlignment("A1"))
+
+        sheet.setAlignment("A1", "top", "keep")
+        self.assertEqual(sheet.getAlignment("A1"), {"left", "top", "himplied"})
+        sheet.setAlignment("A2", "center", "keep")
+        self.assertEqual(sheet.getAlignment("A2"), {"center", "vcenter", "vimplied"})
+
+        sheet.setAlignment("A1", sheet.getAlignment("A1"))
+        self.assertEqual(sheet.getAlignment("A1"), {"left", "top", "himplied"})
+        sheet.setAlignment("A1", "left|top")
+        self.assertEqual(sheet.getAlignment("A1"), {"left", "top"})
+        sheet.setAlignment("A1", "center|vcenter")
+        self.assertEqual(sheet.getAlignment("A1"), {"center", "vcenter"})
+        sheet.setAlignment("A1", "right|bottom")
+        self.assertEqual(sheet.getAlignment("A1"), {"right", "bottom"})
 
     def testGetUsedCells(self):
         sheet = self.doc.addObject("Spreadsheet::Sheet", "Spreadsheet")

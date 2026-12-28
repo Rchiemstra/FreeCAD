@@ -489,6 +489,9 @@ void TaskPatternParameters::onUpdateView(bool on)
         PartGui::TaskPatternParameters::kickUpdateViewTimer();
         updateInstanceControls();
     }
+    else {
+        PartGui::TaskPatternParameters::cancelPendingUpdate();
+    }
 }
 
 void TaskPatternParameters::onSelectionChanged(const Gui::SelectionChanges& msg)
@@ -567,7 +570,9 @@ void TaskPatternParameters::onSelectionChanged(const Gui::SelectionChanges& msg)
         else if (auto* polarPattern = freecad_cast<PartDesign::PolarPattern*>(patternObj)) {
             polarPattern->Axis.setValue(selObj, directions);
         }
-        recomputePatternFeature();
+        if (!blockUpdate) {
+            recomputePatternFeature();
+        }
         updatePatternParameterUI();
     }
     exitReferenceSelectionMode();

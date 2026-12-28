@@ -97,8 +97,14 @@ App::Property* DlgSheetConf::prepare(
     bool init
 )
 {
-    from = originalRange.from();
-    to = originalRange.to();
+    if (init) {
+        from = originalRange.from();
+        to = originalRange.to();
+    }
+    else {
+        from = CellAddress(ui->lineEditStart->text().trimmed().toStdString());
+        to = CellAddress(ui->lineEditEnd->text().trimmed().toStdString());
+    }
 
     // rangeConf is supposed to hold the range of string cells, each holding
     // the name of a configuration. The '-' / '|' below indicates a growing but
