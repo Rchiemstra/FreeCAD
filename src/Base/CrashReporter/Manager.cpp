@@ -48,6 +48,9 @@ void Manager::scan(
     const std::string& osVersion
 )
 {
+    s_reports.clear();
+    s_crashReportDirectory.clear();
+
     FileInfo fileInfo {crashReportDirectory};
     if (!fileInfo.exists()) {
         return;
@@ -58,7 +61,6 @@ void Manager::scan(
     }
     s_crashReportDirectory = crashReportDirectory;
 
-    s_reports.clear();
     for (const auto& contentItem : fileInfo.getDirectoryContent()) {
         if (!contentItem.isFile()) {
             continue;  // Do not recurse
