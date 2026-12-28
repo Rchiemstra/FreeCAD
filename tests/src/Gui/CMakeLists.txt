@@ -88,6 +88,7 @@ add_executable(Gui_tests_run
         NativeGesturePinchTest.cpp
         NavigationAnimator.cpp
         SoTransformDragger.cpp
+        SoFCPlacementIndicatorKit.cpp
         NavigationStylePinchTest.cpp
         NavigationStyleWheelTest.cpp
         SelectionTest.cpp
