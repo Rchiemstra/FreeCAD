@@ -57,8 +57,8 @@ std::optional<std::string> extractStringFromTable(std::span<const char> stringTa
     if (offset == NoString) {
         return std::nullopt;
     }
-    if (offset + sizeof(std::uint16_t) > stringTable.size()) {
-        throw Base::BadFormatError("String buffer ran out of data");
+    if (offset > stringTable.size() || stringTable.size() - offset < sizeof(std::uint16_t)) {
+        return std::nullopt;
     }
 
     std::uint16_t length {0};
@@ -66,8 +66,8 @@ std::optional<std::string> extractStringFromTable(std::span<const char> stringTa
     if (length > MaxStringLength) {
         throw Base::BadFormatError("String length exceeds the maximum string length");
     }
-    if (offset + sizeof(std::uint16_t) + length > stringTable.size()) {
-        throw Base::BadFormatError("String length exceeds storage");
+    if (stringTable.size() - offset - sizeof(std::uint16_t) < length) {
+        return std::nullopt;
     }
 
     return std::string {stringTable.data() + offset + sizeof(std::uint16_t), length};
@@ -159,20 +159,26 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
             "Using the fcrash reader for v1, but found v" + std::to_string(header.version)
         );
     }
-    if (header.fileSize != onDiskFileSize) {
+    const bool isTruncated = header.fileSize > onDiskFileSize;
+    if (!isTruncated && header.fileSize != onDiskFileSize) {
         throw BadFormatError("Filesize mismatch in " + pathToRawReportFile);
     }
 
     // Header data matches expectations, start parsing:
     ParsedCrashReport parsedReport;
 
-    Footer footer;
-    std::memcpy(&footer, buffer.data() + header.fileSize - sizeof(Footer), sizeof(Footer));
-    auto calculatedChecksum = crc32(
-        std::span<const char>(buffer.data(), header.fileSize - sizeof(Footer))
-    );
-    parsedReport.partialWrite = (calculatedChecksum != footer.checksum)
-        || hasFlag(header.flags, Flags::PartialWrite);
+    if (isTruncated) {
+        parsedReport.partialWrite = true;
+    }
+    else {
+        Footer footer;
+        std::memcpy(&footer, buffer.data() + onDiskFileSize - sizeof(Footer), sizeof(Footer));
+        auto calculatedChecksum = crc32(
+            std::span<const char>(buffer.data(), onDiskFileSize - sizeof(Footer))
+        );
+        parsedReport.partialWrite = (calculatedChecksum != footer.checksum)
+            || hasFlag(header.flags, Flags::PartialWrite);
+    }
 
     parsedReport.pathToRawReportFile = pathToRawReportFile;
     parsedReport.code = header.code;
@@ -195,8 +201,15 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
     if (header.stringTableOffset + sizeof(Footer) > header.fileSize) {
         throw BadFormatError("String table offset exceeds file size");
     }
-    std::size_t stringTableSize = header.fileSize - header.stringTableOffset - sizeof(Footer);
-    auto stringTable = std::span<const char>(buffer.data() + header.stringTableOffset, stringTableSize);
+    const std::size_t declaredStringTableSize
+        = header.fileSize - header.stringTableOffset - sizeof(Footer);
+    const std::size_t stringTableStart
+        = std::min<std::size_t>(header.stringTableOffset, onDiskFileSize);
+    const std::size_t availableStringTableSize = onDiskFileSize - stringTableStart;
+    const std::size_t stringTableSize
+        = std::min(declaredStringTableSize, availableStringTableSize);
+    auto stringTable
+        = std::span<const char>(buffer.data() + stringTableStart, stringTableSize);
 
     parsedReport.buildID = extractStringFromTable(stringTable, header.buildIDStringOffset);
     parsedReport.minidumpPath = extractStringFromTable(stringTable, header.minidumpPathStringOffset);
@@ -221,6 +234,15 @@ ParsedCrashReport Base::CrashReporter::parse(const std::string& pathToRawReportF
     if (header.frameTableOffset + (header.frameCount * sizeof(Frame)) > header.stringTableOffset) {
         throw BadFormatError("Frame count doesn't fit in available storage");
     }
+    const std::size_t frameTableEnd
+        = std::min<std::size_t>(onDiskFileSize, header.stringTableOffset);
+    const std::size_t frameTableStart
+        = std::min<std::size_t>(header.frameTableOffset, frameTableEnd);
+    const std::size_t availableFrameTableSize = frameTableEnd - frameTableStart;
+    // Only read frames whose bytes are actually present in a truncated file.
+    header.frameCount = static_cast<std::uint32_t>(
+        std::min<std::size_t>(header.frameCount, availableFrameTableSize / sizeof(Frame))
+    );
 
 #if defined(FC_HAVE_CPPTRACE)
     // Check to see if the current running version is the same as the one in the fcrash file:
