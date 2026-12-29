@@ -359,20 +359,23 @@ PyObject* CommandPy::addAnnotations(PyObject* args)
     PyObject* annotationsObj;
     if (PyArg_ParseTuple(args, "O", &annotationsObj)) {
         if (PyDict_Check(annotationsObj)) {
-            // Handle dictionary input
+            // Handle dictionary input: validate every entry before modifying
+            // the command so a bad key or value leaves existing annotations intact.
+            std::map<std::string, std::string> annotations;
             PyObject *key, *value;
             Py_ssize_t pos = 0;
             while (PyDict_Next(annotationsObj, &pos, &key, &value)) {
                 if (PyUnicode_Check(key) && PyUnicode_Check(value)) {
-                    getCommandPtr()->setAnnotation(
-                        Path::AnnotationPy::toString(key),
-                        Path::AnnotationPy::toString(value)
-                    );
+                    annotations[Path::AnnotationPy::toString(key)]
+                        = Path::AnnotationPy::toString(value);
                 }
                 else {
                     PyErr_SetString(PyExc_TypeError, "Dictionary keys and values must be strings");
                     return nullptr;
                 }
+            }
+            for (const auto& pair : annotations) {
+                getCommandPtr()->setAnnotation(pair.first, pair.second);
             }
         }
         else if (PyUnicode_Check(annotationsObj)) {

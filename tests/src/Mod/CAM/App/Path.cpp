@@ -1,6 +1,12 @@
 #include <numbers>
+#include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
+#include <BRepBuilderAPI_MakeEdge.hxx>
+#include <BRepBuilderAPI_MakeWire.hxx>
+#include <GC_MakeArcOfCircle.hxx>
+#include <Mod/CAM/App/Area.h>
 #include <Base/Exception.h>
 #include <Mod/CAM/App/Command.h>
 #include <Mod/CAM/App/Path.h>
@@ -214,5 +220,52 @@ TEST(PathTest, annotationsAreCopiedAndKeptByClear)
     path.clear();
     EXPECT_EQ(path.getSize(), 0U);
     EXPECT_EQ(path.getAnnotations().size(), 2U);
+}
+
+namespace {
+std::vector<std::string> arcPlaneCommands(bool secondInZX)
+{
+    const gp_Pnt start(0, 0, 0);
+    const gp_Pnt middle(2, 0, 0);
+    const gp_Pnt end(4, 0, 0);
+    BRepBuilderAPI_MakeWire wire;
+    wire.Add(BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(start, gp_Pnt(1, 0, 0.5), middle).Value()));
+    const gp_Pnt secondMid = secondInZX ? gp_Pnt(3, 0, 0.5) : gp_Pnt(3, 0.5, 0);
+    wire.Add(BRepBuilderAPI_MakeEdge(GC_MakeArcOfCircle(middle, secondMid, end).Value()));
+
+    Path::Toolpath path;
+    Path::Area::toPath(
+        path, {wire.Wire()}, &start, nullptr, Path::Area::ArcPlaneVariable, Path::Area::SortMode3D
+    );
+    std::vector<std::string> commands;
+    for (const auto& command : path.getCommands()) {
+        if (command.Name == "G17" || command.Name == "G18" || command.Name == "G19"
+            || command.Name == "G2" || command.Name == "G3") {
+            commands.push_back(command.Name);
+        }
+    }
+    return commands;
+}
+}
+
+TEST(PathTest, variableArcPlaneReturnsToXY)
+{
+    const auto commands = arcPlaneCommands(false);
+    ASSERT_EQ(commands.size(), 5);
+    EXPECT_EQ(commands[0], "G17");
+    EXPECT_EQ(commands[1], "G18");
+    EXPECT_TRUE(commands[2] == "G2" || commands[2] == "G3");
+    EXPECT_EQ(commands[3], "G17");
+    EXPECT_TRUE(commands[4] == "G2" || commands[4] == "G3");
+}
+
+TEST(PathTest, variableArcPlaneDoesNotRepeatZX)
+{
+    const auto commands = arcPlaneCommands(true);
+    ASSERT_EQ(commands.size(), 4);
+    EXPECT_EQ(commands[0], "G17");
+    EXPECT_EQ(commands[1], "G18");
+    EXPECT_TRUE(commands[2] == "G2" || commands[2] == "G3");
+    EXPECT_TRUE(commands[3] == "G2" || commands[3] == "G3");
 }
 // NOLINTEND(cppcoreguidelines-*,readability-*)

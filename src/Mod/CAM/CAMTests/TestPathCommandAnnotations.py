@@ -492,3 +492,59 @@ class TestPathCommandAnnotations(PathTestBase):
         c = Path.Command("G0")
         c.Annotations = {"k": "a\0b"}
         self.assertEqual(c.Annotations["k"], "a\0b")
+
+    def test_set_annotations_preserves_existing_on_invalid_input(self):
+        """Test that invalid Annotations assignments leave existing annotations intact."""
+        c = Path.Command("G1", {"X": 1.0})
+        c.Annotations = {"keep": "old"}
+
+        # Invalid key after a valid entry must not clear or partially update Annotations
+        with self.assertRaises(TypeError):
+            c.Annotations = {"new": "ok", 1: "bad"}
+        self.assertEqual(c.Annotations, {"keep": "old"})
+
+        # Invalid value after a valid entry must not clear or partially update Annotations
+        with self.assertRaises(TypeError):
+            c.Annotations = {"new": "ok", "bad": []}
+        self.assertEqual(c.Annotations, {"keep": "old"})
+
+        # Invalid value after overwriting existing key and staging numeric entries
+        with self.assertRaises(TypeError):
+            c.Annotations = {"keep": "changed", "flt": 1.5, "num": 2, "bad": None}
+        self.assertEqual(c.Annotations, {"keep": "old"})
+
+        # A valid dictionary replaces the previous annotations
+        c.Annotations = {"replaced": "yes", "count": 3, "ratio": 2.5}
+        self.assertEqual(c.Annotations, {"replaced": "yes", "count": 3.0, "ratio": 2.5})
+        self.assertIsInstance(c.Annotations["replaced"], str)
+        self.assertIsInstance(c.Annotations["count"], float)
+        self.assertIsInstance(c.Annotations["ratio"], float)
+
+        # An empty dictionary clears all annotations
+        c.Annotations = {}
+        self.assertEqual(c.Annotations, {})
+
+    def test_add_annotations_preserves_existing_on_invalid_dict(self):
+        """Test that addAnnotations validates the full dict before mutating annotations."""
+        c = Path.Command("G1", {"X": 1.0})
+        c.Annotations = {"keep": "old"}
+
+        # Invalid key after a valid entry must not partially add entries
+        with self.assertRaises(TypeError):
+            c.addAnnotations({"new": "ok", 1: "bad"})
+        self.assertEqual(c.Annotations, {"keep": "old"})
+
+        # Invalid value after overwriting an existing key must leave it untouched
+        with self.assertRaises(TypeError):
+            c.addAnnotations({"keep": "changed", "new": "ok", "bad": []})
+        self.assertEqual(c.Annotations, {"keep": "old"})
+
+        # Empty dictionary preserves existing annotations and returns self
+        result = c.addAnnotations({})
+        self.assertIs(result, c)
+        self.assertEqual(c.Annotations, {"keep": "old"})
+
+        # Valid dictionary merges/updates annotations and returns self
+        result = c.addAnnotations({"keep": "updated", "added": "value"})
+        self.assertIs(result, c)
+        self.assertEqual(c.Annotations, {"keep": "updated", "added": "value"})
