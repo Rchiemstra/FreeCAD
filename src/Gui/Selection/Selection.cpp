@@ -1774,7 +1774,8 @@ void SelectionSingleton::rmvSelection(
             // otherwise, match subojects with common prefix, separated by '.'
             if (!boost::starts_with(It->SubName, temp.SubName)
                 || (It->SubName.length() != temp.SubName.length()
-                    && It->SubName[temp.SubName.length() - 1] != '.')) {
+                    && temp.SubName.back() != '.'
+                    && It->SubName[temp.SubName.length()] != '.')) {
                 continue;
             }
         }
