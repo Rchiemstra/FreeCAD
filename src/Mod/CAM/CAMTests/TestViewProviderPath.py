@@ -26,7 +26,9 @@
 import unittest
 
 import FreeCAD
+import FreeCADGui as Gui
 import Path
+from PySide import QtWidgets
 from pivy import coin
 
 
@@ -110,6 +112,69 @@ class TestViewProviderPath(unittest.TestCase):
         self.assertEqual(len(actual), 3)
         for a, e in zip(actual, expected):
             self.assertAlmostEqual(a, e, places=places)
+
+    def _open_compound_dialog(self, compound):
+        Gui.activeDocument().setEdit(compound.Name)
+        Gui.updateGui()
+        self.assertTrue(Gui.Control.activeDialog())
+        lists = Gui.getMainWindow().findChildren(QtWidgets.QListWidget, "PathsList")
+        self.assertEqual(len(lists), 1)
+        return lists[0]
+
+    def _accept_compound_dialog(self):
+        boxes = [
+            box
+            for box in Gui.getMainWindow().findChildren(QtWidgets.QDialogButtonBox)
+            if box.button(QtWidgets.QDialogButtonBox.Ok)
+        ]
+        self.assertEqual(len(boxes), 1)
+        boxes[0].button(QtWidgets.QDialogButtonBox.Ok).click()
+
+    def test_compound_edit_preserves_unicode_group(self):
+        unicode_path = self.doc.addObject("Path::Feature", "Päth")
+        self.assertEqual(unicode_path.Name, "Päth")
+        unicode_path.Label = "Unicode path"
+        other = self.doc.addObject("Path::Feature", "OtherPath")
+        other.Label = "Other path"
+        compound = self.doc.addObject("Path::FeatureCompound", "Compound")
+
+        for paths in ([unicode_path], [other, unicode_path]):
+            with self.subTest(names=[path.Name for path in paths]):
+                compound.Group = paths
+                self.doc.recompute()
+                try:
+                    paths_list = self._open_compound_dialog(compound)
+                    self.assertEqual(
+                        [paths_list.item(i).text() for i in range(paths_list.count())],
+                        [f"{path.Name} ({path.Label})" for path in paths],
+                    )
+                    self._accept_compound_dialog()
+                    self.assertFalse(Gui.Control.activeDialog())
+                    self.assertEqual(
+                        [path.Name for path in compound.Group], [path.Name for path in paths]
+                    )
+                finally:
+                    if Gui.Control.activeDialog():
+                        Gui.activeDocument().resetEdit()
+
+    def test_compound_edit_stale_name_preserves_group(self):
+        first = self.doc.addObject("Path::Feature", "FirstPath")
+        second = self.doc.addObject("Path::Feature", "SecondPath")
+        compound = self.doc.addObject("Path::FeatureCompound", "Compound")
+        compound.Group = [first, second]
+        self.doc.recompute()
+        try:
+            paths_list = self._open_compound_dialog(compound)
+            self.assertEqual(paths_list.count(), 2)
+            paths_list.item(1).setText("MissingPath (stale)")
+            self._accept_compound_dialog()
+            self.assertTrue(Gui.Control.activeDialog())
+            self.assertEqual(
+                [path.Name for path in compound.Group], [first.Name, second.Name]
+            )
+        finally:
+            if Gui.Control.activeDialog():
+                Gui.activeDocument().resetEdit()
 
     def test_start_position_rebuilds_vertices_markers_and_bbox(self):
         feat = self.doc.addObject("Path::Feature", "Toolpath")
