@@ -877,8 +877,13 @@ long ViewProviderPath::findFirstFeedMoveIndex(const Path::Toolpath& path) const
             continue;
         }
 
-        // Found the first non-rapid move
-        return static_cast<long>(i);
+        // Only motion commands supported by PathSegmentWalker are feed moves.
+        if (name == "G1" || name == "G01" || name == "G2" || name == "G02" || name == "G3"
+            || name == "G03" || name == "G73" || name == "G74" || name == "G81" || name == "G82"
+            || name == "G83" || name == "G84" || name == "G85" || name == "G86" || name == "G89"
+            || name == "G38.2" || name == "G38.3" || name == "G38.4" || name == "G38.5") {
+            return static_cast<long>(i);
+        }
     }
 
     // If no feed move found, return 0 to show from the beginning
