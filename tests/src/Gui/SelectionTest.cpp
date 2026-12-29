@@ -190,8 +190,10 @@ protected:
         _doc = App::GetApplication().newDocument(_docName.c_str(), "testUser", createFlags);
         _container = static_cast<App::Part*>(_doc->addObject("App::Part", "Container"));
         _child = _doc->addObject("App::FeatureTest", "Child");
+        _unparented = _doc->addObject("App::FeatureTest", "Unparented");
         ASSERT_NE(_container, nullptr);
         ASSERT_NE(_child, nullptr);
+        ASSERT_NE(_unparented, nullptr);
         _container->addObject(_child);
         _doc->recompute();
         Gui::Selection().rmvSelectionGate();
@@ -242,6 +244,7 @@ protected:
     App::Document* _doc {};
     App::Part* _container {};
     App::DocumentObject* _child {};
+    App::DocumentObject* _unparented {};
 };
 
 }  // namespace
@@ -271,7 +274,7 @@ TEST_F(SelectionFilterGatePythonTest, filterGateHonorsExplicitResolveModesAndRef
     EXPECT_TRUE(Gui::Selection().hasSelectionGate(_doc));
     EXPECT_EQ(Py_REFCNT(partFilter), partRefsBefore + 1);
     EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container, "Child."));
-    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _child));
+    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _unparented));
 
     // resolve=1 (OldStyleElement) resolves "Child." to the child (App::FeatureTest).
     runPython(globals, "Gui.Selection.addSelectionGate(part_filter, 1)\n");
@@ -356,7 +359,7 @@ TEST_F(SelectionFilterGatePythonTest, filterGateInvalidResolveAndGenericGateFall
     );
     EXPECT_TRUE(Gui::Selection().hasSelectionGate(_doc));
     EXPECT_TRUE(Gui::Selection().testSelection(_doc, _container, "Child."));
-    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _child));
+    EXPECT_FALSE(Gui::Selection().testSelection(_doc, _unparented));
 
     runPython(globals, "Gui.Selection.removeSelectionGate()\n");
     EXPECT_FALSE(Gui::Selection().hasSelectionGate(_doc));
