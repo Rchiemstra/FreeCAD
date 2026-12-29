@@ -847,6 +847,16 @@ void ViewProviderFeaturePythonImp::finishRestoring()
         Py::Object vp = Proxy.getValue();
         if (vp.isNone()) {
             if (!Proxy.hasUnresolvedProxyState()) {
+                // Setting the proxy attaches the view provider, and attach() copies its visibility
+                // to the document object. Without saved GUI data the view provider is still hidden
+                // here, so take over the visibility of the document object first.
+                if (auto* obj = object->getObject()) {
+                    Base::ObjectStatusLocker<App::Property::Status, App::Property> guard(
+                        App::Property::User1,
+                        &object->Visibility
+                    );
+                    object->Visibility.setValue(obj->Visibility.getValue());
+                }
                 Proxy.setValue(Py::Long(1));
             }
         }

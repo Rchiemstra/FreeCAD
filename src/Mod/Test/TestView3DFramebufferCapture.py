@@ -10,18 +10,26 @@ import FreeCAD
 import FreeCADGui
 
 try:
-    from PySide6 import QtOpenGLWidgets, QtWidgets
-
-    QOpenGLWidget = QtOpenGLWidgets.QOpenGLWidget
+    from PySide6 import QtWidgets
 except ImportError:
     from PySide import QtGui as QtWidgets  # type: ignore
 
-    QOpenGLWidget = QtWidgets.QOpenGLWidget
-
 try:
-    NO_PARTIAL_UPDATE = QOpenGLWidget.UpdateBehavior.NoPartialUpdate
-except AttributeError:
-    NO_PARTIAL_UPDATE = QOpenGLWidget.NoPartialUpdate
+    from PySide6 import QtOpenGLWidgets
+
+    QOpenGLWidget = QtOpenGLWidgets.QOpenGLWidget
+except ImportError:
+    QOpenGLWidget = getattr(QtWidgets, "QOpenGLWidget", None)
+
+if QOpenGLWidget is None:
+    # Without this optional binding the viewport is a plain QWidget in Python, and its update
+    # behavior cannot be read or changed.
+    NO_PARTIAL_UPDATE = None
+else:
+    try:
+        NO_PARTIAL_UPDATE = QOpenGLWidget.UpdateBehavior.NoPartialUpdate
+    except AttributeError:
+        NO_PARTIAL_UPDATE = QOpenGLWidget.NoPartialUpdate
 
 
 class TestView3DFramebufferCapture(unittest.TestCase):
@@ -32,8 +40,9 @@ class TestView3DFramebufferCapture(unittest.TestCase):
         self.viewer = self.view.getViewer()
         self.viewport = self.view.graphicsView().viewport()
 
-        self._update_behavior = self.viewport.updateBehavior()
-        self.viewport.setUpdateBehavior(NO_PARTIAL_UPDATE)
+        if NO_PARTIAL_UPDATE is not None:
+            self._update_behavior = self.viewport.updateBehavior()
+            self.viewport.setUpdateBehavior(NO_PARTIAL_UPDATE)
 
         self._had_axis_cross = self.view.hasAxisCross()
         self.view.setAxisCross(False)
@@ -73,7 +82,8 @@ class TestView3DFramebufferCapture(unittest.TestCase):
         images = [self.viewer.grabFramebuffer() for _ in range(2)]
         for image in images:
             self.assertFalse(image.isNull())
-            self.assertEqual(self.viewport.updateBehavior(), NO_PARTIAL_UPDATE)
+            if NO_PARTIAL_UPDATE is not None:
+                self.assertEqual(self.viewport.updateBehavior(), NO_PARTIAL_UPDATE)
             self._assert_gradient_pixels_are_preserved(image)
 
         image = images[-1]

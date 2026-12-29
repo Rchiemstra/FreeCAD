@@ -899,6 +899,10 @@ std::vector<std::pair<std::string, double>> ParameterGrp::GetFloatMap(const char
 
 void ParameterGrp::SetASCII(const char* Name, const char* sValue)
 {
+    if (!sValue) {
+        sValue = "";
+    }
+
     ParameterLock lock;
     if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
         if (!manager) {

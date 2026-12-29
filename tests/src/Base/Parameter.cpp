@@ -237,6 +237,20 @@ TEST_F(ParameterTest, NotificationsReleaseTreeLock)
 
 // Model the interval after the last unref and before the destructor gets the
 // tree mutex, without actually deleting the manager underneath the test.
+TEST_F(ParameterTest, SetASCIITreatsNullAsEmptyText)
+{
+    const auto cfg = getCreateConfig();
+    const auto group = cfg->GetGroup("NullText");
+    const char* const noText = nullptr;
+
+    group->SetASCII("New", noText);
+    EXPECT_EQ(group->GetASCII("New", "missing"), "");
+
+    group->SetASCII("Existing", "value");
+    group->SetASCII("Existing", noText);
+    EXPECT_EQ(group->GetASCII("Existing", "missing"), "");
+}
+
 TEST_F(ParameterTest, NotificationsSkipManagerTeardown)
 {
     getCreateConfig();

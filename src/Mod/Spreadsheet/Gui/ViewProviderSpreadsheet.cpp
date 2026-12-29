@@ -56,6 +56,7 @@ ViewProviderSheet::ViewProviderSheet()
 ViewProviderSheet::~ViewProviderSheet()
 {
     if (!view.isNull()) {
+        view->detachSheet();
         if (view->currentViewMode() != Gui::MDIView::Child) {
             view->deleteSelf();
         }
@@ -156,6 +157,7 @@ void ViewProviderSheet::beforeDelete()
     if (view == Gui::getMainWindow()->activeWindow()) {
         getDocument()->setActiveView(nullptr, Gui::View3DInventor::getClassTypeId());
     }
+    view->detachSheet();
     if (view->currentViewMode() != Gui::MDIView::Child) {
         view->deleteSelf();
     }

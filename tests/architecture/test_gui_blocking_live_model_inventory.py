@@ -3243,7 +3243,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         for path, line, category in (
             ("src/Mod/CAM/Gui/Command.cpp", 123, "live-app-dereference"),
             # Alias edit. The recompute on the next line is requestDocumentRecompute.
-            ("src/Mod/Spreadsheet/Gui/SpreadsheetView.cpp", 438, "live-app-dereference"),
+            ("src/Mod/Spreadsheet/Gui/SpreadsheetView.cpp", 450, "live-app-dereference"),
             # Decoded executable GUI command wrappers still carry both categories.
             ("src/Mod/TechDraw/Gui/Command.cpp", 605, "live-app-dereference"),
             ("src/Mod/TechDraw/Gui/Command.cpp", 605, "direct-recompute"),

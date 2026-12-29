@@ -87,7 +87,8 @@ void ViewProviderFemHighlighter::highlightView(Gui::ViewProviderDocumentObject* 
 
 void ViewProviderFemHighlighter::removeView(Gui::ViewProviderDocumentObject* view)
 {
-    if (view) {
+    // The view may already be removed, e.g. by onDelete() before beforeDelete()
+    if (view && annotate->findChild(view->getRoot()) >= 0) {
         annotate->removeChild(view->getRoot());
     }
 }

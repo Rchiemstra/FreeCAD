@@ -117,6 +117,13 @@ public:
 
     void deleteSelf() override;
 
+    /** Forgets the sheet before its document object is destroyed.
+     *
+     * The widget is only deleted later, from the event loop. Until then queued
+     * signals can still reach it, so it must not use the sheet any more.
+     */
+    void detachSheet();
+
 protected Q_SLOTS:
     void editingFinishedWithKey(int key, Qt::KeyboardModifiers modifiers);
     void confirmAliasChanged(const QString& text);
