@@ -23,6 +23,8 @@
  ***************************************************************************/
 
 
+#include <memory>
+
 #include <Base/Console.h>
 
 #include "CenterLine.h"
@@ -577,8 +579,9 @@ void CosmeticExtension::clearGeomFormats()
 std::string CosmeticExtension::addGeomFormat(TechDraw::GeomFormat* gf)
 {
     std::vector<GeomFormat*> formats = GeomFormats.getValues();
-    TechDraw::GeomFormat* newGF = new TechDraw::GeomFormat(gf);
-    formats.push_back(newGF);
+    // setValues stores copies with the same tag
+    auto newGF = std::make_unique<TechDraw::GeomFormat>(gf);
+    formats.push_back(newGF.get());
     GeomFormats.setValues(formats);
     return newGF->getTagAsString();
 }

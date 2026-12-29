@@ -292,7 +292,7 @@ bool PropertyConstraintList::getPyPathValue(const App::ObjectIdentifier& path, P
         return false;
     }
     Quantity q = cstr->getPresentationValue();
-    res = new Base::QuantityPy(new Base::Quantity(q));
+    res = Py::asObject(new Base::QuantityPy(new Base::Quantity(q)));
     return true;
 }
 

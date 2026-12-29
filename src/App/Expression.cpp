@@ -2954,6 +2954,8 @@ const Property * VariableExpression::getProperty() const
 }
 
 void VariableExpression::addComponent(Component *c) {
+    // A constant component is copied into the identifier and not kept
+    std::unique_ptr<Component> owned(c);
     do {
         if(!components.empty())
             break;
@@ -2997,7 +2999,7 @@ void VariableExpression::addComponent(Component *c) {
         }
     }while(false);
 
-    Expression::addComponent(c);
+    Expression::addComponent(owned.release());
 }
 
 bool VariableExpression::_isIndexable() const {

@@ -700,9 +700,7 @@ ViewProviderMeasure::ViewProviderMeasure()
 
     // Combine coordinates from baseTranslation and labelTranslation
     auto engineCat = new SoConcatenate(SoMFVec3f::getClassTypeId());
-    auto origin = new SoSFVec3f();
-    origin->setValue(0, 0, 0);
-    engineCat->input[0]->connectFrom(origin);
+    static_cast<SoMFVec3f*>(engineCat->input[0])->setValue(0, 0, 0);
     engineCat->input[1]->connectFrom(&pLabelTranslation->translation);
     pCoords->point.setNum(engineCat->output->getNumConnections());
     pCoords->point.connectFrom(engineCat->output);

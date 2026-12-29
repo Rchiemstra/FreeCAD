@@ -1143,14 +1143,20 @@ PyObject* InterpreterSingleton::addModule(Py::ExtensionModuleBase* mod)
 
 void InterpreterSingleton::cleanupModules()
 {
-    // This is only needed to make the address sanitizer happy
-#if defined(__has_feature)
+    // This is only needed to make the address sanitizer happy.
+    // GCC defines a macro for it, clang has a feature check.
+#if defined(__SANITIZE_ADDRESS__)
+# define FC_CLEANUP_MODULES
+#elif defined(__has_feature)
 # if __has_feature(address_sanitizer)
+#  define FC_CLEANUP_MODULES
+# endif
+#endif
+#if defined(FC_CLEANUP_MODULES)
     for (auto it : _modules) {
         delete it;
     }
     _modules.clear();
-# endif
 #endif
 }
 

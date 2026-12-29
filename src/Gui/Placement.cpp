@@ -532,6 +532,8 @@ void Placement::setupUi()
     ui = new Ui_Placement();
     ui->setupUi(this);
     ui->gridLayout->removeItem(ui->vSpacer);
+    // The layout no longer owns the spacer
+    delete std::exchange(ui->vSpacer, nullptr);
 }
 
 void Placement::setupConnections()
