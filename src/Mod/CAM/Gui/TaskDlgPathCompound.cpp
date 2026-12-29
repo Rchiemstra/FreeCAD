@@ -26,6 +26,8 @@
 #include <QRegularExpression>
 
 
+#include <Base/Console.h>
+
 #include <App/Document.h>
 #include <App/DocumentObject.h>
 #include <Gui/BitmapFactory.h>
@@ -60,7 +62,7 @@ TaskWidgetPathCompound::TaskWidgetPathCompound(ViewProviderPathCompound* Compoun
     const std::vector<App::DocumentObject*>& Paths = pcCompound->Group.getValues();
     for (std::vector<App::DocumentObject*>::const_iterator it = Paths.begin(); it != Paths.end();
          ++it) {
-        QString name = QString::fromLatin1((*it)->getNameInDocument());
+        QString name = QString::fromUtf8((*it)->getNameInDocument());
         name += QStringLiteral(" (");
         name += QString::fromUtf8((*it)->Label.getValue());
         name += QStringLiteral(")");
@@ -133,6 +135,10 @@ bool TaskDlgPathCompound::accept()
         App::DocumentObject* pcPath = static_cast<App::DocumentObject*>(
             pcDoc->getObject(names[i].c_str())
         );
+        if (!pcPath) {
+            Base::Console().warning("Compound path object not found: {}\n", names[i]);
+            return false;
+        }
         paths.push_back(pcPath);
     }
     pcCompound->Group.setValues(paths);
