@@ -41,6 +41,7 @@ SET(Test_SRCS
     TestGraphicsViewWrapping.py
     TestMDIView.py
     TestRubberbandSelection.py
+    TestSelectionGateGui.py
     TestCoinNodeSnapshots.py
     TestView3DFramebufferCapture.py
     TestSelectionVisual.py

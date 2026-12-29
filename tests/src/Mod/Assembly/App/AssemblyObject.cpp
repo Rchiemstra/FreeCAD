@@ -19,6 +19,7 @@
 #include <Base/Console.h>
 #include <Base/Interpreter.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
+#include <Mod/Assembly/App/BomObject.h>
 #include <Mod/Assembly/App/Groups.h>
 #include <Mod/Assembly/App/OwnerDispatchPy.h>
 #include <OndselSolver/ASMTAssembly.h>
@@ -400,6 +401,57 @@ private:
 }  // namespace Assembly
 
 using Assembly::AssemblyObjectTest;
+
+TEST_F(AssemblyObjectTest, bomMirrorObjectsAndGeneratedRows)  // NOLINT
+{
+    auto* doc = getDocument();
+    auto* plain = doc->addObject("Part::Box", "PlainBox");
+    auto* source = doc->addObject("Part::Box", "LinkedBox");
+    auto* normal = freecad_cast<App::Link*>(doc->addObject("App::Link", "NormalLink"));
+    auto* mirrored = freecad_cast<App::Link*>(doc->addObject("App::Link", "MirroredLink"));
+    ASSERT_NE(plain, nullptr);
+    ASSERT_NE(source, nullptr);
+    ASSERT_NE(normal, nullptr);
+    ASSERT_NE(mirrored, nullptr);
+    normal->setLink(-1, source);
+    mirrored->setLink(-1, source);
+    mirrored->Scale.setValue(-1.0);
+    getObject()->addObject(plain);
+    getObject()->addObject(normal);
+    getObject()->addObject(mirrored);
+
+    auto* bom = doc->addObject<Assembly::BomObject>("BOM");
+    getObject()->addObject(bom);
+    bom->columnsNames.setValues(std::vector<std::string>{"Name", "Quantity"});
+    EXPECT_FALSE(bom->isObjMirrored(plain));
+    EXPECT_FALSE(bom->isObjMirrored(normal));
+    EXPECT_TRUE(bom->isObjMirrored(mirrored));
+
+    auto* array = freecad_cast<App::Link*>(doc->addObject("App::Link", "Array"));
+    ASSERT_NE(array, nullptr);
+    array->setLink(-1, source);
+    array->ShowElement.setValue(true);
+    array->ElementCount.setValue(1);
+    doc->recompute();
+    ASSERT_EQ(array->ElementList.getSize(), 1);
+    auto* element = freecad_cast<App::LinkElement*>(array->ElementList.getValues()[0]);
+    ASSERT_NE(element, nullptr);
+    ASSERT_EQ(element->getLinkGroup(), array);
+    EXPECT_FALSE(bom->isObjMirrored(element));
+    element->Scale.setValue(-1.0);
+    EXPECT_TRUE(bom->isObjMirrored(element));
+    array->Scale.setValue(-1.0);
+    EXPECT_FALSE(bom->isObjMirrored(element));
+
+    bom->generateBOM();
+    EXPECT_EQ(bom->getText(1, 0), "PlainBox");
+    EXPECT_EQ(bom->getText(2, 0), "LinkedBox");
+    EXPECT_EQ(bom->getText(3, 0), "LinkedBox (mirrored)");
+    EXPECT_EQ(bom->getText(4, 0), "");
+    EXPECT_EQ(bom->getText(1, 1), "1");
+    EXPECT_EQ(bom->getText(2, 1), "1");
+    EXPECT_EQ(bom->getText(3, 1), "1");
+}
 
 TEST_F(AssemblyObjectTest, extractionBindingTranslatesPropertyListException)  // NOLINT
 {
@@ -1499,4 +1551,71 @@ with tempfile.TemporaryDirectory() as directory:
         App.closeDocument(source.Name)
 )PY"));
     EXPECT_EQ(observer.mismatches, 0);
+}
+
+TEST_F(AssemblyObjectTest, bomSiblingDoesNotGroupNestedPart)  // NOLINT
+{
+    Base::Interpreter().runStringArg(
+        "import FreeCAD as App\n"
+        "_bom_top = App.getDocument('%s').getObject('%s')\n"
+        "_bom_doc = _bom_top.Document\n"
+        "_bom_x = _bom_doc.addObject('Part::Box', 'X')\n"
+        "_bom_a = _bom_top.newObject('Assembly::AssemblyObject', 'A')\n"
+        "_bom_nested = _bom_a.newObject('App::Link', 'NestedX')\n"
+        "_bom_nested.LinkedObject = _bom_x\n"
+        "_bom_link = _bom_top.newObject('App::Link', 'TopX')\n"
+        "_bom_link.LinkedObject = _bom_x\n"
+        "_bom = _bom_top.newObject('Assembly::BomObject', 'BOM')\n"
+        "_bom.columnsNames = ['Index', 'Name', 'Quantity']\n"
+        "_bom_doc.recompute()\n",
+        getDocument()->getName(), getObject()->getNameInDocument()
+    );
+    auto* bom = freecad_cast<Assembly::BomObject*>(getDocument()->getObject("BOM"));
+    ASSERT_NE(bom, nullptr);
+    EXPECT_EQ(bom->getText(1, 1), "A");
+    EXPECT_EQ(bom->getText(1, 2), "1");
+    EXPECT_EQ(bom->getText(2, 1), "X");
+    EXPECT_EQ(bom->getText(2, 2), "1");
+    EXPECT_EQ(bom->getText(3, 1), "X");
+    EXPECT_EQ(bom->getText(3, 2), "1");
+}
+
+TEST_F(AssemblyObjectTest, bomSiblingGroupsOnlyTopLevelLinks)  // NOLINT
+{
+    Base::Interpreter().runStringArg(
+        "import FreeCAD as App\n"
+        "_bom_top = App.getDocument('%s').getObject('%s')\n"
+        "_bom_doc = _bom_top.Document\n"
+        "_bom_x = _bom_doc.addObject('Part::Box', 'X')\n"
+        "_bom_a = _bom_top.newObject('Assembly::AssemblyObject', 'A')\n"
+        "_bom_nested = _bom_a.newObject('App::Link', 'NestedX')\n"
+        "_bom_nested.LinkedObject = _bom_x\n"
+        "_bom_link = _bom_top.newObject('App::Link', 'TopX')\n"
+        "_bom_link.LinkedObject = _bom_x\n"
+        "_bom_link2 = _bom_top.newObject('App::Link', 'TopX2')\n"
+        "_bom_link2.LinkedObject = _bom_x\n"
+        "_bom = _bom_top.newObject('Assembly::BomObject', 'BOM')\n"
+        "_bom.columnsNames = ['Index', 'Name', 'Quantity']\n"
+        "_bom_doc.recompute()\n",
+        getDocument()->getName(), getObject()->getNameInDocument()
+    );
+    auto* bom = freecad_cast<Assembly::BomObject*>(getDocument()->getObject("BOM"));
+    ASSERT_NE(bom, nullptr);
+    EXPECT_EQ(bom->getText(1, 1), "A");
+    EXPECT_EQ(bom->getText(1, 2), "1");
+    EXPECT_EQ(bom->getText(2, 1), "X");
+    EXPECT_EQ(bom->getText(2, 2), "1");
+    EXPECT_EQ(bom->getText(3, 1), "X");
+    EXPECT_EQ(bom->getText(3, 2), "2");
+    EXPECT_EQ(bom->getText(4, 1), "");
+
+    runChecked(
+        "_bom.columnsNames = ['Index', 'Name']\n"
+        "_bom_doc.recompute()\n"
+    );
+    EXPECT_EQ(bom->getText(1, 1), "A");
+    EXPECT_EQ(bom->getText(2, 1), "X");
+    EXPECT_EQ(bom->getText(3, 1), "X");
+    EXPECT_EQ(bom->getText(4, 1), "X");
+    EXPECT_EQ(bom->getText(5, 1), "");
 }

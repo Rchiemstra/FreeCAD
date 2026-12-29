@@ -144,13 +144,13 @@ SelectionFilterGatePython::SelectionFilterGatePython(SelectionFilterPy* obj)
     : filter(obj)
 {
     Base::PyGILStateLocker lock;
-    Py_INCREF(filter);
+    Py_IncRef(filter->selfPtr());
 }
 
 SelectionFilterGatePython::~SelectionFilterGatePython()
 {
     Base::PyGILStateLocker lock;
-    Py_DECREF(filter);
+    Py_DecRef(filter->selfPtr());
 }
 
 bool SelectionFilterGatePython::allow(App::Document*, App::DocumentObject* obj, const char* sub)

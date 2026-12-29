@@ -994,6 +994,28 @@ void TaskView::removeTaskWatcher(TaskInfo& taskInfo)
     taskInfo.hasTaskWatcher = false;
 }
 
+namespace
+{
+void finishDetachedDialog(
+    QPointer<TaskDialog>& dialog,
+    QPointer<TaskEditControl>& control,
+    TaskPanel* panel
+)
+{
+    if (!dialog) {
+        return;
+    }
+    dialog->setProperty("taskview_accept_or_reject", QVariant());
+    for (const auto& widget : dialog->getDialogContent()) {
+        panel->actionPanel->removeWidget(widget);
+    }
+    dialog->closed();
+    dialog->emitDestructionSignal();
+    delete control.data();
+    delete dialog.data();
+}
+}  // namespace
+
 void TaskView::accept(App::Document* doc)
 {
     handleAcceptOrReject(doc, true);
@@ -1018,6 +1040,15 @@ void TaskView::handleAcceptOrReject(App::Document* doc, bool acceptDialog)
         return;
     }
 
+    auto foundTaskInfo = std::ranges::find_if(taskInfos, [&taskDialog](const TaskInfo& info) {
+        return info.ActiveDialog == taskDialog;
+    });
+    if (foundTaskInfo == taskInfos.end()) {
+        return;
+    }
+    QPointer<TaskEditControl> activeCtrl = foundTaskInfo->ActiveCtrl;
+    TaskPanel* taskPanel = foundTaskInfo->taskPanel;
+
     bool success;
     {
         auto clearAcceptOrReject = qScopeGuard([&taskDialog]() {
@@ -1029,8 +1060,12 @@ void TaskView::handleAcceptOrReject(App::Document* doc, bool acceptDialog)
         taskDialog->setProperty("taskview_accept_or_reject", true);
         success = acceptDialog ? taskDialog->accept() : taskDialog->reject();
     }
-    if (taskDialog && taskDialog == dialog(doc)
-        && (success || taskDialog->property("taskview_remove_dialog").isValid())) {
+    // The handler may have removed the task info, for example by closing the document.
+    if (taskDialog != dialog(doc)) {
+        finishDetachedDialog(taskDialog, activeCtrl, taskPanel);
+        return;
+    }
+    if (taskDialog && (success || taskDialog->property("taskview_remove_dialog").isValid())) {
         removeDialog(doc);
     }
 }
