@@ -51,12 +51,12 @@ float SimShape::maxDimension() const
 
     for (const auto& v : verts) {
         xmin = std::fmin(xmin, v.x);
-        ymin = std::fmin(ymin, v.x);
-        zmin = std::fmin(zmin, v.x);
+        ymin = std::fmin(ymin, v.y);
+        zmin = std::fmin(zmin, v.z);
 
         xmax = std::fmax(xmax, v.x);
-        ymax = std::fmax(ymax, v.x);
-        zmax = std::fmax(zmax, v.x);
+        ymax = std::fmax(ymax, v.y);
+        zmax = std::fmax(zmax, v.z);
     }
 
     const float xsize = xmax - xmin;
