@@ -20,6 +20,7 @@
 #include <cmath>
 #include <regex>
 #include <utility>
+#include <vector>
 
 #include <exception>
 
@@ -609,7 +610,77 @@ void ViewProviderReviewNote::applyVisualFrame(
     const Base::Vector3d end = leaderEndpoint(textPosition);
     const BillboardFrame frame = currentBillboardFrame(textPosition);
 
-    if (updateTextTranslation && pTextTranslation) {
+    const bool restoreTextTranslation = updateTextTranslation && pTextTranslation;
+    const SbVec3f oldTranslation = restoreTextTranslation
+        ? pTextTranslation->translation.getValue()
+        : SbVec3f(0.0f, 0.0f, 0.0f);
+    std::vector<SbVec3f> oldCoords;
+    if (pCoords) {
+        const int oldCoordCount = pCoords->point.getNum();
+        if (oldCoordCount > 0) {
+            const SbVec3f* points = pCoords->point.getValues(0);
+            oldCoords.assign(points, points + oldCoordCount);
+        }
+    }
+    const Base::Vector3d oldLeaderHalfExtent = LeaderHalfExtent.getValue();
+    const Base::Vector3d oldLeaderEnd = LeaderEnd.getValue();
+
+    struct RollbackGuard
+    {
+        ViewProviderReviewNote* self;
+        bool restoreTextTranslation;
+        SbVec3f oldTranslation;
+        std::vector<SbVec3f> oldCoords;
+        Base::Vector3d oldLeaderHalfExtent;
+        Base::Vector3d oldLeaderEnd;
+        bool halfExtentWritten = false;
+        bool leaderEndWritten = false;
+        bool committed = false;
+
+        ~RollbackGuard()
+        {
+            if (committed) {
+                return;
+            }
+            if (restoreTextTranslation) {
+                self->pTextTranslation->translation.setValue(oldTranslation);
+            }
+            if (self->pCoords) {
+                const int oldCount = static_cast<int>(oldCoords.size());
+                self->pCoords->point.setNum(oldCount);
+                if (oldCount > 0) {
+                    self->pCoords->point.setValues(0, oldCount, oldCoords.data());
+                }
+            }
+            const auto restoreProperty
+                = [](App::PropertyVector& prop, const Base::Vector3d& oldValue) {
+                      try {
+                          prop.setValue(oldValue);
+                      }
+                      catch (...) {
+                          Base::Console().error(
+                              "AssemblyGui::ViewProviderReviewNote: rollback of {} failed\n",
+                              prop.getName()
+                          );
+                      }
+                  };
+            if (halfExtentWritten) {
+                restoreProperty(self->LeaderHalfExtent, oldLeaderHalfExtent);
+            }
+            if (leaderEndWritten) {
+                restoreProperty(self->LeaderEnd, oldLeaderEnd);
+            }
+        }
+    } rollback {
+        this,
+        restoreTextTranslation,
+        oldTranslation,
+        std::move(oldCoords),
+        oldLeaderHalfExtent,
+        oldLeaderEnd,
+    };
+
+    if (restoreTextTranslation) {
         pTextTranslation->translation.setValue(textPosition.x, textPosition.y, textPosition.z);
     }
     if (pCoords) {
@@ -627,8 +698,11 @@ void ViewProviderReviewNote::applyVisualFrame(
     }
 #endif
 
+    rollback.halfExtentWritten = true;
     LeaderHalfExtent.setValue(Base::Vector3d(frame.halfW, frame.halfH, 0.0));
+    rollback.leaderEndWritten = true;
     LeaderEnd.setValue(end);
+    rollback.committed = true;
 }
 
 void ViewProviderReviewNote::scheduleVisualFrame()

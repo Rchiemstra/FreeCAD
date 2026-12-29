@@ -27,12 +27,16 @@
 #include <Gui/Document.h>
 #include <Gui/MainWindow.h>
 #include <Gui/TaskView/TaskView.h>
+#include <Gui/TranslateManip.h>
 #include <Gui/View3DInventor.h>
+#include <Inventor/nodes/SoCoordinate3.h>
 #include <Inventor/nodes/SoSeparator.h>
 #include <Inventor/nodes/SoSwitch.h>
 #include <Mod/Assembly/App/AssemblyObject.h>
+#include <Mod/Assembly/App/ReviewNote.h>
 #include <Mod/Assembly/Gui/SolverRefreshSession.h>
 #include <Mod/Assembly/Gui/ViewProviderAssembly.h>
+#include <Mod/Assembly/Gui/ViewProviderReviewNote.h>
 #include <Mod/Part/App/FeaturePartBox.h>
 #include <src/App/InitApplication.h>
 #include <src/TimeScale.h>
@@ -366,6 +370,361 @@ TEST_F(AssemblyDragGuiTest, solverPanelRefreshesLatestStateOnlyDuringEdit)
     drainEvents();
     EXPECT_EQ(messages.size(), 1U);
     EXPECT_FALSE(label);
+}
+
+namespace
+{
+
+class AnnotationLabelDragAccessor: public Gui::ViewProviderAnnotationLabel
+{
+public:
+    static void finishDrag(Gui::ViewProviderAnnotationLabel& vp, const DragState& state)
+    {
+        auto fn = &AnnotationLabelDragAccessor::onLabelDragFinished;
+        (vp.*fn)(state);
+    }
+};
+
+class ReviewNoteProbeViewProvider: public AssemblyGui::ViewProviderReviewNote
+{
+public:
+    explicit ReviewNoteProbeViewProvider(Gui::Document* document) { pcDocument = document; }
+
+    using DragState = Gui::ViewProviderAnnotationLabel::DragState;
+
+    void callSetLeaderCoords(const Base::Vector3d& textPosition) { setLeaderCoords(textPosition); }
+
+    void callOnLabelDragFinished(const Base::Vector3d& textPosition)
+    {
+        DragState state;
+        state.currentTextPosition = textPosition;
+        AnnotationLabelDragAccessor::finishDrag(*this, state);
+    }
+
+    void callPreviewTextPosition(DragState& state, const Base::Vector3d& textPosition)
+    {
+        previewTextPosition(state, textPosition);
+    }
+
+    SbVec3f coinTranslation() const
+    {
+        return pTextTranslation ? pTextTranslation->translation.getValue() : SbVec3f(0.0f, 0.0f, 0.0f);
+    }
+
+    std::vector<SbVec3f> coinCoords() const
+    {
+        std::vector<SbVec3f> result;
+        if (!pCoords) {
+            return result;
+        }
+        const int count = pCoords->point.getNum();
+        for (int i = 0; i < count; ++i) {
+            result.push_back(pCoords->point[i]);
+        }
+        return result;
+    }
+
+    SoCoordinate3* coordsNode() const { return pCoords; }
+
+    Gui::TranslateManip* detachTranslationNode()
+    {
+        Gui::TranslateManip* saved = pTextTranslation;
+        pTextTranslation = nullptr;
+        return saved;
+    }
+
+    void restoreTranslationNode(Gui::TranslateManip* saved) { pTextTranslation = saved; }
+
+    SoCoordinate3* detachCoordsNode()
+    {
+        SoCoordinate3* saved = pCoords;
+        pCoords = nullptr;
+        return saved;
+    }
+
+    void restoreCoordsNode(SoCoordinate3* saved) { pCoords = saved; }
+};
+
+void expectVec3fNear(const SbVec3f& actual, const SbVec3f& expected, float tol = 1e-4f)
+{
+    EXPECT_NEAR(actual[0], expected[0], tol);
+    EXPECT_NEAR(actual[1], expected[1], tol);
+    EXPECT_NEAR(actual[2], expected[2], tol);
+}
+
+void expectVectorNear(const Base::Vector3d& actual, const Base::Vector3d& expected, double tol = 1e-6)
+{
+    EXPECT_NEAR(actual.x, expected.x, tol);
+    EXPECT_NEAR(actual.y, expected.y, tol);
+    EXPECT_NEAR(actual.z, expected.z, tol);
+}
+
+void expectCoordsNear(const std::vector<SbVec3f>& actual, const std::vector<SbVec3f>& expected)
+{
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        expectVec3fNear(actual[i], expected[i]);
+    }
+}
+
+bool setReviewNoteThrowAfterCoordsHook(int count)
+{
+    Base::PyGILStateLocker lock;
+    PyObject* module = PyImport_ImportModule("AssemblyGui");
+    if (!module) {
+        PyErr_Clear();
+        return false;
+    }
+    PyObject* fn = PyObject_GetAttrString(module, "setReviewNoteTestInjectThrowAfterCoords");
+    Py_DECREF(module);
+    if (!fn) {
+        PyErr_Clear();
+        return false;
+    }
+    PyObject* res = PyObject_CallFunction(fn, "i", count);
+    Py_DECREF(fn);
+    if (!res) {
+        PyErr_Clear();
+        return false;
+    }
+    Py_DECREF(res);
+    return true;
+}
+
+void resetReviewNoteHooks()
+{
+    Base::PyGILStateLocker lock;
+    PyObject* module = PyImport_ImportModule("AssemblyGui");
+    if (!module) {
+        PyErr_Clear();
+        return;
+    }
+    PyObject* fn = PyObject_GetAttrString(module, "resetReviewNoteTestHooks");
+    Py_DECREF(module);
+    if (!fn) {
+        PyErr_Clear();
+        return;
+    }
+    PyObject* res = PyObject_CallNoArgs(fn);
+    Py_DECREF(fn);
+    Py_XDECREF(res);
+    if (PyErr_Occurred()) {
+        PyErr_Clear();
+    }
+}
+
+}  // namespace
+
+TEST_F(AssemblyDragGuiTest, reviewNoteDirectCallersRollBackCoinAndPropertiesOnException)
+{
+    auto resetGuard = Base::ScopeGuard([] { resetReviewNoteHooks(); });
+    auto* note = document->addObject<Assembly::ReviewNote>("ReviewNoteDirect");
+    ASSERT_NE(note, nullptr);
+    note->TextPosition.setValue(Base::Vector3d(40.0, 0.0, 0.0));
+
+    ReviewNoteProbeViewProvider provider(guiDocument);
+    provider.attach(note);
+    provider.callOnLabelDragFinished(Base::Vector3d(40.0, 0.0, 0.0));
+
+    const SbVec3f oldTrans = provider.coinTranslation();
+    const std::vector<SbVec3f> oldCoords = provider.coinCoords();
+    const Base::Vector3d oldHalf = provider.LeaderHalfExtent.getValue();
+    const Base::Vector3d oldEnd = provider.LeaderEnd.getValue();
+    ASSERT_EQ(oldCoords.size(), 2U);
+    expectVec3fNear(oldTrans, SbVec3f(40.0f, 0.0f, 0.0f));
+    expectVec3fNear(oldCoords[1], SbVec3f(oldEnd.x, oldEnd.y, oldEnd.z));
+
+    ASSERT_TRUE(setReviewNoteThrowAfterCoordsHook(1));
+    EXPECT_THROW(provider.callSetLeaderCoords(Base::Vector3d(60.0, 15.0, 0.0)), Base::RuntimeError);
+    expectVec3fNear(provider.coinTranslation(), oldTrans);
+    expectCoordsNear(provider.coinCoords(), oldCoords);
+    expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+    expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+
+    ASSERT_TRUE(setReviewNoteThrowAfterCoordsHook(1));
+    EXPECT_THROW(
+        provider.callOnLabelDragFinished(Base::Vector3d(65.0, -10.0, 0.0)), Base::RuntimeError);
+    expectVec3fNear(provider.coinTranslation(), oldTrans);
+    expectCoordsNear(provider.coinCoords(), oldCoords);
+    expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+    expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+
+    ReviewNoteProbeViewProvider::DragState dragState;
+    dragState.currentTextPosition = Base::Vector3d(40.0, 0.0, 0.0);
+    ASSERT_TRUE(setReviewNoteThrowAfterCoordsHook(1));
+    EXPECT_THROW(
+        provider.callPreviewTextPosition(dragState, Base::Vector3d(70.0, 20.0, 0.0)),
+        Base::RuntimeError);
+    expectVectorNear(dragState.currentTextPosition, Base::Vector3d(40.0, 0.0, 0.0));
+    expectVec3fNear(provider.coinTranslation(), oldTrans);
+    expectCoordsNear(provider.coinCoords(), oldCoords);
+    expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+    expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+
+    // Clearing the hook lets drag preview apply cleanly.
+    resetReviewNoteHooks();
+    const Base::Vector3d targetPos(70.0, 20.0, 0.0);
+    ASSERT_NO_THROW(provider.callPreviewTextPosition(dragState, targetPos));
+    expectVectorNear(dragState.currentTextPosition, targetPos);
+    expectVec3fNear(provider.coinTranslation(), SbVec3f(70.0f, 20.0f, 0.0f));
+    const Base::Vector3d newEnd = provider.LeaderEnd.getValue();
+    EXPECT_FALSE(newEnd.IsEqual(oldEnd, 1e-3));
+    const std::vector<SbVec3f> newCoords = provider.coinCoords();
+    ASSERT_EQ(newCoords.size(), 2U);
+    expectVec3fNear(newCoords[0], SbVec3f(0.0f, 0.0f, 0.0f));
+    expectVec3fNear(newCoords[1], SbVec3f(newEnd.x, newEnd.y, newEnd.z));
+}
+
+TEST_F(AssemblyDragGuiTest, reviewNotePropertyObserverExceptionRollsBackFrame)
+{
+    auto resetGuard = Base::ScopeGuard([] { resetReviewNoteHooks(); });
+    auto* note = document->addObject<Assembly::ReviewNote>("ReviewNoteObserver");
+    ASSERT_NE(note, nullptr);
+    note->TextPosition.setValue(Base::Vector3d(35.0, 5.0, 0.0));
+
+    ReviewNoteProbeViewProvider provider(guiDocument);
+    provider.attach(note);
+    provider.callOnLabelDragFinished(Base::Vector3d(35.0, 5.0, 0.0));
+
+    // Set a distinct prior LeaderHalfExtent (without triggering refreshLeader) so the
+    // failing apply genuinely writes a new LeaderHalfExtent before LeaderEnd throws.
+    const Base::Vector3d distinctOldHalf(1.25, 0.75, 0.0);
+    provider.LeaderHalfExtent.setValue(distinctOldHalf);
+    const SbVec3f oldTrans = provider.coinTranslation();
+    const std::vector<SbVec3f> oldCoords = provider.coinCoords();
+    const Base::Vector3d oldHalf = provider.LeaderHalfExtent.getValue();
+    const Base::Vector3d oldEnd = provider.LeaderEnd.getValue();
+    ASSERT_EQ(oldCoords.size(), 2U);
+    ASSERT_TRUE(oldHalf.IsEqual(distinctOldHalf, 1e-9));
+
+    // 1) One-shot observer throws on LeaderHalfExtent.
+    {
+        bool throwOnce = true;
+        fastsignals::scoped_connection conn
+            = Gui::Application::Instance->signalChangedObject.connect(
+                [&](const Gui::ViewProvider& vp, const App::Property& prop) {
+                    if (&vp == &provider && &prop == &provider.LeaderHalfExtent && throwOnce) {
+                        throwOnce = false;
+                        throw std::runtime_error("observer failure on LeaderHalfExtent");
+                    }
+                });
+        EXPECT_THROW(
+            provider.callOnLabelDragFinished(Base::Vector3d(80.0, 25.0, 0.0)), std::runtime_error);
+    }
+    expectVec3fNear(provider.coinTranslation(), oldTrans);
+    expectCoordsNear(provider.coinCoords(), oldCoords);
+    expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+    expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+
+    // 2) One-shot observer throws on LeaderEnd after LeaderHalfExtent was updated.
+    {
+        bool throwOnce = true;
+        Base::Vector3d observedNewHalf;
+        fastsignals::scoped_connection conn
+            = Gui::Application::Instance->signalChangedObject.connect(
+                [&](const Gui::ViewProvider& vp, const App::Property& prop) {
+                    if (&vp == &provider && &prop == &provider.LeaderEnd && throwOnce) {
+                        throwOnce = false;
+                        observedNewHalf = provider.LeaderHalfExtent.getValue();
+                        throw std::runtime_error("observer failure on LeaderEnd");
+                    }
+                });
+        EXPECT_THROW(
+            provider.callOnLabelDragFinished(Base::Vector3d(85.0, -20.0, 0.0)), std::runtime_error);
+        EXPECT_FALSE(observedNewHalf.IsEqual(oldHalf, 1e-6));
+    }
+    expectVec3fNear(provider.coinTranslation(), oldTrans);
+    expectCoordsNear(provider.coinCoords(), oldCoords);
+    expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+    expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+
+    // 3) Persistent observer throws even during rollback: must not terminate and must
+    //    still restore Coin state and property values.
+    {
+        fastsignals::scoped_connection conn
+            = Gui::Application::Instance->signalChangedObject.connect(
+                [&](const Gui::ViewProvider& vp, const App::Property& prop) {
+                    if (&vp == &provider
+                        && (&prop == &provider.LeaderHalfExtent || &prop == &provider.LeaderEnd)) {
+                        throw std::runtime_error("persistent observer failure");
+                    }
+                });
+        EXPECT_THROW(
+            provider.callOnLabelDragFinished(Base::Vector3d(90.0, 12.0, 0.0)), std::runtime_error);
+    }
+    expectVec3fNear(provider.coinTranslation(), oldTrans);
+    expectCoordsNear(provider.coinCoords(), oldCoords);
+    expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+    expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+
+    // 4) Cold-start (1-point) and empty (0-point) SoCoordinate3 rollback preserves exact count.
+    for (int initialCount : {1, 0}) {
+        provider.coordsNode()->point.setNum(initialCount);
+        if (initialCount == 1) {
+            provider.coordsNode()->point.set1Value(0, SbVec3f(1.0f, 2.0f, 3.0f));
+        }
+        const std::vector<SbVec3f> expectedCoords = provider.coinCoords();
+        bool throwOnce = true;
+        fastsignals::scoped_connection conn
+            = Gui::Application::Instance->signalChangedObject.connect(
+                [&](const Gui::ViewProvider& vp, const App::Property& prop) {
+                    if (&vp == &provider && &prop == &provider.LeaderEnd && throwOnce) {
+                        throwOnce = false;
+                        throw std::runtime_error("cold-start observer failure");
+                    }
+                });
+        EXPECT_THROW(
+            provider.callOnLabelDragFinished(Base::Vector3d(95.0, 8.0, 0.0)), std::runtime_error);
+        expectCoordsNear(provider.coinCoords(), expectedCoords);
+        expectVec3fNear(provider.coinTranslation(), oldTrans);
+        expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+        expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+    }
+
+    // 5) Defensive null-node paths (pTextTranslation / pCoords absent) still roll back safely.
+    {
+        auto* savedTrans = provider.detachTranslationNode();
+        auto* savedCoords = provider.detachCoordsNode();
+        auto restoreNodes = Base::ScopeGuard([&] {
+            provider.restoreTranslationNode(savedTrans);
+            provider.restoreCoordsNode(savedCoords);
+        });
+        ReviewNoteProbeViewProvider::DragState state;
+        state.currentTextPosition = Base::Vector3d(35.0, 5.0, 0.0);
+        bool throwOnce = true;
+        fastsignals::scoped_connection conn
+            = Gui::Application::Instance->signalChangedObject.connect(
+                [&](const Gui::ViewProvider& vp, const App::Property& prop) {
+                    if (&vp == &provider && &prop == &provider.LeaderEnd && throwOnce) {
+                        throwOnce = false;
+                        throw std::runtime_error("null-node observer failure");
+                    }
+                });
+        EXPECT_THROW(
+            provider.callPreviewTextPosition(state, Base::Vector3d(50.0, 10.0, 0.0)),
+            std::runtime_error);
+        expectVectorNear(state.currentTextPosition, Base::Vector3d(35.0, 5.0, 0.0));
+        expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+        expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+
+        throwOnce = true;
+        EXPECT_THROW(
+            provider.callOnLabelDragFinished(Base::Vector3d(52.0, 11.0, 0.0)), std::runtime_error);
+        expectVectorNear(provider.LeaderHalfExtent.getValue(), oldHalf);
+        expectVectorNear(provider.LeaderEnd.getValue(), oldEnd);
+    }
+
+    // 6) Clean apply after observers disconnect updates Coin nodes and properties together.
+    const Base::Vector3d finalPos(88.0, -16.0, 0.0);
+    ASSERT_NO_THROW(provider.callOnLabelDragFinished(finalPos));
+    expectVec3fNear(provider.coinTranslation(), SbVec3f(88.0f, -16.0f, 0.0f));
+    const Base::Vector3d finalEnd = provider.LeaderEnd.getValue();
+    EXPECT_FALSE(finalEnd.IsEqual(oldEnd, 1e-3));
+    EXPECT_FALSE(provider.LeaderHalfExtent.getValue().IsEqual(oldHalf, 1e-6));
+    const std::vector<SbVec3f> finalCoords = provider.coinCoords();
+    ASSERT_EQ(finalCoords.size(), 2U);
+    expectVec3fNear(finalCoords[0], SbVec3f(0.0f, 0.0f, 0.0f));
+    expectVec3fNear(finalCoords[1], SbVec3f(finalEnd.x, finalEnd.y, finalEnd.z));
 }
 
 int main(int argc, char** argv)

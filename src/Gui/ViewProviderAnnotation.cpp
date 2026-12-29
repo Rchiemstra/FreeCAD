@@ -629,14 +629,25 @@ void ViewProviderAnnotationLabel::dragMotionCallback(void* data, SoDragger* drag
 
 void ViewProviderAnnotationLabel::previewTextPosition(DragState& state, const Base::Vector3d& textPosition)
 {
+    const Base::Vector3d previousTextPosition = state.currentTextPosition;
+    const auto applyTranslation = [this](const Base::Vector3d& pos) {
+        if (pTextTranslation) {
+            pTextTranslation->translation.setValue(pos.x, pos.y, pos.z);
+        }
+    };
     state.currentTextPosition = textPosition;
     // Translation and leader must update from the same drag position before the
     // next redraw. Subclasses that override setLeaderCoords (Review Note) publish
     // LeaderEnd here as well so property observers never see a split frame.
-    if (pTextTranslation) {
-        pTextTranslation->translation.setValue(textPosition.x, textPosition.y, textPosition.z);
+    applyTranslation(textPosition);
+    try {
+        setLeaderCoords(textPosition);
     }
-    setLeaderCoords(textPosition);
+    catch (...) {
+        state.currentTextPosition = previousTextPosition;
+        applyTranslation(previousTextPosition);
+        throw;
+    }
 }
 
 void ViewProviderAnnotationLabel::setLeaderCoords(const Base::Vector3d& textPosition)
