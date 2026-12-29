@@ -27,6 +27,7 @@ set_source_files_properties(
 add_executable(Base_tests_run
         Axis.cpp
         Base64.cpp
+        ByteBuffer.cpp
         Bitmask.cpp
         BoundBox.cpp
         Builder3D.cpp
@@ -43,6 +44,7 @@ add_executable(Base_tests_run
         InputSource.cpp
         Interpreter.cpp
         Handle.cpp
+        Interpreter.cpp
         Matrix.cpp
         NumericFormatting.cpp
         NumericInput.cpp
@@ -57,6 +59,7 @@ add_executable(Base_tests_run
         Rotation.cpp
         SchemaTests.cpp
         ServiceProvider.cpp
+        Sha1.cpp
         Stream.cpp
         StringUtils.cpp
         TimeInfo.cpp
@@ -86,6 +89,11 @@ target_link_libraries(Base_tests_run PRIVATE
     ${Python3_LIBRARIES}
     ICU::uc ICU::i18n
 )
+
+# The FileInfo tests create an AF_UNIX socket, which needs Winsock on Windows.
+if(WIN32)
+    target_link_libraries(Base_tests_run PRIVATE ws2_32)
+endif()
 
 # CrashReporter_tests decides what the Reader inside FreeCADBase is capable of from this define,
 # so the two targets have to agree on it. FreeCADBase sets it PRIVATE, which does not propagate.

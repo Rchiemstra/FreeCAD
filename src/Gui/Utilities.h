@@ -528,6 +528,7 @@ namespace Gui
 {
 
 [[nodiscard]] GuiExport bool isInternalGuiTestRun();
+[[nodiscard]] GuiExport bool isSystemInDarkMode();
 
 /** Run \a task on the Qt GUI thread (queued if called from the document owner thread). */
 GuiExport void schedulePassiveGuiRefresh(std::function<void()> task);

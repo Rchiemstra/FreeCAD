@@ -22,7 +22,7 @@ def _write_exe(path: Path, body: str) -> None:
 
 
 def _pair(root: Path, behavior: dict[str, str]) -> str:
-    gui_listing = _listing(*CONSOLE_SUITES, "GuiDocument", *NEWLY_REQUIRED_GUI_SUITES)
+    gui_listing = _listing(*CONSOLE_SUITES, "TestGuiDocument", *NEWLY_REQUIRED_GUI_SUITES)
     console_listing = _listing(*CONSOLE_SUITES)
     body = (
         "import os, signal, sys\n"
@@ -114,7 +114,7 @@ class RunnerBranchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             gui = _pair(root, {})
-            rc = run_gui_modules(gui, expected_suites=("GuiDocument",), jobs=1, crash_helper=True)
+            rc = run_gui_modules(gui, expected_suites=("TestGuiDocument",), jobs=1, crash_helper=True)
             self.assertEqual(rc, 0)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -129,7 +129,7 @@ class RunnerBranchTests(unittest.TestCase):
             gui = _pair(root, {})
             which = {"xvfb-run": str(xvfb)}
             with mock.patch("run_gui_tests.shutil.which", side_effect=which.get):
-                rc = run_gui_modules(gui, expected_suites=("GuiDocument",), jobs=2, crash_helper=False)
+                rc = run_gui_modules(gui, expected_suites=("TestGuiDocument",), jobs=2, crash_helper=False)
             self.assertEqual(rc, 0)
             # The real xvfb-run forks, so the launcher that lets gdb attach has
             # to run below it.
@@ -137,18 +137,18 @@ class RunnerBranchTests(unittest.TestCase):
             self.assertIn(f"{sys.executable} -c {runner._PTRACE_LAUNCHER}", commands)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            gui = _pair(root, {"GuiDocument": "crash", "Workbench": "nonewline", "Menu": "empty"})
+            gui = _pair(root, {"TestGuiDocument": "crash", "TestWorkbench": "nonewline", "TestMenu": "empty"})
             which = {"gdb": "/usr/bin/gdb"}
             with mock.patch("run_gui_tests.shutil.which", side_effect=which.get), mock.patch(
                 "run_gui_tests._gdb_capture", return_value=(0, "bt frame\n")
             ):
-                rc = run_gui_modules(gui, expected_suites=("GuiDocument",), jobs=2, crash_reports_dir=root)
+                rc = run_gui_modules(gui, expected_suites=("TestGuiDocument",), jobs=2, crash_reports_dir=root)
             self.assertNotEqual(rc, 0)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            gui = _pair(root, {"GuiDocument": "crash"})
+            gui = _pair(root, {"TestGuiDocument": "crash"})
             with mock.patch("run_gui_tests.shutil.which", side_effect={}.get):
-                rc = run_gui_modules(gui, expected_suites=("GuiDocument",), jobs=2, crash_reports_dir=root)
+                rc = run_gui_modules(gui, expected_suites=("TestGuiDocument",), jobs=2, crash_reports_dir=root)
             self.assertEqual(rc, 1)
 
     def test_main_parses_jobs_and_rejects_a_bad_executable(self):

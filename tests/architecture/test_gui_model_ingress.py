@@ -621,8 +621,18 @@ def test_gui_python_execution_converges_on_command_run_bridge() -> None:
     )
     _assert_body_calls(
         run_command_body,
-        "macroManager()->addLine(MacroManager::App, sCmd)",
+        "macroManager->addLine(MacroManager::App, sCmd)",
         "Gui::Command::_runCommand App macro recording",
+    )
+    _assert_body_calls(
+        run_command_body,
+        "macroManager = Gui::Application::Instance->macroManager()",
+        "Gui::Command::_runCommand App macro manager lookup",
+    )
+    _assert_body_calls(
+        run_command_body,
+        "if (macroManager)",
+        "Gui::Command::_runCommand guarded App macro recording",
     )
     assert "PyRun_String" not in run_command_body
     assert "Base::Interpreter" not in run_command_body

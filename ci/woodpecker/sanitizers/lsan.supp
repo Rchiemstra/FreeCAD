@@ -27,6 +27,12 @@ leak:libfontconfig
 leak:libGL
 leak:libEGL
 leak:libX11
+# This Coin function only gives a matrix to OpenGL, so memory allocated below it belongs
+# to the OpenGL driver. The driver is unloaded before the leak check runs: its
+# frames then carry no name, and its last pointers to that memory are gone. With
+# the driver kept loaded the same tests report no leak. The libQt6 frame that
+# matches the other driver allocations lies beyond the 30 recorded frames here.
+leak:SoGLModelMatrixElement::pop
 # Shiboken and PySide keep their type converters, signal tables and QtCore
 # wrapper registrations for the life of the process and never free them;
 # the Gui tests load them through FreeCAD's PySide bridge.

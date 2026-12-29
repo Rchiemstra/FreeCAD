@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-FileNotice: Part of the FreeCAD project.
 
 disable_occt8_deprecation_warnings()
 
@@ -37,8 +38,8 @@ set(Assembly_Scripts
     CommandCreateSnapshot.py
     CommandExportASMT.py
     CommandReviewNote.py
-    TestAssemblyWorkbench.py
-    TestAssemblyGui.py
+    TestAssemblyApp.py
+    TestAssemblyWorkbench.py  # Compatibility import for TestComponentPattern
     JointObject.py
     ComponentPattern.py
     CommandComponentPattern.py

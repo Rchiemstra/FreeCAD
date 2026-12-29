@@ -2730,7 +2730,7 @@ struct DocumentFileLock::Impl
         , processMutex(processMutexFor(processLockKey(normalized)))
         , processLock(*processMutex, std::defer_lock)
         // Removed on release so no sidecar lingers next to the document.
-        , filesystemLock(lockPathFor(normalized), true)
+        , filesystemLock(lockPathFor(normalized))
     {
         bool processLocked = false;
         if (timeoutMs < 0) {
@@ -2746,7 +2746,10 @@ struct DocumentFileLock::Impl
         if (!processLocked) {
             return;
         }
-        if (!filesystemLock.tryLock(timeoutMs)) {
+        const bool filesystemLocked = timeoutMs < 0
+            ? filesystemLock.lock()
+            : filesystemLock.tryLock(std::chrono::milliseconds(timeoutMs));
+        if (!filesystemLocked) {
             processLock.unlock();
             return;
         }

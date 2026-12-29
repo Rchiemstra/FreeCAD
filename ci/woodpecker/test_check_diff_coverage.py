@@ -1240,7 +1240,7 @@ class ToolSmokeTests(unittest.TestCase):
             tree = Path(tmp_name)
             (tree / "tests").mkdir()
             for module, stem, name in (
-                ("Spreadsheet", "Spreadsheet", "TestSpreadsheet"),
+                ("Spreadsheet", "Spreadsheet", "TestSpreadsheetApp"),
                 ("Part", "Part", "TestPartApp"),
                 ("Sketcher", "Sketcher", "TestSketcherApp"),
                 ("Mesh", "Mesh", "MeshTestsApp"),
@@ -1248,7 +1248,7 @@ class ToolSmokeTests(unittest.TestCase):
                 ("TechDraw", "TechDraw", "TestTechDrawApp"),
                 ("Material", "Materials", "TestMaterialsApp"),
                 ("CAM", "Path", "TestCAMApp"),
-                ("Assembly", "AssemblyApp", "TestAssemblyWorkbench"),
+                ("Assembly", "AssemblyApp", "TestAssemblyApp"),
             ):
                 with self.subTest(module=module):
                     init = tree / "Mod" / module / "Init.py"
@@ -1266,12 +1266,12 @@ class ToolSmokeTests(unittest.TestCase):
             tree = Path(tmp_name)
             init = tree / "Mod" / "Test" / "Init.py"
             init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['BaseTests', 'Document']\n")
+            init.write_text("FreeCAD.__unit_test__ += ['TestBase', 'TestDocument']\n")
             outputs = ["lib/libFreeCADApp.so"]
             document_cases = [
-                ("Document.DocumentBasicCases", False),
-                ("Document.DocumentGroupCases", False),
-                ("Document.DocumentExpressionCases", False),
+                ("TestDocument.DocumentBasicCases", False),
+                ("TestDocument.DocumentGroupCases", False),
+                ("TestDocument.DocumentExpressionCases", False),
             ]
             self.assertEqual(gate.functional_suites(tree, outputs), document_cases)
             self.assertEqual(gate.functional_suites(tree, ["lib/libFreeCADBase.so"]), [])
@@ -1283,7 +1283,7 @@ class ToolSmokeTests(unittest.TestCase):
                 gate.functional_suites(tree, outputs + ["Mod/Part/Part.so"]),
                 document_cases + [("TestPartApp", False)],
             )
-            init.write_text("FreeCAD.__unit_test__ += ['BaseTests']\n")
+            init.write_text("FreeCAD.__unit_test__ += ['TestBase']\n")
             self.assertEqual(gate.functional_suites(tree, outputs), [])
 
     def test_core_transaction_coverage_selects_existing_replay_suites(self):
@@ -1291,21 +1291,21 @@ class ToolSmokeTests(unittest.TestCase):
             tree = Path(tmp_name)
             init = tree / "Mod" / "Test" / "Init.py"
             init.parent.mkdir(parents=True)
-            init.write_text("FreeCAD.__unit_test__ += ['Document']\n")
+            init.write_text("FreeCAD.__unit_test__ += ['TestDocument']\n")
             outputs = ["lib/libFreeCADApp.so"]
             changed = {"src/App/Transactions.cpp"}
             original = gate.functional_suites(tree, outputs)
-            headless = original + [("Document.UndoRedoCases", False)]
+            headless = original + [("TestDocument.UndoRedoCases", False)]
             self.assertEqual(gate.functional_suites(tree, outputs, changed), headless)
 
             (tree / "bin").mkdir()
             (tree / "bin" / "FreeCAD").touch()
             init_gui = init.with_name("InitGui.py")
-            init_gui.write_text("FreeCAD.__unit_test__ += ['GuiDocument']\n")
+            init_gui.write_text("FreeCAD.__unit_test__ += ['TestGuiDocument']\n")
             gui_cases = [
-                ("GuiDocument.TestGuiDocument.testNonStructuralCompatibilityUndoKeepsViewProvider", True),
-                ("GuiDocument.TestGuiDocument.testStructuralCompatibilityRemovalUndoKeepsOneViewProvider", True),
-                ("GuiDocument.TestGuiDocument.testFailedStructuralCompatibilityRemovalKeepsViewProvider", True),
+                ("TestGuiDocument.TestGuiDocument.testNonStructuralCompatibilityUndoKeepsViewProvider", True),
+                ("TestGuiDocument.TestGuiDocument.testStructuralCompatibilityRemovalUndoKeepsOneViewProvider", True),
+                ("TestGuiDocument.TestGuiDocument.testFailedStructuralCompatibilityRemovalKeepsViewProvider", True),
             ]
             self.assertEqual(gate.functional_suites(tree, outputs, changed), headless + gui_cases)
             self.assertEqual(
@@ -1326,7 +1326,7 @@ class ToolSmokeTests(unittest.TestCase):
             for name in ("Assembly", "AssemblyGui", "Material"):
                 (tree / "tests" / f"{name}_tests_run").write_text("", encoding="utf-8")
             for module, name, text in (
-                ("Assembly", "Init.py", "FreeCAD.__unit_test__ += ['TestAssemblyWorkbench']\n"),
+                ("Assembly", "Init.py", "FreeCAD.__unit_test__ += ['TestAssemblyApp']\n"),
                 ("Assembly", "InitGui.py", "FreeCAD.__unit_test__ += ['TestAssemblyGui']\n"),
                 ("Material", "Init.py", "FreeCAD.__unit_test__ += ['TestMaterialsApp']\n"),
                 ("Part", "Init.py", "FreeCAD.__unit_test__ += ['TestPartApp']\n"),
@@ -1347,7 +1347,7 @@ class ToolSmokeTests(unittest.TestCase):
                     "Mod/Material/Materials.so",
                 ]),
                 [
-                    ("TestAssemblyWorkbench", False), ("TestAssemblyGui", True),
+                    ("TestAssemblyApp", False), ("TestAssemblyGui", True),
                     ("TestMaterialsApp", False), ("TestPartApp", False),
                     ("TestPartGui", True), ("TestPartPreview", True),
                 ],
@@ -1878,13 +1878,13 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         init = self.build / "Mod/Test/Init.py"
         init.parent.mkdir(parents=True)
         init.write_text("FreeCAD.__unit_test__ += ['OtherSuite']\n", encoding="utf-8")
-        with self.assertRaisesRegex(RuntimeError, "no FreeCADInitTests suite registered"):
+        with self.assertRaisesRegex(RuntimeError, "no TestFreeCADInit suite registered"):
             gate.freecad_python_targets(self.root, self.build, {name})
 
-        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite', 'FreeCADInitTests']\n", encoding="utf-8")
+        init.write_text("FreeCAD.__unit_test__ += ['OtherSuite', 'TestFreeCADInit']\n", encoding="utf-8")
         self.assertEqual(
             gate.freecad_python_targets(self.root, self.build, {name}),
-            ({built.resolve(): name}, ["FreeCADInitTests"]),
+            ({built.resolve(): name}, ["TestFreeCADInit"]),
         )
         built.write_text("import FreeCAD\nchanged = True\n", encoding="utf-8")
         with self.assertRaisesRegex(RuntimeError, "build copy does not match"):
@@ -1942,7 +1942,7 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         built.write_bytes(source.read_bytes())
         init = self.build / "Mod/Test/Init.py"
         init.parent.mkdir(parents=True)
-        init.write_text("FreeCAD.__unit_test__ += ['FreeCADInitTests']\n", encoding="utf-8")
+        init.write_text("FreeCAD.__unit_test__ += ['TestFreeCADInit']\n", encoding="utf-8")
         calls = []
 
         def fake_suite(tree, suite, gui, env, home, display=None, program=None):
@@ -1969,11 +1969,11 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
             feature.parent.mkdir(parents=True)
             feature.write_text("# feature test file present\n", encoding="utf-8")
             after = run_once()
-        self.assertEqual(before, [("FreeCADInitTests", True, None, None)])
+        self.assertEqual(before, [("TestFreeCADInit", True, None, None)])
         self.assertEqual(len(after), 2)
-        self.assertEqual(after[0], ("FreeCADInitTests", True, None, None))
+        self.assertEqual(after[0], ("TestFreeCADInit", True, None, None))
         suite, gui, program, expected_config = after[1]
-        self.assertEqual((suite, gui, expected_config), ("FreeCADInitTests", False, "Release"))
+        self.assertEqual((suite, gui, expected_config), ("TestFreeCADInit", False, "Release"))
         self.assertEqual(program.parts[-3:], ("Release", "bin", "FreeCADCmd"))
 
     def test_core_bootstrap_coverage_merges_normal_and_marked_startup_branches(self):
@@ -1990,7 +1990,7 @@ class FreeCADPythonCoverageTests(unittest.TestCase):
         built.write_bytes(source.read_bytes())
         init = self.build / "Mod/Test/Init.py"
         init.parent.mkdir(parents=True)
-        init.write_text("FreeCAD.__unit_test__ += ['FreeCADInitTests']\n", encoding="utf-8")
+        init.write_text("FreeCAD.__unit_test__ += ['TestFreeCADInit']\n", encoding="utf-8")
         feature = self.root / "tests/multiconfig/test_cmd_imports.py"
         feature.parent.mkdir(parents=True)
         feature.write_text("# feature test file present\n", encoding="utf-8")

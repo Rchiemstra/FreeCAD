@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-FileCopyrightText: 2015 Eivind Kvedalen
+// SPDX-FileNotice: Part of the FreeCAD project.
 
-/***************************************************************************
- *   Copyright (c) Eivind Kvedalen (eivind@kvedalen.name) 2015-2016        *
- *                                                                         *
- *   This file is part of the FreeCAD CAx development system.              *
- *                                                                         *
- *   This library is free software; you can redistribute it and/or         *
- *   modify it under the terms of the GNU Library General Public           *
- *   License as published by the Free Software Foundation; either          *
- *   version 2 of the License, or (at your option) any later version.      *
- *                                                                         *
- *   This library  is distributed in the hope that it will be useful,      *
- *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
- *   GNU Library General Public License for more details.                  *
- *                                                                         *
- *   You should have received a copy of the GNU Library General Public     *
- *   License along with this library; see the file COPYING.LIB. If not,    *
- *   write to the Free Software Foundation, Inc., 59 Temple Place,         *
- *   Suite 330, Boston, MA  02111-1307, USA                                *
- *                                                                         *
- ***************************************************************************/
+/******************************************************************************
+ *                                                                            *
+ *   FreeCAD is free software: you can redistribute it and/or modify          *
+ *   it under the terms of the GNU Lesser General Public License as           *
+ *   published by the Free Software Foundation, either version 2.1            *
+ *   of the License, or (at your option) any later version.                   *
+ *                                                                            *
+ *   FreeCAD is distributed in the hope that it will be useful,               *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty              *
+ *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.                  *
+ *   See the GNU Lesser General Public License for more details.              *
+ *                                                                            *
+ *   You should have received a copy of the GNU Lesser General Public         *
+ *   License along with FreeCAD. If not, see https://www.gnu.org/licenses     *
+ *                                                                            *
+ ******************************************************************************/
 
 
 #include <QPalette>
@@ -174,7 +171,7 @@ bool SheetView::onMsg(const char* pMsg)
     }
     else if (strcmp("Std_Delete", pMsg) == 0) {
         std::vector<Range> ranges = selectedRanges();
-        if (sheet->hasCell(ranges)) {
+        if (sheet && sheet->hasCell(ranges)) {
             sheet->getDocument()->openTransaction(QT_TRANSLATE_NOOP("Command", "Clear Cells"));
             std::vector<Range>::const_iterator i = ranges.begin();
             for (; i != ranges.end(); ++i) {
@@ -307,6 +304,10 @@ void SheetView::setCurrentCell(QString str)
 
 void SheetView::updateContentLine()
 {
+    if (!sheet) {
+        return;
+    }
+
     QModelIndex i = ui->cells->currentIndex();
 
     if (i.isValid()) {
@@ -325,6 +326,10 @@ void SheetView::updateContentLine()
 
 void SheetView::updateAliasLine()
 {
+    if (!sheet) {
+        return;
+    }
+
     QModelIndex i = ui->cells->currentIndex();
 
     if (i.isValid()) {
@@ -343,7 +348,7 @@ void SheetView::updateAliasLine()
 
 void SheetView::columnResizeFinished()
 {
-    if (newColumnSizes.empty()) {
+    if (!sheet || newColumnSizes.empty()) {
         return;
     }
 
@@ -357,7 +362,7 @@ void SheetView::columnResizeFinished()
 
 void SheetView::rowResizeFinished()
 {
-    if (newRowSizes.empty()) {
+    if (!sheet || newRowSizes.empty()) {
         return;
     }
 
@@ -418,6 +423,10 @@ void SheetView::editingFinishedWithKey(int key, Qt::KeyboardModifiers modifiers)
 
 void SheetView::confirmAliasChanged(const QString& text)
 {
+    if (!sheet) {
+        return;
+    }
+
     bool aliasOkay = true;
 
     ui->cellAlias->setDocumentObject(sheet);
@@ -448,6 +457,10 @@ void SheetView::confirmAliasChanged(const QString& text)
 
 void SheetView::confirmContentChanged(const QString& text)
 {
+    if (!sheet) {
+        return;
+    }
+
     QModelIndex i = ui->cells->currentIndex();
     ui->cells->model()->setData(i, QVariant(text), Qt::EditRole);
     ui->cells->setFocus();
@@ -455,6 +468,10 @@ void SheetView::confirmContentChanged(const QString& text)
 
 void SheetView::aliasChanged(const QString& text)
 {
+    if (!sheet) {
+        return;
+    }
+
     // check live the input and highlight if the user input invalid characters
 
     bool aliasOk = true;
@@ -498,6 +515,10 @@ void SheetView::currentChanged(const QModelIndex& current, const QModelIndex& pr
 
 void SheetView::updateCell(const App::Property* prop)
 {
+    if (!sheet) {
+        return;
+    }
+
     try {
         if (prop == &sheet->Label) {
             QString cap = QString::fromUtf8(sheet->Label.getValue());
@@ -583,6 +604,14 @@ PyObject* SheetView::getPyObject()
 void SheetView::deleteSelf()
 {
     Gui::MDIView::deleteSelf();
+}
+
+void SheetView::detachSheet()
+{
+    disconnect(model, nullptr, this, nullptr);
+    columnWidthChangedConnection.disconnect();
+    rowHeightChangedConnection.disconnect();
+    sheet = nullptr;
 }
 
 // ----------------------------------------------------------
@@ -684,7 +713,11 @@ Py::Object SheetViewPy::getSheet(const Py::Tuple& args)
     if (!PyArg_ParseTuple(args.ptr(), "")) {
         throw Py::Exception();
     }
-    return Py::asObject(new Spreadsheet::SheetPy(getSheetViewPtr()->getSheet()));
+    auto* sheet = getSheetViewPtr()->getSheet();
+    if (!sheet) {
+        return Py::None();
+    }
+    return Py::asObject(new Spreadsheet::SheetPy(sheet));
 }
 
 Py::Object SheetViewPy::cast_to_base(const Py::Tuple&)

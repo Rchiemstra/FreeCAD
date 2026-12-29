@@ -1337,79 +1337,79 @@ yyreduce:
 
   case 18: /* num: ACOS '(' num ')'  */
 #line 67 "Quantity.y"
-                                                { yyval = Quantity(acos(yyvsp[-1].getValue()));   }
+                                                { yyval = Quantity(Base::toDegrees(acos(yyvsp[-1].getValue())));   }
 #line 1339 "Quantity.tab.c"
     break;
 
   case 19: /* num: ASIN '(' num ')'  */
 #line 68 "Quantity.y"
-                                                { yyval = Quantity(asin(yyvsp[-1].getValue()));   }
+                                                { yyval = Quantity(Base::toDegrees(asin(yyvsp[-1].getValue())));   }
 #line 1345 "Quantity.tab.c"
     break;
 
   case 20: /* num: ATAN '(' num ')'  */
 #line 69 "Quantity.y"
-                                                { yyval = Quantity(atan(yyvsp[-1].getValue()));   }
+                                                { yyval = Quantity(Base::toDegrees(atan(yyvsp[-1].getValue())));   }
 #line 1351 "Quantity.tab.c"
     break;
 
   case 21: /* num: ABS '(' num ')'  */
 #line 70 "Quantity.y"
-                                                { yyval = Quantity(fabs(yyvsp[-1].getValue()));   }
+                                                { yyval = Quantity(fabs(yyvsp[-1].getValue()));                    }
 #line 1357 "Quantity.tab.c"
     break;
 
   case 22: /* num: EXP '(' num ')'  */
 #line 71 "Quantity.y"
-                                                { yyval = Quantity(exp(yyvsp[-1].getValue()));    }
+                                                { yyval = Quantity(exp(yyvsp[-1].getValue()));                     }
 #line 1363 "Quantity.tab.c"
     break;
 
   case 23: /* num: LOG '(' num ')'  */
 #line 72 "Quantity.y"
-                                                { yyval = Quantity(log(yyvsp[-1].getValue()));    }
+                                                { yyval = Quantity(log(yyvsp[-1].getValue()));                     }
 #line 1369 "Quantity.tab.c"
     break;
 
   case 24: /* num: LOG10 '(' num ')'  */
 #line 73 "Quantity.y"
-                                                { yyval = Quantity(log10(yyvsp[-1].getValue()));  }
+                                                { yyval = Quantity(log10(yyvsp[-1].getValue()));                   }
 #line 1375 "Quantity.tab.c"
     break;
 
   case 25: /* num: SIN '(' num ')'  */
 #line 74 "Quantity.y"
-                                                { yyval = Quantity(sin(yyvsp[-1].getValue()));    }
+                                                { yyval = Quantity(sin(Base::toRadians(yyvsp[-1].getValue())));    }
 #line 1381 "Quantity.tab.c"
     break;
 
   case 26: /* num: SINH '(' num ')'  */
 #line 75 "Quantity.y"
-                                                { yyval = Quantity(sinh(yyvsp[-1].getValue()));   }
+                                                { yyval = Quantity(sinh(yyvsp[-1].getValue()));                    }
 #line 1387 "Quantity.tab.c"
     break;
 
   case 27: /* num: TAN '(' num ')'  */
 #line 76 "Quantity.y"
-                                                { yyval = Quantity(tan(yyvsp[-1].getValue()));    }
+                                                { yyval = Quantity(tan(Base::toRadians(yyvsp[-1].getValue())));    }
 #line 1393 "Quantity.tab.c"
     break;
 
   case 28: /* num: TANH '(' num ')'  */
 #line 77 "Quantity.y"
-                                                { yyval = Quantity(tanh(yyvsp[-1].getValue()));   }
+                                                { yyval = Quantity(tanh(yyvsp[-1].getValue()));                    }
 #line 1399 "Quantity.tab.c"
     break;
 
   case 29: /* num: SQRT '(' num ')'  */
 #line 78 "Quantity.y"
-                                                { yyval = Quantity(sqrt(yyvsp[-1].getValue()));   }
+                                                { yyval = Quantity(sqrt(yyvsp[-1].getValue()));                    }
 #line 1405 "Quantity.tab.c"
     break;
 
   case 30: /* num: COS '(' num ')'  */
 #line 79 "Quantity.y"
-                                                { yyval = Quantity(cos(yyvsp[-1].getValue()));    }
+                                                { yyval = Quantity(cos(Base::toRadians(yyvsp[-1].getValue())));    }
 #line 1411 "Quantity.tab.c"
     break;
 

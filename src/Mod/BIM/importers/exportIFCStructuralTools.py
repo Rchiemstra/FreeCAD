@@ -44,7 +44,7 @@ def setup(ifcfile, ifcbin, scale):
     ownerHistory = ifcfile.by_type("IfcOwnerHistory")[0]
     project = ifcfile.by_type("IfcProject")[0]
     structContext = createStructuralContext(ifcfile)
-    if _ifc_tools.ifc_schema_name(ifcfile) == "IFC2X3":
+    if (getattr(ifcfile, "schema_identifier", None) or _ifc_tools.ifc_schema_name(ifcfile)) == "IFC2X3":
         mod = ifcfile.createIfcStructuralAnalysisModel(
             uid(),
             ownerHistory,
@@ -117,7 +117,7 @@ def createStructuralNode(ifcfile, ifcbin, point):
     # for now we don't create any boundary condition
     appliedCondition = None
     localPlacement = ifcbin.createIfcLocalPlacement()
-    if _ifc_tools.ifc_schema_name(ifcfile) == "IFC2X3":
+    if (getattr(ifcfile, "schema_identifier", None) or _ifc_tools.ifc_schema_name(ifcfile)) == "IFC2X3":
         structPntConn = ifcfile.createIfcStructuralPointConnection(
             uid(),
             ownerHistory,
@@ -250,7 +250,7 @@ def createStructuralMember(ifcfile, ifcbin, obj):
         localPlacement = ifcbin.createIfcLocalPlacement()
         localZAxis = ifcbin.createIfcDirection((0, 0, 1))
         # create structural member
-        if _ifc_tools.ifc_schema_name(ifcfile) == "IFC2X3":
+        if (getattr(ifcfile, "schema_identifier", None) or _ifc_tools.ifc_schema_name(ifcfile)) == "IFC2X3":
             structuralMember = ifcfile.createIfcStructuralCurveMember(
                 uid(),
                 ownerHistory,

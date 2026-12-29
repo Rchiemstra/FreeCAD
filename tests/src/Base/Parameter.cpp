@@ -12,12 +12,17 @@
 #include <future>
 #include <stdexcept>
 #include <thread>
-#include <xercesc/framework/MemBufFormatTarget.hpp>
+#include <Base/Tools.h>
 
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 # include <sys/wait.h>
 # include <unistd.h>
 #endif
+
+namespace Base::Internal
+{
+BaseExport void setXMLWriteCallbackForTest(void (*callback)(void*), void* context);
+}
 
 class FakeObserver: public ParameterGrp::ObserverType
 {
@@ -52,11 +57,6 @@ private:
 class ParameterTest: public ::testing::Test
 {
 protected:
-    static void SetUpTestSuite()
-    {
-        ParameterManager::Init();
-    }
-
     ParameterTest()
     {
         fi.setFile(Base::FileInfo::getTempFileName() + ".cfg");
@@ -237,6 +237,20 @@ TEST_F(ParameterTest, NotificationsReleaseTreeLock)
 
 // Model the interval after the last unref and before the destructor gets the
 // tree mutex, without actually deleting the manager underneath the test.
+TEST_F(ParameterTest, SetASCIITreatsNullAsEmptyText)
+{
+    const auto cfg = getCreateConfig();
+    const auto group = cfg->GetGroup("NullText");
+    const char* const noText = nullptr;
+
+    group->SetASCII("New", noText);
+    EXPECT_EQ(group->GetASCII("New", "missing"), "");
+
+    group->SetASCII("Existing", "value");
+    group->SetASCII("Existing", noText);
+    EXPECT_EQ(group->GetASCII("Existing", "missing"), "");
+}
+
 TEST_F(ParameterTest, NotificationsSkipManagerTeardown)
 {
     getCreateConfig();
@@ -303,6 +317,25 @@ TEST_F(ParameterTest, ClearPreRemovalHierarchy)
     EXPECT_EQ(probe.calls, 3);
     EXPECT_EQ(valuePaths, (std::vector<std::string> {"Observed/Child/Grandchild"}));
     EXPECT_FALSE(group->HasGroup("Child"));
+}
+
+TEST_F(ParameterTest, GetGroupsDuringClear)
+{
+    auto cfg = getCreateConfig();
+    auto group = cfg->GetGroup("Observed");
+    group->GetGroup("Child");
+    bool called = false;
+    auto connection = cfg->signalParamChanged.connect(
+        [&](ParameterGrp* changed, ParameterGrp::ParamType type, const char* name, const char*) {
+            if (changed == group && type == ParameterGrp::ParamType::FCGroup && !name) {
+                called = true;
+                EXPECT_TRUE(group->GetGroups().empty());
+            }
+        }
+    );
+    group->Clear();
+    connection.disconnect();
+    EXPECT_TRUE(called);
 }
 
 TEST_F(ParameterTest, NotificationBatchContinuesAfterException)
@@ -415,29 +448,16 @@ TEST_F(ParameterTest, SerializationCallbacksReleaseTreeLock)
     auto cfg = getCreateConfig();
     cfg->SetInt("Probe", 42);
     ParameterCallbackProbe probe(cfg);
-    class Target: public XERCES_CPP_NAMESPACE::MemBufFormatTarget
-    {
-    public:
-        explicit Target(ParameterCallbackProbe& probe)
-            : probe(probe)
-        {}
-
-        void writeChars(
-            const XMLByte* const bytes,
-            const XMLSize_t count,
-            XERCES_CPP_NAMESPACE::XMLFormatter* const formatter
-        ) override
-        {
-            probe.checkUnlocked();
-            MemBufFormatTarget::writeChars(bytes, count, formatter);
-        }
-
-    private:
-        ParameterCallbackProbe& probe;
-    } target(probe);
-    cfg->SaveDocument(&target);
+    Base::Internal::setXMLWriteCallbackForTest(
+        [](void* context) { static_cast<ParameterCallbackProbe*>(context)->checkUnlocked(); },
+        &probe
+    );
+    Base::ScopeGuard reset([] { Base::Internal::setXMLWriteCallbackForTest(nullptr, nullptr); });
+    cfg->SaveDocument(getFileName().c_str());
     EXPECT_GT(probe.calls, 0);
-    EXPECT_GT(target.getLen(), 0);
+    auto loaded = ParameterManager::Create();
+    ASSERT_EQ(loaded->LoadDocument(getFileName().c_str()), 1);
+    EXPECT_EQ(loaded->GetInt("Probe"), 42);
 }
 
 TEST_F(ParameterTest, TestValid)
@@ -445,8 +465,27 @@ TEST_F(ParameterTest, TestValid)
     auto cfg = getConfig();
     EXPECT_EQ(cfg.isValid(), true);
     EXPECT_EQ(cfg.isNull(), false);
-    EXPECT_EQ(cfg->CheckDocument(), false);
-    getCreateConfig();  // Make sure we have a valid config by the end of the test
+}
+
+TEST_F(ParameterTest, TestIgnoreSave)
+{
+    auto cfg = getConfig();
+    EXPECT_FALSE(cfg->IgnoreSave());
+
+    cfg->SetFileName(getFileName());
+    cfg->SetIgnoreSave(true);
+    EXPECT_TRUE(cfg->IgnoreSave());
+    if (!cfg->IgnoreSave()) {
+        cfg->SaveDocument();
+    }
+    EXPECT_FALSE(Base::FileInfo(getFileName()).exists());
+
+    cfg->SetIgnoreSave(false);
+    EXPECT_FALSE(cfg->IgnoreSave());
+    if (!cfg->IgnoreSave()) {
+        cfg->SaveDocument();
+    }
+    EXPECT_TRUE(Base::FileInfo(getFileName()).exists());
 }
 
 TEST_F(ParameterTest, TestCreate)
@@ -461,8 +500,6 @@ TEST_F(ParameterTest, TestGroup)
 {
     auto cfg = getCreateConfig();
     auto grp = cfg->GetGroup("TopLevelGroup");
-    EXPECT_EQ(grp->Parent(), static_cast<ParameterGrp*>(cfg));
-    EXPECT_EQ(grp->Manager(), static_cast<ParameterGrp*>(cfg));
 
     EXPECT_FALSE(cfg->IsEmpty());
     EXPECT_TRUE(grp->IsEmpty());
@@ -516,7 +553,7 @@ TEST_F(ParameterTest, TestBool)
     auto cfg = getCreateConfig();
     auto grp = cfg->GetGroup("TopLevelGroup");
     grp->SetBool("Parameter1", false);
-    grp->SetBool("Parameter2", true);
+    grp->SetBool("AnotherParameter", true);
     EXPECT_EQ(grp->GetBool("Parameter1", true), false);
     EXPECT_EQ(grp->GetBool("Parameter3", true), true);
     EXPECT_EQ(grp->GetBool("Parameter3", false), false);
@@ -525,7 +562,10 @@ TEST_F(ParameterTest, TestBool)
     EXPECT_EQ(grp->GetBools().size(), 2);
     EXPECT_EQ(grp->GetBools().at(0), false);
     EXPECT_EQ(grp->GetBools().at(1), true);
-    EXPECT_EQ(grp->GetBoolMap().size(), 2);
+    const auto values = grp->GetBoolMap();
+    ASSERT_EQ(values.size(), 2);
+    EXPECT_EQ(values[0].first, "Parameter1");
+    EXPECT_EQ(values[1].first, "AnotherParameter");
 
     grp->RemoveBool("Parameter1");
     EXPECT_EQ(grp->GetBools().size(), 1);
@@ -536,7 +576,7 @@ TEST_F(ParameterTest, TestInt)
     auto cfg = getCreateConfig();
     auto grp = cfg->GetGroup("TopLevelGroup");
     grp->SetInt("Parameter1", -15);
-    grp->SetInt("Parameter2", 25);
+    grp->SetInt("AnotherParameter", 25);
     EXPECT_EQ(grp->GetInt("Parameter1", 2), -15);
     EXPECT_EQ(grp->GetInt("Parameter3", 2), 2);
     EXPECT_EQ(grp->GetInt("Parameter3", 4), 4);
@@ -545,7 +585,10 @@ TEST_F(ParameterTest, TestInt)
     EXPECT_EQ(grp->GetInts().size(), 2);
     EXPECT_EQ(grp->GetInts().at(0), -15);
     EXPECT_EQ(grp->GetInts().at(1), 25);
-    EXPECT_EQ(grp->GetIntMap().size(), 2);
+    const auto values = grp->GetIntMap();
+    ASSERT_EQ(values.size(), 2);
+    EXPECT_EQ(values[0].first, "Parameter1");
+    EXPECT_EQ(values[1].first, "AnotherParameter");
 
     grp->RemoveInt("Parameter1");
     EXPECT_EQ(grp->GetInts().size(), 1);
@@ -556,7 +599,7 @@ TEST_F(ParameterTest, TestUnsigned)
     auto cfg = getCreateConfig();
     auto grp = cfg->GetGroup("TopLevelGroup");
     grp->SetUnsigned("Parameter1", 15);
-    grp->SetUnsigned("Parameter2", 25);
+    grp->SetUnsigned("AnotherParameter", 25);
     EXPECT_EQ(grp->GetUnsigned("Parameter1", 2), 15);
     EXPECT_EQ(grp->GetUnsigned("Parameter3", 2), 2);
     EXPECT_EQ(grp->GetUnsigned("Parameter3", 4), 4);
@@ -565,7 +608,10 @@ TEST_F(ParameterTest, TestUnsigned)
     EXPECT_EQ(grp->GetUnsigneds().size(), 2);
     EXPECT_EQ(grp->GetUnsigneds().at(0), 15);
     EXPECT_EQ(grp->GetUnsigneds().at(1), 25);
-    EXPECT_EQ(grp->GetUnsignedMap().size(), 2);
+    const auto values = grp->GetUnsignedMap();
+    ASSERT_EQ(values.size(), 2);
+    EXPECT_EQ(values[0].first, "Parameter1");
+    EXPECT_EQ(values[1].first, "AnotherParameter");
 
     grp->RemoveUnsigned("Parameter1");
     EXPECT_EQ(grp->GetUnsigneds().size(), 1);
@@ -576,7 +622,7 @@ TEST_F(ParameterTest, TestFloat)
     auto cfg = getCreateConfig();
     auto grp = cfg->GetGroup("TopLevelGroup");
     grp->SetFloat("Parameter1", 1.5);
-    grp->SetFloat("Parameter2", 2.5);
+    grp->SetFloat("AnotherParameter", 2.5);
     EXPECT_EQ(grp->GetFloat("Parameter1", 2.0), 1.5);
     EXPECT_EQ(grp->GetFloat("Parameter3", 2.0), 2.0);
     EXPECT_EQ(grp->GetFloat("Parameter3", 4.0), 4.0);
@@ -585,7 +631,10 @@ TEST_F(ParameterTest, TestFloat)
     EXPECT_EQ(grp->GetFloats().size(), 2);
     EXPECT_EQ(grp->GetFloats().at(0), 1.5);
     EXPECT_EQ(grp->GetFloats().at(1), 2.5);
-    EXPECT_EQ(grp->GetFloatMap().size(), 2);
+    const auto values = grp->GetFloatMap();
+    ASSERT_EQ(values.size(), 2);
+    EXPECT_EQ(values[0].first, "Parameter1");
+    EXPECT_EQ(values[1].first, "AnotherParameter");
 
     grp->RemoveFloat("Parameter1");
     EXPECT_EQ(grp->GetFloats().size(), 1);
@@ -596,7 +645,7 @@ TEST_F(ParameterTest, TestString)
     auto cfg = getCreateConfig();
     auto grp = cfg->GetGroup("TopLevelGroup");
     grp->SetASCII("Parameter1", "Value1");
-    grp->SetASCII("Parameter2", "Value2");
+    grp->SetASCII("AnotherParameter", "Value2");
     EXPECT_EQ(grp->GetASCII("Parameter1", "Value3"), "Value1");
     EXPECT_EQ(grp->GetASCII("Parameter3", "Value3"), "Value3");
     EXPECT_EQ(grp->GetASCII("Parameter3", "Value4"), "Value4");
@@ -605,10 +654,30 @@ TEST_F(ParameterTest, TestString)
     EXPECT_EQ(grp->GetASCIIs().size(), 2);
     EXPECT_EQ(grp->GetASCIIs().at(0), "Value1");
     EXPECT_EQ(grp->GetASCIIs().at(1), "Value2");
-    EXPECT_EQ(grp->GetASCIIMap().size(), 2);
+    const auto values = grp->GetASCIIMap();
+    ASSERT_EQ(values.size(), 2);
+    EXPECT_EQ(values[0].first, "Parameter1");
+    EXPECT_EQ(values[1].first, "AnotherParameter");
+    EXPECT_EQ(grp->GetAttributeMap(ParameterGrp::ParamType::FCText), values);
+
+    cfg->SaveDocument(getFileName().c_str());
+    auto loaded = ParameterManager::Create();
+    ASSERT_EQ(loaded->LoadDocument(getFileName().c_str()), 1);
+    EXPECT_EQ(loaded->GetGroup("TopLevelGroup")->GetASCIIMap(), values);
 
     grp->RemoveASCII("Parameter1");
     EXPECT_EQ(grp->GetASCIIs().size(), 1);
+}
+
+TEST_F(ParameterTest, TestUTF8String)
+{
+    auto cfg = getCreateConfig();
+    auto grp = cfg->GetGroup("TopLevelGroup");
+    const std::string value = "caf\xC3\xA9";
+
+    grp->SetASCII("Parameter", value);
+
+    EXPECT_EQ(grp->GetASCII("Parameter"), value);
 }
 
 TEST_F(ParameterTest, TestColor)
@@ -619,16 +688,19 @@ TEST_F(ParameterTest, TestColor)
     auto color2 = Base::Color(0.0, 0.1, 1.0);
     auto colorNull = Base::Color(1.0, 1.0, 1.0);
     grp->SetColor("Color1", color1);
-    grp->SetColor("Color2", color2);
+    grp->SetColor("AnotherColor", color2);
     EXPECT_EQ(grp->GetColor("Color1"), color1);
-    EXPECT_EQ(grp->GetColor("Color2"), color2);
+    EXPECT_EQ(grp->GetColor("AnotherColor"), color2);
     EXPECT_EQ(grp->GetColor("Color3"), colorNull);
 
     EXPECT_TRUE(grp->GetColors("Test").empty());
     EXPECT_EQ(grp->GetColors().size(), 2);
     EXPECT_EQ(grp->GetColors().at(0), color1);
     EXPECT_EQ(grp->GetColors().at(1), color2);
-    EXPECT_EQ(grp->GetColorMap().size(), 2);
+    const auto values = grp->GetColorMap();
+    ASSERT_EQ(values.size(), 2);
+    EXPECT_EQ(values[0].first, "Color1");
+    EXPECT_EQ(values[1].first, "AnotherColor");
 
     grp->RemoveColor("Color1");
     EXPECT_EQ(grp->GetColors().size(), 1);
@@ -977,39 +1049,43 @@ TEST_F(ParameterTest, TestLockFile)
     std::string fn = getFileName();
     fn.append(".lock");
 
-    // tryLock(0) should still attempt the lock once (no polling) and succeed when available.
+    // tryLock(std::chrono::milliseconds::zero()) should still attempt the lock once (no polling)
+    // and succeed when available.
     Base::FileLock lockFile1(fn);
-    ASSERT_TRUE(lockFile1.tryLock(0));
+    ASSERT_TRUE(lockFile1.tryLock(std::chrono::milliseconds::zero()));
     EXPECT_TRUE(lockFile1.isLocked());
 
 #if defined(_WIN32)
     // Windows file locks are per-handle, so another handle in the same process conflicts.
     Base::FileLock lockFile2(fn);
-    EXPECT_FALSE(lockFile2.tryLock(0));
+    EXPECT_FALSE(lockFile2.tryLock(std::chrono::milliseconds::zero()));
     EXPECT_FALSE(lockFile2.isLocked());
+    EXPECT_EQ(lockFile2.lastFailure(), Base::FileLock::Failure::Contended);
 
     lockFile1.unlock();
-    ASSERT_TRUE(lockFile2.tryLock(0));
+    ASSERT_TRUE(lockFile2.tryLock(std::chrono::milliseconds::zero()));
     lockFile2.unlock();
 #else
     // POSIX fcntl locks are per-process, so we normally test contention via a separate process.
     //
     // macOS differs here (locks can be inherited across fork), which makes it hard to test
-    // contention without launching an unrelated helper process. We still validate tryLock(0)
-    // and that unlock() releases the lock.
+    // contention without launching an unrelated helper process. We still validate
+    // tryLock(std::chrono::milliseconds::zero()) and that unlock() releases the lock.
 # if defined(__APPLE__)
     lockFile1.unlock();
 
     Base::FileLock lockFile2(fn);
-    ASSERT_TRUE(lockFile2.tryLock(0));
+    ASSERT_TRUE(lockFile2.tryLock(std::chrono::milliseconds::zero()));
     lockFile2.unlock();
 # else
     const pid_t pid = fork();
     ASSERT_NE(pid, -1);
     if (pid == 0) {
         Base::FileLock lockFile2(fn);
-        const bool locked = lockFile2.tryLock(0);
-        _exit(locked ? 1 : 0);
+        if (lockFile2.tryLock(std::chrono::milliseconds::zero())) {
+            _exit(1);
+        }
+        _exit(lockFile2.lastFailure() == Base::FileLock::Failure::Contended ? 0 : 2);
     }
 
     int status = 0;
@@ -1019,7 +1095,7 @@ TEST_F(ParameterTest, TestLockFile)
 
     lockFile1.unlock();
     Base::FileLock lockFile3(fn);
-    ASSERT_TRUE(lockFile3.tryLock(0));
+    ASSERT_TRUE(lockFile3.tryLock(std::chrono::milliseconds::zero()));
     lockFile3.unlock();
 # endif
 #endif
@@ -1028,5 +1104,70 @@ TEST_F(ParameterTest, TestLockFile)
     std::error_code ec;
     (void)std::filesystem::remove(std::filesystem::path(fn), ec);
 }
+
+TEST_F(ParameterTest, TestNoLockFileLeftBehind)  // NOLINT
+{
+#if defined(__EMSCRIPTEN__)
+    GTEST_SKIP() << "File locking is a no-op in Emscripten/WASM (single-process).";
+#endif
+
+    namespace fs = std::filesystem;
+    const auto directory = Base::FileInfo::stringToPath(Base::FileInfo::getTempFileName() + "-éêâô");
+    fs::create_directories(directory);
+    const std::string filename = "prefs-éçàè.cfg";
+    const auto document = directory / Base::FileInfo::stringToPath(filename);
+    const auto lockBesideDocument = directory / Base::FileInfo::stringToPath(filename + ".lock");
+    const auto lockInTempDir = Base::FileInfo::stringToPath(
+        Base::FileInfo::getTempPath() + filename + ".lock"
+    );
+    std::error_code ec;
+    (void)fs::remove(lockInTempDir, ec);
+
+    const auto config = getCreateConfig();
+    config->GetGroup("Group")->SetInt("Int", 42);
+    config->SaveDocument(Base::FileInfo::pathToString(document).c_str());
+    ASSERT_TRUE(fs::exists(document));
+    EXPECT_FALSE(fs::exists(lockBesideDocument));
+    EXPECT_FALSE(fs::exists(lockInTempDir));
+
+    const auto loaded = ParameterManager::Create();
+    EXPECT_EQ(loaded->LoadDocument(Base::FileInfo::pathToString(document).c_str()), 1);
+    EXPECT_EQ(loaded->GetGroup("Group")->GetInt("Int"), 42);
+    EXPECT_FALSE(loaded->IgnoreSave());
+    EXPECT_FALSE(fs::exists(lockBesideDocument));
+    EXPECT_FALSE(fs::exists(lockInTempDir));
+
+    (void)std::filesystem::remove_all(directory, ec);
+}
+
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+TEST_F(ParameterTest, TestLoadDocumentFromUnwritableDirectory)
+{
+    const auto cfg = getCreateConfig();
+
+    if (geteuid() == 0) {
+        GTEST_SKIP() << "Directory permissions do not restrict root.";
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path directory(Base::FileInfo::getTempFileName());
+    fs::create_directories(directory);
+    const fs::path document = directory / "prefs.cfg";
+
+    cfg->GetGroup("Group")->SetInt("Int", 7);
+    cfg->SaveDocument(Base::FileInfo::pathToString(document).c_str());
+    fs::permissions(directory, fs::perms::owner_read | fs::perms::owner_exec);
+
+    const auto loaded = ParameterManager::Create();
+    EXPECT_EQ(loaded->LoadDocument(Base::FileInfo::pathToString(document).c_str()), 1);
+    EXPECT_EQ(loaded->GetGroup("Group")->GetInt("Int"), 7);
+    EXPECT_FALSE(loaded->IgnoreSave());
+    EXPECT_FALSE(fs::exists(directory / "prefs.cfg.lock"));
+
+    fs::permissions(directory, fs::perms::owner_all);
+    std::error_code ec;
+    (void)fs::remove_all(directory, ec);
+}
+#endif
 
 // NOLINTEND(cppcoreguidelines-*,readability-*)

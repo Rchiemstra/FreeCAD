@@ -2475,6 +2475,14 @@
       "evidence": "qApp->processEvents();"
     },
     {
+      "path": "src/Gui/ProgressBar.cpp",
+      "occurrence": 4,
+      "category": "process-events-polling",
+      "subsystem": "Gui",
+      "disposition": "investigate",
+      "evidence": "qApp->processEvents();"
+    },
+    {
       "path": "src/Gui/ProgressDialog.cpp",
       "occurrence": 1,
       "category": "process-events-polling",
@@ -2592,7 +2600,7 @@
       "category": "live-app-dereference",
       "subsystem": "Gui",
       "disposition": "investigate",
-      "evidence": "doc = App::GetApplication().getDocument(list.front().toLatin1());"
+      "evidence": "doc = App::GetApplication().getDocument(list.front().toUtf8());"
     },
     {
       "path": "src/Gui/Quarter/SensorManager.cpp",
@@ -3889,6 +3897,14 @@
       "subsystem": "Assembly",
       "disposition": "investigate",
       "evidence": "dialog.setDocumentName(App.ActiveDocument.Name)"
+    },
+    {
+      "path": "src/Mod/Assembly/CommandCreateBom.py",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Assembly",
+      "disposition": "investigate",
+      "evidence": "return App.ActiveDocument is not None"
     },
     {
       "path": "src/Mod/Assembly/CommandCreateJoint.py",
@@ -5192,14 +5208,6 @@
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.removeObject(ifc_spreadsheet)"
-    },
-    {
-      "path": "src/Mod/BIM/ArchCommands.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
       "evidence": "FreeCAD.ActiveDocument.removeObject(label)"
     },
     {
@@ -5280,31 +5288,7 @@
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
-      "evidence": "for obj in FreeCAD.ActiveDocument.Objects:"
-    },
-    {
-      "path": "src/Mod/BIM/ArchCommands.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
       "evidence": "if not FreeCAD.ActiveDocument:"
-    },
-    {
-      "path": "src/Mod/BIM/ArchCommands.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "ifc_container = FreeCAD.ActiveDocument.addObject("
-    },
-    {
-      "path": "src/Mod/BIM/ArchCommands.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "ifc_spreadsheet = FreeCAD.ActiveDocument.addObject(\"Spreadsheet::Sheet\", \"IfcProperties\")"
     },
     {
       "path": "src/Mod/BIM/ArchCommands.py",
@@ -7132,14 +7116,6 @@
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
-      "occurrence": 7,
-      "category": "direct-recompute",
-      "subsystem": "BIM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "BIM",
@@ -7153,14 +7129,6 @@
       "subsystem": "BIM",
       "disposition": "investigate",
       "evidence": "\"Arch.addSpaceBoundaries( FreeCAD.ActiveDocument.\""
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "\"Arch.makeIfcSpreadsheet(FreeCAD.ActiveDocument.\" + o.Name + \")\""
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
@@ -7308,22 +7276,6 @@
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
-      "occurrence": 10,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.commitTransaction()"
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.openTransaction("
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "BIM",
@@ -7460,14 +7412,6 @@
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
-      "occurrence": 7,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "BIM",
@@ -7525,14 +7469,6 @@
     {
       "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
       "occurrence": 6,
-      "category": "sync-document-api",
-      "subsystem": "BIM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimArchUtils.py",
-      "occurrence": 7,
       "category": "sync-document-api",
       "subsystem": "BIM",
       "disposition": "migrate",
@@ -8952,6 +8888,54 @@
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
+      "evidence": "FreeCAD.ActiveDocument.commitTransaction()"
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
+      "occurrence": 2,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
+      "evidence": "FreeCAD.ActiveDocument.commitTransaction()"
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
+      "occurrence": 3,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
+      "evidence": "FreeCAD.ActiveDocument.commitTransaction()"
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
+      "evidence": "FreeCAD.ActiveDocument.openTransaction(self._transaction_name)"
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
+      "occurrence": 2,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
+      "evidence": "FreeCAD.ActiveDocument.openTransaction(self._transaction_name)"
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
+      "occurrence": 3,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
+      "evidence": "FreeCAD.ActiveDocument.openTransaction(self._transaction_name)"
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
       "evidence": "FreeCAD.ActiveDocument.recompute()"
     },
     {
@@ -9024,7 +9008,7 @@
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
-      "evidence": "importIFC.insert(path, FreeCAD.ActiveDocument.Name)"
+      "evidence": "ifc_import.insert(path, FreeCAD.ActiveDocument.Name)"
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
@@ -9033,22 +9017,6 @@
       "subsystem": "BIM",
       "disposition": "investigate",
       "evidence": "objs = FreeCAD.ActiveDocument.Objects"
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "path = CadExchangerIO.insert(path, FreeCAD.ActiveDocument.Name, returnpath=True)"
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "path = importerIL.insert(path, FreeCAD.ActiveDocument.Name)"
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimLibrary.py",
@@ -9765,6 +9733,14 @@
     {
       "path": "src/Mod/BIM/bimcommands/BimNudge.py",
       "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
+      "evidence": "doc = FreeCAD.ActiveDocument"
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimNudge.py",
+      "occurrence": 1,
       "category": "sync-document-api",
       "subsystem": "BIM",
       "disposition": "migrate",
@@ -10408,7 +10384,7 @@
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
-      "evidence": "\"Arch.makeRebar(\" + support + \",FreeCAD.ActiveDocument.\" + obj.Name + \")\""
+      "evidence": "\"rebar = Arch.makeRebar(FreeCAD.ActiveDocument.\""
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimRebar.py",
@@ -10416,15 +10392,15 @@
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
-      "evidence": "\"Arch.makeRebar(FreeCAD.ActiveDocument.\""
+      "evidence": "+ \", FreeCAD.ActiveDocument.\""
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimRebar.py",
-      "occurrence": 1,
+      "occurrence": 2,
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
-      "evidence": "+ \",FreeCAD.ActiveDocument.\""
+      "evidence": "+ \", FreeCAD.ActiveDocument.\""
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimRebar.py",
@@ -10936,7 +10912,7 @@
       "category": "live-app-dereference",
       "subsystem": "BIM",
       "disposition": "investigate",
-      "evidence": "\"s = Arch.makeStructure(FreeCAD.ActiveDocument.\" + obj.Name + \",height=200)\""
+      "evidence": "\"slab = Arch.makeStructure(FreeCAD.ActiveDocument.\" + obj.Name + \",height=200)\""
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimSlab.py",
@@ -11964,6 +11940,14 @@
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimWindow.py",
+      "occurrence": 2,
+      "category": "live-app-dereference",
+      "subsystem": "BIM",
+      "disposition": "investigate",
+      "evidence": "\"win = Arch.makeWindow(FreeCAD.ActiveDocument.\" + obj.Name + \")\""
+    },
+    {
+      "path": "src/Mod/BIM/bimcommands/BimWindow.py",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "BIM",
@@ -11985,14 +11969,6 @@
       "subsystem": "BIM",
       "disposition": "investigate",
       "evidence": "\"win.Hosts = win.Hosts + [FreeCAD.ActiveDocument.\" + sibling.Name + \"]\""
-    },
-    {
-      "path": "src/Mod/BIM/bimcommands/BimWindow.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "BIM",
-      "disposition": "investigate",
-      "evidence": "FreeCADGui.doCommand(\"Arch.makeWindow(FreeCAD.ActiveDocument.\" + obj.Name + \")\")"
     },
     {
       "path": "src/Mod/BIM/bimcommands/BimWindow.py",
@@ -12745,6 +12721,14 @@
       "subsystem": "BIM",
       "disposition": "migrate",
       "evidence": "doc.recompute()"
+    },
+    {
+      "path": "src/Mod/BIM/nativeifc/ifc_observer.py",
+      "occurrence": 1,
+      "category": "direct-recompute",
+      "subsystem": "BIM",
+      "disposition": "migrate",
+      "evidence": "project.recompute()"
     },
     {
       "path": "src/Mod/BIM/nativeifc/ifc_observer.py",
@@ -14995,54 +14979,6 @@
       "evidence": "if FreeCAD.ActiveDocument and FreeCAD.GuiUp:"
     },
     {
-      "path": "src/Mod/CAM/Path/Main/Gui/Camotics.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.removeObject(self.simulation.simmesh.Name)"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Gui/Camotics.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "os.path.dirname(FreeCAD.activeDocument().FileName),"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Gui/Camotics.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "self.simmesh = FreeCAD.ActiveDocument.addObject(\"Mesh::Feature\", \"Camotics\")"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Gui/Camotics.py",
-      "occurrence": 1,
-      "category": "thread-waits",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "self.SIM.wait()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Gui/Camotics.py",
-      "occurrence": 2,
-      "category": "thread-waits",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "self.SIM.wait()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Gui/Camotics.py",
-      "occurrence": 3,
-      "category": "thread-waits",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "self.SIM.wait()"
-    },
-    {
       "path": "src/Mod/CAM/Path/Main/Gui/Fixture.py",
       "occurrence": 1,
       "category": "direct-recompute",
@@ -15233,14 +15169,6 @@
       "subsystem": "CAM",
       "disposition": "investigate",
       "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Gui/Job.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.removeObject(obj.Name)"
     },
     {
       "path": "src/Mod/CAM/Path/Main/Gui/Job.py",
@@ -15584,14 +15512,6 @@
       "category": "live-app-dereference",
       "subsystem": "CAM",
       "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.removeObject(name)"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Job.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
       "evidence": "[obj for obj in FreeCAD.ActiveDocument.Objects if cls.isBaseCandidate(obj)],"
     },
     {
@@ -15633,14 +15553,6 @@
       "subsystem": "CAM",
       "disposition": "investigate",
       "evidence": "ops = FreeCAD.ActiveDocument.addObject(\"App::DocumentObjectGroup\", \"Operations\")"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Main/Job.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "ops = FreeCAD.ActiveDocument.addObject(\"Path::FeatureCompoundPython\", \"Operations\")"
     },
     {
       "path": "src/Mod/CAM/Path/Main/Job.py",
@@ -15948,30 +15860,6 @@
     },
     {
       "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 5,
-      "category": "direct-recompute",
-      "subsystem": "CAM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 6,
-      "category": "direct-recompute",
-      "subsystem": "CAM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 7,
-      "category": "direct-recompute",
-      "subsystem": "CAM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
       "occurrence": 1,
       "category": "direct-recompute",
       "subsystem": "CAM",
@@ -16084,30 +15972,6 @@
     },
     {
       "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 5,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 6,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 7,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
       "occurrence": 1,
       "category": "live-app-dereference",
       "subsystem": "CAM",
@@ -16213,30 +16077,6 @@
     {
       "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
       "occurrence": 4,
-      "category": "sync-document-api",
-      "subsystem": "CAM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 5,
-      "category": "sync-document-api",
-      "subsystem": "CAM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 6,
-      "category": "sync-document-api",
-      "subsystem": "CAM",
-      "disposition": "migrate",
-      "evidence": "FreeCAD.ActiveDocument.recompute()"
-    },
-    {
-      "path": "src/Mod/CAM/Path/Op/Gui/Base.py",
-      "occurrence": 7,
       "category": "sync-document-api",
       "subsystem": "CAM",
       "disposition": "migrate",
@@ -17091,14 +16931,6 @@
       "evidence": "FreeCAD.ActiveDocument.openTransaction(\"Post Process the Selected operations\")"
     },
     {
-      "path": "src/Mod/CAM/Path/Post/Command.py",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "CAM",
-      "disposition": "investigate",
-      "evidence": "baseOp = FreeCAD.ActiveDocument.getObject(selection[0].Base[0])"
-    },
-    {
       "path": "src/Mod/CAM/Path/Post/Gui/DlgPostProcess.py",
       "occurrence": 1,
       "category": "live-app-dereference",
@@ -17472,7 +17304,7 @@
       "category": "sync-document-api",
       "subsystem": "CAM",
       "disposition": "migrate",
-      "evidence": "FreeCAD.closeDocument(self._doc.Name)"
+      "evidence": "FreeCAD.closeDocument(doc.Name)"
     },
     {
       "path": "src/Mod/CAM/Path/Tool/shape/util.py",
@@ -19576,7 +19408,7 @@
       "category": "live-app-dereference",
       "subsystem": "Draft",
       "disposition": "investigate",
-      "evidence": "active_group = App.ActiveDocument.getObject(Gui.draftToolBar.autogroup)"
+      "evidence": "active_autogroup = App.ActiveDocument.getObject(Gui.draftToolBar.autogroup)"
     },
     {
       "path": "src/Mod/Draft/draftutils/gui_utils.py",
@@ -26672,7 +26504,7 @@
       "category": "live-app-dereference",
       "subsystem": "Part",
       "disposition": "investigate",
-      "evidence": "App::Document* activeDoc = App::GetApplication().getDocument("
+      "evidence": "App::Document* activeDoc = App::GetApplication().getDocument((const char*)this->document.toUtf8());"
     },
     {
       "path": "src/Mod/Part/Gui/ShapeFromMesh.cpp",
@@ -26728,7 +26560,7 @@
       "category": "live-app-dereference",
       "subsystem": "Part",
       "disposition": "investigate",
-      "evidence": "App::DocumentObject* obj = ViewProvider->getObject()->getDocument()->getObject(parts[0].toLatin1());"
+      "evidence": "App::DocumentObject* obj = ViewProvider->getObject()->getDocument()->getObject(parts[0].toUtf8());"
     },
     {
       "path": "src/Mod/Part/Gui/TaskAttacher.cpp",
@@ -26825,6 +26657,14 @@
       "subsystem": "Part",
       "disposition": "investigate",
       "evidence": "App::Document* doc = App::GetApplication().getDocument(msg.pDocName);"
+    },
+    {
+      "path": "src/Mod/Part/Gui/TaskLinkArrayParameters.cpp",
+      "occurrence": 1,
+      "category": "live-reference-callback",
+      "subsystem": "Part",
+      "disposition": "migrate",
+      "evidence": "connectDeletedObject = array->getDocument()->signalDeletedObject.connect("
     },
     {
       "path": "src/Mod/Part/Gui/TaskLoft.cpp",
@@ -27640,7 +27480,7 @@
       "category": "live-app-dereference",
       "subsystem": "PartDesign",
       "disposition": "investigate",
-      "evidence": "App::GetApplication().getDocument(documentName.c_str())->getObject(feature.toLatin1().data())"
+      "evidence": "App::GetApplication().getDocument(documentName.c_str())->getObject(feature.toUtf8().data())"
     },
     {
       "path": "src/Mod/PartDesign/Gui/TaskFeaturePick.cpp",
@@ -28904,6 +28744,14 @@
       "category": "live-app-dereference",
       "subsystem": "Sketcher",
       "disposition": "investigate",
+      "evidence": "const auto linkParentObj = objects[0].getObject()->getDocument()->getObject(linkParentName.value().c_str());"
+    },
+    {
+      "path": "src/Mod/Sketcher/Gui/Command.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Sketcher",
+      "disposition": "investigate",
       "evidence": "doCommand(Doc, \"App.activeDocument().%s.Label = 'Sketch'\", FeatName.c_str());"
     },
     {
@@ -29397,6 +29245,14 @@
     {
       "path": "src/Mod/Sketcher/Gui/CommandConstraints.cpp",
       "occurrence": 4,
+      "category": "live-app-dereference",
+      "subsystem": "Sketcher",
+      "disposition": "investigate",
+      "evidence": "\"addConstraint(Sketcher.Constraint('PerpendicularViaPoint',%d,%d,%d,%d))\","
+    },
+    {
+      "path": "src/Mod/Sketcher/Gui/CommandConstraints.cpp",
+      "occurrence": 5,
       "category": "live-app-dereference",
       "subsystem": "Sketcher",
       "disposition": "investigate",
@@ -30328,6 +30184,22 @@
       "category": "live-app-dereference",
       "subsystem": "Sketcher",
       "disposition": "investigate",
+      "evidence": "Gui::cmdAppObjectArgs(Obj, \"convertToNURBS(%d)\", GeoId);"
+    },
+    {
+      "path": "src/Mod/Sketcher/Gui/CommandSketcherBSpline.cpp",
+      "occurrence": 1,
+      "category": "live-app-dereference",
+      "subsystem": "Sketcher",
+      "disposition": "investigate",
+      "evidence": "Gui::cmdAppObjectArgs(Obj, \"exposeInternalGeometry(%d)\", GeoId);"
+    },
+    {
+      "path": "src/Mod/Sketcher/Gui/CommandSketcherBSpline.cpp",
+      "occurrence": 2,
+      "category": "live-app-dereference",
+      "subsystem": "Sketcher",
+      "disposition": "investigate",
       "evidence": "Gui::cmdAppObjectArgs(Obj, \"exposeInternalGeometry(%d)\", GeoId);"
     },
     {
@@ -30360,23 +30232,7 @@
       "category": "live-app-dereference",
       "subsystem": "Sketcher",
       "disposition": "investigate",
-      "evidence": "Gui::cmdAppObjectArgs(selection[0].getObject(), \"convertToNURBS(%d) \", GeoId);"
-    },
-    {
-      "path": "src/Mod/Sketcher/Gui/CommandSketcherBSpline.cpp",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "Sketcher",
-      "disposition": "investigate",
       "evidence": "Gui::cmdAppObjectArgs(selection[0].getObject(), \"decreaseBSplineDegree(%d) \", GeoId);"
-    },
-    {
-      "path": "src/Mod/Sketcher/Gui/CommandSketcherBSpline.cpp",
-      "occurrence": 1,
-      "category": "live-app-dereference",
-      "subsystem": "Sketcher",
-      "disposition": "investigate",
-      "evidence": "Gui::cmdAppObjectArgs(selection[0].getObject(), \"exposeInternalGeometry(%d)\", GeoId);"
     },
     {
       "path": "src/Mod/Sketcher/Gui/CommandSketcherBSpline.cpp",

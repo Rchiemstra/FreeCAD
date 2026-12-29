@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 # SPDX-FileCopyrightText: 2026 FreeCAD contributors
 
+from importlib import import_module
 from pathlib import Path
 import shutil
 import tempfile
@@ -10,7 +11,15 @@ import FreeCADGui
 from PySide import QtWidgets
 
 
+try:
+    import_module("PySide6.QtUiTools")
+    HAS_UI_TOOLS = True
+except ImportError:
+    HAS_UI_TOOLS = False
+
+
 class PySideUicTest(unittest.TestCase):
+    @unittest.skipUnless(HAS_UI_TOOLS, "PySide6.QtUiTools is not available")
     @unittest.skipUnless(shutil.which("pyside6-uic"), "pyside6-uic is not available")
     def test_ui_file_loading(self):
         ui = """<?xml version="1.0" encoding="UTF-8"?>
@@ -29,7 +38,7 @@ class PySideUicTest(unittest.TestCase):
 """
 
         with tempfile.TemporaryDirectory() as directory:
-            ui_file = Path(directory, "TestWidget.ui")
+            ui_file = Path(directory, "TestWidget💥'\"​💥​.ui")
             ui_file.write_text(ui, encoding="utf-8")
 
             form_class, base_class = FreeCADGui.PySideUic.loadUiType(str(ui_file))

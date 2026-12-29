@@ -8,7 +8,7 @@
 #include <Base/Reader.h>
 #include <Base/Writer.h>
 #include <Mod/Fem/App/FemMesh.h>
-#include <Mod/Fem/App/FemMeshProperty.h>
+#include <Mod/Fem/App/PropertyFemMesh.h>
 #include "src/App/InitApplication.h"
 
 class FemMeshPropertyTest: public ::testing::Test

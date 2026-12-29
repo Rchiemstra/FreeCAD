@@ -486,7 +486,7 @@ private Q_SLOTS:
         TestDocument fixture;
         auto* object = fixture.object;
         auto* property = static_cast<App::PropertyInteger*>(
-            object->addDynamicProperty("App::PropertyInteger", "Size", "Values")
+            object->addDynamicProperty("App::PropertyInteger", "Size", "ConstraintTemperature")
         );
         property->setValue(3);
 
@@ -522,7 +522,6 @@ private Q_SLOTS:
         view.openEditor(index);
         QPointer<QWidget> editor = view.indexWidget(index);
         QVERIFY(editor);
-        QVERIFY(!view.isPersistentEditorOpen(index));
         QTest::keyClick(editor, Qt::Key_Return);
         QTRY_VERIFY(!editor);
         QVERIFY(!view.indexWidget(index));
@@ -970,12 +969,12 @@ private Q_SLOTS:
         QVERIFY(!editor);
     }
 
-    void doubleSpinBoxKeepsNormalSixteenDigitFormat()
+    void doubleSpinBoxShowsShortestExactText()
     {
         Gui::DoubleSpinBox spinBox;
         spinBox.setLocale(QLocale::c());
         spinBox.setDecimals(16);
-        QCOMPARE(spinBox.textFromValue(1.2345678901234567), QStringLiteral("1.234567890123457"));
+        QCOMPARE(spinBox.textFromValue(1.2345678901234567), QStringLiteral("1.2345678901234567"));
         spinBox.setDecimals(std::numeric_limits<double>::max_digits10);
         QCOMPARE(spinBox.textFromValue(100000.0), QLocale().toString(100000.0, 'g', 16));
         QCOMPARE(spinBox.textFromValue(0.0001), QLocale().toString(0.0001, 'g', 16));

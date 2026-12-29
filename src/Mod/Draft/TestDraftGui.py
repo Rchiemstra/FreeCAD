@@ -110,6 +110,8 @@ from drafttests.test_manual_input_gui import DraftGuiManualInput as DraftTestGui
 from drafttests.test_manual_input_gui import DraftGuiAutoGroup as DraftTestGuiAutoGroup
 from drafttests.test_lines_gui import DraftGuiLines as DraftTestGui06
 from drafttests.test_lines_gui import DraftGuiWireArrows as DraftTestGui07
+from drafttests.test_trimex_gui import DraftTrimexGui as DraftTestGui08
+from drafttests.test_hyperlink_gui import DraftGuiHyperlink as DraftTestGui09
 from drafttests.test_array import DraftArray as DraftTestGuiArray
 from drafttests.test_svg import DraftSVGProjectionRegression as DraftTestGuiProjection
 
@@ -125,5 +127,7 @@ True if DraftTestGui05 else False
 True if DraftTestGuiAutoGroup else False
 True if DraftTestGui06 else False
 True if DraftTestGui07 else False
+True if DraftTestGui08 else False
+True if DraftTestGui09 else False
 True if DraftTestGuiArray else False
 True if DraftTestGuiProjection else False

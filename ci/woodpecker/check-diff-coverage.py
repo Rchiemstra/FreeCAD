@@ -1576,7 +1576,7 @@ def functional_suites(
             "src/App/Transactions.cpp", "src/App/Transactions.h",
         })
         registered = registered_suites(tree / "Mod" / "Test" / "Init.py")
-        if "Document" in registered:
+        if "TestDocument" in registered:
             document_cases = (
                 "DocumentBasicCases",
                 "DocumentGroupCases",
@@ -1584,16 +1584,16 @@ def functional_suites(
             )
             if history_changed:
                 document_cases += ("UndoRedoCases",)
-            suites.extend((f"Document.{case}", False) for case in document_cases)
+            suites.extend((f"TestDocument.{case}", False) for case in document_cases)
         if history_changed and (tree / "bin" / "FreeCAD").is_file():
-            if "GuiDocument" not in registered_suites(tree / "Mod" / "Test" / "InitGui.py"):
-                raise RuntimeError("transaction GUI coverage suite is not registered: GuiDocument")
+            if "TestGuiDocument" not in registered_suites(tree / "Mod" / "Test" / "InitGui.py"):
+                raise RuntimeError("transaction GUI coverage suite is not registered: TestGuiDocument")
             replay_cases = (
                 "testNonStructuralCompatibilityUndoKeepsViewProvider",
                 "testStructuralCompatibilityRemovalUndoKeepsOneViewProvider",
                 "testFailedStructuralCompatibilityRemovalKeepsViewProvider",
             )
-            suites.extend((f"GuiDocument.TestGuiDocument.{case}", True) for case in replay_cases)
+            suites.extend((f"TestGuiDocument.TestGuiDocument.{case}", True) for case in replay_cases)
     property_editor = "src/Gui/propertyeditor/PropertyEditor.cpp"
     property_use_sources = {"src/App/DocumentObject.cpp", "src/App/DocumentObject.h", property_editor}
     if "lib/libFreeCADGui.so" in linked_outputs and changed and changed & property_use_sources:
@@ -1690,9 +1690,9 @@ def freecad_python_targets(
         source = Path(name)
         if name == "src/App/FreeCADInit.py":
             registered = registered_suites(build_dir / "Mod" / "Test" / "Init.py")
-            if "FreeCADInitTests" not in registered:
-                raise RuntimeError(f"no FreeCADInitTests suite registered for {name}")
-            registered = ["FreeCADInitTests"]
+            if "TestFreeCADInit" not in registered:
+                raise RuntimeError(f"no TestFreeCADInit suite registered for {name}")
+            registered = ["TestFreeCADInit"]
             built = build_dir / source
         elif name == "src/Mod/Mesh/App/MeshTestsApp.py":
             # MeshScripts flattens this resource, and its suite is registered
@@ -1817,7 +1817,7 @@ def run_freecad_python_coverage(
     ):
         executable = stage_multiconfig_runtime(build_dir, private / "multiconfig")
         runs.append((
-            "FreeCADInitTests", False, executable, "FreeCADInitTests-multiconfig", "Release",
+            "TestFreeCADInit", False, executable, "TestFreeCADInit-multiconfig", "Release",
         ))
     for suite, gui, executable, run_name, expected_config in runs:
         home = private / run_name

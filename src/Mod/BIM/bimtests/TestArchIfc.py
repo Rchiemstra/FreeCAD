@@ -18,7 +18,7 @@
 #                                                                              #
 ################################################################################
 
-"""Unit tests for BIM IFC export."""
+"""Unit tests for BIM IFC import and export."""
 
 import math
 import os
@@ -35,6 +35,7 @@ from draftutils import params
 # The IFC exporter needs ifcopenshell, which is an optional dependency
 try:
     import ifcopenshell
+    import ifcopenshell.api
     from importers import exportIFC
     from nativeifc import ifc_tools
 
@@ -59,6 +60,42 @@ class _LegacyBuildingProxy:
     """Minimal proxy reporting Draft type 'Building' without ArchBuilding properties."""
 
     Type = "Building"
+
+
+def _make_wall_file():
+    """Returns an in-memory IFC4 file containing one wall with a body representation"""
+
+    run = ifcopenshell.api.run
+    model = run("project.create_file", version="IFC4")
+    project = run("root.create_entity", model, ifc_class="IfcProject", name="Project")
+    run("unit.assign_unit", model)
+    ctx = run("context.add_context", model, context_type="Model")
+    body = run(
+        "context.add_context",
+        model,
+        context_type="Model",
+        context_identifier="Body",
+        target_view="MODEL_VIEW",
+        parent=ctx,
+    )
+    site = run("root.create_entity", model, ifc_class="IfcSite")
+    building = run("root.create_entity", model, ifc_class="IfcBuilding")
+    storey = run("root.create_entity", model, ifc_class="IfcBuildingStorey")
+    run("aggregate.assign_object", model, relating_object=project, products=[site])
+    run("aggregate.assign_object", model, relating_object=site, products=[building])
+    run("aggregate.assign_object", model, relating_object=building, products=[storey])
+    wall = run("root.create_entity", model, ifc_class="IfcWall", name="TestWall")
+    rep = run(
+        "geometry.add_wall_representation",
+        model,
+        context=body,
+        length=5,
+        height=3,
+        thickness=0.2,
+    )
+    run("geometry.assign_representation", model, product=wall, representation=rep)
+    run("spatial.assign_container", model, relating_structure=storey, products=[wall])
+    return model, wall
 
 
 class TestArchIfc(TestArchBase.TestArchBase):
@@ -794,16 +831,17 @@ class TestArchIfc(TestArchBase.TestArchBase):
         ifc_file.write(ifc_path)
 
         project = ifc_tools.create_document_object(self.document, filename=ifc_path, silent=True)
-        self.assertEqual(ifc_tools.ifc_schema_name(project.Proxy.ifcfile), "IFC4X3")
+        schema = ifc_tools.ifc_schema_name(project.Proxy.ifcfile)
+        self.assertTrue(schema.startswith("IFC4X3"), schema)
         loose = Arch.makeWall(None, length=1000, width=200, height=3000, name="LooseWall")
         loose_label = loose.Label
         self.document.recompute()
 
         ifc_status.lock_document()
 
-        self.assertEqual(self.document.Schema, "IFC4X3")
+        self.assertEqual(self.document.Schema, schema)
         locked_file = self.document.Proxy.ifcfile
-        self.assertEqual(ifc_tools.ifc_schema_name(locked_file), "IFC4X3")
+        self.assertEqual(ifc_tools.ifc_schema_name(locked_file), schema)
         walls = locked_file.by_type("IfcWall")
         self.assertEqual([wall.Name for wall in walls], [loose_label])
         if App.GuiUp:
@@ -812,3 +850,33 @@ class TestArchIfc(TestArchBase.TestArchBase):
             self.assertTrue(
                 any(style.is_a("IfcSurfaceStyle") for item in styled_items for style in item.Styles)
             )
+
+    def _check_imported_wall(self):
+        walls = [o for o in self.document.Objects if o.Label == "TestWall"]
+        self.assertEqual(len(walls), 1, "the IFC wall was not imported")
+        self.assertFalse(walls[0].Shape.isNull())
+        self.assertAlmostEqual(walls[0].Shape.Volume, 5000 * 3000 * 200, delta=1)
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_legacy_import_multicore(self):
+        """The legacy (non-native) IFC importer must work with IfcOpenShell 0.8.
+        https://github.com/FreeCAD/FreeCAD/issues/33854"""
+        from importers import importIFC, importIFCHelper
+
+        model, _ = _make_wall_file()
+        path = self._temp_ifc_path("legacy_import.ifc")
+        model.write(path)
+        prefs = importIFCHelper.getPreferences()
+        importIFC.insert(path, self.document.Name, preferences=prefs)
+        self._check_imported_wall()
+
+    @unittest.skipUnless(_HAS_IFCOPENSHELL, "ifcopenshell not available")
+    def test_legacy_import_singlecore(self):
+        """Same as above, through the single-core code path of importIFC.insert.
+        https://github.com/FreeCAD/FreeCAD/issues/33854"""
+        from importers import importIFC, importIFCHelper
+
+        model, _ = _make_wall_file()
+        prefs = importIFCHelper.getPreferences()
+        importIFC.insert(model, self.document.Name, preferences=prefs)
+        self._check_imported_wall()

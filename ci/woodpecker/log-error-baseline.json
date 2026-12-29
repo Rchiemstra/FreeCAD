@@ -24,7 +24,6 @@
     },
     "femtest": {
       "VTK ERR| vtkCompositeDataPipeline (0x<ADDR>): Algorithm vtkXMLMultiBlockDataReader(0x<ADDR>) returned failure for request: vtkInformation (0x<ADDR>)": 3,
-      "VTK ERR| vtkSmoothPolyDataFilter (0x<ADDR>): No data to smooth!": 2,
       "VTK ERR| vtkXMLDataParser (0x<ADDR>): Error parsing XML in stream at line 1, column 0, byte index 0: syntax error": 1,
       "VTK ERR| vtkXMLMultiBlockDataReader (0x<ADDR>): Error opening file /tmp/<TMP>": 6,
       "VTK ERR| vtkXMLMultiBlockDataReader (0x<ADDR>): Error parsing input file.  ReadXMLInformation aborting.": 1,

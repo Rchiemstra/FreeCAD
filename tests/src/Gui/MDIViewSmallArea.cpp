@@ -8,6 +8,7 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QEvent>
+#include <QLabel>
 #include <QMdiArea>
 #include <QMdiSubWindow>
 #include <QPoint>
@@ -142,6 +143,11 @@ TEST_F(MDIViewSmallArea, camSimulatorTracksSmallTabbedMdiAreaWithUsableControls)
     expectTracksTabbedMdiArea(view, [&] {
         const QRect panelInView(panel->mapTo(view, QPoint(0, 0)), panel->size());
         EXPECT_TRUE(view->rect().contains(panelInView));
+        auto* fps = panel->findChild<QLabel*>(QStringLiteral("fpsLabel"));
+        ASSERT_NE(fps, nullptr);
+        EXPECT_TRUE(fps->isHidden());
+        panel->setFps(60, true);
+        QApplication::processEvents();
         int buttons = 0;
         int sliders = 0;
         for (auto* control : panel->findChildren<QWidget*>(QString(), Qt::FindDirectChildrenOnly)) {
@@ -156,7 +162,9 @@ TEST_F(MDIViewSmallArea, camSimulatorTracksSmallTabbedMdiAreaWithUsableControls)
                 ++sliders;
             }
         }
-        EXPECT_EQ(buttons, 9);
+        EXPECT_EQ(buttons, 12);
+        panel->setFps(0, false);
+        EXPECT_TRUE(fps->isHidden());
         EXPECT_EQ(sliders, 1);
     });
 }

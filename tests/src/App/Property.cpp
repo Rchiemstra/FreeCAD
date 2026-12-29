@@ -146,6 +146,38 @@ TEST(Enumeration, SetEnumsVectorPreservesSelection)
     });
 }
 
+namespace
+{
+class DestructionCountingProperty: public App::PropertyInteger
+{
+public:
+    explicit DestructionCountingProperty(int& count)
+        : destroyed(count)
+    {}
+    ~DestructionCountingProperty() override
+    {
+        ++destroyed;
+    }
+
+private:
+    int& destroyed;
+};
+}  // namespace
+
+TEST(PropertyDestroy, propertyRemovedOnAnEndedThreadIsDeletedLater)
+{
+    int destroyed = 0;
+
+    std::thread remover([&destroyed] {
+        App::Property::destroy(new DestructionCountingProperty(destroyed));
+    });
+    remover.join();
+    EXPECT_EQ(destroyed, 0);
+
+    App::Property::deleteDestroyed();
+    EXPECT_EQ(destroyed, 1);
+}
+
 TEST(PropertyLink, TestSetValues)
 {
     App::PropertyLinkSubList prop;

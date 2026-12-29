@@ -352,6 +352,12 @@ class TestPreviewProxyHooks(unittest.TestCase):
     def tearDown(self):
         FreeCAD.closeDocument(self.document.Name)
 
+    def _makeInstancingObject(self):
+        obj, _ = _makePreviewObject(self.document, InstancingViewProvider)
+        # Drops the provider's own reference after tearDown() closed the document.
+        self.addCleanup(obj.ViewObject.Proxy.sharedNode.unref)
+        return obj
+
     def testAttachPreviewHookCanAddNodes(self):
         obj, _ = _makePreviewObject(self.document, TwoNodeViewProvider)
 
@@ -385,7 +391,7 @@ class TestPreviewProxyHooks(unittest.TestCase):
         self.assertGreater(obj.ViewObject.Proxy.updatePreviewCalls, callsBefore)
 
     def testInstancingArrangementReplacesDefaultNode(self):
-        obj, _ = _makePreviewObject(self.document, InstancingViewProvider)
+        obj = self._makeInstancingObject()
 
         obj.ViewObject.updatePreview()
         root = obj.ViewObject.PreviewRootNode
@@ -395,7 +401,7 @@ class TestPreviewProxyHooks(unittest.TestCase):
         self.assertEqual(root.getChild(0).getChild(1), root.getChild(1).getChild(1))
 
     def testInstanceTransformsAreDistinct(self):
-        obj, _ = _makePreviewObject(self.document, InstancingViewProvider)
+        obj = self._makeInstancingObject()
 
         obj.ViewObject.updatePreview()
         root = obj.ViewObject.PreviewRootNode
@@ -410,7 +416,7 @@ class TestPreviewProxyHooks(unittest.TestCase):
         self.assertEqual(translations[2], (20.0, 0.0, 0.0))
 
     def testRepeatedUpdatePreviewDoesNotAccumulateChildren(self):
-        obj, _ = _makePreviewObject(self.document, InstancingViewProvider)
+        obj = self._makeInstancingObject()
 
         obj.ViewObject.updatePreview()
         obj.ViewObject.updatePreview()

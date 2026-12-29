@@ -235,7 +235,7 @@ void ExpressionSpinBox::updateExpression()
         }
     }
     catch (const Base::Exception& e) {
-        showInvalidExpression(QString::fromLatin1(e.what()));
+        showInvalidExpression(QString::fromUtf8(e.what()));
     }
 }
 
@@ -248,7 +248,7 @@ void ExpressionSpinBox::setExpression(std::shared_ptr<Expression> expr)
         validateInput();
     }
     catch (const Base::Exception& e) {
-        showInvalidExpression(QString::fromLatin1(e.what()));
+        showInvalidExpression(QString::fromUtf8(e.what()));
     }
 }
 
@@ -647,12 +647,7 @@ QString DoubleSpinBox::textFromValue(double value) const
 {
     // Qt's default formatting acts weird with floats (e.g. 6.7876564999999998)
     // Using 'g' + 16 sig digs to keeps it clean and readable
-    const QString text = QLocale().toString(value, 'g', 16);
-    if (decimals() != std::numeric_limits<double>::max_digits10
-        || QLocale().toDouble(text) == value) {
-        return text;
-    }
-    return QLocale().toString(value, 'g', std::numeric_limits<double>::max_digits10);
+    return QLocale().toString(value, 'f', QLocale::FloatingPointShortest);
 }
 
 void DoubleSpinBox::resizeEvent(QResizeEvent* event)

@@ -22,7 +22,6 @@
  *                                                                         *
  ***************************************************************************/
 
-#include <QtConcurrentMap>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -396,9 +395,9 @@ void PropertyNormalList::transformGeometry(const Base::Matrix4D& mat)
         value = rot * value;
     });
 #else
-    QtConcurrent::blockingMap(_lValueList, [rot](Base::Vector3f& value) {
+    for (Base::Vector3f& value : _lValueList) {
         rot.multVec(value, value);
-    });
+    }
 #endif
 
     hasSetValue();

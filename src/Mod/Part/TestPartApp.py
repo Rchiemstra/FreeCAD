@@ -246,6 +246,9 @@ class PartGeometryConstructorErrors(unittest.TestCase):
             lambda: Part.Parabola(point, origin, origin),
             lambda: Part.Parabola(origin, origin, App.Vector(0, 0, 1)),
             lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(0, 0), v2(2, 0)),
+            lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+            lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(1, 0)),
             lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
             lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
         ):
@@ -268,6 +271,9 @@ class PartGeometryConstructorErrors(unittest.TestCase):
                     lambda: Part.Cone(origin, origin, point, App.Vector(1, 1, 0)),
                     lambda: Part.Parabola(point, origin, origin),
                     lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.Circle2d(v2(0, 0), v2(0, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(2, 0)),
+                    lambda: Part.Geom2d.ArcOfCircle2d(v2(0, 0), v2(1, 0), v2(1, 0)),
                     lambda: Part.Geom2d.Ellipse2d(v2(0, 0), v2(1, 0), v2(2, 0)),
                     lambda: Part.Geom2d.Hyperbola2d(v2(0, 0), v2(1, 0), v2(1, 0)),
                 ):
@@ -1640,6 +1646,56 @@ class PartBOPTestContainer(unittest.TestCase):
         bp = BOPFeatures.BOPFeatures(self.Doc)
         fuse = bp.make_multi_common([cyl.Name, box.Name])
         self.assertEqual(part, fuse.getParent())
+
+    def testMakeCutWithBodyBaseFeature(self):
+        # An object used as a PartDesign Body's BaseFeature reports the Body
+        # as its parent, but the Body neither lists it in Group nor accepts
+        # Part features. The boolean must not try to move anything into it.
+        box = self.Doc.addObject("Part::Box", "Box")
+        cyl = self.Doc.addObject("Part::Cylinder", "Cylinder")
+        body = self.Doc.addObject("PartDesign::Body", "Body")
+        body.BaseFeature = box
+        self.Doc.recompute()
+        from BOPTools import BOPFeatures
+
+        bp = BOPFeatures.BOPFeatures(self.Doc)
+        cut = bp.make_cut([cyl.Name, box.Name])
+        self.assertIsNone(cut.getParent())
+        self.assertEqual(box, body.BaseFeature)
+
+    def testMakeCutWithBodyBaseFeatureAndGroup(self):
+        box = self.Doc.addObject("Part::Box", "Box")
+        cyl = self.Doc.addObject("Part::Cylinder", "Cylinder")
+        part = self.Doc.addObject("App::Part", "Part")
+        part.addObject(box)
+        body = self.Doc.addObject("PartDesign::Body", "Body")
+        body.BaseFeature = cyl
+        self.Doc.recompute()
+        from BOPTools import BOPFeatures
+
+        bp = BOPFeatures.BOPFeatures(self.Doc)
+        cut = bp.make_cut([box.Name, cyl.Name])
+        self.assertEqual(part, cut.getParent())
+        self.assertEqual(cyl, body.BaseFeature)
+
+    def testMakeCutWithBaseFeatureInPart(self):
+        # The input is held by an App::Part and is also a Body's BaseFeature.
+        # getParent() may return the Body (first in InList), but the result
+        # must go into the Part, the group that actually holds the input.
+        box = self.Doc.addObject("Part::Box", "Box")
+        cyl = self.Doc.addObject("Part::Cylinder", "Cylinder")
+        body = self.Doc.addObject("PartDesign::Body", "Body")
+        body.BaseFeature = box
+        self.Doc.recompute()
+        part = self.Doc.addObject("App::Part", "Part")
+        part.addObject(box)
+        self.Doc.recompute()
+        from BOPTools import BOPFeatures
+
+        bp = BOPFeatures.BOPFeatures(self.Doc)
+        cut = bp.make_cut([box.Name, cyl.Name])
+        self.assertEqual(part, cut.getParent())
+        self.assertEqual(box, body.BaseFeature)
 
     def tearDown(self):
         FreeCAD.closeDocument(self.Doc.Name)

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-
-from __future__ import annotations
+# SPDX-FileNotice: Part of the FreeCAD project.
 
 from typing import Any, Final
 
@@ -40,7 +39,6 @@ class AssemblyObject(Part):
         -2 if redundant constraints.
         -7 if joint relation validation could not run or returned an invalid result.
         """
-        ...
 
     @constmethod
     def generateSimulation(self, simulationObject: DocumentObject, checkpoint=None, /) -> int:
@@ -64,7 +62,6 @@ class AssemblyObject(Part):
         -1 if solver error,
         -2 if redundant constraints.
         """
-        ...
 
     @constmethod
     def updateForFrame(self, index: int, /) -> None:
@@ -76,12 +73,10 @@ class AssemblyObject(Part):
 
         Returns: None
         """
-        ...
 
     @constmethod
     def numberOfFrames(self) -> int:
         """Return Number of frames"""
-        ...
 
     @constmethod
     def updateSolveStatus(self) -> Any:
@@ -94,7 +89,6 @@ class AssemblyObject(Part):
         Args: None
 
         Returns: None"""
-        ...
 
     @constmethod
     def undoSolve(self) -> Any:
@@ -103,21 +97,18 @@ class AssemblyObject(Part):
         undoSolve()
 
         Returns: None"""
-        ...
 
     @constmethod
     def ensureIdentityPlacements(self) -> None:
         """
         Makes sure that LinkGroups or sub-assemblies have identity placements.
         """
-        ...
 
     @constmethod
     def clearUndo(self) -> None:
         """
         Clear the registered undo positions.
         """
-        ...
 
     @constmethod
     def isPartConnected(self, obj: DocumentObject, /) -> bool:
@@ -125,7 +116,6 @@ class AssemblyObject(Part):
         Check if a part is connected to the ground through joints.
         Returns: True if part is connected to ground.
         """
-        ...
 
     @constmethod
     def isJointConnectingPartToGround(self, joint: DocumentObject, prop_name: str, /) -> Any:
@@ -138,7 +128,6 @@ class AssemblyObject(Part):
 
         Returns: True if part is connected to ground.
         """
-        ...
 
     @constmethod
     def isPartGrounded(self, obj: DocumentObject, /) -> Any:
@@ -150,7 +139,6 @@ class AssemblyObject(Part):
 
         Returns: True if part has grounded joint.
         """
-        ...
 
     @constmethod
     def exportAsASMT(self, file_name: str, /) -> None:
@@ -160,7 +148,6 @@ class AssemblyObject(Part):
         Args:
         - fileName: The name of the file where the ASMT will be exported.
         """
-        ...
 
     @constmethod
     def exportAsWebotsPROTO(self, file_name: str, /) -> None:
@@ -186,6 +173,5 @@ class AssemblyObject(Part):
         Returns:
             A list of App.DocumentObject instances representing the downstream parts.
         """
-        ...
     Joints: Final[list]
     """A list of all joints this assembly has."""

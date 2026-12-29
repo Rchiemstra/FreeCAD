@@ -562,7 +562,11 @@ void Command::_invoke(int id, bool disablelog)
     catch (Base::Exception& e) {
         e.reportException();
         // Pop-up a dialog for FreeCAD-specific exceptions
-        QMessageBox::critical(Gui::getMainWindow(), QObject::tr("Exception"), QLatin1String(e.what()));
+        QMessageBox::critical(
+            Gui::getMainWindow(),
+            QObject::tr("Exception"),
+            QString::fromUtf8(e.what())
+        );
     }
     catch (const XERCES_CPP_NAMESPACE::XMLException& e) {
         char* message = XERCES_CPP_NAMESPACE::XMLString::transcode(e.getMessage());
@@ -899,7 +903,11 @@ void Command::_runCommand(const char* file, int line, DoCmd_Type eType, const ch
         Gui::Application::Instance->macroManager()->addLine(MacroManager::Gui, sCmd);
     }
     else {
-        Gui::Application::Instance->macroManager()->addLine(MacroManager::App, sCmd);
+        Gui::MacroManager* macroManager = Gui::Application::Instance->macroManager();
+        if (macroManager) {
+            // in certain testing conditions, there may not be a macromanager
+            macroManager->addLine(MacroManager::App, sCmd);
+        }
     }
 
     PyObject* result = runPythonCommand(sCmd, PythonCommandMode::File);
@@ -1280,7 +1288,11 @@ int GroupCommand::addCommand(Command* cmd, bool reg)
 {
     cmds.emplace_back(cmd, cmds.size());
     if (cmd && reg) {
-        Application::Instance->commandManager().addCommand(cmd);
+        // When the name is already taken, the manager keeps the first command and deletes this one.
+        const std::string name = cmd->getName();
+        auto& commandManager = Application::Instance->commandManager();
+        commandManager.addCommand(cmd);
+        cmds.back().first = commandManager.getCommandByName(name.c_str());
     }
     return (int)cmds.size() - 1;
 }
@@ -1310,7 +1322,7 @@ Action* GroupCommand::createAction()
     pcAction->setExclusive(isExclusive());
     pcAction->setCheckable(isCheckable());
     pcAction->setRememberLast(doesRememberLast());
-    pcAction->setWhatsThis(QString::fromLatin1(sWhatsThis));
+    pcAction->setWhatsThis(QString::fromUtf8(sWhatsThis));
 
     for (auto& v : cmds) {
         if (!v.first) {
@@ -2172,6 +2184,10 @@ void CommandManager::addCommand(Command* pCom)
     if (cmd) {
         if (FC_LOG_INSTANCE.isEnabled(FC_LOGLEVEL_LOG)) {
             FC_ERR("duplicate command " << pCom->getName());
+        }
+        // The manager owns every command it is given, also the ones it refuses.
+        if (cmd != pCom) {
+            delete pCom;
         }
         return;
     }

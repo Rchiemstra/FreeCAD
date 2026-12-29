@@ -903,13 +903,13 @@ protected:
     SelectionChanges CurrentPreselection;
 
     Gui::SelectionGate* ActiveGate {nullptr};
-    ResolveMode gateResolve;
+    ResolveMode gateResolve {ResolveMode::OldStyleElement};
 
     int logDisabled {0};
     bool logHasSelection {false};
     bool clarifySelectionActive {false};
 
-    SelectionStyle selectionStyle;
+    SelectionStyle selectionStyle {SelectionStyle::NormalSelection};
     std::deque<SelectionChanges> NotificationQueue;
     bool Notifying {false};
 };

@@ -51,7 +51,8 @@ def open(filename):
     FreeCAD.setActiveDocument(doc.Name)
     insert(filename, doc.Name, singledoc=None)
     del FreeCAD.IsOpeningIFC
-    QtCore.QTimer.singleShot(100, unset_modified)
+    if FreeCAD.GuiUp:
+        QtCore.QTimer.singleShot(100, unset_modified)
     return doc
 
 
@@ -85,10 +86,12 @@ def insert(
         singledoc = PARAMS.GetBool("SingleDoc", True)
     if singledoc:
         prj_obj = ifc_tools.convert_document(document, filename, shapemode, strategy)
-        QtCore.QTimer.singleShot(100, toggle_lock_on)
+        if FreeCAD.GuiUp:
+            QtCore.QTimer.singleShot(100, toggle_lock_on)
     else:
         prj_obj = ifc_tools.create_document_object(document, filename, shapemode, strategy)
-        QtCore.QTimer.singleShot(100, toggle_lock_off)
+        if FreeCAD.GuiUp:
+            QtCore.QTimer.singleShot(100, toggle_lock_off)
     if PARAMS.GetBool("LoadOrphans", True):
         ifc_tools.load_orphans(prj_obj)
     if not silent and PARAMS.GetBool("LoadMaterials", False):

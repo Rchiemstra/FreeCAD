@@ -508,6 +508,9 @@ TEST(PartSignalExceptionDeathTest, segvHandlerDiagnosticPrecedesAbort)
 
 TEST(PartSignalExceptionDeathTest, segvHandlerRecoversInsideOccTryBlock)
 {
+# if defined(__SANITIZE_THREAD__)
+    GTEST_SKIP() << "OCCT allocates its signal object inside the handler";
+# endif
     EXPECT_EXIT(
         recoverFromSegvInsideOccTryBlock(),
         ::testing::ExitedWithCode(0),

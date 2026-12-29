@@ -33,8 +33,8 @@ INVENTORY_HEADER = (
     "exception rationale",
 )
 # The joint editor no longer aborts a tree auto-transaction.
-EXPECTED_ROW_COUNT = 903
-EXPECTED_PATH_COUNT = 372
+EXPECTED_ROW_COUNT = 899
+EXPECTED_PATH_COUNT = 371
 CANDIDATE_DRIFT_LINES = 50
 
 PRIVATE_CALL_NAMES = frozenset(

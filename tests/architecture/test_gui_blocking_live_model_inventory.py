@@ -3243,12 +3243,12 @@ class RepositoryInventoryTests(unittest.TestCase):
         for path, line, category in (
             ("src/Mod/CAM/Gui/Command.cpp", 123, "live-app-dereference"),
             # Alias edit. The recompute on the next line is requestDocumentRecompute.
-            ("src/Mod/Spreadsheet/Gui/SpreadsheetView.cpp", 441, "live-app-dereference"),
+            ("src/Mod/Spreadsheet/Gui/SpreadsheetView.cpp", 450, "live-app-dereference"),
             # Decoded executable GUI command wrappers still carry both categories.
-            ("src/Mod/TechDraw/Gui/Command.cpp", 538, "live-app-dereference"),
-            ("src/Mod/TechDraw/Gui/Command.cpp", 538, "direct-recompute"),
-            ("src/Mod/TechDraw/Gui/Command.cpp", 1177, "live-app-dereference"),
-            ("src/Mod/TechDraw/Gui/Command.cpp", 1177, "direct-recompute"),
+            ("src/Mod/TechDraw/Gui/Command.cpp", 605, "live-app-dereference"),
+            ("src/Mod/TechDraw/Gui/Command.cpp", 605, "direct-recompute"),
+            ("src/Mod/TechDraw/Gui/Command.cpp", 1244, "live-app-dereference"),
+            ("src/Mod/TechDraw/Gui/Command.cpp", 1244, "direct-recompute"),
         ):
             self._assert_site(path, line, category)
 
@@ -3256,7 +3256,7 @@ class RepositoryInventoryTests(unittest.TestCase):
         # Netgen, Spreadsheet, FileHandler, and PartDesign task recomputes go
         # through requestDocumentRecompute. These wrappers still decode as
         # direct-recompute.
-        for path, lines in (("src/Mod/TechDraw/Gui/Command.cpp", (538, 1177)),):
+        for path, lines in (("src/Mod/TechDraw/Gui/Command.cpp", (605, 1244)),):
             for line in lines:
                 self._assert_site(path, line, "direct-recompute")
 
@@ -3264,15 +3264,17 @@ class RepositoryInventoryTests(unittest.TestCase):
         self._assert_site("src/Gui/ViewProviderAnnotation.h", 76, "update-data-provider")
 
     def test_python_thread_wait_found(self) -> None:
-        self._assert_site("src/Mod/CAM/Path/Main/Gui/Camotics.py", 151, "thread-waits")
+        self._assert_statement_site(
+            "src/Mod/OpenSCAD/OpenSCADUtils.py", "p.wait()", "thread-waits"
+        )
 
     def test_python_thread_join_waits_found(self) -> None:
-        self._assert_site("src/Mod/Fem/femsolver/run.py", 193, "thread-waits")
-        self._assert_site("src/Mod/Fem/femsolver/run.py", 435, "thread-waits")
+        self._assert_site("src/Mod/Fem/femsolver/run.py", 196, "thread-waits")
+        self._assert_site("src/Mod/Fem/femsolver/run.py", 438, "thread-waits")
         self._assert_site("src/Mod/Fem/femsolver/task.py", 143, "thread-waits")
 
     def test_python_live_dereference_found(self) -> None:
-        self._assert_site("src/Mod/CAM/Path/Base/Gui/GetPoint.py", 136, "live-app-dereference")
+        self._assert_site("src/Mod/CAM/Path/Base/Gui/GetPoint.py", 134, "live-app-dereference")
 
     def test_python_recompute_found(self) -> None:
         self._assert_site(
@@ -3281,7 +3283,7 @@ class RepositoryInventoryTests(unittest.TestCase):
 
     def test_python_process_events_found(self) -> None:
         self._assert_site(
-            "src/Mod/CAM/Path/Post/Gui/DlgPostProcess.py", 667, "process-events-polling"
+            "src/Mod/CAM/Path/Post/Gui/DlgPostProcess.py", 669, "process-events-polling"
         )
 
     def test_python_observer_callback_found(self) -> None:
@@ -3292,10 +3294,10 @@ class RepositoryInventoryTests(unittest.TestCase):
     def test_python_active_document_method_sites_found(self) -> None:
         for path, line in (
             ("src/Mod/CAM/Path/Op/Gui/Custom.py", 132),
-            ("src/Mod/CAM/Path/Dressup/Gui/ZCorrect.py", 327),
-            ("src/Mod/CAM/Path/Post/Gui/DlgPostProcess.py", 1337),
-            ("src/Mod/CAM/Path/Main/Gui/Camotics.py", 86),
-            ("src/Mod/CAM/Path/Main/Gui/Job.py", 1219),
+            ("src/Mod/CAM/Path/Dressup/Gui/ZCorrect.py", 329),
+            ("src/Mod/CAM/Path/Post/Gui/DlgPostProcess.py", 1335),
+            ("src/Mod/CAM/Path/Dressup/Gui/ZCorrect.py", 349),
+            ("src/Mod/CAM/Path/Main/Gui/Job.py", 1346),
         ):
             self._assert_site(path, line, "live-app-dereference")
 
@@ -3309,7 +3311,7 @@ class RepositoryInventoryTests(unittest.TestCase):
     def test_do_command_command_string_sites_found(self) -> None:
         self._assert_site("src/Mod/CAM/Path/Dressup/Gui/AxisMap.py", 305, "live-app-dereference")
         self._assert_site("src/Mod/CAM/Path/Dressup/Gui/DogboneII.py", 252, "live-app-dereference")
-        self._assert_site("src/Mod/CAM/Path/Main/Gui/Inspect.py", 398, "live-app-dereference")
+        self._assert_site("src/Mod/CAM/Path/Main/Gui/Inspect.py", 425, "live-app-dereference")
 
     def test_draft_bim_scope_entries_present(self) -> None:
         scope = scanner.scope_entries(REPOSITORY_ROOT)
@@ -3908,8 +3910,8 @@ importlib.import_module(name)
             ("src/Mod/Draft/draftviewproviders/view_base.py", 191),
             ("src/Mod/Fem/femviewprovider/view_mesh_shape.py", 57),
             ("src/Mod/BIM/nativeifc/ifc_viewproviders.py", 66),
-            ("src/Mod/BIM/ArchBuildingPart.py", 995),
-            ("src/Mod/BIM/ArchStructure.py", 1491),
+            ("src/Mod/BIM/ArchBuildingPart.py", 992),
+            ("src/Mod/BIM/ArchStructure.py", 1644),
         ):
             self._assert_site(path, line, "update-data-provider")
 

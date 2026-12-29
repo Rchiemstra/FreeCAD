@@ -133,3 +133,17 @@ class TestGeomFillSurface(unittest.TestCase):
             with self.subTest(fill_type=fill_type):
                 face = self.make_fill(objects, (0, 1), fill_type=fill_type)
                 self.assertLess(abs(face.Area - 12 * math.pi), 1e-3)
+
+    def test_reversed_list_starts_empty(self):
+        surface = self.doc.addObject("Surface::GeomFillSurface", "Surface")
+        self.assertEqual(tuple(surface.ReversedList), ())
+
+    def test_surplus_legacy_orientation_flag_is_removed(self):
+        surface = self.doc.addObject("Surface::GeomFillSurface", "Surface")
+        edge1 = self.doc.addObject("PartDesign::Feature", "Edge1")
+        edge2 = self.doc.addObject("PartDesign::Feature", "Edge2")
+        surface.BoundaryList = [(edge1, ["Edge1"]), (edge2, ["Edge1"])]
+
+        surface.ReversedList = [True, False, True]
+
+        self.assertEqual(tuple(surface.ReversedList), (True, False))

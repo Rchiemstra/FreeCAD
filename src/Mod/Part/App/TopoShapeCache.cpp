@@ -41,7 +41,7 @@ bool ShapeRelationKey::operator<(const ShapeRelationKey& other) const
 
 TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int index)
 {
-    TopoShape ts;
+    const auto& subShape = shapes.FindKey(index);
 
     std::shared_ptr<TopoShapeCache> parentCache;
     std::shared_ptr<TopoShapeCache> parentParentCache;
@@ -59,43 +59,20 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
         parentHasher = parent.Hasher;
     }
 
-    {
-        std::lock_guard lock(owner->cacheMutex);
-        if (int(topoShapes.size()) >= index) {
-            ts = topoShapes[index - 1];
-        }
-    }
-
-    if (ts.isNull()) {
-        ts = shapes.FindKey(index);
-        ts.initCache()->setSubLocation(ts._Shape.Location());
-    }
-
-    if (ts._Shape.IsEqual(parentCache->shape)) {
+    if (subShape.IsEqual(parentCache->shape)) {
         return parent;
     }
 
-    TopoShape res(ts);
-    res.Tag = parentTag;
-    res.Hasher = parentHasher;
+    TopoShape res(subShape, parentTag, parentHasher);
+    res.initCache()->setSubLocation(subShape.Location());
 
     if (!parentShape.Location().IsIdentity()) {
-        res.setShape(TopoShape::moved(res._Shape, parentShape.Location()), false);
+        res.setShape(TopoShape::moved(subShape, parentShape.Location()), false);
     }
 
-    if (auto elementMap = ts._cache->getElementMap()) {
-        res.resetElementMap(elementMap);
-    }
-    else if (parentParentCache) {
-        // If no cachedElementMap exists, we use _parentCache for
-        // delayed generation of sub element map so that we don't need
-        // to always generate a full map whenever we return a sub
-        // shape.  To simplify the mapping and avoid circular
-        // dependency, we do not chain parent and grandparent.
-        // Instead, we always use the cache from the top parent. And to
-        // make it work, we must accumulate the TopLoc_Location along
-        // the lineage, which is required for OCCT shape mapping to
-        // work.
+    if (parentParentCache) {
+        // Use the top parent's cache for deferred element mapping to avoid
+        // chaining caches. Accumulate the intervening locations for OCCT.
         //
         // Cache::subLocation is shared and only contains the location
         // in the direct parent shape, while TopoShape::_subLocation is
@@ -108,30 +85,17 @@ TopoShape TopoShapeCache::Ancestry::_getTopoShape(const TopoShape& parent, int i
         res._parentCache = owner->shared_from_this();
     }
 
-    // the subelement doesn't have an element map, lets find it by mapping the parent shape onto the
-    // subelement.
-    if (res.elementMap(false) == 0 && res._parentCache->hasElementMap()) {
+    if (res._parentCache->hasElementMap()) {
         res.flushElementMap();
     }
 
     return res;
 }
 
-
-void TopoShapeCache::Ancestry::clear()
-{
-    topoShapes.clear();
-}
-
 TopoShape TopoShapeCache::Ancestry::getTopoShape(const TopoShape& parent, int index)
 {
-    TopoShape res;
     if (index <= 0 || index > shapes.Extent()) {
-        return res;
-    }
-    {
-        std::lock_guard lock(owner->cacheMutex);
-        topoShapes.resize(shapes.Extent());
+        return {};
     }
     return _getTopoShape(parent, index);
 }
@@ -141,10 +105,6 @@ std::vector<TopoShape> TopoShapeCache::Ancestry::getTopoShapes(const TopoShape& 
     int count = shapes.Extent();
     std::vector<TopoShape> res;
     res.reserve(count);
-    {
-        std::lock_guard lock(owner->cacheMutex);
-        topoShapes.resize(count);
-    }
     for (int i = 1; i <= count; ++i) {
         res.push_back(_getTopoShape(parent, i));
     }
@@ -244,12 +204,8 @@ void TopoShapeCache::setElementMap(const Data::ElementMapPtr& elementMap)
 {
     auto previous = elementMap;  // released after the lock
     std::lock_guard lock(cacheMutex);
-    if (cachedElementMap != elementMap) {
-        cachedElementMap.swap(previous);
-        for (auto& info : shapeAncestryCache) {
-            info.clear();
-        }
-    }
+    // Subshapes are rebuilt on demand. Only the geometry ancestry is cached.
+    cachedElementMap.swap(previous);
     subLocation.Identity();
 }
 
@@ -263,14 +219,6 @@ void TopoShapeCache::setSubLocation(const TopLoc_Location& location)
 {
     std::lock_guard lock(cacheMutex);
     subLocation = location;
-}
-
-void TopoShapeCache::clearSubShapes()
-{
-    std::lock_guard lock(cacheMutex);
-    for (auto& info : shapeAncestryCache) {
-        info.clear();
-    }
 }
 
 TopoShapeCache::Ancestry& TopoShapeCache::getAncestry(TopAbs_ShapeEnum type)

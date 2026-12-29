@@ -92,7 +92,8 @@ SoPreviewShape::SoPreviewShape()
     polygonOffset->styles = SoPolygonOffset::FILLED;
 
     auto* lineMaterial = new SoMaterial;
-    lineMaterial->diffuseColor.connectFrom(&color);
+    // Same field type as the source, so Coin needs no converter for this connection.
+    lineMaterial->diffuseColor.connectFrom(&material->diffuseColor);
     lineMaterial->transparency = 0.0f;
 
     auto* lineSep = new SoSeparator;

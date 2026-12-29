@@ -1,31 +1,30 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-FileCopyrightText: 2002 Jürgen Riegel
+// SPDX-FileNotice: Part of the FreeCAD project.
 
-/***************************************************************************
- *   Copyright (c) 2002 Jürgen Riegel <juergen.riegel@web.de>              *
- *                                                                         *
- *   This file is part of the FreeCAD CAx development system.              *
- *                                                                         *
- *   This library is free software; you can redistribute it and/or         *
- *   modify it under the terms of the GNU Library General Public           *
- *   License as published by the Free Software Foundation; either          *
- *   version 2 of the License, or (at your option) any later version.      *
- *                                                                         *
- *   This library  is distributed in the hope that it will be useful,      *
- *   but WITHOUT ANY WARRANTY; without even the implied warranty of        *
- *   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the         *
- *   GNU Library General Public License for more details.                  *
- *                                                                         *
- *   You should have received a copy of the GNU Library General Public     *
- *   License along with this library; see the file COPYING.LIB. If not,    *
- *   write to the Free Software Foundation, Inc., 59 Temple Place,         *
- *   Suite 330, Boston, MA  02111-1307, USA                                *
- *                                                                         *
- ***************************************************************************/
+/******************************************************************************
+ *                                                                            *
+ *   FreeCAD is free software: you can redistribute it and/or modify          *
+ *   it under the terms of the GNU Lesser General Public License as           *
+ *   published by the Free Software Foundation, either version 2.1            *
+ *   of the License, or (at your option) any later version.                   *
+ *                                                                            *
+ *   FreeCAD is distributed in the hope that it will be useful,               *
+ *   but WITHOUT ANY WARRANTY; without even the implied warranty              *
+ *   of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.                  *
+ *   See the GNU Lesser General Public License for more details.              *
+ *                                                                            *
+ *   You should have received a copy of the GNU Lesser General Public         *
+ *   License along with FreeCAD. If not, see https://www.gnu.org/licenses     *
+ *                                                                            *
+ ******************************************************************************/
 
 #include <cassert>
 #include <array>
+#include <mutex>
 #include <optional>
 #include <tuple>
+#include <vector>
 
 #include <atomic>
 #include <Base/Tools.h>
@@ -329,7 +328,37 @@ namespace
 // removes the property. Sharing this state between document lanes lets one
 // lane drain and delete a property that another lane still has on its call
 // stack. Keep the queue and the active-callback depth with their owner thread.
-thread_local std::vector<Property*> removedProperties;
+//
+// A thread can end while its queue still holds properties. Destroying them there
+// could wait for the Python lock during thread exit, so they are handed over and
+// the next document close destroys them.
+struct EndedThreadProperties
+{
+    std::mutex mutex;
+    std::vector<Property*> properties;
+};
+
+EndedThreadProperties& endedThreadProperties()
+{
+    // Never destroyed, because a thread may end after the static objects are gone.
+    static auto* instance = new EndedThreadProperties;
+    return *instance;
+}
+
+struct RemovedPropertyQueue: std::vector<Property*>
+{
+    ~RemovedPropertyQueue()
+    {
+        if (empty()) {
+            return;
+        }
+        auto& ended = endedThreadProperties();
+        const std::lock_guard<std::mutex> lock(ended.mutex);
+        ended.properties.insert(ended.properties.end(), begin(), end());
+    }
+};
+
+thread_local RemovedPropertyQueue removedProperties;
 thread_local int propertyCleanerDepth = 0;
 }  // namespace
 
@@ -396,6 +425,24 @@ void Property::destroy(Property* p)
 
         PropertyCleaner::add(p);
     }
+}
+
+void Property::deleteDestroyed()
+{
+    PropertyCleaner guard(nullptr);
+    if (propertyCleanerDepth > 1) {
+        // A property callback is still active on this thread.
+        return;
+    }
+
+    auto& ended = endedThreadProperties();
+    const std::lock_guard<std::mutex> lock(ended.mutex);
+    removedProperties.insert(
+        removedProperties.end(),
+        ended.properties.begin(),
+        ended.properties.end()
+    );
+    ended.properties.clear();
 }
 
 bool Property::enableNotify(bool enable)

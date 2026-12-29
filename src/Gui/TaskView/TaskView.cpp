@@ -29,6 +29,7 @@
 #include <QLineEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -941,8 +942,8 @@ void TaskView::setShownTaskInfo(TaskIndex index)
 
     setCurrentIndex(index);
 
-    if (isIndexValid(initIndex)) {
-        if (auto dialog = taskInfos[initIndex].ActiveDialog; dialog && initIndex != index) {
+    if (isIndexValid(initIndex) && initIndex != index) {
+        if (auto dialog = taskInfos[initIndex].ActiveDialog) {
             Gui::Selection().rmvSelectionGate();
             dialog->deactivate();
         }
@@ -1017,60 +1018,54 @@ void finishDetachedDialog(
 
 void TaskView::accept(App::Document* doc)
 {
-    auto foundTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
-    if (foundTaskInfo == taskInfos.end() || !foundTaskInfo->ActiveDialog) {  // Protect against segfaults due to out-of-order deletions
-        Base::Console().warning("ActiveDialog was null in call to TaskView::accept()\n");
-        return;
-    }
-
-    QPointer<TaskDialog> activeDialog = foundTaskInfo->ActiveDialog;
-    QPointer<TaskEditControl> activeCtrl = foundTaskInfo->ActiveCtrl;
-    TaskPanel* taskPanel = foundTaskInfo->taskPanel;
-
-    // Make sure that if 'accept' calls 'closeDialog' the deletion is postponed until
-    // the dialog leaves the 'accept' method
-    activeDialog->setProperty("taskview_accept_or_reject", true);
-    bool success = activeDialog->accept();
-
-    foundTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
-    if (foundTaskInfo == taskInfos.end() || !foundTaskInfo->ActiveDialog
-        || foundTaskInfo->ActiveDialog != activeDialog) {
-        finishDetachedDialog(activeDialog, activeCtrl, taskPanel);
-        return;
-    }
-
-    foundTaskInfo->ActiveDialog->setProperty("taskview_accept_or_reject", QVariant());
-    if (success || foundTaskInfo->ActiveDialog->property("taskview_remove_dialog").isValid()) {
-        removeDialog(doc);
-    }
+    handleAcceptOrReject(doc, true);
 }
 
 void TaskView::reject(App::Document* doc)
 {
-    auto foundTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
-    if (foundTaskInfo == taskInfos.end() || !foundTaskInfo->ActiveDialog) {  // Protect against segfaults due to out-of-order deletions
-        Base::Console().warning("ActiveDialog was null in call to TaskView::reject()\n");
+    handleAcceptOrReject(doc, false);
+}
+
+void TaskView::handleAcceptOrReject(App::Document* doc, bool acceptDialog)
+{
+    QPointer<TaskDialog> taskDialog = dialog(doc);
+    if (!taskDialog) {
+        Base::Console().warning(
+            "ActiveDialog was null in call to TaskView::{}()\n",
+            acceptDialog ? "accept" : "reject"
+        );
+        return;
+    }
+    if (taskDialog->property("taskview_accept_or_reject").toBool()) {
         return;
     }
 
-    QPointer<TaskDialog> activeDialog = foundTaskInfo->ActiveDialog;
+    auto foundTaskInfo = std::ranges::find_if(taskInfos, [&taskDialog](const TaskInfo& info) {
+        return info.ActiveDialog == taskDialog;
+    });
+    if (foundTaskInfo == taskInfos.end()) {
+        return;
+    }
     QPointer<TaskEditControl> activeCtrl = foundTaskInfo->ActiveCtrl;
     TaskPanel* taskPanel = foundTaskInfo->taskPanel;
 
-    // Make sure that if 'reject' calls 'closeDialog' the deletion is postponed until
-    // the dialog leaves the 'reject' method
-    activeDialog->setProperty("taskview_accept_or_reject", true);
-    bool success = activeDialog->reject();
-
-    foundTaskInfo = std::ranges::find(taskInfos, doc, &TaskInfo::Document);
-    if (foundTaskInfo == taskInfos.end() || !foundTaskInfo->ActiveDialog
-        || foundTaskInfo->ActiveDialog != activeDialog) {
-        finishDetachedDialog(activeDialog, activeCtrl, taskPanel);
+    bool success;
+    {
+        auto clearAcceptOrReject = qScopeGuard([&taskDialog]() {
+            if (taskDialog) {
+                taskDialog->setProperty("taskview_accept_or_reject", QVariant());
+            }
+        });
+        // Defer closeDialog() until the active dialog's accept or reject handler returns.
+        taskDialog->setProperty("taskview_accept_or_reject", true);
+        success = acceptDialog ? taskDialog->accept() : taskDialog->reject();
+    }
+    // The handler may have removed the task info, for example by closing the document.
+    if (taskDialog != dialog(doc)) {
+        finishDetachedDialog(taskDialog, activeCtrl, taskPanel);
         return;
     }
-
-    foundTaskInfo->ActiveDialog->setProperty("taskview_accept_or_reject", QVariant());
-    if (success || foundTaskInfo->ActiveDialog->property("taskview_remove_dialog").isValid()) {
+    if (taskDialog && (success || taskDialog->property("taskview_remove_dialog").isValid())) {
         removeDialog(doc);
     }
 }

@@ -25,18 +25,18 @@
 
 # Base system tests
 FreeCAD.__unit_test__ += [
-    "BaseTests",
-    "FreeCADInitTests",
-    "UnitTests",
-    "Document",
+    "TestBase",
+    "TestFreeCADInit",
+    "TestUnits",
+    "TestDocument",
     "TestExpressionDiagnostics",
     "TestLinkArrayTransactions",
     "TestLinkSuppression",
     "TestIntPairList",
-    "Metadata",
-    "Recompute",
-    "StringHasher",
-    "UnicodeTests",
+    "TestMetadata",
+    "TestRecompute",
+    "TestStringHasher",
+    "TestUnicode",
     "TestPythonSyntax",
     "TestCrashReporter",
 ]

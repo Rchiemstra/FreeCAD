@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+# SPDX-FileNotice: Part of the FreeCAD project.
 
 import importlib
 import inspect
@@ -11,8 +12,6 @@ import unittest
 import CAMTests.cam_test_modules
 
 _EXCLUDE_MODULES = {
-    "TestLinuxCNCLegacyPost",
-    "TestGrblLegacyPost",
     "TestPathToolBitBrowserWidget",
     "TestPathToolBitEditorWidget",
     "TestPathToolBitListWidget",
@@ -21,10 +20,7 @@ _EXCLUDE_MODULES = {
     "TestViewProviderPath",
 }
 
-_EXCLUDE_MEMBERS = {
-    "TestMachine": ["TestOutputOptions"],
-    "TestPostToolProcessing": ["TestEmptyMoveSuppression"],
-}
+_EXCLUDE_MEMBERS = {}
 
 
 def _load_cam_tests():

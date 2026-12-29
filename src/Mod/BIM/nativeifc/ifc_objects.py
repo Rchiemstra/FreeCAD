@@ -119,9 +119,11 @@ class ifc_object:
                         child.touch()
             else:
                 obj.Proxy.cached = True
-                QtCore.QTimer.singleShot(100, obj.touch)
-            QtCore.QTimer.singleShot(100, obj.Document.recompute)
-            QtCore.QTimer.singleShot(100, self.fit_all)
+                if FreeCAD.GuiUp:
+                    QtCore.QTimer.singleShot(100, obj.touch)
+            if FreeCAD.GuiUp:
+                QtCore.QTimer.singleShot(100, obj.Document.recompute)
+                QtCore.QTimer.singleShot(100, self.fit_all)
 
     def assign_classification(self, obj):
         """
@@ -294,7 +296,7 @@ class ifc_object:
             return
         if not getattr(self, "old_schema", None):
             return
-        if schema != ifcfile.schema:
+        if schema != ifc_tools.ifc_schema_name(ifcfile):
             # set obj.Proxy.silent = True to disable the schema change warning
             if obj.ViewObject and not getattr(self, "silent", False):
                 if not obj.ViewObject.Proxy.schema_warning():
