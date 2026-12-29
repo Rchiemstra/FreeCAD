@@ -31,6 +31,7 @@
 #include "SolidObject.h"
 #include "StockObject.h"
 #include "linmath.h"
+#include <Mod/CAM/PathGlobal.h>
 #include <chrono>
 #include <vector>
 
@@ -62,8 +63,8 @@ class MillSimulation: private MillSimulationState
     typedef std::chrono::steady_clock clock;
 
 public:
-    MillSimulation();
-    ~MillSimulation();
+    CAMSimulatorExport MillSimulation();
+    CAMSimulatorExport ~MillSimulation();
     void ClearMillPathSegments();
     void Clear();
     void InitSimulation(float quality, float maxStockDimension);
@@ -78,7 +79,7 @@ public:
     void ProcessSim(const clock::duration& elapsed);
     void SimNext(const clock::duration& elapsed);
 
-    bool LoadGCodeFile(const char* fileName);
+    CAMSimulatorExport bool LoadGCodeFile(const char* fileName);
     bool AddGcodeLine(const char* line);
 
     void SetPlaying(bool b);
