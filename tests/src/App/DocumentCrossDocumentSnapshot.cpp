@@ -133,6 +133,23 @@ void* operator new[](std::size_t size)
     return ::operator new(size);
 }
 
+// AddressSanitizer brings its own nothrow variants. Without these, memory that they
+// allocate reaches std::free() through the replaced operators and stops the program.
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    try {
+        return ::operator new(size);
+    }
+    catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+
+void* operator new[](std::size_t size, const std::nothrow_t& tag) noexcept
+{
+    return ::operator new(size, tag);
+}
+
 void operator delete(void* pointer) noexcept
 {
     std::free(pointer);
@@ -149,6 +166,16 @@ void operator delete(void* pointer, std::size_t) noexcept
 }
 
 void operator delete[](void* pointer, std::size_t) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete(void* pointer, const std::nothrow_t&) noexcept
+{
+    std::free(pointer);
+}
+
+void operator delete[](void* pointer, const std::nothrow_t&) noexcept
 {
     std::free(pointer);
 }
