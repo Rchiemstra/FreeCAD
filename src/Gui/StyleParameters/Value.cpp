@@ -63,7 +63,7 @@ Numeric Numeric::operator/(const Numeric& rhs) const
     }
 
     ensureEqualUnits(rhs);
-    return {value / rhs.value, unit};
+    return {value / rhs.value, ""};
 }
 
 Numeric Numeric::operator*(const Numeric& rhs) const

@@ -197,6 +197,67 @@ TEST_F(ParserTest, ParseArithmeticOperations)
         auto result = evaluate("10px / 2");
         EXPECT_THAT(result, IsNumeric(5.0, "px"));
     }
+
+    {
+        auto result = evaluate("10px / 2px");
+        EXPECT_THAT(result, IsNumeric(5.0, ""));
+    }
+}
+
+TEST_F(ParserTest, DivideSameUnitReturnsDimensionless)
+{
+    {
+        const Numeric result = Numeric {10.0, "px"} / Numeric {2.0, "px"};
+        EXPECT_DOUBLE_EQ(result.value, 5.0);
+        EXPECT_EQ(result.unit, "");
+    }
+
+    {
+        const Numeric result = Numeric {9.0, "em"} / Numeric {3.0, "em"};
+        EXPECT_DOUBLE_EQ(result.value, 3.0);
+        EXPECT_EQ(result.unit, "");
+    }
+
+    {
+        const Numeric result = Numeric {10.0, "px"} / Numeric {2.0, ""};
+        EXPECT_DOUBLE_EQ(result.value, 5.0);
+        EXPECT_EQ(result.unit, "px");
+    }
+
+    {
+        const Numeric result = Numeric {10.0, ""} / Numeric {2.0, ""};
+        EXPECT_DOUBLE_EQ(result.value, 5.0);
+        EXPECT_EQ(result.unit, "");
+    }
+
+    EXPECT_THROW(
+        { static_cast<void>(Numeric {10.0, "px"} / Numeric {2.0, "em"}); },
+        Base::RuntimeError
+    );
+    EXPECT_THROW(
+        { static_cast<void>(Numeric {10.0, "px"} / Numeric {0.0, "px"}); },
+        Base::RuntimeError
+    );
+
+    {
+        auto result = evaluate("@TestParam / 2px");
+        EXPECT_THAT(result, IsNumeric(5.0, ""));
+        EXPECT_EQ(result.toString(), "5");
+    }
+
+    {
+        auto result = evaluate("@TestParam / 2");
+        EXPECT_THAT(result, IsNumeric(5.0, "px"));
+    }
+
+    {
+        auto result = evaluate("(10px, 20px) / 2px");
+        ASSERT_TRUE(result.holds<Tuple>());
+        const auto& tuple = result.get<Tuple>();
+        ASSERT_EQ(tuple.size(), 2);
+        EXPECT_THAT(tuple, HasNumericElement(0, 5.0, ""));
+        EXPECT_THAT(tuple, HasNumericElement(1, 10.0, ""));
+    }
 }
 
 // Test complex expressions
