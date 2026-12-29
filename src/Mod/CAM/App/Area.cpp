@@ -4223,6 +4223,7 @@ void Area::toPath(
                         && (arcPlane == currentArcPlane || arc_plane == ArcPlaneVariable)) {
                         if (arcPlane != currentArcPlane) {
                             addGCode(path, cmd);
+                            currentArcPlane = arcPlane;
                         }
 
                         if (reversed) {
