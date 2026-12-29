@@ -104,6 +104,7 @@ FreeCAD.__unit_test__ += [
     "TestGraphicsViewWrapping",
     "TestMDIView",
     "TestRubberbandSelection",
+    "TestSelectionGateGui",
     "TestSelectionVisual",
     "TestCornerAxisCrossVisual",
     "TestCoinNodeSnapshots",
